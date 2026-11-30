@@ -54,6 +54,49 @@ class InterfaceInventory(unittest.TestCase):
             return json.loads(result.stdout)
         self.assertEqual(result.stdout, "")
 
+    def test_omega_layout_uses_active_git_then_archive(self):
+        root_manifest = self.root / "lake-manifest.json"
+        root_manifest.write_text(json.dumps(dict(packages=[])))
+        host = dict(name="trureturing", type="path", dir="..", inherited=False,
+                    configFile="lakefile.toml", manifestFile="lake-manifest.json")
+        declaration = 'name="reg"\npackagesDir="../.lake/packages"\n[[require]]\nname="trureturing"\npath=".."\n[[require]]\nname="leanInspectorInterface"\n'
+        self.dep.update(manifestFile="lake-manifest.json")
+        def select(entry, suffix):
+            self.manifest.write_text(json.dumps(dict(packagesDir="../.lake/packages", packages=[host, entry])))
+            (self.root / "Reg/lakefile.toml").write_text(declaration + suffix)
+        current_rev = self.dep["rev"]
+        select(self.dep, f'git="{ORIGIN}"\nrev="{current_rev}"\nsubDir="reg-interface"\n')
+        # Both layouts exist on disk, only the selected package supplies plan inputs.
+        old = self.root / SOURCE
+        old.parent.mkdir(parents=True)
+        old.write_text("def entry := 0\n")
+        old_config = self.root / "tools/lean-inspector-interface/lakefile.toml"
+        old_config.write_text('name="leanInspectorInterface"\nbuildDir="../../.lake/build/lean-inspector/interface"\n')
+        fake_lake = self.root / "test-bin/lake"
+        existing = fake_lake.read_text()
+        fake_lake.write_text(existing.replace("#!/bin/sh\n", """#!/bin/sh
+if [ "$1" = translate-config ] && [ "$2" = toml ]; then
+    echo 'name="leanInspectorInterface"' > "$3"
+    exit 0
+fi
+"""))
+        def layout():
+            return json.loads(subprocess.check_output([BINARY, "--omega-layout", self.root], env=self.env))
+        selected = layout()
+        self.assertEqual(selected["source_files"], {"LeanInformationAuditInterface.Entry": (PACKAGE / SOURCE).as_posix()})
+        self.assertEqual(selected["configuration_inputs"], [(PACKAGE / "reg-interface/lakefile.lean").as_posix()])
+        self.assertEqual(selected["lakefile"], 'name="leanInspectorInterface"\n')
+        self.assertEqual((self.root / selected["library"]).resolve(), self.olean.parents[1])
+        legacy = dict(name="leanInspectorInterface", type="path", inherited=False,
+                      dir="../tools/lean-inspector-interface", configFile="lakefile.toml",
+                      manifestFile="lake-manifest.json")
+        select(legacy, 'path="../tools/lean-inspector-interface"\n')
+        rolled_back = layout()
+        self.assertEqual(rolled_back["source_files"], {"LeanInformationAuditInterface.Entry": SOURCE.as_posix()})
+        self.assertEqual(rolled_back["lakefile"], old_config.read_text())
+        self.assertEqual((self.root / rolled_back["library"]).resolve(),
+                         self.root / ".lake/build/lean-inspector/interface/lib/lean")
+
     def test_cold_then_warm(self):
         self.assertFalse(self.olean.parent.exists())
         expected = self.run_inventory(True)

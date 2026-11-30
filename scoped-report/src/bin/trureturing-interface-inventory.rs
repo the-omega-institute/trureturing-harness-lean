@@ -1,5 +1,9 @@
+#[path = "../omega_interface.rs"]
+mod omega_interface;
 #[path = "../policy.rs"]
 mod policy;
+#[path = "../reg_manifest.rs"]
+mod reg_manifest;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -196,11 +200,16 @@ fn inventory(root: &Path) -> Result<Inventory> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [root] = args.as_slice() else {
-        eprintln!("usage: trureturing-interface-inventory HOST_ROOT");
-        return ExitCode::from(2);
+    let result = match args.as_slice() {
+        [root] => inventory(Path::new(root)).and_then(|value| Ok(serde_json::to_string(&value)?)),
+        [mode, root] if mode == "--omega-layout" => omega_interface::layout(Path::new(root))
+            .and_then(|value| Ok(serde_json::to_string(&value)?)),
+        _ => {
+            eprintln!("usage: trureturing-interface-inventory [--omega-layout] HOST_ROOT");
+            return ExitCode::from(2);
+        }
     };
-    match inventory(Path::new(root)).and_then(|result| Ok(serde_json::to_string(&result)?)) {
+    match result {
         Ok(json) => {
             println!("{json}");
             ExitCode::SUCCESS

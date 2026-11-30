@@ -25,7 +25,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+      - if: matrix.runner != 'ubuntu-24.04-arm'
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
         with:
           version: 2026.11.12
           install: false
@@ -36,8 +37,8 @@ jobs:
           SHA256: ${{ matrix.sha256 }}
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
-          mise trust
           if [[ "$ASSET" != chrono-cache-linux-aarch64 ]]; then
+            mise trust
             mise install http:verus
             export VERUS="$(mise which verus)"
           fi

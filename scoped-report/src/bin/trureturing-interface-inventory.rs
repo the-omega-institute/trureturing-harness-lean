@@ -126,12 +126,7 @@ fn inventory(root: &Path) -> Result<Inventory> {
         return Err("unexpected interface package, source or location".into());
     }
     let rev = dep["rev"].as_str().ok_or("missing interface revision")?;
-    if rev.len() != 40
-        || !rev
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        || dep["inputRev"] != rev
-    {
+    if !policy::exact_oid(rev.as_bytes()) || dep["inputRev"] != rev {
         return Err("interface requires an exact commit".into());
     }
     let checkout = root.join(PACKAGE);

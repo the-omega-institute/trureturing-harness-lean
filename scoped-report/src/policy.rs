@@ -23,6 +23,26 @@ fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     true
 }
 
+/// Lake pins accepted by offline Reg admission are full lowercase Git SHA-1 identifiers.
+#[allow(dead_code)]
+pub fn exact_oid(revision: &[u8]) -> (valid: bool)
+    ensures valid == (revision.len() == 40 && forall|i: int| 0 <= i < revision.len()
+        ==> (48 <= #[trigger] revision@[i] <= 57 || 97 <= revision@[i] <= 102)),
+{
+    if revision.len() != 40 { return false; }
+    let mut i = 0;
+    while i < revision.len()
+        invariant i <= revision.len(), revision.len() == 40,
+            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] revision@[j] <= 57 || 97 <= revision@[j] <= 102),
+        decreases revision.len() - i,
+    {
+        let c = revision[i];
+        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) { return false; }
+        i += 1;
+    }
+    true
+}
+
 /// Lake supplies the ordered, independently requested set. Accept exactly one matching row per entry.
 pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: bool)
     ensures accepted == (request.len() > 0 && request.len() == observed.len()

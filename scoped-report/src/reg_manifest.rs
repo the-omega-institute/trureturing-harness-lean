@@ -58,7 +58,8 @@ struct Package {
     #[serde(default)]
     scope: String,
     config_file: String,
-    manifest_file: String,
+    #[serde(deserialize_with = "nullable")]
+    manifest_file: Option<String>,
     inherited: bool,
     #[serde(flatten)]
     source: Source,
@@ -87,7 +88,7 @@ fn direct(name: &str, source: Source, config: &str) -> Package {
         name: name.to_owned(),
         scope: String::new(),
         config_file: config.to_owned(),
-        manifest_file: "lake-manifest.json".to_owned(),
+        manifest_file: Some("lake-manifest.json".to_owned()),
         inherited: false,
         source,
     }
@@ -152,7 +153,7 @@ fn valid_fields(package: &Package) -> bool {
     valid_source
         && !package.name.is_empty()
         && !package.config_file.is_empty()
-        && !package.manifest_file.is_empty()
+        && package.manifest_file.as_deref() != Some("")
 }
 
 fn indexed(packages: Vec<Package>) -> Result<BTreeMap<String, Package>> {
@@ -189,7 +190,7 @@ pub fn validate(snapshot: Snapshot) -> Result<()> {
                     continue;
                 }
                 *dir = format!("../{dir}");
-                package.manifest_file = "lake-manifest.json".into();
+                package.manifest_file = Some("lake-manifest.json".into());
             }
             Source::Git { .. } if expected.contains_key(&name) => return Err(GIT_ERROR.into()),
             Source::Git { .. } => {}

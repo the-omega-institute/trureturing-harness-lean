@@ -22,8 +22,8 @@ script interfacePaths args do
   for name in args do
     let some mod := ws.findTargetModule? name.toName
       | throw <| IO.userError s!"module missing from the Lake workspace: {name}"
-    unless mod.pkg.name == `leanInspectorInterface do
-      throw <| IO.userError s!"module belongs to {mod.pkg.name}: {name}"
+    unless mod.pkg.baseName == `leanInspectorInterface do
+      throw <| IO.userError s!"module belongs to {mod.pkg.baseName}: {name}"
     rows := rows.push #[mod.leanFile.toString, mod.oleanFile.toString]
   IO.println (toJson rows).compress
   return 0

@@ -84,6 +84,14 @@ class RegManifest(unittest.TestCase):
         self.root.append(self.root[0])
         self.run_check(False)
 
+    def test_inherited_git_may_have_no_separate_manifest(self):
+        self.rows[2]["manifestFile"] = None
+        self.run_check(False)
+        self.root[0]["manifestFile"] = None
+        self.run_check(True)
+        del self.rows[2]["manifestFile"]
+        self.run_check(False)
+
     def test_root_path_inheritance(self):
         self.root.append(path("local", "src/local"))
         self.run_check(True)

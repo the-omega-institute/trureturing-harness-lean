@@ -1,7 +1,6 @@
 name: Scoped report
 on:
   pull_request:
-    branches: [dev]
   push:
     branches: [dev]
 permissions:
@@ -33,6 +32,7 @@ jobs:
           cargo fmt --manifest-path scoped-report/Cargo.toml --check
           cargo test --manifest-path scoped-report/Cargo.toml --locked
           cargo build --release --locked --manifest-path scoped-report/Cargo.toml
+          python3 scoped-report/tests/interface_inventory.py scoped-report/target/release/trureturing-interface-inventory
       - name: Verify the production scope policy
         if: matrix.platform != 'linux-aarch64'
         run: |

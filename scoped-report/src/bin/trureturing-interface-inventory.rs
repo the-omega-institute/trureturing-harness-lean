@@ -100,6 +100,7 @@ fn check_lake_paths(root: &Path, files: &[&str]) -> Result<()> {
 struct Inventory {
     revision: String,
     source_dir: PathBuf,
+    config_dir: PathBuf,
     build: &'static str,
     sources: Vec<PathBuf>,
 }
@@ -189,6 +190,7 @@ fn inventory(root: &Path) -> Result<Inventory> {
     Ok(Inventory {
         revision: rev.to_owned(),
         source_dir: Path::new(PACKAGE).join("tools/lean-inspector-interface"),
+        config_dir: Path::new(PACKAGE).join("reg-interface"),
         build: BUILD,
         sources: files
             .iter()

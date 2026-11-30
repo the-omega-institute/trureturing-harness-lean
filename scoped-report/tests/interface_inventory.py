@@ -59,6 +59,7 @@ class InterfaceInventory(unittest.TestCase):
         expected = self.run_inventory(True)
         self.assertEqual(expected["sources"], [(PACKAGE / SOURCE).as_posix()])
         self.assertEqual(expected["build"], "lean-inspector/reg-interface")
+        self.assertEqual(expected["config_dir"], (PACKAGE / "reg-interface").as_posix())
         self.olean.parent.mkdir(parents=True)
         self.olean.touch()
         self.assertEqual(self.run_inventory(True), expected)

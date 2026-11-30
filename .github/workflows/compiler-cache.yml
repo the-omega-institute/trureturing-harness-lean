@@ -13,10 +13,13 @@ jobs:
         include:
           - runner: ubuntu-24.04
             asset: chrono-cache-linux-x86_64
-            sha256: 7e139698bd8e659f2ac62f452d180f531cca0f941bf43e04886a9a4b51bf5039
+            sha256: fdec498165398fd59243e2f5b0a026cf9a0d6c5fd1be1055468c551e5130142f
+          - runner: ubuntu-24.04-arm
+            asset: chrono-cache-linux-aarch64
+            sha256: 181ba92dbb791c1e2c4c7cd6999a1419bdb1a41d45bd1916102681ecd8aaf6fa
           - runner: macos-15
             asset: chrono-cache-macos-aarch64
-            sha256: ee62a7b2ff15e8f9768ebee69594899f7f58fc4f8d3d62d5de4d6b2ee16af41d
+            sha256: e3e0cacaa5b4f6bd4adf8c6f690c9be337d082d74991626b13075f528b2cd4a4
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -34,10 +37,17 @@ jobs:
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
           mise trust
-          mise install http:verus
-          export VERUS="$(mise which verus)"
+          if [[ "$ASSET" != chrono-cache-linux-aarch64 ]]; then
+            mise install http:verus
+            export VERUS="$(mise which verus)"
+          fi
           export CHRONO_CACHE="$RUNNER_TEMP/chrono-cache"
-          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-cache/releases/download/v0.1.9/$ASSET" -o "$CHRONO_CACHE"
+          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-cache/releases/download/v0.1.10-alpha.1/$ASSET" -o "$CHRONO_CACHE"
           echo "$SHA256  $CHRONO_CACHE" | shasum -a 256 --check
           chmod +x "$CHRONO_CACHE"
-          sh compiler-cache/check.sh
+          if [[ "$ASSET" == chrono-cache-linux-aarch64 ]]; then
+            (cd compiler-cache && cargo build --locked --release)
+            python3 compiler-cache/tests/admission.py "$CHRONO_CACHE" compiler-cache/target/release/trureturing-compiler-cache
+          else
+            sh compiler-cache/check.sh
+          fi

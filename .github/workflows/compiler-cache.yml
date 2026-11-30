@@ -52,3 +52,20 @@ jobs:
           else
             sh compiler-cache/check.sh
           fi
+      - name: Package the installed fetch command and admission inputs
+        env:
+          PLANNER_ASSET: ${{ matrix.asset }}
+        run: |
+          platform=${PLANNER_ASSET#chrono-cache-}
+          package="$RUNNER_TEMP/trureturing-compiler-cache"
+          mkdir -p "$package/bin"
+          install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-lean-cache-fetch} "$package/bin/"
+          install -m 644 compiler-cache/{restore.py,cache.json,registry.json} "$package/bin/"
+          install -m 644 LICENSE "$package/"
+          tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-compiler-cache-${{ matrix.runner }}
+          path: ${{ runner.temp }}/trureturing-compiler-cache-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3

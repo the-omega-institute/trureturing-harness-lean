@@ -20,7 +20,8 @@ def publication_plan(index, remote):
     return published
 
 
-def admit_staged(root, module, source, current, index, published, archive, chrono_cache, admission):
+def admit_staged(root, module, source, current, index, published, archive,
+                 chrono_cache="chrono-cache", admission=HERE / "trureturing-compiler-cache"):
     """Check the physical archive already downloaded by the caller for this module."""
     from lean_module_cache import compiler_environment
 

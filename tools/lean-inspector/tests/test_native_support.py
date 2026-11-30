@@ -618,12 +618,16 @@ defaultFacets = ["static"]
         with patch.dict(os.environ, dict(self.env, STRATALINT_INSPECTOR_ACTIVITY="")):
             with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                 directory = Path(tmp)
-                logs = directory / 'logs'
-                logs.mkdir()
-                entry = scoped.Entry(self.root, directory, logs)
-                entry.provision()
-                scope, utilities = entry.discover(config['modules'])
-                coordinates = scoped.capture(self.root, scope, utilities)
+                request = directory / 'request.json'
+                selected = directory / 'scope.json'
+                modules = config['modules']
+                request.write_bytes(materials.canonical_json(dict(
+                    roots=modules, modules=modules, utilities=[], utility_inputs=[])))
+                self.run_lake('script', 'run', 'leanInspector/reportScope', str(request), str(selected))
+                scope = publication.read_json(selected.read_bytes())
+                files = {row['source_path']: publication.digest(self.root / row['source_path'])
+                         for row in scope['modules']}
+                coordinates = dict(scope=scope, files=files)
                 return native.aggregate(self.root, output, *artifacts,
                     config=dict(modules=config['modules'], coordinates=coordinates),
                     schema=scoped.SCHEMA, write_sidecars=scoped.write_sidecars)

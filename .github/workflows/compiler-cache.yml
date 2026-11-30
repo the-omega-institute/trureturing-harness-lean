@@ -1,0 +1,71 @@
+name: Compiler cache
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  compiler-cache:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: chrono-cache-linux-x86_64
+            sha256: fdec498165398fd59243e2f5b0a026cf9a0d6c5fd1be1055468c551e5130142f
+          - runner: ubuntu-24.04-arm
+            asset: chrono-cache-linux-aarch64
+            sha256: 181ba92dbb791c1e2c4c7cd6999a1419bdb1a41d45bd1916102681ecd8aaf6fa
+          - runner: macos-15
+            asset: chrono-cache-macos-aarch64
+            sha256: e3e0cacaa5b4f6bd4adf8c6f690c9be337d082d74991626b13075f528b2cd4a4
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: matrix.runner != 'ubuntu-24.04-arm'
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Build, prove and exercise the adapter with the released planner
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
+          if [[ "$ASSET" != chrono-cache-linux-aarch64 ]]; then
+            mise trust
+            mise install http:verus
+            export VERUS="$(mise which verus)"
+          fi
+          export CHRONO_CACHE="$RUNNER_TEMP/chrono-cache"
+          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-cache/releases/download/v0.1.10-alpha.1/$ASSET" -o "$CHRONO_CACHE"
+          echo "$SHA256  $CHRONO_CACHE" | shasum -a 256 --check
+          chmod +x "$CHRONO_CACHE"
+          if [[ "$ASSET" == chrono-cache-linux-aarch64 ]]; then
+            (cd compiler-cache && cargo build --locked --release)
+            python3 compiler-cache/tests/admission.py "$CHRONO_CACHE" compiler-cache/target/release/trureturing-compiler-cache
+          else
+            sh compiler-cache/check.sh
+          fi
+      - name: Package the installed fetch command and admission inputs
+        env:
+          PLANNER_ASSET: ${{ matrix.asset }}
+        run: |
+          platform=${PLANNER_ASSET#chrono-cache-}
+          package="$RUNNER_TEMP/trureturing-compiler-cache"
+          mkdir -p "$package/bin"
+          install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-lean-cache-fetch} "$package/bin/"
+          install -m 644 compiler-cache/{restore.py,cache.json,registry.json} "$package/bin/"
+          install -m 644 .chrono-harness/licenses/trureturing-Apache-2.0.txt "$package/LICENSE"
+          tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-compiler-cache-${{ matrix.runner }}
+          path: ${{ runner.temp }}/trureturing-compiler-cache-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3

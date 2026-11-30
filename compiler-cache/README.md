@@ -1,0 +1,19 @@
+# Lean compiler module restore
+
+For a single requested module in a promoted compiler publication, the adapter checks the current Lean toolchain, dependency partitions, compiler flags, transitive compiler input, named target, shard membership, archive length and SHA-256 before installing its compiler products. The host supplies Lake module inputs and validates the archive layout, trace, native output and existing destination files.
+
+Build with the toolchain selected in this directory. The native CLI and the Verus proof use the same `src/policy.rs`. The compiler input is a digest computed by the host from its module graph, sources, package configuration and dependency pins. Chrono Cache v0.1.9 reads the staged files under the declared cache policy. Its release source is `ba936625a6f8185e380d48599cc1e32e57fb5700`. The workflow pins the Linux x86-64 and macOS arm64 assets by SHA-256.
+
+```sh
+cd compiler-cache
+cargo build --release --locked
+python3 restore.py --repository "$TRURETURING" --version "$PUBLISHED_TAG" \
+  --module "$LEAN_MODULE" --destination "$PRIVATE_BUILD" \
+  --chrono-cache "$CHRONO_CACHE" --admission "$PWD/target/release/trureturing-compiler-cache"
+```
+
+Install the host's pinned tools with `make install-tools` first. Supply absolute paths to both executables. Use a destination exclusively owned by the caller. The host retains its writer lock when invoking this adapter within an existing restore. A successful standalone restore prints the module and exits 0. Rejected metadata, unavailable assets, local conflicts and child process errors exit 2.
+
+The production Rust function `allow_restore` justifies granting permission only when both module identities, serialized environments and transitive keys match, the requested member occurs exactly once in the shard, the positive byte counts match and the 64-byte digest readings agree. The Rust entry reads typed publication records, checks their shared identity and validates the planner's consumer and staged archive path. Trusted inputs include the host's release promotion and immutable asset transport, Lean/Lake facts, the host's transitive key and installation routines, Serde, SHA-256, Chrono file observations, the private staging filesystem and the compiled executables.
+
+`sh compiler-cache/check.sh` from the repository root exercises the pinned programs using `CHRONO_CACHE` and `VERUS`. It covers mismatched toolchains, keys and publications, absent and repeated members, equal-length archive corruption, empty files and missing files. The host can revert its component pin independently and run the existing compiler restore.

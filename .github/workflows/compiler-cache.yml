@@ -1,0 +1,43 @@
+name: Compiler cache
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  compiler-cache:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: chrono-cache-linux-x86_64
+            sha256: 7e139698bd8e659f2ac62f452d180f531cca0f941bf43e04886a9a4b51bf5039
+          - runner: macos-15
+            asset: chrono-cache-macos-aarch64
+            sha256: ee62a7b2ff15e8f9768ebee69594899f7f58fc4f8d3d62d5de4d6b2ee16af41d
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Build, prove and exercise the adapter with the released planner
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
+          mise trust
+          mise install http:verus
+          export VERUS="$(mise which verus)"
+          export CHRONO_CACHE="$RUNNER_TEMP/chrono-cache"
+          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-cache/releases/download/v0.1.9/$ASSET" -o "$CHRONO_CACHE"
+          echo "$SHA256  $CHRONO_CACHE" | shasum -a 256 --check
+          chmod +x "$CHRONO_CACHE"
+          sh compiler-cache/check.sh

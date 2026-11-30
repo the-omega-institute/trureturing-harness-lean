@@ -10,6 +10,8 @@ install -d tools/lean-inspector/bin
 install -m 755 scoped-report/target/release/trureturing-scoped-report tools/lean-inspector/bin/
 ```
 
+The platform archive contains the tested assembler and its scoped report command. After stripping one directory, use `tools/lean-inspector` as the mise bin path. The entry accepts `trureturing-lean-report produce --repository PATH --report OUTPUT --targets MODULES`.
+
 In the consuming workspace, `make lean-report-scoped LEAN_TARGETS='<module>'` runs Lake scope discovery and extraction. The Inspector streams each canonical module row to the Rust assembler. The independently captured request fixes its module name, source path, SHA-256 and ordered imports. The assembler requires exactly one matching row per requested module before replacing the output. It preserves declaration bytes. The Inspector validates provenance, material archives, templates and the input attestation before publication.
 
 `scoped-report/src/policy.rs` implements the scope decision for the CLI and Verus. The proof covers ordered byte identities and nonempty completeness. Input capture, JSON encoding and parsing, Lean extraction, SHA-256 and filesystem operations supply the external facts. The native tests check partial, changed, reordered and extra rows and preservation of the existing report after rejection.

@@ -10,7 +10,13 @@ jobs:
   scoped-report:
     strategy:
       matrix:
-        runner: [ubuntu-24.04, macos-15]
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: macos-aarch64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -27,6 +33,7 @@ jobs:
           cargo test --manifest-path scoped-report/Cargo.toml --locked
           cargo build --release --locked --manifest-path scoped-report/Cargo.toml
       - name: Verify the production scope policy
+        if: matrix.platform != 'linux-aarch64'
         run: |
           rustup toolchain install 1.95.0 --profile minimal
           mise trust
@@ -34,9 +41,13 @@ jobs:
           verifier=$(mise which verus)
           "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 \
             scoped-report/src/policy.rs -o "$RUNNER_TEMP/scoped-policy.rlib"
+      - name: Package the host-facing scoped report command
+        run: |
+          bash scoped-report/package.sh scoped-report/target/release/trureturing-scoped-report \
+            "$RUNNER_TEMP/trureturing-lean-report-${{ matrix.platform }}.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: trureturing-scoped-report-${{ matrix.runner }}
-          path: scoped-report/target/release/trureturing-scoped-report
+          name: trureturing-lean-report-${{ matrix.platform }}
+          path: ${{ runner.temp }}/trureturing-lean-report-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
           retention-days: 3

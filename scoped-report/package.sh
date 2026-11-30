@@ -17,5 +17,6 @@ done
 install -m 644 "$root/tools/scripts/report/lean-report-selection.py" "$package/tools/scripts/report/"
 install -m 755 "$binary" "$inspector/bin/trureturing-scoped-report"
 install -m 755 "$(dirname "$binary")/trureturing-interface-inventory" "$inspector/"
+install -m 755 "$(dirname "$binary")/trureturing-reg-manifest" "$inspector/"
 PYTHONDONTWRITEBYTECODE=1 "$inspector/trureturing-lean-report" --help >/dev/null
 tar -czf "$output" -C "$stage" trureturing-lean-report

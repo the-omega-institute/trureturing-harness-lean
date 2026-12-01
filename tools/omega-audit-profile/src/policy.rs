@@ -326,3 +326,8 @@ pub fn publish_audit(push: bool, protected: bool, branch: bool, publish_ref: boo
 pub fn earlier_audit_attempt(other_fields_match: bool, supplied: u64, current: u64) -> bool {
     other_fields_match && 0 < supplied && supplied < current
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == (0 < bytes <= 1024)))]
+pub fn audit_producer_manifest(bytes: u64) -> bool {
+    bytes > 0 && bytes <= 1024
+}

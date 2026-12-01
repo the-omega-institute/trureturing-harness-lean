@@ -39,3 +39,5 @@ Verus checks the hexadecimal byte predicate and the decrement of the outstanding
 The worker runs `prepare-audit-upload` with `OMEGA_AUDIT_CACHE` and its GitHub Actions environment. A protected push to dev or an integration branch can stage freshly produced audit keys and content-addressed compiler overlays. Chrono Cache checks the file snapshots, limits and digests. A nonempty batch includes its producer identity and appends the upload path to `GITHUB_OUTPUT`.
 
 The consumer calls `collect-audit-upload PARTS` to publish the worker batch. It accepts the current run and attempt, skips prior successful worker attempts from that run and rejects other producer identities. A name with conflicting contents is omitted throughout the batch.
+
+The plan worker runs `restore-audit-cache` to install prior records in `OMEGA_AUDIT_CACHE/restored` and compiler indexes in `overlay-indexes`. Chrono CI verifies the protected producer and ZIP digest. Chrono Cache checks archive members and whole-batch bounds, combines records and drops conflicting keys. The Omega adapter checks each archive’s producer manifest and record names and preserves the precedence of compiler indexes.

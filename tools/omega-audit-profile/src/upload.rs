@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Serialize)]
-struct Record {
+pub(super) struct Record {
     path: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
@@ -20,7 +20,7 @@ struct Stage {
     path: Option<PathBuf>,
 }
 
-fn record(relative: PathBuf) -> Result<Record> {
+pub(super) fn record(relative: PathBuf) -> Result<Record> {
     let name = relative
         .file_name()
         .and_then(|s| s.to_str())

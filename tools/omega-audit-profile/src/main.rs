@@ -1,4 +1,5 @@
 mod allocation;
+mod artifacts;
 mod charge;
 mod collection;
 mod environment;
@@ -208,6 +209,17 @@ fn main() -> ExitCode {
         match args.collect::<Vec<_>>().as_slice() {
             [plan] => (products::split(plan.as_ref()), 1),
             _ => (Err("expected split-current-products PLAN".into()), 2),
+        }
+    } else if args
+        .next_if(|name| name == "worker-artifact-inputs")
+        .is_some()
+    {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan, selected] => match selected.to_str() {
+                Some(selected) => (artifacts::inputs(plan.as_ref(), selected), 1),
+                None => (Err("invalid Omega worker name".into()), 1),
+            },
+            _ => (Err("expected worker-artifact-inputs PLAN BATCH".into()), 2),
         }
     } else if args.next_if(|name| name == "worker-environment").is_some() {
         match args.collect::<Vec<_>>().as_slice() {

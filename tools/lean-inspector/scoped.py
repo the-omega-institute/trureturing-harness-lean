@@ -346,14 +346,25 @@ def main():
         startup_logs = temporary / 'logs'
         startup_logs.mkdir()
         entry = Entry(root, temporary, startup_logs)
+        driver = os.environ.get('STRATALINT_SCOPED_REPORT_DRIVER', 'direct')
+        if args.command == 'verify' and driver not in ('direct', 'lake'):
+            raise ValueError('STRATALINT_SCOPED_REPORT_DRIVER must be lake or direct')
         entry.provision()
         # Keep scope discovery logs separate from publication and verification.
+        if args.command == 'verify':
+            try:
+                scope, utilities = entry.discover(roots)
+                validate_bundle(output, root, scope, utilities=utilities)
+            except Exception as error:
+                if driver == 'direct':
+                    print(f'lean-report-scoped: {error}', file=sys.stderr)
+                    raise SystemExit(1) from error
+                raise
+            print('SCOPED_LEAN_REPORT_VERIFIED path=' + str(output))
+            return
         scope, utilities = entry.discover(roots)
         if args.command == 'targets':
             print(' '.join(preparation_targets(scope)))
-        elif args.command == 'verify':
-            validate_bundle(output, root, scope, utilities=utilities)
-            print('SCOPED_LEAN_REPORT_VERIFIED path=' + str(output))
         else:
             logs = args.log_dir or Path(str(output) + '.logs')
             if not logs.is_absolute():

@@ -530,6 +530,25 @@ class PublicationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'material address mismatch'):
                     publication.validate_rows(report, archive, verified)
 
+    def test_verify_driver_exit_at_bundle_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = ['scoped', 'verify', '--repository', str(root), '--report', 'report.json',
+                    '--targets', 'D5.Example']
+            with (patch.object(sys, 'argv', args), patch.object(scoped, 'check_destination'),
+                  patch.object(publication, '_require_bundle_files'), patch.object(scoped.Entry, 'provision'),
+                  patch.object(publication.selection, 'Selection') as selection,
+                  patch.object(scoped.Entry, 'discover', return_value=({}, [])),
+                  patch.object(scoped, 'validate_bundle', side_effect=ValueError('invalid scoped input attestation'))):
+                selection.return_value.modules.return_value = {'D5.Example': {}}
+                with patch.dict(os.environ, STRATALINT_SCOPED_REPORT_DRIVER='direct'):
+                    with self.assertRaises(SystemExit) as error:
+                        scoped.main()
+                    self.assertEqual(error.exception.code, 1)
+                with patch.dict(os.environ, STRATALINT_SCOPED_REPORT_DRIVER='lake'):
+                    with self.assertRaisesRegex(ValueError, 'invalid scoped input attestation'):
+                        scoped.main()
+
     def test_rejected_complete_bundle_never_replaces_published_bytes(self):
         for damage in ['material', 'missing', 'duplicate', 'unreferenced', 'nonobject-provenance',
                        'provenance', 'attestation', 'declaration-identity', 'noncanonical',

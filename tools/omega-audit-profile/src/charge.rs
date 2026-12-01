@@ -1,18 +1,7 @@
 use crate::{policy, Result};
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use std::{env, ffi::OsString, fmt::Write as _, fs, io::Write, path::Path, process::Command};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Origin {
-    repository: String,
-    sha: String,
-    run: u64,
-    attempt: u64,
-    plan: String,
-}
+use std::{ffi::OsString, fmt::Write as _, io::Write, path::Path, process::Command};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,24 +16,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     };
     let plan = Path::new(plan);
     let destination = Path::new(destination);
-    let origin_file = plan.with_file_name("origin.json");
-    let origin: Origin = serde_json::from_slice(&fs::read(origin_file)?)?;
-    let digest = format!("{:x}", Sha256::digest(fs::read(plan)?));
-    let run = env::var("GITHUB_RUN_ID")?.parse::<u64>()?;
-    let attempt = env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?;
-    let artifact = format!("omega-consumer-plan-{}", origin.attempt);
-    let matching_plan = origin.plan == digest
-        && origin.sha == env::var("GITHUB_SHA")?
-        && origin.repository == env::var("GITHUB_REPOSITORY")?
-        && origin.run == run;
-    if !policy::admit_charge_origin(
-        matching_plan,
-        artifact == env::var("OMEGA_PLAN_ARTIFACT")?,
-        origin.attempt,
-        attempt,
-    ) {
-        return Err("selected Omega plan differs from the artifact, run or commit".into());
-    }
+    let (origin, attempt) = crate::origin::read_origin(plan)?;
     let batch = batch.to_str().ok_or("invalid batch identifier")?;
     let result = Command::new("chrono-ci")
         .args(["budget-seconds", "charge"])
@@ -66,7 +38,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     let record = json!({"attempt": attempt, "batch": batch, "limit": balance.limit,
                         "plan": origin.plan, "plan_attempt": origin.attempt,
                         "remaining": balance.remaining, "repository": origin.repository,
-                        "run": run, "sha": origin.sha});
+                        "run": origin.run, "sha": origin.sha});
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

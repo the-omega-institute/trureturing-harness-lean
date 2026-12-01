@@ -79,3 +79,17 @@ pub fn admit_charge_origin(
 pub fn admit_usage_balance(remaining: u32, limit: u32) -> bool {
     limit > 0 && limit <= 7200 && remaining <= limit
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() == (0 < limit <= 7200 && unused <= limit && limit as int - unused <= balance),
+    match result {
+        Some(after) => after <= balance && after as int + limit == balance as int + unused,
+        None => true,
+    },
+))]
+pub fn deduct_usage(balance: u32, limit: u32, unused: u32) -> Option<u32> {
+    if !admit_usage_balance(unused, limit) {
+        return None;
+    }
+    balance.checked_sub(limit - unused)
+}

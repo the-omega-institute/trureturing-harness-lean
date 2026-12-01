@@ -1,6 +1,8 @@
 mod allocation;
 mod charge;
+mod origin;
 mod policy;
+mod prepare;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -155,6 +157,9 @@ fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<P
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let first = args.next().ok_or("expected a plan path")?;
+    if first == "prepare-allowance" {
+        return prepare::run(&args.collect::<Vec<_>>());
+    }
     if first == "charge" {
         return charge::run(&args.collect::<Vec<_>>());
     }

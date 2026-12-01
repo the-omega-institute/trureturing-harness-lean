@@ -305,3 +305,10 @@ pub fn compiler_evidence(
         CompilerEvidence::InvalidPromotion
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (1 <= seconds <= 21600),
+))]
+pub fn compiler_discovery_budget(seconds: u64) -> bool {
+    seconds > 0 && seconds <= 21600
+}

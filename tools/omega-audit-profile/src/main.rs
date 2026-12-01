@@ -2,6 +2,7 @@ mod allocation;
 mod artifacts;
 mod charge;
 mod collection;
+mod discovery;
 mod environment;
 mod origin;
 mod pack;
@@ -202,6 +203,23 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     let (result, failure_code) = if args
+        .next_if(|name| name == "write-compiler-version")
+        .is_some()
+    {
+        match args.collect::<Vec<_>>().as_slice() {
+            [path] => (discovery::write_version(path.as_ref()), 1),
+            _ => (Err("expected write-compiler-version MARKER".into()), 2),
+        }
+    } else if args
+        .next_if(|name| name == "observe-compiler-publication")
+        .is_some()
+    {
+        if args.next().is_none() {
+            (discovery::observe(), 1)
+        } else {
+            (Err("unexpected compiler publication argument".into()), 2)
+        }
+    } else if args
         .next_if(|name| name == "compiler-index-evidence")
         .is_some()
     {

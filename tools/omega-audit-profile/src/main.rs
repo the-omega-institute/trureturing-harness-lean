@@ -8,6 +8,7 @@ mod pack;
 mod policy;
 mod prepare;
 mod products;
+mod publication;
 mod restore;
 mod seal;
 mod trace_json;
@@ -200,7 +201,21 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
-    let (result, failure_code) = if args.next_if(|name| name == "compiler-version").is_some() {
+    let (result, failure_code) = if args
+        .next_if(|name| name == "compiler-index-evidence")
+        .is_some()
+    {
+        match args.collect::<Vec<_>>().as_slice() {
+            [version] => (
+                version
+                    .to_str()
+                    .ok_or_else(|| "invalid publication version".into())
+                    .and_then(publication::run),
+                1,
+            ),
+            _ => (Err("expected compiler-index-evidence VERSION".into()), 2),
+        }
+    } else if args.next_if(|name| name == "compiler-version").is_some() {
         match args.collect::<Vec<_>>().as_slice() {
             [marker] => (environment::compiler_version(marker.as_ref()), 1),
             _ => (Err("expected compiler-version MARKER".into()), 2),

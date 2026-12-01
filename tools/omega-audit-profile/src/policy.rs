@@ -254,3 +254,54 @@ pub fn belongs_to_attempt(plan: u64, producer: u64, current: u64) -> bool {
 pub fn restores_local_seed(same_build: bool, plugin: bool, bitcode: bool) -> bool {
     same_build && !plugin && !bitcode
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (0 < size <= 134217728 && digest.len() == 64 &&
+        forall|i: int| 0 <= i < digest.len() ==> (48 <= #[trigger] digest@[i] <= 57 || 97 <= digest@[i] <= 102)),
+))]
+pub fn compiler_index_metadata(size: u64, digest: &[u8]) -> bool {
+    if size == 0 || size > 134217728 || digest.len() != 64 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= digest.len(),
+            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] digest@[j] <= 57 || 97 <= digest@[j] <= 102),
+        decreases digest.len() - i,
+    ))]
+    while i < digest.len() {
+        if !lowercase_hex_digit(digest[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub enum CompilerEvidence {
+    Published,
+    CheckMarker,
+    InvalidPromotion,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(choice => ensures
+    (choice is Published) == (verified || (uploaded && expected@ == observed@)),
+    (choice is CheckMarker) == (!verified && !uploaded),
+    (choice is InvalidPromotion) == (!verified && uploaded && expected@ != observed@),
+))]
+pub fn compiler_evidence(
+    verified: bool,
+    uploaded: bool,
+    expected: &[u8],
+    observed: &[u8],
+) -> CompilerEvidence {
+    if verified {
+        CompilerEvidence::Published
+    } else if !uploaded {
+        CompilerEvidence::CheckMarker
+    } else if bytes::same(expected, observed) {
+        CompilerEvidence::Published
+    } else {
+        CompilerEvidence::InvalidPromotion
+    }
+}

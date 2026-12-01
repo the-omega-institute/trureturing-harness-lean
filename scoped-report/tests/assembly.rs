@@ -48,3 +48,62 @@ fn only_the_requested_rows_can_replace_the_report() {
         assert_eq!(fs::read(&output).unwrap(), good);
     }
 }
+
+#[test]
+fn preparation_selects_explicit_roots_external_utilities_and_runtime_modules() {
+    let run = |scope: &serde_json::Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-scoped-report"))
+            .arg("--preparation-targets")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), scope).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let mut scope = json!({
+        "roots":["D5.B", "D5.A"],
+        "dependencies":[
+            {"module":"D5.A","imports":["D5.B","D5.C"]},
+            {"module":"D5.B","imports":[]},
+            {"module":"D5.C","imports":[]},
+            {"module":"D5.Utility","imports":["D5.B"]}
+        ]
+    });
+    let check = |scope: &serde_json::Value, expected: &[&str]| {
+        let output = run(scope);
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&output.stdout).unwrap(),
+            expected
+        );
+    };
+    check(&scope, &["+D5.A", "+D5.B", "+D5.Utility"]);
+    for contract in ["Catalog", "Registration"] {
+        let mut typed = scope.clone();
+        let name = format!("LeanInformationAuditInterface.Contract.{contract}");
+        typed["dependencies"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"module":name,"imports":[]}));
+        typed["dependencies"][0]["imports"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(name));
+        check(
+            &typed,
+            &[
+                "+D5.A",
+                "+D5.B",
+                "+D5.Utility",
+                "+LeanInformationAudit.TemplateEnrollment",
+            ],
+        );
+    }
+    for invalid in [json!([]), json!(["Outside"])] {
+        scope["roots"] = invalid;
+        let output = run(&scope);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}

@@ -204,6 +204,14 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     let (result, failure_code) = if args
+        .next_if(|name| name == "collect-audit-upload")
+        .is_some()
+    {
+        match args.collect::<Vec<_>>().as_slice() {
+            [parts] => (upload::collect(parts.as_ref()), 1),
+            _ => (Err("expected collect-audit-upload PARTS".into()), 2),
+        }
+    } else if args
         .next_if(|name| name == "prepare-audit-upload")
         .is_some()
     {

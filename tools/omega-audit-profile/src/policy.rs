@@ -319,3 +319,10 @@ pub fn compiler_discovery_budget(seconds: u64) -> bool {
 pub fn publish_audit(push: bool, protected: bool, branch: bool, publish_ref: bool) -> bool {
     push && protected && branch && publish_ref
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (other_fields_match && 0 < supplied && supplied < current),
+))]
+pub fn earlier_audit_attempt(other_fields_match: bool, supplied: u64, current: u64) -> bool {
+    other_fields_match && 0 < supplied && supplied < current
+}

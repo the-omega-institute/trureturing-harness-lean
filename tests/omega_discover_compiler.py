@@ -20,6 +20,7 @@ if sys.argv[1] == "source-tag-history":
     if mode == "history-error": sys.exit(2)
     for c in "ab":
         print("bad-sha" if mode == "bad-source" else c*40, flush=True)
+        if c == "b": sys.exit(2 if mode == "late-error" else 0)
         if not sys.stdin.readline(): break
     sys.exit(0)
 assert sys.argv[1:3] == ["release-document", "the-omega-institute/trureturing"]
@@ -39,12 +40,12 @@ else:
 import json, os, sys
 mode=os.environ["CASE"]
 assert sys.argv[1:] == ["api","repos/the-omega-institute/trureturing/git/ref/heads/lean-modules-published"]
-assert mode in ("historical","other","missing","bad-marker","gh-error")
+assert mode in ("historical","other","missing","bad-marker","gh-error","late-error")
 if mode in ("missing","gh-error"):
     print(json.dumps({"status":404 if mode=="missing" else 503}))
     sys.exit(1)
 print(json.dumps({"ref":"wrong" if mode=="bad-marker" else "refs/heads/lean-modules-published",
-                  "object":{"sha":("c" if mode=="other" else "b")*40}}))
+                  "object":{"sha":("c" if mode in ("other","late-error") else "b")*40}}))
 """)
     document.chmod(0o755)
     gh.chmod(0o755)
@@ -52,7 +53,7 @@ print(json.dumps({"ref":"wrong" if mode=="bad-marker" else "refs/heads/lean-modu
     for mode, seconds, code, writes in [
         ("label", "0008", 0, True), ("historical", "8", 0, True),
         ("empty", "8", 0, False), ("other", "8", 0, False), ("missing", "8", 0, False),
-        ("bad-marker", "8", 1, False), ("history-error", "8", 1, False),
+        ("late-error", "8", 1, False), ("bad-marker", "8", 1, False), ("history-error", "8", 1, False),
         ("document-error", "8", 1, False), ("gh-error", "8", 1, False),
         ("bad-index", "8", 1, False), ("bad-source", "8", 1, False),
         ("timeout", "1", 1, False), ("label", "0", 1, False),

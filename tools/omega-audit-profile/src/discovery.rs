@@ -106,8 +106,13 @@ pub(super) fn observe() -> Result<()> {
             if accepted(&source, &tag, end)? {
                 return Ok(Some(tag));
             }
-            input.write_all(b"\n")?;
-            input.flush()?;
+            // The iterator can exit as soon as it emits its last source.
+            if let Err(error) = input.write_all(b"\n") {
+                if error.kind() == io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(error.into());
+            }
         }
         Ok(None)
     })();

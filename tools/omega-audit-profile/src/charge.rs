@@ -39,6 +39,10 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
                         "plan": origin.plan, "plan_attempt": origin.attempt,
                         "remaining": balance.remaining, "repository": origin.repository,
                         "run": origin.run, "sha": origin.sha});
+    write_receipt(destination, &record)
+}
+
+pub(super) fn write_receipt(destination: &Path, record: &serde_json::Value) -> Result<()> {
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -46,7 +50,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     // Existing receipts escape non-printable ASCII and Unicode as UTF-16 code units.
     let mut encoded = String::new();
-    for unit in serde_json::to_string(&record)?.encode_utf16() {
+    for unit in serde_json::to_string(record)?.encode_utf16() {
         if unit < 0x7f {
             encoded.push(char::from(unit as u8));
         } else {

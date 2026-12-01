@@ -160,6 +160,9 @@ fn run() -> Result<()> {
     if first == "prepare-allowance" {
         return prepare::run(&args.collect::<Vec<_>>());
     }
+    if first == "final-balance" {
+        return prepare::final_balance(&args.collect::<Vec<_>>());
+    }
     if first == "charge" {
         return charge::run(&args.collect::<Vec<_>>());
     }

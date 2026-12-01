@@ -5,6 +5,7 @@ mod environment;
 mod origin;
 mod policy;
 mod prepare;
+mod products;
 mod seal;
 
 use serde::{Deserialize, Serialize};
@@ -199,6 +200,14 @@ fn main() -> ExitCode {
         match args.collect::<Vec<_>>().as_slice() {
             [marker] => (environment::compiler_version(marker.as_ref()), 1),
             _ => (Err("expected compiler-version MARKER".into()), 2),
+        }
+    } else if args
+        .next_if(|name| name == "split-current-products")
+        .is_some()
+    {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan] => (products::split(plan.as_ref()), 1),
+            _ => (Err("expected split-current-products PLAN".into()), 2),
         }
     } else if args.next_if(|name| name == "worker-environment").is_some() {
         match args.collect::<Vec<_>>().as_slice() {

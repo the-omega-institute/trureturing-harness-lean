@@ -1,5 +1,6 @@
 mod allocation;
 mod artifacts;
+mod audit_restore;
 mod charge;
 mod collection;
 mod discovery;
@@ -203,7 +204,13 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
-    let (result, failure_code) = if args
+    let (result, failure_code) = if args.next_if(|name| name == "restore-audit-cache").is_some() {
+        if args.next().is_some() {
+            (Err("expected restore-audit-cache".into()), 2)
+        } else {
+            (audit_restore::restore(), 1)
+        }
+    } else if args
         .next_if(|name| name == "collect-audit-upload")
         .is_some()
     {

@@ -102,29 +102,30 @@ fn phase_shares(workers: &Workers, phase: Phase, balance: u32) -> Result<BTreeMa
         .collect())
 }
 
-pub(super) fn run(args: &[OsString]) -> Result<()> {
-    let [plan, batch, directory] = args else {
-        return Err("expected prepare-allowance PLAN BATCH USAGE_DIRECTORY".into());
-    };
-    let batch = batch.to_str().ok_or("invalid batch identifier")?;
-    let plan = Path::new(plan);
-    let (origin, current_attempt) = read_origin(plan)?;
-    let workers: Workers = serde_json::from_slice(&fs::read(plan.with_file_name("workers.json"))?)?;
-    let phase = workers.get(batch).ok_or("unknown Omega batch")?.phase();
+fn replay(
+    workers: &Workers,
+    origin: &crate::origin::Origin,
+    current_attempt: u64,
+    directory: &Path,
+    before: Option<Phase>,
+) -> Result<u32> {
     let mut balance = workers
         .values()
         .try_fold(0u32, |sum, w| sum.checked_add(w.seconds))
         .filter(|total| (1..=7200).contains(total))
         .ok_or("invalid Omega plan compute allowance")?;
-    let earlier: BTreeMap<_, _> = workers.iter().filter(|(_, w)| w.phase() < phase).collect();
-    let receipts = usage_files(Path::new(directory))?;
+    let earlier: BTreeMap<_, _> = workers
+        .iter()
+        .filter(|(_, w)| before.is_none_or(|phase| w.phase() < phase))
+        .collect();
+    let receipts = usage_files(directory)?;
     if !receipts.keys().eq(earlier.keys().copied()) {
         return Err("missing or unexpected Omega compute charges".into());
     }
     let phases: BTreeSet<_> = earlier.values().map(|worker| worker.phase()).collect();
     for prior in phases {
         // Every peer receives its share of the same pre-phase balance.
-        for (id, limit) in phase_shares(&workers, prior, balance)? {
+        for (id, limit) in phase_shares(workers, prior, balance)? {
             let usage: Usage = serde_json::from_slice(&fs::read(&receipts[id])?)?;
             if usage.batch != id
                 || usage.limit != limit
@@ -141,10 +142,41 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
                 .ok_or_else(|| format!("invalid Omega compute charge for {id}"))?;
         }
     }
+    Ok(balance)
+}
+
+pub(super) fn run(args: &[OsString]) -> Result<()> {
+    let [plan, batch, directory] = args else {
+        return Err("expected prepare-allowance PLAN BATCH USAGE_DIRECTORY".into());
+    };
+    let batch = batch.to_str().ok_or("invalid batch identifier")?;
+    let plan = Path::new(plan);
+    let (origin, current_attempt) = read_origin(plan)?;
+    let workers: Workers = serde_json::from_slice(&fs::read(plan.with_file_name("workers.json"))?)?;
+    let phase = workers.get(batch).ok_or("unknown Omega batch")?.phase();
+    let balance = replay(
+        &workers,
+        &origin,
+        current_attempt,
+        Path::new(directory),
+        Some(phase),
+    )?;
     let shares = phase_shares(&workers, phase, balance)?;
     println!(
         "{}",
         shares.get(batch).ok_or("missing Omega batch allowance")?
     );
+    Ok(())
+}
+
+pub(super) fn final_balance(args: &[OsString]) -> Result<()> {
+    let [plan, directory] = args else {
+        return Err("expected final-balance PLAN PARTS_DIRECTORY".into());
+    };
+    let plan = Path::new(plan);
+    let (origin, attempt) = read_origin(plan)?;
+    let workers: Workers = serde_json::from_slice(&fs::read(plan.with_file_name("workers.json"))?)?;
+    let balance = replay(&workers, &origin, attempt, Path::new(directory), None)?;
+    println!("{balance}");
     Ok(())
 }

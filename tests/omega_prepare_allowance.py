@@ -48,6 +48,25 @@ with tempfile.TemporaryDirectory() as temp:
     expect("X",1)
     charge("X",1,1)
     expect("Y",3)
+    def final_balance(expected):
+        result = subprocess.run(
+            [binary, "final-balance", plan, usage], env=env, capture_output=True
+        )
+        if expected is None:
+            assert result.returncode == 2 and not result.stdout, result
+        else:
+            assert result.returncode == 0 and result.stdout == f"{expected}\n".encode(), result
+
+    final_balance(None)  # The last worker has yet to submit its charge.
+    charge("Y", 3, 0)
+    final_balance(0)
+    charge("Y", 3, 2)
+    final_balance(2)
+    charge("Y", 3, 2, run=642)
+    final_balance(None)
+    charge("Y", 4, 2)
+    final_balance(None)
+    (usage / "Y" / "usage.json").unlink()
     for change in [dict(attempt=3), dict(attempt=0), dict(run=642), dict(sha="b"*40),
                    dict(plan="0"*64), dict(plan_attempt=2), dict(extra=True), dict(remaining=7)]:
         charge("B",6,2,**change)

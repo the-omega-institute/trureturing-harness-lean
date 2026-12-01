@@ -1,6 +1,7 @@
 mod allocation;
 mod charge;
 mod collection;
+mod environment;
 mod origin;
 mod policy;
 mod prepare;
@@ -194,7 +195,23 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
-    let (result, failure_code) = if args.next_if(|name| name == "seal").is_some() {
+    let (result, failure_code) = if args.next_if(|name| name == "worker-environment").is_some() {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan, assignment, seconds, targets] => (
+                environment::run(
+                    plan.as_ref(),
+                    assignment.as_ref(),
+                    seconds,
+                    targets.as_ref(),
+                ),
+                1,
+            ),
+            _ => (
+                Err("expected worker-environment PLAN ASSIGNMENT SECONDS TARGETS".into()),
+                2,
+            ),
+        }
+    } else if args.next_if(|name| name == "seal").is_some() {
         match args.collect::<Vec<_>>().as_slice() {
             [plan, batch, result] => (seal::run(plan.as_ref(), batch, result.as_ref()), 1),
             _ => (Err("expected seal PLAN BATCH RESULT".into()), 2),

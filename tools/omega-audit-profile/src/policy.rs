@@ -1,6 +1,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+#[path = "../../omega-release/src/bytes.rs"]
+mod bytes;
 
 // Each count comes from a separate import basis in the batch.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
@@ -139,4 +141,22 @@ pub fn admit_worker_receipt(
     current: u64,
 ) -> bool {
     matching && plan_attempt > 0 && plan_attempt <= producing && producing <= current
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (root@ == "D5".spec_bytes() || root@ == "Reg".spec_bytes() || root@ == "Trureturing".spec_bytes()),
+))]
+pub fn is_project_root(root: &[u8]) -> bool {
+    bytes::same(root, "D5".as_bytes())
+        || bytes::same(root, "Reg".as_bytes())
+        || bytes::same(root, "Trureturing".as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (audit || backend@ == "strict".spec_bytes() || backend@ == "reference".spec_bytes()),
+))]
+pub fn uses_omega_cache(audit: bool, backend: &[u8]) -> bool {
+    audit
+        || bytes::same(backend, "strict".as_bytes())
+        || bytes::same(backend, "reference".as_bytes())
 }

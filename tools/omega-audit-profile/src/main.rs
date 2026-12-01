@@ -1,5 +1,6 @@
 mod allocation;
 mod charge;
+mod collection;
 mod origin;
 mod policy;
 mod prepare;
@@ -197,6 +198,11 @@ fn main() -> ExitCode {
         match args.collect::<Vec<_>>().as_slice() {
             [plan, batch, result] => (seal::run(plan.as_ref(), batch, result.as_ref()), 1),
             _ => (Err("expected seal PLAN BATCH RESULT".into()), 2),
+        }
+    } else if args.next_if(|name| name == "verify-results").is_some() {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan, parts] => (collection::run(plan.as_ref(), parts.as_ref()), 1),
+            _ => (Err("expected verify-results PLAN PARTS".into()), 2),
         }
     } else {
         (run(args), 2)

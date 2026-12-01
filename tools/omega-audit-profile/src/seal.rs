@@ -10,8 +10,8 @@ use std::{
 };
 
 #[derive(Deserialize)]
-struct Assignment {
-    keys: BTreeSet<String>,
+pub(super) struct Assignment {
+    pub(super) keys: BTreeSet<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -43,7 +43,13 @@ pub(super) fn run(plan_path: &Path, batch: &OsStr, result_path: &Path) -> Result
     let worker = workers.get(batch).ok_or("unknown Omega batch")?;
     let assignment: Assignment = serde_json::from_str(worker.get())?;
     let result_bytes = fs::read(result_path)?;
-    let rows: BTreeMap<String, &RawValue> = serde_json::from_slice(&result_bytes)?;
+    check_rows(&plan, &assignment, &result_bytes)?;
+    let record = receipt(&origin, attempt, batch, &result_bytes);
+    crate::charge::write_receipt(&result_path.with_file_name("receipt.json"), &record)
+}
+
+pub(super) fn check_rows(plan: &Plan, assignment: &Assignment, result_bytes: &[u8]) -> Result<()> {
+    let rows: BTreeMap<String, &RawValue> = serde_json::from_slice(result_bytes)?;
     let mut remaining = assignment.keys.len();
     for (key, raw) in rows {
         let row: WorkerResult = serde_json::from_str(raw.get())?;
@@ -71,8 +77,16 @@ pub(super) fn run(plan_path: &Path, batch: &OsStr, result_path: &Path) -> Result
     if remaining != 0 {
         return Err("incomplete Omega worker results".into());
     }
-    let record = json!({"repository": origin.repository, "sha": origin.sha, "run": origin.run,
+    Ok(())
+}
+
+pub(super) fn receipt(
+    origin: &crate::origin::Origin,
+    attempt: u64,
+    batch: &str,
+    result_bytes: &[u8],
+) -> serde_json::Value {
+    json!({"repository": origin.repository, "sha": origin.sha, "run": origin.run,
         "plan": origin.plan, "plan_attempt": origin.attempt, "attempt": attempt, "batch": batch,
-        "result": format!("{:x}", Sha256::digest(&result_bytes))});
-    crate::charge::write_receipt(&result_path.with_file_name("receipt.json"), &record)
+        "result": format!("{:x}", Sha256::digest(result_bytes))})
 }

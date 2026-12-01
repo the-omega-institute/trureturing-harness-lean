@@ -312,3 +312,10 @@ pub fn compiler_evidence(
 pub fn compiler_discovery_budget(seconds: u64) -> bool {
     seconds > 0 && seconds <= 21600
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(admitted => ensures
+    admitted == (push && protected && branch && publish_ref),
+))]
+pub fn publish_audit(push: bool, protected: bool, branch: bool, publish_ref: bool) -> bool {
+    push && protected && branch && publish_ref
+}

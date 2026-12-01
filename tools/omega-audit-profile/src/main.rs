@@ -13,6 +13,7 @@ mod publication;
 mod restore;
 mod seal;
 mod trace_json;
+mod upload;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -203,6 +204,15 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     let (result, failure_code) = if args
+        .next_if(|name| name == "prepare-audit-upload")
+        .is_some()
+    {
+        if args.next().is_none() {
+            (upload::prepare(), 1)
+        } else {
+            (Err("expected prepare-audit-upload".into()), 2)
+        }
+    } else if args
         .next_if(|name| name == "write-compiler-version")
         .is_some()
     {

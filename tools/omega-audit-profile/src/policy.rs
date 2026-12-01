@@ -128,3 +128,15 @@ pub fn accept_worker_result(
         None
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (matching && 1 <= plan_attempt <= producing <= current),
+))]
+pub fn admit_worker_receipt(
+    matching: bool,
+    plan_attempt: u64,
+    producing: u64,
+    current: u64,
+) -> bool {
+    matching && plan_attempt > 0 && plan_attempt <= producing && producing <= current
+}

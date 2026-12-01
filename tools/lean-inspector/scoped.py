@@ -8,6 +8,7 @@ they are never a whole-report cache or an alternative compilation authority.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -132,6 +133,27 @@ def write_sidecars(report, inputs, origins):
         schema=PROVENANCE_SCHEMA, inputs=inputs, report_sha256=sha, module_origins=origins)))
 
 
+def checked_scope_rows(report, current):
+    verifier = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
+    with subprocess.Popen([verifier, '--verify-identities'], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as child:
+        try:
+            child.stdin.write(materials.canonical_json(native.scoped_identities(current)))
+            archive = public.member(report, '.materials.zip')
+            for row in public.validated_rows(report, archive, schema=SCHEMA):
+                identity = {key: row[key] for key in ('module', 'source_path', 'source_sha256', 'imports')}
+                child.stdin.write(materials.canonical_json(identity))
+                child.stdin.flush()
+                if child.stdout.readline() != b'accepted\n':
+                    raise ValueError('scoped source/import membership mismatch')
+                yield row
+            child.stdin.close()
+            if child.wait():
+                raise ValueError('incomplete scoped report membership')
+        finally:
+            child.kill()
+
+
 def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     """Validate completed scoped bytes against independently discovered roots."""
     report = Path(report)
@@ -149,32 +171,22 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     if public.member(report, '.input.attestation').read_text(encoding='ascii') != attestation:
         raise ValueError('invalid scoped input attestation')
     origins = provenance['module_origins']
-    wanted = {row['module']: row for row in scope['modules']}
-    materials.require_keys(origins, set(wanted), 'scoped production origins')
+    materials.require_keys(origins, {row['module'] for row in scope['modules']}, 'scoped production origins')
     obligations = {entry['modulePath']: entry for entry in current['utilities']}
-    seen = set()
     template_inputs = public.selection.Selection(repository)
-    for row in public.validated_rows(report, public.member(report, '.materials.zip'), schema=SCHEMA):
-        name = row['module']
-        source = wanted.get(name)
-        if (source is None or row['source_path'] != source['source_path']
-                or row['source_sha256'] != 'sha256:' + current['files'][source['source_path']]
-                or row['imports'] != source['imports']):
-            raise ValueError('scoped source/import membership mismatch')
-        public.check_origin(origins[name], row)
-        public.validate_template_sources([row], repository, inputs=template_inputs)
-        obligation = obligations.get(row['source_path'])
-        evidence = row.get('utility_refutation')
-        if obligation is None:
-            if evidence is not None:
-                raise ValueError('unexpected scoped utility evidence')
-        elif evidence is None or any(evidence.get(field) != obligation[raw] for raw, field in (
-                ('claimGid', 'claim_gid'), ('claimSourcePath', 'claim_source_path'),
-                ('claimSourceSha256', 'claim_source_sha256'), ('resultGid', 'result_gid'))):
-            raise ValueError('scoped utility evidence mismatch')
-        seen.add(name)
-    if seen != set(wanted):
-        raise ValueError('incomplete scoped report membership')
+    with closing(checked_scope_rows(report, current)) as rows:
+        for row in rows:
+            public.check_origin(origins[row['module']], row)
+            public.validate_template_sources([row], repository, inputs=template_inputs)
+            obligation = obligations.get(row['source_path'])
+            evidence = row.get('utility_refutation')
+            if obligation is None:
+                if evidence is not None:
+                    raise ValueError('unexpected scoped utility evidence')
+            elif evidence is None or any(evidence.get(field) != obligation[raw] for raw, field in (
+                    ('claimGid', 'claim_gid'), ('claimSourcePath', 'claim_source_path'),
+                    ('claimSourceSha256', 'claim_source_sha256'), ('resultGid', 'result_gid'))):
+                raise ValueError('scoped utility evidence mismatch')
 
 
 class Entry:

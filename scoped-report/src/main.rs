@@ -19,15 +19,49 @@ fn encode(row: &Identity) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(row)
 }
 
-fn assemble(request: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
-    let request: Vec<Identity> = serde_json::from_reader(BufReader::new(File::open(request)?))?;
+fn requested(request: &[Identity]) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
     if request
         .windows(2)
         .any(|pair| pair[0].module >= pair[1].module)
     {
         return Err("requested modules must be distinct and sorted".into());
     }
-    let expected = request.iter().map(encode).collect::<Result<Vec<_>, _>>()?;
+    Ok(request.iter().map(encode).collect::<Result<_, _>>()?)
+}
+
+fn verify_rows() -> Result<(), Box<dyn Error>> {
+    let mut lines = io::stdin().lock().lines();
+    let request: Vec<Identity> =
+        serde_json::from_str(&lines.next().ok_or("missing scoped request")??)?;
+    let expected = requested(&request)?;
+    let mut observed = Vec::with_capacity(expected.len());
+    let mut previous = None;
+    let mut output = io::stdout().lock();
+    for line in lines {
+        let identity: Identity = serde_json::from_str(&line?)?;
+        let position = request
+            .binary_search_by(|member| member.module.cmp(&identity.module))
+            .map_err(|_| "scoped source/import membership mismatch")?;
+        let bytes = encode(&identity)?;
+        if previous.is_some_and(|index| position <= index)
+            || !policy::same_bytes(&expected[position], &bytes)
+        {
+            return Err("scoped source/import membership mismatch".into());
+        }
+        previous = Some(position);
+        observed.push(bytes);
+        writeln!(output, "accepted")?;
+        output.flush()?;
+    }
+    if !policy::complete_scope(&expected, &observed) {
+        return Err("incomplete scoped report membership".into());
+    }
+    Ok(())
+}
+
+fn assemble(request: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
+    let request: Vec<Identity> = serde_json::from_reader(BufReader::new(File::open(request)?))?;
+    let expected = requested(&request)?;
     let mut observed = Vec::with_capacity(expected.len());
     let mut scratch =
         tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
@@ -60,6 +94,7 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [flag] if flag == "--preparation-targets" => preparation::print_targets(),
+        [flag] if flag == "--verify-identities" => verify_rows(),
         [request, output] => assemble(Path::new(request), Path::new(output)),
         _ => Err("usage: trureturing-scoped-report REQUEST OUTPUT < canonical-rows.jsonl".into()),
     };

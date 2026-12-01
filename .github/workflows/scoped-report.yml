@@ -32,6 +32,9 @@ jobs:
           cargo fmt --manifest-path scoped-report/Cargo.toml --check
           cargo test --manifest-path scoped-report/Cargo.toml --locked
           cargo build --release --locked --manifest-path scoped-report/Cargo.toml
+          install -d tools/lean-inspector/bin
+          install -m 755 scoped-report/target/release/trureturing-scoped-report tools/lean-inspector/bin/
+          python3 -m unittest discover -s tools/lean-inspector/tests -p test_streaming.py -k test_rejected_complete_bundle
           python3 scoped-report/tests/interface_inventory.py scoped-report/target/release/trureturing-interface-inventory
           python3 scoped-report/tests/reg_manifest.py scoped-report/target/release/trureturing-reg-manifest
       - name: Verify the production scope policy

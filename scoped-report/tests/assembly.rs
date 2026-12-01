@@ -50,6 +50,44 @@ fn only_the_requested_rows_can_replace_the_report() {
 }
 
 #[test]
+fn emission_accepts_only_matching_rows_and_requires_the_complete_sequence() {
+    let a = json!({"module":"A","source_path":"A.lean","source_sha256":"sha256:a","imports":[]});
+    let b = json!({"module":"B","source_path":"B.lean","source_sha256":"sha256:b","imports":["A"]});
+    let verify = |rows: &[serde_json::Value], accepted: usize, code: i32| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-scoped-report"))
+            .arg("--verify-identities")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{}", json!([a, b])).unwrap();
+        for row in rows {
+            writeln!(input, "{row}").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stdout, "accepted\n".repeat(accepted).as_bytes());
+    };
+    verify(&[a.clone(), b.clone()], 2, 0);
+    verify(&[], 0, 2);
+    verify(std::slice::from_ref(&b), 1, 2);
+    verify(&[a.clone(), a.clone()], 1, 2);
+    verify(&[b.clone(), a.clone()], 1, 2);
+    for (key, value) in [
+        ("module", json!("C")),
+        ("source_path", json!("C.lean")),
+        ("source_sha256", json!("sha256:other")),
+        ("imports", json!(["C"])),
+    ] {
+        let mut changed = b.clone();
+        changed[key] = value;
+        verify(&[a.clone(), changed], 1, 2);
+    }
+}
+
+#[test]
 fn preparation_selects_explicit_roots_external_utilities_and_runtime_modules() {
     let run = |scope: &serde_json::Value| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-scoped-report"))

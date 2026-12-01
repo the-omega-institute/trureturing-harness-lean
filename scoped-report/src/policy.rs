@@ -6,7 +6,7 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
-fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
+pub fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     ensures same == (left@ == right@),
 {
     if left.len() != right.len() { return false; }

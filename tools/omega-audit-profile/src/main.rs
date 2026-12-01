@@ -20,50 +20,46 @@ struct Dag {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Unit {
-    Audit {
-        module: String,
-        #[serde(default)]
-        basis_only: bool,
-        #[serde(default)]
-        basis: Vec<String>,
-        owners: Vec<String>,
-        #[serde(default)]
-        comparisons: Vec<String>,
-    },
+    Audit(Audit),
     #[serde(other)]
     Other,
+}
+
+#[derive(Deserialize)]
+struct Audit {
+    module: String,
+    backend: String,
+    #[serde(default)]
+    basis_only: bool,
+    #[serde(default)]
+    basis: Vec<String>,
+    owners: Vec<String>,
+    #[serde(default)]
+    comparisons: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct Profile {
     load: usize,
     audit_stage: u8,
+    tail_weight: usize,
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn profile(keys: &[String], units: &BTreeMap<String, Unit>) -> Result<Profile> {
+fn audit_load(audits: &[&Audit]) -> Result<(usize, u8)> {
     let mut imports: BTreeMap<(&str, &[String]), BTreeSet<&String>> = BTreeMap::new();
-    for key in keys {
-        let unit = units
-            .get(key)
-            .ok_or_else(|| format!("unknown unit {key}"))?;
-        if let Unit::Audit {
-            module,
-            basis_only,
-            basis,
-            owners,
-            comparisons,
-        } = unit
-        {
-            let basis = if *basis_only {
-                std::slice::from_ref(module)
-            } else {
-                basis.as_slice()
-            };
-            for backend in comparisons {
-                imports.entry((backend, basis)).or_default().extend(owners);
-            }
+    for audit in audits {
+        let basis = if audit.basis_only {
+            std::slice::from_ref(&audit.module)
+        } else {
+            audit.basis.as_slice()
+        };
+        for backend in &audit.comparisons {
+            imports
+                .entry((backend, basis))
+                .or_default()
+                .extend(&audit.owners);
         }
     }
 
@@ -71,6 +67,7 @@ fn profile(keys: &[String], units: &BTreeMap<String, Unit>) -> Result<Profile> {
     let mut largest = 0;
     let mut hosted = 0;
     let mut paired = 0;
+    let mut environments = Vec::new();
     for (&(backend, basis), owners) in &imports {
         let size = basis
             .len()
@@ -80,14 +77,73 @@ fn profile(keys: &[String], units: &BTreeMap<String, Unit>) -> Result<Profile> {
         largest = largest.max(size);
         if backend == "hosted" {
             hosted = hosted.max(size);
-            if let Some(strict) = imports.get(&("strict", basis)) {
-                paired = paired.max(owners.intersection(strict).count());
+            let shared = imports
+                .get(&("strict", basis))
+                .map_or(0, |strict| owners.intersection(strict).count());
+            paired = paired.max(shared);
+            environments.push((size, shared));
+        }
+    }
+
+    let mixed = environments
+        .iter()
+        .enumerate()
+        .any(|(host_slot, &(size, _))| {
+            environments
+                .iter()
+                .enumerate()
+                .any(|(pair_slot, &(_, shared))| {
+                    host_slot != pair_slot && policy::mixed_large(size, shared)
+                })
+        });
+    Ok((
+        total.checked_add(largest).ok_or("audit load too large")?,
+        policy::audit_stage(hosted, paired, mixed),
+    ))
+}
+
+fn profile(keys: &[String], units: &BTreeMap<String, Unit>) -> Result<Profile> {
+    let mut audits = Vec::new();
+    for key in keys {
+        match units
+            .get(key)
+            .ok_or_else(|| format!("unknown unit {key}"))?
+        {
+            Unit::Audit(audit) => audits.push(audit),
+            Unit::Other => (),
+        }
+    }
+    let (load, audit_stage) = audit_load(&audits)?;
+    let mut tail_weight = 0;
+    if audit_stage == 2 {
+        let mut workspaces: BTreeMap<(&str, bool), Vec<&Audit>> = BTreeMap::new();
+        for audit in audits {
+            let root = audit.module.split('.').next();
+            let reg = matches!(root, Some("Reg" | "LeanInformationAuditInterface"));
+            workspaces
+                .entry((&audit.backend, reg))
+                .or_default()
+                .push(audit);
+        }
+        if workspaces.len() >= 2 {
+            let mut weight = keys.len();
+            let mut heavy = 0;
+            for group in workspaces.values() {
+                let (workspace_load, stage) = audit_load(group)?;
+                weight = weight
+                    .checked_add(workspace_load)
+                    .ok_or("workspace load too large")?;
+                heavy += usize::from(stage > 0);
+            }
+            if heavy >= 2 {
+                tail_weight = weight;
             }
         }
     }
     Ok(Profile {
-        load: total.checked_add(largest).ok_or("audit load too large")?,
-        audit_stage: policy::audit_stage(hosted, paired),
+        load,
+        audit_stage,
+        tail_weight,
     })
 }
 

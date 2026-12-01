@@ -217,3 +217,26 @@ pub fn worker_stage(deferred: bool, audit_stage: u32) -> u32 {
         audit_stage
     }
 }
+
+/// Required Lake library facets for a local compiler trace (olean server, private, ir, signature).
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == ((!split || (server && private)) && (!has_ir || ir) && (!has_signature || signature)),
+))]
+pub fn traced_libraries(
+    split: bool,
+    server: bool,
+    private: bool,
+    has_ir: bool,
+    ir: bool,
+    has_signature: bool,
+    signature: bool,
+) -> bool {
+    (!split || (server && private)) && (!has_ir || ir) && (!has_signature || signature)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (core && trace_outputs && sidecars && !bitcode),
+))]
+pub fn packable_seed(core: bool, trace_outputs: bool, sidecars: bool, bitcode: bool) -> bool {
+    core && trace_outputs && sidecars && !bitcode
+}

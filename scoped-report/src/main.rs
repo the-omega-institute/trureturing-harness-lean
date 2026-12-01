@@ -1,4 +1,5 @@
 mod policy;
+mod preparation;
 
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -58,6 +59,7 @@ fn assemble(request: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
+        [flag] if flag == "--preparation-targets" => preparation::print_targets(),
         [request, output] => assemble(Path::new(request), Path::new(output)),
         _ => Err("usage: trureturing-scoped-report REQUEST OUTPUT < canonical-rows.jsonl".into()),
     };

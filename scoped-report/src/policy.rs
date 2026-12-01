@@ -23,6 +23,41 @@ fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     true
 }
 
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct PreparationMember {
+    pub requested: bool,
+    pub dependency: bool,
+    pub imported: bool,
+    pub runtime: bool,
+}
+
+impl PreparationMember {
+    pub open spec fn needed(self) -> bool {
+        self.requested || (self.dependency && !self.imported) || self.runtime
+    }
+}
+
+/// Mark exactly the required targets in the supplied module order.
+#[allow(dead_code)]
+pub fn preparation_mask(members: &[PreparationMember]) -> (out: Vec<bool>)
+    ensures
+        out.len() == members.len(),
+        forall|i: int| 0 <= i < members.len() ==> (#[trigger] out@[i]) == members@[i].needed(),
+{
+    let mut out: Vec<bool> = Vec::new();
+    while out.len() < members.len()
+        invariant
+            out.len() <= members.len(),
+            forall|k: int| 0 <= k < out.len() ==> (#[trigger] out@[k]) == members@[k].needed(),
+        decreases members.len() - out.len(),
+    {
+        let member = &members[out.len()];
+        out.push(member.requested || (member.dependency && !member.imported) || member.runtime);
+    }
+    out
+}
+
 /// Lake pins accepted by offline Reg admission are full lowercase Git SHA-1 identifiers.
 #[allow(dead_code)]
 pub fn exact_oid(revision: &[u8]) -> (valid: bool)

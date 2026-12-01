@@ -60,3 +60,22 @@ pub fn accept_share(
         Some(remaining - seconds)
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (matching_plan && matching_artifact && 1 <= plan_attempt <= current_attempt),
+))]
+pub fn admit_charge_origin(
+    matching_plan: bool,
+    matching_artifact: bool,
+    plan_attempt: u64,
+    current_attempt: u64,
+) -> bool {
+    matching_plan && matching_artifact && plan_attempt > 0 && plan_attempt <= current_attempt
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (0 < limit <= 7200 && remaining <= limit),
+))]
+pub fn admit_usage_balance(remaining: u32, limit: u32) -> bool {
+    limit > 0 && limit <= 7200 && remaining <= limit
+}

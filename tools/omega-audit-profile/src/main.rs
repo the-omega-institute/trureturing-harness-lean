@@ -1,4 +1,5 @@
 mod allocation;
+mod charge;
 mod policy;
 
 use serde::{Deserialize, Serialize};
@@ -154,6 +155,9 @@ fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<P
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let first = args.next().ok_or("expected a plan path")?;
+    if first == "charge" {
+        return charge::run(&args.collect::<Vec<_>>());
+    }
     if first == "allocate" {
         let path = args.next().ok_or("expected a plan path")?;
         let seconds = args.next().ok_or("expected the remaining allowance")?;

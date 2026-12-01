@@ -250,7 +250,7 @@ fn write_batch(directory: &Path, index: BTreeMap<String, Member>, identity: Valu
     Ok(())
 }
 
-fn identity(origin: &Origin, attempt: u64, batch: &str) -> Value {
+pub(super) fn identity(origin: &Origin, attempt: u64, batch: &str) -> Value {
     let os = match env::consts::OS {
         "macos" => "darwin",
         name => name,
@@ -265,11 +265,7 @@ fn identity(origin: &Origin, attempt: u64, batch: &str) -> Value {
 }
 
 pub(super) fn run(plan: &Path, directory: &Path) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Assignment {
-        keys: Vec<String>,
-    }
-    let (origin, attempt, plan, batches) = products::load::<Assignment>(plan)?;
+    let (origin, attempt, plan, batches) = products::load::<products::Assignment>(plan)?;
     for (batch, row) in batches {
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if !batch
@@ -278,18 +274,7 @@ pub(super) fn run(plan: &Path, directory: &Path) -> Result<()> {
         {
             return Err("invalid Omega batch identifier".into());
         }
-        let mut selected = BTreeSet::new();
-        for key in row.keys {
-            let raw = plan
-                .compiler_dag
-                .units
-                .get(&key)
-                .ok_or_else(|| format!("unknown assigned unit {key}"))?;
-            let unit: Value = serde_json::from_str(raw.get())?;
-            if products::needs_product(&unit)? {
-                selected.insert(unit["module"].as_str().ok_or("missing module")?.to_owned());
-            }
-        }
+        let selected = products::assigned_modules(&plan, row)?;
         let mut index = BTreeMap::new();
         for name in selected {
             match member(Path::new(BUILD), &name) {

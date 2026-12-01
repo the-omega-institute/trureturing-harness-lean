@@ -240,3 +240,17 @@ pub fn traced_libraries(
 pub fn packable_seed(core: bool, trace_outputs: bool, sidecars: bool, bitcode: bool) -> bool {
     core && trace_outputs && sidecars && !bitcode
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (0 < plan && plan <= producer && producer <= current),
+))]
+pub fn belongs_to_attempt(plan: u64, producer: u64, current: u64) -> bool {
+    plan > 0 && plan <= producer && producer <= current
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (same_build && !plugin && !bitcode),
+))]
+pub fn restores_local_seed(same_build: bool, plugin: bool, bitcode: bool) -> bool {
+    same_build && !plugin && !bitcode
+}

@@ -45,13 +45,22 @@ fn prepare(
     matched: bool,
     fetch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let artifacts = packages.join("mathlib/.lake/build/lib/lean/Mathlib");
-    if policy::prepare_external(audit, matched, artifacts.is_dir()) {
+    let library = packages.join("mathlib/.lake/build/lib/lean");
+    let entry = library.join("Mathlib.olean");
+    let present = || {
+        library.join("Mathlib").is_dir()
+            && entry
+                .metadata()
+                .is_ok_and(|file| file.is_file() && file.len() > 0)
+    };
+    if policy::prepare_external(audit, matched, present()) {
         fetch()?;
-        if !artifacts.is_dir() {
-            return Err(
-                format!("Mathlib cache did not materialize {}", artifacts.display()).into(),
-            );
+        if !present() {
+            return Err(format!(
+                "Mathlib cache did not materialize the module tree and {}",
+                entry.display()
+            )
+            .into());
         }
         println!("OMEGAMATH_AUDIT_DEPENDENCIES restored");
     }
@@ -104,8 +113,22 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("did not materialize"));
+        fs::create_dir_all(&artifacts).unwrap();
+        let module = artifacts.with_extension("olean");
+        for empty_root_file in [false, true] {
+            if empty_root_file {
+                fs::write(&module, b"").unwrap();
+            }
+            let mut fetched = false;
+            let partial = prepare(&packages, audit, true, || {
+                fetched = true;
+                Ok(())
+            });
+            assert!(fetched);
+            assert!(partial.unwrap_err().to_string().contains("Mathlib.olean"));
+        }
         prepare(&packages, audit, true, || {
-            fs::create_dir_all(&artifacts)?;
+            fs::write(&module, b"compiled module fixture")?;
             Ok(())
         })
         .unwrap();

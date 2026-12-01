@@ -1,6 +1,7 @@
 mod policy;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs, io,
@@ -14,7 +15,7 @@ struct Plan {
 
 #[derive(Deserialize)]
 struct Dag {
-    units: BTreeMap<String, Unit>,
+    units: BTreeMap<String, Box<RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -33,7 +34,7 @@ struct Audit {
     basis_only: bool,
     #[serde(default)]
     basis: Vec<String>,
-    owners: Vec<String>,
+    owners: Option<Vec<String>>,
     #[serde(default)]
     comparisons: Vec<String>,
 }
@@ -47,7 +48,7 @@ struct Profile {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn audit_load(audits: &[&Audit]) -> Result<(usize, u8)> {
+fn audit_load<'a>(audits: impl IntoIterator<Item = &'a Audit>) -> Result<(usize, u8)> {
     let mut imports: BTreeMap<(&str, &[String]), BTreeSet<&String>> = BTreeMap::new();
     for audit in audits {
         let basis = if audit.basis_only {
@@ -56,10 +57,12 @@ fn audit_load(audits: &[&Audit]) -> Result<(usize, u8)> {
             audit.basis.as_slice()
         };
         for backend in &audit.comparisons {
-            imports
-                .entry((backend, basis))
-                .or_default()
-                .extend(&audit.owners);
+            imports.entry((backend, basis)).or_default().extend(
+                audit
+                    .owners
+                    .as_ref()
+                    .ok_or("missing owners for audit comparison")?,
+            );
         }
     }
 
@@ -102,13 +105,13 @@ fn audit_load(audits: &[&Audit]) -> Result<(usize, u8)> {
     ))
 }
 
-fn profile(keys: &[String], units: &BTreeMap<String, Unit>) -> Result<Profile> {
+fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<Profile> {
     let mut audits = Vec::new();
     for key in keys {
-        match units
+        let row = units
             .get(key)
-            .ok_or_else(|| format!("unknown unit {key}"))?
-        {
+            .ok_or_else(|| format!("unknown unit {key}"))?;
+        match serde_json::from_str(row.get())? {
             Unit::Audit(audit) => audits.push(audit),
             Unit::Other => (),
         }
@@ -117,7 +120,7 @@ fn profile(keys: &[String], units: &BTreeMap<String, Unit>) -> Result<Profile> {
     let mut tail_weight = 0;
     if audit_stage == 2 {
         let mut workspaces: BTreeMap<(&str, bool), Vec<&Audit>> = BTreeMap::new();
-        for audit in audits {
+        for audit in &audits {
             let root = audit.module.split('.').next();
             let reg = matches!(root, Some("Reg" | "LeanInformationAuditInterface"));
             workspaces
@@ -129,7 +132,7 @@ fn profile(keys: &[String], units: &BTreeMap<String, Unit>) -> Result<Profile> {
             let mut weight = keys.len();
             let mut heavy = 0;
             for group in workspaces.values() {
-                let (workspace_load, stage) = audit_load(group)?;
+                let (workspace_load, stage) = audit_load(group.iter().copied())?;
                 weight = weight
                     .checked_add(workspace_load)
                     .ok_or("workspace load too large")?;

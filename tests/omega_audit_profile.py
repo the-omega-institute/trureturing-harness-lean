@@ -26,6 +26,8 @@ with tempfile.TemporaryDirectory() as folder:
         "p15": audit("P15", [f"P{i}" for i in range(15)], backends=["strict","hosted"]),
         "p16": audit("P16", [f"P{i}" for i in range(16)], backends=["strict","hosted"]),
         "compile": {"kind": "compile"},
+        "empty": {"kind":"audit", "module":"D5.Link", "backend":"product"},
+        "incomplete": {"kind":"audit", "module":"D5.Bad", "backend":"product", "comparisons":["hosted"]},
         "hosted": audit("Hosted", hosted + hosted, basis=basis),
         "paired": audit("Paired", paired, backends=["strict", "hosted"]),
         "base": audit("Core", [], basis_only=True),
@@ -49,5 +51,9 @@ with tempfile.TemporaryDirectory() as folder:
     rows = json.loads(cases.stdout)
     assert [row["audit_stage"] for row in rows] == [2,1,1,2], rows
     assert [row["tail_weight"] for row in rows] == [392,0,0,0], rows
+    empty = run([["compile", "empty"]])
+    assert empty.returncode == 0 and json.loads(empty.stdout) == [{"load":0, "audit_stage":0, "tail_weight":0}], empty
+    missing_owners = run([["incomplete"]])
+    assert missing_owners.returncode == 2 and not missing_owners.stdout and "missing owners" in missing_owners.stderr, missing_owners
     rejected = run([["base"], ["missing"]])
     assert rejected.returncode == 2 and not rejected.stdout and "unknown unit missing" in rejected.stderr, rejected

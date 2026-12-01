@@ -48,15 +48,19 @@ pub(super) fn run(plan_path: &Path, batch: &OsStr, result_path: &Path) -> Result
     crate::charge::write_receipt(&result_path.with_file_name("receipt.json"), &record)
 }
 
-pub(super) fn check_rows(plan: &Plan, assignment: &Assignment, result_bytes: &[u8]) -> Result<()> {
+pub(super) fn check_rows<'a>(
+    plan: &Plan,
+    assignment: &Assignment,
+    result_bytes: &'a [u8],
+) -> Result<BTreeMap<String, &'a RawValue>> {
     let rows: BTreeMap<String, &RawValue> = serde_json::from_slice(result_bytes)?;
     let mut remaining = assignment.keys.len();
-    for (key, raw) in rows {
+    for (key, raw) in &rows {
         let row: WorkerResult = serde_json::from_str(raw.get())?;
         let planned = plan
             .compiler_dag
             .units
-            .get(&key)
+            .get(key)
             .ok_or("unknown compiler unit")?;
         let unit: UnitIdentity = serde_json::from_str(planned.get())?;
         // The JSON decoder has already checked number grammar. Preserve arbitrarily large integer byte counts.
@@ -65,7 +69,7 @@ pub(super) fn check_rows(plan: &Plan, assignment: &Assignment, result_bytes: &[u
             matches!(bytes.first(), Some(b'1'..=b'9')) && bytes.iter().all(u8::is_ascii_digit);
         remaining = policy::accept_worker_result(
             remaining,
-            assignment.keys.contains(&key),
+            assignment.keys.contains(key),
             row.unit == unit,
             positive_bytes,
             row.sha256.len(),
@@ -77,7 +81,7 @@ pub(super) fn check_rows(plan: &Plan, assignment: &Assignment, result_bytes: &[u
     if remaining != 0 {
         return Err("incomplete Omega worker results".into());
     }
-    Ok(())
+    Ok(rows)
 }
 
 pub(super) fn receipt(

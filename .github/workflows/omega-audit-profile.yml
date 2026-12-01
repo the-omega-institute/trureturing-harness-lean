@@ -46,6 +46,7 @@ jobs:
           mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_prepare_allowance.py" "$bin"
           python3 tests/omega_worker_seal.py "$bin"
           python3 tests/omega_worker_environment.py "$bin"
+          python3 tests/omega_product_split.py "$bin"
           mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_verify_results.py" "$bin"
           cp "$bin" "$RUNNER_TEMP/trureturing-omega-audit-profile-$PLATFORM"
       - name: Prove the production stage decision

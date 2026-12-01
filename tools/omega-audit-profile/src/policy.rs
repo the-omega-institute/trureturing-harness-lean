@@ -183,3 +183,26 @@ pub fn compiler_cache_version(prefix: &[u8], revision: &[u8]) -> bool {
     }
     true
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (kind@ == "compile".spec_bytes() && backend@ == "product".spec_bytes()
+        && facet@ == "olean".spec_bytes()
+        && (root@ == "D5".spec_bytes() || root@ == "Reg".spec_bytes())),
+))]
+pub fn local_compiler_product(kind: &[u8], backend: &[u8], facet: &[u8], root: &[u8]) -> bool {
+    bytes::same(kind, "compile".as_bytes())
+        && bytes::same(backend, "product".as_bytes())
+        && bytes::same(facet, "olean".as_bytes())
+        && (bytes::same(root, "D5".as_bytes()) || bytes::same(root, "Reg".as_bytes()))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (if wave == 0 { Some(deferred) } else { None }),
+))]
+pub fn first_wave_tail(wave: u64, deferred: bool) -> Option<bool> {
+    if wave == 0 {
+        Some(deferred)
+    } else {
+        None
+    }
+}

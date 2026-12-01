@@ -2,7 +2,7 @@ use crate::{policy, Result};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{env, ffi::OsString, fs, io::Write, path::Path, process::Command};
+use std::{env, ffi::OsString, fmt::Write as _, fs, io::Write, path::Path, process::Command};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,8 +72,17 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut staged, &record)?;
-    staged.write_all(b"\n")?;
+    // Existing receipts escape non-printable ASCII and Unicode as UTF-16 code units.
+    let mut encoded = String::new();
+    for unit in serde_json::to_string(&record)?.encode_utf16() {
+        if unit < 0x7f {
+            encoded.push(char::from(unit as u8));
+        } else {
+            write!(encoded, "\\u{unit:04x}")?;
+        }
+    }
+    encoded.push('\n');
+    staged.write_all(encoded.as_bytes())?;
     staged.persist(destination)?;
     Ok(())
 }

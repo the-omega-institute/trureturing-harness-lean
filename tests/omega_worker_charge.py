@@ -24,8 +24,8 @@ with tempfile.TemporaryDirectory() as name:
     env = os.environ | dict(GITHUB_REPOSITORY=origin["repository"], GITHUB_SHA=origin["sha"],
                             GITHUB_RUN_ID="641", GITHUB_RUN_ATTEMPT="2",
                             OMEGA_PLAN_ARTIFACT="omega-consumer-plan-1")
-    def invoke(settings, good):
-        result = subprocess.run([binary, "charge", plan, "0-1", timer, limit, destination],
+    def invoke(settings, good, batch="0-1"):
+        result = subprocess.run([binary, "charge", plan, batch, timer, limit, destination],
                                 env=settings, capture_output=True)
         assert result.returncode == (0 if good else 2), result.stderr.decode()
         assert not result.stdout
@@ -33,6 +33,11 @@ with tempfile.TemporaryDirectory() as name:
     for current in (1, 2):
         invoke(env | {"GITHUB_RUN_ATTEMPT": str(current)}, True)
         receipt = dict(origin, attempt=current, plan_attempt=1, batch="0-1", limit=6, remaining=6)
+        assert destination.read_bytes() == (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+    for batch in ["audité-🕐", "job-\x7f", 'job-"\\']:
+        invoke(env, True, batch)
+        receipt = dict(origin, attempt=2, plan_attempt=1, batch=batch, limit=6, remaining=6)
         assert destination.read_bytes() == (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
     original = destination.read_bytes()

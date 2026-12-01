@@ -47,3 +47,9 @@ pub fn valid_digest(digest: &[u8]) -> bool {
     }
     true
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(required => ensures
+    required == (audit && (!matched || !artifacts))))]
+pub fn prepare_external(audit: bool, matched: bool, artifacts: bool) -> bool {
+    audit && (!matched || !artifacts)
+}

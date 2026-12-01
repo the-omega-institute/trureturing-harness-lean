@@ -1,3 +1,4 @@
+mod assignment;
 mod policy;
 
 use serde::Deserialize;
@@ -137,7 +138,7 @@ fn fetch(
         .stdout(Stdio::null()))
 }
 
-fn verify(root: &Path, install_only: bool) -> Result<()> {
+fn verify(root: &Path, install_only: bool) -> Result<PathBuf> {
     let primary: Manifest = json(&root.join("lake-manifest.json"))?;
     let reg: Manifest = json(&root.join("Reg/lake-manifest.json"))?;
     let mut published: Value = json(&root.join("Meta/omegamath-release.json"))?;
@@ -189,14 +190,13 @@ fn verify(root: &Path, install_only: bool) -> Result<()> {
         return Err("OmegaMath release receipt differs from the toolchain or repository".into());
     }
     run(Command::new("lake").args(["env", "true"]).current_dir(root))?;
-    let package = root
-        .join(
-            primary
-                .packages_dir
-                .as_deref()
-                .ok_or("missing packagesDir in root Lake manifest")?,
-        )
-        .join("omegamath");
+    let packages = root.join(
+        primary
+            .packages_dir
+            .as_deref()
+            .ok_or("missing packagesDir in root Lake manifest")?,
+    );
+    let package = packages.join("omegamath");
     let head = output(
         Command::new("git")
             .args(["rev-parse", "HEAD"])
@@ -278,7 +278,7 @@ fn verify(root: &Path, install_only: bool) -> Result<()> {
             .current_dir(root)
             .args(["--no-cache", "build", planner]))?;
     }
-    Ok(())
+    Ok(packages)
 }
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -288,12 +288,15 @@ fn main() {
             Ok(())
         }
         [flag] if flag == "--help" || flag == "-h" => {
-            println!("usage: trureturing-omega-release [--install-only]");
+            println!("usage: trureturing-omega-release [--install-only | --install-for-assignment PLAN ASSIGNMENT MATCHED_SEED]");
             Ok(())
         }
-        [] => verify(Path::new("."), false),
-        [flag] if flag == "--install-only" => verify(Path::new("."), true),
-        _ => Err("usage: trureturing-omega-release [--install-only]".into()),
+        [] => verify(Path::new("."), false).map(drop),
+        [flag] if flag == "--install-only" => verify(Path::new("."), true).map(drop),
+        [flag, plan, units, seed] if flag == "--install-for-assignment" => assignment::install(
+            Path::new("."), Path::new(plan), Path::new(units), !seed.is_empty(),
+        ),
+        _ => Err("usage: trureturing-omega-release [--install-only | --install-for-assignment PLAN ASSIGNMENT MATCHED_SEED]".into()),
     };
     if let Err(error) = outcome {
         eprintln!("OMEGAMATH_RELEASE_ERROR {error}");

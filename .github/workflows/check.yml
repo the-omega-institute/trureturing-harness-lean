@@ -34,6 +34,7 @@ jobs:
           mise install http:verus
           mise exec http:verus -- verus --crate-type=lib --no-cheating --no-external-by-default \
             tools/omega-release/src/policy.rs -o "$RUNNER_TEMP/omega-policy.rlib"
+          cargo +1.95.0 test --locked --manifest-path tools/omega-release/Cargo.toml --target-dir "$RUNNER_TEMP/omega-target"
           cargo +1.95.0 build --release --locked --manifest-path tools/omega-release/Cargo.toml --target-dir "$RUNNER_TEMP/omega-target"
           mkdir "$RUNNER_TEMP/omega-distribution"
           gh release download v0.1.9-alpha.3 --repo chrono-harness/chrono-harness-distribution \

@@ -2,7 +2,7 @@ use crate::{origin, policy, Plan, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::Path,
@@ -15,6 +15,27 @@ struct Batch {
     #[serde(default)]
     deferred: bool,
     keys: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Assignment {
+    keys: Vec<String>,
+}
+
+pub(super) fn assigned_modules(plan: &Plan, row: Assignment) -> Result<BTreeSet<String>> {
+    let mut selected = BTreeSet::new();
+    for key in row.keys {
+        let raw = plan
+            .compiler_dag
+            .units
+            .get(&key)
+            .ok_or_else(|| format!("unknown assigned unit {key}"))?;
+        let unit: Value = serde_json::from_str(raw.get())?;
+        if needs_product(&unit)? {
+            selected.insert(unit["module"].as_str().ok_or("missing module")?.to_owned());
+        }
+    }
+    Ok(selected)
 }
 
 fn module_part(part: &str) -> bool {

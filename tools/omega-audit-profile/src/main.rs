@@ -8,7 +8,9 @@ mod pack;
 mod policy;
 mod prepare;
 mod products;
+mod restore;
 mod seal;
+mod trace_json;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -202,6 +204,23 @@ fn main() -> ExitCode {
         match args.collect::<Vec<_>>().as_slice() {
             [marker] => (environment::compiler_version(marker.as_ref()), 1),
             _ => (Err("expected compiler-version MARKER".into()), 2),
+        }
+    } else if args
+        .next_if(|name| name == "restore-current-products")
+        .is_some()
+    {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan, directory, batch, prefix] => match (batch.to_str(), prefix.to_str()) {
+                (Some(batch), Some(prefix)) => (
+                    restore::run(plan.as_ref(), directory.as_ref(), batch, prefix),
+                    1,
+                ),
+                _ => (Err("invalid Omega batch or product prefix".into()), 1),
+            },
+            _ => (
+                Err("expected restore-current-products PLAN DIRECTORY BATCH PREFIX".into()),
+                2,
+            ),
         }
     } else if args
         .next_if(|name| name == "pack-current-products")

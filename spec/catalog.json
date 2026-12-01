@@ -16,6 +16,19 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-template/issues/65"
       ]
+    },
+    {
+      "id": "trureturing-harness-lean/shard-inventory",
+      "title": "按原始分片索引确认缓存资产",
+      "behavior": "调用方按 release 提供观测到的资产记录。适配器按发行和物理资产的名字、长度与摘要取得 Chrono 的匹配结果，返回相符逻辑分片的完整原行。",
+      "acceptance": [
+        "同一物理资产的别名保留各自元数据。跨发行的同名资产、大小或摘要冲突、缺失资产和比较命令失败分别验收。"
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/19",
+        "https://github.com/chrono-harness/chrono-harness-host-release/pull/156"
+      ]
     }
   ],
   "deliveries": []

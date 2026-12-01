@@ -93,3 +93,38 @@ pub fn deduct_usage(balance: u32, limit: u32, unused: u32) -> Option<u32> {
     }
     balance.checked_sub(limit - unused)
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (48 <= byte <= 57 || 97 <= byte <= 102),
+))]
+pub fn lowercase_hex_digit(byte: u8) -> bool {
+    (48 <= byte && byte <= 57) || (97 <= byte && byte <= 102)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() == (remaining > 0 && assigned && planned && positive_bytes
+        && digest_length == 64 && lowercase_hex && version_length > 0),
+    match result { Some(left) => left as int + 1 == remaining, None => true },
+))]
+pub fn accept_worker_result(
+    remaining: usize,
+    assigned: bool,
+    planned: bool,
+    positive_bytes: bool,
+    digest_length: usize,
+    lowercase_hex: bool,
+    version_length: usize,
+) -> Option<usize> {
+    if remaining > 0
+        && assigned
+        && planned
+        && positive_bytes
+        && digest_length == 64
+        && lowercase_hex
+        && version_length > 0
+    {
+        Some(remaining - 1)
+    } else {
+        None
+    }
+}

@@ -14,9 +14,13 @@ pub(super) struct Origin {
 }
 
 pub(super) fn read_origin(plan: &Path) -> Result<(Origin, u64)> {
+    read_origin_for_bytes(plan, &fs::read(plan)?)
+}
+
+pub(super) fn read_origin_for_bytes(plan: &Path, bytes: &[u8]) -> Result<(Origin, u64)> {
     let origin_file = plan.with_file_name("origin.json");
     let origin: Origin = serde_json::from_slice(&fs::read(origin_file)?)?;
-    let digest = format!("{:x}", Sha256::digest(fs::read(plan)?));
+    let digest = format!("{:x}", Sha256::digest(bytes));
     let run = env::var("GITHUB_RUN_ID")?.parse::<u64>()?;
     let attempt = env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?;
     let artifact = format!("omega-consumer-plan-{}", origin.attempt);

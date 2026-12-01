@@ -3,6 +3,7 @@ mod charge;
 mod origin;
 mod policy;
 mod prepare;
+mod seal;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -154,8 +155,7 @@ fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<P
     })
 }
 
-fn run() -> Result<()> {
-    let mut args = env::args_os().skip(1);
+fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let first = args.next().ok_or("expected a plan path")?;
     if first == "prepare-allowance" {
         return prepare::run(&args.collect::<Vec<_>>());
@@ -192,11 +192,20 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let mut args = env::args_os().skip(1).peekable();
+    let (result, failure_code) = if args.next_if(|name| name == "seal").is_some() {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan, batch, result] => (seal::run(plan.as_ref(), batch, result.as_ref()), 1),
+            _ => (Err("expected seal PLAN BATCH RESULT".into()), 2),
+        }
+    } else {
+        (run(args), 2)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("Omega audit profile: {err}");
-            ExitCode::from(2)
+            ExitCode::from(failure_code)
         }
     }
 }

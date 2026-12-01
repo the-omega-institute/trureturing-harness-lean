@@ -18,9 +18,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          cache: false
+          install: false
       - name: Build and exercise the native CLI
         env:
           PLATFORM: ${{ matrix.platform }}
+          MISE_ACTIVATE_AGGRESSIVE: "1"
           CARGO_TARGET_DIR: ${{ runner.temp }}/audit-target
         run: |
           set -euo pipefail
@@ -29,14 +35,9 @@ jobs:
           cargo +1.95.0 fmt --manifest-path "$manifest" --check
           cargo +1.95.0 build --release --locked --manifest-path "$manifest"
           bin="$CARGO_TARGET_DIR/release/trureturing-omega-audit-profile"
-          python3 tests/omega_audit_profile.py "$bin"
+          mise trust tools/omega-audit-profile/mise.toml
+          mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_audit_profile.py" "$bin"
           cp "$bin" "$RUNNER_TEMP/trureturing-omega-audit-profile-$PLATFORM"
-      - if: matrix.platform == 'linux-x86_64'
-        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
-        with:
-          version: 2026.11.12
-          cache: false
-          install: false
       - name: Prove the production stage decision
         if: matrix.platform == 'linux-x86_64'
         run: |

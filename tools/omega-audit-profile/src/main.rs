@@ -1,3 +1,4 @@
+mod allocation;
 mod policy;
 
 use serde::{Deserialize, Serialize};
@@ -152,11 +153,23 @@ fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<P
 
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let path = args.next().ok_or("expected the frozen plan path")?;
+    let first = args.next().ok_or("expected a plan path")?;
+    if first == "allocate" {
+        let path = args.next().ok_or("expected a plan path")?;
+        let seconds = args.next().ok_or("expected the remaining allowance")?;
+        if args.next().is_some() {
+            return Err("expected allocate PLAN REMAINING".into());
+        }
+        let plan: Plan = serde_json::from_slice(&fs::read(path)?)?;
+        return allocation::run(
+            plan.compiler_dag,
+            seconds.to_str().ok_or("invalid allowance")?,
+        );
+    }
     if args.next().is_some() {
         return Err("expected one plan path and an array of batches on stdin".into());
     }
-    let plan: Plan = serde_json::from_slice(&fs::read(path)?)?;
+    let plan: Plan = serde_json::from_slice(&fs::read(first)?)?;
     let batches: Vec<Vec<String>> = serde_json::from_reader(io::stdin().lock())?;
     let profiles = batches
         .iter()

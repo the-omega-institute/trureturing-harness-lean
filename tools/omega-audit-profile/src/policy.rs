@@ -24,3 +24,12 @@ pub fn audit_stage(hosted: usize, paired: usize, mixed: bool) -> u8 {
         0
     }
 }
+
+// Positive finite binary64 encodings have the same unsigned ordering as their values.
+// 0x40bc200000000000 is 7,200 seconds.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (0 < bits && bits <= 0x40bc200000000000u64),
+))]
+pub fn admitted_allowance(bits: u64) -> bool {
+    bits > 0 && bits <= 0x40bc200000000000u64
+}

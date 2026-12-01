@@ -57,3 +57,24 @@ with tempfile.TemporaryDirectory() as folder:
     assert missing_owners.returncode == 2 and not missing_owners.stdout and "missing owners" in missing_owners.stderr, missing_owners
     rejected = run([["base"], ["missing"]])
     assert rejected.returncode == 2 and not rejected.stdout and "unknown unit missing" in rejected.stderr, rejected
+
+    def allocate(waves, remaining):
+        return subprocess.run([exe, "allocate", plan, str(remaining)], input=json.dumps(waves),
+                              text=True, capture_output=True)
+
+    # The pinned allocator computes costs; the adapter retains the Omega identity and key order.
+    waves = [[["compile"]], [], [["hosted"], ["paired"]]]
+    scheduled = allocate(waves, 601.5)
+    assert scheduled.returncode == 0, scheduled.stderr
+    assignments = json.loads(scheduled.stdout)
+    assert list(assignments) == ["0-0", "2-0", "2-1"], assignments
+    assert assignments == {
+        "0-0": {"wave": 0, "keys": ["compile"], "seconds": 3},
+        "2-0": {"wave": 2, "keys": ["hosted"], "seconds": 439, "audit_stage": 1},
+        "2-1": {"wave": 2, "keys": ["paired"], "seconds": 159},
+    }, assignments
+    empty = allocate([[], [], []], 0.5)
+    assert empty.returncode == 0 and json.loads(empty.stdout) == {}, empty
+    for rejected in (allocate(waves, 0.5), allocate(waves, 7201), allocate([], -0.0),
+                     allocate([], "NaN"), allocate([[], [], [["missing"]]], 600)):
+        assert rejected.returncode == 2 and not rejected.stdout, rejected

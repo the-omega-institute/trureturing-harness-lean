@@ -33,3 +33,30 @@ pub fn audit_stage(hosted: usize, paired: usize, mixed: bool) -> u8 {
 pub fn admitted_allowance(bits: u64) -> bool {
     bits > 0 && bits <= 0x40bc200000000000u64
 }
+
+// Each accepted share is taken from the unassigned part of the same plan allowance.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() == (0 < seconds <= remaining && stage <= 2
+        && (stage == 0 || audit_wave) && (!deferred || (!has_deferred && stage == 0))),
+    match result { Some(left) => left as int + seconds as int == remaining && left < remaining,
+                   None => true },
+))]
+pub fn accept_share(
+    remaining: u32,
+    seconds: u32,
+    stage: u8,
+    deferred: bool,
+    has_deferred: bool,
+    audit_wave: bool,
+) -> Option<u32> {
+    if seconds == 0
+        || seconds > remaining
+        || stage > 2
+        || (stage != 0 && !audit_wave)
+        || (deferred && (has_deferred || stage != 0))
+    {
+        None
+    } else {
+        Some(remaining - seconds)
+    }
+}

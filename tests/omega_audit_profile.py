@@ -1,5 +1,6 @@
 """Exercise the native plan-to-profile entry and its refusal behavior."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -78,3 +79,25 @@ with tempfile.TemporaryDirectory() as folder:
     for rejected in (allocate(waves, 0.5), allocate(waves, 7201), allocate([], -0.0),
                      allocate([], "NaN"), allocate([[], [], [["missing"]]], 600)):
         assert rejected.returncode == 2 and not rejected.stdout, rejected
+
+    # The allocator's stdout is a process boundary. Reject a complete, invalid reply
+    # before emitting any of the plan, even when the allocator itself exits successfully.
+    bad_scheduler = Path(folder) / "chrono-ci"
+    bad_scheduler.write_text("#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$ALLOCATOR_REPLY\"\n")
+    bad_scheduler.chmod(0o755)
+    one = '{"seconds":1,"stage":0,"deferred":false}'
+    tail = '{"seconds":1,"stage":0,"deferred":true}'
+    malformed = [
+        '{"0-0":%s,"0-0":%s,"0-1":%s}' % (one, one, one),
+        '{"0-0":%s}' % one,
+        '{"0-0":%s,"0-1":%s,"other":%s}' % (one, one, one),
+        '{"0-0":%s,"0-1":%s}' % (tail, tail),
+        '{"0-0":%s,"0-1":%s}' % (one, one.replace('"seconds":1','"seconds":0')),
+        '{"0-0":%s,"0-1":%s}' % (one, one.replace('"seconds":1','"seconds":3')),
+        '{"0-0":%s,"0-1":%s}' % (one, one.replace('"stage":0','"stage":1')),
+    ]
+    for reply, budget in [(value, 2) for value in malformed] + [('{"0-0":%s,"0-1":%s}' % (one,one), 3)]:
+        result = subprocess.run([exe, "allocate", plan, str(budget)], input='[[["compile"],["empty"]]]',
+                                text=True, capture_output=True,
+                                env=os.environ | {"PATH":folder+os.pathsep+os.environ["PATH"], "ALLOCATOR_REPLY":reply})
+        assert result.returncode == 2 and not result.stdout, (reply, result)

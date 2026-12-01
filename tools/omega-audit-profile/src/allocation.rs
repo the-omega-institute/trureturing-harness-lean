@@ -1,10 +1,11 @@
 //! Project the ordered Omega waves into chrono-ci's batch allocation request.
 use super::{policy, profile, Dag, Profile, Result};
+use serde::de::{Error, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io;
 use std::process::{Command, Stdio};
+use std::{fmt, io};
 
 const MINIMUM_BATCH_SIZE: usize = 8;
 const AUDIT_WAVE: usize = 2;
@@ -35,6 +36,37 @@ struct Share {
     deferred: bool,
 }
 
+struct ShareMap;
+
+impl<'de> Visitor<'de> for ShareMap {
+    type Value = BTreeMap<String, Share>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a worker allocation object keyed by batch ID")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut rows: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut shares = BTreeMap::new();
+        while let Some((id, share)) = rows.next_entry::<String, Share>()? {
+            match shares.entry(id) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(share);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    return Err(A::Error::custom(format!(
+                        "duplicate allocation for {}",
+                        entry.key()
+                    )))
+                }
+            }
+        }
+        Ok(shares)
+    }
+}
+
 #[derive(Serialize)]
 struct Assignment {
     wave: usize,
@@ -61,7 +93,10 @@ fn schedule(request: &Request) -> Result<BTreeMap<String, Share>> {
         return Err(format!("compute allowance allocation failed ({})", result.status).into());
     }
     sent?;
-    Ok(serde_json::from_slice(&result.stdout)?)
+    let mut decoder = serde_json::Deserializer::from_slice(&result.stdout);
+    let shares = serde::Deserializer::deserialize_map(&mut decoder, ShareMap)?;
+    decoder.end()?;
+    Ok(shares)
 }
 
 pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
@@ -107,11 +142,23 @@ pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
         request.waves.push(batches);
     }
     let mut shares = schedule(&request)?;
+    let mut unassigned = request.seconds;
     for (wave, (groups, batches)) in waves.into_iter().zip(request.waves).enumerate() {
+        let mut has_deferred = false;
         for (keys, batch) in groups.into_iter().zip(batches) {
             let share = shares
                 .remove(&batch.id)
                 .ok_or_else(|| format!("missing allocation for {}", batch.id))?;
+            unassigned = policy::accept_share(
+                unassigned,
+                share.seconds,
+                share.stage,
+                share.deferred,
+                has_deferred,
+                wave == AUDIT_WAVE,
+            )
+            .ok_or_else(|| format!("invalid allowance or stage for {}", batch.id))?;
+            has_deferred |= share.deferred;
             assignments.push((
                 batch.id,
                 Assignment {
@@ -126,6 +173,9 @@ pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
     }
     if !shares.is_empty() {
         return Err("unexpected allocation for an unrequested batch".into());
+    }
+    if unassigned != 0 {
+        return Err(format!("allocator left {unassigned} seconds unassigned").into());
     }
     write_assignments(&assignments)
 }

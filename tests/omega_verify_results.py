@@ -77,3 +77,39 @@ with tempfile.TemporaryDirectory() as tmp:
     seal("empty", {})
     seal("worker", {"unit": row})
     collect(1)
+
+    def prerequisites(batch, code, expected=None):
+        result = subprocess.run([exe, "prerequisite-results", plan, batch, parts], env=env, capture_output=True)
+        assert result.returncode == code, (batch, result.stderr)
+        if code:
+            assert not result.stdout and result.stderr
+        else:
+            assert json.loads(result.stdout) == expected
+
+    # An input directory for a worker contains only its producers, unlike the final collection.
+    set_plan({"unit": unit}, {"worker": ["unit"], "consumer": []})
+    workers = {"worker": {"keys": ["unit"], "inputs": []}, "consumer": {"keys": [], "inputs": ["worker"]}}
+    (root / "workers.json").write_text(json.dumps(workers))
+    (parts / "empty").rename(root / "unused")
+    row["bytes"] = 10 ** 40
+    row["compiler-field"] = ["preserved", 7]
+    seal("worker", {"unit": row}, "2")
+    prerequisites("consumer", 0, {"unit": row})
+    prerequisites("worker", 1)
+    prerequisites("unknown", 1)
+    (parts / "worker").rename(root / "withheld")
+    prerequisites("consumer", 1)
+    parts.rmdir()
+    prerequisites("worker", 0, {})
+    parts.mkdir()
+    (root / "withheld").rename(parts / "worker")
+    original = record.read_bytes()
+    record.write_text(json.dumps(json.loads(original) | {"attempt": 1}))
+    prerequisites("consumer", 1)
+    record.write_bytes(original)
+    workers["consumer"]["inputs"].append("sibling")
+    workers["sibling"] = {"keys": ["unit"], "inputs": []}
+    (root / "workers.json").write_text(json.dumps(workers))
+    seal("sibling", {"unit": row})
+    prerequisites("consumer", 1)
+    collect(1)

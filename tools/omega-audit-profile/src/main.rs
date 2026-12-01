@@ -199,9 +199,26 @@ fn main() -> ExitCode {
             [plan, batch, result] => (seal::run(plan.as_ref(), batch, result.as_ref()), 1),
             _ => (Err("expected seal PLAN BATCH RESULT".into()), 2),
         }
+    } else if args
+        .next_if(|name| name == "prerequisite-results")
+        .is_some()
+    {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan, batch, parts] => match batch.to_str() {
+                Some(batch) => (
+                    collection::run(plan.as_ref(), parts.as_ref(), Some(batch)),
+                    1,
+                ),
+                None => (Err("invalid Omega worker name".into()), 1),
+            },
+            _ => (
+                Err("expected prerequisite-results PLAN BATCH PARTS".into()),
+                2,
+            ),
+        }
     } else if args.next_if(|name| name == "verify-results").is_some() {
         match args.collect::<Vec<_>>().as_slice() {
-            [plan, parts] => (collection::run(plan.as_ref(), parts.as_ref()), 1),
+            [plan, parts] => (collection::run(plan.as_ref(), parts.as_ref(), None), 1),
             _ => (Err("expected verify-results PLAN PARTS".into()), 2),
         }
     } else {

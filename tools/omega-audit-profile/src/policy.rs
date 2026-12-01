@@ -160,3 +160,26 @@ pub fn uses_omega_cache(audit: bool, backend: &[u8]) -> bool {
         || bytes::same(backend, "strict".as_bytes())
         || bytes::same(backend, "reference".as_bytes())
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (prefix@ == "lean-modules-".spec_bytes() && revision.len() == 40
+        && forall|j: int| 0 <= j < revision.len() ==> (48 <= #[trigger] revision@[j] <= 57 || 97 <= revision@[j] <= 102)),
+))]
+pub fn compiler_cache_version(prefix: &[u8], revision: &[u8]) -> bool {
+    if !bytes::same(prefix, "lean-modules-".as_bytes()) || revision.len() != 40 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= revision.len(),
+            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] revision@[j] <= 57 || 97 <= revision@[j] <= 102),
+        decreases revision.len() - i,
+    ))]
+    while i < revision.len() {
+        if !lowercase_hex_digit(revision[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

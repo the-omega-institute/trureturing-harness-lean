@@ -45,3 +45,26 @@ with tempfile.TemporaryDirectory() as directory:
     for keys, seconds in [(["host", "absent"], "37"), (["host"], "invalid")]:
         failure = run(keys, seconds)
         assert failure.returncode == 1 and not failure.stdout and targets.read_bytes() == before
+
+    marker = root / "compiler-version"
+    version = b"lean-modules-" + b"0123456789abcdef" * 2 + b"01234567"
+    for contents, accepted in [
+        (None, False), (version + b"\n", True), (b" \t" + version + b"\t \nignored", True),
+        (version, False), (version + b"\r\n", False), (version.upper() + b"\n", False),
+        (version[:-1] + b"g\n", False), (version[:-1] + b"\n", False), (version + b"0\n", False),
+        (b"other-prefix-" + version[13:] + b"\n", False), (b"\n" + version + b"\n", False),
+        (version[:8] + b"\0" + version[8:] + b"\n", True),
+    ]:
+        if contents is not None:
+            marker.write_bytes(contents)
+        actual = subprocess.check_output([exe, "compiler-version", marker])
+        assert actual == (b"compiler-version=" + version + b"\n" if accepted else b""), contents
+        if sys.platform == "linux":
+            original = subprocess.check_output([
+                "bash", "-c",
+                'if [[ -f "$1" ]] && read -r v < "$1" && [[ "$v" =~ ^lean-modules-[0-9a-f]{40}$ ]]; '
+                'then echo "compiler-version=$v"; fi', "worker", marker,
+            ])
+            assert actual == original, contents
+    assert subprocess.check_output([exe, "compiler-version", root]) == b""
+    assert subprocess.run([exe, "compiler-version"], capture_output=True).returncode == 2

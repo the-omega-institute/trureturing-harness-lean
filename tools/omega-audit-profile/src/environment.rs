@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsStr,
     fs,
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     path::Path,
 };
 
@@ -62,6 +62,38 @@ pub(super) fn run(plan: &Path, assignment: &Path, allowance: &OsStr, targets: &P
     writeln!(output, "use-omega-cache={cached}")?;
     if !modules.is_empty() {
         writeln!(output, "targets-file={}", targets.display())?;
+    }
+    Ok(())
+}
+
+pub(super) fn compiler_version(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Ok(()),
+    };
+    // The workflow reads one newline-terminated field with Bash read -r.
+    let mut line = Vec::new();
+    if BufReader::new(file).read_until(b'\n', &mut line).is_err() || line.pop() != Some(b'\n') {
+        return Ok(());
+    }
+    line.retain(|&byte| byte != 0);
+    let is_field_byte = |byte: &u8| !matches!(byte, b' ' | b'\t');
+    if let (Some(first), Some(last)) = (
+        line.iter().position(is_field_byte),
+        line.iter().rposition(is_field_byte),
+    ) {
+        let version = &line[first..=last];
+        let (prefix, revision) = version.split_at(version.len().min("lean-modules-".len()));
+        if policy::compiler_cache_version(prefix, revision) {
+            writeln!(
+                io::stdout().lock(),
+                "compiler-version={}",
+                std::str::from_utf8(version)?
+            )?;
+        }
     }
     Ok(())
 }

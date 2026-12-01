@@ -25,7 +25,10 @@ type Workers = BTreeMap<String, Worker>;
 
 impl Worker {
     fn phase(&self) -> Phase {
-        (self.wave, if self.deferred { 3 } else { self.audit_stage })
+        (
+            self.wave,
+            policy::worker_stage(self.deferred, self.audit_stage),
+        )
     }
 }
 

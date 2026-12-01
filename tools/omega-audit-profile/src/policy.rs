@@ -206,3 +206,14 @@ pub fn first_wave_tail(wave: u64, deferred: bool) -> Option<bool> {
         None
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (if deferred { 3u32 } else { audit_stage }),
+))]
+pub fn worker_stage(deferred: bool, audit_stage: u32) -> u32 {
+    if deferred {
+        3
+    } else {
+        audit_stage
+    }
+}

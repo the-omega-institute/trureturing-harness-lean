@@ -4,6 +4,7 @@ mod charge;
 mod collection;
 mod environment;
 mod origin;
+mod pack;
 mod policy;
 mod prepare;
 mod products;
@@ -201,6 +202,17 @@ fn main() -> ExitCode {
         match args.collect::<Vec<_>>().as_slice() {
             [marker] => (environment::compiler_version(marker.as_ref()), 1),
             _ => (Err("expected compiler-version MARKER".into()), 2),
+        }
+    } else if args
+        .next_if(|name| name == "pack-current-products")
+        .is_some()
+    {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan, directory] => (pack::run(plan.as_ref(), directory.as_ref()), 1),
+            _ => (
+                Err("expected pack-current-products PLAN DIRECTORY".into()),
+                2,
+            ),
         }
     } else if args
         .next_if(|name| name == "split-current-products")

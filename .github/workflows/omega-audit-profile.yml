@@ -38,6 +38,7 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
           manifest=tools/omega-audit-profile/Cargo.toml
           cargo +1.95.0 fmt --manifest-path "$manifest" --check
+          cargo +1.95.0 test --release --locked --manifest-path "$manifest"
           cargo +1.95.0 build --release --locked --manifest-path "$manifest"
           bin="$CARGO_TARGET_DIR/release/trureturing-omega-audit-profile"
           (cd tools/omega-audit-profile && mise trust)

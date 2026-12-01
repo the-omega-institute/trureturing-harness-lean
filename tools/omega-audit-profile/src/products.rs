@@ -25,7 +25,7 @@ fn module_part(part: &str) -> bool {
         && bytes.all(|c| c == b'_' || c == b'\'' || c.is_ascii_alphanumeric())
 }
 
-fn needs_product(unit: &Value) -> Result<bool> {
+pub(super) fn needs_product(unit: &Value) -> Result<bool> {
     let module = unit["module"].as_str().ok_or("missing module")?;
     let mut parts = module.split('.');
     let root = parts.next().unwrap_or_default();
@@ -59,9 +59,11 @@ fn matrix(peers: Vec<Value>, tail: &str) -> String {
     json!({"peers": {"include": peers}, "tail": tail}).to_string()
 }
 
-pub(super) fn split(path: &Path) -> Result<()> {
+pub(super) fn load<B: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<(origin::Origin, u64, Plan, BTreeMap<String, B>)> {
     let bytes = fs::read(path)?;
-    let (origin, _) = origin::read_origin_for_bytes(path, &bytes)?;
+    let (origin, attempt) = origin::read_origin_for_bytes(path, &bytes)?;
     let checkout = Command::new("git")
         .args(["rev-parse", "--verify", "HEAD"])
         .output()?;
@@ -70,8 +72,12 @@ pub(super) fn split(path: &Path) -> Result<()> {
         return Err("current compiler artifact checkout differs from Omega plan".into());
     }
     let plan: Plan = serde_json::from_slice(&bytes)?;
-    let batches: BTreeMap<String, Batch> =
-        serde_json::from_slice(&fs::read(path.with_file_name("workers.json"))?)?;
+    let batches = serde_json::from_slice(&fs::read(path.with_file_name("workers.json"))?)?;
+    Ok((origin, attempt, plan, batches))
+}
+
+pub(super) fn split(path: &Path) -> Result<()> {
+    let (_, _, plan, batches) = load::<Batch>(path)?;
     let mut independent = Vec::new();
     let mut products = Vec::new();
     let mut tail = String::new();

@@ -1,0 +1,3 @@
+Run `trureturing-fork-scope BASE [MODULE ...]` at the root of a contribution worktree. The caller supplies the resolved protected Git commit. The program prints a JSON object with sorted `roots` and `paths`. It includes changed tracked and untracked Lean sources, explicit D5/Reg modules and their existing mathematical owner or registration mirror. Every selected D5 module requires its Blueprint Scribe file. Changed Blueprint Markdown and Scribe paths join the path manifest. Missing sources, invalid module names and an empty scope exit with a diagnostic.
+
+Verus checks the native decisions for including a source or its worktree companion and for allowing an identifier byte in its initial or subsequent position. Git and filesystem observations supply their inputs.

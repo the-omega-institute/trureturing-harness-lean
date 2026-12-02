@@ -1,0 +1,173 @@
+{
+  "schema_version": 2,
+  "status": "active",
+  "owners": [
+    "host",
+    "installer",
+    "host-installation",
+    "fork-scope",
+    "fork-scope-policy",
+    "omega-release",
+    "omega-release-policy"
+  ],
+  "projects": [],
+  "scripts": [
+    {
+      "id": "installer",
+      "language": "sh",
+      "path": ".chrono-harness/install-tools.sh",
+      "test_script": "host-installation",
+      "actions": {
+        "install": {
+          "operation": "install.host",
+          "tool": "mise",
+          "argv": [
+            "run",
+            "harness-setup"
+          ]
+        }
+      }
+    },
+    {
+      "id": "host-installation",
+      "language": "sh",
+      "path": ".chrono-harness/check-installation.sh",
+      "tests_for": "installer",
+      "actions": {
+        "execute": {
+          "operation": "verify.host-installation",
+          "tool": "sh",
+          "argv": [
+            ".chrono-harness/check-installation.sh"
+          ]
+        },
+        "verify-adapters": {
+          "operation": "verify.host-adapters",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.host-adapters.rlib,dep-info={operation_state}/verify.host-adapters.rlib.d",
+            ".chrono-harness/ci/host_adapters.rs",
+            "-o",
+            "{operation_state}/verify.host-adapters.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        }
+      }
+    },
+    {
+      "id": "fork-scope",
+      "language": "rust",
+      "path": "tools/fork-scope/src/main.rs",
+      "test_script": "fork-scope-policy",
+      "actions": {
+        "build": {
+          "operation": "build.fork-scope",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/fork-scope/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/fork-scope/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "fork-scope-policy",
+      "language": "rust",
+      "path": "tools/fork-scope/src/policy.rs",
+      "tests_for": "fork-scope",
+      "actions": {
+        "execute": {
+          "operation": "verify.fork-scope-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--edition=2021",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.fork-scope-policy.rlib,dep-info={operation_state}/verify.fork-scope-policy.rlib.d",
+            "tools/fork-scope/src/policy.rs",
+            "-o",
+            "{operation_state}/verify.fork-scope-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        }
+      }
+    },
+    {
+      "id": "omega-release",
+      "language": "rust",
+      "path": "tools/omega-release/src/main.rs",
+      "test_script": "omega-release-policy",
+      "actions": {
+        "build": {
+          "operation": "build.omega-release",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/omega-release/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/omega-release/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "omega-release-policy",
+      "language": "rust",
+      "path": "tools/omega-release/src/policy.rs",
+      "tests_for": "omega-release",
+      "actions": {
+        "execute": {
+          "operation": "verify.omega-release-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--edition=2021",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.omega-release-policy.rlib,dep-info={operation_state}/verify.omega-release-policy.rlib.d",
+            "tools/omega-release/src/policy.rs",
+            "-o",
+            "{operation_state}/verify.omega-release-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,5 +1,18 @@
-_commit: v0.1.55
+_commit: v0.1.66
 _src_path: gh:chrono-harness/chrono-harness-copier
+check_command: chrono-harness check
+check_landed_dependencies: false
+check_os: ubuntu-24.04
+dependabot_auto_merge: true
+dependabot_updates:
+-   directory: /
+    groups:
+        github-actions:
+            patterns:
+            - '*'
+    package-ecosystem: github-actions
+    schedule:
+        interval: daily
 dev_branch: "dev"
 features:
 - cache
@@ -23,20 +36,18 @@ features:
 - test-git
 - worktree
 - verus
-generate_check: false
+generate_check: true
 github_templates: true
 local_check_retention: false
-native_check_keep_seconds: 0
 manage_roadmap: true
+native_check_keep_seconds: 0
 project_guide: ''
 publisher_workflow: Release
 release_plan: {}
 repository: "the-omega-institute/trureturing-harness-lean"
 required_check: check
+roadmap_actions_lock: false
+strict_host_adapters: {}
 tool_install_channels: preview
 tool_versions: {}
-host_release_artifact: {"version": "0.1.12", "linux_sha256": "06f52284ad8b12a71d2402f9b844863af1a10f123b6373f6373b064487da7ab4", "macos_sha256": "148ca8ee0ba4bfb688799aae65b73a9bdd36ac3c0e03d47cade37fc1da48089e"}
-install_resolver_artifact: {"version": "0.1.4", "linux_sha256": "e955b761c6d1819c3710faef74746ecac84d9ee5e9a051c09a67aafe82cde595", "macos_sha256": "01b08b48bf432e21c8f53be131f9320b008a125344bc8b56a4b30a3fd9c3ae0b"}
-dependabot_auto_merge: true
-dependabot_updates:
-- {"package-ecosystem": "github-actions", "directory": "/", "schedule": {"interval": "daily"}, "groups": {"github-actions": {"patterns": ["*"]}}}
+

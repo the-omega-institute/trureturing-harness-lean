@@ -208,6 +208,20 @@ class Restore(unittest.TestCase):
         self.assertTrue(result.stdout.isascii())
         self.assertEqual(env, "previous=1\nSTRATALINT_ACTIONS_CACHE_SEEDED=0\n")
 
+    def test_invalid_layer_inputs_leave_checkout_and_actions_untouched(self):
+        for key, dependency_outcome, project_outcome, message in [
+            ("ok", "invalid", "skipped", "invalid Actions dependency restore outcome"),
+            ("ok", "skipped", "invalid", "invalid Actions project restore outcome"),
+            (b"bad-\xff", "success", "success", "expected UTF-8 Actions restore inputs"),
+        ]:
+            with self.subTest(message=message):
+                result, env = self.combined(key, project_outcome, dependency_outcome)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr.strip(), f"CI_INPUT_FAILED {message}")
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(env, "previous=1\n")
+                self.assertEqual(self.record.read_text(), "stale")
+
     def test_project_skip_reject_and_adoption(self):
         build = self.root / ".lake/build"
         build.mkdir()

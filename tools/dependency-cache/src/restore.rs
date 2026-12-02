@@ -172,16 +172,18 @@ mod native {
     }
 
     impl<'a> Action<'a> {
-        fn parse(key: &'a OsStr, outcome: &'a OsStr) -> Result<Self> {
-            let key = key.to_str().ok_or("expected UTF-8 Actions cache key")?;
+        fn parse(layer: &str, key: &'a OsStr, outcome: &'a OsStr) -> Result<Self> {
+            let key = key
+                .to_str()
+                .ok_or("expected UTF-8 Actions restore inputs")?;
             let outcome = outcome
                 .to_str()
-                .ok_or("expected UTF-8 Actions restore outcome")?;
+                .ok_or("expected UTF-8 Actions restore inputs")?;
             if !matches!(
                 outcome,
                 "" | "success" | "failure" | "cancelled" | "skipped"
             ) {
-                return Err("invalid Actions restore outcome".into());
+                return Err(format!("invalid Actions {layer} restore outcome").into());
             }
             Ok(Self { key, outcome })
         }
@@ -193,13 +195,13 @@ mod native {
         outcome: &OsStr,
         remaining: &[OsString],
     ) -> Result<()> {
-        let dependency = Action::parse(key, outcome)?;
+        let dependency = Action::parse("dependency", key, outcome)?;
         let project = match remaining {
             [] => None,
             [key_flag, key, outcome_flag, outcome]
                 if key_flag == "--project-key" && outcome_flag == "--project-outcome" =>
             {
-                Some(Action::parse(key, outcome)?)
+                Some(Action::parse("project", key, outcome)?)
             }
             _ => return Err("expected --project-key KEY --project-outcome OUTCOME".into()),
         };

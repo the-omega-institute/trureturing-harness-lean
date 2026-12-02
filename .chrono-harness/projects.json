@@ -10,7 +10,9 @@
     "omega-release",
     "omega-release-policy",
     "dependency-cache",
-    "dependency-cache-policy"
+    "dependency-cache-policy",
+    "frozen-refresh",
+    "frozen-refresh-policy"
   ],
   "projects": [],
   "scripts": [
@@ -289,6 +291,72 @@
             ".chrono-harness/state/dependency-cache/cargo",
             "--",
             "admission_tests::command_suite_exercises_parser_boundaries",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "frozen-refresh",
+      "language": "rust",
+      "path": "tools/frozen-refresh/src/main.rs",
+      "test_script": "frozen-refresh-policy",
+      "actions": {
+        "build": {
+          "operation": "build.frozen-refresh",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/frozen-refresh/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/frozen-refresh/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "frozen-refresh-policy",
+      "language": "rust",
+      "path": "tools/frozen-refresh/src/policy.rs",
+      "tests_for": "frozen-refresh",
+      "actions": {
+        "execute": {
+          "operation": "verify.frozen-refresh-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.frozen-refresh-policy.rlib,dep-info={operation_state}/verify.frozen-refresh-policy.rlib.d",
+            "tools/frozen-refresh/src/main.rs",
+            "-o",
+            "{operation_state}/verify.frozen-refresh-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.frozen-refresh-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/frozen-refresh/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/frozen-refresh/cargo",
+            "--",
+            "admission_tests::module_names_match_command_cases",
             "--exact"
           ]
         }

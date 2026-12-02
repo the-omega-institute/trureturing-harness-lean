@@ -21,7 +21,8 @@
       "host-installation",
       "fork-scope-policy",
       "omega-release-policy",
-      "dependency-cache-policy"
+      "dependency-cache-policy",
+      "frozen-refresh-policy"
     ],
     "bind": [
       "base",

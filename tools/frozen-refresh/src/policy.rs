@@ -1,0 +1,43 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// One directory or module stem in an existing Lean state selector.
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (bytes.len() > 0 && forall|i: int| 0 <= i < bytes.len() ==>
+        ((65 <= #[trigger] bytes@[i] <= 90) ||
+         (i > 0 && ((97 <= bytes@[i] <= 122) || (48 <= bytes@[i] <= 57) ||
+                    bytes@[i] == 95))))))]
+pub fn module_segment(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), forall|j: int| 0 <= j < i ==>
+            ((65 <= #[trigger] bytes@[j] <= 90) ||
+             (j > 0 && ((97 <= bytes@[j] <= 122) || (48 <= bytes@[j] <= 57) ||
+                        bytes@[j] == 95))),
+        decreases bytes.len() - i))]
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if !(65 <= byte && byte <= 90
+            || i > 0 && (97 <= byte && byte <= 122 || 48 <= byte && byte <= 57 || byte == 95))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(size => ensures
+    size <= 32 && size <= remaining && (size == 0) == (remaining == 0),
+    remaining <= 32 ==> size == remaining,
+    remaining > 32 ==> size == 32))]
+pub fn batch_size(remaining: usize) -> usize {
+    if remaining <= 32 {
+        remaining
+    } else {
+        32
+    }
+}

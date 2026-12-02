@@ -46,9 +46,15 @@
           "test:omega-release-policy"
         ],
         "report_path": ".chrono-harness/state/omega-release-policy/check.json"
+      },
+      "dependency-cache-policy": {
+        "tests": [
+          "test:dependency-cache-policy"
+        ],
+        "report_path": ".chrono-harness/state/dependency-cache-policy/check.json"
       }
     },
     "shared_operations": {},
-    "adoption_base": "3e726ef71055b3ddafde6b7851bea0144648f32d"
+    "adoption_base": "a9f52b6c96a8044167b149460f2d07a98605e031"
   }
 }

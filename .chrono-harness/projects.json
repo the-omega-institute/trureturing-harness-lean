@@ -8,7 +8,9 @@
     "fork-scope",
     "fork-scope-policy",
     "omega-release",
-    "omega-release-policy"
+    "omega-release-policy",
+    "dependency-cache",
+    "dependency-cache-policy"
   ],
   "projects": [],
   "scripts": [
@@ -219,6 +221,72 @@
             "tools/omega-release/Cargo.toml",
             "--target-dir",
             ".chrono-harness/state/omega-release/cargo",
+            "--",
+            "admission_tests::command_suite_exercises_parser_boundaries",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "dependency-cache",
+      "language": "rust",
+      "path": "tools/dependency-cache/src/main.rs",
+      "test_script": "dependency-cache-policy",
+      "actions": {
+        "build": {
+          "operation": "build.dependency-cache",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/dependency-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/dependency-cache/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "dependency-cache-policy",
+      "language": "rust",
+      "path": "tools/dependency-cache/src/policy.rs",
+      "tests_for": "dependency-cache",
+      "actions": {
+        "execute": {
+          "operation": "verify.dependency-cache-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.dependency-cache-policy.rlib,dep-info={operation_state}/verify.dependency-cache-policy.rlib.d",
+            "tools/dependency-cache/src/main.rs",
+            "-o",
+            "{operation_state}/verify.dependency-cache-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.dependency-cache-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/dependency-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/dependency-cache/cargo",
             "--",
             "admission_tests::command_suite_exercises_parser_boundaries",
             "--exact"

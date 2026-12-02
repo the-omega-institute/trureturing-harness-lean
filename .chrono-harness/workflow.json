@@ -20,7 +20,8 @@
     "tests": [
       "host-installation",
       "fork-scope-policy",
-      "omega-release-policy"
+      "omega-release-policy",
+      "dependency-cache-policy"
     ],
     "bind": [
       "base",

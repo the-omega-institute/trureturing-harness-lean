@@ -1,4 +1,5 @@
 mod policy;
+mod restore;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -130,22 +131,51 @@ fn decimal(key: &str) -> Result<String> {
     Ok(raw)
 }
 
+struct Snapshot {
+    revision: String,
+    system: &'static str,
+    arch: &'static str,
+    prefix: String,
+    key: String,
+}
+
+impl Snapshot {
+    fn read(root: &Path) -> Result<Self> {
+        let revision = mathlib(root)?;
+        let run = decimal("GITHUB_RUN_ID")?;
+        let attempt = decimal("GITHUB_RUN_ATTEMPT")?;
+        let system = match env::consts::OS {
+            "macos" => "darwin",
+            os => os,
+        };
+        let arch = match env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            arch => arch,
+        };
+        let prefix = format!("lean-dependency-v4-{revision}-{system}-{arch}-");
+        let key = format!("{prefix}{run}-{attempt}");
+        Ok(Self {
+            revision,
+            system,
+            arch,
+            prefix,
+            key,
+        })
+    }
+}
+
 fn keys(root: &Path) -> Result<()> {
-    let rev = mathlib(root)?;
-    let run = decimal("GITHUB_RUN_ID")?;
-    let attempt = decimal("GITHUB_RUN_ATTEMPT")?;
+    let snapshot = Snapshot::read(root)?;
+    let Snapshot {
+        revision: rev,
+        system,
+        arch,
+        prefix,
+        key,
+    } = snapshot;
     let paths = archive_paths(root)?;
-    let system = match env::consts::OS {
-        "macos" => "darwin",
-        os => os,
-    };
-    let arch = match env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        arch => arch,
-    };
     let platform = format!("{system}-{arch}");
-    let prefix = format!("lean-dependency-v4-{rev}-{platform}-");
     let elan_prefix = format!("elan-pinned-{platform}");
     let elan = Command::new("chrono-cache")
         .arg("file-key")
@@ -170,7 +200,7 @@ fn keys(root: &Path) -> Result<()> {
     {
         return Err("invalid file-key digest".into());
     }
-    let fields = format!("mathlib_revision={rev}\nos={system}\narch={arch}\npartition={rev}/{platform}\nsave_allowed={}\nrelease_prefix=lean-cache-v2-{rev}-{platform}-\nelan_key={elan}\ndependency_restore_prefix={prefix}\ndependency_key={prefix}{run}-{attempt}\ndependency_path={DEPENDENCY}\n", save_allowed());
+    let fields = format!("mathlib_revision={rev}\nos={system}\narch={arch}\npartition={rev}/{platform}\nsave_allowed={}\nrelease_prefix=lean-cache-v2-{rev}-{platform}-\nelan_key={elan}\ndependency_restore_prefix={prefix}\ndependency_key={key}\ndependency_path={DEPENDENCY}\n", save_allowed());
     let joined = paths.join("\n");
     let delimiter = format!("STRATALINT_{:x}", Sha256::digest(joined.as_bytes()));
     if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|p| !p.is_empty()) {
@@ -193,7 +223,15 @@ fn main() -> ExitCode {
         [command, flag, root] if command == "keys" && flag == "--repository" => {
             keys(Path::new(root))
         }
-        _ => Err("usage: trureturing-dependency-cache keys --repository DIR".into()),
+        [command, flag, root, key_flag, key, outcome_flag, outcome]
+            if command == "restore" && flag == "--repository" && key_flag == "--dependency-key"
+                && outcome_flag == "--dependency-outcome" => {
+                    match (key.to_str(), outcome.to_str()) {
+                        (Some(key), Some(outcome)) => restore::run(Path::new(root), key, outcome),
+                        _ => Err("expected UTF-8 Actions restore inputs".into()),
+                    }
+                }
+        _ => Err("usage: trureturing-dependency-cache keys --repository DIR, or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME".into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

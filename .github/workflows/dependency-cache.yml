@@ -1,10 +1,10 @@
 name: Lean dependency cache keys
 on:
   pull_request:
-    paths: ['.github/workflows/dependency-cache.yml', 'tools/dependency-cache/**', 'tests/dependency_cache_keys.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/dependency-cache.yml', 'tools/dependency-cache/**', 'tests/dependency_cache_*.py', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/dependency-cache.yml', 'tools/dependency-cache/**', 'tests/dependency_cache_keys.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/dependency-cache.yml', 'tools/dependency-cache/**', 'tests/dependency_cache_*.py', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:
@@ -45,8 +45,9 @@ jobs:
           binary="$CARGO_TARGET_DIR/release/trureturing-dependency-cache"
           mise -C tools/dependency-cache trust
           MISE_ACTIVATE_AGGRESSIVE=1 mise -C tools/dependency-cache exec http:chrono-cache -- /usr/bin/env -C "$GITHUB_WORKSPACE" python3 -I -B tests/dependency_cache_keys.py "$binary"
+          python3 -I -B tests/dependency_cache_restore.py "$binary"
           cp "$binary" "$RUNNER_TEMP/trureturing-dependency-cache-$PLATFORM"
-      - name: Verify cache writer and archive path policy
+      - name: Verify cache writer, archive path and restore decisions
         if: matrix.platform != 'linux-aarch64'
         run: |
           mise trust

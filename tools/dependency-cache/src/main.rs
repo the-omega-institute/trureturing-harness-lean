@@ -1,0 +1,205 @@
+mod policy;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::env;
+use std::error::Error;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+const MANIFEST: &str = "Meta/ci-cache-paths.json";
+const DEPENDENCY: &str = ".lake/packages";
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    schema_version: u32,
+    layers: Layers,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Layers {
+    dependency: Vec<String>,
+    #[serde(rename = "project", default)]
+    _project: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Filemap {
+    files: Vec<toml::Table>,
+}
+
+fn archive_paths(root: &Path) -> Result<Vec<String>> {
+    let map: Filemap = toml::from_str(&fs::read_to_string(root.join("Meta/FILEMAP.toml"))?)?;
+    let entries = map
+        .files
+        .iter()
+        .filter(|row| row.get("pattern").and_then(toml::Value::as_str) == Some(MANIFEST));
+    if entries.count() != 1 {
+        return Err("cache path manifest must have one literal FILEMAP entry".into());
+    }
+    let registration: Registration = serde_json::from_slice(&fs::read(root.join(MANIFEST))?)?;
+    let mut paths = registration.layers.dependency;
+    if registration.schema_version != 1 || paths.is_empty() {
+        return Err("expected dependency paths in schema 1".into());
+    }
+    for path in &paths {
+        if !(path == DEPENDENCY || path.starts_with(".lake/packages/"))
+            || !path.bytes().all(policy::archive_path_byte)
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(format!("invalid dependency archive path: {path}").into());
+        }
+    }
+    paths.sort();
+    if paths.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("duplicate dependency archive path".into());
+    }
+    Ok(paths)
+}
+
+fn revision(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn mathlib(root: &Path) -> Result<String> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("lake-manifest.json"))?)?;
+    let packages = manifest["packages"]
+        .as_array()
+        .ok_or("manifest needs a package list")?;
+    if !packages.iter().all(serde_json::Value::is_object) {
+        return Err("invalid Lake package".into());
+    }
+    let mut matches = packages.iter().filter(|p| p["name"] == "mathlib");
+    let rev = matches
+        .next()
+        .and_then(|p| p["rev"].as_str())
+        .filter(|s| revision(s));
+    if matches.next().is_some() {
+        return Err("ambiguous mathlib dependency".into());
+    }
+    Ok(rev.ok_or("missing resolved mathlib revision")?.to_owned())
+}
+
+fn variable(key: &str) -> String {
+    env::var(key).unwrap_or_default()
+}
+
+fn save_allowed() -> bool {
+    let event = variable("GITHUB_EVENT_NAME");
+    let reference = variable("GITHUB_REF");
+    let branch = reference == "refs/heads/dev"
+        || reference
+            .strip_prefix("refs/heads/integration-")
+            .is_some_and(|tail| {
+                !tail.is_empty()
+                    && tail
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+            });
+    let commit = variable("STRATALINT_CACHE_SOURCE_COMMIT");
+    let bound = variable("STRATALINT_CACHE_SOURCE_VALIDATED") == "true"
+        && reference == variable("STRATALINT_CACHE_SOURCE_REF")
+        && revision(&commit)
+        && commit.bytes().any(|b| b != b'0')
+        && commit == variable("STRATALINT_CACHE_CHECKED_OUT_SHA");
+    policy::save_allowed(
+        variable("STRATALINT_CACHE_WRITES") == "true",
+        variable("STRATALINT_CHECK_SUCCEEDED") == "true",
+        branch,
+        event == "push",
+        variable("GITHUB_REF_PROTECTED") == "true",
+        event == "workflow_dispatch",
+        bound,
+    )
+}
+
+fn decimal(key: &str) -> Result<String> {
+    let raw = variable(key);
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("expected decimal {key}").into());
+    }
+    Ok(raw)
+}
+
+fn keys(root: &Path) -> Result<()> {
+    let rev = mathlib(root)?;
+    let run = decimal("GITHUB_RUN_ID")?;
+    let attempt = decimal("GITHUB_RUN_ATTEMPT")?;
+    let paths = archive_paths(root)?;
+    let system = match env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        arch => arch,
+    };
+    let platform = format!("{system}-{arch}");
+    let prefix = format!("lean-dependency-v4-{rev}-{platform}-");
+    let elan_prefix = format!("elan-pinned-{platform}");
+    let elan = Command::new("chrono-cache")
+        .arg("file-key")
+        .arg("--host-root")
+        .arg(root)
+        .arg(&elan_prefix)
+        .arg("lean-toolchain")
+        .output()?;
+    if !elan.status.success() {
+        return Err(String::from_utf8_lossy(&elan.stderr).into_owned().into());
+    }
+    let elan = std::str::from_utf8(&elan.stdout)?
+        .strip_suffix('\n')
+        .ok_or("missing file-key result")?;
+    let digest = elan
+        .strip_prefix(&format!("{elan_prefix}-"))
+        .ok_or("unexpected file-key prefix")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid file-key digest".into());
+    }
+    let fields = format!("mathlib_revision={rev}\nos={system}\narch={arch}\npartition={rev}/{platform}\nsave_allowed={}\nrelease_prefix=lean-cache-v2-{rev}-{platform}-\nelan_key={elan}\ndependency_restore_prefix={prefix}\ndependency_key={prefix}{run}-{attempt}\ndependency_path={DEPENDENCY}\n", save_allowed());
+    let joined = paths.join("\n");
+    let delimiter = format!("STRATALINT_{:x}", Sha256::digest(joined.as_bytes()));
+    if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|p| !p.is_empty()) {
+        let mut out = OpenOptions::new().append(true).create(true).open(path)?;
+        out.write_all(
+            format!("{fields}dependency_archive_path<<{delimiter}\n{joined}\n{delimiter}\n")
+                .as_bytes(),
+        )?;
+    }
+    print!(
+        "{fields}dependency_archive_path={}\n",
+        serde_json::to_string(&paths)?
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let res = match args.as_slice() {
+        [command, flag, root] if command == "keys" && flag == "--repository" => {
+            keys(Path::new(root))
+        }
+        _ => Err("usage: trureturing-dependency-cache keys --repository DIR".into()),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("CI_INPUT_FAILED {e}");
+            ExitCode::from(2)
+        }
+    }
+}

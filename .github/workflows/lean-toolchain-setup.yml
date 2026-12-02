@@ -54,3 +54,31 @@ jobs:
           path: ${{ runner.temp }}/trureturing-lean-toolchain-${{ matrix.platform }}
           if-no-files-found: error
           retention-days: 5
+  historical:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Check out the historical consumer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing
+          ref: a6dacba83e4334e24c1f23bdc76d7d6eeb8a2072
+          persist-credentials: false
+      - name: Check out the tested action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: setup-owner
+          persist-credentials: false
+      - name: Install from the consumer's historical tools pin
+        run: |
+          python3 .github/scripts/install-tools.py
+          tools/scripts/workflow/install-lean-toolchain.sh lean-toolchain --github-path "$GITHUB_PATH"
+          "$HOME/.elan/bin/lake" --version > "$RUNNER_TEMP/lake-original"
+      - name: Select the historical toolchain using the released component
+        uses: ./setup-owner/tools/toolchain-setup
+      - name: Compare Lake and roll back the setup entry
+        shell: bash
+        run: |
+          lake --version > "$RUNNER_TEMP/lake-component"
+          cmp "$RUNNER_TEMP/lake-original" "$RUNNER_TEMP/lake-component"
+          tools/scripts/workflow/install-lean-toolchain.sh lean-toolchain --github-path "$GITHUB_PATH"
+          "$HOME/.elan/bin/lake" --version | cmp "$RUNNER_TEMP/lake-original" -

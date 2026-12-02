@@ -13,3 +13,19 @@ checksum = "sha256:797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd
 [tools."http:elan-init".platforms.macos-arm64]
 url = "https://github.com/leanprover/elan/releases/download/v4.5.0/elan-aarch64-apple-darwin.tar.gz"
 checksum = "sha256:168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6"
+
+[tools."http:trureturing-lean-toolchain"]
+version = "0.1.0-alpha.1"
+bin = "trureturing-lean-toolchain"
+
+[tools."http:trureturing-lean-toolchain".platforms.linux-arm64]
+url = "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/lean-toolchain-v0.1.0-alpha.1/trureturing-lean-toolchain-linux-aarch64"
+checksum = "sha256:4f33580c17f1cb35198f617b7207fb43572f872ee098d6e891263f5b8495f626"
+
+[tools."http:trureturing-lean-toolchain".platforms.linux-x64]
+url = "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/lean-toolchain-v0.1.0-alpha.1/trureturing-lean-toolchain-linux-x86_64"
+checksum = "sha256:d9cbbeb7dcf2734a8f0479970da92e1f4b614971f3ead6c3148ed801e7a6e1b9"
+
+[tools."http:trureturing-lean-toolchain".platforms.macos-arm64]
+url = "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/lean-toolchain-v0.1.0-alpha.1/trureturing-lean-toolchain-macos-aarch64"
+checksum = "sha256:1d4e61673d274891b4f60379613c1b35cf7d04e4072bf109c230a9eba672091a"

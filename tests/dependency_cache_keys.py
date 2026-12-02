@@ -233,5 +233,57 @@ class Restore(unittest.TestCase):
         self.assertTrue(self.packages.is_dir())
 
 
+    def handoff(self, mode, available="0", complete="false", resumed="0", **override):
+        output = self.root / "handoff-env"
+        output.write_text("previous=1\n")
+        env = self.env | dict(HANDOFF=mode, AVAILABLE=available, COMPLETE=complete, RESUMED=resumed,
+                              DEPENDENCY_KEY=self.prefix + "9-2", DEPENDENCY_OUTCOME="success",
+                              PROJECT_KEY="other", PROJECT_OUTCOME="success", GITHUB_ENV=str(output)) | override
+        result = subprocess.run([BINARY, "release-handoff", "--repository", self.root],
+                                env=env, text=True, capture_output=True)
+        return result, output.read_text()
+
+    def test_invalid_handoff_precedes_all_restore_writes(self):
+        for mode, available, resumed, code in [
+            ("complete", "0", "0", 1), ("partial", "3", "0", 1), ("legacy", "0", "1", 1),
+            ("partial", "3", "02", 1), ("other", "0", "0", 2), ("other", "0", "7", 1),
+        ]:
+            with self.subTest(mode=mode, available=available, resumed=resumed):
+                result, output = self.handoff(mode, available, resumed=resumed)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(output, "previous=1\n")
+                self.assertEqual(self.record.read_text(), "stale")
+                self.assertFalse(self.stamp.exists())
+
+    def test_partial_product_and_resume_select_only_dependencies(self):
+        sentinel = self.root / ".lake/build/lib/lean/D5/S0/Tower/GoldenGapWord.olean"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"")
+        self.assertEqual(self.handoff("partial", "2")[0].returncode, 1)
+        sentinel.write_bytes(b"compiled")
+        for mode, available, resumed in [("partial", "2", "0"), ("none", "0", "5")]:
+            result, output = self.handoff(mode, available, resumed=resumed, PROJECT_OUTCOME="invalid")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"layer": "dependency"', result.stdout)
+            self.assertNotIn('"layer": "project"', result.stdout)
+            self.assertEqual(output, "previous=1\n")
+            self.assertEqual(sentinel.read_bytes(), b"compiled")
+
+    def test_complete_flag_follows_native_and_adopted_receipts(self):
+        result, output = self.handoff("auto", complete="true", PROJECT_OUTCOME="skipped")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("LEAN_RELEASE_HANDOFF seed=auto", result.stdout)
+        self.assertTrue(result.stdout.endswith("STRATALINT_ACTIONS_CACHE_SEEDED=0\n"))
+        self.assertEqual(output, "previous=1\nSTRATALINT_ACTIONS_CACHE_SEEDED=0\nSTRATALINT_ACTIONS_CACHE_SEEDED=1\n")
+        marker = self.cache / "pr-adopted.json"
+        marker.write_text(json.dumps(dict(repository=str(self.root), checkout=self.env["STRATALINT_CACHE_CHECKED_OUT_SHA"],
+                                          run="14", attempt="3", ref="refs/heads/dev", artifact=1, merged=True)))
+        result, output = self.handoff("complete", available="3", complete="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"status": "preparation-retained"', result.stdout)
+        self.assertEqual(output, "previous=1\nSTRATALINT_ACTIONS_CACHE_SEEDED=1\n")
+
+
 if __name__ == "__main__":
     unittest.main()

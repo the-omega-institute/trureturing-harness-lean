@@ -27,33 +27,3 @@ pub fn archive_path_byte(byte: u8) -> bool {
         || (48 <= byte && byte <= 57)
         || matches!(byte, 95 | 46 | 47 | 45 | 42)
 }
-
-pub enum RestoreDecision {
-    MissingMatch,
-    WrongPartition,
-    MissingDirectory,
-    Accepted,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {
-    RestoreDecision::MissingMatch => !succeeded || !has_key,
-    RestoreDecision::WrongPartition => succeeded && has_key && !same_partition,
-    RestoreDecision::MissingDirectory => succeeded && has_key && same_partition && !directory,
-    RestoreDecision::Accepted => succeeded && has_key && same_partition && directory,
-}))]
-pub fn restore_decision(
-    succeeded: bool,
-    has_key: bool,
-    same_partition: bool,
-    directory: bool,
-) -> RestoreDecision {
-    if !succeeded || !has_key {
-        RestoreDecision::MissingMatch
-    } else if !same_partition {
-        RestoreDecision::WrongPartition
-    } else if !directory {
-        RestoreDecision::MissingDirectory
-    } else {
-        RestoreDecision::Accepted
-    }
-}

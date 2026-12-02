@@ -9,6 +9,11 @@ import unittest
 
 BINARY = Path(sys.argv.pop(1)).resolve()
 
+# These literals also drive the native admission checks in the CLI crate.
+ACCEPTED_INPUT = "D5.Old"
+REJECTED_INPUTS = ["D5", "Reg", "", "D5.*", "D5.x-y", "D5.1a", "Reg.汉", "../D5.Old"]
+
+
 
 class ForkScope(unittest.TestCase):
     def setUp(self):
@@ -55,7 +60,7 @@ class ForkScope(unittest.TestCase):
             "Blueprint/D5/New.scribe.cs", "Blueprint/D5/Old.scribe.cs", "Blueprint/changed only.md"]))
 
     def test_registration_and_explicit_unchanged_paths(self):
-        self.assertEqual(self.select("D5.Old")["roots"], ["D5/Old.lean"])
+        self.assertEqual(self.select(ACCEPTED_INPUT)["roots"], ["D5/Old.lean"])
         self.write("Reg/D5/Old.lean")
         self.write("Reg/Standalone.lean")
         expected = ["D5/Old.lean", "Reg/D5/Old.lean", "Reg/Standalone.lean"]
@@ -66,7 +71,7 @@ class ForkScope(unittest.TestCase):
 
     def test_rejections(self):
         self.select(error="no Lean targets")
-        for module in ("D5", "Reg", "", "D5.*", "D5.x-y", "D5.1a", "Reg.汉", "../D5.Old"):
+        for module in REJECTED_INPUTS:
             self.select(module, error="expected an explicit D5/Reg dotted module")
         self.write("D5/New.lean")
         self.select(error="missing Blueprint Scribe: Blueprint/D5/New.scribe.cs")

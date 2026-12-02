@@ -1,19 +1,32 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 mod policy;
 mod restore;
 
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
 use std::env;
+#[cfg(not(verus_keep_ghost))]
 use std::error::Error;
+#[cfg(not(verus_keep_ghost))]
 use std::fs::{self, OpenOptions};
+#[cfg(not(verus_keep_ghost))]
 use std::io::Write;
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
+#[cfg(not(verus_keep_ghost))]
 use std::process::{Command, ExitCode};
 
+#[cfg(not(verus_keep_ghost))]
 const MANIFEST: &str = "Meta/ci-cache-paths.json";
+#[cfg(not(verus_keep_ghost))]
 const DEPENDENCY: &str = ".lake/packages";
+#[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registration {
@@ -21,6 +34,7 @@ struct Registration {
     layers: Layers,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Layers {
@@ -29,11 +43,20 @@ struct Layers {
     _project: Option<serde::de::IgnoredAny>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Filemap {
     files: Vec<toml::Table>,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn valid_archive_path(path: &str) -> bool {
+    (path == ".lake/packages" || path.starts_with(".lake/packages/"))
+        && path.bytes().all(policy::archive_path_byte)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn archive_paths(root: &Path) -> Result<Vec<String>> {
     let map: Filemap = toml::from_str(&fs::read_to_string(root.join("Meta/FILEMAP.toml"))?)?;
     let entries = map
@@ -49,10 +72,7 @@ fn archive_paths(root: &Path) -> Result<Vec<String>> {
         return Err("expected dependency paths in schema 1".into());
     }
     for path in &paths {
-        if !(path == DEPENDENCY || path.starts_with(".lake/packages/"))
-            || !path.bytes().all(policy::archive_path_byte)
-            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-        {
+        if !valid_archive_path(path) {
             return Err(format!("invalid dependency archive path: {path}").into());
         }
     }
@@ -63,6 +83,7 @@ fn archive_paths(root: &Path) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn revision(value: &str) -> bool {
     value.len() == 40
         && value
@@ -70,6 +91,7 @@ fn revision(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn mathlib(root: &Path) -> Result<String> {
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("lake-manifest.json"))?)?;
@@ -90,10 +112,12 @@ fn mathlib(root: &Path) -> Result<String> {
     Ok(rev.ok_or("missing resolved mathlib revision")?.to_owned())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn variable(key: &str) -> String {
     env::var(key).unwrap_or_default()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn save_allowed() -> bool {
     let event = variable("GITHUB_EVENT_NAME");
     let reference = variable("GITHUB_REF");
@@ -123,6 +147,7 @@ fn save_allowed() -> bool {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn decimal(key: &str) -> Result<String> {
     let raw = variable(key);
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -131,6 +156,7 @@ fn decimal(key: &str) -> Result<String> {
     Ok(raw)
 }
 
+#[cfg(not(verus_keep_ghost))]
 struct Snapshot {
     revision: String,
     system: &'static str,
@@ -139,6 +165,7 @@ struct Snapshot {
     key: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Snapshot {
     fn read(root: &Path) -> Result<Self> {
         let revision = mathlib(root)?;
@@ -165,6 +192,7 @@ impl Snapshot {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn keys(root: &Path) -> Result<()> {
     let snapshot = Snapshot::read(root)?;
     let Snapshot {
@@ -217,6 +245,7 @@ fn keys(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let res = match args.as_slice() {
@@ -238,6 +267,38 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("CI_INPUT_FAILED {e}");
             ExitCode::from(2)
+        }
+    }
+}
+
+// Cargo exercises the executable's actual parser with the same accepted and
+// rejected inputs that the command-boundary suite passes to the binary.
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn command_suite() -> &'static str {
+    include_str!("../../../tests/dependency_cache_keys.py")
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn command_suite_exercises_parser_boundaries() {
+        let suite = command_suite();
+        let literal = |name: &str| {
+            suite
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .expect("missing CLI fixture")
+        };
+        let accepted: String = serde_json::from_str(literal("ACCEPTED_INPUT = ")).unwrap();
+        let rejected: Vec<String> = serde_json::from_str(literal("REJECTED_INPUTS = ")).unwrap();
+        let accepts = |value: &str| valid_archive_path(value);
+        assert!(accepts(&accepted), "expected acceptance of {accepted:?}");
+        assert!(!rejected.is_empty());
+        for value in rejected {
+            assert!(!accepts(&value), "expected rejection of {value:?}");
         }
     }
 }

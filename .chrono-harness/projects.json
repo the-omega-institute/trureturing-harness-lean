@@ -12,7 +12,9 @@
     "dependency-cache",
     "dependency-cache-policy",
     "frozen-refresh",
-    "frozen-refresh-policy"
+    "frozen-refresh-policy",
+    "deposit",
+    "deposit-policy"
   ],
   "projects": [],
   "scripts": [
@@ -357,6 +359,72 @@
             ".chrono-harness/state/frozen-refresh/cargo",
             "--",
             "admission_tests::module_names_match_command_cases",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "deposit",
+      "language": "rust",
+      "path": "tools/deposit/src/main.rs",
+      "test_script": "deposit-policy",
+      "actions": {
+        "build": {
+          "operation": "build.deposit",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/deposit/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/deposit/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "deposit-policy",
+      "language": "rust",
+      "path": "tools/deposit/src/policy.rs",
+      "tests_for": "deposit",
+      "actions": {
+        "execute": {
+          "operation": "verify.deposit-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.deposit-policy.rlib,dep-info={operation_state}/verify.deposit-policy.rlib.d",
+            "tools/deposit/src/main.rs",
+            "-o",
+            "{operation_state}/verify.deposit-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.deposit-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/deposit/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/deposit/cargo",
+            "--",
+            "admission_tests::ledger_query_matches_command_cases",
             "--exact"
           ]
         }

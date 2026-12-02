@@ -58,6 +58,12 @@
           "test:frozen-refresh-policy"
         ],
         "report_path": ".chrono-harness/state/frozen-refresh-policy/check.json"
+      },
+      "deposit-policy": {
+        "tests": [
+          "test:deposit-policy"
+        ],
+        "report_path": ".chrono-harness/state/deposit-policy/check.json"
       }
     },
     "shared_operations": {},

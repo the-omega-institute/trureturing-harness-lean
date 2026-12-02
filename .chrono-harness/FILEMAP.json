@@ -47,7 +47,6 @@
     {"path": ".github/workflows/frozen-refresh.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/harness-check.yml", "owner": "host", "surface": "judge-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
     {"path": ".github/workflows/issue-roadmap.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
-    {"path": ".github/workflows/lean-toolchain.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/release.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": "AGENTS.md", "owner": "host", "surface": "instruction-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "symlink": "CLAUDE.md", "verification": {"role": "data", "roots": []}},
     {"path": "CLAUDE.md", "owner": "host", "surface": "instruction-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "data", "roots": []}},
@@ -57,7 +56,6 @@
     {"path": "tests/deposit.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/deposit.yml"}, {"kind": "test-execution", "to": "test:deposit-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/deposit/src/main.rs", "operation": "verify.deposit-policy"}]}},
     {"path": "tests/fork_scope.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/fork-scope.yml"}, {"kind": "test-execution", "to": "test:fork-scope-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/fork-scope/src/main.rs", "operation": "verify.fork-scope-policy"}]}},
     {"path": "tests/frozen_refresh.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}, {"kind": "test-execution", "to": "test:frozen-refresh-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/frozen-refresh/src/main.rs", "operation": "verify.frozen-refresh-policy"}]}},
-    {"path": "tests/lean_toolchain.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}, {"kind": "test-execution", "to": "test:lean-toolchain-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-toolchain/src/main.rs", "operation": "verify.lean-toolchain-policy"}]}},
     {"path": "tests/omega_release.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/check.yml"}, {"kind": "test-execution", "to": "test:omega-release-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/omega-release/src/main.rs", "operation": "verify.omega-release-policy"}]}},
     {"path": "tools/dependency-cache/.gitignore", "owner": "dependency-cache", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": "tools/dependency-cache/Cargo.lock", "owner": "dependency-cache", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/dependency-cache.yml"}], "verification": {"role": "data", "roots": []}},
@@ -80,11 +78,6 @@
     {"path": "tools/frozen-refresh/Cargo.toml", "owner": "frozen-refresh", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/frozen-refresh/src/main.rs", "owner": "frozen-refresh", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}, {"kind": "test-execution", "to": "test:frozen-refresh-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/frozen-refresh/src/main.rs", "operation": "verify.frozen-refresh-policy"}]}},
     {"path": "tools/frozen-refresh/src/policy.rs", "owner": "frozen-refresh-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}, {"kind": "test-execution", "to": "test:frozen-refresh-policy"}, {"kind": "runtime-input", "to": "file:tools/frozen-refresh/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/frozen-refresh/src/main.rs", "operation": "verify.frozen-refresh-policy"}]}},
-    {"path": "tools/lean-toolchain/Cargo.lock", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}], "verification": {"role": "data", "roots": []}},
-    {"path": "tools/lean-toolchain/Cargo.toml", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}], "verification": {"role": "data", "roots": []}},
-    {"path": "tools/lean-toolchain/mise.toml", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}], "verification": {"role": "data", "roots": []}},
-    {"path": "tools/lean-toolchain/src/main.rs", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}, {"kind": "test-execution", "to": "test:lean-toolchain-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-toolchain/src/main.rs", "operation": "verify.lean-toolchain-policy"}]}},
-    {"path": "tools/lean-toolchain/src/policy.rs", "owner": "lean-toolchain-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}, {"kind": "test-execution", "to": "test:lean-toolchain-policy"}, {"kind": "runtime-input", "to": "file:tools/lean-toolchain/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-toolchain/src/main.rs", "operation": "verify.lean-toolchain-policy"}]}},
     {"path": "tools/omega-release/Cargo.lock", "owner": "omega-release", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/check.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/omega-release/Cargo.toml", "owner": "omega-release", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/check.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/omega-release/README.md", "owner": "host", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
@@ -143,14 +136,6 @@
       ],
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152
-    },
-    "test:lean-toolchain-policy": {
-      "operations": [
-        "verify.lean-toolchain-policy",
-        "test.lean-toolchain-admission"
-      ],
-      "timeout_seconds": 300,
-      "output_limit_bytes": 2097152
     }
   },
   "cost_models": {
@@ -185,10 +170,6 @@
     },
     {
       "test": "deposit-policy",
-      "cost": "unmeasured"
-    },
-    {
-      "test": "lean-toolchain-policy",
       "cost": "unmeasured"
     }
   ]

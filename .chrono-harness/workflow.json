@@ -23,8 +23,7 @@
       "omega-release-policy",
       "dependency-cache-policy",
       "frozen-refresh-policy",
-      "deposit-policy",
-      "lean-toolchain-policy"
+      "deposit-policy"
     ],
     "bind": [
       "base",

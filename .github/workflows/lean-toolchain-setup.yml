@@ -1,5 +1,13 @@
 name: Lean toolchain setup
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -31,11 +39,17 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/toolchain-target
           PLATFORM: ${{ matrix.platform }}
+          RELEASE_VERSION: ${{ inputs.version }}
           MISE_CEILING_PATHS: ${{ github.workspace }}/tools
         run: |
           set -euo pipefail
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
           manifest=tools/toolchain-setup/Cargo.toml
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            version=$(cargo +1.95.0 metadata --manifest-path "$manifest" --locked --no-deps --format-version 1 |
+              jq -er '.packages[] | select(.name == "trureturing-lean-toolchain") | .version')
+            test "$version" = "$RELEASE_VERSION"
+          fi
           cargo +1.95.0 fmt --manifest-path "$manifest" --check
           cargo +1.95.0 build --release --locked --manifest-path "$manifest"
           bin="$CARGO_TARGET_DIR/release/trureturing-lean-toolchain"
@@ -55,6 +69,7 @@ jobs:
           if-no-files-found: error
           retention-days: 5
   historical:
+    needs: native
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Check out the historical consumer
@@ -73,7 +88,20 @@ jobs:
           python3 .github/scripts/install-tools.py
           tools/scripts/workflow/install-lean-toolchain.sh lean-toolchain --github-path "$GITHUB_PATH"
           "$HOME/.elan/bin/lake" --version > "$RUNNER_TEMP/lake-original"
-      - name: Select the historical toolchain using the released component
+      - name: Download the tested native installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: trureturing-lean-toolchain-linux-aarch64
+          path: ${{ runner.temp }}/toolchain-candidate
+      - name: Select the historical toolchain with the candidate binary
+        shell: bash
+        run: |
+          candidate="$RUNNER_TEMP/toolchain-candidate/trureturing-lean-toolchain-linux-aarch64"
+          chmod +x "$candidate"
+          "$candidate" lean-toolchain --github-path "$GITHUB_PATH"
+          "$HOME/.elan/bin/lake" --version | cmp "$RUNNER_TEMP/lake-original" -
+      - name: Exercise the pinned composite action in the historical checkout
+        if: github.ref_type != 'tag'
         uses: ./setup-owner/tools/toolchain-setup
       - name: Compare Lake and roll back the setup entry
         shell: bash

@@ -1,0 +1,61 @@
+name: Lean dependency cache keys
+on:
+  pull_request:
+    paths: ['.github/workflows/dependency-cache.yml', 'tools/dependency-cache/**', 'tests/dependency_cache_keys.py', '.config/mise/conf.d/**']
+  push:
+    branches: [dev]
+    paths: ['.github/workflows/dependency-cache.yml', 'tools/dependency-cache/**', 'tests/dependency_cache_keys.py', '.config/mise/conf.d/**']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
+        env:
+          MISE_CEILING_PATHS: ${{ github.workspace }}/tools
+        with:
+          working_directory: tools/dependency-cache
+          env: false
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Build and exercise the binary
+        env:
+          MISE_CEILING_PATHS: ${{ github.workspace }}/tools
+          CARGO_TARGET_DIR: ${{ runner.temp }}/dependency-target
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
+          cargo +1.95.0 fmt --manifest-path tools/dependency-cache/Cargo.toml --check
+          cargo +1.95.0 build --locked --release --manifest-path tools/dependency-cache/Cargo.toml
+          binary="$CARGO_TARGET_DIR/release/trureturing-dependency-cache"
+          mise -C tools/dependency-cache trust
+          MISE_ACTIVATE_AGGRESSIVE=1 mise -C tools/dependency-cache exec http:chrono-cache -- /usr/bin/env -C "$GITHUB_WORKSPACE" python3 -I -B tests/dependency_cache_keys.py "$binary"
+          cp "$binary" "$RUNNER_TEMP/trureturing-dependency-cache-$PLATFORM"
+      - name: Verify cache writer and archive path policy
+        if: matrix.platform != 'linux-aarch64'
+        run: |
+          mise trust
+          mise install http:verus
+          mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 \
+            tools/dependency-cache/src/policy.rs -o "$RUNNER_TEMP/dependency-policy.rlib"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-dependency-cache-${{ matrix.platform }}
+          path: ${{ runner.temp }}/trureturing-dependency-cache-${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 3

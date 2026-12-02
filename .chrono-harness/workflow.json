@@ -22,7 +22,8 @@
       "fork-scope-policy",
       "omega-release-policy",
       "dependency-cache-policy",
-      "frozen-refresh-policy"
+      "frozen-refresh-policy",
+      "deposit-policy"
     ],
     "bind": [
       "base",

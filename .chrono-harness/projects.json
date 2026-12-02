@@ -135,7 +135,7 @@
             "--output-json",
             "--compile",
             "--emit=link={operation_state}/verify.fork-scope-policy.rlib,dep-info={operation_state}/verify.fork-scope-policy.rlib.d",
-            "tools/fork-scope/src/policy.rs",
+            "tools/fork-scope/src/main.rs",
             "-o",
             "{operation_state}/verify.fork-scope-policy.rlib",
             "-Zchecksum-hash-algorithm=sha256"
@@ -144,6 +144,21 @@
             "version": "0.2026.04.24.f8e1704",
             "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
           }
+        },
+        "admission": {
+          "operation": "test.fork-scope-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/fork-scope/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/fork-scope/cargo",
+            "--",
+            "admission_tests::command_suite_exercises_parser_boundaries",
+            "--exact"
+          ]
         }
       }
     },
@@ -187,7 +202,7 @@
             "--output-json",
             "--compile",
             "--emit=link={operation_state}/verify.omega-release-policy.rlib,dep-info={operation_state}/verify.omega-release-policy.rlib.d",
-            "tools/omega-release/src/policy.rs",
+            "tools/omega-release/src/main.rs",
             "-o",
             "{operation_state}/verify.omega-release-policy.rlib",
             "-Zchecksum-hash-algorithm=sha256"
@@ -196,6 +211,21 @@
             "version": "0.2026.04.24.f8e1704",
             "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
           }
+        },
+        "admission": {
+          "operation": "test.omega-release-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/omega-release/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/omega-release/cargo",
+            "--",
+            "admission_tests::command_suite_exercises_parser_boundaries",
+            "--exact"
+          ]
         }
       }
     }

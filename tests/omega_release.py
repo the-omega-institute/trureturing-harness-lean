@@ -14,6 +14,11 @@ import unittest
 
 
 VERIFIER = Path(sys.argv.pop(1)).resolve()
+
+# These literals also drive the native admission checks in the CLI crate.
+ACCEPTED_INPUT = "v0.1.0"
+REJECTED_INPUTS = ["v0.1.0-rc.0", "v0.1", "v1.2.3-rc.01", "1.2.3"]
+
 ARCHIVE = "omegamath-aarch64-unknown-linux-gnu.tar.gz"
 PUBLISHED = "omegamath-release.json"
 REPOSITORY = "the-omega-institute/omegamath"
@@ -208,7 +213,7 @@ print('200', end='')
                     self.assertFalse(any(call[0] == "curl" for call in warmed))
 
     def test_repair_and_stable_tag(self):
-        dump(self.pin, {**self.published, "tag": "v0.1.0"})
+        dump(self.pin, {**self.published, "tag": ACCEPTED_INPUT})
         self.cache.parent.mkdir()
         self.cache.write_bytes(b"obsolete")
         calls = self.invoke()
@@ -300,11 +305,9 @@ print('200', end='')
                 lambda: mutated(self.pin, lambda x: x.update(toolchain="wrong")),
             ),
             (self.pin, lambda: mutated(self.pin, lambda x: x.update(assets={}))),
-            (
-                self.pin,
-                lambda: mutated(self.pin, lambda x: x.update(tag="v0.1.0-rc.0")),
-            ),
         ]
+        cases.extend((self.pin, lambda tag=tag: mutated(self.pin, lambda x: x.update(tag=tag)))
+                     for tag in REJECTED_INPUTS)
         for path, change in cases:
             with self.subTest(file=path):
                 original = path.read_bytes()

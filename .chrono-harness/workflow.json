@@ -38,7 +38,20 @@
     ],
     "evidence": ".chrono-harness/state/integration.json"
   },
-  "retirements": [],
+  "retirements": [
+    {
+      "kind": "script",
+      "id": "lean-toolchain",
+      "replacement": null,
+      "reason": "The original Lean toolchain producer and release workflow are maintained in PR #55."
+    },
+    {
+      "kind": "test",
+      "id": "lean-toolchain-policy",
+      "replacement": null,
+      "reason": "This admission test belongs to the withdrawn duplicate producer in PR #78."
+    }
+  ],
   "migrations": [],
   "historical_profiles": []
 }

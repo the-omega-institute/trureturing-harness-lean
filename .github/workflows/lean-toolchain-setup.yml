@@ -5,6 +5,7 @@ permissions:
 jobs:
   native:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -19,6 +20,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        env:
+          MISE_CEILING_PATHS: ${{ github.workspace }}/tools
         with:
           version: 2026.11.12
           cache: false
@@ -28,6 +31,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/toolchain-target
           PLATFORM: ${{ matrix.platform }}
+          MISE_CEILING_PATHS: ${{ github.workspace }}/tools
         run: |
           set -euo pipefail
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt

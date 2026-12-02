@@ -24,12 +24,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
+        env:
+          MISE_CEILING_PATHS: ${{ github.workspace }}/tools
         with:
+          working_directory: tools/dependency-cache
+          env: false
           version: 2026.11.12
           install: false
           cache: false
       - name: Build and exercise the binary
         env:
+          MISE_CEILING_PATHS: ${{ github.workspace }}/tools
           CARGO_TARGET_DIR: ${{ runner.temp }}/dependency-target
           PLATFORM: ${{ matrix.platform }}
         run: |

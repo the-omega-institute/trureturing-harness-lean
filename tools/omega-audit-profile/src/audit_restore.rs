@@ -4,8 +4,9 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -13,26 +14,65 @@ const RECORD_BYTES: u64 = 32 * MIB;
 const RESTORE_BYTES: u64 = 128 * MIB;
 const RECORDS: usize = 2048;
 
-fn component<T: DeserializeOwned>(
+fn invoke(
     program: &str,
     args: &[&std::ffi::OsStr],
     request: &Value,
-) -> Result<T> {
+    stderr: Stdio,
+) -> Result<Output> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(stderr)
         .spawn()?;
     let sent = serde_json::to_writer(
         child.stdin.take().ok_or("missing component input")?,
         request,
     );
     let out = child.wait_with_output()?;
+    if out.status.success() {
+        sent?;
+    }
+    Ok(out)
+}
+
+fn decode<T: DeserializeOwned>(program: &str, out: Output) -> Result<T> {
     if !out.status.success() {
         return Err(format!("{program} exited {}", out.status).into());
     }
-    sent?;
     Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn component<T: DeserializeOwned>(
+    program: &str,
+    args: &[&std::ffi::OsStr],
+    request: &Value,
+) -> Result<T> {
+    decode(program, invoke(program, args, request, Stdio::inherit())?)
+}
+
+fn acquire(root: &Path, mut request: Value) -> Result<Acquired> {
+    let args = &[
+        "protected-artifacts".as_ref(),
+        "--stage-parent".as_ref(),
+        root.as_os_str(),
+    ];
+    let output = invoke("chrono-ci", args, &request, Stdio::piped())?;
+    if output.status.code() == Some(1)
+        && output
+            .stderr
+            .starts_with(b"E_CI: unknown field `provenance_workers`, expected ")
+    {
+        request
+            .as_object_mut()
+            .ok_or("invalid artifact request")?
+            .remove("provenance_workers");
+        request["max_candidates"] = json!(12);
+        return component("chrono-ci", args, &request);
+    }
+    std::io::stderr().write_all(&output.stderr)?;
+    decode("chrono-ci", output)
 }
 
 #[derive(Deserialize)]
@@ -131,19 +171,11 @@ pub(super) fn restore() -> Result<()> {
     let request = json!({"repository":env::var("GITHUB_REPOSITORY")?,
        "repository_id":env::var("GITHUB_REPOSITORY_ID")?.parse::<u64>()?,
        "artifact":"omega-audit-results-v1","branches":branches,"workflow":".github/workflows/ci-current.yml",
-       "job":"omega-consumer","step":"Upload fresh Omega audit records","max_candidates":12,"timeout_ms":90000,
+       "job":"omega-consumer","step":"Upload fresh Omega audit records","max_candidates":100,"provenance_workers":4,"timeout_ms":90000,
        "request_timeout_ms":15000,"metadata_bytes":2*MIB,"archive_bytes":64*MIB,"total_bytes":RESTORE_BYTES});
     let temp = tempfile::tempdir_in(&directory)?;
     let root = temp.path();
-    let acquired: Acquired = component(
-        "chrono-ci",
-        &[
-            "protected-artifacts".as_ref(),
-            "--stage-parent".as_ref(),
-            root.as_os_str(),
-        ],
-        &request,
-    )?;
+    let acquired = acquire(root, request)?;
     child_path(&acquired.path, root, "artifacts-")?;
     let mut batches = Vec::new();
     let mut ids = Vec::new();

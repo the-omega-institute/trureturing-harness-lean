@@ -258,17 +258,20 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let res = match args.as_slice() {
         [command, flag, root] if command == "keys" && flag == "--repository" => {
-            keys(Path::new(root))
+            keys(Path::new(root)).map(|()| ExitCode::SUCCESS)
         }
         [command, flag, root, key_flag, key, outcome_flag, outcome, project @ ..]
             if command == "restore" && flag == "--repository" && key_flag == "--dependency-key"
                 && outcome_flag == "--dependency-outcome" => {
-                    restore::from_args(Path::new(root), key, outcome, project)
+                    restore::from_args(Path::new(root), key, outcome, project).map(|()| ExitCode::SUCCESS)
                 }
-        _ => Err("usage: trureturing-dependency-cache keys --repository DIR, or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
+        [command, flag, root] if command == "release-handoff" && flag == "--repository" => {
+            restore::release_handoff(Path::new(root))
+        }
+        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR, or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
     };
     match res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("CI_INPUT_FAILED {e}");
             ExitCode::from(2)

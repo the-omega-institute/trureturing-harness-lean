@@ -49,12 +49,73 @@ fn remove_report(
         }
 }
 
+enum HandoffMode {
+    AutoOrLegacy,
+    Complete,
+    Partial,
+    None,
+    ParallelOrRelease,
+    Unknown,
+}
+
+enum HandoffDecision {
+    Proceed,
+    Reject,
+    UnknownMode,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (matches!(result, HandoffDecision::UnknownMode) == (no_resume && matches!(mode, HandoffMode::Unknown))),
+    (matches!(result, HandoffDecision::Proceed) == (if no_resume {
+        match mode {
+            HandoffMode::AutoOrLegacy => true,
+            HandoffMode::Complete => shards && complete,
+            HandoffMode::Partial => shards && incomplete && partial_sentinel,
+            HandoffMode::None | HandoffMode::ParallelOrRelease => !has_build,
+            HandoffMode::Unknown => false,
+        }
+    } else {
+        resume_count && matches!(mode, HandoffMode::None | HandoffMode::Partial)
+    }))
+))]
+fn handoff_decision(
+    mode: HandoffMode,
+    no_resume: bool,
+    resume_count: bool,
+    shards: bool,
+    complete: bool,
+    incomplete: bool,
+    partial_sentinel: bool,
+    has_build: bool,
+) -> HandoffDecision {
+    use HandoffDecision::*;
+    let valid = if !no_resume {
+        resume_count && matches!(mode, HandoffMode::None | HandoffMode::Partial)
+    } else {
+        match mode {
+            HandoffMode::AutoOrLegacy => true,
+            HandoffMode::Complete => shards && complete,
+            HandoffMode::Partial => shards && incomplete && partial_sentinel,
+            HandoffMode::None | HandoffMode::ParallelOrRelease => !has_build,
+            HandoffMode::Unknown => return UnknownMode,
+        }
+    };
+    if valid {
+        Proceed
+    } else {
+        Reject
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::from_args;
+pub(crate) use native::{from_args, release_handoff};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{remove_report, restore_decision, RestoreDecision};
+    use super::{
+        handoff_decision, remove_report, restore_decision, HandoffDecision, HandoffMode,
+        RestoreDecision,
+    };
     use crate::{Result, Snapshot};
     use cap_fs_ext::DirExt;
     use cap_std::{ambient_authority, fs::Dir};
@@ -189,6 +250,93 @@ mod native {
         }
     }
 
+    fn positive_decimal(value: &str) -> bool {
+        value
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'1'..=b'9'))
+            && value.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    pub fn release_handoff(root: &Path) -> Result<std::process::ExitCode> {
+        use crate::variable;
+        use std::process::ExitCode;
+        let handoff = variable("HANDOFF");
+        let available = variable("AVAILABLE");
+        let complete = variable("COMPLETE");
+        let resumed = variable("RESUMED");
+        let mode = match handoff.as_str() {
+            "auto" | "legacy" => HandoffMode::AutoOrLegacy,
+            "complete" => HandoffMode::Complete,
+            "partial" => HandoffMode::Partial,
+            "none" => HandoffMode::None,
+            "parallel" | "release" => HandoffMode::ParallelOrRelease,
+            _ => HandoffMode::Unknown,
+        };
+        let build = root.join(".lake/build");
+        let no_resume = resumed == "0";
+        let sentinel = no_resume
+            && matches!(mode, HandoffMode::Partial)
+            && build
+                .join("lib/lean/D5/S0/Tower/GoldenGapWord.olean")
+                .metadata()
+                .is_ok_and(|m| m.len() > 0);
+        let has_build = no_resume
+            && matches!(mode, HandoffMode::None | HandoffMode::ParallelOrRelease)
+            && build.exists();
+        match handoff_decision(
+            mode,
+            no_resume,
+            positive_decimal(&resumed),
+            positive_decimal(&available),
+            complete == "true",
+            complete == "false",
+            sentinel,
+            has_build,
+        ) {
+            HandoffDecision::Proceed => (),
+            HandoffDecision::Reject => return Ok(ExitCode::FAILURE),
+            HandoffDecision::UnknownMode => {
+                eprintln!("LEAN_RELEASE_HANDOFF_ERROR invalid seed mode");
+                return Ok(ExitCode::from(2));
+            }
+        }
+        println!("LEAN_RELEASE_HANDOFF seed={handoff} available={available} complete={complete} resumed={resumed}");
+        let dependency_key = variable("DEPENDENCY_KEY");
+        let dependency_outcome = variable("DEPENDENCY_OUTCOME");
+        let dependency = Action::parse(
+            "dependency",
+            dependency_key.as_ref(),
+            dependency_outcome.as_ref(),
+        )?;
+        let project_key = variable("PROJECT_KEY");
+        let project_outcome = variable("PROJECT_OUTCOME");
+        let project = if available == "0" && no_resume {
+            Some(Action::parse(
+                "project",
+                project_key.as_ref(),
+                project_outcome.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        restore(root, dependency, project)?;
+        if complete == "true" {
+            // Shard completeness sets the flag after the native restore, including adopted preparations.
+            let output = variable("GITHUB_ENV");
+            if let Err(error) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(output)
+                .and_then(|mut file| file.write_all(b"STRATALINT_ACTIONS_CACHE_SEEDED=1\n"))
+            {
+                eprintln!("cannot append the complete seed flag: {error}");
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+
     pub fn from_args(
         root: &Path,
         key: &OsStr,
@@ -205,6 +353,10 @@ mod native {
             }
             _ => return Err("expected --project-key KEY --project-outcome OUTCOME".into()),
         };
+        restore(root, dependency, project)
+    }
+
+    fn restore(root: &Path, dependency: Action<'_>, project: Option<Action<'_>>) -> Result<()> {
         let root = root.canonicalize()?;
         let snapshot = Snapshot::read(&root)?;
         let repo = Dir::open_ambient_dir(&root, ambient_authority())?;

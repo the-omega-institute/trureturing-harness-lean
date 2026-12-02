@@ -14,7 +14,9 @@
     "frozen-refresh",
     "frozen-refresh-policy",
     "deposit",
-    "deposit-policy"
+    "deposit-policy",
+    "lean-toolchain",
+    "lean-toolchain-policy"
   ],
   "projects": [],
   "scripts": [
@@ -425,6 +427,72 @@
             ".chrono-harness/state/deposit/cargo",
             "--",
             "admission_tests::ledger_query_matches_command_cases",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lean-toolchain",
+      "language": "rust",
+      "path": "tools/lean-toolchain/src/main.rs",
+      "test_script": "lean-toolchain-policy",
+      "actions": {
+        "build": {
+          "operation": "build.lean-toolchain",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/lean-toolchain/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/lean-toolchain/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lean-toolchain-policy",
+      "language": "rust",
+      "path": "tools/lean-toolchain/src/policy.rs",
+      "tests_for": "lean-toolchain",
+      "actions": {
+        "execute": {
+          "operation": "verify.lean-toolchain-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.lean-toolchain-policy.rlib,dep-info={operation_state}/verify.lean-toolchain-policy.rlib.d",
+            "tools/lean-toolchain/src/main.rs",
+            "-o",
+            "{operation_state}/verify.lean-toolchain-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.lean-toolchain-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/lean-toolchain/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/lean-toolchain/cargo",
+            "--",
+            "admission_tests::installation_matches_command_cases",
             "--exact"
           ]
         }

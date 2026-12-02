@@ -64,6 +64,12 @@
           "test:deposit-policy"
         ],
         "report_path": ".chrono-harness/state/deposit-policy/check.json"
+      },
+      "lean-toolchain-policy": {
+        "tests": [
+          "test:lean-toolchain-policy"
+        ],
+        "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
       }
     },
     "shared_operations": {},

@@ -122,7 +122,17 @@ mod native {
             .iter()
             .map(|(key, value)| format!("{}: {}", Value::from(*key), Value::from(*value)))
             .collect::<Vec<_>>();
-        format!("{{{}}}", fields.join(", "))
+        // The Actions receipt and record format uses ASCII JSON, including surrogate pairs.
+        let mut ascii = String::new();
+        for unit in format!("{{{}}}", fields.join(", ")).encode_utf16() {
+            if unit < 0x7f {
+                ascii.push(unit as u8 as char);
+            } else {
+                use std::fmt::Write;
+                write!(ascii, "\\u{unit:04x}").expect("writing to a string");
+            }
+        }
+        ascii
     }
 
     fn receipt(layer: &str, status: &str, extra: &[(&str, &str)]) {

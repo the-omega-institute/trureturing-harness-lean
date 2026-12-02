@@ -200,6 +200,14 @@ class Restore(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in inspector.iterdir()), ["inputs.json.bak", "report.zip.directory"])
         self.assertEqual([p.name for p in stratalint.iterdir()], ["report.zip"])
 
+    def test_rejected_project_key_uses_ascii_json(self):
+        key = "other-一-😀" + chr(127)
+        result, env = self.combined(key, "failure")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(json.dumps(key), result.stdout)
+        self.assertTrue(result.stdout.isascii())
+        self.assertEqual(env, "previous=1\nSTRATALINT_ACTIONS_CACHE_SEEDED=0\n")
+
     def test_project_skip_reject_and_adoption(self):
         build = self.root / ".lake/build"
         build.mkdir()

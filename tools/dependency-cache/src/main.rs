@@ -161,8 +161,7 @@ struct Snapshot {
     revision: String,
     system: &'static str,
     arch: &'static str,
-    prefix: String,
-    key: String,
+    suffix: String,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -180,27 +179,36 @@ impl Snapshot {
             "x86_64" => "x64",
             arch => arch,
         };
-        let prefix = format!("lean-dependency-v4-{revision}-{system}-{arch}-");
-        let key = format!("{prefix}{run}-{attempt}");
         Ok(Self {
             revision,
             system,
             arch,
-            prefix,
-            key,
+            suffix: format!("{run}-{attempt}"),
         })
+    }
+
+    fn prefix(&self, generation: &str) -> String {
+        format!(
+            "lean-{generation}-{}-{}-{}-",
+            self.revision, self.system, self.arch
+        )
+    }
+
+    fn key(&self, prefix: &str) -> String {
+        format!("{prefix}{}", self.suffix)
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn keys(root: &Path) -> Result<()> {
     let snapshot = Snapshot::read(root)?;
+    let prefix = snapshot.prefix("dependency-v4");
+    let key = snapshot.key(&prefix);
     let Snapshot {
         revision: rev,
         system,
         arch,
-        prefix,
-        key,
+        ..
     } = snapshot;
     let paths = archive_paths(root)?;
     let platform = format!("{system}-{arch}");
@@ -252,15 +260,12 @@ fn main() -> ExitCode {
         [command, flag, root] if command == "keys" && flag == "--repository" => {
             keys(Path::new(root))
         }
-        [command, flag, root, key_flag, key, outcome_flag, outcome]
+        [command, flag, root, key_flag, key, outcome_flag, outcome, project @ ..]
             if command == "restore" && flag == "--repository" && key_flag == "--dependency-key"
                 && outcome_flag == "--dependency-outcome" => {
-                    match (key.to_str(), outcome.to_str()) {
-                        (Some(key), Some(outcome)) => restore::run(Path::new(root), key, outcome),
-                        _ => Err("expected UTF-8 Actions restore inputs".into()),
-                    }
+                    restore::from_args(Path::new(root), key, outcome, project)
                 }
-        _ => Err("usage: trureturing-dependency-cache keys --repository DIR, or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME".into()),
+        _ => Err("usage: trureturing-dependency-cache keys --repository DIR, or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,

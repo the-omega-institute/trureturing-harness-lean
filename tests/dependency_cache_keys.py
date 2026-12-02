@@ -164,5 +164,88 @@ class Restore(unittest.TestCase):
         self.assertEqual((local / "keep").read_text(), "kept")
 
 
+    def combined(self, project_key, project_outcome, dependency_outcome="success"):
+        output = self.root / "actions-env"
+        output.write_text("previous=1\n")
+        result = subprocess.run([
+            BINARY, "restore", "--repository", self.root,
+            "--dependency-key", self.prefix + "1-2", "--dependency-outcome", dependency_outcome,
+            "--project-key", project_key, "--project-outcome", project_outcome,
+        ], env=self.env | {"GITHUB_ENV": str(output)}, text=True, capture_output=True)
+        return result, output.read_text()
+
+    def test_combined_restore_removes_only_retired_reports(self):
+        build = self.root / ".lake/build"
+        inspector = build / "lean-inspector"
+        stratalint = build / "stratalint"
+        inspector.mkdir(parents=True)
+        stratalint.mkdir()
+        (inspector / "report.zip.part").write_bytes(b"archive")
+        (inspector / "inputs.json").symlink_to(self.record)
+        (inspector / "report.zip.directory").mkdir()
+        (inspector / "inputs.json.bak").write_bytes(b"saved")
+        (stratalint / "raw-lean-report.json.old").write_bytes(b"retired")
+        (stratalint / "report.zip").write_bytes(b"saved")
+        prefix = f"lean-project-push-{self.revision}-{self.platform}-"
+        matched = prefix + "2-1"
+        p, env = self.combined(matched, "success", dependency_outcome="cancelled")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        dependency, project, flag = p.stdout.splitlines()
+        self.assertEqual(json.loads(dependency.removeprefix("LEAN_ACTIONS_CACHE "))["status"], "miss")
+        self.assertEqual(json.loads(project.removeprefix("LEAN_ACTIONS_CACHE ")),
+                         dict(layer="project", status="restored", key=matched, requested_key=prefix + "14-3",
+                              partition=f"{self.revision}/{self.platform}", transport="actions-native"))
+        self.assertEqual(flag, "STRATALINT_ACTIONS_CACHE_SEEDED=1")
+        self.assertEqual(env, f"previous=1\n{flag}\n")
+        self.assertEqual(sorted(p.name for p in inspector.iterdir()), ["inputs.json.bak", "report.zip.directory"])
+        self.assertEqual([p.name for p in stratalint.iterdir()], ["report.zip"])
+
+    def test_rejected_project_key_uses_ascii_json(self):
+        key = "other-一-😀" + chr(127)
+        result, env = self.combined(key, "failure")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(json.dumps(key), result.stdout)
+        self.assertTrue(result.stdout.isascii())
+        self.assertEqual(env, "previous=1\nSTRATALINT_ACTIONS_CACHE_SEEDED=0\n")
+
+    def test_invalid_layer_inputs_leave_checkout_and_actions_untouched(self):
+        for key, dependency_outcome, project_outcome, message in [
+            ("ok", "invalid", "skipped", "invalid Actions dependency restore outcome"),
+            ("ok", "skipped", "invalid", "invalid Actions project restore outcome"),
+            (b"bad-\xff", "success", "success", "expected UTF-8 Actions restore inputs"),
+        ]:
+            with self.subTest(message=message):
+                result, env = self.combined(key, project_outcome, dependency_outcome)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr.strip(), f"CI_INPUT_FAILED {message}")
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(env, "previous=1\n")
+                self.assertEqual(self.record.read_text(), "stale")
+
+    def test_project_skip_reject_and_adoption(self):
+        build = self.root / ".lake/build"
+        build.mkdir()
+        (build / "sentinel").write_bytes(b"saved")
+        p, env = self.combined("", "skipped")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(env, "previous=1\nSTRATALINT_ACTIONS_CACHE_SEEDED=0\n")
+        self.assertTrue((build / "sentinel").is_file())
+        marker = self.cache / "pr-adopted.json"
+        marker.write_text(json.dumps(dict(repository=str(self.root), checkout=self.env["STRATALINT_CACHE_CHECKED_OUT_SHA"],
+                                          run="14", attempt="3", ref="refs/heads/dev", artifact=2, merged=True)))
+        p, env = self.combined("other-partition", "success")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout.removeprefix("LEAN_ACTIONS_CACHE "))["status"], "preparation-retained")
+        self.assertEqual(env, "previous=1\n")
+        self.assertTrue((build / "sentinel").is_file())
+        marker.unlink()
+        p, env = self.combined("other-partition", "success")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Actions seed is outside the selected partition", p.stdout)
+        self.assertEqual(env, "previous=1\nSTRATALINT_ACTIONS_CACHE_SEEDED=0\n")
+        self.assertFalse(build.exists())
+        self.assertTrue(self.packages.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()

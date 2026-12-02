@@ -233,16 +233,18 @@ mod native {
     }
 
     impl<'a> Action<'a> {
-        fn parse(key: &'a OsStr, outcome: &'a OsStr) -> Result<Self> {
-            let key = key.to_str().ok_or("expected UTF-8 Actions cache key")?;
+        fn parse(layer: &str, key: &'a OsStr, outcome: &'a OsStr) -> Result<Self> {
+            let key = key
+                .to_str()
+                .ok_or("expected UTF-8 Actions restore inputs")?;
             let outcome = outcome
                 .to_str()
-                .ok_or("expected UTF-8 Actions restore outcome")?;
+                .ok_or("expected UTF-8 Actions restore inputs")?;
             if !matches!(
                 outcome,
                 "" | "success" | "failure" | "cancelled" | "skipped"
             ) {
-                return Err("invalid Actions restore outcome".into());
+                return Err(format!("invalid Actions {layer} restore outcome").into());
             }
             Ok(Self { key, outcome })
         }
@@ -302,11 +304,16 @@ mod native {
         println!("LEAN_RELEASE_HANDOFF seed={handoff} available={available} complete={complete} resumed={resumed}");
         let dependency_key = variable("DEPENDENCY_KEY");
         let dependency_outcome = variable("DEPENDENCY_OUTCOME");
-        let dependency = Action::parse(dependency_key.as_ref(), dependency_outcome.as_ref())?;
+        let dependency = Action::parse(
+            "dependency",
+            dependency_key.as_ref(),
+            dependency_outcome.as_ref(),
+        )?;
         let project_key = variable("PROJECT_KEY");
         let project_outcome = variable("PROJECT_OUTCOME");
         let project = if available == "0" && no_resume {
             Some(Action::parse(
+                "project",
                 project_key.as_ref(),
                 project_outcome.as_ref(),
             )?)
@@ -336,13 +343,13 @@ mod native {
         outcome: &OsStr,
         remaining: &[OsString],
     ) -> Result<()> {
-        let dependency = Action::parse(key, outcome)?;
+        let dependency = Action::parse("dependency", key, outcome)?;
         let project = match remaining {
             [] => None,
             [key_flag, key, outcome_flag, outcome]
                 if key_flag == "--project-key" && outcome_flag == "--project-outcome" =>
             {
-                Some(Action::parse(key, outcome)?)
+                Some(Action::parse("project", key, outcome)?)
             }
             _ => return Err("expected --project-key KEY --project-outcome OUTCOME".into()),
         };

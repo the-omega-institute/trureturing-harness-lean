@@ -1,8 +1,15 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 mod policy;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env,
     error::Error,
@@ -12,10 +19,14 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+#[cfg(not(verus_keep_ghost))]
 const REPO: &str = "the-omega-institute/omegamath";
+#[cfg(not(verus_keep_ghost))]
 const ARCHIVE: &str = "omegamath-aarch64-unknown-linux-gnu.tar.gz";
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Package {
     name: String,
@@ -23,12 +34,14 @@ struct Package {
     rev: Option<String>,
     url: Option<String>,
 }
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Manifest {
     #[serde(rename = "packagesDir")]
     packages_dir: Option<PathBuf>,
     packages: Vec<Package>,
 }
+#[cfg(not(verus_keep_ghost))]
 impl Manifest {
     fn package(&self, name: &str) -> Result<&Package> {
         let mut matches = self.packages.iter().filter(|p| p.name == name);
@@ -41,25 +54,30 @@ impl Manifest {
         Ok(one)
     }
 }
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Product {
     #[serde(default)]
     require: Vec<Dependency>,
 }
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Dependency {
     name: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_reader(fs::File::open(path)?)?)
 }
+#[cfg(not(verus_keep_ghost))]
 fn field<'a>(document: &'a Value, name: &str) -> Result<&'a str> {
     document
         .get(name)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing string field {name}").into())
 }
+#[cfg(not(verus_keep_ghost))]
 fn run(command: &mut Command) -> Result<()> {
     let status = command.status()?;
     if !status.success() {
@@ -71,6 +89,7 @@ fn run(command: &mut Command) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(not(verus_keep_ghost))]
 fn output(command: &mut Command, input: Option<&[u8]>) -> Result<String> {
     command.stdout(Stdio::piped());
     if input.is_some() {
@@ -95,6 +114,28 @@ fn output(command: &mut Command, input: Option<&[u8]>) -> Result<String> {
     }
     Ok(String::from_utf8(result.stdout)?.trim().to_owned())
 }
+/// Numeric version and release-candidate components contain at least one ASCII digit.
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid ==
+    (bytes.len() > 0 && forall|i: int| 0 <= i < bytes.len() ==> 48 <= #[trigger] bytes@[i] <= 57)))]
+fn numeric_component(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), forall|j: int| 0 <= j < i ==> 48 <= #[trigger] bytes@[j] <= 57,
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        if bytes[i] < 48 || bytes[i] > 57 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn valid_tag(tag: &str) -> bool {
     let Some(tag) = tag.strip_prefix('v') else {
         return false;
@@ -102,17 +143,19 @@ fn valid_tag(tag: &str) -> bool {
     let (version, rc) = tag
         .split_once("-rc.")
         .map_or((tag, None), |(v, r)| (v, Some(r)));
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let digits = |part: &str| numeric_component(part.as_bytes());
     version.split('.').count() == 3
         && version.split('.').all(digits)
         && rc.is_none_or(|r| digits(r) && !r.starts_with('0'))
 }
+#[cfg(not(verus_keep_ghost))]
 fn digest(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
 }
+#[cfg(not(verus_keep_ghost))]
 fn fetch(
     tag: &str,
     asset: &str,
@@ -137,6 +180,7 @@ fn fetch(
         .stdout(Stdio::null()))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn verify(root: &Path, install_only: bool) -> Result<()> {
     let primary: Manifest = json(&root.join("lake-manifest.json"))?;
     let reg: Manifest = json(&root.join("Reg/lake-manifest.json"))?;
@@ -280,6 +324,7 @@ fn verify(root: &Path, install_only: bool) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(not(verus_keep_ghost))]
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let outcome = match args.as_slice() {
@@ -298,5 +343,37 @@ fn main() {
     if let Err(error) = outcome {
         eprintln!("OMEGAMATH_RELEASE_ERROR {error}");
         std::process::exit(1);
+    }
+}
+
+// Cargo exercises the executable's actual parser with the same accepted and
+// rejected inputs that the command-boundary suite passes to the binary.
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn command_suite() -> &'static str {
+    include_str!("../../../tests/omega_release.py")
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn command_suite_exercises_parser_boundaries() {
+        let suite = command_suite();
+        let literal = |name: &str| {
+            suite
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .expect("missing CLI fixture")
+        };
+        let accepted: String = serde_json::from_str(literal("ACCEPTED_INPUT = ")).unwrap();
+        let rejected: Vec<String> = serde_json::from_str(literal("REJECTED_INPUTS = ")).unwrap();
+        let accepts = |value: &str| valid_tag(value);
+        assert!(accepts(&accepted), "expected acceptance of {accepted:?}");
+        assert!(!rejected.is_empty());
+        for value in rejected {
+            assert!(!accepts(&value), "expected rejection of {value:?}");
+        }
     }
 }

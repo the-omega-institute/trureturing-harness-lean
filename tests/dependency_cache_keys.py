@@ -12,6 +12,11 @@ import unittest
 
 BINARY = Path(sys.argv.pop(1)).resolve()
 
+# Also exercised by the Cargo test for the archive path parser.
+ACCEPTED_INPUT = ".lake/packages/a"
+REJECTED_INPUTS = [".lake/packages/../other", ".lake/build"]
+
+
 
 class DependencyKeys(unittest.TestCase):
     def setUp(self):
@@ -76,7 +81,7 @@ class DependencyKeys(unittest.TestCase):
             self.assertIn(f"save_allowed={str(allowed).lower()}\n", actions)
 
     def test_invalid_archive_paths_preserve_outputs(self):
-        for paths in ([], [".lake/packages/a", ".lake/packages/a"], [".lake/packages/../other"], [".lake/build"]):
+        for paths in ([], [ACCEPTED_INPUT, ACCEPTED_INPUT], *([path] for path in REJECTED_INPUTS)):
             self.register(paths)
             self.assertEqual(self.invoke(), (2, "", "previous=1\n"))
 

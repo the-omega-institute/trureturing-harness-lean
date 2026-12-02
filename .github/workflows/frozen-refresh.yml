@@ -23,12 +23,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
-        with:
-          env: false
-          version: 2026.11.12
-          install: false
-          cache: false
       - name: Build and exercise the binary
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/refresh-target
@@ -41,6 +35,13 @@ jobs:
           binary="$CARGO_TARGET_DIR/release/trureturing-frozen-refresh"
           python3 -I -B tests/frozen_refresh.py "$binary"
           cp "$binary" "$RUNNER_TEMP/trureturing-frozen-refresh-$PLATFORM"
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
+        if: matrix.platform != 'linux-aarch64'
+        with:
+          env: false
+          version: 2026.11.12
+          install: false
+          cache: false
       - name: Verify module names and refresh batch bounds
         if: matrix.platform != 'linux-aarch64'
         run: |

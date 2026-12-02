@@ -1,0 +1,182 @@
+"""Exercise the frozen refresh command using the same downstream command interfaces as Make."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+PROGRAM = Path(sys.argv.pop(1)).resolve()
+VALID_SEGMENTS = "A Z9 A_b AZa09 D5 X_Frontier"
+INVALID_SEGMENTS = "a 0A _A A.z A-b Aé"
+CLI = "tools/StrataLint.Cli/bin/Release/net10.0/StrataLint.dll"
+PRODUCER = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll"
+
+
+class FrozenRefresh(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="refresh consumer ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / "Golden/Frozen/state"
+        self.trace = self.root / "calls.jsonl"
+        for name in ["lakefile.toml", "lean-toolchain"]:
+            (self.root / name).touch()
+        programs = self.root / "bin"
+        programs.mkdir()
+        self.env = {**os.environ, "PATH": f"{programs}:{os.environ['PATH']}"}
+        self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
+        self.env.pop("FAIL_STEP", None)
+        for name in ["dotnet", "python3", "bash"]:
+            # Allow the adopted shell entry to start its embedded Python during comparison.
+            shim = programs / name
+            shim.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys
+from pathlib import Path
+
+command = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if command == "python3" and args == ["-B", "-"]:
+    os.execv(sys.executable, [sys.executable, *args])
+step = {"python3": "prepare", "bash": "report"}.get(command)
+if command == "dotnet":
+    step = "build" if args[0] == "build" else "align"
+with open("calls.jsonl", "a") as calls:
+    calls.write(json.dumps([step, args, os.getenv("STRATALINT_LEAN_PRODUCER_DLL")]) + "\\n")
+if os.getenv("FAIL_STEP") == step:
+    sys.exit(19)
+if step == "report":
+    Path(args[args.index("--output") + 1]).write_text(args[args.index("--targets") + 1])
+if step == "align":
+    report = Path(args[args.index("--candidate-lean-report") + 1]).read_text()
+    modules = [p.removesuffix(".lean").replace("/", ".") for p in args[6::2]]
+    assert report == " ".join(modules)
+""")
+            shim.chmod(0o755)
+
+    def call(self, *args, code=0):
+        command = ["/bin/bash", PROGRAM] if PROGRAM.suffix == ".sh" else [PROGRAM]
+        result = subprocess.run([*command, *args], cwd=self.root, env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result)
+        return result
+
+    def select(self, module):
+        path = f"{module}.lean"
+        for entry in [self.state / (path + ".json"), self.root / path]:
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.touch()
+        return path
+
+    def calls(self):
+        return [json.loads(line) for line in self.trace.read_text().splitlines()]
+
+    def test_empty(self):
+        for existing in [False, True]:
+            if existing:
+                self.state.mkdir(parents=True)
+            self.assertEqual(self.call().stdout, "FROZEN_REFRESH_OK selectors=0\n")
+            self.assertFalse(self.trace.exists())
+
+    def test_usage(self):
+        for name in ["lakefile.toml", "lean-toolchain"]:
+            with self.subTest(name=name):
+                (self.root / name).unlink()
+                self.assertIn("from the consumer root", self.call(code=2).stderr)
+                (self.root / name).touch()
+        self.assertIn("from the consumer root", self.call("unexpected", code=2).stderr)
+        self.assertFalse(self.trace.exists())
+
+    def test_invalid_record(self):
+        self.select("D5/Valid")
+        for name in ["D5/Bad.lean", "D5/X.json", "D5/M.lean.json.json",
+                     *(f"D5/{s}.lean.json" for s in INVALID_SEGMENTS.split())]:
+            with self.subTest(name=name):
+                entry = self.state / name
+                entry.touch()
+                self.assertIn(f"FROZEN_REFRESH_INVALID state path Golden/Frozen/state/{name}",
+                              self.call(code=1).stderr)
+                entry.unlink()
+        self.assertFalse(self.trace.exists())
+
+    def test_source_missing(self):
+        source = self.select("D5/Absent")
+        (self.root / source).unlink()
+        self.assertIn(f"FROZEN_REFRESH_INVALID missing source {source}", self.call(code=1).stderr)
+        self.assertFalse(self.trace.exists())
+
+    def test_state_type(self):
+        self.state.parent.mkdir(parents=True)
+        for target in [None, self.root, self.root / "missing"]:
+            if target is None:
+                self.state.touch()
+            else:
+                self.state.symlink_to(target)
+            self.assertIn("FROZEN_REFRESH_INVALID state root", self.call(code=1).stderr)
+            self.state.unlink()
+        self.assertFalse(self.trace.exists())
+
+    def test_state_links(self):
+        source = self.select("D5/Accepted")
+        for target in [self.root, self.root / source, self.root / "missing"]:
+            link = self.state / "D5/Link.lean.json"
+            link.symlink_to(target)
+            self.assertIn("FROZEN_REFRESH_INVALID state path", self.call(code=1).stderr)
+            link.unlink()
+        self.assertFalse(self.trace.exists())
+
+    def check_batches(self, paths):
+        count = len(paths)
+        result = self.call()
+        calls = iter(self.calls())
+        self.assertEqual(next(calls), ["build", ["build", "tools/StrataLint.Cli/StrataLint.Cli.csproj",
+                                                  "-c", "Release", "--nologo"],
+                                       self.env.get("STRATALINT_LEAN_PRODUCER_DLL")])
+        producer = self.env.get("STRATALINT_LEAN_PRODUCER_DLL", str(self.root.resolve() / PRODUCER))
+        expected_output = []
+        for start in range(0, count, 32):
+            batch = sorted(paths)[start:start + 32]
+            targets = " ".join(s.removesuffix(".lean").replace("/", ".") for s in batch)
+            expected_output.append(f"FROZEN_REFRESH_BATCH selectors={start + 1}-{start + len(batch)}/{count}")
+            self.assertEqual(next(calls), ["prepare", ["-B", "tools/lean-inspector/build_inputs.py",
+                                                       "prepare", "--targets", targets], producer])
+            step, args, actual_producer = next(calls)
+            report = args[-1]
+            self.assertEqual([step, args, actual_producer],
+                             ["report", ["tools/scripts/report/lean-report-scoped.sh", "--targets",
+                                         targets, "--output", report], producer])
+            self.assertEqual(next(calls), ["align", [CLI, "ledger-align", "--refresh-annotations",
+                                                     "--candidate-lean-report", report,
+                                                     *(arg for s in batch for arg in ["--selector", s])], producer])
+            self.assertFalse(Path(report).parent.exists())
+        self.assertEqual(list(calls), [])
+        self.assertEqual(result.stdout.splitlines(), [*expected_output, f"FROZEN_REFRESH_OK selectors={count}"])
+
+    def test_module_names(self):
+        self.check_batches([self.select(f"D5/{name}") for name in VALID_SEGMENTS.split()])
+
+    def test_batch_boundary(self):
+        paths = [self.select(f"D5/A{n:02}") for n in reversed(range(32))]
+        self.check_batches(paths)
+        self.trace.unlink()
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = "caller-supplied.dll"
+        self.check_batches([*paths, self.select("D5/A32")])
+
+    def test_child_failure_stops_following_steps(self):
+        self.select("D5/Selected")
+        steps = ["build", "prepare", "report", "align"]
+        for i, step in enumerate(steps):
+            with self.subTest(step=step):
+                self.env["FAIL_STEP"] = step
+                result = self.call(code=1)
+                self.assertEqual(result.stderr.strip(), "FROZEN_REFRESH_FAILED exit=19")
+                self.assertNotIn("FROZEN_REFRESH_OK", result.stdout)
+                self.assertEqual([c[0] for c in self.calls()], steps[:i + 1])
+                self.trace.unlink()
+
+
+if __name__ == "__main__":
+    unittest.main()

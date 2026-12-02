@@ -52,6 +52,12 @@
           "test:dependency-cache-policy"
         ],
         "report_path": ".chrono-harness/state/dependency-cache-policy/check.json"
+      },
+      "frozen-refresh-policy": {
+        "tests": [
+          "test:frozen-refresh-policy"
+        ],
+        "report_path": ".chrono-harness/state/frozen-refresh-policy/check.json"
       }
     },
     "shared_operations": {},

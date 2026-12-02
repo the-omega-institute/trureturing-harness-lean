@@ -8,21 +8,27 @@ inputs:
 runs:
   using: composite
   steps:
+    - id: location
+      shell: bash
+      run: |
+        directory=$(cd "$GITHUB_ACTION_PATH" && pwd -P)
+        echo "directory=$directory" >> "$GITHUB_OUTPUT"
+        echo "parent=$(dirname "$directory")" >> "$GITHUB_OUTPUT"
     - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
       env:
-        MISE_TRUSTED_CONFIG_PATHS: ${{ github.action_path }}
-        MISE_CEILING_PATHS: ${{ github.action_path }}/..
+        MISE_TRUSTED_CONFIG_PATHS: ${{ steps.location.outputs.directory }}
+        MISE_CEILING_PATHS: ${{ steps.location.outputs.parent }}
       with:
         version: 2026.11.12
         cache: false
         env: false
         export_path: false
-        working_directory: ${{ github.action_path }}
+        working_directory: ${{ steps.location.outputs.directory }}
         install_args: http:elan-init http:trureturing-lean-toolchain
     - name: Select the toolchain and verify Lake
       shell: bash
       env:
-        MISE_TRUSTED_CONFIG_PATHS: ${{ github.action_path }}
-        MISE_CEILING_PATHS: ${{ github.action_path }}/..
+        MISE_TRUSTED_CONFIG_PATHS: ${{ steps.location.outputs.directory }}
+        MISE_CEILING_PATHS: ${{ steps.location.outputs.parent }}
         TOOLCHAIN_FILE: ${{ inputs.toolchain-file }}
-      run: mise -C "$GITHUB_ACTION_PATH" exec http:elan-init http:trureturing-lean-toolchain -- trureturing-lean-toolchain "$GITHUB_WORKSPACE/$TOOLCHAIN_FILE" --github-path "$GITHUB_PATH"
+      run: mise -C "$MISE_TRUSTED_CONFIG_PATHS" exec http:elan-init http:trureturing-lean-toolchain -- trureturing-lean-toolchain "$GITHUB_WORKSPACE/$TOOLCHAIN_FILE" --github-path "$GITHUB_PATH"

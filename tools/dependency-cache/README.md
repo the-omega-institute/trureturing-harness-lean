@@ -3,3 +3,9 @@
 The trureturing current job uses `trureturing-dependency-cache keys --repository DIR` to select its Elan and Lake dependency caches. Put the pinned `chrono-cache` on PATH. The command reads the resolved mathlib revision, raw Lean toolchain pin, FILEMAP registration and dependency archive paths. It prints the snapshot fields and appends their Actions representation to `GITHUB_OUTPUT` when set. The snapshot key includes the run ID and attempt. A failed check exits 2 before publishing the cache selection.
 
 The Verus functions govern the cache save decision and allowed archive path bytes. Native tests exercise the input manifests, checkout-relative path validation, file hashing through Chrono Cache and multiline Actions output.
+
+The current job passes the matched Actions key and outcome to
+`trureturing-dependency-cache restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME`.
+A hit requires a successful restore, the selected mathlib and platform partition, a snapshot run and attempt, and a Lake packages directory. The command writes the checkout stamp and reports the accepted key. A valid input digest in the snapshot also records its provenance for a later save. Skipped restores keep local packages. Rejected restores discard the supplied package directory. An already adopted PR artifact bound to this checkout and attempt takes precedence.
+
+Verus checks the production restore decision against the observed action outcome, key, partition and directory status. The native tests exercise key parsing, directory and record operations, adoption identity and the Actions receipt.

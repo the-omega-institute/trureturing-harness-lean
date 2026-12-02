@@ -46,13 +46,13 @@ jobs:
           mise -C tools/dependency-cache trust
           MISE_ACTIVATE_AGGRESSIVE=1 mise -C tools/dependency-cache exec http:chrono-cache -- /usr/bin/env -C "$GITHUB_WORKSPACE" python3 -I -B tests/dependency_cache_keys.py "$binary"
           cp "$binary" "$RUNNER_TEMP/trureturing-dependency-cache-$PLATFORM"
-      - name: Verify cache writer and archive path policy
+      - name: Verify cache writer, archive path and restore decisions
         if: matrix.platform != 'linux-aarch64'
         run: |
           mise trust
           mise install http:verus
           mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 \
-            tools/dependency-cache/src/policy.rs -o "$RUNNER_TEMP/dependency-policy.rlib"
+            tools/dependency-cache/src/main.rs -o "$RUNNER_TEMP/dependency-policy.rlib"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-dependency-cache-${{ matrix.platform }}

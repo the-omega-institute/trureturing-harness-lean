@@ -1,4 +1,4 @@
-_commit: v0.1.66
+_commit: v0.1.66-5-g9f367b6
 _src_path: gh:chrono-harness/chrono-harness-copier
 check_command: chrono-harness check
 check_landed_dependencies: false
@@ -13,7 +13,7 @@ dependabot_updates:
     package-ecosystem: github-actions
     schedule:
         interval: daily
-dev_branch: "dev"
+dev_branch: dev
 features:
 - cache
 - ci
@@ -44,7 +44,7 @@ native_check_keep_seconds: 0
 project_guide: ''
 publisher_workflow: Release
 release_plan: {}
-repository: "the-omega-institute/trureturing-harness-lean"
+repository: the-omega-institute/trureturing-harness-lean
 required_check: check
 roadmap_actions_lock: false
 strict_host_adapters: {}

@@ -234,10 +234,13 @@ def restore(root, name, version, destination, chrono, admission, *, with_report=
                budget=budget)
         if staged_install:
             group = {'groups': [{'id': name, 'paths': paths}]}
+            install = ['install-groups', '--stage', compiler_stage, '--host-root', destination]
+            if budget is not None:
+                # Chrono acquires the destination lock inside the transaction.
+                install.append('--try-lock')
             # Finish the live install and its rollback even if the budget or a
             # cancellation arrives after the handoff.
-            result = transfer(chrono, ['install-groups', '--stage', compiler_stage, '--host-root', destination],
-                              group, budget=budget, final_install=True)
+            result = transfer(chrono, install, group, budget=budget, final_install=True)
             if result['restored'] != [name]:
                 publication_kind = 'paired publication' if with_report else 'publication'
                 raise ValueError(f'local products conflict with the {publication_kind}')

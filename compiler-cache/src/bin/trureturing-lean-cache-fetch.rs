@@ -78,7 +78,7 @@ fn checks_the_tag_and_checkout_before_addressed_routing() {
 
 #[cfg(test)]
 #[test]
-fn selects_the_release_operation_budget() {
+fn selects_the_numeric_release_operation_budget() {
     use route_policy::operation_timeout;
 
     assert_eq!(operation_timeout(None), Some(1800));
@@ -103,6 +103,7 @@ fn selects_the_release_operation_budget() {
     ] {
         assert_eq!(operation_timeout(Some(input)), None);
     }
+    // The Python adapter applies the active interpreter's digit limit.
     let leading_zeros = format!("{}1", "0".repeat(5000));
     assert_eq!(operation_timeout(Some(leading_zeros.as_bytes())), Some(1));
 }
@@ -272,9 +273,10 @@ fn run() -> io::Result<ExitCode> {
         Route::Addressed => {
             let request = request.expect("addressed requests have parsed arguments");
             let configured = std::env::var_os(TIMEOUT);
-            let seconds =
-                route_policy::operation_timeout(configured.as_deref().map(OsStr::as_encoded_bytes))
-                    .ok_or_else(|| io::Error::other(format!("{TIMEOUT} must be 1..21600")))?;
+            let raw = configured.as_deref().map(OsStr::as_encoded_bytes);
+            let seconds = route_policy::operation_timeout(raw)
+                .ok_or_else(|| io::Error::other(format!("{TIMEOUT} must be 1..21600")))?;
+            let digits = raw.map_or(0, <[u8]>::len);
             // Keep the cache guard and its children in the process that receives cancellation.
             return Err(Command::new("python3")
                 .arg(component.join("fetch.py"))
@@ -282,6 +284,7 @@ fn run() -> io::Result<ExitCode> {
                 .arg(&request.tag)
                 .arg(&request.targets[0])
                 .arg(seconds.to_string())
+                .arg(digits.to_string())
                 .arg(&executable)
                 .args(&args)
                 .exec());

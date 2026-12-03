@@ -1,11 +1,13 @@
 """Exercise admitted compiler publication installs through the released Chrono archive commands."""
 from copy import deepcopy
+import fcntl
 from hashlib import sha256
 from io import BytesIO
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -116,6 +118,25 @@ def exercise_final_install(exact, report, stage):
         report.chrono(command, [], {}, budget=budget, final_install=True)
 
 
+def mock_live_install():
+    cancel, command, stage_flag, staged, root_flag, target, lock_flag = sys.argv[1:]
+    assert (command, stage_flag, root_flag, lock_flag) == ('install-groups', '--stage', '--host-root', '--try-lock')
+    group, = json.load(sys.stdin)['groups']
+    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if cancel == 'True':
+                os.kill(os.getppid(), signal.SIGTERM)
+            sys.exit(2)
+        for path in group['paths']:
+            os.link(Path(staged) / path, Path(target) / path)
+        print(json.dumps({'restored': [group['id']]}))
+    finally:
+        os.close(fd)
+
+
 def exercise_restore_workspace(stage):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import exact
@@ -143,11 +164,11 @@ def exercise_restore_workspace(stage):
         'recheck': None,
     }
 
-    def run(argv, **kwargs):
-        assert argv[0] == tools / 'trureturing-compiler-publication', argv
-        if argv[1] in ('checkout', 'recheck'):
-            assert argv[-1] == admission
-        return SimpleNamespace(returncode=0, stdout=json.dumps(responses[argv[1]]))
+    def policy(executable, command, record, *paths, budget):
+        assert executable == tools / 'trureturing-compiler-publication', executable
+        if command in ('checkout', 'recheck'):
+            assert paths[-1] == admission
+        return responses[command]
 
     def download(asset, path, **kwargs):
         assert path.parent.parent == destination, path
@@ -160,18 +181,24 @@ def exercise_restore_workspace(stage):
 
     def paired(*args, admission, budget):
         assert admission == tools / 'trureturing-report-admission'
-        assert budget is None
         work = args[-2]
         unpacked = work / 'report'
         unpacked.mkdir()
         (unpacked / report_path).write_bytes(b'report')
         return unpacked, [report_path]
 
+    cancel_on_contention = False
+    chrono = report.chrono
+
     def transfer(program, args, request, *, budget, final_install=False):
-        assert budget is None
-        command, _, unpacked, _, target = args
+        command, _, unpacked, _, target, *flags = args
         assert command == 'install-groups'
         assert unpacked.stat().st_dev == target.stat().st_dev
+        if final_install and budget is not None:
+            assert target == destination and flags == ['--try-lock'], args
+            fixture = ['-B', __file__, str(cancel_on_contention)]
+            return chrono(sys.executable, [*fixture, *args], request, budget=budget, final_install=True)
+        assert flags == [] and final_install == (target == destination), args
         group, = request['groups']
         assert group['id'] == module
         if any((target / path).exists() for path in group['paths']):
@@ -180,7 +207,7 @@ def exercise_restore_workspace(stage):
             os.link(unpacked / path, target / path)
         return {'restored': [module]}
 
-    with (patch.object(exact.subprocess, 'run', side_effect=run), patch.object(exact, 'api', return_value={}),
+    with (patch.object(exact, 'policy', side_effect=policy), patch.object(exact, 'api', return_value={}),
           patch.object(exact, 'download', side_effect=download), patch.object(restore, 'admit_staged', side_effect=admit),
           patch.object(report, 'paired_report', side_effect=paired), patch.object(report, 'chrono', side_effect=transfer)):
         assert exact.restore(root, module, 'version', destination, 'chrono', entry, with_report=True) == module
@@ -191,6 +218,41 @@ def exercise_restore_workspace(stage):
         assert list(destination.iterdir()) == [destination / report_path]
         assert exact.restore(root, module, 'version', destination, 'chrono', entry) == module
         assert (destination / product).read_bytes() == b'compiler'
+        (destination / product).unlink()
+
+        (destination / report_path).rename(destination / 'unaffected')
+
+        def restore_with_budget(seconds):
+            return exact.restore(root, module, 'version', destination, 'chrono', entry,
+                                 with_report=True, budget=exact.OperationBudget(seconds))
+
+        def interrupted(signum, _frame):
+            raise InterruptedError(signum)
+
+        fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with TestCase().assertRaises(subprocess.CalledProcessError) as error:
+                restore_with_budget(1)
+            assert error.exception.returncode == 2
+            assert [p.name for p in destination.iterdir()] == ['unaffected']
+
+            cancel_on_contention = True
+            previous = signal.signal(signal.SIGTERM, interrupted)
+            try:
+                with TestCase().assertRaises(InterruptedError) as error:
+                    restore_with_budget(5)
+                assert error.exception.args == (signal.SIGTERM,)
+                assert [p.name for p in destination.iterdir()] == ['unaffected']
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+        finally:
+            os.close(fd)
+        assert restore_with_budget(5) == module
+        assert {p.name: p.read_bytes() for p in destination.iterdir()} == {
+            product: b'compiler', report_path: b'report', 'unaffected': b'report',
+        }
+        (destination / 'unaffected').unlink()
         (destination / product).unlink()
 
     parent_link = stage / 'parent-link'
@@ -213,3 +275,7 @@ def exercise_restore_workspace(stage):
         assert restore.restore_one(root, module, destination, index, remote, 'chrono', entry) == module
         assert (destination / product).read_bytes() == b'compiler'
         assert sorted(p.name for p in destination.iterdir()) == sorted([product, report_path])
+
+
+if __name__ == '__main__':
+    mock_live_install()

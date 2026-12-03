@@ -93,6 +93,7 @@ def exercise_route(fetch):
             env = {k: v for k, v in os.environ.items() if k not in (
                 'GITHUB_ACTIONS', 'STRATALINT_ACTIONS_CACHE_SEEDED', 'LEAN_COMPILER_CACHE',
                 'STRATALINT_CACHE_REPO', TIMEOUT, 'REQUEST_DELAYS', 'CANCEL_FETCH', 'REPORT_AVAILABLE',
+                'PYTHONINTMAXSTRDIGITS',
             )}
             env.update(PATH=str(component) + os.pathsep + env['PATH'], HOME=str(root), **settings)
             return subprocess.run(args, cwd=root, env=env, text=True, capture_output=True, timeout=10)
@@ -112,16 +113,28 @@ def exercise_route(fetch):
             assert_compatibility(run(arguments[:-1] + ['lean-modules-' + source]))
 
         requests = root / 'requests'
+        guard_area = root / '.cache/stratalint-lean-cache-guards'
         for invalid in ('', '0', '21601', '+1', '１'):
             outcome = receipt(run(arguments, **{TIMEOUT: invalid}), 1)
             assert outcome == dict(status='miss', reason=f'{TIMEOUT} must be 1..21600')
             assert not requests.exists()
 
+        for digits, settings in [(4301, {}), (641, {'PYTHONINTMAXSTRDIGITS': '640'})]:
+            outcome = receipt(run(arguments, **{TIMEOUT: '21600'.zfill(digits)}, **settings), 1)
+            assert outcome == dict(status='miss', reason=f'{TIMEOUT} must be 1..21600'), outcome
+            assert not requests.exists() and not guard_area.exists()
+        for digits, settings in [(4300, {}), (4301, {'PYTHONINTMAXSTRDIGITS': '0'}),
+                                 (640, {'PYTHONINTMAXSTRDIGITS': '640'}),
+                                 (4301, {'PYTHONINTMAXSTRDIGITS': '4500'})]:
+            assert_compatibility(run(arguments, **{TIMEOUT: '21600'.zfill(digits)}, **settings))
+            assert 'releases/tags/' + VERSION in requests.read_text().splitlines()
+            requests.unlink()
+
         def assert_cleanup():
             lake = root / '.lake'
             assert not list(lake.glob('build/.lean-module-restore.*'))
             guard = hashlib.sha256(os.fsencode(lake)).hexdigest() + '.lock'
-            with (root / '.cache/stratalint-lean-cache-guards' / guard).open('a+b') as lock:
+            with (guard_area / guard).open('a+b') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         def timeout(delays, last_request, *, seconds='00001', **settings):

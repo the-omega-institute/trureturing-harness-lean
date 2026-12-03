@@ -28,7 +28,11 @@ def receipt(status, **fields):
 
 
 def main():
-    root_arg, version, module, seconds, launcher, *arguments = sys.argv[1:]
+    root_arg, version, module, seconds, digits, launcher, *arguments = sys.argv[1:]
+    # Rust admits the numeric value. The legacy int(raw) also counted leading zeros.
+    digit_limit = sys.get_int_max_str_digits()
+    if digit_limit and int(digits) > digit_limit:
+        raise ValueError('STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600')
     budget = OperationBudget(int(seconds))
     root = Path(root_arg).resolve()
     lake = root / '.lake'

@@ -2,6 +2,7 @@ mod policy;
 mod preparation;
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -29,16 +30,58 @@ fn requested(request: &[Identity]) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
     Ok(request.iter().map(encode).collect::<Result<_, _>>()?)
 }
 
-fn verify_rows() -> Result<(), Box<dyn Error>> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectedRequest {
+    identities: Vec<Identity>,
+    roots: BTreeSet<String>,
+    trusted_rows: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectedRow {
+    identity: Identity,
+    digest: String,
+    missing_material: bool,
+}
+
+fn verify_rows(protected: bool) -> Result<(), Box<dyn Error>> {
     let mut lines = io::stdin().lock().lines();
-    let request: Vec<Identity> =
-        serde_json::from_str(&lines.next().ok_or("missing scoped request")??)?;
+    let header = lines.next().ok_or("missing scoped request")??;
+    let (request, roots, trusted_rows) = if protected {
+        let request: ProtectedRequest = serde_json::from_str(&header)?;
+        let members: BTreeSet<_> = request.identities.iter().map(|row| &row.module).collect();
+        if request.roots.is_empty() || !request.roots.iter().all(|name| members.contains(name)) {
+            return Err("protected roots must belong to the independent scope".into());
+        }
+        if !request
+            .trusted_rows
+            .keys()
+            .any(|name| members.contains(name))
+        {
+            return Err("protected report has no selected row in the independent scope".into());
+        }
+        (request.identities, request.roots, request.trusted_rows)
+    } else {
+        (
+            serde_json::from_str(&header)?,
+            BTreeSet::new(),
+            BTreeMap::new(),
+        )
+    };
     let expected = requested(&request)?;
     let mut observed = Vec::with_capacity(expected.len());
     let mut previous = None;
     let mut output = io::stdout().lock();
     for line in lines {
-        let identity: Identity = serde_json::from_str(&line?)?;
+        let line = line?;
+        let (identity, material) = if protected {
+            let row: ProtectedRow = serde_json::from_str(&line)?;
+            (row.identity, Some((row.digest, row.missing_material)))
+        } else {
+            (serde_json::from_str(&line)?, None)
+        };
         let position = request
             .binary_search_by(|member| member.module.cmp(&identity.module))
             .map_err(|_| "scoped source/import membership mismatch")?;
@@ -50,7 +93,29 @@ fn verify_rows() -> Result<(), Box<dyn Error>> {
         }
         previous = Some(position);
         observed.push(bytes);
-        writeln!(output, "accepted")?;
+        let reply = match material {
+            None => "accepted",
+            Some((digest, missing)) => {
+                let selected = trusted_rows.get(&identity.module).map(String::as_bytes);
+                match policy::protected_materials(
+                    selected,
+                    digest.as_bytes(),
+                    roots.contains(&identity.module),
+                    missing,
+                ) {
+                    policy::MaterialCheck::Reject => {
+                        return Err(format!(
+                            "protected row or required material mismatch: {}",
+                            identity.module
+                        )
+                        .into());
+                    }
+                    policy::MaterialCheck::Full => "full",
+                    policy::MaterialCheck::Digest => "digest",
+                }
+            }
+        };
+        writeln!(output, "{reply}")?;
         output.flush()?;
     }
     if !policy::complete_scope(&expected, &observed) {
@@ -94,7 +159,8 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [flag] if flag == "--preparation-targets" => preparation::print_targets(),
-        [flag] if flag == "--verify-identities" => verify_rows(),
+        [flag] if flag == "--verify-identities" => verify_rows(false),
+        [flag] if flag == "--verify-protected-identities" => verify_rows(true),
         [request, output] => assemble(Path::new(request), Path::new(output)),
         _ => Err("usage: trureturing-scoped-report REQUEST OUTPUT < canonical-rows.jsonl".into()),
     };

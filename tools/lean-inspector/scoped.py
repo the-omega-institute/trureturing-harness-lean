@@ -22,11 +22,15 @@ import tempfile
 import zipfile
 
 import build_work
+from compiled_scope import discover_scope
 import materials
 import native
+from program_inputs import checked_workspace
 import publication as public
 
 SCHEMA = 'stratalint-scoped-lean-report-v2'
+FACT_SCHEMA = 'stratalint-scoped-lean-report-facts-v1'
+FACT_SELECTION = 'lean-report-fact-selection-v1'
 PROVENANCE_SCHEMA = 'stratalint-scoped-lean-report-provenance-v1'
 ATTESTATION_SCHEMA = 'stratalint-scoped-lean-report-input-attestation-v1'
 MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
@@ -133,20 +137,66 @@ def write_sidecars(report, inputs, origins):
         schema=PROVENANCE_SCHEMA, inputs=inputs, report_sha256=sha, module_origins=origins)))
 
 
-def checked_scope_rows(report, current):
+def protected_rows():
+    path = os.environ.get('STRATALINT_REPORT_FACT_SELECTION')
+    if not path:
+        raise ValueError('protected report requires its cache restore selection')
+    selection = materials.require_keys(public.read_json(Path(path).read_bytes()),
+                                       {'schema', 'keys', 'rows'}, 'protected report selection')
+    if selection['schema'] != FACT_SELECTION:
+        raise ValueError('invalid protected report selection schema')
+    for field in ('keys', 'rows'):
+        table = selection[field]
+        if not isinstance(table, dict) or any(
+                not MODULE.fullmatch(name) or not isinstance(digest, str) or not public.HEX.fullmatch(digest)
+                for name, digest in table.items()):
+            raise ValueError('invalid protected report selection ' + field)
+    if not selection['keys'] or not selection['keys'].keys() <= selection['rows'].keys():
+        raise ValueError('incomplete protected report selection')
+    return selection['rows']
+
+
+def checked_scope_rows(report, current, *, protected):
     verifier = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
-    with subprocess.Popen([verifier, '--verify-identities'], stdin=subprocess.PIPE,
+    identities = native.scoped_identities(current)
+    if protected:
+        flag = '--verify-protected-identities'
+        request = dict(identities=identities, roots=current['scope']['roots'], trusted_rows=protected_rows())
+    else:
+        flag, request = '--verify-identities', identities
+    with subprocess.Popen([verifier, flag], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child:
         try:
-            child.stdin.write(materials.canonical_json(native.scoped_identities(current)))
-            archive = public.member(report, '.materials.zip')
-            for row in public.validated_rows(report, archive, schema=SCHEMA):
+            child.stdin.write(materials.canonical_json(request))
+            child.stdin.flush()
+
+            def check(row, missing=False):
                 identity = {key: row[key] for key in ('module', 'source_path', 'source_sha256', 'imports')}
-                child.stdin.write(materials.canonical_json(identity))
-                child.stdin.flush()
-                if child.stdout.readline() != b'accepted\n':
-                    raise ValueError('scoped source/import membership mismatch')
-                yield row
+                if protected:
+                    digest = hashlib.sha256(materials.canonical_json(
+                        dict(schema=materials.REPORT_SCHEMA, modules=[row]))).hexdigest()
+                    message = dict(identity=identity, digest=digest, missing_material=missing)
+                else:
+                    message = identity
+                try:
+                    child.stdin.write(materials.canonical_json(message))
+                    child.stdin.flush()
+                except BrokenPipeError as error:
+                    raise ValueError('scoped verifier rejected its input') from error
+                reply = child.stdout.readline()
+                if protected and reply in (b'full\n', b'digest\n'):
+                    return reply == b'full\n'
+                if not protected and reply == b'accepted\n':
+                    return True
+                raise ValueError('scoped source/import membership or protected materials mismatch')
+
+            archive = public.member(report, '.materials.zip')
+            with closing(public.validated_rows(report, archive, schema=FACT_SCHEMA if protected else SCHEMA,
+                                               material_check=check if protected else None)) as rows:
+                for row in rows:
+                    if not protected:
+                        check(row)
+                    yield row
             child.stdin.close()
             if child.wait():
                 raise ValueError('incomplete scoped report membership')
@@ -162,7 +212,9 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     if public.member(report, '.sha256').read_text(encoding='ascii') != f'{sha}  {report.name}\n':
         raise ValueError('scoped report SHA mismatch')
     provenance = public.read_json(public.member(report, '.provenance.json').read_bytes())
-    materials.require_keys(provenance, {'schema', 'inputs', 'report_sha256', 'module_origins'}, 'scoped provenance')
+    protected = isinstance(provenance, dict) and provenance.get('protected_facts') is True
+    fields = {'schema', 'inputs', 'report_sha256', 'module_origins'}
+    materials.require_keys(provenance, fields | ({'protected_facts'} if protected else set()), 'scoped provenance')
     current = capture(repository, scope, utilities)
     if (provenance['schema'] != PROVENANCE_SCHEMA or provenance['report_sha256'] != sha
             or provenance['inputs'] != current or expected is not None and expected != current):
@@ -174,7 +226,7 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     materials.require_keys(origins, {row['module'] for row in scope['modules']}, 'scoped production origins')
     obligations = {entry['modulePath']: entry for entry in current['utilities']}
     template_inputs = public.selection.Selection(repository)
-    with closing(checked_scope_rows(report, current)) as rows:
+    with closing(checked_scope_rows(report, current, protected=protected)) as rows:
         for row in rows:
             public.check_origin(origins[row['module']], row)
             public.validate_template_sources([row], repository, inputs=template_inputs)
@@ -190,11 +242,12 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
 
 
 class Entry:
-    def __init__(self, repository, temporary, logs):
+    def __init__(self, repository, temporary, logs, *, driver='lake'):
         self.root = Path(repository).resolve()
         self.temporary, self.logs = Path(temporary), Path(logs)
         self.environment = dict(os.environ, FULL_BUILD='0')
-        self.lake = self.environment.get('LAKE_BIN') or shutil.which('lake')
+        self.driver = driver
+        self.lake = None
         self.producer = self.environment.get('STRATALINT_LEAN_PRODUCER_DLL')
 
     def phase(self, name, command, *, environment=None):
@@ -220,6 +273,9 @@ class Entry:
             self.phase('producer-check', [sys.executable, '-B', str(Path(native.__file__)),
                                           'check-workspace-producer', str(self.root)])
         self.environment['STRATALINT_LEAN_PRODUCER_DLL'] = self.producer
+        if self.driver == 'direct':
+            return
+        self.lake = self.environment.get('LAKE_BIN') or shutil.which('lake')
         if not self.lake or not Path(self.lake).is_absolute() or not os.access(self.lake, os.X_OK):
             raise ValueError('an installed Lake toolchain is required (LAKE_BIN)')
         self.environment['LAKE_BIN'] = self.lake
@@ -232,7 +288,7 @@ class Entry:
         return ['/bin/bash', str(self.root / 'tools/scripts/worktree/lean-cache-run.sh'), '--prebuilt',
                 *self.lake_workspace(*arguments)]
 
-    def discover(self, roots, *, writer_owned=False):
+    def discover(self, roots, *, writer_owned=False, prepared=None):
         inputs = public.selection.Selection(self.root)
         inputs.validate('lean-report')
         if not set(roots) <= inputs.modules().keys():
@@ -259,11 +315,14 @@ class Entry:
             if any(not MODULE.fullmatch(name) for name in entry['inputModules']):
                 raise ValueError('invalid utility input module')
         request, output = self.temporary / 'scope-request.json', self.temporary / 'selected-modules.json'
-        request.write_bytes(materials.canonical_json(dict(roots=roots, modules=sorted(inputs.modules()),
-            utilities=utilities, utility_inputs=utility_inputs)))
-        workspace = self.lake_workspace if writer_owned else self.guarded
-        self.phase('scope', workspace('script', 'run', 'leanInspector/reportScope', str(request), str(output)))
-        scope = public.read_json(output.read_bytes())
+        data = dict(roots=roots, modules=sorted(inputs.modules()), utilities=utilities, utility_inputs=utility_inputs)
+        if prepared is None:
+            request.write_bytes(materials.canonical_json(data))
+            workspace = self.lake_workspace if writer_owned else self.guarded
+            self.phase('scope', workspace('script', 'run', 'leanInspector/reportScope', str(request), str(output)))
+            scope = public.read_json(output.read_bytes())
+        else:
+            scope = discover_scope(self.root, data, module_sources=prepared.module_sources)
         check_scope(self.root, scope, roots)
         self.environment['STRATALINT_INSPECTOR_SCOPE_FILE'] = str(output)
         self.environment['STRATALINT_INSPECTOR_UTILITY_INPUT'] = str(utility_file)
@@ -316,6 +375,15 @@ def produce(entry, output, scope, utilities):
     print(f'SCOPED_LEAN_REPORT path={output} sha256={public.digest(output)}', flush=True)
 
 
+def verify_prebuilt(root, request_path):
+    request = public.read_json(request_path.read_bytes())
+    output = Path(request['report'])
+    entry = Entry(root, request_path.parent, request_path.parent / 'logs', driver='direct')
+    with checked_workspace(root, environment=entry.environment) as workspace:
+        scope, utilities = entry.discover(request['roots'], prepared=workspace)
+        validate_bundle(output, root, scope, utilities=utilities)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('targets', 'produce', 'verify'))
@@ -345,21 +413,23 @@ def main():
         temporary = Path(directory)
         startup_logs = temporary / 'logs'
         startup_logs.mkdir()
-        entry = Entry(root, temporary, startup_logs)
-        driver = os.environ.get('STRATALINT_SCOPED_REPORT_DRIVER', 'direct')
-        if args.command == 'verify' and driver not in ('direct', 'lake'):
+        driver = os.environ.get('STRATALINT_SCOPED_REPORT_DRIVER', 'direct') if args.command == 'verify' else 'lake'
+        if driver not in ('direct', 'lake'):
             raise ValueError('STRATALINT_SCOPED_REPORT_DRIVER must be lake or direct')
+        entry = Entry(root, temporary, startup_logs, driver=driver)
         entry.provision()
         # Keep scope discovery logs separate from publication and verification.
         if args.command == 'verify':
-            try:
+            if driver == 'direct':
+                request = temporary / 'verify.json'
+                request.write_bytes(materials.canonical_json(dict(report=str(output), roots=roots)))
+                subprocess.run(['dotnet', entry.producer, 'with-cache-reader', '--prebuilt', '--',
+                                sys.executable, '-B', str(Path(__file__).resolve()),
+                                '--verify-prebuilt', str(root), str(request)],
+                               cwd=root, env=entry.environment, check=True)
+            else:
                 scope, utilities = entry.discover(roots)
                 validate_bundle(output, root, scope, utilities=utilities)
-            except Exception as error:
-                if driver == 'direct':
-                    print(f'lean-report-scoped: {error}', file=sys.stderr)
-                    raise SystemExit(1) from error
-                raise
             print('SCOPED_LEAN_REPORT_VERIFIED path=' + str(output))
             return
         scope, utilities = entry.discover(roots)
@@ -377,11 +447,15 @@ def main():
 
 
 if __name__ == '__main__':
+    prebuilt = len(sys.argv) == 4 and sys.argv[1] == '--verify-prebuilt'
     try:
-        main()
+        if prebuilt:
+            verify_prebuilt(*map(Path, sys.argv[2:]))
+        else:
+            main()
     except subprocess.CalledProcessError as error:
         print(f'lean-report-scoped: command failed with exit {error.returncode}', file=sys.stderr)
-        sys.exit(error.returncode if 0 < error.returncode < 126 else 1)
+        sys.exit(error.returncode if not prebuilt and 0 < error.returncode < 126 else 1)
     except (OSError, UnicodeError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
         print(f'lean-report-scoped: {error}', file=sys.stderr)
-        sys.exit(2)
+        sys.exit(1 if prebuilt else 2)

@@ -88,6 +88,59 @@ fn emission_accepts_only_matching_rows_and_requires_the_complete_sequence() {
 }
 
 #[test]
+fn protected_emission_checks_every_selected_digest_and_requires_root_material() {
+    let inherited =
+        json!({"module":"A","source_path":"A.lean","source_sha256":"sha256:a","imports":[]});
+    let root =
+        json!({"module":"B","source_path":"B.lean","source_sha256":"sha256:b","imports":["A"]});
+    let fresh =
+        json!({"module":"C","source_path":"C.lean","source_sha256":"sha256:c","imports":[]});
+    let header = json!({
+        "identities":[inherited, root, fresh], "roots":["B"],
+        "trusted_rows":{"A":"inherited-digest","B":"root-digest","Outside":"another-selected-digest"}
+    });
+    let rows = [
+        json!({"identity":inherited,"digest":"inherited-digest","missing_material":true}),
+        json!({"identity":root,"digest":"root-digest","missing_material":false}),
+        json!({"identity":fresh,"digest":"fresh-digest","missing_material":false}),
+    ];
+    let verify = |header: &serde_json::Value, rows: &[serde_json::Value]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-scoped-report"))
+            .arg("--verify-protected-identities")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{header}").unwrap();
+        for row in rows {
+            writeln!(input, "{row}").unwrap();
+        }
+        drop(input);
+        child.wait_with_output().unwrap()
+    };
+    let good = verify(&header, &rows);
+    assert_eq!(good.status.code(), Some(0));
+    assert_eq!(good.stdout, b"digest\ndigest\nfull\n");
+    for (index, field, value) in [
+        (0, "digest", json!("forged-inherited")),
+        (1, "digest", json!("forged-root")),
+        (1, "missing_material", json!(true)),
+        (2, "missing_material", json!(true)),
+        (2, "identity", inherited),
+    ] {
+        let mut bad = rows.clone();
+        bad[index][field] = value;
+        assert_eq!(verify(&header, &bad).status.code(), Some(2));
+    }
+    assert_eq!(verify(&header, &rows[..2]).status.code(), Some(2));
+    let mut no_match = header.clone();
+    no_match["trusted_rows"] = json!({"Outside":"another-selected-digest"});
+    assert_eq!(verify(&no_match, &[]).status.code(), Some(2));
+}
+
+#[test]
 fn preparation_selects_explicit_roots_external_utilities_and_runtime_modules() {
     let run = |scope: &serde_json::Value| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-scoped-report"))

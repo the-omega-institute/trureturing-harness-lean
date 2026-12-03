@@ -1,4 +1,6 @@
 """Byte and failure regressions for the statement-v1 stream contract."""
+import copy
+import hashlib
 import io
 import json
 import os
@@ -530,24 +532,130 @@ class PublicationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'material address mismatch'):
                     publication.validate_rows(report, archive, verified)
 
-    def test_verify_driver_exit_at_bundle_validation(self):
+    def test_verify_driver_routes_prebuilt_reader_without_lake(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             args = ['scoped', 'verify', '--repository', str(root), '--report', 'report.json',
                     '--targets', 'D5.Example']
+            producer = root / 'prebuilt.dll'
+            producer.touch()
             with (patch.object(sys, 'argv', args), patch.object(scoped, 'check_destination'),
-                  patch.object(publication, '_require_bundle_files'), patch.object(scoped.Entry, 'provision'),
+                  patch.object(publication, '_require_bundle_files'),
                   patch.object(publication.selection, 'Selection') as selection,
-                  patch.object(scoped.Entry, 'discover', return_value=({}, [])),
-                  patch.object(scoped, 'validate_bundle', side_effect=ValueError('invalid scoped input attestation'))):
+                  patch.object(scoped.Entry, 'discover') as discover,
+                  patch.object(scoped.subprocess, 'run') as run,
+                  patch.dict(os.environ, STRATALINT_LEAN_PRODUCER_DLL=str(producer),
+                             LAKE_BIN=str(root / 'absent-lake'))):
                 selection.return_value.modules.return_value = {'D5.Example': {}}
                 with patch.dict(os.environ, STRATALINT_SCOPED_REPORT_DRIVER='direct'):
-                    with self.assertRaises(SystemExit) as error:
-                        scoped.main()
-                    self.assertEqual(error.exception.code, 1)
+                    scoped.main()
+                    command = run.call_args.args[0]
+                    self.assertEqual(command[:5], ['dotnet', str(producer), 'with-cache-reader', '--prebuilt', '--'])
+                    self.assertEqual(command[-3], '--verify-prebuilt')
+                    self.assertTrue(run.call_args.kwargs['check'])
+                    discover.assert_not_called()
                 with patch.dict(os.environ, STRATALINT_SCOPED_REPORT_DRIVER='lake'):
-                    with self.assertRaisesRegex(ValueError, 'invalid scoped input attestation'):
+                    with self.assertRaisesRegex(ValueError, 'installed Lake toolchain'):
                         scoped.main()
+                    run.assert_called_once()
+
+    def test_verify_prebuilt_uses_discovered_scope(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            request = root / 'verify.json'
+            report = root / 'scoped.json'
+            request.write_bytes(materials.canonical_json(dict(roots=['X'], report=str(report))))
+            with (patch.object(scoped, 'checked_workspace') as checked,
+                  patch.object(scoped.Entry, 'discover', return_value=({'roots': ['X']}, [])) as discover,
+                  patch.object(scoped, 'validate_bundle') as verify):
+                workspace = checked.return_value.__enter__.return_value
+                scoped.verify_prebuilt(root, request)
+                discover.assert_called_once_with(['X'], prepared=workspace)
+                verify.assert_called_once_with(report, root, {'roots': ['X']}, utilities=[])
+                checked.return_value.__exit__.assert_called_once_with(None, None, None)
+
+    def test_protected_bundle_uses_independent_selection_and_checks_sidecars(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = root / 'scoped.json'
+            archive = publication.member(report, '.materials.zip')
+            selection = root / 'selection.json'
+            scope = dict(roots=['B'], modules=[], dependencies=[])
+            rows, origins, entries = [], {}, {}
+            for name, imports in [('A', []), ('B', ['A'])]:
+                source_path = name + '.lean'
+                binding = dict(module=name, source_path=source_path, imports=imports)
+                scope['modules'].append(binding)
+                scope['dependencies'].append(binding)
+                spool = root / name
+                spool.mkdir()
+                (spool / '0.statement').write_text('statement-v1(' + name + ')')
+                declaration = dict(axioms=[], include_in_statement=False, kind='opaque',
+                    material_file='0.statement', name=name, name_key='ns(n0,1:' + name + ')')
+                raw = root / (name + '-spool.json')
+                module = root / (name + '-module.json')
+                raw.write_bytes(materials.canonical_json(dict(schema=materials.SPOOL_SCHEMA,
+                    modules=[dict(binding, source_sha256='sha256:' + 'a' * 64, declarations=[declaration])])))
+                materials.compact(raw, spool, module)
+                rows.extend(materials.read_json(module.read_bytes())['modules'])
+                origins[name] = dict(module=name, report_sha256=publication.digest(module),
+                    input_projection=dict(schema='stratalint-judge-input-projection-v1', module=name, inputs=[]),
+                    producer_sources_sha256='e' * 64, inspector_executable_sha256='f' * 64)
+                with zipfile.ZipFile(publication.member(module, '.materials.zip')) as zipped:
+                    address, = zipped.namelist()
+                    entries[name] = (address, zipped.read(address))
+
+            current = dict(scope=scope, files={'A.lean': 'a' * 64, 'B.lean': 'a' * 64}, utilities=[])
+            receipt = dict(schema=scoped.FACT_SELECTION, keys={'B': 'c' * 64},
+                           rows={name: origin['report_sha256'] for name, origin in origins.items()})
+            selection.write_bytes(materials.canonical_json(receipt))
+
+            def bundle(content, material_names, *, protected=True):
+                schema = scoped.FACT_SCHEMA if protected else scoped.SCHEMA
+                report.write_bytes(materials.canonical_json(dict(schema=schema, modules=content)))
+                refreshed = {row['module']: dict(origins[row['module']], report_sha256=hashlib.sha256(
+                    materials.canonical_json(dict(schema=materials.REPORT_SCHEMA, modules=[row]))).hexdigest())
+                    for row in content}
+                scoped.write_sidecars(report, current, refreshed)
+                if protected:
+                    path = publication.member(report, '.provenance.json')
+                    provenance = materials.read_json(path.read_bytes())
+                    path.write_bytes(materials.canonical_json(dict(provenance, protected_facts=True)))
+                with zipfile.ZipFile(archive, 'w') as zipped:
+                    for name in material_names:
+                        zipped.writestr(*entries[name])
+
+            manifest_fixture(root)
+            with (patch.object(scoped, 'capture', return_value=current),
+                  patch.dict(os.environ, STRATALINT_REPORT_FACT_SELECTION=str(selection))):
+                bundle(rows, ['B'])
+                scoped.validate_bundle(report, root, scope)
+                for index in (0, 1):
+                    for field, value in (('source_sha256', 'sha256:' + 'b' * 64),
+                                         ('statement_id', 'sha256:' + 'c' * 64)):
+                        with self.subTest(module=rows[index]['module'], field=field):
+                            forged = copy.deepcopy(rows)
+                            if field == 'statement_id':
+                                forged[index]['declarations'][0][field] = value
+                            else:
+                                forged[index][field] = value
+                            bundle(forged, ['A', 'B'])
+                            with self.assertRaises(ValueError):
+                                scoped.validate_bundle(report, root, scope)
+                bundle(rows, ['A'])
+                with self.assertRaises(ValueError):
+                    scoped.validate_bundle(report, root, scope)
+                bundle(rows, ['B'])
+                with zipfile.ZipFile(archive, 'w') as zipped:
+                    zipped.writestr(entries['B'][0], b'different bytes')
+                with self.assertRaisesRegex(ValueError, 'material address mismatch'):
+                    scoped.validate_bundle(report, root, scope)
+                bundle(rows, ['B'])
+                with patch.dict(os.environ, STRATALINT_REPORT_FACT_SELECTION=''):
+                    with self.assertRaisesRegex(ValueError, 'requires its cache restore selection'):
+                        scoped.validate_bundle(report, root, scope)
+                bundle(rows, ['A', 'B'], protected=False)
+                scoped.validate_bundle(report, root, scope)
 
     def test_rejected_complete_bundle_never_replaces_published_bytes(self):
         for damage in ['material', 'missing', 'duplicate', 'unreferenced', 'nonobject-provenance',

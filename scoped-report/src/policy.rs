@@ -95,4 +95,45 @@ pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: b
     }
     true
 }
+
+#[derive(PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum MaterialCheck {
+    Reject,
+    Full,
+    Digest,
+}
+
+/// Only a matching protected row may omit material, and explicit roots require it.
+#[allow(dead_code)]
+pub fn protected_materials(
+    selected: Option<&[u8]>,
+    digest: &[u8],
+    root: bool,
+    missing: bool,
+) -> (check: MaterialCheck)
+    ensures
+        match check {
+            MaterialCheck::Reject => match selected {
+                Some(expected) => expected@ != digest@ || (root && missing),
+                None => missing,
+            },
+            MaterialCheck::Full => selected is None && !missing,
+            MaterialCheck::Digest => match selected {
+                Some(expected) => expected@ == digest@ && (!root || !missing),
+                None => false,
+            },
+        },
+{
+    match selected {
+        Some(expected) => {
+            if !same_bytes(expected, digest) || (root && missing) {
+                MaterialCheck::Reject
+            } else {
+                MaterialCheck::Digest
+            }
+        }
+        None => if missing { MaterialCheck::Reject } else { MaterialCheck::Full },
+    }
+}
 }

@@ -48,6 +48,7 @@
     {"path": ".github/workflows/harness-check.yml", "owner": "host", "surface": "judge-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
     {"path": ".github/workflows/issue-roadmap.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
     {"path": ".github/workflows/lean-toolchain.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": ".github/workflows/lean-warm-donor.yml", "owner": "lean-warm-donor", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-warm-donor-policy"}], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/release.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": "AGENTS.md", "owner": "host", "surface": "instruction-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "symlink": "CLAUDE.md", "verification": {"role": "data", "roots": []}},
     {"path": "CLAUDE.md", "owner": "host", "surface": "instruction-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "data", "roots": []}},
@@ -85,6 +86,13 @@
     {"path": "tools/lean-toolchain/mise.toml", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/lean-toolchain/src/main.rs", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}, {"kind": "test-execution", "to": "test:lean-toolchain-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-toolchain/src/main.rs", "operation": "verify.lean-toolchain-policy"}]}},
     {"path": "tools/lean-toolchain/src/policy.rs", "owner": "lean-toolchain-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}, {"kind": "test-execution", "to": "test:lean-toolchain-policy"}, {"kind": "runtime-input", "to": "file:tools/lean-toolchain/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-toolchain/src/main.rs", "operation": "verify.lean-toolchain-policy"}]}},
+    {"path": "tools/lean-warm-donor/Cargo.lock", "owner": "lean-warm-donor", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-warm-donor.yml"}, {"kind": "test-execution", "to": "test:lean-warm-donor-policy"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lean-warm-donor/Cargo.toml", "owner": "lean-warm-donor", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-warm-donor.yml"}, {"kind": "test-execution", "to": "test:lean-warm-donor-policy"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lean-warm-donor/README.md", "owner": "lean-warm-donor", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lean-warm-donor/src/main.rs", "owner": "lean-warm-donor", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-warm-donor.yml"}, {"kind": "test-execution", "to": "test:lean-warm-donor-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-warm-donor/src/main.rs", "operation": "verify.lean-warm-donor-policy"}]}},
+    {"path": "tools/lean-warm-donor/src/maintenance.rs", "owner": "lean-warm-donor", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-warm-donor.yml"}, {"kind": "test-execution", "to": "test:lean-warm-donor-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-warm-donor/src/main.rs", "operation": "verify.lean-warm-donor-policy"}]}},
+    {"path": "tools/lean-warm-donor/src/policy.rs", "owner": "lean-warm-donor-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:tools/lean-warm-donor/src/main.rs"}, {"kind": "test-execution", "to": "test:lean-warm-donor-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-warm-donor/src/main.rs", "operation": "verify.lean-warm-donor-policy"}]}},
+    {"path": "tools/lean-warm-donor/tests/receipt_io.rs", "owner": "lean-warm-donor", "surface": "test", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-warm-donor-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/lean-warm-donor.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/omega-release/Cargo.lock", "owner": "omega-release", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/check.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/omega-release/Cargo.toml", "owner": "omega-release", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/check.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/omega-release/README.md", "owner": "host", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
@@ -151,6 +159,14 @@
       ],
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152
+    },
+    "test:lean-warm-donor-policy": {
+      "operations": [
+        "verify.lean-warm-donor-policy",
+        "test.lean-warm-donor-admission"
+      ],
+      "timeout_seconds": 300,
+      "output_limit_bytes": 2097152
     }
   },
   "cost_models": {
@@ -189,6 +205,10 @@
     },
     {
       "test": "lean-toolchain-policy",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "lean-warm-donor-policy",
       "cost": "unmeasured"
     }
   ]

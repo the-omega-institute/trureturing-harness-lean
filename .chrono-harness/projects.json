@@ -16,7 +16,9 @@
     "deposit",
     "deposit-policy",
     "lean-toolchain",
-    "lean-toolchain-policy"
+    "lean-toolchain-policy",
+    "lean-warm-donor",
+    "lean-warm-donor-policy"
   ],
   "projects": [],
   "scripts": [
@@ -493,6 +495,73 @@
             ".chrono-harness/state/lean-toolchain/cargo",
             "--",
             "admission_tests::installation_matches_command_cases",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lean-warm-donor",
+      "language": "rust",
+      "path": "tools/lean-warm-donor/src/main.rs",
+      "test_script": "lean-warm-donor-policy",
+      "actions": {
+        "build": {
+          "operation": "build.lean-warm-donor",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/lean-warm-donor/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/lean-warm-donor/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lean-warm-donor-policy",
+      "language": "rust",
+      "path": "tools/lean-warm-donor/src/policy.rs",
+      "tests_for": "lean-warm-donor",
+      "actions": {
+        "execute": {
+          "operation": "verify.lean-warm-donor-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.lean-warm-donor-policy.rlib,dep-info={operation_state}/verify.lean-warm-donor-policy.rlib.d",
+            "tools/lean-warm-donor/src/main.rs",
+            "-o",
+            "{operation_state}/verify.lean-warm-donor-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.lean-warm-donor-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/lean-warm-donor/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/lean-warm-donor/cargo",
+            "--",
+            "native::tests::admission_and_phase_order",
             "--exact"
           ]
         }

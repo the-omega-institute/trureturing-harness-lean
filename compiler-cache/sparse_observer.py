@@ -23,6 +23,27 @@ def receive():
     return value.rstrip("\n")
 
 
+@contextlib.contextmanager
+def install_guard(root, host):
+    guard = getattr(host, "tools_install_guard", None)
+    if guard is not None:
+        with guard(root):
+            yield
+        return
+    # Older installers already lock this path exclusively when replacing the tools.
+    import fcntl
+    build = root / "build"
+    cache = build / "tools-releases"
+    if build.is_symlink() or cache.is_symlink():
+        raise ValueError("unexpected symbolic link in the tools installation directory")
+    with open(cache / "install.lock", "a", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW)) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise OSError("tools installation guard is busy") from error
+        yield
+
+
 def observe(root, host):
     import lean_release_volume_remote as remote
     from lean_artifact_inventory import lake_configuration
@@ -31,7 +52,7 @@ def observe(root, host):
         raise ValueError("physical-volume verification requires a sparse Release lookup")
     args = SimpleNamespace(command="select-base", mode="verification", source_ref=os.environ["GITHUB_REF"],
                            source_commit=os.environ["GITHUB_SHA"], repository=root)
-    with host.tools_install_guard(root):
+    with install_guard(root, host):
         deadline = host.operation_deadline()
 
         def request(path):

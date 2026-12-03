@@ -32,7 +32,7 @@ class FrozenRefresh(unittest.TestCase):
         self.env.pop("FAIL_STEP", None)
         self.env.pop("STRATALINT_REPORT_FACT_SELECTION", None)
         self.env.pop("STRATALINT_LEAN_REPORT_LOG_DIR", None)
-        for name in ["dotnet", "python3", "bash"]:
+        for name in ["dotnet", "python3", "bash", "mise"]:
             # Allow the adopted shell entry to start its embedded Python during comparison.
             shim = programs / name
             shim.write_text(f"#!{sys.executable}\n" + """
@@ -43,7 +43,7 @@ command = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if command == "python3" and args == ["-B", "-"]:
     os.execv(sys.executable, [sys.executable, *args])
-step = {"python3": "prepare", "bash": "report"}.get(command)
+step = {"python3": "prepare", "bash": "report", "mise": "report"}.get(command)
 if command == "dotnet":
     step = "build" if args[0] == "build" else "align"
 with open("calls.jsonl", "a") as calls:
@@ -152,7 +152,8 @@ if step == "align":
                 expected = ["tools/scripts/report/lean-report-scoped.sh", "--targets", targets, "--output", report]
             else:
                 report = args[args.index("--report") + 1]
-                expected = ["tools/scripts/report/report-supervisor.sh", "--role", "lean-producer",
+                expected = ["exec", "http:trureturing-lean-report", "--",
+                            "tools/scripts/report/report-supervisor.sh", "--role", "lean-producer",
                             "--lean-slot", "--", "trureturing-lean-report", "produce", "--repository",
                             str(self.root.resolve()), "--targets", targets, "--report", report]
                 if log_dir := self.env.get("STRATALINT_LEAN_REPORT_LOG_DIR"):

@@ -111,6 +111,25 @@ class DependencyKeys(unittest.TestCase):
                 self.manifest.write_text(json.dumps(document))
                 self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
 
+    def test_archive_paths_reads_both_layers_without_job_or_toolchain(self):
+        project = [".lake/build/lib", ".lake/build/ir/**/*.c"]
+        data = {"schema_version": 1, "layers": {"dependency": self.paths, "project": project}}
+        self.manifest.write_text(json.dumps(data))
+        (self.root / "lean-toolchain").unlink()
+        (self.root / "lake-manifest.json").unlink()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        command = [BINARY, "archive-paths", "--repository", self.root]
+        result = subprocess.run(command, capture_output=True, text=True, env=env, check=True)
+        self.assertEqual(json.loads(result.stdout), {"dependency": sorted(self.paths),
+                                                    "project": sorted(project)})
+
+        for invalid in [[], [".lake/build/../elsewhere"], [".lake/packages"], project * 2]:
+            with self.subTest(project=invalid):
+                data["layers"]["project"] = invalid
+                self.manifest.write_text(json.dumps(data))
+                result = subprocess.run(command, capture_output=True, text=True, env=env)
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+
     def test_schema_one_uses_the_selected_reader_contract(self):
         expected = self.invoke()
         for value, legacy, dependency in [("1", True, True), ("1.0", True, False),

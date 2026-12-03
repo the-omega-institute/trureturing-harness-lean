@@ -74,7 +74,15 @@ fn checked_paths(mut paths: Vec<String>, base: &str) -> Result<Vec<String>> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn archive_paths(root: &Path, check_project: bool) -> Result<Vec<String>> {
+#[derive(serde::Serialize)]
+struct ArchivePaths {
+    dependency: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<Vec<String>>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn archive_paths(root: &Path, check_project: bool) -> Result<ArchivePaths> {
     let map: Filemap = toml::from_str(&fs::read_to_string(root.join("Meta/FILEMAP.toml"))?)?;
     let entries = map
         .files
@@ -104,12 +112,20 @@ fn archive_paths(root: &Path, check_project: bool) -> Result<Vec<String>> {
     if !schema_one {
         return Err("expected cache path schema 1".into());
     }
-    let paths = checked_paths(registration.layers.dependency, DEPENDENCY)?;
-    if check_project {
-        let project = registration.layers.project.ok_or("missing project paths")?;
-        checked_paths(serde_json::from_str(project.get())?, ".lake/build")?;
-    }
-    Ok(paths)
+    let dependency = checked_paths(registration.layers.dependency, DEPENDENCY)?;
+    let project = if check_project {
+        let raw = registration.layers.project.ok_or("missing project paths")?;
+        Some(checked_paths(
+            serde_json::from_str(raw.get())?,
+            ".lake/build",
+        )?)
+    } else {
+        None
+    };
+    Ok(ArchivePaths {
+        dependency,
+        project,
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -239,7 +255,7 @@ fn keys(root: &Path, check_project: bool) -> Result<()> {
         arch,
         ..
     } = snapshot;
-    let paths = archive_paths(root, check_project)?;
+    let paths = archive_paths(root, check_project)?.dependency;
     let platform = format!("{system}-{arch}");
     let elan_prefix = format!("elan-pinned-{platform}");
     let elan = Command::new("chrono-cache")
@@ -286,6 +302,12 @@ fn keys(root: &Path, check_project: bool) -> Result<()> {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let res = match args.as_slice() {
+        [command, flag, root] if command == "archive-paths" && flag == "--repository" => {
+            archive_paths(Path::new(root), true).and_then(|paths| {
+                println!("{}", serde_json::to_string(&paths)?);
+                Ok(ExitCode::SUCCESS)
+            })
+        }
         [command, flag, root, options @ ..] if command == "keys" && flag == "--repository" => {
             let check_project = match options {
                 [] => false,
@@ -305,7 +327,7 @@ fn main() -> ExitCode {
         [command, flag, root] if command == "release-handoff" && flag == "--repository" => {
             restore::release_handoff(Path::new(root))
         }
-        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR [--check-project-paths], or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
+        _ => Err("usage: trureturing-dependency-cache archive-paths --repository DIR, release-handoff --repository DIR, keys --repository DIR [--check-project-paths], or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
     };
     match res {
         Ok(code) => code,

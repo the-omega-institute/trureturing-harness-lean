@@ -1,0 +1,15 @@
+[package]
+name = "trureturing-lean-warm-donor"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[test]]
+name = "receipt_io"
+harness = false
+
+[dependencies]
+libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

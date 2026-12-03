@@ -70,6 +70,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "lean-warm-donor-policy": {
+        "tests": [
+          "test:lean-warm-donor-policy"
+        ],
+        "report_path": ".chrono-harness/state/lean-warm-donor-policy/check.json"
       }
     },
     "shared_operations": {},

@@ -30,7 +30,10 @@ class FrozenRefresh(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{programs}:{os.environ['PATH']}"}
         self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
         self.env.pop("FAIL_STEP", None)
-        for name in ["dotnet", "python3", "bash"]:
+        self.env.pop("STRATALINT_REPORT_FACT_SELECTION", None)
+        self.env.pop("STRATALINT_SCOPED_REPORT_DRIVER", None)
+        self.env.pop("STRATALINT_LEAN_REPORT_LOG_DIR", None)
+        for name in ["dotnet", "python3", "bash", "mise"]:
             # Allow the adopted shell entry to start its embedded Python during comparison.
             shim = programs / name
             shim.write_text(f"#!{sys.executable}\n" + """
@@ -41,7 +44,10 @@ command = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if command == "python3" and args == ["-B", "-"]:
     os.execv(sys.executable, [sys.executable, *args])
-step = {"python3": "prepare", "bash": "report"}.get(command)
+step = {"python3": "prepare", "bash": "report", "mise": "report"}.get(command)
+if command == "mise" and "http:trureturing-report-prepare" in args:
+    assert os.environ["MISE_ACTIVATE_AGGRESSIVE"] == "1"
+    step = "pinned-prepare"
 if command == "dotnet":
     step = "build" if args[0] == "build" else "align"
 with open("calls.jsonl", "a") as calls:
@@ -49,7 +55,8 @@ with open("calls.jsonl", "a") as calls:
 if os.getenv("FAIL_STEP") == step:
     sys.exit(19)
 if step == "report":
-    Path(args[args.index("--output") + 1]).write_text(args[args.index("--targets") + 1])
+    destination = "--report" if "--report" in args else "--output"
+    Path(args[args.index(destination) + 1]).write_text(args[args.index("--targets") + 1])
 if step == "align":
     report = Path(args[args.index("--candidate-lean-report") + 1]).read_text()
     modules = [p.removesuffix(".lean").replace("/", ".") for p in args[6::2]]
@@ -128,7 +135,7 @@ if step == "align":
             link.unlink()
         self.assertFalse(self.trace.exists())
 
-    def check_batches(self, paths):
+    def check_batches(self, paths, pinned=False):
         count = len(paths)
         result = self.call()
         calls = iter(self.calls())
@@ -141,19 +148,88 @@ if step == "align":
             batch = sorted(paths)[start:start + 32]
             targets = " ".join(s.removesuffix(".lean").replace("/", ".") for s in batch)
             expected_output.append(f"FROZEN_REFRESH_BATCH selectors={start + 1}-{start + len(batch)}/{count}")
-            self.assertEqual(next(calls), ["prepare", ["-B", "tools/lean-inspector/build_inputs.py",
-                                                       "prepare", "--targets", targets], producer])
+            if pinned:
+                self.assertEqual(next(calls), ["pinned-prepare", ["-C", "Meta/report-prepare", "exec",
+                    "http:trureturing-report-prepare", "--", "/usr/bin/env", "-C", str(self.root.resolve()),
+                    "trureturing-report-prepare", "--targets", targets], producer])
+            else:
+                self.assertEqual(next(calls), ["prepare", ["-B", "tools/lean-inspector/build_inputs.py",
+                                                           "prepare", "--targets", targets], producer])
             step, args, actual_producer = next(calls)
-            report = args[-1]
-            self.assertEqual([step, args, actual_producer],
-                             ["report", ["tools/scripts/report/lean-report-scoped.sh", "--targets",
-                                         targets, "--output", report], producer])
+            if (PROGRAM.suffix == ".sh" or self.env.get("STRATALINT_REPORT_FACT_SELECTION")
+                    or "STRATALINT_SCOPED_REPORT_DRIVER" in self.env):
+                report = args[-1]
+                expected = ["tools/scripts/report/lean-report-scoped.sh", "--targets", targets, "--output", report]
+            else:
+                report = args[args.index("--report") + 1]
+                expected = ["exec", "http:trureturing-lean-report", "--",
+                            "tools/scripts/report/report-supervisor.sh", "--role", "lean-producer",
+                            "--lean-slot", "--", "trureturing-lean-report", "produce", "--repository",
+                            str(self.root.resolve()), "--targets", targets, "--report", report]
+                if log_dir := self.env.get("STRATALINT_LEAN_REPORT_LOG_DIR"):
+                    expected.extend(["--log-dir", log_dir])
+            self.assertEqual([step, args, actual_producer], ["report", expected, producer])
             self.assertEqual(next(calls), ["align", [CLI, "ledger-align", "--refresh-annotations",
                                                      "--candidate-lean-report", report,
                                                      *(arg for s in batch for arg in ["--selector", s])], producer])
             self.assertFalse(Path(report).parent.exists())
         self.assertEqual(list(calls), [])
         self.assertEqual(result.stdout.splitlines(), [*expected_output, f"FROZEN_REFRESH_OK selectors={count}"])
+
+    def test_pinned_preparation_receives_the_same_batch_and_stops_on_failure(self):
+        paths = [self.select("D5/A"), self.select("D5/B")]
+        profile = self.root / "Meta/report-prepare/mise.toml"
+        profile.parent.mkdir(parents=True)
+        profile.touch()
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = str(self.root / "selected producer.dll")
+        self.check_batches(paths, pinned=True)
+        self.trace.unlink()
+        self.env["FAIL_STEP"] = "pinned-prepare"
+        self.assertIn("FROZEN_REFRESH_FAILED exit=19", self.call(code=1).stderr)
+        self.assertEqual([row[0] for row in self.calls()], ["build", "pinned-prepare"])
+
+    def test_measurement_admits_portable_or_legacy_response_before_replacing_output(self):
+        request = self.root / "module names.json"
+        request.write_text('["D5.Sample"]')
+        self.env["REQUEST"] = str(request.resolve())
+        self.env["LAKE_BIN"] = "my Lake"
+        guard = self.root / "bin/bash"
+        guard.write_text(f"#!{sys.executable}\n" + """
+import os, sys
+from pathlib import Path
+assert sys.argv[1:-2] == ["tools/scripts/worktree/lean-cache-run.sh", "--prebuilt", "my Lake",
+                          "-d", "tools/lean-inspector-reg", "script", "run", "leanInspector/frozenDependencies"]
+assert sys.argv[-2] == os.environ["REQUEST"]
+Path(sys.argv[-1]).write_text(os.environ["MEASURED"])
+sys.exit(int(os.getenv("CHILD_EXIT", "0")))
+""")
+        output = self.root / "measured response.json"
+        module = {"name": "D5.Δ", "declarations": ["\U0001f642"]}
+        self.env["MEASURED"] = json.dumps([module], ensure_ascii=False)
+        self.call("measure-dependencies", request.name, output.name)
+        self.assertEqual(output.read_bytes(), (json.dumps([{**module, "strictEligible": False}],
+                                                           separators=(",", ":")) + "\n").encode())
+        for portable in ["src/D5Checks/portable.py", "src/OmegaChecks/portable.py"]:
+            source = self.root / portable
+            source.parent.mkdir(parents=True)
+            source.touch()
+            for value in [None, False, True, "true"]:
+                measured = module if value is None else {**module, "strictEligible": value}
+                self.env["MEASURED"] = json.dumps([measured])
+                output.write_bytes(b"previous")
+                if isinstance(value, bool):
+                    self.call("measure-dependencies", request, output)
+                    self.assertEqual(json.loads(output.read_text()), [measured])
+                else:
+                    result = self.call("measure-dependencies", request, output, code=1)
+                    self.assertIn("paired measurement response", result.stderr)
+                    self.assertEqual(output.read_bytes(), b"previous")
+            source.unlink()
+        for measured, child, expected in [("{", "0", 1), ("[]", "37", 37)]:
+            self.env.update(MEASURED=measured, CHILD_EXIT=child)
+            self.call("measure-dependencies", request, output, code=expected)
+            self.assertEqual(output.read_bytes(), b"previous")
+        self.assertFalse(list(self.root.glob(".frozen-dependencies.*")))
 
     def test_module_names(self):
         self.check_batches([self.select(f"D5/{name}") for name in VALID_SEGMENTS.split()])
@@ -164,6 +240,23 @@ if step == "align":
         self.trace.unlink()
         self.env["STRATALINT_LEAN_PRODUCER_DLL"] = "caller-supplied.dll"
         self.check_batches([*paths, self.select("D5/A32")])
+
+    def test_report_selection_and_log_directory(self):
+        path = self.select("D5/Selected")
+        self.env["STRATALINT_LEAN_REPORT_LOG_DIR"] = str(self.root / "report logs")
+        for selection in ("", str(self.root / "selected fact keys.json"), " "):
+            with self.subTest(selection=selection):
+                self.env["STRATALINT_REPORT_FACT_SELECTION"] = selection
+                self.check_batches([path])
+                self.trace.unlink()
+
+    def test_explicit_driver_uses_the_host_reader(self):
+        path = self.select("D5/Selected")
+        for driver in ("", "direct", "lake", "unsupported"):
+            with self.subTest(driver=driver):
+                self.env["STRATALINT_SCOPED_REPORT_DRIVER"] = driver
+                self.check_batches([path])
+                self.trace.unlink()
 
     def test_child_failure_stops_following_steps(self):
         self.select("D5/Selected")

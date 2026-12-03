@@ -55,13 +55,6 @@ fn verify_rows(protected: bool) -> Result<(), Box<dyn Error>> {
         if request.roots.is_empty() || !request.roots.iter().all(|name| members.contains(name)) {
             return Err("protected roots must belong to the independent scope".into());
         }
-        if !request
-            .trusted_rows
-            .keys()
-            .any(|name| members.contains(name))
-        {
-            return Err("protected report has no selected row in the independent scope".into());
-        }
         (request.identities, request.roots, request.trusted_rows)
     } else {
         (

@@ -137,7 +137,12 @@ fn protected_emission_checks_every_selected_digest_and_requires_root_material() 
     assert_eq!(verify(&header, &rows[..2]).status.code(), Some(2));
     let mut no_match = header.clone();
     no_match["trusted_rows"] = json!({"Outside":"another-selected-digest"});
-    assert_eq!(verify(&no_match, &[]).status.code(), Some(2));
+    assert_eq!(verify(&no_match, &rows).status.code(), Some(2));
+    let mut complete = rows.clone();
+    complete[0]["missing_material"] = json!(false);
+    let checked = verify(&no_match, &complete);
+    assert_eq!(checked.status.code(), Some(0));
+    assert_eq!(checked.stdout, b"full\nfull\nfull\n");
 }
 
 #[test]

@@ -652,7 +652,14 @@ class PublicationTests(unittest.TestCase):
                     scoped.validate_bundle(report, root, scope)
                 bundle(rows, ['B'])
                 with patch.dict(os.environ, STRATALINT_REPORT_FACT_SELECTION=''):
-                    with self.assertRaisesRegex(ValueError, 'requires its cache restore selection'):
+                    with self.assertRaisesRegex(ValueError, 'protected materials mismatch'):
+                        scoped.validate_bundle(report, root, scope)
+                    bundle(rows, ['A', 'B'])
+                    scoped.validate_bundle(report, root, scope)
+                    altered = copy.deepcopy(rows)
+                    altered[0]['declarations'][0]['statement_id'] = 'sha256:' + 'c' * 64
+                    bundle(altered, ['A', 'B'])
+                    with self.assertRaisesRegex(ValueError, 'declaration identity mismatch'):
                         scoped.validate_bundle(report, root, scope)
                 bundle(rows, ['A', 'B'], protected=False)
                 scoped.validate_bundle(report, root, scope)

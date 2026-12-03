@@ -140,7 +140,7 @@ def write_sidecars(report, inputs, origins):
 def protected_rows():
     path = os.environ.get('STRATALINT_REPORT_FACT_SELECTION')
     if not path:
-        raise ValueError('protected report requires its cache restore selection')
+        return {}
     selection = materials.require_keys(public.read_json(Path(path).read_bytes()),
                                        {'schema', 'keys', 'rows'}, 'protected report selection')
     if selection['schema'] != FACT_SELECTION:
@@ -151,7 +151,7 @@ def protected_rows():
                 not MODULE.fullmatch(name) or not isinstance(digest, str) or not public.HEX.fullmatch(digest)
                 for name, digest in table.items()):
             raise ValueError('invalid protected report selection ' + field)
-    if not selection['keys'] or not selection['keys'].keys() <= selection['rows'].keys():
+    if not selection['keys'].keys() <= selection['rows'].keys():
         raise ValueError('incomplete protected report selection')
     return selection['rows']
 

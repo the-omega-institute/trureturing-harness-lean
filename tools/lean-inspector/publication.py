@@ -211,7 +211,7 @@ def require_module_keys(row):
     materials.require_keys(row, keys, 'module')
 
 
-def _validate_row(row, archive, available, verified_materials, identities):
+def _validate_row(row, archive, available, verified_materials, identities, material_check=None):
     """All certificate and declaration references die at this call boundary."""
     references = {}
     require_module_keys(row)
@@ -246,21 +246,27 @@ def _validate_row(row, archive, available, verified_materials, identities):
         previous_key = key
         materials.require_sorted_strings(decl['axioms'], 'axioms')
         references.setdefault('sha256/' + decl['type_sha256'][7:], []).append((row, decl))
-    if set(references) - available:
+    missing = references.keys() - available
+    if material_check is not None:
+        identities = material_check(row, bool(missing))
+    elif missing:
         raise ValueError('duplicate, missing, or unreferenced material')
     for name in references:
+        if name in missing:
+            continue
         info = archive.getinfo(name)
         if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16):
             raise ValueError('nonregular material')
         if info.flag_bits & 1:
             raise ValueError('encrypted material')
+        if not identities:
+            with open_zip_member(archive, info) as source:
+                materials.verify_material(source, 'sha256:' + name[7:])
+            continue
         for row, decl in references[name]:
             key = (row['source_path'], decl['kind'], decl['name_key'], decl['type_sha256'])
             with open_zip_member(archive, info) as source:
-                if not identities:
-                    materials.verify_material(source, decl['type_sha256'])
-                    actual = (decl['type_sha256'], decl['statement_id'])
-                elif verified_materials is not None and key in verified_materials:
+                if verified_materials is not None and key in verified_materials:
                     # Invocation-local reuse of the expensive canonical
                     # statement encoding. Always read/CRC-check/hash the
                     # actual bytes again; an archive address is no proof.
@@ -270,13 +276,13 @@ def _validate_row(row, archive, available, verified_materials, identities):
                     actual = materials.material_identities(source, row['source_path'], decl['kind'], decl['name_key'])
             if actual != (decl['type_sha256'], decl['statement_id']):
                 raise ValueError('material or declaration identity mismatch')
-            if identities and verified_materials is not None:
+            if verified_materials is not None:
                 verified_materials[key] = actual[1]
-    return set(references)
+    return references.keys() - missing
 
 
 def validated_rows(report, archive_path, verified_materials=None, *, identities=True,
-                   schema=materials.REPORT_SCHEMA):
+                   schema=materials.REPORT_SCHEMA, material_check=None):
     """Validate each module and release its certificate and reference map on advance."""
     previous = None
     paths, used = set(), set()
@@ -292,7 +298,7 @@ def validated_rows(report, archive_path, verified_materials=None, *, identities=
                 raise ValueError('invalid or duplicate module/source binding')
             previous = name
             paths.add(path)
-            used.update(_validate_row(row, archive, available, verified_materials, identities))
+            used.update(_validate_row(row, archive, available, verified_materials, identities, material_check))
             yield row
             del row
         if used != available:

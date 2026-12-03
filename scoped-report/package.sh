@@ -11,7 +11,7 @@ inspector="$package/tools/lean-inspector"
 mkdir -p "$inspector/bin" "$package/tools/scripts/report"
 install -m 644 "$root/LICENSE" "$package/LICENSE"
 install -m 755 "$root/tools/lean-inspector/scoped.py" "$inspector/trureturing-lean-report"
-for module in build_work materials native publication; do
+for module in build_work compiled_scope materials native program_inputs publication report_trace report_workspace; do
     install -m 644 "$root/tools/lean-inspector/$module.py" "$inspector/$module.py"
 done
 install -m 644 "$root/tools/scripts/report/lean-report-selection.py" "$package/tools/scripts/report/"

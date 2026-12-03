@@ -13,13 +13,13 @@ jobs:
         include:
           - runner: ubuntu-24.04
             asset: chrono-cache-linux-x86_64
-            sha256: 6674f32925bb0ba6cf6856bd2ad13b580128b41d3d8b0359e730f4e3e6f8b6bd
+            sha256: 31ee20c6477fa07ae4661ba7137b90f640718ec6d321459f6c41ef67c00a38d8
           - runner: ubuntu-24.04-arm
             asset: chrono-cache-linux-aarch64
-            sha256: 5750391aa3adfa54f54e32fecad8a6da31498402925df8419b285e58b0c59ff3
+            sha256: cb195f3fe4a0624eaf0f03c5979becdc27bc7195f8559a134e116d6393786568
           - runner: macos-15
             asset: chrono-cache-macos-aarch64
-            sha256: 68e1b40a19a57d5920612382a5848edbe0b2f9540f797a58a26a181b7ef15a04
+            sha256: be2d6967deba24f47b3a56f9be2709b88664007b91cadfdf8f581653f6918b8b
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -38,7 +38,7 @@ jobs:
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
           export CHRONO_CACHE="$RUNNER_TEMP/chrono-cache"
-          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-cache/releases/download/v0.1.11-alpha.9/$ASSET" -o "$CHRONO_CACHE"
+          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-cache/releases/download/v0.1.11-alpha.10/$ASSET" -o "$CHRONO_CACHE"
           echo "$SHA256  $CHRONO_CACHE" | shasum -a 256 --check
           chmod +x "$CHRONO_CACHE"
           (

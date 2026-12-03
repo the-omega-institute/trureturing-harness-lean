@@ -39,7 +39,7 @@ struct Registration {
 #[serde(deny_unknown_fields)]
 struct Layers {
     dependency: Vec<String>,
-    project: Option<serde_json::Value>,
+    project: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -90,7 +90,7 @@ fn archive_paths(root: &Path, check_project: bool) -> Result<Vec<String>> {
     let paths = checked_paths(registration.layers.dependency, DEPENDENCY)?;
     if check_project {
         let project = registration.layers.project.ok_or("missing project paths")?;
-        checked_paths(serde_json::from_value(project)?, ".lake/build")?;
+        checked_paths(serde_json::from_str(project.get())?, ".lake/build")?;
     }
     Ok(paths)
 }

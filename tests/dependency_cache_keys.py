@@ -103,6 +103,13 @@ class DependencyKeys(unittest.TestCase):
                 self.assertEqual(self.invoke("--check-project-paths"),
                                  expected if valid else (2, "", "previous=1\n"))
 
+    def test_default_skips_unselected_project_values(self):
+        expected = self.invoke()
+        self.manifest.write_text('{"schema_version":1,"layers":{"dependency":'
+                                 + json.dumps(self.paths) + ',"project":1e400}}')
+        self.assertEqual(self.invoke(), expected)
+        self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
+
     def test_missing_pin_preserves_outputs(self):
         (self.root / "lean-toolchain").unlink()
         self.assertEqual(self.invoke(), (2, "", "previous=1\n"))

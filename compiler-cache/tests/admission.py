@@ -55,6 +55,8 @@ def exercise(chrono, admission, stage):
     check(2)
     archive.write_bytes(b"")
     check(2)
+    from install import exercise_install
+    exercise_install(chrono, admission, stage, planner, request, index, plan)
     archive.unlink()
     result = subprocess.run(planner, capture_output=True)
     assert result.returncode == 2 and b"E_CACHE_INPUT" in result.stderr, result

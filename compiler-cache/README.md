@@ -1,8 +1,8 @@
 # Lean compiler module restore
 
-For a single requested module in a promoted compiler publication, the adapter checks the current Lean toolchain, dependency partitions, compiler flags, transitive compiler input, named target, shard membership, archive length and SHA-256 before installing its compiler products. The host supplies Lake module inputs and validates the archive layout, trace, native output and existing destination files.
+For a single requested module in a promoted compiler publication, the adapter checks the current Lean toolchain, dependency partitions, compiler flags, transitive compiler input, named target, shard membership, archive length and SHA-256 before installing its compiler products. The host supplies Lake module inputs. For ordinary root-package modules the standalone adapter checks the physical shard membership, assembly provenance, trace and sidecars. Chrono Cache authenticates and unpacks the archive, then installs the requested file group with conflict protection. The host handles backend variants and native plugin outputs.
 
-Build with the toolchain selected in this directory. The native CLI and the Verus proof use the same `src/policy.rs`. The compiler input is a digest computed by the host from its module graph, sources, package configuration and dependency pins. Chrono Cache v0.1.10-alpha.1 reads the staged files under the declared cache policy. Its release source is `4a921dcd84e4853a1103c21e74df858624e25c64`. The workflow pins the Linux x86-64, Linux arm64 and macOS arm64 assets by SHA-256.
+Build with the toolchain selected in this directory. The native CLI and the Verus proof use the same `src/policy.rs`. The compiler input is a digest computed by the host from its module graph, sources, package configuration and dependency pins. Chrono Cache v0.1.11-alpha.9 reads the staged files under the declared cache policy. Its release source is `88abba31b8b195b6a8a2231f83f5408dedf1e7f0`. The workflow pins the Linux x86-64, Linux arm64 and macOS arm64 assets by SHA-256.
 
 ```sh
 cd compiler-cache

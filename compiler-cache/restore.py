@@ -21,7 +21,7 @@ def publication_plan(index, remote):
 
 
 def admit_staged(root, module, source, current, index, published, archive,
-                 chrono_cache="chrono-cache", admission=HERE / "trureturing-compiler-cache"):
+                 chrono_cache="chrono-cache", admission=HERE / "trureturing-compiler-cache", *, destination=None):
     """Check the physical archive already downloaded by the caller for this module."""
     from lean_module_cache import compiler_environment
 
@@ -52,8 +52,12 @@ def admit_staged(root, module, source, current, index, published, archive,
             subprocess.run([chrono_cache, "plan", "--host-root", str(stage),
                             "--config", ".chrono-harness/cache.json", "--consumer", "lean.restore"],
                            stdout=output, check=True)
-        subprocess.run([admission, stage / "request.json", stage / "index.json",
-                        stage / "compiler-plan.json", stage / "observations.json"], check=True)
+        records = [stage / "request.json", stage / "index.json", stage / "compiler-plan.json", stage / "observations.json"]
+        if destination is None:
+            subprocess.run([admission, *records], check=True)
+        else:
+            subprocess.run([admission, "install", *records, stage / "shard.tar.gz", stage / "products",
+                            destination, chrono_cache], check=True)
 
 
 def restore_one(root, module, destination, index, remote, chrono_cache, admission):
@@ -71,8 +75,17 @@ def restore_one(root, module, destination, index, remote, chrono_cache, admissio
     with tempfile.TemporaryDirectory(prefix="lean-module-restore.") as temporary:
         archive = Path(temporary).resolve() / "shard.tar.gz"
         remote.download(descriptor, archive)
-        admit_staged(root, module, modules[module].source, targets[module], index, published, archive,
-                     chrono_cache, admission)
+        current = modules[module]
+        ordinary = (current.package == "trureturing" and current.build == Path(".") and not current.extra_builds
+                    and not current.conditional_backends and not current.shared_builds and not current.plugin_input)
+        if ordinary:
+            if destination.is_symlink() or destination.parent.is_symlink():
+                raise ValueError("unsafe compiler destination")
+            destination.mkdir(parents=True, exist_ok=True)
+            admit_staged(root, module, current.source, targets[module], index, published, archive,
+                         chrono_cache, admission, destination=destination)
+            return module
+        admit_staged(root, module, current.source, targets[module], index, published, archive, chrono_cache, admission)
         restored = restore_shard(archive, descriptor, [module], modules, destination, root=root, kind="compiler")
         if restored != {module}:
             raise ValueError("local compiler artifacts conflict with the published module")

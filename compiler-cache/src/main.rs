@@ -1,4 +1,5 @@
 mod policy;
+mod shard;
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -44,6 +45,8 @@ struct Target {
 struct Shard {
     artifact_kind: String,
     members: Vec<String>,
+    origins: Option<serde_json::Value>,
+    group: Option<String>,
     bytes: u64,
     sha256: String,
 }
@@ -106,7 +109,12 @@ fn digest(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn admit(req: &Path, index: &Path, plan: &Path, observation: &Path) -> Result<(), Box<dyn Error>> {
+fn admit(
+    req: &Path,
+    index: &Path,
+    plan: &Path,
+    observation: &Path,
+) -> Result<(String, Index), Box<dyn Error>> {
     let request: Request = read(req)?;
     let index: Index = read(index)?;
     let compiler: CompilerPlan = read(plan)?;
@@ -163,6 +171,7 @@ fn admit(req: &Path, index: &Path, plan: &Path, observation: &Path) -> Result<()
         .iter()
         .map(|s| s.as_bytes().to_vec())
         .collect();
+    let module = request.module.clone();
     if !policy::allow_restore(
         &request.identity()?,
         &published.identity()?,
@@ -174,7 +183,7 @@ fn admit(req: &Path, index: &Path, plan: &Path, observation: &Path) -> Result<()
     ) {
         return Err("compiler inputs, member or physical shard differ".into());
     }
-    Ok(())
+    Ok((module, index))
 }
 
 fn main() -> std::process::ExitCode {
@@ -183,7 +192,22 @@ fn main() -> std::process::ExitCode {
         .map(std::path::PathBuf::from)
         .collect();
     let result = match paths.as_slice() {
-        [req, index, plan, observation] => admit(req, index, plan, observation),
+        [req, index, plan, observation] => admit(req, index, plan, observation).map(|_| ()),
+        [
+            command,
+            req,
+            index,
+            plan,
+            observation,
+            archive,
+            stage,
+            destination,
+            chrono,
+        ] if command.as_os_str() == "install" => {
+            admit(req, index, plan, observation).and_then(|(name, index)| {
+                shard::install(&index, &name, archive, stage, destination, chrono)
+            })
+        }
         _ => {
             Err("usage: trureturing-compiler-cache REQUEST INDEX COMPILER_PLAN CHRONO_PLAN".into())
         }

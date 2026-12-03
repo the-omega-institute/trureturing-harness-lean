@@ -111,6 +111,18 @@ class DependencyKeys(unittest.TestCase):
                 self.manifest.write_text(json.dumps(document))
                 self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
 
+    def test_schema_one_uses_the_selected_reader_contract(self):
+        expected = self.invoke()
+        for value, legacy, dependency in [("1", True, True), ("1.0", True, False),
+                                          ("1e0", True, False), ("true", True, False),
+                                          ("2", False, False), ("false", False, False)]:
+            with self.subTest(value=value):
+                self.manifest.write_text('{"schema_version":' + value + ',"layers":'
+                                         + json.dumps({"dependency": self.paths, "project": [".lake/build"]}) + '}')
+                invalid = (2, "", "previous=1\n")
+                self.assertEqual(self.invoke("--check-project-paths"), expected if legacy else invalid)
+                self.assertEqual(self.invoke(), expected if dependency else invalid)
+
     def test_default_skips_unselected_project_values(self):
         expected = self.invoke()
         self.manifest.write_text('{"schema_version":1,"layers":{"dependency":'

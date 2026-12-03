@@ -30,7 +30,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registration {
-    schema_version: u32,
+    schema_version: serde_json::Value,
     layers: Layers,
 }
 
@@ -94,7 +94,14 @@ fn archive_paths(root: &Path, check_project: bool) -> Result<Vec<String>> {
         }
     }
     let registration: Registration = serde_json::from_slice(&contents)?;
-    if registration.schema_version != 1 {
+    let version = registration.schema_version;
+    let schema_one = if check_project {
+        // The host's full registration reader compares the decoded JSON value to 1.
+        version.as_f64() == Some(1.0) || version.as_bool() == Some(true)
+    } else {
+        version.as_u64() == Some(1)
+    };
+    if !schema_one {
         return Err("expected cache path schema 1".into());
     }
     let paths = checked_paths(registration.layers.dependency, DEPENDENCY)?;

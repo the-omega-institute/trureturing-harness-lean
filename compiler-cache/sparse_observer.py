@@ -1,4 +1,4 @@
-"""Read authenticated physical-volume metadata for the Rust verification selector."""
+"""Read authenticated Release metadata for the protected verification selectors."""
 import contextlib
 import io
 import json
@@ -44,12 +44,21 @@ def install_guard(root, host):
         yield
 
 
+def named_volume_tags(host, partition, key, deadline):
+    prefix = host.prefix(partition, key, True, indexed="volumes")
+    for item in host.release_tags(deadline):
+        tag = item["tagName"]
+        if item["isDraft"] is False and tag.startswith(prefix) and host.valid_publication_id(tag[len(prefix):]):
+            yield partition, tag
+
+
 def observe(root, host):
     import lean_release_volume_remote as remote
     from lean_artifact_inventory import lake_configuration
 
-    if os.environ.get("LEAN_CACHE_RELEASE_SPARSE_ONLY") != "1":
-        raise ValueError("physical-volume verification requires a sparse Release lookup")
+    named = sys.argv[1] == "named"
+    if named != (os.environ.get("LEAN_CACHE_RELEASE_SPARSE_ONLY") == "1"):
+        raise ValueError("verification selector does not match the requested sparse Release lookup")
     args = SimpleNamespace(command="select-base", mode="verification", source_ref=os.environ["GITHUB_REF"],
                            source_commit=os.environ["GITHUB_SHA"], repository=root)
     with install_guard(root, host):
@@ -61,25 +70,25 @@ def observe(root, host):
         workflow, events = host.rolling_source(args, deadline, request)
         partition = host.partition_path(root)
         key = host.release_key(root)
-        scope = remote.namespace(partition, key, True, "ci-publisher", host,
-                                 test_id=os.environ.get("LEAN_CACHE_VOLUME_TEST_ID") or None,
-                                 source_ref=args.source_ref)
+        if named:
+            scope = remote.namespace(partition, key, True, "ci-publisher", host,
+                                     test_id=os.environ.get("LEAN_CACHE_VOLUME_TEST_ID") or None,
+                                     source_ref=args.source_ref)
+            candidates = named_volume_tags(host, partition, key, deadline)
+        else:
+            scope = ""
+            candidates = host.snapshot_candidates(root, partition, deadline, key, indexed=True,
+                                                  fallback=True, rolling_mode="verification")
         send("source", scope=scope, commit=args.source_commit)
-        prefix = host.prefix(partition, key, True, indexed="volumes")
-        for item in host.release_tags(deadline):
-            if item["isDraft"] is not False:
-                continue
-            tag = item["tagName"]
-            if not tag.startswith(prefix) or not host.valid_publication_id(tag[len(prefix):]):
-                continue
+        for candidate_partition, tag in candidates:
             metadata = host.existing_release(tag, deadline)
             if metadata is None or metadata["draft"]:
                 continue
             with tempfile.TemporaryDirectory(prefix="lean-rolling-base-") as stage_name:
                 stage = Path(stage_name)
-                _, manifest, _ = host.snapshot_manifest(partition, tag, stage, deadline, cache_key=key,
+                _, manifest, _ = host.snapshot_manifest(candidate_partition, tag, stage, deadline, cache_key=key,
                                                         verification=True, metadata=metadata)
-                send("candidate", tag=tag, schema=manifest["schema"], scope=manifest["volume_scope"],
+                send("candidate", tag=tag, schema=manifest["schema"], scope=manifest.get("volume_scope", ""),
                      producer=manifest["producer_commit_sha"])
                 command = receive()
                 if command == "next":
@@ -88,11 +97,13 @@ def observe(root, host):
                     raise ValueError("invalid verification selector command")
                 digest = host.archive_sha(stage / host.MANIFEST, deadline)
                 verified = host.rolling_producer(manifest, args, workflow, events, request)
-                send("observed", verified=verified, expected=manifest["lake_inputs_sha256"] if verified else "",
-                     actual=lake_configuration(root) if verified else "", digest=digest)
+                indexed = manifest["schema"] in (host.INDEXED_SCHEMA, remote.SCHEMA)
+                check_lake = indexed and verified
+                send("observed", verified=verified, expected=manifest["lake_inputs_sha256"] if check_lake else "",
+                     actual=lake_configuration(root) if check_lake else "", digest=digest)
                 command = receive()
                 if command == "finish":
-                    return host.rolling_result(args, tag, manifest["producer_commit_sha"], digest, True)
+                    return host.rolling_result(args, tag, manifest["producer_commit_sha"], digest, indexed)
                 if command != "next":
                     raise ValueError("invalid verification selector command")
         send("end")

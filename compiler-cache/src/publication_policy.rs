@@ -372,8 +372,26 @@ pub fn inspect_sparse_base(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
-    verified && manifest_lake@ == current_lake@
+    verified && (!indexed || manifest_lake@ == current_lake@)
 )))]
-pub fn accept_sparse_base(verified: bool, manifest_lake: &[u8], current_lake: &[u8]) -> bool {
-    verified && equal_bytes(manifest_lake, current_lake)
+pub fn accept_verification_base(
+    verified: bool,
+    indexed: bool,
+    manifest_lake: &[u8],
+    current_lake: &[u8],
+) -> bool {
+    verified && (!indexed || equal_bytes(manifest_lake, current_lake))
+}
+
+/// The compatibility reader authenticates each supported layout against its own partition.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    supported && (!strict || head@ != producer@)
+)))]
+pub fn inspect_compatible_base(
+    supported: bool,
+    strict: bool,
+    head: &[u8],
+    producer: &[u8],
+) -> bool {
+    supported && (!strict || !equal_bytes(head, producer))
 }

@@ -1,5 +1,7 @@
 """Restore one exact compiler module from the host's accepted module publication."""
 import argparse
+from contextlib import nullcontext
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -29,7 +31,8 @@ def publication_plan(index, remote):
 
 
 def admit_staged(root, module, source, current, index, published, archive,
-                 chrono_cache="chrono-cache", admission=HERE / "trureturing-compiler-cache", *, destination=None, environment=None):
+                 chrono_cache="chrono-cache", admission=HERE / "trureturing-compiler-cache", *,
+                 destination=None, environment=None, budget=None):
     """Check the physical archive already downloaded by the caller for this module."""
     if environment is None:
         from lean_module_cache import compiler_environment
@@ -46,28 +49,33 @@ def admit_staged(root, module, source, current, index, published, archive,
     scoped_plan["compiler_dag"] = {"environment": published["compiler_dag"]["environment"]}
     request = dict(module=module, environment=environment,
                    compiler_input=current.get("compiler_input", current["key"]))
+    if budget is None:
+        run = subprocess.run
+    else:
+        from exact import run as run_release_child
+        run = partial(run_release_child, budget=budget)
     with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
         stage = Path(temporary).resolve()
-        # One private download and one inode go through observation, admission and installation.
-        os.link(archive, stage / "shard.tar.gz")
-        for name, data in (("request", request), ("index", scoped_index), ("compiler-plan", scoped_plan)):
-            (stage / (name + ".json")).write_text(json.dumps(data), encoding="utf-8")
-        registration = stage / ".chrono-harness"
-        registration.mkdir()
-        for filename in ("cache.json", "registry.json"):
-            shutil.copyfile(HERE / filename, registration / filename)
-        shutil.copyfile(root / "lean-toolchain", stage / "lean-toolchain")
-        shutil.copyfile(root / source, stage / "source.lean")
+        with budget.limit() if budget is not None else nullcontext():
+            # One private download and one inode go through observation, admission and installation.
+            os.link(archive, stage / "shard.tar.gz")
+            for name, data in (("request", request), ("index", scoped_index), ("compiler-plan", scoped_plan)):
+                (stage / (name + ".json")).write_text(json.dumps(data), encoding="utf-8")
+            registration = stage / ".chrono-harness"
+            registration.mkdir()
+            for filename in ("cache.json", "registry.json"):
+                shutil.copyfile(HERE / filename, registration / filename)
+            shutil.copyfile(root / "lean-toolchain", stage / "lean-toolchain")
+            shutil.copyfile(root / source, stage / "source.lean")
         with (stage / "observations.json").open("wb") as output:
-            subprocess.run([chrono_cache, "plan", "--host-root", str(stage),
-                            "--config", ".chrono-harness/cache.json", "--consumer", "lean.restore"],
-                           stdout=output, check=True)
+            run([chrono_cache, "plan", "--host-root", str(stage),
+                 "--config", ".chrono-harness/cache.json", "--consumer", "lean.restore"], stdout=output, check=True)
         records = [stage / "request.json", stage / "index.json", stage / "compiler-plan.json", stage / "observations.json"]
         if destination is None:
-            subprocess.run([admission, *records], check=True)
+            run([admission, *records], check=True)
         else:
-            subprocess.run([admission, "install", *records, stage / "shard.tar.gz", stage / "products",
-                            destination, chrono_cache], check=True)
+            run([admission, "install", *records, stage / "shard.tar.gz", stage / "products",
+                 destination, chrono_cache], check=True)
 
 
 def restore_one(root, module, destination, index, remote, chrono_cache, admission):

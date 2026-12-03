@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 #[cfg(not(verus_keep_ghost))]
 use std::process::{Command, ExitCode};
 
+#[cfg(not(verus_keep_ghost))]
+const TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
+
 // CI installs these exact adapter sources beside the native executables.
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn package_scripts(destination: &std::path::Path) -> std::io::Result<()> {
@@ -71,6 +74,37 @@ fn checks_the_tag_and_checkout_before_addressed_routing() {
     assert!(matches!(decide(request(&invalid)), Route::Compatibility));
     assert!(matches!(decide(request(&mismatched)), Route::Compatibility));
     assert!(matches!(decide(request(&checkout)), Route::Addressed));
+}
+
+#[cfg(test)]
+#[test]
+fn selects_the_release_operation_budget() {
+    use route_policy::operation_timeout;
+
+    assert_eq!(operation_timeout(None), Some(1800));
+    for (input, seconds) in [
+        (b"1".as_slice(), 1),
+        (b"00001", 1),
+        (b"21600", 21600),
+        (b"00021600", 21600),
+    ] {
+        assert_eq!(operation_timeout(Some(input)), Some(seconds));
+    }
+    for input in [
+        b"".as_slice(),
+        b"0",
+        b"00000",
+        b"21601",
+        b"99999999999999999999",
+        b"+1",
+        b"1\n",
+        "１".as_bytes(),
+        &[0xff],
+    ] {
+        assert_eq!(operation_timeout(Some(input)), None);
+    }
+    let leading_zeros = format!("{}1", "0".repeat(5000));
+    assert_eq!(operation_timeout(Some(leading_zeros.as_bytes())), Some(1));
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -211,6 +245,12 @@ fn run() -> io::Result<ExitCode> {
     let component = executable
         .parent()
         .ok_or_else(|| io::Error::other("missing installation directory"))?;
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--compatibility-reader")
+    {
+        return compatibility(component, &args[1..], false);
+    }
     if std::env::var_os("LEAN_COMPILER_CACHE").as_deref() == Some(OsStr::new("bundle")) {
         return compatibility(component, &args, true);
     }
@@ -231,16 +271,20 @@ fn run() -> io::Result<ExitCode> {
         }
         Route::Addressed => {
             let request = request.expect("addressed requests have parsed arguments");
-            let result = Command::new("python3")
+            let configured = std::env::var_os(TIMEOUT);
+            let seconds =
+                route_policy::operation_timeout(configured.as_deref().map(OsStr::as_encoded_bytes))
+                    .ok_or_else(|| io::Error::other(format!("{TIMEOUT} must be 1..21600")))?;
+            // Keep the cache guard and its children in the process that receives cancellation.
+            return Err(Command::new("python3")
                 .arg(component.join("fetch.py"))
                 .arg(request.root)
                 .arg(&request.tag)
                 .arg(&request.targets[0])
-                .status()?;
-            if result.code() == Some(75) {
-                return compatibility(component, &args, false);
-            }
-            return Ok(ExitCode::from(result.code().unwrap_or(1) as u8));
+                .arg(seconds.to_string())
+                .arg(&executable)
+                .args(&args)
+                .exec());
         }
     }
     Ok(ExitCode::SUCCESS)

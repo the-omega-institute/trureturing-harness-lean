@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -89,6 +90,31 @@ def exercise_download(exact, stage):
         with TestCase().assertRaisesRegex(ValueError, 'length or digest changed'):
             exact.download(dict(asset, digest='sha256:' + '0' * 64), stage / 'wrong-digest')
 
+    def download(_asset, target, *, budget):
+        target.write_bytes(contents)
+
+    def slow_hash(_chunk):
+        time.sleep(0.5)
+
+    with (patch.object(exact, 'download_asset', side_effect=download),
+          patch.object(exact.hashlib, 'sha256', return_value=SimpleNamespace(update=slow_hash))):
+        with TestCase().assertRaisesRegex(TimeoutError, 'Release operation deadline exhausted'):
+            exact.download(asset, stage / 'slow-hash', budget=exact.OperationBudget(0.2))
+
+
+def exercise_final_install(exact, report, stage):
+    command = stage / 'install'
+    command.write_text(f'#!{sys.executable}\n'
+                       'import sys, time\n'
+                       'sys.stdin.read()\n'
+                       'time.sleep(1.1)\n'
+                       'print(\'{"restored":["D5.Example"]}\')\n')
+    command.chmod(0o755)
+    budget = exact.OperationBudget(1)
+    assert report.chrono(command, [], {}, budget=budget, final_install=True) == {'restored': ['D5.Example']}
+    with TestCase().assertRaisesRegex(TimeoutError, 'Release operation deadline exhausted'):
+        report.chrono(command, [], {}, budget=budget, final_install=True)
+
 
 def exercise_restore_workspace(stage):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -97,6 +123,7 @@ def exercise_restore_workspace(stage):
     import restore
 
     exercise_download(exact, stage)
+    exercise_final_install(exact, report, stage)
     root = stage / 'checkout'
     destination = root / 'build'
     tools = stage / 'bin'
@@ -131,15 +158,17 @@ def exercise_restore_workspace(stage):
         assert archive.parents[1] == root / 'build'
         (destination / product).write_bytes(b'compiler')
 
-    def paired(*args, admission):
+    def paired(*args, admission, budget):
         assert admission == tools / 'trureturing-report-admission'
+        assert budget is None
         work = args[-2]
         unpacked = work / 'report'
         unpacked.mkdir()
         (unpacked / report_path).write_bytes(b'report')
         return unpacked, [report_path]
 
-    def transfer(program, args, request):
+    def transfer(program, args, request, *, budget, final_install=False):
+        assert budget is None
         command, _, unpacked, _, target = args
         assert command == 'install-groups'
         assert unpacked.stat().st_dev == target.stat().st_dev

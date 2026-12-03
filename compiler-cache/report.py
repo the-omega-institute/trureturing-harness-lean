@@ -8,24 +8,23 @@ import subprocess
 import sys
 from zipfile import BadZipFile
 
-from exact import REPOSITORY, Unsupported, api
+from exact import REPOSITORY, DeadlineExceeded, Unsupported, api, child, download_asset, limit, run
 
 HERE = Path(__file__).resolve().parent
 
 
-def chrono(program, args, request):
-    return json.loads(subprocess.check_output([program, *args], input=json.dumps(request).encode()))
+def chrono(program, args, request, *, budget=None, final_install=False):
+    with limit(budget):
+        data = json.dumps(request).encode()
+    result = run([program, *args], input=data, stdout=subprocess.PIPE, check=True,
+                 budget=budget, final_install=final_install)
+    with limit(None if final_install else budget):
+        return json.loads(result.stdout)
 
 
-def download(asset_id, path):
-    with path.open('xb') as stream:
-        subprocess.run(['gh', 'api', '-H', 'Accept: application/octet-stream',
-                        REPOSITORY + 'releases/assets/' + str(asset_id)], stdout=stream, check=True)
-
-
-def release_lookup(version):
-    result = subprocess.run(['gh', 'api', '--include', REPOSITORY + 'releases/tags/' + version],
-                            capture_output=True)
+def release_lookup(version, *, budget=None):
+    result = run(['gh', 'api', '--include', REPOSITORY + 'releases/tags/' + version],
+                 capture_output=True, budget=budget)
     response = re.split(rb'\r?\n\r?\n', result.stdout, maxsplit=1)
     status = body = None
     if len(response) == 2:
@@ -38,13 +37,14 @@ def release_lookup(version):
                 diagnostic=result.stderr.decode('utf-8', errors='replace').strip())
 
 
-def observe(process, value):
-    process.stdin.write(json.dumps(value) + '\n')
-    process.stdin.flush()
-    line = process.stdout.readline()
-    if not line:
-        raise ValueError(f'report admission exited {process.wait()} without a result')
-    result = json.loads(line)
+def observe(process, value, budget):
+    with limit(budget):
+        process.stdin.write(json.dumps(value) + '\n')
+        process.stdin.flush()
+        line = process.stdout.readline()
+        if not line:
+            raise ValueError(f'report admission exited {process.wait()} without a result')
+        result = json.loads(line)
     if 'error' in result:
         if result['unsupported']:
             raise Unsupported(result['error'])
@@ -68,33 +68,40 @@ def inspect(publication, artifact, unpack):
     return digest
 
 
-def paired_report(root, module, compiler, current, source, work, program, *, admission=None):
+def paired_report(root, module, compiler, current, source, work, program, *, admission=None, budget=None):
     version = compiler['version'] + '-report'
     admission = admission if admission is not None else HERE / 'trureturing-report-admission'
-    with subprocess.Popen([admission], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as native:
+    lookup = release_lookup(version, budget=budget)
+    with child([admission], owned=budget is not None, stdin=subprocess.PIPE,
+               stdout=subprocess.PIPE, text=True) as native:
         reference = observe(native, dict(root=str(root), work=str(work), module=module, compiler=compiler,
-                                         current=current, source=str(source), release_lookup=release_lookup(version)))
-        index = observe(native, api('git/ref/tags/' + reference['tag']))
-        download(index['index_asset'], work / 'report-index.json')
-        shard = observe(native, None)
+                                         current=current, source=str(source), release_lookup=lookup), budget)
+        index = observe(native, api('git/ref/tags/' + reference['tag'], budget=budget), budget)
+        download_asset(index['index_asset'], work / 'report-index.json', budget=budget)
+        shard = observe(native, None, budget)
         archive = work / 'report.tar.gz'
-        download(shard['archive_asset'], archive)
+        download_asset(shard['archive_asset'], archive, budget=budget)
         stage = work / 'report'
-        unpacked = chrono(program, ['unpack-files', '--archive', archive, '--output', stage], shard['unpack'])
+        unpacked = chrono(program, ['unpack-files', '--archive', archive, '--output', stage],
+                          shard['unpack'], budget=budget)
         entry = shutil.which('trureturing-lean-report')
         publication = Path(entry).resolve().with_name('publication.py') if entry else None
         selected = observe(native, dict(members=unpacked['members'],
-                                        inspector_available=bool(publication and publication.is_file())))
+                                        inspector_available=bool(publication and publication.is_file())), budget)
         artifact, trace = (work / selected[name] for name in ('artifact', 'trace'))
         try:
-            digest = inspect(publication, artifact, work / 'inspection')
-        except (ValueError, OSError, BadZipFile) as error:
-            observe(native, dict(inspector='invalid', error=str(error)))
+            with limit(budget):
+                digest = inspect(publication, artifact, work / 'inspection')
+        except DeadlineExceeded:
             raise
-        lake = subprocess.check_output(['lean', '--run', HERE / 'ModuleArtifactHashes.lean'], cwd=root,
-                                       input=json.dumps(dict(files=[str(artifact)], traces=[str(trace)],
-                                                             localTraces=[])), text=True).splitlines()
-        result = observe(native, dict(inspector='valid', document_sha256=digest, lake_hashes=lake))
-        if native.wait():
-            raise ValueError(f'report admission exited {native.returncode}')
+        except (ValueError, OSError, BadZipFile) as error:
+            observe(native, dict(inspector='invalid', error=str(error)), budget)
+            raise
+        lake = run(['lean', '--run', HERE / 'ModuleArtifactHashes.lean'], cwd=root, stdout=subprocess.PIPE,
+                   input=json.dumps(dict(files=[str(artifact)], traces=[str(trace)], localTraces=[])),
+                   text=True, check=True, budget=budget).stdout.splitlines()
+        result = observe(native, dict(inspector='valid', document_sha256=digest, lake_hashes=lake), budget)
+        with limit(budget):
+            if native.wait():
+                raise ValueError(f'report admission exited {native.returncode}')
     return stage, result['paths']

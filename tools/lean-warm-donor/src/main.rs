@@ -8,10 +8,11 @@ mod native {
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, Metadata};
     use std::io::{self, Write};
+    use std::mem::MaybeUninit;
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,48 @@ mod native {
     const RUN_ID: &str = "TRURETURING_MAINTENANCE_RUN_ID";
     const BUILD_REQUIRED: &str =
         "full build requires explicit FULL_BUILD=1; use scoped targets instead";
+
+    static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+    static SIGPIPE_IGNORED: AtomicBool = AtomicBool::new(false);
+
+    // The platform loader runs this before Rust reopens closed stdio and ignores SIGPIPE.
+    #[used]
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+    #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+    static CAPTURE_INHERITED_IO: extern "C" fn() = capture_inherited_io;
+
+    extern "C" fn capture_inherited_io() {
+        // SAFETY: F_GETFD only queries the descriptor and takes no variadic argument.
+        let stdout = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) };
+        STDOUT_CLOSED.store(
+            stdout == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF),
+            Ordering::Relaxed,
+        );
+        let mut action = MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: a successful query initializes action. Exec preserves ignored dispositions.
+        if unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), action.as_mut_ptr()) } == 0 {
+            let action = unsafe { action.assume_init() };
+            SIGPIPE_IGNORED.store(action.sa_sigaction == libc::SIG_IGN, Ordering::Relaxed);
+        }
+    }
+
+    fn set_sigpipe(disposition: libc::sighandler_t) -> io::Result<()> {
+        // SAFETY: callers pass SIG_DFL or SIG_IGN. signal is async-signal-safe.
+        if unsafe { libc::signal(libc::SIGPIPE, disposition) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn child_command(program: &str) -> Command {
+        let mut command = Command::new(program);
+        if SIGPIPE_IGNORED.load(Ordering::Relaxed) {
+            // Rust resets SIGPIPE before running pre_exec. Restore the caller's ignore.
+            // SAFETY: the hook only sets a signal disposition.
+            unsafe { command.pre_exec(|| set_sigpipe(libc::SIG_IGN)) };
+        }
+        command
+    }
 
     struct MaintenanceLog {
         source: String,
@@ -28,7 +71,7 @@ mod native {
 
     impl MaintenanceLog {
         fn observer(source: &str) -> Command {
-            let mut command = Command::new("python3");
+            let mut command = child_command("python3");
             command
                 .args(["-B", "-c", source])
                 .current_dir("/")
@@ -96,6 +139,18 @@ mod native {
     }
 
     fn foreground_status(command: &mut Command) -> io::Result<ExitStatus> {
+        if STDOUT_CLOSED.load(Ordering::Relaxed) {
+            // Keep Rust's replacement fd in this process. The child inherits the closure.
+            // SAFETY: the hook only closes the child's stdout after stdio setup.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::close(libc::STDOUT_FILENO) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         FOREGROUND_INTERRUPTED.store(false, Ordering::Relaxed);
         // A caught signal resets to its default in the exec'd child. The CLI
         // has a single foreground command and waits to see how it handled SIGINT.
@@ -157,7 +212,7 @@ mod native {
 
     impl Checkout {
         fn command(&self, program: &str) -> Command {
-            let mut command = Command::new(program);
+            let mut command = child_command(program);
             command.current_dir(&self.root).stdin(Stdio::inherit());
             if let Some(log) = &self.log {
                 command.env(RUN_ID, &log.run_id);
@@ -259,13 +314,16 @@ mod native {
         }
     }
 
-    struct ReceiptOutput<'fd>(BorrowedFd<'fd>);
+    struct ReceiptOutput<'fd>(Option<BorrowedFd<'fd>>);
 
     impl Write for ReceiptOutput<'_> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let fd = self
+                .0
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
             // SAFETY: the descriptor and buffer are borrowed for the call.
             let written =
-                unsafe { libc::write(self.0.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+                unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
             if written < 0 {
                 Err(io::Error::last_os_error())
             } else {
@@ -313,8 +371,15 @@ mod native {
     }
 
     pub fn main() -> i32 {
-        // SAFETY: restore the shell's native broken-pipe behavior for receipt writes.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        let sigpipe = if SIGPIPE_IGNORED.load(Ordering::Relaxed) {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        if let Err(error) = set_sigpipe(sigpipe) {
+            eprintln!("SIGPIPE: {error}");
+            return 2;
+        }
 
         let args: Vec<OsString> = env::args_os().skip(1).collect();
         if args == ["--version"] {
@@ -356,9 +421,10 @@ mod native {
         checkout.log = MaintenanceLog::begin(&checkout.root);
         let outcome = run(|step| checkout.observe(step));
         // The standard stdout writer can hide EBADF. Report the actual result
-        // of writing the receipt to the inherited descriptor.
+        // of writing to the original stdout, which may have been closed at launch.
         let stdout = io::stdout();
-        let code = report(outcome, ReceiptOutput(stdout.as_fd()));
+        let receipt_fd = (!STDOUT_CLOSED.load(Ordering::Relaxed)).then(|| stdout.as_fd());
+        let code = report(outcome, ReceiptOutput(receipt_fd));
         if let Some(log) = checkout.log {
             log.finish(code);
         }
@@ -373,7 +439,7 @@ mod native {
         fn read_only_receipt_descriptor_preserves_exit_status() {
             let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
             let file = fs::File::open(manifest).unwrap();
-            let mut output = ReceiptOutput(file.as_fd());
+            let mut output = ReceiptOutput(Some(file.as_fd()));
             assert_eq!(
                 output.write(b"receipt").unwrap_err().raw_os_error(),
                 Some(libc::EBADF)
@@ -383,7 +449,7 @@ mod native {
                 (Outcome::OtherBranch, 0),
                 (Outcome::PullFailed(19), 19),
             ] {
-                assert_eq!(report(outcome, ReceiptOutput(file.as_fd())), code);
+                assert_eq!(report(outcome, ReceiptOutput(Some(file.as_fd()))), code);
             }
         }
 

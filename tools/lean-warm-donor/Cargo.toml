@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[[test]]
+name = "receipt_io"
+harness = false
+
 [dependencies]
 libc = "0.2"
 

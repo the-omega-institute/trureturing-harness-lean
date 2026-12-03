@@ -28,7 +28,10 @@ interrupted child and follows its exit status. When both receive SIGINT
 and the child dies from the signal, the CLI also terminates by SIGINT.
 The `LEAN_DONOR_WARM` line contains the original `status`, `phase`, and
 `reason` fields. If the build succeeds and the final receipt write fails,
-the CLI exits 1. A closed output pipe preserves native SIGPIPE behavior.
+the CLI exits 1. Earlier failures keep their exit codes. A pipe with no
+reader terminates the CLI when SIGPIPE has the default disposition.
+When SIGPIPE is ignored, the CLI reports the write error and finishes
+the maintenance log with the applicable exit code.
 
 The donor sets `STRATALINT_WARM_DONOR=1` and calls
 `make -C ROOT lean FULL_BUILD=1 LEAN_TARGETS=`. The host's guarded

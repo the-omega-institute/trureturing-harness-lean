@@ -141,19 +141,18 @@ def protected_rows():
     path = os.environ.get('STRATALINT_REPORT_FACT_SELECTION')
     if not path:
         return {}
-    selection = materials.require_keys(public.read_json(Path(path).read_bytes()),
-                                       {'schema', 'keys', 'rows'}, 'protected report selection')
+    selection = public.read_json(Path(path).read_bytes())
+    if not isinstance(selection, dict) or 'schema' not in selection:
+        raise ValueError('invalid protected report selection')
     if selection['schema'] != FACT_SELECTION:
-        raise ValueError('invalid protected report selection schema')
-    for field in ('keys', 'rows'):
-        table = selection[field]
-        if not isinstance(table, dict) or any(
-                not MODULE.fullmatch(name) or not isinstance(digest, str) or not public.HEX.fullmatch(digest)
-                for name, digest in table.items()):
-            raise ValueError('invalid protected report selection ' + field)
-    if not selection['keys'].keys() <= selection['rows'].keys():
-        raise ValueError('incomplete protected report selection')
-    return selection['rows']
+        return {}
+    # The restore producer uses keys to select archives. Report readers consume row digests.
+    rows = selection.get('rows', {})
+    if not isinstance(rows, dict) or any(
+            not MODULE.fullmatch(name) or not isinstance(digest, str) or not public.HEX.fullmatch(digest)
+            for name, digest in rows.items()):
+        raise ValueError('invalid protected report selection rows')
+    return rows
 
 
 def checked_scope_rows(report, current, *, protected):

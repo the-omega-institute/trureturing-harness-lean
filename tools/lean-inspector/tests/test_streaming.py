@@ -630,6 +630,13 @@ class PublicationTests(unittest.TestCase):
                   patch.dict(os.environ, STRATALINT_REPORT_FACT_SELECTION=str(selection))):
                 bundle(rows, ['B'])
                 scoped.validate_bundle(report, root, scope)
+                reader_receipt = dict(schema=scoped.FACT_SELECTION, rows=receipt['rows'])
+                selection.write_bytes(materials.canonical_json(reader_receipt))
+                scoped.validate_bundle(report, root, scope)
+                selection.write_bytes(materials.canonical_json(dict(reader_receipt, rows={'A': 'bad'})))
+                with self.assertRaisesRegex(ValueError, 'invalid protected report selection rows'):
+                    scoped.validate_bundle(report, root, scope)
+                selection.write_bytes(materials.canonical_json(receipt))
                 for index in (0, 1):
                     for field, value in (('source_sha256', 'sha256:' + 'b' * 64),
                                          ('statement_id', 'sha256:' + 'c' * 64)):

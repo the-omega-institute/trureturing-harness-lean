@@ -4,6 +4,8 @@ The trureturing current job uses `trureturing-dependency-cache keys --repository
 
 Callers that require both cache layers to be registered pass `--check-project-paths` to `keys`. This validates the project paths under `.lake/build` before emitting the dependency and Elan keys.
 
+Run `trureturing-dependency-cache archive-paths --repository DIR` to read both registered path lists from a local checkout. It prints a JSON object with sorted `dependency` and `project` arrays after checking the host registration. A missing or invalid registration exits 2 before writing JSON.
+
 The Verus functions govern the cache save decision, archive path bytes and the separator at the end of the selected path root. Native tests exercise the input manifests, checkout-relative path validation, file hashing through Chrono Cache and multiline Actions output.
 
 The current job passes the matched Actions key and outcome to

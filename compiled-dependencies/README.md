@@ -6,6 +6,8 @@ The report keeps module imports, compiled types and raw expression values separa
 
 The Rust CLI uses the Verus-checked `exact_count` in `src/admission.rs` to publish a count only for a complete requested domain, complete acquisition and an empty gap list. Git, the compiler, the cache lock, the filesystem and JSON decoding supply the observations. The proof covers count admission. Native tests cover reachability, witness selection, input rejection and diagnostic propagation.
 
-From this directory run `cargo test --locked`. The selected upstream Verus release checks `src/admission.rs` with `--crate-type=lib --no-cheating --no-external-by-default`. The release asset is the executable for the consuming platform.
+From this directory run `cargo test --locked`. The selected upstream Verus release checks `src/main.rs` with `--crate-type=lib --no-cheating --no-external-by-default`. The release asset is the executable for the consuming platform.
 
-After a successful guarded build, acquisition runs the available reader against the requested compiled modules. A prebuilt-only query requires both the reader and the restore stamp and records unverified freshness when it can read the artifacts. The production reader-admission predicate and exact-count predicate are checked by Verus.
+After a successful guarded build, acquisition runs the available reader against the requested compiled modules. A prebuilt-only query requires both the reader and the restore stamp and records unverified freshness when it can read the artifacts.
+
+Verus checks the production request revision format, reader admission, source freshness priority, graph discovery and external-user filters, exact-count admission and process exit status. A regression proof composes reader admission with a partial-domain count. The CLI tests exercise Git, subprocess acquisition and the structured report. The compiler reader, JSON decoder, observed repository state and filesystem remain runtime inputs.

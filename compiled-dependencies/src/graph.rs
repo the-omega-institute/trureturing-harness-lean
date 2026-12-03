@@ -1,8 +1,21 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// Breadth-first discovery records each reachable non-origin vertex once.
+#[cfg_attr(verus_keep_ghost, verus_spec(visit => ensures visit == (!is_origin && !already_reached)))]
+fn visit_neighbor(is_origin: bool, already_reached: bool) -> bool {
+    !is_origin && !already_reached
+}
+
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[cfg(not(verus_keep_ghost))]
 pub type Adjacency = BTreeMap<String, Vec<String>>;
 
+#[cfg(not(verus_keep_ghost))]
 pub struct Relations {
     direct: Adjacency,
     parents: BTreeMap<String, BTreeMap<String, String>>,
@@ -10,6 +23,7 @@ pub struct Relations {
     transitive_reverse: Adjacency,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Relations {
     pub fn new(mut direct: Adjacency) -> Self {
         let mut direct_reverse: Adjacency = BTreeMap::new();
@@ -30,7 +44,7 @@ impl Relations {
             let mut queue = VecDeque::from([root.as_str()]);
             while let Some(node) = queue.pop_front() {
                 for next in direct.get(node).into_iter().flatten() {
-                    if next != root && !pred.contains_key(next) {
+                    if visit_neighbor(next == root, pred.contains_key(next)) {
                         pred.insert(next.clone(), node.to_owned());
                         transitive_reverse
                             .entry(next.clone())

@@ -1,8 +1,29 @@
+#![allow(unexpected_cfgs)]
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A successful build can produce observations even when the caller has supplied a partial domain.
+fn fresh_reader_on_a_partial_domain(users: usize) {
+    let readable = crate::admission::can_run_reader(true, true, false);
+    let count = crate::admission::exact_count(false, readable, 0, users);
+    let code = crate::report_exit(count.is_some());
+    assert(readable && count.is_none() && code == 2);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::io::Write;
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
+#[cfg(not(verus_keep_ghost))]
 use std::process::{Command, Stdio};
 
+#[cfg(not(verus_keep_ghost))]
 fn git(root: &Path, args: &[&str]) -> String {
     let run = Command::new("git")
         .current_dir(root)

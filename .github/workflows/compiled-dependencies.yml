@@ -41,14 +41,14 @@ jobs:
           cargo fmt --check
           cargo test --locked
           cargo build --release --locked
-      - name: Verify the production count admission function
+      - name: Verify the production request, acquisition and count policies
         if: matrix.platform != 'linux-aarch64'
         run: |
           rustup toolchain install 1.95.0 --profile minimal
           mise trust
           mise install http:verus
           verifier=$(mise which verus)
-          "$verifier" --crate-type=lib --no-cheating --no-external-by-default compiled-dependencies/src/admission.rs -o "$RUNNER_TEMP/count-admission.rlib"
+          "$verifier" --crate-type=lib --no-cheating --no-external-by-default compiled-dependencies/src/main.rs -o "$RUNNER_TEMP/count-admission.rlib"
       - name: Package the tested binary
         working-directory: compiled-dependencies
         run: tar -czf "$RUNNER_TEMP/trureturing-compiled-dependencies-${{ matrix.platform }}.tar.gz" -C target/release trureturing-compiled-dependencies

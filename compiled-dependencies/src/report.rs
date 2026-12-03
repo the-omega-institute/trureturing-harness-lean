@@ -1,15 +1,38 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// Only a public value declaration in another module can contribute an external user.
+#[cfg_attr(verus_keep_ghost, verus_spec(include => ensures
+    include == (!same_module && !private && !internal && value_declaration)))]
+fn external_user(
+    same_module: bool,
+    private: bool,
+    internal: bool,
+    value_declaration: bool,
+) -> bool {
+    !same_module && !private && !internal && value_declaration
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::admission::exact_count;
+#[cfg(not(verus_keep_ghost))]
 use crate::graph::{Adjacency, Relations};
+#[cfg(not(verus_keep_ghost))]
 use crate::request::Request;
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Default, Deserialize)]
 pub struct Raw {
     modules: Vec<Module>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Module {
     module: String,
@@ -19,6 +42,7 @@ struct Module {
     declarations: Vec<Declaration>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize, serde::Serialize)]
 struct Declaration {
     name: String,
@@ -32,10 +56,12 @@ struct Declaration {
     value: Option<Vec<String>>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn body_kind(kind: &str) -> bool {
     matches!(kind, "theorem" | "definition" | "opaque")
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub fn summarize(raw: Raw, query: &Request, acquisition: Value) -> Value {
     let mut gaps = Vec::new();
     let mut gap = |code: &str, subject: &str| gaps.push(json!({"code":code,"subject":subject}));
@@ -131,7 +157,12 @@ pub fn summarize(raw: Raw, query: &Request, acquisition: Value) -> Value {
         let mut paths = BTreeMap::new();
         if let Some(target_row) = rows.get(target.as_str()) {
             for row in rows.values().filter(|r| {
-                r.module != target_row.module && !r.private && !r.internal && body_kind(&r.kind)
+                external_user(
+                    r.module == target_row.module,
+                    r.private,
+                    r.internal,
+                    body_kind(&r.kind),
+                )
             }) {
                 if let Some(path) = values.path(&row.name, target) {
                     paths.insert(&row.name, path);

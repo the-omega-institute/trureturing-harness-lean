@@ -1,16 +1,56 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[derive(Clone, Copy)]
+enum Freshness {
+    Changed,
+    Prebuilt,
+    Modified,
+    Built,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(outcome => ensures
+    (outcome is Changed) == !same_revision,
+    (outcome is Prebuilt) == (same_revision && no_build),
+    (outcome is Modified) == (same_revision && !no_build && !sources_clean),
+    (outcome is Built) == (same_revision && !no_build && sources_clean)))]
+fn freshness(same_revision: bool, no_build: bool, sources_clean: bool) -> Freshness {
+    if !same_revision {
+        Freshness::Changed
+    } else if no_build {
+        Freshness::Prebuilt
+    } else if !sources_clean {
+        Freshness::Modified
+    } else {
+        Freshness::Built
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::admission::can_run_reader;
+#[cfg(not(verus_keep_ghost))]
 use crate::request::Request;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeSet;
+#[cfg(not(verus_keep_ghost))]
 use std::error::Error;
+#[cfg(not(verus_keep_ghost))]
 use std::fs;
+#[cfg(not(verus_keep_ghost))]
 use std::io;
+#[cfg(not(verus_keep_ghost))]
 use std::os::fd::AsFd;
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
+#[cfg(not(verus_keep_ghost))]
 use std::process::{Command, Stdio};
 
+#[cfg(not(verus_keep_ghost))]
 pub type Failure = Box<dyn Error>;
 
+#[cfg(not(verus_keep_ghost))]
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Failure> {
     let out = Command::new("git").current_dir(root).args(args).output()?;
     if !out.status.success() {
@@ -19,12 +59,14 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Failure> {
     Ok(out.stdout)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn head(root: &Path) -> Result<String, Failure> {
     Ok(String::from_utf8(git(root, &["rev-parse", "HEAD"])?)?
         .trim()
         .to_owned())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn execute(root: &Path, command: &mut Command) -> Result<i32, Failure> {
     let outcome = command
         .current_dir(root)
@@ -36,6 +78,7 @@ fn execute(root: &Path, command: &mut Command) -> Result<i32, Failure> {
         .unwrap_or_else(|| -outcome.signal().unwrap_or(1)))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn source_changes(root: &Path) -> Result<BTreeSet<String>, Failure> {
     let mut paths = git(root, &["diff", "HEAD", "--name-only", "-z"])?;
     paths.extend(git(
@@ -58,6 +101,7 @@ fn source_changes(root: &Path) -> Result<BTreeSet<String>, Failure> {
     Ok(changes)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub fn acquire(root: &Path, query: &Request, no_build: bool) -> Result<(Value, Value), Failure> {
     let revision = head(root)?;
     let empty = json!({"modules":[]});
@@ -119,16 +163,14 @@ pub fn acquire(root: &Path, query: &Request, no_build: bool) -> Result<(Value, V
     let raw = serde_json::from_reader(fs::File::open(output)?)?;
     let changes = source_changes(root)?;
     receipt["modified_source_inputs"] = json!(changes);
-    let status = if head(root)? != revision {
-        "revision_changed"
-    } else if no_build {
-        "freshness_unverified"
-    } else if !changes.is_empty() {
-        "source_revision_modified"
-    } else {
-        "built"
+    let outcome = freshness(head(root)? == revision, no_build, changes.is_empty());
+    let status = match outcome {
+        Freshness::Changed => "revision_changed",
+        Freshness::Prebuilt => "freshness_unverified",
+        Freshness::Modified => "source_revision_modified",
+        Freshness::Built => "built",
     };
     receipt["status"] = json!(status);
-    receipt["complete"] = json!(status == "built");
+    receipt["complete"] = json!(matches!(outcome, Freshness::Built));
     Ok((raw, receipt))
 }

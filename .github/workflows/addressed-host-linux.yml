@@ -1,0 +1,48 @@
+name: Historical compiler reader host comparison
+on:
+  push:
+    branches: [integration/compiler-addressed-host-linux]
+permissions:
+  contents: read
+jobs:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            checksum: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            checksum: bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Install the pinned Elan launcher
+        env:
+          ELAN_PLATFORM: ${{ matrix.arch }}
+          ELAN_SHA256: ${{ matrix.checksum }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/elan-installer"
+          mkdir "$scratch"
+          cd "$scratch"
+          curl -fsSL "https://github.com/leanprover/elan/releases/download/v4.5.0/elan-$ELAN_PLATFORM-unknown-linux-gnu.tar.gz" -o elan.tgz
+          echo "$ELAN_SHA256  elan.tgz" | sha256sum -c -
+          tar -xf elan.tgz
+          ./elan-init -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Compare CI skip and operator-mode cold, hot, refusal and rollback
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -c 'import sys; assert sys.version_info >= (3, 12)'
+          python3 -B .github/scripts/addressed-host-linux.py

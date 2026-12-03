@@ -1,97 +1,85 @@
-"""Verify an ordinary module report using its paired compiler index, Lake and the installed Inspector."""
-import hashlib
-import importlib
+"""Supply GitHub, Chrono, Inspector and Lake observations to native report admission."""
+import importlib.util
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
+from zipfile import BadZipFile
 
-from exact import Unsupported, download, publication
+from exact import REPOSITORY, Unsupported, api
 
 HERE = Path(__file__).resolve().parent
-
-
-def key(record):
-    return hashlib.sha256(json.dumps(record, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
 def chrono(program, args, request):
     return json.loads(subprocess.check_output([program, *args], input=json.dumps(request).encode()))
 
 
-def paired_report(root, module, compiler, current, source, work, program):
-    version = compiler['version'] + '-report'
-    assets = publication(version, compiler['source'], kind='report')
-    index_path = work / 'report-index.json'
-    download(assets['index.json'], index_path)
-    report = json.loads(index_path.read_bytes())
-    if ((report['schema'], report['kind'], report['version'], report['compiler_version']) !=
-            (compiler['schema'], 'report', version, compiler['version']) or
-            any(report[k] != compiler[k] for k in ('source', 'mathlib'))):
-        raise ValueError('unpaired report publication')
-    if module not in report['targets']:
-        raise Unsupported('module needs the report selection reader')
-    target = report['targets'][module]
-    format_id = 'stratalint-raw-lean-report-v4'
-    if target['report_inputs'] != [module] or target['key'] != key(['report-v1',module,format_id,None,[[module,current]]]):
-        raise Unsupported('module has additional report inputs')
-    physical = compiler['targets'][module]['shard']
-    if target['shard'] != physical or target['compiler_input'] != current:
-        raise ValueError('report differs from the admitted compiler target')
-    comp_shard = compiler['shards'][physical]
-    shard = report['shards'][physical]
-    members = sorted(n for n,t in report['targets'].items() if t['shard'] == physical)
-    expected = key([[compiler['schema'], 'report'], compiler['mathlib'], [[n,report['targets'][n]['key']] for n in members]])
-    if (shard['members'] != members or not set(members) <= set(comp_shard['members']) or shard['fingerprint'] != expected
-            or shard['artifact_kind'] != 'report' or shard['key'] != comp_shard['key'] + '-report' or shard['asset'] != shard['key']):
-        raise ValueError('report shard differs from compiler membership or fingerprint')
-    for n in members:
-        item = compiler['targets'][n]
-        if item['shard'] != physical or report['targets'][n]['compiler_input'] != item.get('compiler_input',item['key']):
-            raise ValueError('report shard member differs from the paired compiler')
-    if shard['version'] != version or shard['asset'] not in assets:
-        raise Unsupported('report shard uses a separate publication owner')
-    archive = work / 'report.tar.gz'
-    download(assets[shard['asset']], archive, expected=('sha256:'+shard['sha256'],shard['bytes']),max_size=shard['bytes'])
-    stage = work / 'report'
-    unpacked = chrono(program,['unpack-files','--archive',archive,'--output',stage],dict(sha256=shard['sha256'],bytes=shard['bytes'],manifest_path='shard-members.json',manifest_max_bytes=128*1024**2))
-    manifest = json.loads((stage/'shard-members.json').read_bytes())
-    if set(manifest) != set(members) or unpacked['members'] != 1 + 3*len(members):
-        raise ValueError('report archive members differ from the index')
-    for n,row in manifest.items():
-        if not re.fullmatch(r'[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*',n):
-            raise ValueError('invalid reported module name')
-        paths = [f'lean-inspector/modules/{n}.zip'+suffix for suffix in ('','.hash','.trace')]
-        if row.get('report') is not True or sorted(row['paths']) != paths or any(not (stage/p).is_file() for p in paths):
-            raise ValueError('report archive paths differ from module ownership')
-    entry = shutil.which('trureturing-lean-report')
-    if not entry or not (Path(entry).resolve().parent / 'publication.py').is_file():
-        raise Unsupported('the independent Inspector is required for paired reports')
-    sys.path.insert(0, str(Path(entry).resolve().parent))
+def download(asset_id, path):
+    with path.open('xb') as stream:
+        subprocess.run(['gh', 'api', '-H', 'Accept: application/octet-stream',
+                        REPOSITORY + 'releases/assets/' + str(asset_id)], stdout=stream, check=True)
+
+
+def observe(process, value):
+    process.stdin.write(json.dumps(value) + '\n')
+    process.stdin.flush()
+    line = process.stdout.readline()
+    if not line:
+        raise ValueError(f'report admission exited {process.wait()} without a result')
+    result = json.loads(line)
+    if 'error' in result:
+        if result['unsupported']:
+            raise Unsupported(result['error'])
+        raise ValueError(result['error'])
+    return result
+
+
+def inspect(publication, artifact, unpack):
+    sys.path.insert(0, str(publication.parent))
     try:
-        public = importlib.import_module('publication')
+        spec = importlib.util.spec_from_file_location('report_inspector_publication', publication)
+        public = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(public)
     finally:
         sys.path.pop(0)
-    policy = json.loads((root / 'lean-report-inputs.json').read_bytes())['report_modules']
-    public.selection.path_set(policy, 'report_modules')
-    includes = [public.selection.compile_glob(row['pattern'], 'report_modules') for row in policy['include']]
-    excludes = public.selection.patterns(policy['exclude'], 'report_modules')
-    if not any(pattern.fullmatch(source) for pattern in includes) or any(pattern.fullmatch(source) for pattern in excludes):
-        raise Unsupported('module is outside the checkout report selection')
-    relative = Path('lean-inspector/modules') / (module + '.zip')
-    artifact = stage/relative
-    unpack = work / 'inspection'
     unpack.mkdir()
-    document = public.unpack(artifact, unpack, ('','.materials.zip','.provenance.json'))
+    document = public.unpack(artifact, unpack, ('', '.materials.zip', '.provenance.json'))
+    digest = public.digest(document)
     rows = public.validate_rows(document, public.member(document, '.materials.zip'))
-    if len(rows) != 1 or rows[0]['module'] != module or rows[0]['source_path'] != source or rows[0]['source_sha256'] != 'sha256:' + hashlib.sha256((root/source).read_bytes()).hexdigest():
-        raise ValueError('report does not identify the current module and source')
     public.validate_origin(document, rows)
-    trace = Path(str(artifact) + '.trace')
-    expected_output = json.loads(trace.read_bytes())['outputs']
-    observed = subprocess.check_output(['lean','--run',HERE/'ModuleArtifactHashes.lean'],cwd=root,input=json.dumps(dict(files=[str(artifact)],traces=[str(trace)],localTraces=[])),text=True).splitlines()
-    if len(observed) != 1 or expected_output != observed[0]+'.zip' or Path(str(artifact)+'.hash').read_text() != observed[0]:
-        raise ValueError('report differs from its Lake output or sidecar')
-    return stage, manifest[module]['paths']
+    return digest
+
+
+def paired_report(root, module, compiler, current, source, work, program):
+    version = compiler['version'] + '-report'
+    release = api('releases/tags/' + version)
+    reference = api('git/ref/tags/' + version)
+    admission = Path(__file__).resolve().with_name('trureturing-report-admission')
+    with subprocess.Popen([admission], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as native:
+        index = observe(native, dict(root=str(root), work=str(work), module=module, compiler=compiler,
+                                     current=current, source=str(source), release=release, reference=reference))
+        download(index['index_asset'], work / 'report-index.json')
+        shard = observe(native, None)
+        archive = work / 'report.tar.gz'
+        download(shard['archive_asset'], archive)
+        stage = work / 'report'
+        unpacked = chrono(program, ['unpack-files', '--archive', archive, '--output', stage], shard['unpack'])
+        entry = shutil.which('trureturing-lean-report')
+        publication = Path(entry).resolve().with_name('publication.py') if entry else None
+        selected = observe(native, dict(members=unpacked['members'],
+                                        inspector_available=bool(publication and publication.is_file())))
+        artifact, trace = (work / selected[name] for name in ('artifact', 'trace'))
+        try:
+            digest = inspect(publication, artifact, work / 'inspection')
+        except (ValueError, OSError, BadZipFile) as error:
+            observe(native, dict(inspector='invalid', error=str(error)))
+            raise
+        lake = subprocess.check_output(['lean', '--run', HERE / 'ModuleArtifactHashes.lean'], cwd=root,
+                                       input=json.dumps(dict(files=[str(artifact)], traces=[str(trace)],
+                                                             localTraces=[])), text=True).splitlines()
+        result = observe(native, dict(inspector='valid', document_sha256=digest, lake_hashes=lake))
+        if native.wait():
+            raise ValueError(f'report admission exited {native.returncode}')
+    return stage, result['paths']

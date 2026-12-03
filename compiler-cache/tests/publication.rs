@@ -1,0 +1,290 @@
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const OTHER: &str = "abcdef0123456789abcdef0123456789abcdef01";
+const INPUT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const MODULE: &str = "D5.Example";
+const SOURCE: &str = "D5/Example.lean";
+const SHARD_ASSET: &str = "shard.tar.gz";
+
+fn run(command: &str, paths: &[&Path], request: &Value) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .arg(command)
+        .args(paths)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(request).unwrap())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn admitted(output: Output) -> Value {
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn rejects(output: Output, code: i32, reason: &str) {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stderr).unwrap().trim(), reason);
+}
+
+fn release_request() -> Value {
+    let version = format!("lean-modules-{COMMIT}");
+    json!({
+        "version": version,
+        "source": COMMIT,
+        "kind": "compiler",
+        "release": {
+            "tag_name": version,
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"id": 11, "name": "index.json", "label": "verified-compiler-index"},
+                {"id": 12, "name": "compiler-plan-v2.json"},
+                {"id": 13, "name": SHARD_ASSET},
+            ],
+        },
+        "reference": {
+            "ref": format!("refs/tags/{version}"),
+            "object": {"type": "commit", "sha": COMMIT},
+        }
+    })
+}
+
+#[test]
+fn promotes_only_the_regular_release_at_the_addressed_commit() {
+    let request = release_request();
+    let assets = admitted(run("release", &[], &request));
+    assert_eq!(assets[SHARD_ASSET]["id"], 13);
+
+    for (pointer, substitute) in [
+        ("/release/tag_name", json!("different-tag")),
+        ("/release/draft", json!(true)),
+        ("/release/prerelease", json!(true)),
+        ("/reference/ref", json!("refs/tags/different-tag")),
+        ("/reference/object/type", json!("tag")),
+        ("/reference/object/sha", json!(OTHER)),
+    ] {
+        let mut changed = request.clone();
+        *changed.pointer_mut(pointer).unwrap() = substitute;
+        rejects(
+            run("release", &[], &changed),
+            1,
+            "release does not identify the published source",
+        );
+    }
+
+    let mut changed = request.clone();
+    changed["release"]["assets"][0]["label"] = json!("verified-report-index");
+    rejects(
+        run("release", &[], &changed),
+        2,
+        "promotion requires the rolling publication reader",
+    );
+
+    let mut changed = request.clone();
+    changed["release"]["assets"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    rejects(
+        run("release", &[], &changed),
+        2,
+        "publication does not supply a compiler DAG",
+    );
+
+    let mut changed = request.clone();
+    changed["release"]["assets"][2]["name"] = json!("index.json");
+    rejects(run("release", &[], &changed), 1, "duplicate release asset");
+
+    let mut report = request;
+    let version = format!("lean-modules-{COMMIT}-report");
+    report["version"] = json!(version);
+    report["kind"] = json!("report");
+    report["release"]["tag_name"] = json!(version);
+    report["release"]["assets"] = json!([
+        {"id": 15, "name":"index.json", "label":"verified-report-index"}
+    ]);
+    report["reference"]["ref"] = json!(format!("refs/tags/{version}"));
+    assert_eq!(
+        admitted(run("release", &[], &report))["index.json"]["id"],
+        15
+    );
+}
+
+struct Fixture {
+    directory: PathBuf,
+    request: Value,
+    index: Value,
+    plan: Value,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory =
+            std::env::temp_dir().join(format!("lean-publication-fixture-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+
+        let version = format!("lean-modules-{COMMIT}");
+        let environment = json!(["fixture-lean", [format!("{OTHER}/linux-x64")], ""]);
+        let header = json!({
+            "schema": "lean-module-shards-v1",
+            "kind": "compiler",
+            "source": COMMIT,
+            "version": version,
+            "mathlib": OTHER,
+        });
+        let mut index = header.clone();
+        index["targets"] = json!({MODULE: {"key": INPUT, "shard": "partition-7"}});
+        index["shards"] = json!({"partition-7": {
+            "version": version,
+            "asset": SHARD_ASSET,
+            "sha256": INPUT,
+            "bytes": 42,
+        }});
+        let mut plan = header;
+        plan["targets"] = json!({MODULE: {"key": INPUT, "deps": []}});
+        plan["compiler_dag"] = json!({
+            "environment": environment,
+            "modules": {MODULE: ["trureturing", SOURCE, ".", [], false, [], false]},
+        });
+        let request = json!({
+            "module": MODULE,
+            "version": version,
+            "assets": {SHARD_ASSET: {"name": SHARD_ASSET, "id": 13}},
+            "checkout": {
+                "source": COMMIT,
+                "environment": environment,
+                "input": {"source": SOURCE, "compiler_input": INPUT},
+            },
+        });
+        Self {
+            directory,
+            request,
+            index,
+            plan,
+        }
+    }
+
+    fn run(&self, index: &Value, plan: &Value, request: &Value) -> Output {
+        let index_path = self.directory.join("index.json");
+        let plan_path = self.directory.join("plan.json");
+        fs::write(&index_path, serde_json::to_vec(index).unwrap()).unwrap();
+        fs::write(&plan_path, serde_json::to_vec(plan).unwrap()).unwrap();
+        run("compiler", &[&index_path, &plan_path], request)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.directory).unwrap();
+    }
+}
+
+#[test]
+fn selects_the_named_compiler_shard_with_current_inputs() {
+    let fixture = Fixture::new();
+    let selected = admitted(fixture.run(&fixture.index, &fixture.plan, &fixture.request));
+    assert_eq!(selected["asset"]["id"], 13);
+    assert_eq!(selected["sha256"], INPUT);
+    assert_eq!(selected["bytes"], 42);
+    assert_eq!(
+        selected["plan"]["compiler_dag"]["environment"],
+        fixture.request["checkout"]["environment"]
+    );
+
+    let mut index = fixture.index.clone();
+    index["targets"][MODULE]["key"] = json!("legacy-target-key");
+    index["targets"][MODULE]["compiler_input"] = json!(INPUT);
+    admitted(fixture.run(&index, &fixture.plan, &fixture.request));
+
+    for (field, value) in [
+        ("schema", json!("different-schema")),
+        ("kind", json!("report")),
+        ("source", json!(OTHER)),
+        ("version", json!("different-version")),
+        ("mathlib", json!(COMMIT)),
+    ] {
+        let mut plan = fixture.plan.clone();
+        plan[field] = value;
+        rejects(
+            fixture.run(&fixture.index, &plan, &fixture.request),
+            1,
+            "compiler publication identity mismatch",
+        );
+    }
+
+    let mut plan = fixture.plan.clone();
+    plan["compiler_dag"]["environment"][2] = json!("changed-elan");
+    rejects(
+        fixture.run(&fixture.index, &plan, &fixture.request),
+        1,
+        "compiler inputs do not match the published plan",
+    );
+    let mut plan = fixture.plan.clone();
+    plan["targets"][MODULE]["key"] = json!("different-transitive-key");
+    rejects(
+        fixture.run(&fixture.index, &plan, &fixture.request),
+        1,
+        "compiler inputs do not match the published plan",
+    );
+    let mut index = fixture.index.clone();
+    index["targets"].as_object_mut().unwrap().remove(MODULE);
+    rejects(
+        fixture.run(&index, &fixture.plan, &fixture.request),
+        1,
+        "compiler inputs do not match the published plan",
+    );
+
+    let mut plan = fixture.plan.clone();
+    plan["targets"][MODULE]["deps"] = json!(["D5.Imported"]);
+    rejects(
+        fixture.run(&fixture.index, &plan, &fixture.request),
+        2,
+        "module has dependency or backend obligations",
+    );
+    for (slot, value) in [
+        (0, json!("another-package")),
+        (1, json!("D5/Other.lean")),
+        (2, json!("another-build")),
+        (3, json!(["extra-build"])),
+        (4, json!(true)),
+        (5, json!(["shared-build"])),
+        (6, json!(true)),
+    ] {
+        let mut plan = fixture.plan.clone();
+        plan["compiler_dag"]["modules"][MODULE][slot] = value;
+        rejects(
+            fixture.run(&fixture.index, &plan, &fixture.request),
+            2,
+            "module has dependency or backend obligations",
+        );
+    }
+
+    let mut index = fixture.index.clone();
+    index["shards"]["partition-7"]["version"] = json!("different-owner");
+    rejects(
+        fixture.run(&index, &fixture.plan, &fixture.request),
+        2,
+        "shard uses a separate publication owner",
+    );
+    let mut request = fixture.request.clone();
+    request["assets"] = json!({});
+    rejects(
+        fixture.run(&fixture.index, &fixture.plan, &request),
+        2,
+        "shard uses a separate publication owner",
+    );
+}

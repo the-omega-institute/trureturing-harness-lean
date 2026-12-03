@@ -70,6 +70,12 @@ pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> bool {
     }
     true
 }
+/// Retire host artifacts only after successful active preparation of an Omega lock.
+#[cfg_attr(verus_keep_ghost, verus_spec(retire => ensures retire == (!staged && has_omega)))]
+pub fn retire_after_prepare(staged: bool, has_omega: bool) -> bool {
+    !staged && has_omega
+}
+
 pub enum Workspace {
     Inspector,
     RegInspector,

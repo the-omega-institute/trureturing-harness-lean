@@ -1,6 +1,6 @@
 #![cfg(not(verus_keep_ghost))]
 
-use crate::policy::{complete_scope, exact_oid, workspace_pins, Workspace};
+use crate::policy::{complete_scope, exact_oid, retire_after_prepare, workspace_pins, Workspace};
 use crate::reg_manifest::{
     encode, indexed, parse, registered_interface, Manifest, Package, Result, Source, INTERFACE,
 };
@@ -200,12 +200,93 @@ fn check(path: &Path, expected: &Overrides<'_>) -> Result<()> {
     Ok(())
 }
 
+const OMEGA_LIBRARIES: [&str; 5] = [
+    "OmegaBuild",
+    "OmegaChecks",
+    "OmegaInit",
+    "OmegaMath",
+    "OmegaMathlib",
+];
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+    }
+}
+
+fn retire_module(module: &Path) -> Result<()> {
+    if !kind(module)?.is_some_and(|kind| kind.is_file()) {
+        return Ok(());
+    }
+    // Keep the import file until all companion artifacts have been removed.
+    for extension in [
+        "olean.server",
+        "olean.private",
+        "ilean",
+        "ir.sig",
+        "ir",
+        "trace",
+        "olean",
+    ] {
+        remove_if_present(&module.with_extension(format!("{extension}.hash")))?;
+        remove_if_present(&module.with_extension(extension))?;
+    }
+    Ok(())
+}
+
+fn retire_namespace(directory: &Path) -> Result<()> {
+    if !kind(directory)?.is_some_and(|kind| kind.is_dir()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            retire_namespace(&entry.path())?;
+        } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "olean") {
+            retire_module(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn retire_host_omega(root: &Path) -> Result<()> {
+    for backend in ["", "omega-reference", "omega-strict", "omega-common"] {
+        for workspace in ["", "reg", "leanInspectorInterface"] {
+            let relative = Path::new(".lake/build")
+                .join(backend)
+                .join(workspace)
+                .join("lib/lean");
+            let mut directory = root.to_path_buf();
+            let mut present = true;
+            // Every ancestor must be a real directory. Never traverse linked build trees.
+            for component in relative.components() {
+                directory.push(component.as_os_str());
+                if !kind(&directory)?.is_some_and(|kind| kind.is_dir()) {
+                    present = false;
+                    break;
+                }
+            }
+            if present {
+                for library in OMEGA_LIBRARIES {
+                    retire_module(&directory.join(format!("{library}.olean")))?;
+                    retire_namespace(&directory.join(library))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn process(root: PathBuf, tools: Option<PathBuf>, mode: Mode) -> Result<BTreeMap<String, String>> {
     let root = root.canonicalize()?;
     directory_or_absent(&root)?;
     let Some(Pins { omega, interface }) = select(&root, mode)? else {
         return Ok(BTreeMap::new());
     };
+    let staged = tools.is_some();
     let tools = if let Some(staged) = tools {
         staging_directory(&staged)?
     } else {
@@ -238,6 +319,9 @@ fn process(root: PathBuf, tools: Option<PathBuf>, mode: Mode) -> Result<BTreeMap
             Mode::Check => check(&path, &expected),
         };
         result.map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    if matches!(mode, Mode::Prepare) && retire_after_prepare(staged, omega.is_some()) {
+        retire_host_omega(&root)?;
     }
     Ok(omega
         .into_iter()

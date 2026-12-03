@@ -480,3 +480,133 @@ fn prepare_retry_repairs_an_interrupted_active_install() {
     fixture.succeeds("check", &pins);
     assert_eq!(fs::read(first).unwrap(), prepared);
 }
+
+#[test]
+fn retirement_runs_only_after_successful_active_omega_preparation() {
+    let fixture = Fixture::new(true, false);
+    let pins = json!({"omegamath": OMEGA});
+    let stale = fixture
+        .root()
+        .join(".lake/build/lib/lean/OmegaBuild/Commands.olean");
+    write(&stale, b"old import");
+
+    // Preparing the private stage must not retire anything on the host.
+    let output = fixture
+        .command("prepare")
+        .arg(fixture.root().join("tools").canonicalize().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    fixture.succeeds("check", &pins);
+    assert!(stale.exists());
+
+    let override_path = fixture.override_path(WORKSPACES[2]);
+    fs::remove_file(&override_path).unwrap();
+    fs::create_dir(&override_path).unwrap();
+    let output = fixture.run("prepare");
+    assert!(!output.status.success());
+    assert!(stale.exists());
+    fs::remove_dir(&override_path).unwrap();
+
+    // A partial retirement leaves the import itself available for a retry.
+    let companion = stale.with_extension("olean.server");
+    let blocked = stale.with_extension("olean.private");
+    write(&companion, b"old artifact");
+    fs::create_dir(&blocked).unwrap();
+    let output = fixture.run("prepare");
+    assert!(!output.status.success());
+    assert!(!companion.exists());
+    assert!(stale.exists());
+    fs::remove_dir(&blocked).unwrap();
+    fixture.succeeds("prepare", &pins);
+    assert!(!stale.exists());
+    fixture.succeeds("prepare", &pins);
+}
+
+#[test]
+fn retirement_never_traverses_symlinked_ancestors_or_namespaces() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new(true, false);
+    let outside = tempfile::tempdir().unwrap();
+    let linked_import = outside.path().join("OmegaInit.olean");
+    write(&linked_import, b"outside");
+    let linked_backend = fixture.root().join(".lake/build/omega-strict");
+    fs::create_dir_all(linked_backend.parent().unwrap()).unwrap();
+    symlink(outside.path(), &linked_backend).unwrap();
+    write(&outside.path().join("lib/lean/OmegaInit.olean"), b"outside");
+
+    let mut stale = Vec::new();
+    for backend in ["", "omega-reference", "omega-common"] {
+        for workspace in ["", "reg", "leanInspectorInterface"] {
+            let base = fixture
+                .root()
+                .join(".lake/build")
+                .join(backend)
+                .join(workspace)
+                .join("lib/lean");
+            for library in [
+                "OmegaBuild",
+                "OmegaChecks",
+                "OmegaInit",
+                "OmegaMath",
+                "OmegaMathlib",
+            ] {
+                for module in [
+                    base.join(format!("{library}.olean")),
+                    base.join(library).join("Nested/Module.olean"),
+                ] {
+                    for extension in [
+                        "olean.server",
+                        "olean.private",
+                        "ilean",
+                        "ir.sig",
+                        "ir",
+                        "trace",
+                        "olean",
+                    ] {
+                        for artifact in [
+                            module.with_extension(extension),
+                            module.with_extension(format!("{extension}.hash")),
+                        ] {
+                            write(&artifact, b"old");
+                            stale.push(artifact);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let base = fixture.root().join(".lake/build/lib/lean");
+    symlink(outside.path(), base.join("OmegaBuild/Linked")).unwrap();
+    symlink(&linked_import, base.join("OmegaBuild/Linked.olean")).unwrap();
+    let keep = [
+        base.join("D5/Consumer.olean"),
+        base.join("OmegaBuild/notes.txt"),
+        fixture
+            .root()
+            .join(".lake/packages/omegamath/.lake/build/lib/lean/OmegaInit.olean"),
+    ];
+    for path in &keep {
+        write(path, b"keep");
+    }
+    fixture.succeeds("prepare", &json!({"omegamath": OMEGA}));
+    assert!(stale.iter().all(|path| !path.exists()));
+    assert!(keep.iter().all(|path| fs::read(path).unwrap() == b"keep"));
+    assert_eq!(fs::read(&linked_import).unwrap(), b"outside");
+    assert_eq!(
+        fs::read(outside.path().join("lib/lean/OmegaInit.olean")).unwrap(),
+        b"outside"
+    );
+    assert!(base.join("OmegaBuild/Linked.olean").is_symlink());
+}
+
+#[test]
+fn no_omega_or_sparse_prepare_preserves_host_imports() {
+    let fixture = Fixture::new(false, false);
+    let stale = fixture.root().join(".lake/build/lib/lean/OmegaInit.olean");
+    write(&stale, b"keep");
+    fixture.succeeds("prepare", &json!({}));
+    fs::remove_file(fixture.root().join("lake-manifest.json")).unwrap();
+    fixture.succeeds("prepare", &json!({}));
+    assert_eq!(fs::read(&stale).unwrap(), b"keep");
+}

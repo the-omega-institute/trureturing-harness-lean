@@ -39,8 +39,7 @@ struct Registration {
 #[serde(deny_unknown_fields)]
 struct Layers {
     dependency: Vec<String>,
-    #[serde(rename = "project", default)]
-    _project: Option<serde::de::IgnoredAny>,
+    project: Option<serde_json::Value>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -50,14 +49,32 @@ struct Filemap {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn valid_archive_path(path: &str) -> bool {
-    (path == ".lake/packages" || path.starts_with(".lake/packages/"))
+fn valid_archive_path(path: &str, base: &str) -> bool {
+    path.strip_prefix(base)
+        .is_some_and(|suffix| policy::archive_root_boundary(suffix.as_bytes()))
         && path.bytes().all(policy::archive_path_byte)
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn archive_paths(root: &Path) -> Result<Vec<String>> {
+fn checked_paths(mut paths: Vec<String>, base: &str) -> Result<Vec<String>> {
+    if paths.is_empty() {
+        return Err(format!("missing archive paths under {base}").into());
+    }
+    for path in &paths {
+        if !valid_archive_path(path, base) {
+            return Err(format!("invalid archive path under {base}: {path}").into());
+        }
+    }
+    paths.sort();
+    if paths.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(format!("duplicate archive path under {base}").into());
+    }
+    Ok(paths)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn archive_paths(root: &Path, check_project: bool) -> Result<Vec<String>> {
     let map: Filemap = toml::from_str(&fs::read_to_string(root.join("Meta/FILEMAP.toml"))?)?;
     let entries = map
         .files
@@ -67,18 +84,13 @@ fn archive_paths(root: &Path) -> Result<Vec<String>> {
         return Err("cache path manifest must have one literal FILEMAP entry".into());
     }
     let registration: Registration = serde_json::from_slice(&fs::read(root.join(MANIFEST))?)?;
-    let mut paths = registration.layers.dependency;
-    if registration.schema_version != 1 || paths.is_empty() {
-        return Err("expected dependency paths in schema 1".into());
+    if registration.schema_version != 1 {
+        return Err("expected cache path schema 1".into());
     }
-    for path in &paths {
-        if !valid_archive_path(path) {
-            return Err(format!("invalid dependency archive path: {path}").into());
-        }
-    }
-    paths.sort();
-    if paths.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err("duplicate dependency archive path".into());
+    let paths = checked_paths(registration.layers.dependency, DEPENDENCY)?;
+    if check_project {
+        let project = registration.layers.project.ok_or("missing project paths")?;
+        checked_paths(serde_json::from_value(project)?, ".lake/build")?;
     }
     Ok(paths)
 }
@@ -200,7 +212,7 @@ impl Snapshot {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn keys(root: &Path) -> Result<()> {
+fn keys(root: &Path, check_project: bool) -> Result<()> {
     let snapshot = Snapshot::read(root)?;
     let prefix = snapshot.prefix("dependency-v4");
     let key = snapshot.key(&prefix);
@@ -210,7 +222,7 @@ fn keys(root: &Path) -> Result<()> {
         arch,
         ..
     } = snapshot;
-    let paths = archive_paths(root)?;
+    let paths = archive_paths(root, check_project)?;
     let platform = format!("{system}-{arch}");
     let elan_prefix = format!("elan-pinned-{platform}");
     let elan = Command::new("chrono-cache")
@@ -257,8 +269,16 @@ fn keys(root: &Path) -> Result<()> {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let res = match args.as_slice() {
-        [command, flag, root] if command == "keys" && flag == "--repository" => {
-            keys(Path::new(root)).map(|()| ExitCode::SUCCESS)
+        [command, flag, root, options @ ..] if command == "keys" && flag == "--repository" => {
+            let check_project = match options {
+                [] => false,
+                [option] if option == "--check-project-paths" => true,
+                _ => {
+                    eprintln!("usage: trureturing-dependency-cache keys --repository DIR [--check-project-paths]");
+                    return ExitCode::from(2);
+                }
+            };
+            keys(Path::new(root), check_project).map(|()| ExitCode::SUCCESS)
         }
         [command, flag, root, key_flag, key, outcome_flag, outcome, project @ ..]
             if command == "restore" && flag == "--repository" && key_flag == "--dependency-key"
@@ -268,7 +288,7 @@ fn main() -> ExitCode {
         [command, flag, root] if command == "release-handoff" && flag == "--repository" => {
             restore::release_handoff(Path::new(root))
         }
-        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR, or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
+        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR [--check-project-paths], or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
     };
     match res {
         Ok(code) => code,
@@ -302,7 +322,7 @@ mod admission_tests {
         };
         let accepted: String = serde_json::from_str(literal("ACCEPTED_INPUT = ")).unwrap();
         let rejected: Vec<String> = serde_json::from_str(literal("REJECTED_INPUTS = ")).unwrap();
-        let accepts = |value: &str| valid_archive_path(value);
+        let accepts = |value: &str| valid_archive_path(value, DEPENDENCY);
         assert!(accepts(&accepted), "expected acceptance of {accepted:?}");
         assert!(!rejected.is_empty());
         for value in rejected {

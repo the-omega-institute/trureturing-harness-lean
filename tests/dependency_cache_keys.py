@@ -38,7 +38,7 @@ class DependencyKeys(unittest.TestCase):
     def register(self, paths):
         self.manifest.write_text(json.dumps({"schema_version": 1, "layers": {"dependency": paths}}))
 
-    def invoke(self, **environment):
+    def invoke(self, *options, **environment):
         output = self.root / "actions"
         output.write_text("previous=1\n")
         env = os.environ | {
@@ -47,7 +47,7 @@ class DependencyKeys(unittest.TestCase):
             "GITHUB_REF_PROTECTED": "false", "STRATALINT_CACHE_WRITES": "true",
             "STRATALINT_CHECK_SUCCEEDED": "true",
         } | environment
-        p = subprocess.run([BINARY, "keys", "--repository", self.root], capture_output=True, text=True, env=env)
+        p = subprocess.run([BINARY, "keys", "--repository", self.root, *options], capture_output=True, text=True, env=env)
         return p.returncode, p.stdout, output.read_text()
 
     def test_keys_and_archive_list(self):
@@ -84,6 +84,24 @@ class DependencyKeys(unittest.TestCase):
         for paths in ([], [ACCEPTED_INPUT, ACCEPTED_INPUT], *([path] for path in REJECTED_INPUTS)):
             self.register(paths)
             self.assertEqual(self.invoke(), (2, "", "previous=1\n"))
+
+    def test_project_path_checks_preserve_dependency_keys(self):
+        expected = self.invoke()
+        self.assertEqual(expected[0], 0)
+        self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
+        for paths, valid in [
+            ([".lake/build", ".lake/build/ir/**/*.o*"], True),
+            ([], False), (None, False), ([".lake/build"] * 2, False),
+            ([".lake/build2/ir"], False), ([".lake/build/../ir"], False),
+            ([".lake/packages"], False), ([1], False), (".lake/build", False),
+        ]:
+            with self.subTest(paths=paths):
+                self.manifest.write_text(json.dumps({"schema_version": 1, "layers": {
+                    "dependency": self.paths, "project": paths,
+                }}))
+                self.assertEqual(self.invoke(), expected)
+                self.assertEqual(self.invoke("--check-project-paths"),
+                                 expected if valid else (2, "", "previous=1\n"))
 
     def test_missing_pin_preserves_outputs(self):
         (self.root / "lean-toolchain").unlink()

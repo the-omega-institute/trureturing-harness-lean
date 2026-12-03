@@ -10,6 +10,9 @@
 #[path = "../publication_policy.rs"]
 mod publication_policy;
 
+#[path = "../sparse_base.rs"]
+mod sparse_base;
+
 // This Cargo integration suite runs the publication binary with release fixtures.
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/publication.rs"]
@@ -651,6 +654,12 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "select-sparse-verification")
+    {
+        return sparse_base::main(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "probe-producer") {
         return probe_producer(&args[1..]).unwrap_or_else(|error| {
             eprintln!("{error}");

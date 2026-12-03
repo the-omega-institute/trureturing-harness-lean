@@ -144,6 +144,92 @@ pub fn admit_worker_receipt(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() == (remaining > 0 && matches_plan),
+    match result { Some(left) => left as int + 1 == remaining, None => true },
+))]
+pub fn accept_official_identity(remaining: usize, matches_plan: bool) -> Option<usize> {
+    if remaining > 0 && matches_plan {
+        Some(remaining - 1)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (length_matches && declared@ == observed@),
+))]
+pub fn official_report_digest(length_matches: bool, declared: &[u8], observed: &[u8]) -> bool {
+    length_matches && bytes::same(declared, observed)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (backend@ == "mathlib".spec_bytes() && exclusions_in_report
+        && (if basis_only { members == 0 } else { members == 1 && includes_module })),
+))]
+pub fn official_report_members(
+    backend: &[u8],
+    basis_only: bool,
+    members: usize,
+    includes_module: bool,
+    exclusions_in_report: bool,
+) -> bool {
+    bytes::same(backend, "mathlib".as_bytes())
+        && exclusions_in_report
+        && if basis_only {
+            members == 0
+        } else {
+            members == 1 && includes_module
+        }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (positive_integer && digest.len() == 64
+        && (forall|i: int| 0 <= i < digest.len() ==> (48 <= #[trigger] digest@[i] <= 57 || 97 <= digest@[i] <= 102))
+        && match outcome { Some(value) => value@ == kind@ ||
+            (kind@ == "compile".spec_bytes() && value@ == "skipped".spec_bytes()), None => false }),
+))]
+pub fn official_receipt_metadata(
+    kind: &[u8],
+    outcome: Option<&[u8]>,
+    positive_integer: bool,
+    digest: &[u8],
+) -> bool {
+    let Some(outcome) = outcome else {
+        return false;
+    };
+    if !(bytes::same(kind, outcome)
+        || (bytes::same(kind, "compile".as_bytes()) && bytes::same(outcome, "skipped".as_bytes())))
+        || !positive_integer
+        || digest.len() != 64
+    {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= digest.len(),
+            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] digest@[j] <= 57 || 97 <= digest@[j] <= 102),
+        decreases digest.len() - i,
+    ))]
+    while i < digest.len() {
+        if !lowercase_hex_digit(digest[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (match declared { Some(value) => value@ == expected@, None => false }),
+))]
+pub fn official_cache_id(declared: Option<&[u8]>, expected: &[u8]) -> bool {
+    match declared {
+        Some(value) => bytes::same(value, expected),
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (root@ == "D5".spec_bytes() || root@ == "Reg".spec_bytes() || root@ == "Trureturing".spec_bytes()),
 ))]
 pub fn is_project_root(root: &[u8]) -> bool {

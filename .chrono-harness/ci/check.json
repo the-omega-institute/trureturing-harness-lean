@@ -70,6 +70,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "compiled-dependencies-policy": {
+        "tests": [
+          "test:compiled-dependencies-policy"
+        ],
+        "report_path": ".chrono-harness/state/compiled-dependencies-policy/check.json"
       }
     },
     "shared_operations": {},

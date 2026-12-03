@@ -1,5 +1,6 @@
 //! JSON interface for exact.py. Each operation reads one request from stdin and
-//! returns one JSON value on success. Exit 2 signals a request for the rolling
+//! returns one JSON value on success. The producer probe accepts a directory
+//! and writes the physical DLL path when that bundle can be reused. Exit 2 signals a request for the rolling
 //! reader, and exit 1 refuses the publication or reports an observation error.
 //! The compiler operation reads the authenticated index and plan from private
 //! files, retaining the fields needed by the staged compiler admission.
@@ -29,7 +30,7 @@ use std::ffi::{OsStr, OsString};
 #[cfg(not(verus_keep_ghost))]
 use std::fs::{self, File};
 #[cfg(not(verus_keep_ghost))]
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 #[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 #[cfg(not(verus_keep_ghost))]
@@ -592,8 +593,70 @@ fn run(args: &[OsString]) -> Result<Value> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
+    let [directory] = args else {
+        eprintln!("judge-lean-producer: BUNDLE_DIRECTORY is required");
+        return Ok(ExitCode::from(2));
+    };
+    if directory.is_empty() {
+        eprintln!("judge-lean-producer: BUNDLE_DIRECTORY is required");
+        return Ok(ExitCode::from(2));
+    }
+    let directory = Path::new(directory);
+    if !directory.is_dir() {
+        eprintln!("JUDGE_LEAN_PRODUCER fallback reason=bundle-absent");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let directory = directory.canonicalize()?;
+    let dll = directory.join("StrataLint.Lean.dll");
+    let complete = dll.is_file()
+        && directory.join("StrataLint.Lean.deps.json").is_file()
+        && directory
+            .join("StrataLint.Lean.runtimeconfig.json")
+            .is_file();
+    if !complete {
+        eprintln!("JUDGE_LEAN_PRODUCER fallback reason=bundle-incomplete");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Preserve the ordering of the process's stdout and stderr, as in the shell probe.
+    let (mut output, writer) = io::pipe()?;
+    let child = Command::new("dotnet")
+        .arg(&dll)
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn();
+    let mut message = Vec::new();
+    let mut status = None;
+    if let Ok(mut child) = child {
+        let read = output.read_to_end(&mut message);
+        let exit = child.wait()?;
+        read?;
+        status = exit.code();
+    }
+    while message.last() == Some(&b'\n') {
+        message.pop();
+    }
+    if policy::runnable_producer(complete, status.unwrap_or(-1), &message) {
+        eprintln!("JUDGE_LEAN_PRODUCER reused");
+        let mut out = io::stdout().lock();
+        out.write_all(dll.as_os_str().as_encoded_bytes())?;
+        out.write_all(b"\n")?;
+    } else {
+        eprintln!("JUDGE_LEAN_PRODUCER fallback reason=bundle-not-runnable");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "probe-producer") {
+        return probe_producer(&args[1..]).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        });
+    }
     match run(&args) {
         Ok(value) => {
             println!("{value}");

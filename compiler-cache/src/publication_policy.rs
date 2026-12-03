@@ -30,6 +30,17 @@ pub fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+/// The caller observes the three .NET bundle files and the combined probe output.
+/// A successful no-argument invocation is not the versioned producer contract.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    complete && status == 2 && diagnostic@ ==
+        "LEAN_PRODUCER_FAILED expected lean-utility-input, ensure-cache, with-cache-reader or with-cache-writer".spec_bytes()
+)))]
+pub fn runnable_producer(complete: bool, status: i32, diagnostic: &[u8]) -> bool {
+    let expected = "LEAN_PRODUCER_FAILED expected lean-utility-input, ensure-cache, with-cache-reader or with-cache-writer";
+    complete && status == 2 && equal_bytes(diagnostic, expected.as_bytes())
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
     value@.len() == front@.len() + back@.len()
     && value@.subrange(0, front@.len() as int) == front@

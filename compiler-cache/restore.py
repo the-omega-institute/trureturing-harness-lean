@@ -11,6 +11,14 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
+def restore_workspace(destination):
+    if destination.is_symlink() or destination.parent.is_symlink():
+        raise ValueError("unsafe compiler destination")
+    destination.mkdir(parents=True, exist_ok=True)
+    # A mounted destination can be on a different filesystem from its parent.
+    return tempfile.TemporaryDirectory(prefix=".lean-module-restore.", dir=destination)
+
+
 def publication_plan(index, remote):
     from lean_module_remote import COMPILER_PLAN
 
@@ -74,16 +82,14 @@ def restore_one(root, module, destination, index, remote, chrono_cache, admissio
         raise ValueError("compiler environment unavailable in this publication")
     descriptor = index["shards"][target["shard"]]
     modules, targets = checkout_targets(root, kind="compiler", requested={module}, restore_only=True)
-    with tempfile.TemporaryDirectory(prefix="lean-module-restore.") as temporary:
+    current = modules[module]
+    ordinary = (current.package == "trureturing" and current.build == Path(".") and not current.extra_builds
+                and not current.conditional_backends and not current.shared_builds and not current.plugin_input)
+    workspace = restore_workspace(destination) if ordinary else tempfile.TemporaryDirectory(prefix="lean-module-restore.")
+    with workspace as temporary:
         archive = Path(temporary).resolve() / "shard.tar.gz"
         remote.download(descriptor, archive)
-        current = modules[module]
-        ordinary = (current.package == "trureturing" and current.build == Path(".") and not current.extra_builds
-                    and not current.conditional_backends and not current.shared_builds and not current.plugin_input)
         if ordinary:
-            if destination.is_symlink() or destination.parent.is_symlink():
-                raise ValueError("unsafe compiler destination")
-            destination.mkdir(parents=True, exist_ok=True)
             admit_staged(root, module, current.source, targets[module], index, published, archive,
                          chrono_cache, admission, destination=destination)
             return module
@@ -105,9 +111,11 @@ def main():
     parser.add_argument("--admission", required=True)
     args = parser.parse_args()
     root = args.repository.resolve()
+    destination = args.destination.absolute()
+    admission = Path(args.admission).absolute()
     from exact import Unsupported, restore
     try:
-        name = restore(root, args.module, args.version, args.destination.absolute(), args.chrono_cache, args.admission)
+        name = restore(root, args.module, args.version, destination, args.chrono_cache, admission)
     except Unsupported:
         pass
     else:
@@ -116,13 +124,12 @@ def main():
     sys.path.insert(0, str(root / "tools/scripts/worktree"))
     from lean_module_remote import Remote
 
-    destination = args.destination.absolute()
     os.chdir(root)
     remote = Remote(root, kind="compiler")
     index = remote.published(args.version)
     if index is None:
         raise ValueError("approved compiler publication unavailable")
-    restored = restore_one(root, args.module, destination, index, remote, args.chrono_cache, args.admission)
+    restored = restore_one(root, args.module, destination, index, remote, args.chrono_cache, admission)
     print(json.dumps({"restored_module": restored}))
 
 

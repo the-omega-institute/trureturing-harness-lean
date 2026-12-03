@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,21 @@ def download(asset_id, path):
     with path.open('xb') as stream:
         subprocess.run(['gh', 'api', '-H', 'Accept: application/octet-stream',
                         REPOSITORY + 'releases/assets/' + str(asset_id)], stdout=stream, check=True)
+
+
+def release_lookup(version):
+    result = subprocess.run(['gh', 'api', '--include', REPOSITORY + 'releases/tags/' + version],
+                            capture_output=True)
+    response = re.split(rb'\r?\n\r?\n', result.stdout, maxsplit=1)
+    status = body = None
+    if len(response) == 2:
+        line = response[0].split(b'\n', 1)[0].rstrip(b'\r')
+        match = re.fullmatch(rb'HTTP/[0-9]+(?:\.[0-9]+)? ([0-9]{3})(?: .*)?', line)
+        if match:
+            status = int(match[1])
+            body = response[1].decode('utf-8')
+    return dict(exit_code=result.returncode, http_status=status, body=body,
+                diagnostic=result.stderr.decode('utf-8', errors='replace').strip())
 
 
 def observe(process, value):
@@ -52,14 +68,13 @@ def inspect(publication, artifact, unpack):
     return digest
 
 
-def paired_report(root, module, compiler, current, source, work, program):
+def paired_report(root, module, compiler, current, source, work, program, *, admission=None):
     version = compiler['version'] + '-report'
-    release = api('releases/tags/' + version)
-    reference = api('git/ref/tags/' + version)
-    admission = Path(__file__).resolve().with_name('trureturing-report-admission')
+    admission = admission if admission is not None else HERE / 'trureturing-report-admission'
     with subprocess.Popen([admission], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as native:
-        index = observe(native, dict(root=str(root), work=str(work), module=module, compiler=compiler,
-                                     current=current, source=str(source), release=release, reference=reference))
+        reference = observe(native, dict(root=str(root), work=str(work), module=module, compiler=compiler,
+                                         current=current, source=str(source), release_lookup=release_lookup(version)))
+        index = observe(native, api('git/ref/tags/' + reference['tag']))
         download(index['index_asset'], work / 'report-index.json')
         shard = observe(native, None)
         archive = work / 'report.tar.gz'

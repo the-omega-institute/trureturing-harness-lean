@@ -31,6 +31,7 @@ struct Fixture {
     document: Value,
     unpacked: Value,
     observations: Value,
+    release_lookup: Option<Value>,
 }
 
 impl Fixture {
@@ -64,7 +65,7 @@ impl Fixture {
                         "lower": {"version": "other-owner"}}},
                 "release": {"tag_name": version, "draft": false, "prerelease": false,
                     "assets": [null, upload(2, "cached-root-report", None, ARCHIVE), {"name": "unrelated"}]},
-                "reference": {"object": {"type": "commit", "sha": source}},
+                "reference": {"ref": format!("refs/tags/{version}"), "object": {"type": "commit", "sha": source}},
             }),
             report: json!({
                 "schema": SCHEMA, "kind": "report", "version": version,
@@ -80,6 +81,7 @@ impl Fixture {
                 "source_path": SOURCE, "source_sha256": format!("sha256:{}", digest(LEAN_SOURCE))}]}),
             unpacked: json!({"members": 4, "inspector_available": true}),
             observations: json!({"inspector": "valid", "lake_hashes": [LAKE_HASH]}),
+            release_lookup: None,
             work,
         };
         fixture.write("checkout/Root/Leaf.lean", LEAN_SOURCE);
@@ -123,6 +125,12 @@ impl Fixture {
             request["release"]["assets"][0] =
                 upload(1, "index.json", Some("verified-report-index"), &index);
         }
+        let request_fields = request.as_object_mut().unwrap();
+        let release = request_fields.remove("release").unwrap();
+        let reference = request_fields.remove("reference").unwrap();
+        request["release_lookup"] = self.release_lookup.clone().unwrap_or_else(|| {
+            json!({"exit_code": 0, "http_status": 200, "body": release.to_string(), "diagnostic": ""})
+        });
         let document = encoded(&self.document);
         self.write("inspection/raw-lean-report.json", &document);
         let mut observations = self.observations.clone();
@@ -130,7 +138,13 @@ impl Fixture {
             observations["document_sha256"] = json!(digest(&document));
         }
         let mut input = Vec::new();
-        for message in [request, Value::Null, self.unpacked.clone(), observations] {
+        for message in [
+            request,
+            reference,
+            Value::Null,
+            self.unpacked.clone(),
+            observations,
+        ] {
             send(&mut input, message).unwrap();
         }
         let mut output = Vec::new();
@@ -149,6 +163,94 @@ impl Fixture {
     }
 }
 
+#[test]
+fn falls_back_only_for_a_missing_companion_release() {
+    let mut fixture = Fixture::new();
+    let missing = json!({"message": "Not Found", "status": "404"});
+    let lookup = |exit, status, body: Option<&str>, diagnostic| json!({"exit_code": exit, "http_status": status, "body": body, "diagnostic": diagnostic});
+    for status in [json!("404"), json!(404)] {
+        let body = json!({"message": "Not Found", "status": status}).to_string();
+        fixture.release_lookup = Some(lookup(
+            1,
+            Some(404),
+            Some(&body),
+            "gh: Not Found (HTTP 404)",
+        ));
+        let (result, messages) = fixture.run();
+        let error = result.unwrap_err();
+        assert!(error.is::<Unsupported>());
+        assert_eq!(error.to_string(), "companion report release is missing");
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    let missing = missing.to_string();
+    for (exit, status, body, diagnostic) in [
+        (1, None, None, "dial tcp: connection refused"),
+        (1, None, Some(missing.as_str()), "gh: Not Found (HTTP 404)"),
+        (1, Some(401), Some(missing.as_str()), "gh: Bad credentials"),
+        (
+            1,
+            Some(403),
+            Some(missing.as_str()),
+            "gh: API rate limit exceeded",
+        ),
+        (
+            1,
+            Some(500),
+            Some(missing.as_str()),
+            "gh: Internal Server Error",
+        ),
+        (1, Some(404), Some("{"), "gh: invalid JSON"),
+        (
+            1,
+            Some(404),
+            Some(r#"{"message":"Not Found","status":"0404"}"#),
+            "gh: invalid structured status",
+        ),
+        (
+            1,
+            Some(404),
+            Some(r#"{"message":"Not Found"}"#),
+            "gh: missing structured status",
+        ),
+        (
+            1,
+            Some(404),
+            Some(r#"{"message":"Not Found","status":401}"#),
+            "gh: mismatched status",
+        ),
+        (
+            1,
+            Some(404),
+            Some(r#"{"message":"Resource not accessible","status":"404"}"#),
+            "gh: authentication error",
+        ),
+        (
+            0,
+            Some(404),
+            Some(missing.as_str()),
+            "inconsistent process status",
+        ),
+    ] {
+        fixture.release_lookup = Some(lookup(exit, status, body, diagnostic));
+        let (result, messages) = fixture.run();
+        let error = result.unwrap_err();
+        assert!(!error.is::<Unsupported>());
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    fixture.release_lookup = Some(lookup(0, Some(200), Some(&missing), ""));
+    fixture.fails(false, "missing field");
+    fixture.release_lookup = Some(lookup(
+        1,
+        Some(401),
+        Some(r#"{"message":"Bad credentials","status":"401"}"#),
+        "",
+    ));
+    fixture.fails(false, "Bad credentials");
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.work);
@@ -163,14 +265,15 @@ fn admits_selected_leaf_in_a_partial_publication() {
     fixture.manifest_paths(reordered.clone());
     let (result, messages) = fixture.run();
     result.unwrap();
-    assert_eq!(messages[0], json!({"index_asset": 1}));
-    assert_eq!(messages[1]["archive_asset"], 2);
-    assert_eq!(messages[1]["unpack"]["sha256"], digest(ARCHIVE));
+    assert_eq!(messages[0], json!({"tag": fixture.report["version"]}));
+    assert_eq!(messages[1], json!({"index_asset": 1}));
+    assert_eq!(messages[2]["archive_asset"], 2);
+    assert_eq!(messages[2]["unpack"]["sha256"], digest(ARCHIVE));
     assert_eq!(
-        messages[2]["artifact"],
+        messages[3]["artifact"],
         format!("report/{}", paths(MODULE)[0])
     );
-    assert_eq!(messages[3], json!({"paths": reordered}));
+    assert_eq!(messages[4], json!({"paths": reordered}));
 }
 
 #[test]
@@ -203,6 +306,10 @@ fn distinguishes_ineligible_reports_from_wrong_publications() {
 #[test]
 fn rejects_mismatched_release_asset_and_physical_digest() {
     let mut fixture = Fixture::new();
+    let reference = fixture.request["reference"]["ref"].clone();
+    fixture.request["reference"]["ref"] = json!("refs/tags/other");
+    fixture.fails(false, "release does not identify");
+    fixture.request["reference"]["ref"] = reference;
     fixture.request["reference"]["object"]["type"] = json!("tag");
     fixture.fails(false, "release does not identify");
     fixture.request["reference"]["object"]["type"] = json!("commit");

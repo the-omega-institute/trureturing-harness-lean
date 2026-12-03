@@ -28,6 +28,9 @@ mise run harness-setup
 
 chrono-pr 的仓库和目标分支来自 origin。平台提供的事件或 Git 远端 HEAD 决定默认分支。PR 查询的必需检查与时限可在 `.chrono-harness/pr-policy.json` 配置。
 
+业务检查使用 `mise run harness-check`。
+
+
 新建 GitHub Issue 即可使用随仓路线图。默认的 Issue 和里程碑工作流跟随本仓默认分支；登记 `.chrono-harness/release.json` 的 `version` 后，路线图可按该版本归集事项。
 
 本地检查使用 runner 保管原件的仓库，可在首次 setup 并提交宿主配置后，从仓库根目录运行以下命令。选装后再次运行 `mise run harness-setup`，将生成的宿主保留策略提交到仓库。
@@ -49,3 +52,12 @@ uvx --from copier==9.19.1 copier update --defaults --vcs-ref :current: --answers
 ```
 
 要保留依赖更新 PR 并手动合并，在数据文件中设置 `dependabot_auto_merge: false`。要停用定期版本更新，设置 `dependabot_updates: []`。检查并提交生成的 `.github/dependabot.yml`、`.github/workflows/dependabot-auto-merge.yml` 和模板答案的变更。GitHub 的安全更新可在仓库设置中单独管理。
+
+
+
+## 按变更运行检查
+
+首次设置后提交同步的指南和宿主文件。以开发分支为基线，在有提交的工作分支上运行 `mise run harness-check`。安装脚本、选版配置和对应证明的变更会选择 `test:host-installation`。结果和操作回执在 `.chrono-harness/state/`。
+
+添加项目文件时，在 `.chrono-harness/FILEMAP.json` 登记文件、负责方和测试依赖，在 `.chrono-harness/projects.json` 声明实际命令。未登记的新文件会让检查失败，并在结果中给出路径。
+

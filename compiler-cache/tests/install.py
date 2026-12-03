@@ -3,11 +3,16 @@ from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
 
 
 def exercise_install(chrono, admission, stage, planner, request, index, plan):
@@ -62,3 +67,119 @@ def exercise_install(chrono, admission, stage, planner, request, index, plan):
                     dict(payload={**files, 'ir/' + base + '.c.hash': b'0000000000000000'})]:
         assert run(**options) == (2, {}), options
     assert run(conflict=True) == (2, {trace: b'local build'})
+    exercise_restore_workspace(stage)
+
+
+def exercise_download(exact, stage):
+    contents = b'x' * (1024**2) + b'y'
+    asset = dict(id=42, state='uploaded', size=len(contents), digest='sha256:' + sha256(contents).hexdigest())
+
+    def run(argv, *, stdout, check):
+        assert argv == ['gh', 'api', '-H', 'Accept: application/octet-stream',
+                        exact.REPOSITORY + 'releases/assets/42']
+        assert check
+        stdout.write(contents)
+
+    with (patch.object(exact.subprocess, 'run', side_effect=run),
+          patch.object(exact.hashlib, 'file_digest', side_effect=AssertionError, create=True)):
+        target = stage / 'downloaded'
+        exact.download(asset, target)
+        assert target.read_bytes() == contents
+        with TestCase().assertRaisesRegex(ValueError, 'length or digest changed'):
+            exact.download(dict(asset, digest='sha256:' + '0' * 64), stage / 'wrong-digest')
+
+
+def exercise_restore_workspace(stage):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import exact
+    import report
+    import restore
+
+    exercise_download(exact, stage)
+    root = stage / 'checkout'
+    destination = root / 'build'
+    tools = stage / 'bin'
+    tools.mkdir()
+    admission = tools / 'trureturing-compiler-cache'
+    admission.touch()
+    entry = stage / 'admission-link'
+    entry.symlink_to(admission)
+    module = 'D5.Example'
+    product, report_path = 'compiler-product', 'report-product'
+    chosen = {'asset': {}, 'bytes': 1, 'sha256': 'a' * 64, 'plan': {}}
+    responses = {
+        'checkout': {'environment': [], 'input': {'source': 'Example.lean', 'compiler_input': 'key'},
+                     'source': 'source'},
+        'release': {'index.json': {}, 'compiler-plan-v2.json': {}},
+        'compiler': chosen,
+        'recheck': None,
+    }
+
+    def run(argv, **kwargs):
+        assert argv[0] == tools / 'trureturing-compiler-publication', argv
+        if argv[1] in ('checkout', 'recheck'):
+            assert argv[-1] == admission
+        return SimpleNamespace(returncode=0, stdout=json.dumps(responses[argv[1]]))
+
+    def download(asset, path, **kwargs):
+        assert path.parent.parent == destination, path
+        assert path.parent.stat().st_mode & 0o077 == 0
+        path.write_text('{}')
+
+    def admit(root, name, source, current, index, plan, archive, *tools, destination, **kwargs):
+        assert archive.parents[1] == root / 'build'
+        (destination / product).write_bytes(b'compiler')
+
+    def paired(*args, admission):
+        assert admission == tools / 'trureturing-report-admission'
+        work = args[-2]
+        unpacked = work / 'report'
+        unpacked.mkdir()
+        (unpacked / report_path).write_bytes(b'report')
+        return unpacked, [report_path]
+
+    def transfer(program, args, request):
+        command, _, unpacked, _, target = args
+        assert command == 'install-groups'
+        assert unpacked.stat().st_dev == target.stat().st_dev
+        group, = request['groups']
+        assert group['id'] == module
+        if any((target / path).exists() for path in group['paths']):
+            return {'restored': []}
+        for path in group['paths']:
+            os.link(unpacked / path, target / path)
+        return {'restored': [module]}
+
+    with (patch.object(exact.subprocess, 'run', side_effect=run), patch.object(exact, 'api', return_value={}),
+          patch.object(exact, 'download', side_effect=download), patch.object(restore, 'admit_staged', side_effect=admit),
+          patch.object(report, 'paired_report', side_effect=paired), patch.object(report, 'chrono', side_effect=transfer)):
+        assert exact.restore(root, module, 'version', destination, 'chrono', entry, with_report=True) == module
+        assert {p.name: p.read_bytes() for p in destination.iterdir()} == {product: b'compiler', report_path: b'report'}
+        (destination / product).unlink()
+        with TestCase().assertRaisesRegex(ValueError, 'local products conflict'):
+            exact.restore(root, module, 'version', destination, 'chrono', entry, with_report=True)
+        assert list(destination.iterdir()) == [destination / report_path]
+        assert exact.restore(root, module, 'version', destination, 'chrono', entry) == module
+        assert (destination / product).read_bytes() == b'compiler'
+        (destination / product).unlink()
+
+    parent_link = stage / 'parent-link'
+    parent_link.symlink_to(root, target_is_directory=True)
+    destination_link = stage / 'destination-link'
+    destination_link.symlink_to(destination, target_is_directory=True)
+    for unsafe in (parent_link / 'build', destination_link):
+        with TestCase().assertRaisesRegex(ValueError, 'unsafe compiler destination'):
+            restore.restore_workspace(unsafe)
+
+    checkout_module = SimpleNamespace(package='trureturing', build=Path('.'), source=Path('Example.lean'),
+                                      extra_builds=(), conditional_backends=False, shared_builds=(), plugin_input=False)
+    cache = SimpleNamespace(checkout_targets=lambda *args, **kwargs: ({module: checkout_module}, {module: {}}),
+                            materialize_shared=None)
+    remote = SimpleNamespace(download=download)
+    index = dict(kind='compiler', targets={module: {'shard': 'part'}}, shards={'part': {}})
+    with (patch.dict(sys.modules, {'lean_module_cache': cache, 'lean_module_shards': SimpleNamespace(restore_shard=None)}),
+          patch.object(restore, 'publication_plan', return_value={'compiler_dag': {'environment': []}}),
+          patch.object(restore, 'admit_staged', side_effect=admit)):
+        assert restore.restore_one(root, module, destination, index, remote, 'chrono', entry) == module
+        assert (destination / product).read_bytes() == b'compiler'
+        assert sorted(p.name for p in destination.iterdir()) == sorted([product, report_path])

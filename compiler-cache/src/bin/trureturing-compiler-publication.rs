@@ -142,6 +142,17 @@ fn git(root: &Path, command: &[&str], paths: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
+fn input_status(
+    root: &Path,
+    observe_git: impl FnOnce(&Path, &[&str], &[&str]) -> Result<String>,
+) -> Result<String> {
+    observe_git(
+        root,
+        &["status", "--porcelain=v1", "--untracked-files=all", "--"],
+        INPUT_PATHS,
+    )
+}
+
 fn leaf(
     root: &Path,
     module: &OsStr,
@@ -190,11 +201,7 @@ fn checkout(
     if !policy::equal_bytes(source.as_bytes(), head.as_bytes()) {
         return unsupported("requires the producing checkout and an addressed ordinary module");
     }
-    let status = git(
-        root,
-        &["status", "--porcelain=v1", "--untracked-files=all", "--"],
-        INPUT_PATHS,
-    )?;
+    let status = input_status(root, git)?;
     if !policy::clean_checkout(source.as_bytes(), head.as_bytes(), status.as_bytes()) {
         return unsupported("current compiler inputs differ from the checkout");
     }
@@ -215,10 +222,6 @@ struct Recheck {
 
 fn recheck(root: &Path, module: &OsStr, admission: &Path, request: Recheck) -> Result<()> {
     let original = request.original;
-    let head = git(root, &["rev-parse", "--verify", "HEAD"], &[])?;
-    if !policy::equal_bytes(original.source.as_bytes(), head.as_bytes()) {
-        return Err("checkout changed during compiler restore".into());
-    }
     let env = environment(root, request.platform)?;
     if !policy::equal_bytes(
         &serde_json::to_vec(&original.environment)?,
@@ -234,6 +237,19 @@ fn recheck(root: &Path, module: &OsStr, admission: &Path, request: Recheck) -> R
         input.compiler_input.as_bytes(),
     ) {
         return Err("compiler input changed during restore".into());
+    }
+    recheck_checkout(root, &original.source, git)
+}
+
+fn recheck_checkout(
+    root: &Path,
+    source: &str,
+    observe_git: impl Fn(&Path, &[&str], &[&str]) -> Result<String>,
+) -> Result<()> {
+    let head = observe_git(root, &["rev-parse", "--verify", "HEAD"], &[])?;
+    let status = input_status(root, observe_git)?;
+    if !policy::clean_checkout(source.as_bytes(), head.as_bytes(), status.as_bytes()) {
+        return Err("checkout changed during compiler restore".into());
     }
     Ok(())
 }
@@ -531,6 +547,52 @@ fn main() -> ExitCode {
         Err(Failure::Refused(error)) => {
             eprintln!("{error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_checkout_check_refuses_changed_report_selection() {
+        let root = Path::new("fixture-checkout");
+        let original = "0123456789abcdef0123456789abcdef01234567";
+        for (head, status, clean) in [
+            (original, "", true),
+            (original, " M lean-report-inputs.json", false),
+            (original, "?? lean-report-inputs.json", false),
+            ("abcdef0123456789abcdef0123456789abcdef01", "", false),
+        ] {
+            let result = recheck_checkout(root, original, |directory, command, paths| {
+                assert_eq!(directory, root);
+                match command {
+                    ["rev-parse", "--verify", "HEAD"] => {
+                        assert!(paths.is_empty());
+                        Ok(head.to_owned())
+                    }
+                    ["status", "--porcelain=v1", "--untracked-files=all", "--"] => {
+                        assert_eq!(paths, INPUT_PATHS);
+                        assert!(paths.contains(&"lean-report-inputs.json"));
+                        Ok(status.to_owned())
+                    }
+                    _ => panic!("unexpected Git command: {command:?}"),
+                }
+            });
+            if clean {
+                assert!(result.is_ok());
+            } else {
+                match result {
+                    Err(Failure::Refused(error)) => {
+                        assert_eq!(
+                            error.to_string(),
+                            "checkout changed during compiler restore"
+                        );
+                    }
+                    _ => panic!("a changed checkout must fail without compatibility fallback"),
+                }
+            }
         }
     }
 }

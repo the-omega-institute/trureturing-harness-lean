@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 cargo fmt --check
 cargo build --release --locked
 cargo test --locked --all-targets
-for file in policy route_policy publication_policy report_policy; do
-    "$VERUS" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 "src/$file.rs" -o "$tmp/$file.rlib"
+for file in policy route_policy publication_policy report_policy leaf; do
+    "$VERUS" --edition=2024 --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 "src/$file.rs" -o "$tmp/$file.rlib"
 done
 python3 tests/admission.py "$CHRONO_CACHE" "${CARGO_TARGET_DIR:-target}/release/trureturing-compiler-cache"

@@ -1,0 +1,674 @@
+{
+  "schema_version": 2,
+  "status": "active",
+  "owners": [
+    "host",
+    "installer",
+    "host-installation",
+    "fork-scope",
+    "fork-scope-policy",
+    "omega-release",
+    "omega-release-policy",
+    "dependency-cache",
+    "dependency-cache-policy",
+    "frozen-refresh",
+    "frozen-refresh-policy",
+    "deposit",
+    "deposit-policy",
+    "lean-toolchain",
+    "lean-toolchain-policy",
+    "compiler-cache",
+    "compiler-cache-tests",
+    "compiler-cache-policy",
+    "compiler-cache-publication",
+    "compiler-cache-report",
+    "compiler-cache-route",
+    "compiler-cache-fixtures"
+  ],
+  "projects": [
+    {
+      "id": "compiler-cache",
+      "kind": "production",
+      "language": "rust",
+      "root": "compiler-cache/src",
+      "manifest": "compiler-cache/Cargo.toml",
+      "lockfile": "compiler-cache/Cargo.lock",
+      "test_project": "compiler-cache-tests",
+      "actions": {
+        "build": {
+          "operation": "build.compiler-cache",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "compiler-cache-tests",
+      "kind": "test",
+      "language": "rust",
+      "root": "compiler-cache/tests",
+      "tests_for": "compiler-cache",
+      "actions": {
+        "execute": {
+          "operation": "test.compiler-cache-cargo",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--all-targets",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo"
+          ]
+        },
+        "admission": {
+          "operation": "test.compiler-cache-fixtures",
+          "tool": "sh",
+          "argv": [
+            "-c",
+            "export MISE_TRUSTED_CONFIG_PATHS=\"$PWD/.chrono-harness/compiler-cache/mise.toml\"\nexec mise -C .chrono-harness/compiler-cache exec http:chrono-cache -c 'planner=$(mise which chrono-cache) && exec python3 -B ../../compiler-cache/tests/admission.py \"$planner\" ../state/compiler-cache/cargo/release/trureturing-compiler-cache'"
+          ]
+        },
+        "prove-policy": {
+          "operation": "verify.compiler-cache-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-policy.rlib,dep-info={operation_state}/verify.compiler-cache-policy.rlib.d",
+            "compiler-cache/src/policy.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "prove-route": {
+          "operation": "verify.compiler-cache-route",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-route.rlib,dep-info={operation_state}/verify.compiler-cache-route.rlib.d",
+            "compiler-cache/src/route_policy.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-route.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "prove-publication": {
+          "operation": "verify.compiler-cache-publication",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-publication.rlib,dep-info={operation_state}/verify.compiler-cache-publication.rlib.d",
+            "compiler-cache/src/publication_policy.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-publication.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "prove-report": {
+          "operation": "verify.compiler-cache-report",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-report.rlib,dep-info={operation_state}/verify.compiler-cache-report.rlib.d",
+            "compiler-cache/src/report_policy.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-report.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "prove-leaf": {
+          "operation": "verify.compiler-cache-leaf",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-leaf.rlib,dep-info={operation_state}/verify.compiler-cache-leaf.rlib.d",
+            "compiler-cache/src/leaf.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-leaf.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        }
+      }
+    }
+  ],
+  "scripts": [
+    {
+      "id": "installer",
+      "language": "sh",
+      "path": ".chrono-harness/install-tools.sh",
+      "test_script": "host-installation",
+      "actions": {
+        "install": {
+          "operation": "install.host",
+          "tool": "mise",
+          "argv": [
+            "run",
+            "harness-setup"
+          ]
+        }
+      }
+    },
+    {
+      "id": "host-installation",
+      "language": "sh",
+      "path": ".chrono-harness/check-installation.sh",
+      "tests_for": "installer",
+      "actions": {
+        "execute": {
+          "operation": "verify.host-installation",
+          "tool": "sh",
+          "argv": [
+            ".chrono-harness/check-installation.sh"
+          ]
+        },
+        "verify-adapters": {
+          "operation": "verify.host-adapters",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.host-adapters.rlib,dep-info={operation_state}/verify.host-adapters.rlib.d",
+            ".chrono-harness/ci/host_adapters.rs",
+            "-o",
+            "{operation_state}/verify.host-adapters.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "template-setup": {
+          "operation": "verify.template-setup",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.template-setup.rlib,dep-info={operation_state}/verify.template-setup.rlib.d",
+            ".chrono-harness/verification/template_setup.rs",
+            "-o",
+            "{operation_state}/verify.template-setup.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "compare-template-projections": {
+          "operation": "check.template-projections",
+          "tool": "sh",
+          "argv": [
+            ".chrono-harness/verification/check.sh"
+          ]
+        }
+      }
+    },
+    {
+      "id": "fork-scope",
+      "language": "rust",
+      "path": "tools/fork-scope/src/main.rs",
+      "test_script": "fork-scope-policy",
+      "actions": {
+        "build": {
+          "operation": "build.fork-scope",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/fork-scope/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/fork-scope/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "fork-scope-policy",
+      "language": "rust",
+      "path": "tools/fork-scope/src/policy.rs",
+      "tests_for": "fork-scope",
+      "actions": {
+        "execute": {
+          "operation": "verify.fork-scope-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.fork-scope-policy.rlib,dep-info={operation_state}/verify.fork-scope-policy.rlib.d",
+            "tools/fork-scope/src/main.rs",
+            "-o",
+            "{operation_state}/verify.fork-scope-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.fork-scope-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/fork-scope/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/fork-scope/cargo",
+            "--",
+            "admission_tests::command_suite_exercises_parser_boundaries",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "omega-release",
+      "language": "rust",
+      "path": "tools/omega-release/src/main.rs",
+      "test_script": "omega-release-policy",
+      "actions": {
+        "build": {
+          "operation": "build.omega-release",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/omega-release/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/omega-release/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "omega-release-policy",
+      "language": "rust",
+      "path": "tools/omega-release/src/policy.rs",
+      "tests_for": "omega-release",
+      "actions": {
+        "execute": {
+          "operation": "verify.omega-release-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.omega-release-policy.rlib,dep-info={operation_state}/verify.omega-release-policy.rlib.d",
+            "tools/omega-release/src/main.rs",
+            "-o",
+            "{operation_state}/verify.omega-release-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.omega-release-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/omega-release/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/omega-release/cargo",
+            "--",
+            "admission_tests::command_suite_exercises_parser_boundaries",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "dependency-cache",
+      "language": "rust",
+      "path": "tools/dependency-cache/src/main.rs",
+      "test_script": "dependency-cache-policy",
+      "actions": {
+        "build": {
+          "operation": "build.dependency-cache",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/dependency-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/dependency-cache/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "dependency-cache-policy",
+      "language": "rust",
+      "path": "tools/dependency-cache/src/policy.rs",
+      "tests_for": "dependency-cache",
+      "actions": {
+        "execute": {
+          "operation": "verify.dependency-cache-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.dependency-cache-policy.rlib,dep-info={operation_state}/verify.dependency-cache-policy.rlib.d",
+            "tools/dependency-cache/src/main.rs",
+            "-o",
+            "{operation_state}/verify.dependency-cache-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.dependency-cache-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/dependency-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/dependency-cache/cargo",
+            "--",
+            "admission_tests::command_suite_exercises_parser_boundaries",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "frozen-refresh",
+      "language": "rust",
+      "path": "tools/frozen-refresh/src/main.rs",
+      "test_script": "frozen-refresh-policy",
+      "actions": {
+        "build": {
+          "operation": "build.frozen-refresh",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/frozen-refresh/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/frozen-refresh/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "frozen-refresh-policy",
+      "language": "rust",
+      "path": "tools/frozen-refresh/src/policy.rs",
+      "tests_for": "frozen-refresh",
+      "actions": {
+        "execute": {
+          "operation": "verify.frozen-refresh-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.frozen-refresh-policy.rlib,dep-info={operation_state}/verify.frozen-refresh-policy.rlib.d",
+            "tools/frozen-refresh/src/main.rs",
+            "-o",
+            "{operation_state}/verify.frozen-refresh-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.frozen-refresh-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/frozen-refresh/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/frozen-refresh/cargo",
+            "--",
+            "admission_tests::module_names_match_command_cases",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "deposit",
+      "language": "rust",
+      "path": "tools/deposit/src/main.rs",
+      "test_script": "deposit-policy",
+      "actions": {
+        "build": {
+          "operation": "build.deposit",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/deposit/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/deposit/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "deposit-policy",
+      "language": "rust",
+      "path": "tools/deposit/src/policy.rs",
+      "tests_for": "deposit",
+      "actions": {
+        "execute": {
+          "operation": "verify.deposit-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.deposit-policy.rlib,dep-info={operation_state}/verify.deposit-policy.rlib.d",
+            "tools/deposit/src/main.rs",
+            "-o",
+            "{operation_state}/verify.deposit-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.deposit-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/deposit/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/deposit/cargo",
+            "--",
+            "admission_tests::ledger_query_matches_command_cases",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lean-toolchain",
+      "language": "rust",
+      "path": "tools/lean-toolchain/src/main.rs",
+      "test_script": "lean-toolchain-policy",
+      "actions": {
+        "build": {
+          "operation": "build.lean-toolchain",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/lean-toolchain/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/lean-toolchain/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lean-toolchain-policy",
+      "language": "rust",
+      "path": "tools/lean-toolchain/src/policy.rs",
+      "tests_for": "lean-toolchain",
+      "actions": {
+        "execute": {
+          "operation": "verify.lean-toolchain-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.lean-toolchain-policy.rlib,dep-info={operation_state}/verify.lean-toolchain-policy.rlib.d",
+            "tools/lean-toolchain/src/main.rs",
+            "-o",
+            "{operation_state}/verify.lean-toolchain-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.lean-toolchain-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/lean-toolchain/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/lean-toolchain/cargo",
+            "--",
+            "admission_tests::installation_matches_command_cases",
+            "--exact"
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -6,10 +6,8 @@ from pathlib import Path
 import platform
 import re
 import subprocess
-import tempfile
 
 REPOSITORY = 'repos/the-omega-institute/trureturing/'
-PUBLICATION = Path(__file__).resolve().with_name('trureturing-compiler-publication')
 MAX_METADATA = 128 * 1024**2
 
 
@@ -17,8 +15,8 @@ class Unsupported(Exception):
     """The request needs another supported compiler layout or reader."""
 
 
-def policy(command, record, *paths):
-    result = subprocess.run([PUBLICATION, command, *paths], input=json.dumps(record),
+def policy(executable, command, record, *paths):
+    result = subprocess.run([executable, command, *paths], input=json.dumps(record),
                             text=True, capture_output=True)
     if result.returncode == 2:
         raise Unsupported(result.stderr.strip())
@@ -31,11 +29,11 @@ def api(route):
     return json.loads(subprocess.check_output(['gh', 'api', REPOSITORY + route]))
 
 
-def publication(version, source, *, kind='compiler'):
-    return policy('release', {
+def publication(executable, version, source):
+    return policy(executable, 'release', {
         'version': version,
         'source': source,
-        'kind': kind,
+        'kind': 'compiler',
         'release': api('releases/tags/' + version),
         'reference': api('git/ref/tags/' + version),
     })
@@ -52,32 +50,36 @@ def download(asset, target, *, expected=None, max_size=MAX_METADATA):
         subprocess.run(['gh', 'api', '-H', 'Accept: application/octet-stream',
                         REPOSITORY + 'releases/assets/' + str(asset['id'])], stdout=stream, check=True)
     with target.open('rb') as stream:
-        if target.stat().st_size != size or hashlib.file_digest(stream, 'sha256').hexdigest() != digest_field[7:]:
+        if os.fstat(stream.fileno()).st_size != size:
             raise ValueError('release asset length or digest changed')
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024**2), b''):
+            digest.update(chunk)
+    if digest.hexdigest() != digest_field[7:]:
+        raise ValueError('release asset length or digest changed')
 
 
 def host_platform():
     return {'system': platform.system(), 'machine': platform.machine()}
 
 
-def current_environment(root):
-    return policy('environment', host_platform(), root)
-
-
 def restore(root, name, version, destination, chrono, admission, *, with_report=False):
-    from restore import admit_staged
-    checkout = policy('checkout', host_platform(), root, version, name, admission)
+    from restore import admit_staged, restore_workspace
+
+    admission = Path(admission).resolve()
+    publication_tool = admission.with_name('trureturing-compiler-publication')
+    checkout = policy(publication_tool, 'checkout', host_platform(), root, version, name, admission)
     env = checkout['environment']
     path = checkout['input']['source']
     current = checkout['input']['compiler_input']
-    assets = publication(version, checkout['source'])
-    with tempfile.TemporaryDirectory(prefix='lean-compiler-publication.') as temp:
-        work = Path(temp)
+    assets = publication(publication_tool, version, checkout['source'])
+    with restore_workspace(destination) as temp:
+        work = Path(temp).resolve()
         index_path = work / 'index.json'
         plan_path = work / 'plan.json'
         download(assets['index.json'], index_path)
         download(assets['compiler-plan-v2.json'], plan_path)
-        selected = policy('compiler', {
+        selected = policy(publication_tool, 'compiler', {
             'module': name, 'version': version, 'checkout': checkout, 'assets': assets,
         }, index_path, plan_path)
         index = json.loads(index_path.read_bytes())
@@ -87,22 +89,26 @@ def restore(root, name, version, destination, chrono, admission, *, with_report=
                  max_size=selected['bytes'])
         if with_report:
             from report import paired_report, chrono as transfer
-            report_stage, report_paths = paired_report(root,name,index,current,path,work,chrono)
+            report_stage, report_paths = paired_report(
+                root, name, index, current, path, work, chrono,
+                admission=admission.with_name('trureturing-report-admission'),
+            )
             compiler_stage = work / 'compiler'
             compiler_stage.mkdir()
-            admit_staged(root,name,Path(path),{'key':current},index,plan,archive,chrono,admission,destination=compiler_stage,environment=env)
-            group = {'groups':[{'id':name,'paths':report_paths}]}
-            if transfer(chrono,['install-groups','--stage',report_stage,'--host-root',compiler_stage],group)['restored'] != [name]:
+            admit_staged(root, name, Path(path), {'key': current}, index, plan, archive, chrono, admission,
+                         destination=compiler_stage, environment=env)
+            group = {'groups': [{'id': name, 'paths': report_paths}]}
+            result = transfer(chrono, ['install-groups', '--stage', report_stage, '--host-root', compiler_stage], group)
+            if result['restored'] != [name]:
                 raise ValueError('failed to stage paired reports')
             paths = [p.relative_to(compiler_stage).as_posix() for p in compiler_stage.rglob('*') if p.is_file()]
-        policy('recheck', {'original': checkout, 'platform': host_platform()}, root, name, admission)
-        if destination.is_symlink() or destination.parent.is_symlink():
-            raise ValueError('unsafe compiler destination')
-        destination.mkdir(parents=True, exist_ok=True)
+        policy(publication_tool, 'recheck', {'original': checkout, 'platform': host_platform()}, root, name, admission)
         if with_report:
-            group = {'groups':[{'id':name,'paths':paths}]}
-            if transfer(chrono,['install-groups','--stage',compiler_stage,'--host-root',destination],group)['restored'] != [name]:
+            group = {'groups': [{'id': name, 'paths': paths}]}
+            result = transfer(chrono, ['install-groups', '--stage', compiler_stage, '--host-root', destination], group)
+            if result['restored'] != [name]:
                 raise ValueError('local products conflict with the paired publication')
         else:
-            admit_staged(root,name,Path(path),{'key':current},index,plan,archive,chrono,admission,destination=destination,environment=env)
+            admit_staged(root, name, Path(path), {'key': current}, index, plan, archive, chrono, admission,
+                         destination=destination, environment=env)
     return name

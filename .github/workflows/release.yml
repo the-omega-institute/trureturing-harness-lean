@@ -1,0 +1,88 @@
+name: Release trureturing-omega-release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  source:
+    outputs:
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release branch
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          directory=$(mktemp -d "$RUNNER_TEMP/tag-check.XXXXXXXX")
+          trap 'rm -rf -- "$directory"' EXIT
+          curl --fail --silent --show-error --location \
+            'https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.3/chrono-host-release-linux-x86_64' \
+            --output "$directory/chrono-host-release"
+          (cd "$directory" && echo '96dd49fd2c6ad7bac8938ac351459e9b8751f7c917a7239e15994b26771a9a4e  chrono-host-release' | sha256sum --check --status)
+          chmod 700 "$directory/chrono-host-release"
+          prerelease=$("$directory/chrono-host-release" check-pushed-tag "$GITHUB_REF_NAME" --prerelease)
+          printf 'prerelease=%s\n' "$prerelease" >> "$GITHUB_OUTPUT"
+  build:
+    needs: source
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-aarch64
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and exercise the release binary
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 build --release --locked --manifest-path tools/omega-release/Cargo.toml
+          core=${GITHUB_REF_NAME#v}
+          reported=$("$CARGO_TARGET_DIR/release/trureturing-omega-release" --version)
+          test "$reported" = "trureturing-omega-release ${core%%-*}"
+          mkdir "$RUNNER_TEMP/dist"
+          cp "$CARGO_TARGET_DIR/release/trureturing-omega-release" "$RUNNER_TEMP/dist/trureturing-omega-release-$PLATFORM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.platform }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - name: Publish binaries and their checksums
+        working-directory: ${{ runner.temp }}/dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.source.outputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum trureturing-omega-release-macos-aarch64 trureturing-omega-release-linux-x86_64 trureturing-omega-release-linux-aarch64 > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --generate-notes --prerelease="$PRERELEASE" \
+            trureturing-omega-release-macos-aarch64 trureturing-omega-release-linux-x86_64 trureturing-omega-release-linux-aarch64 SHA256SUMS

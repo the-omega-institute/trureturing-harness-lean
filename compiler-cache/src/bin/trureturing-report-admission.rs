@@ -1,7 +1,9 @@
 #[path = "../report_policy.rs"]
 mod report_policy;
 
-use report_policy::{bind_archive, bind_archive_members, bind_fields, selected};
+use report_policy::{
+    bind_archive, bind_archive_members, bind_fields, missing_report_release, selected,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -101,7 +103,24 @@ struct Release {
 }
 
 #[derive(Deserialize)]
+struct ReleaseLookup {
+    exit_code: i32,
+    http_status: Option<u16>,
+    body: Option<String>,
+    diagnostic: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubError {
+    message: String,
+    #[serde(default)]
+    status: Value,
+}
+
+#[derive(Deserialize)]
 struct TagReference {
+    #[serde(rename = "ref")]
+    name: String,
     object: TagObject,
 }
 
@@ -154,8 +173,7 @@ struct Request {
     source: String,
     current: String,
     compiler: Index,
-    release: Release,
-    reference: TagReference,
+    release_lookup: ReleaseLookup,
 }
 
 #[derive(Deserialize)]
@@ -279,7 +297,7 @@ fn authenticate(file: &mut File, bytes: u64, sha: &str) -> Result<()> {
     Ok(())
 }
 
-fn release_assets<'a>(request: &'a Request, version: &str) -> Result<BTreeMap<&'a str, &'a Asset>> {
+fn validate_compiler(request: &Request) -> Result<()> {
     let compiler = &request.compiler;
     if !module_name(&request.module)
         || request
@@ -306,15 +324,68 @@ fn release_assets<'a>(request: &'a Request, version: &str) -> Result<BTreeMap<&'
     {
         return Err("invalid prerequisite compiler identity or source path".into());
     }
-    let release = &request.release;
+    Ok(())
+}
+
+fn companion_release(lookup: &ReleaseLookup) -> Result<Release> {
+    let body = lookup.body.as_deref().unwrap_or_default();
+    if lookup.exit_code == 0 && lookup.http_status == Some(200) {
+        return Ok(serde_json::from_str(body)?);
+    }
+    let error = serde_json::from_str::<GitHubError>(body).ok();
+    if let Some(error) = &error {
+        let github_status = error
+            .status
+            .as_u64()
+            .and_then(|status| u16::try_from(status).ok())
+            .or_else(|| {
+                let text = error.status.as_str()?;
+                let status: u16 = text.parse().ok()?;
+                (text == status.to_string()).then_some(status)
+            });
+        if missing_report_release(
+            lookup.exit_code,
+            lookup.http_status,
+            github_status,
+            error.message.as_bytes(),
+        ) {
+            return Err(Unsupported("companion report release is missing").into());
+        }
+    }
+    let diagnostic = if lookup.diagnostic.is_empty() {
+        error
+            .as_ref()
+            .map_or("missing or invalid GitHub response", |error| {
+                error.message.as_str()
+            })
+    } else {
+        &lookup.diagnostic
+    };
+    let status = lookup
+        .http_status
+        .map_or("unavailable".to_owned(), |status| status.to_string());
+    Err(format!(
+        "companion report release lookup failed (gh exit {}, HTTP {status}): {diagnostic}",
+        lookup.exit_code
+    )
+    .into())
+}
+
+fn release_assets<'a>(
+    release: &'a Release,
+    reference: &TagReference,
+    version: &str,
+    source: &str,
+) -> Result<BTreeMap<&'a str, &'a Asset>> {
     if release.draft
         || release.prerelease
         || !bound(
-            &[version, "commit", &compiler.source],
+            &[version, &format!("refs/tags/{version}"), "commit", source],
             &[
                 &release.tag_name,
-                &request.reference.object.kind,
-                &request.reference.object.sha,
+                &reference.name,
+                &reference.object.kind,
+                &reference.object.sha,
             ],
         )
     {
@@ -556,8 +627,12 @@ fn send(output: &mut impl Write, record: Value) -> Result<()> {
 
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: Request = receive(input)?;
+    validate_compiler(&request)?;
     let version = format!("{}-report", request.compiler.version);
-    let assets = release_assets(&request, &version)?;
+    let release = companion_release(&request.release_lookup)?;
+    send(output, json!({"tag": version}))?;
+    let reference = receive(input)?;
+    let assets = release_assets(&release, &reference, &version, &request.compiler.source)?;
     let index = assets
         .get("index.json")
         .filter(|asset| asset.label.as_deref() == Some("verified-report-index"))

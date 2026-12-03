@@ -207,7 +207,11 @@ fn main() -> std::process::ExitCode {
             }
             Err(error) => {
                 eprintln!("compiler input: {error}");
-                std::process::ExitCode::from(2)
+                if error.is::<leaf::HeaderObservationError>() {
+                    std::process::ExitCode::FAILURE
+                } else {
+                    std::process::ExitCode::from(2)
+                }
             }
         };
     }

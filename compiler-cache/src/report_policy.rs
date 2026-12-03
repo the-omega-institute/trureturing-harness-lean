@@ -2,6 +2,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(same => ensures same == (left@ == right@)))]
 fn same_bytes(left: &[u8], right: &[u8]) -> bool {
@@ -23,6 +25,22 @@ fn same_bytes(left: &[u8], right: &[u8]) -> bool {
     #[cfg(verus_keep_ghost)]
     proof! { assert(left@ =~= right@); }
     true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(missing => ensures missing == (
+    exit_code == 1 && http_status == Some(404u16) && github_status == Some(404u16)
+    && message@ == "Not Found".spec_bytes()
+)))]
+pub fn missing_report_release(
+    exit_code: i32,
+    http_status: Option<u16>,
+    github_status: Option<u16>,
+    message: &[u8],
+) -> bool {
+    exit_code == 1
+        && matches!(http_status, Some(404))
+        && matches!(github_status, Some(404))
+        && same_bytes(message, "Not Found".as_bytes())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(bound => ensures bound == (

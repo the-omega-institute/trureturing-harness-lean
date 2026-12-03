@@ -25,6 +25,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - if: matrix.runner != 'ubuntu-24.04-arm'
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          install: false
+          cache: false
       - name: Build and exercise the adapter with the released planner
         env:
           ASSET: ${{ matrix.asset }}
@@ -42,6 +48,16 @@ jobs:
             cargo test --locked --all-targets
           )
           python3 -B compiler-cache/tests/admission.py "$CHRONO_CACHE" compiler-cache/target/release/trureturing-compiler-cache
+      - name: Verify the production compiler and report entry points
+        if: matrix.runner != 'ubuntu-24.04-arm'
+        run: |
+          mise trust
+          mise install http:verus
+          verifier=$(mise which verus)
+          for source in compiler-cache/src/main.rs compiler-cache/src/bin/*.rs; do
+            root=$(basename "$source" .rs)
+            "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 "$source" -o "$RUNNER_TEMP/$root.rlib"
+          done
       - name: Package the installed fetch command and admission inputs
         env:
           PLANNER_ASSET: ${{ matrix.asset }}

@@ -114,12 +114,13 @@ impl Fixture {
     }
 
     fn run(&self, mode: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_trureturing-reg-workspace"))
-            .arg(mode)
-            .arg(self.root())
-            .env("PATH", "")
-            .output()
-            .unwrap()
+        self.command(mode).output().unwrap()
+    }
+
+    fn command(&self, mode: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_trureturing-reg-workspace"));
+        command.arg(mode).arg(self.root()).env("PATH", "");
+        command
     }
 
     fn succeeds(&self, mode: &str, pins: &Value) {
@@ -137,12 +138,15 @@ impl Fixture {
     }
 
     fn fails(&self, mode: &str, diagnostic: &str) {
-        let output = self.run(mode);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(diagnostic), "{stderr}");
+        fails(self.run(mode), diagnostic);
     }
+}
+
+fn fails(output: Output, diagnostic: &str) {
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains(diagnostic), "{stderr}");
 }
 
 #[test]
@@ -250,6 +254,74 @@ fn invalid_lock_inputs_fail_before_writing_an_override() {
 }
 
 #[test]
+fn locks_and_overrides_require_json_objects() {
+    let fixture = Fixture::new(true, true);
+    let pins = json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE});
+    fixture.succeeds("prepare", &pins);
+    let override_path = fixture.override_path(WORKSPACES[0]);
+    for (mode, path) in [
+        ("check", override_path.clone()),
+        ("prepare", fixture.root().join("lake-manifest.json")),
+        ("prepare", fixture.root().join("Reg/lake-manifest.json")),
+    ] {
+        let original = fs::read(&path).unwrap();
+        let manifest: Value = serde_json::from_slice(&original).unwrap();
+        let positional = json!([
+            manifest["version"],
+            manifest["packagesDir"],
+            manifest["packages"]
+        ]);
+        write(&path, positional.to_string());
+        fixture.fails(mode, "expected a JSON object");
+        assert_eq!(fs::read_to_string(&path).unwrap(), positional.to_string());
+        write(&path, original);
+    }
+    fixture.succeeds("check", &pins);
+}
+
+#[test]
+fn path_copy_mode_matches_the_lake_declaration_and_inherited_locks() {
+    let fixture = Fixture::new(true, true);
+    let pins = json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE});
+    let reg_path = fixture.root().join("Reg/lake-manifest.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&reg_path).unwrap()).unwrap();
+    reg["packages"][0]["copy"] = json!(false);
+    write(&reg_path, reg.to_string());
+    fixture.succeeds("prepare", &pins);
+    for (copy, diagnostic) in [
+        (json!(true), "REG-MANIFEST-PATH-AGREEMENT"),
+        (json!("false"), "expected a boolean"),
+        (Value::Null, "expected a boolean"),
+    ] {
+        reg["packages"][0]["copy"] = copy;
+        write(&reg_path, reg.to_string());
+        fixture.fails("prepare", diagnostic);
+        fixture.fails("check", diagnostic);
+    }
+
+    reg["packages"][0]["copy"] = json!(false);
+    let mut inherited_path = json!({
+        "type": "path", "name": "local", "dir": "src/local", "copy": true,
+        "configFile": "lakefile.toml", "manifestFile": "lake-manifest.json", "inherited": false
+    });
+    fixture.manifest(
+        "lake-manifest.json",
+        ".lake/packages",
+        &[fixture.omega.clone(), inherited_path.clone()],
+    );
+    inherited_path["dir"] = json!("../src/local");
+    reg["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(inherited(inherited_path));
+    write(&reg_path, reg.to_string());
+    fixture.succeeds("check", &pins);
+    reg["packages"][3]["copy"] = json!(false);
+    write(&reg_path, reg.to_string());
+    fixture.fails("check", "REG-MANIFEST-PATH-AGREEMENT");
+}
+
+#[test]
 fn stale_corrupt_or_misplaced_overrides_are_rejected_at_consumption() {
     let fixture = Fixture::new(true, true);
     let pins = json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE});
@@ -307,11 +379,9 @@ fn staged_install_prepares_only_the_candidate_archive() {
     let staged = fixture.root().join("stage/tools");
     fs::create_dir(staged.parent().unwrap()).unwrap();
     fs::rename(&active, &staged).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_trureturing-reg-workspace"))
-        .arg("prepare")
-        .arg(fixture.root())
-        .arg(&staged)
-        .env("PATH", "")
+    let output = fixture
+        .command("prepare")
+        .arg(staged.canonicalize().unwrap())
         .output()
         .unwrap();
     assert!(
@@ -325,4 +395,44 @@ fn staged_install_prepares_only_the_candidate_archive() {
         "check",
         &json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE}),
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_install_refuses_symlinked_directory_ancestors() {
+    let fixture = Fixture::new(true, true);
+    let outside = Fixture::new(true, false);
+    outside.succeeds("prepare", &json!({"omegamath": OMEGA}));
+    let outside_override = outside.override_path(WORKSPACES[0]);
+    let original = fs::read(&outside_override).unwrap();
+    let stage = fixture.root().canonicalize().unwrap().join("stage");
+    fs::create_dir(&stage).unwrap();
+    std::os::unix::fs::symlink(outside.root(), stage.join("redirected")).unwrap();
+
+    let output = fixture
+        .command("prepare")
+        .arg(stage.join("redirected/tools"))
+        .output()
+        .unwrap();
+    fails(output, "expected a directory at");
+    assert_eq!(fs::read(&outside_override).unwrap(), original);
+    assert!(!fixture.override_path(WORKSPACES[0]).exists());
+}
+
+#[test]
+fn prepare_retry_repairs_an_interrupted_active_install() {
+    let fixture = Fixture::new(true, true);
+    let pins = json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE});
+    let blocked = fixture.override_path(WORKSPACES[1]);
+    fs::create_dir_all(&blocked).unwrap();
+    fixture.fails("prepare", WORKSPACES[1]);
+    let first = fixture.override_path(WORKSPACES[0]);
+    let prepared = fs::read(&first).unwrap();
+    assert!(!fixture.override_path(WORKSPACES[2]).exists());
+    fixture.fails("check", "expected a regular file");
+
+    fs::remove_dir(blocked).unwrap();
+    fixture.succeeds("prepare", &pins);
+    fixture.succeeds("check", &pins);
+    assert_eq!(fs::read(first).unwrap(), prepared);
 }

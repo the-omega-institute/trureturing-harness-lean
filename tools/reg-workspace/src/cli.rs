@@ -70,6 +70,16 @@ fn directory_or_absent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn staging_directory(path: &Path) -> Result<PathBuf> {
+    // Keep the caller's components so the check can see redirected ancestors.
+    let absolute = std::path::absolute(path)?;
+    let ancestors: Vec<_> = absolute.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        directory_or_absent(ancestor)?;
+    }
+    Ok(absolute)
+}
+
 fn read_manifest(path: &Path) -> Result<Manifest> {
     require_file(path)?;
     parse(&fs::read(path)?).map_err(|error| format!("{}: {error}", path.display()).into())
@@ -195,8 +205,13 @@ fn process(root: PathBuf, tools: Option<PathBuf>, mode: Mode) -> Result<BTreeMap
     let Some(Pins { omega, interface }) = select(&root, mode)? else {
         return Ok(BTreeMap::new());
     };
-    let tools = tools.unwrap_or_else(|| root.join("tools"));
-    directory_or_absent(&tools)?;
+    let tools = if let Some(staged) = tools {
+        staging_directory(&staged)?
+    } else {
+        let active = root.join("tools");
+        directory_or_absent(&active)?;
+        active
+    };
     let mut work = Vec::new();
     for (workspace, name) in WORKSPACES {
         let directory = tools.join(name);

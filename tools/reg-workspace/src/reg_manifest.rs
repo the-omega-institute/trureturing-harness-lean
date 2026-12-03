@@ -34,6 +34,9 @@ pub struct Manifest {
 pub enum Source {
     Path {
         dir: String,
+        // Lake treats an omitted copy field as an in-place dependency.
+        #[serde(default)]
+        copy: bool,
     },
     Git {
         url: String,
@@ -102,7 +105,7 @@ fn direct_packages(declaration: Declaration) -> Result<BTreeMap<String, Package>
             (name, Some(dir), None, None, None)
                 if (name == HOST && dir == "..") || (name == INTERFACE && dir == LEGACY) =>
             {
-                direct(name, Source::Path { dir }, "lakefile.toml")
+                direct(name, Source::Path { dir, copy: false }, "lakefile.toml")
             }
             (INTERFACE, None, Some(url), Some(rev), Some(subdir))
                 if url == PRODUCER
@@ -134,7 +137,7 @@ fn direct_packages(declaration: Declaration) -> Result<BTreeMap<String, Package>
 
 fn valid_fields(package: &Package) -> bool {
     let valid_source = match &package.source {
-        Source::Path { dir } => !dir.is_empty(),
+        Source::Path { dir, .. } => !dir.is_empty(),
         Source::Git {
             url,
             rev,
@@ -191,7 +194,7 @@ pub fn registered_interface(
     for (name, package) in root {
         let mut package = package.clone();
         match &mut package.source {
-            Source::Path { dir } => {
+            Source::Path { dir, .. } => {
                 // Lake may omit unused inherited path packages and override them with direct ones.
                 if expected.contains_key(name) || !observed.contains_key(name) {
                     continue;
@@ -238,8 +241,11 @@ pub fn registered_interface(
 }
 
 // Check duplicate keys before decoding typed rows, including keys Lake ignores.
-pub fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub fn parse(bytes: &[u8]) -> Result<Manifest> {
     let Unique(value) = serde_json::from_slice(bytes)?;
+    if !value.is_object() {
+        return Err("expected a JSON object for the Lake manifest".into());
+    }
     Ok(serde_json::from_value(value)?)
 }
 

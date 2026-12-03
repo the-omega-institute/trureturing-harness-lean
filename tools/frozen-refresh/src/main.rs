@@ -3,7 +3,7 @@
 mod policy;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
-    use crate::policy::{batch_size, module_segment};
+    use crate::policy::{batch_size, module_segment, requires_host_report};
     use std::env;
     use std::fs;
     use std::io;
@@ -66,6 +66,160 @@ mod refresh {
         )))
     }
 
+    fn prepare(targets: &str, producer: &std::ffi::OsStr) -> io::Result<()> {
+        let mut command = if Path::new("Meta/report-prepare/mise.toml").is_file() {
+            let mut mise = Command::new("mise");
+            mise.args([
+                "-C",
+                "Meta/report-prepare",
+                "exec",
+                "http:trureturing-report-prepare",
+                "--",
+                "/usr/bin/env",
+                "-C",
+            ])
+            .arg(env::current_dir()?)
+            .arg("trureturing-report-prepare")
+            .env("MISE_ACTIVATE_AGGRESSIVE", "1");
+            mise
+        } else {
+            let mut python = Command::new("python3");
+            python.args(["-B", "tools/lean-inspector/build_inputs.py", "prepare"]);
+            python
+        };
+        execute(
+            command
+                .args(["--targets", targets])
+                .env("STRATALINT_LEAN_PRODUCER_DLL", producer),
+        )
+    }
+
+    fn produce_report(targets: &str, report: &Path, producer: &std::ffi::OsStr) -> io::Result<()> {
+        let selection = env::var_os("STRATALINT_REPORT_FACT_SELECTION").unwrap_or_default();
+        let configured_driver = env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").is_some();
+        if requires_host_report(selection.as_encoded_bytes(), configured_driver) {
+            return execute(
+                Command::new("bash")
+                    .args([
+                        "tools/scripts/report/lean-report-scoped.sh",
+                        "--targets",
+                        targets,
+                        "--output",
+                    ])
+                    .arg(report)
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", producer),
+            );
+        }
+        let repository = env::current_dir()?;
+        let mut command = Command::new("mise");
+        command.args(["exec", "http:trureturing-lean-report", "--"]);
+        if Path::new("Meta/lean-report-slot/mise.toml").is_file() {
+            command
+                .args([
+                    "mise",
+                    "-C",
+                    "Meta/lean-report-slot",
+                    "exec",
+                    "http:trureturing-lean-slot",
+                    "--",
+                    "/usr/bin/env",
+                    "-C",
+                ])
+                .arg(&repository)
+                .args(["trureturing-lean-slot", "run"]);
+        }
+        command
+            .args([
+                "tools/scripts/report/report-supervisor.sh",
+                "--role",
+                "lean-producer",
+                "--lean-slot",
+                "--",
+                "trureturing-lean-report",
+                "produce",
+                "--repository",
+            ])
+            .arg(repository)
+            .args(["--targets", targets, "--report"])
+            .arg(report);
+        if let Some(logs) = env::var_os("STRATALINT_LEAN_REPORT_LOG_DIR").filter(|p| !p.is_empty())
+        {
+            command.arg("--log-dir").arg(logs);
+        }
+        execute(command.env("STRATALINT_LEAN_PRODUCER_DLL", producer))
+    }
+
+    /// The ledger reads the response only after the cache guard and every module succeed.
+    pub fn measure(request: &Path, output: &Path) -> io::Result<std::process::ExitCode> {
+        use serde_json::Value;
+        use std::io::Write;
+
+        let request = fs::canonicalize(request)?;
+        let output = std::path::absolute(output)?;
+        let directory = tempfile::Builder::new()
+            .prefix(".frozen-dependencies.")
+            .tempdir_in(
+                output
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing output directory"))?,
+            )?;
+        let measured = directory.path().join("response.json");
+        let lake = env::var_os("LAKE_BIN")
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "lake".into());
+        let status = Command::new("bash")
+            .args(["tools/scripts/worktree/lean-cache-run.sh", "--prebuilt"])
+            .arg(lake)
+            .args([
+                "-d",
+                "tools/lean-inspector-reg",
+                "script",
+                "run",
+                "leanInspector/frozenDependencies",
+            ])
+            .arg(request)
+            .arg(&measured)
+            .status()?;
+        if !status.success() {
+            return Ok(std::process::ExitCode::from(
+                status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8,
+            ));
+        }
+        let mut modules: Vec<serde_json::Map<String, Value>> =
+            serde_json::from_reader(fs::File::open(&measured)?)?;
+        let portable = ["src/D5Checks/portable.py", "src/OmegaChecks/portable.py"]
+            .iter()
+            .any(|file| Path::new(file).is_file());
+        for module in &mut modules {
+            let has_boolean = module.get("strictEligible").is_some_and(Value::is_boolean);
+            if !crate::policy::accepts_measurement(portable, has_boolean) {
+                return Err(io::Error::other(
+                    "current portable source requires a paired measurement response",
+                ));
+            }
+            module.entry("strictEligible").or_insert(Value::Bool(false));
+        }
+        {
+            let mut response = io::BufWriter::new(fs::File::create(&measured)?);
+            // Preserve the ASCII JSON used by the previous measurement bridge.
+            for c in serde_json::to_string(&modules)?.chars() {
+                if c <= '~' {
+                    response.write_all(&[c as u8])?;
+                } else {
+                    for unit in c.encode_utf16(&mut [0; 2]) {
+                        write!(response, "\\u{unit:04x}")?;
+                    }
+                }
+            }
+            response.write_all(b"\n")?;
+            response.flush()?;
+        }
+        fs::rename(measured, output)?;
+        Ok(std::process::ExitCode::SUCCESS)
+    }
+
     pub fn run() -> io::Result<()> {
         let mut paths = Vec::new();
         let state = Path::new(STATE);
@@ -112,28 +266,8 @@ mod refresh {
                     start + 1,
                     paths.len()
                 );
-                execute(
-                    Command::new("python3")
-                        .args([
-                            "-B",
-                            "tools/lean-inspector/build_inputs.py",
-                            "prepare",
-                            "--targets",
-                            &targets,
-                        ])
-                        .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
-                )?;
-                execute(
-                    Command::new("bash")
-                        .args([
-                            "tools/scripts/report/lean-report-scoped.sh",
-                            "--targets",
-                            &targets,
-                            "--output",
-                        ])
-                        .arg(&report)
-                        .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
-                )?;
+                prepare(&targets, &producer)?;
+                produce_report(&targets, &report, &producer)?;
                 let mut align = Command::new("dotnet");
                 align
                     .args([
@@ -143,7 +277,8 @@ mod refresh {
                         "--candidate-lean-report",
                     ])
                     .arg(&report)
-                    .env("STRATALINT_LEAN_PRODUCER_DLL", &producer);
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", &producer)
+                    .env("STRATALINT_FROZEN_REFRESH_MEASURER", env::current_exe()?);
                 for source in batch {
                     align.args(["--selector", source]);
                 }
@@ -158,11 +293,20 @@ mod refresh {
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
-    if std::env::args_os().len() != 1
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, request, output] = args.as_slice() {
+        if command == "measure-dependencies" {
+            return refresh::measure(request.as_ref(), output.as_ref()).unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::ExitCode::FAILURE
+            });
+        }
+    }
+    if !args.is_empty()
         || !std::path::Path::new("lakefile.toml").is_file()
         || !std::path::Path::new("lean-toolchain").is_file()
     {
-        eprintln!("usage: trureturing-frozen-refresh (from the consumer root)");
+        eprintln!("usage: trureturing-frozen-refresh [measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
         return std::process::ExitCode::from(2);
     }
     match refresh::run() {

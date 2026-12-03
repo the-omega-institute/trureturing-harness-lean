@@ -135,7 +135,7 @@ if step == "align":
             link.unlink()
         self.assertFalse(self.trace.exists())
 
-    def check_batches(self, paths, pinned=False):
+    def check_batches(self, paths, pinned=False, slot=False):
         count = len(paths)
         result = self.call()
         calls = iter(self.calls())
@@ -162,10 +162,13 @@ if step == "align":
                 expected = ["tools/scripts/report/lean-report-scoped.sh", "--targets", targets, "--output", report]
             else:
                 report = args[args.index("--report") + 1]
-                expected = ["exec", "http:trureturing-lean-report", "--",
-                            "tools/scripts/report/report-supervisor.sh", "--role", "lean-producer",
+                expected = ["exec", "http:trureturing-lean-report", "--"]
+                if slot:
+                    expected.extend(["mise", "-C", "Meta/lean-report-slot", "exec", "http:trureturing-lean-slot",
+                                     "--", "/usr/bin/env", "-C", str(self.root.resolve()), "trureturing-lean-slot", "run"])
+                expected.extend(["tools/scripts/report/report-supervisor.sh", "--role", "lean-producer",
                             "--lean-slot", "--", "trureturing-lean-report", "produce", "--repository",
-                            str(self.root.resolve()), "--targets", targets, "--report", report]
+                            str(self.root.resolve()), "--targets", targets, "--report", report])
                 if log_dir := self.env.get("STRATALINT_LEAN_REPORT_LOG_DIR"):
                     expected.extend(["--log-dir", log_dir])
             self.assertEqual([step, args, actual_producer], ["report", expected, producer])
@@ -175,6 +178,17 @@ if step == "align":
             self.assertFalse(Path(report).parent.exists())
         self.assertEqual(list(calls), [])
         self.assertEqual(result.stdout.splitlines(), [*expected_output, f"FROZEN_REFRESH_OK selectors={count}"])
+
+    def test_shared_slot_wraps_only_the_default_native_report(self):
+        path = self.select("D5/A")
+        profile = self.root / "Meta/lean-report-slot/mise.toml"
+        profile.parent.mkdir(parents=True)
+        profile.touch()
+        self.env["STRATALINT_LEAN_REPORT_LOG_DIR"] = str(self.root / "report logs")
+        self.check_batches([path], slot=True)
+        self.trace.unlink()
+        self.env["STRATALINT_REPORT_FACT_SELECTION"] = "selected-report.json"
+        self.check_batches([path])
 
     def test_pinned_preparation_receives_the_same_batch_and_stops_on_failure(self):
         paths = [self.select("D5/A"), self.select("D5/B")]

@@ -110,12 +110,26 @@ mod refresh {
                     .env("STRATALINT_LEAN_PRODUCER_DLL", producer),
             );
         }
+        let repository = env::current_dir()?;
         let mut command = Command::new("mise");
+        command.args(["exec", "http:trureturing-lean-report", "--"]);
+        if Path::new("Meta/lean-report-slot/mise.toml").is_file() {
+            command
+                .args([
+                    "mise",
+                    "-C",
+                    "Meta/lean-report-slot",
+                    "exec",
+                    "http:trureturing-lean-slot",
+                    "--",
+                    "/usr/bin/env",
+                    "-C",
+                ])
+                .arg(&repository)
+                .args(["trureturing-lean-slot", "run"]);
+        }
         command
             .args([
-                "exec",
-                "http:trureturing-lean-report",
-                "--",
                 "tools/scripts/report/report-supervisor.sh",
                 "--role",
                 "lean-producer",
@@ -125,7 +139,7 @@ mod refresh {
                 "produce",
                 "--repository",
             ])
-            .arg(env::current_dir()?)
+            .arg(repository)
             .args(["--targets", targets, "--report"])
             .arg(report);
         if let Some(logs) = env::var_os("STRATALINT_LEAN_REPORT_LOG_DIR").filter(|p| !p.is_empty())

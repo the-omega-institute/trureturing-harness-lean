@@ -71,7 +71,7 @@ def exercise_install(chrono, admission, stage, planner, request, index, plan):
                     dict(payload={**files, 'ir/' + base + '.c.hash': b'0000000000000000'})]:
         assert run(**options) == (2, {}), options
     assert run(conflict=True) == (2, {trace: b'local build'})
-    exercise_restore_workspace(stage)
+    exercise_restore_workspace(stage, chrono)
 
 
 def exercise_download(exact, stage):
@@ -137,7 +137,7 @@ def mock_live_install():
         os.close(fd)
 
 
-def exercise_restore_workspace(stage):
+def exercise_restore_workspace(stage, released_chrono):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import exact
     import report
@@ -196,6 +196,8 @@ def exercise_restore_workspace(stage):
         assert unpacked.stat().st_dev == target.stat().st_dev
         if final_install and budget is not None:
             assert target == destination and flags == ['--try-lock'], args
+            if not cancel_on_contention:
+                return chrono(released_chrono, args, request, budget=budget, final_install=True)
             fixture = ['-B', __file__, str(cancel_on_contention)]
             return chrono(sys.executable, [*fixture, *args], request, budget=budget, final_install=True)
         assert flags == [] and final_install == (target == destination), args
@@ -246,6 +248,7 @@ def exercise_restore_workspace(stage):
                 assert [p.name for p in destination.iterdir()] == ['unaffected']
             finally:
                 signal.signal(signal.SIGTERM, previous)
+                cancel_on_contention = False
         finally:
             os.close(fd)
         assert restore_with_budget(5) == module

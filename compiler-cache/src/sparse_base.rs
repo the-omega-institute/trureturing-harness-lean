@@ -5,7 +5,7 @@ fn observer_script() -> &'static str {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::main;
+pub use runtime::{install, main};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -37,6 +37,21 @@ mod runtime {
             verified: bool,
             expected: String,
             actual: String,
+        },
+        Manifest {
+            producer: String,
+            digest: String,
+        },
+        InstallInputs {
+            schema: String,
+            verified: bool,
+            expected: String,
+            actual: String,
+            native: bool,
+            sparse: bool,
+        },
+        Sparse {
+            installed: bool,
         },
         End,
         Result {
@@ -128,21 +143,96 @@ mod runtime {
         }
     }
 
-    fn run(args: &[OsString], named: bool) -> Result<ExitCode> {
-        let strict = match args {
-            [] => false,
-            [flag] if flag == "--previous-commit-only" => true,
-            _ => return Err("verification selectors accept only [--previous-commit-only]".into()),
+    fn installation(
+        input: &mut impl BufRead,
+        output: &mut impl Write,
+        producer: &str,
+        digest: &str,
+    ) -> Result<(u8, String)> {
+        use crate::publication_policy::{selected_verification_base, sparse_verification_install};
+        let manifest = read(input)?;
+        match manifest {
+            Observation::Result { code, receipt } => return Ok((code, receipt)),
+            Observation::Manifest {
+                producer: actual,
+                digest: downloaded,
+            } => {
+                let matches = selected_verification_base(
+                    producer.as_bytes(),
+                    actual.as_bytes(),
+                    digest.as_bytes(),
+                    downloaded.as_bytes(),
+                );
+                respond(output, if matches { "inspect" } else { "reject" })?;
+                if !matches {
+                    return result(input);
+                }
+            }
+            _ => return Err("expected a selected verification manifest".into()),
+        }
+        let (physical, native, sparse) = match read(input)? {
+            Observation::Result { code: 2, receipt } => return Ok((2, receipt)),
+            Observation::InstallInputs {
+                schema,
+                verified,
+                expected,
+                actual,
+                native,
+                sparse,
+            } => {
+                let physical = schema == "lean-release-seed-v6";
+                let indexed = physical || schema == "lean-release-seed-v5";
+                if !accept_verification_base(
+                    verified,
+                    indexed,
+                    expected.as_bytes(),
+                    actual.as_bytes(),
+                ) {
+                    respond(output, "miss")?;
+                    return result(input);
+                }
+                (physical, native, sparse)
+            }
+            _ => return Err("expected protected publisher and Lake inputs".into()),
         };
+        if sparse_verification_install(physical, native, sparse) {
+            respond(output, "sparse")?;
+            match read(input)? {
+                Observation::Sparse { installed } => {
+                    respond(output, if installed { "finish" } else { "full" })?;
+                }
+                Observation::Result { code: 2, receipt } => return Ok((2, receipt)),
+                _ => return Err("expected the result of sparse installation".into()),
+            }
+        } else {
+            respond(output, "full")?;
+        }
+        result(input)
+    }
+
+    fn result(input: &mut impl BufRead) -> Result<(u8, String)> {
+        match read(input)? {
+            Observation::Result { code, receipt } => Ok((code, receipt)),
+            _ => Err("expected the verification operation receipt".into()),
+        }
+    }
+
+    fn observe(
+        mode: &[&str],
+        apply: impl FnOnce(
+            &mut BufReader<std::process::ChildStdout>,
+            &mut std::process::ChildStdin,
+        ) -> Result<(u8, String)>,
+    ) -> Result<ExitCode> {
         let mut process = Command::new("python3")
             .args(["-I", "-B", "-c", super::observer_script()])
-            .arg(if named { "named" } else { "compatible" })
+            .args(mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let mut input = BufReader::new(process.stdout.take().expect("piped stdout"));
         let mut output = process.stdin.take().expect("piped stdin");
-        let selection = select(&mut input, &mut output, strict, named);
+        let selection = apply(&mut input, &mut output);
         drop(output);
         drop(input);
         let status = process.wait()?;
@@ -155,6 +245,56 @@ mod runtime {
         let (code, receipt) = selection?;
         print!("{receipt}");
         Ok(ExitCode::from(code))
+    }
+
+    fn run(args: &[OsString], named: bool) -> Result<ExitCode> {
+        let strict = match args {
+            [] => false,
+            [flag] if flag == "--previous-commit-only" => true,
+            _ => return Err("verification selectors accept only [--previous-commit-only]".into()),
+        };
+        observe(
+            &[if named { "named" } else { "compatible" }],
+            |input, output| select(input, output, strict, named),
+        )
+    }
+
+    pub fn install(args: &[OsString]) -> ExitCode {
+        fn run(args: &[OsString]) -> Result<ExitCode> {
+            let [tag, producer, digest] = args else {
+                return Err(
+                    "install-verification-base requires TAG PRODUCER MANIFEST_SHA256".into(),
+                );
+            };
+            let (tag, producer, digest) = (
+                tag.to_str().ok_or("invalid verification tag")?,
+                producer.to_str().ok_or("invalid verification producer")?,
+                digest
+                    .to_str()
+                    .ok_or("invalid verification manifest digest")?,
+            );
+            if tag.is_empty()
+                || !crate::publication_policy::commit_id(producer.as_bytes())
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(
+                    "install-base requires an exact Release tag and producer commit".into(),
+                );
+            }
+            observe(&["install", tag], |input, output| {
+                installation(input, output, producer, digest)
+            })
+        }
+        run(args).unwrap_or_else(|error| {
+            println!(
+                "LEAN_CACHE_INSTALL-BASE {}",
+                json!({"status":"failed","reason":format!("verification: {error}")})
+            );
+            ExitCode::from(2)
+        })
     }
 
     pub fn main(args: &[OsString], named: bool) -> ExitCode {
@@ -192,6 +332,121 @@ mod runtime {
             let mut commands = Vec::new();
             let (code, result) = select(&mut stream.as_slice(), &mut commands, strict, named)?;
             Ok((code, result, String::from_utf8(commands)?))
+        }
+
+        #[test]
+        fn install_requires_selected_identity_and_routes_only_compatible_snapshots() {
+            let manifest = json!({"kind":"manifest","producer":"base","digest":"manifest"});
+            let result = json!({"kind":"result","code":0,"receipt":"final"});
+            let failed = json!({"kind":"result","code":2,"receipt":"failure"});
+            for (schema, native, requested, verified, actual, sparse_result, commands) in [
+                (
+                    "lean-release-seed-v6",
+                    true,
+                    true,
+                    true,
+                    "lake",
+                    Some(true),
+                    "inspect\nsparse\nfinish\n",
+                ),
+                (
+                    "lean-release-seed-v6",
+                    true,
+                    true,
+                    true,
+                    "lake",
+                    Some(false),
+                    "inspect\nsparse\nfull\n",
+                ),
+                (
+                    "lean-release-seed-v6",
+                    false,
+                    true,
+                    true,
+                    "lake",
+                    None,
+                    "inspect\nfull\n",
+                ),
+                (
+                    "lean-release-seed-v6",
+                    true,
+                    false,
+                    true,
+                    "lake",
+                    None,
+                    "inspect\nfull\n",
+                ),
+                (
+                    "lean-release-seed-v5",
+                    true,
+                    true,
+                    true,
+                    "lake",
+                    None,
+                    "inspect\nfull\n",
+                ),
+                (
+                    "lean-release-seed-v4",
+                    true,
+                    true,
+                    true,
+                    "other",
+                    None,
+                    "inspect\nfull\n",
+                ),
+                (
+                    "lean-release-seed-v6",
+                    true,
+                    true,
+                    false,
+                    "lake",
+                    None,
+                    "inspect\nmiss\n",
+                ),
+                (
+                    "lean-release-seed-v5",
+                    true,
+                    true,
+                    true,
+                    "other",
+                    None,
+                    "inspect\nmiss\n",
+                ),
+            ] {
+                let mut events = vec![
+                    manifest.clone(),
+                    json!({"kind":"install_inputs","schema":schema,
+                    "verified":verified,"expected":"lake","actual":actual,"native":native,"sparse":requested}),
+                ];
+                if let Some(installed) = sparse_result {
+                    events.push(json!({"kind":"sparse","installed":installed}));
+                }
+                events.push(result.clone());
+                let bytes = events
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut output = Vec::new();
+                assert_eq!(
+                    super::installation(&mut bytes.as_bytes(), &mut output, "base", "manifest")
+                        .unwrap()
+                        .0,
+                    0
+                );
+                assert_eq!(String::from_utf8(output).unwrap(), commands);
+            }
+            for (producer, digest) in [("different", "manifest"), ("base", "different")] {
+                let bytes = format!("{manifest}\n{failed}\n");
+                let mut output = Vec::new();
+                assert_eq!(
+                    super::installation(&mut bytes.as_bytes(), &mut output, producer, digest)
+                        .unwrap()
+                        .0,
+                    2
+                );
+                assert_eq!(output, b"reject\n");
+            }
         }
 
         #[test]

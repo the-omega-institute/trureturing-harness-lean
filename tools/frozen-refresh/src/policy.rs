@@ -42,8 +42,9 @@ pub fn batch_size(remaining: usize) -> usize {
     }
 }
 
-/// A nonempty manifest selects scoped cached facts in the consumer repository.
-#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures selected == (manifest@.len() > 0)))]
-pub fn uses_cached_facts(manifest: &[u8]) -> bool {
-    !manifest.is_empty()
+/// The host reader supports cached facts and the caller's explicit driver selection.
+#[cfg_attr(verus_keep_ghost, verus_spec(required => ensures
+    required == (manifest@.len() > 0 || configured_driver)))]
+pub fn requires_host_report(manifest: &[u8], configured_driver: bool) -> bool {
+    !manifest.is_empty() || configured_driver
 }

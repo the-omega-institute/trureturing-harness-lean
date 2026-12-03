@@ -31,6 +31,7 @@ class FrozenRefresh(unittest.TestCase):
         self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
         self.env.pop("FAIL_STEP", None)
         self.env.pop("STRATALINT_REPORT_FACT_SELECTION", None)
+        self.env.pop("STRATALINT_SCOPED_REPORT_DRIVER", None)
         self.env.pop("STRATALINT_LEAN_REPORT_LOG_DIR", None)
         for name in ["dotnet", "python3", "bash", "mise"]:
             # Allow the adopted shell entry to start its embedded Python during comparison.
@@ -147,7 +148,8 @@ if step == "align":
             self.assertEqual(next(calls), ["prepare", ["-B", "tools/lean-inspector/build_inputs.py",
                                                        "prepare", "--targets", targets], producer])
             step, args, actual_producer = next(calls)
-            if PROGRAM.suffix == ".sh" or self.env.get("STRATALINT_REPORT_FACT_SELECTION"):
+            if (PROGRAM.suffix == ".sh" or self.env.get("STRATALINT_REPORT_FACT_SELECTION")
+                    or "STRATALINT_SCOPED_REPORT_DRIVER" in self.env):
                 report = args[-1]
                 expected = ["tools/scripts/report/lean-report-scoped.sh", "--targets", targets, "--output", report]
             else:
@@ -182,6 +184,14 @@ if step == "align":
         for selection in ("", str(self.root / "selected fact keys.json"), " "):
             with self.subTest(selection=selection):
                 self.env["STRATALINT_REPORT_FACT_SELECTION"] = selection
+                self.check_batches([path])
+                self.trace.unlink()
+
+    def test_explicit_driver_uses_the_host_reader(self):
+        path = self.select("D5/Selected")
+        for driver in ("", "direct", "lake", "unsupported"):
+            with self.subTest(driver=driver):
+                self.env["STRATALINT_SCOPED_REPORT_DRIVER"] = driver
                 self.check_batches([path])
                 self.trace.unlink()
 

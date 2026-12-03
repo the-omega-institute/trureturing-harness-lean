@@ -3,7 +3,7 @@
 mod policy;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
-    use crate::policy::{batch_size, module_segment, uses_cached_facts};
+    use crate::policy::{batch_size, module_segment, requires_host_report};
     use std::env;
     use std::fs;
     use std::io;
@@ -68,7 +68,8 @@ mod refresh {
 
     fn produce_report(targets: &str, report: &Path, producer: &std::ffi::OsStr) -> io::Result<()> {
         let selection = env::var_os("STRATALINT_REPORT_FACT_SELECTION").unwrap_or_default();
-        if uses_cached_facts(selection.as_encoded_bytes()) {
+        let configured_driver = env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").is_some();
+        if requires_host_report(selection.as_encoded_bytes(), configured_driver) {
             return execute(
                 Command::new("bash")
                     .args([

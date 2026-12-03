@@ -1,0 +1,328 @@
+#![cfg(not(verus_keep_ghost))]
+
+use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const WORKSPACES: [&str; 3] = [
+    "lean-inspector",
+    "lean-inspector-reg",
+    "lean-inspector-interface",
+];
+const MARKER: &str = ".config/mise/conf.d/reg-interface.toml";
+const REPOSITORY: &str = "https://github.com/the-omega-institute/trureturing-harness-lean";
+const SOURCE: &str = "6d62d51d68b590b4d7aece5cfe095c9bd086d0fc";
+const OMEGA: &str = "c64650600c048fead65474535c97ea3586d63c28";
+
+struct Fixture {
+    checkout: tempfile::TempDir,
+    omega: Value,
+    reg: Value,
+}
+
+fn inherited(mut package: Value) -> Value {
+    package["inherited"] = json!(true);
+    package
+}
+
+fn write(path: &Path, contents: impl AsRef<[u8]>) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+impl Fixture {
+    fn new(omega: bool, reg: bool) -> Self {
+        let fixture = Self {
+            checkout: tempfile::tempdir().unwrap(),
+            omega: json!({
+                "type": "git", "name": "omegamath", "scope": "the-omega-institute",
+                "url": "https://github.com/the-omega-institute/omegamath",
+                "rev": OMEGA, "inputRev": "v0.1.0", "subDir": null,
+                "configFile": "lakefile.toml", "manifestFile": "lake-manifest.json",
+                "inherited": false
+            }),
+            reg: json!({
+                "type": "git", "name": "leanInspectorInterface", "scope": "", "url": REPOSITORY,
+                "rev": SOURCE, "inputRev": SOURCE, "subDir": "reg-interface",
+                "configFile": "lakefile.lean", "manifestFile": "lake-manifest.json",
+                "inherited": false
+            }),
+        };
+        for workspace in WORKSPACES {
+            write(
+                &fixture
+                    .root()
+                    .join("tools")
+                    .join(workspace)
+                    .join("lake-manifest.json"),
+                b"{}",
+            );
+        }
+        let root_rows = if omega {
+            vec![fixture.omega.clone()]
+        } else {
+            vec![]
+        };
+        fixture.manifest("lake-manifest.json", ".lake/packages", &root_rows);
+        let mut reg_rows = vec![json!({
+            "type": "path", "name": "trureturing", "dir": "..", "scope": "",
+            "configFile": "lakefile.toml", "manifestFile": "lake-manifest.json", "inherited": false
+        })];
+        let header = "name = \"reg\"\npackagesDir = \"../.lake/packages\"\n\
+                      [[require]]\nname = \"trureturing\"\npath = \"..\"\n\
+                      [[require]]\nname = \"leanInspectorInterface\"\n";
+        let require = if reg {
+            write(&fixture.root().join(MARKER), "[tools]\n");
+            reg_rows.push(fixture.reg.clone());
+            format!("git = \"{REPOSITORY}\"\nrev = \"{SOURCE}\"\nsubDir = \"reg-interface\"\n")
+        } else {
+            reg_rows.push(json!({
+                "type": "path", "name": "leanInspectorInterface",
+                "dir": "../tools/lean-inspector-interface", "scope": "",
+                "configFile": "lakefile.toml", "manifestFile": "lake-manifest.json",
+                "inherited": false
+            }));
+            "path = \"../tools/lean-inspector-interface\"\n".to_owned()
+        };
+        reg_rows.extend(root_rows.into_iter().map(inherited));
+        fixture.manifest("Reg/lake-manifest.json", "../.lake/packages", &reg_rows);
+        write(
+            &fixture.root().join("Reg/lakefile.toml"),
+            format!("{header}{require}"),
+        );
+        fixture
+    }
+
+    fn root(&self) -> &Path {
+        self.checkout.path()
+    }
+
+    fn override_path(&self, workspace: &str) -> std::path::PathBuf {
+        self.root()
+            .join("tools")
+            .join(workspace)
+            .join(".lake/package-overrides.json")
+    }
+
+    fn manifest(&self, path: &str, packages_dir: &str, packages: &[Value]) {
+        write(
+            &self.root().join(path),
+            json!({"version": "1.3.0", "packagesDir": packages_dir, "packages": packages})
+                .to_string(),
+        );
+    }
+
+    fn run(&self, mode: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-reg-workspace"))
+            .arg(mode)
+            .arg(self.root())
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    }
+
+    fn succeeds(&self, mode: &str, pins: &Value) {
+        let output = self.run(mode);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            *pins
+        );
+    }
+
+    fn fails(&self, mode: &str, diagnostic: &str) {
+        let output = self.run(mode);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
+}
+
+#[test]
+fn cold_projection_and_validation_match_typed_package_rows() {
+    for (omega, reg) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fixture = Fixture::new(omega, reg);
+        let mut expected_pins = json!({});
+        let mut expected_rows = Vec::new();
+        if omega {
+            expected_pins["omegamath"] = json!(OMEGA);
+            expected_rows.push(inherited(fixture.omega.clone()));
+        }
+        if reg {
+            expected_pins["leanInspectorInterface"] = json!(SOURCE);
+            expected_rows.push(inherited(fixture.reg.clone()));
+        }
+        fixture.succeeds("prepare", &expected_pins);
+        fixture.succeeds("check", &expected_pins);
+        assert!(!fixture.root().join(".lake/packages").exists());
+        for (index, workspace) in WORKSPACES.into_iter().enumerate() {
+            if index == 2 && reg {
+                expected_rows.pop();
+            }
+            let path = fixture.override_path(workspace);
+            if expected_rows.is_empty() {
+                assert!(!path.exists());
+            } else {
+                let observed: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(
+                    observed,
+                    json!({"version": "1.3.0", "packages": expected_rows})
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn historical_and_sparse_sources_keep_their_install_behavior() {
+    let fixture = Fixture::new(true, true);
+    fixture.succeeds(
+        "prepare",
+        &json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE}),
+    );
+    fs::remove_file(fixture.root().join(MARKER)).unwrap();
+    fixture.fails("check", "expected exactly the inherited Git entries");
+    fixture.succeeds("prepare", &json!({"omegamath": OMEGA}));
+    fixture.succeeds("check", &json!({"omegamath": OMEGA}));
+
+    let path = fixture.override_path(WORKSPACES[0]);
+    let legacy = json!({"schemaVersion": "1.2.0", "packages": [inherited(fixture.omega.clone())]});
+    write(&path, legacy.to_string());
+    fixture.succeeds("check", &json!({"omegamath": OMEGA}));
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy.to_string());
+
+    let manifest = fixture.root().join("lake-manifest.json");
+    fs::remove_file(&manifest).unwrap();
+    fixture.succeeds("prepare", &json!({}));
+    fixture.fails("check", "missing");
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy.to_string());
+    fixture.manifest("lake-manifest.json", ".lake/packages", &[]);
+    fixture.fails("check", "unexpected package overrides");
+    fixture.succeeds("prepare", &json!({}));
+    fixture.succeeds("check", &json!({}));
+    assert!(!path.exists());
+}
+
+#[test]
+fn invalid_lock_inputs_fail_before_writing_an_override() {
+    let fixture = Fixture::new(true, true);
+    let root_path = fixture.root().join("lake-manifest.json");
+    let reg_path = fixture.root().join("Reg/lake-manifest.json");
+    let root = fs::read(&root_path).unwrap();
+    let reg = fs::read(&reg_path).unwrap();
+    fixture.manifest(
+        "lake-manifest.json",
+        ".lake/packages",
+        &[fixture.omega.clone(), fixture.omega.clone()],
+    );
+    fixture.fails("prepare", "REG-MANIFEST-GIT-AGREEMENT");
+    write(&root_path, &root);
+    for (key, value) in [
+        ("url", json!("https://example.invalid")),
+        ("subDir", json!("other")),
+        ("inputRev", json!("main")),
+        ("scope", json!("other")),
+        ("inherited", json!(true)),
+    ] {
+        let mut changed: Value = serde_json::from_slice(&reg).unwrap();
+        changed["packages"][1][key] = value;
+        write(&reg_path, changed.to_string());
+        fixture.fails("prepare", "REG-MANIFEST-");
+    }
+    let bad = std::str::from_utf8(&root)
+        .unwrap()
+        .replace("\"version\":", "\"version\":\"1.3.0\",\"version\":");
+    write(&root_path, bad);
+    fixture.fails("prepare", "duplicate JSON field version");
+    assert!(WORKSPACES
+        .iter()
+        .all(|name| !fixture.override_path(name).exists()));
+    write(&root_path, root);
+    fs::remove_file(reg_path).unwrap();
+    fixture.fails("prepare", "missing");
+}
+
+#[test]
+fn stale_corrupt_or_misplaced_overrides_are_rejected_at_consumption() {
+    let fixture = Fixture::new(true, true);
+    let pins = json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE});
+    fixture.succeeds("prepare", &pins);
+    let path = fixture.override_path(WORKSPACES[1]);
+    let original = fs::read(&path).unwrap();
+    let valid: Value = serde_json::from_slice(&original).unwrap();
+    let mut reversed = valid.clone();
+    reversed["packages"].as_array_mut().unwrap().reverse();
+    write(&path, reversed.to_string());
+    fixture.succeeds("check", &pins);
+    for (key, value) in [
+        ("rev", json!("f".repeat(40))),
+        ("inherited", json!("true")),
+        ("inputRev", Value::Null),
+    ] {
+        let mut changed = valid.clone();
+        changed["packages"][1][key] = value;
+        write(&path, changed.to_string());
+        fixture.fails("check", "package-overrides.json");
+    }
+    write(&path, b"{corrupt");
+    fixture.fails("check", "package-overrides.json");
+    fs::remove_file(&path).unwrap();
+    fixture.fails("check", "missing");
+    fixture.succeeds("prepare", &pins);
+    let bundled = fixture.override_path(WORKSPACES[2]);
+    write(&bundled, original);
+    fixture.fails("check", "expected exactly the inherited Git entries");
+    fixture.succeeds("prepare", &pins);
+    fixture.succeeds("check", &pins);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_override_is_refused_by_reader_and_replaced_as_a_directory_entry() {
+    let fixture = Fixture::new(true, true);
+    let pins = json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE});
+    fixture.succeeds("prepare", &pins);
+    let path = fixture.override_path(WORKSPACES[0]);
+    let target = fixture.root().join("outside-override.json");
+    fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    fixture.fails("check", "regular file");
+    fixture.succeeds("prepare", &pins);
+    fixture.succeeds("check", &pins);
+    assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
+    assert_eq!(fs::read(path).unwrap(), fs::read(target).unwrap());
+}
+
+#[test]
+fn staged_install_prepares_only_the_candidate_archive() {
+    let fixture = Fixture::new(true, true);
+    let active = fixture.root().join("tools");
+    let staged = fixture.root().join("stage/tools");
+    fs::create_dir(staged.parent().unwrap()).unwrap();
+    fs::rename(&active, &staged).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_trureturing-reg-workspace"))
+        .arg("prepare")
+        .arg(fixture.root())
+        .arg(&staged)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!active.exists());
+    fs::rename(staged, active).unwrap();
+    fixture.succeeds(
+        "check",
+        &json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE}),
+    );
+}

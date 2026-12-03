@@ -16,7 +16,9 @@
     "deposit",
     "deposit-policy",
     "lean-toolchain",
-    "lean-toolchain-policy"
+    "lean-toolchain-policy",
+    "reg-workspace",
+    "reg-workspace-policy"
   ],
   "projects": [],
   "scripts": [
@@ -494,6 +496,72 @@
             "--",
             "admission_tests::installation_matches_command_cases",
             "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "reg-workspace",
+      "language": "rust",
+      "path": "tools/reg-workspace/src/main.rs",
+      "test_script": "reg-workspace-policy",
+      "actions": {
+        "build": {
+          "operation": "build.reg-workspace",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/reg-workspace/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/reg-workspace/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "reg-workspace-policy",
+      "language": "rust",
+      "path": "tools/reg-workspace/src/policy.rs",
+      "tests_for": "reg-workspace",
+      "actions": {
+        "execute": {
+          "operation": "verify.reg-workspace-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.reg-workspace-policy.rlib,dep-info={operation_state}/verify.reg-workspace-policy.rlib.d",
+            "tools/reg-workspace/src/main.rs",
+            "-o",
+            "{operation_state}/verify.reg-workspace-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.reg-workspace-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/reg-workspace/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/reg-workspace/cargo",
+            "--test",
+            "workspace"
           ]
         }
       }

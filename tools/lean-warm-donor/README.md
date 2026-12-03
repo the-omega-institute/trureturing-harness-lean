@@ -39,10 +39,13 @@ The donor sets `STRATALINT_WARM_DONOR=1` and calls
 dependency and reader paths. Those dependencies continue to be resolved
 by that Make entry. No Chrono worktree lifecycle command is needed.
 
-When the checkout supplies `tools/scripts/maintenance_log.py` and
-`python3` is on PATH, the CLI uses the existing logger's `begin` and
-`finish` commands. The logger owns the log destination, formatting,
-run correlation and best-effort failure behavior. Git and Make retain
-their native streams. To roll back the donor alone, restore the previous
-`warm-donor` recipe that invokes `tools/scripts/worktree/warm-donor.sh`
-and remove the donor's separate pin and installation entry.
+The donor writes one JSON line for the start and one for the completed result
+to `warm-donor.jsonl` in the common Git directory's `maintenance-logs`
+subdirectory. Set `TRURETURING_MAINTENANCE_LOG_DIR` to select another
+directory. Concurrent donors append under an exclusive file lock. Git and
+Make inherit the donor's run ID and native streams. The donor also passes
+its run ID to children when it cannot write the log.
+
+To roll back this component, restore the previous donor pin and the host
+recipe's aggregate installation prerequisite, which supplies the observer
+used by that version.

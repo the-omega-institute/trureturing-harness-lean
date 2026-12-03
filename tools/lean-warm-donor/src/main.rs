@@ -1,8 +1,11 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 mod policy;
 
+mod maintenance;
+
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    use crate::maintenance::{MaintenanceLog, RUN_ID};
     use crate::policy::{advance, full_build, Next, Observation, Outcome, Step};
     use std::env;
     use std::ffi::{OsStr, OsString};
@@ -13,11 +16,10 @@ mod native {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::process::{Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    const RUN_ID: &str = "TRURETURING_MAINTENANCE_RUN_ID";
     const BUILD_REQUIRED: &str =
         "full build requires explicit FULL_BUILD=1; use scoped targets instead";
 
@@ -61,70 +63,6 @@ mod native {
             unsafe { command.pre_exec(|| set_sigpipe(libc::SIG_IGN)) };
         }
         command
-    }
-
-    struct MaintenanceLog {
-        source: String,
-        state: String,
-        run_id: String,
-    }
-
-    impl MaintenanceLog {
-        fn observer(source: &str) -> Command {
-            let mut command = child_command("python3");
-            command
-                .args(["-B", "-c", source])
-                .current_dir("/")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null());
-            command
-        }
-
-        fn begin(root: &Path) -> Option<Self> {
-            // Keep the same logger available to finish if the pull replaces its source.
-            let source = fs::read_to_string(root.join("tools/scripts/maintenance_log.py")).ok()?;
-            // SAFETY: getppid has no arguments or memory effects.
-            let parent = unsafe { libc::getppid() };
-            let result = Self::observer(&source)
-                .args(["begin", "--script", "warm-donor", "--repository"])
-                .arg(root)
-                .args(["--owner-pid", &std::process::id().to_string()])
-                .args(["--parent-pid", &parent.to_string()])
-                .output()
-                .ok()?;
-            if !result.status.success() {
-                return None;
-            }
-            let state = String::from_utf8(result.stdout).ok()?;
-            let state = state.trim_end_matches('\n');
-            let (run_id, _) = state.split_once(':')?;
-            if run_id.len() != 32
-                || !run_id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return None;
-            }
-            Some(Self {
-                source,
-                state: state.into(),
-                run_id: run_id.into(),
-            })
-        }
-
-        fn finish(self, code: i32) {
-            let _ = Self::observer(&self.source)
-                .env(RUN_ID, self.run_id)
-                .args([
-                    "finish",
-                    "--state",
-                    &self.state,
-                    "--exit-code",
-                    &code.to_string(),
-                ])
-                .stdout(Stdio::null())
-                .status();
-        }
     }
 
     struct Checkout {
@@ -418,7 +356,7 @@ mod native {
             eprintln!("--repository must name the root of a Git checkout");
             return 2;
         }
-        checkout.log = MaintenanceLog::begin(&checkout.root);
+        checkout.log = Some(MaintenanceLog::begin(&checkout.root));
         let outcome = run(|step| checkout.observe(step));
         // The standard stdout writer can hide EBADF. Report the actual result
         // of writing to the original stdout, which may have been closed at launch.
@@ -434,6 +372,7 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::path::Path;
 
         #[test]
         fn read_only_receipt_descriptor_preserves_exit_status() {

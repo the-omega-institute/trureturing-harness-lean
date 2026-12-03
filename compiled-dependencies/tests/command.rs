@@ -74,3 +74,69 @@ fn missing_revision_artifacts_and_rejected_arguments_are_observable_through_the_
         }
     }
 }
+
+#[test]
+fn fresh_build_reads_without_a_restore_stamp_and_no_build_remains_partial() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let executable = root.join(".lake/build/lean-inspector/producer/bin/dependencyReadout");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '{\"modules\":[]}' > \"$2\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(root.join("tools/scripts/worktree")).unwrap();
+    fs::write(
+        root.join("Makefile"),
+        "lean:\n\t@test -f .lake/build/lean-inspector/producer/bin/dependencyReadout\n",
+    )
+    .unwrap();
+    // Simulate only the cache owner's Lake invocation; the regression is in
+    // deciding whether to start it after the successful build.
+    fs::write(
+        root.join("tools/scripts/worktree/lean-cache-run.sh"),
+        "shift 4\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::write(root.join(".gitignore"), ".lake/\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    let request = json!({"revision":git(root,&["rev-parse","HEAD"]), "domain":{"modules":["Module"],"complete":true}, "targets":["Module.value"]});
+    for (args, expected, reader) in [
+        (vec![], "built", Some(0)),
+        (vec!["--no-build"], "missing_artifacts", None),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"))
+            .arg(root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["acquisition"]["status"], expected);
+        assert_eq!(report["acquisition"]["reader_exit"].as_i64(), reader);
+        assert!(report["queries"][0]["external_value_user_count"].is_null());
+    }
+}

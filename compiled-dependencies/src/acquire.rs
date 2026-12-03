@@ -1,3 +1,4 @@
+use crate::admission::can_run_reader;
 use crate::request::Request;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -81,11 +82,10 @@ pub fn acquire(root: &Path, query: &Request, no_build: bool) -> Result<(Value, V
         }
     }
     let program = root.join(".lake/build/lean-inspector/producer/bin/dependencyReadout");
-    if !program.is_file()
-        || !root
-            .join(".lake/.stratalint-lean-cache-stamp.json")
-            .is_file()
-    {
+    let restored = root
+        .join(".lake/.stratalint-lean-cache-stamp.json")
+        .is_file();
+    if !can_run_reader(!no_build, program.is_file(), restored) {
         return Ok((empty, receipt));
     }
     let tmp = tempfile::Builder::new()

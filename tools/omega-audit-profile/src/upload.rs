@@ -1,5 +1,5 @@
 //! Publish the current protected worker's freshly produced Omega audit records.
-use crate::{policy, Result};
+use crate::{policy, python_json::ascii_json, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -63,19 +63,7 @@ fn records(directory: &Path) -> Result<Vec<Record>> {
 }
 
 fn json_string(value: &str) -> Result<String> {
-    // Match the existing producer document's Python JSON string encoding.
-    use std::fmt::Write;
-    let mut text = String::new();
-    for ch in serde_json::to_string(value)?.chars() {
-        if ch <= '~' {
-            text.push(ch);
-        } else {
-            for unit in ch.encode_utf16(&mut [0; 2]) {
-                write!(text, "\\u{unit:04x}")?;
-            }
-        }
-    }
-    Ok(text)
+    Ok(ascii_json(&serde_json::to_string(value)?).into_owned())
 }
 
 fn producer(branch: &str) -> Result<String> {

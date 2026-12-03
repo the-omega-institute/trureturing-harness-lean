@@ -11,6 +11,8 @@ mod policy;
 mod prepare;
 mod products;
 mod publication;
+mod python_json;
+mod reports;
 mod restore;
 mod seal;
 mod trace_json;
@@ -352,6 +354,14 @@ fn main() -> ExitCode {
         match args.collect::<Vec<_>>().as_slice() {
             [plan, parts] => (collection::run(plan.as_ref(), parts.as_ref(), None), 1),
             _ => (Err("expected verify-results PLAN PARTS".into()), 2),
+        }
+    } else if args.next_if(|name| name == "collect-reports").is_some() {
+        match args.collect::<Vec<_>>().as_slice() {
+            [plan, parts, output] => (
+                reports::run(plan.as_ref(), parts.as_ref(), output.as_ref()),
+                1,
+            ),
+            _ => (Err("expected collect-reports PLAN PARTS OUTPUT".into()), 2),
         }
     } else {
         (run(args), 2)

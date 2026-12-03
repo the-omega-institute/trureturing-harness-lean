@@ -1,7 +1,7 @@
-use crate::{policy, Result};
+use crate::{policy, python_json::ascii_json, Result};
 use serde::Deserialize;
 use serde_json::json;
-use std::{ffi::OsString, fmt::Write as _, io::Write, path::Path, process::Command};
+use std::{ffi::OsString, io::Write, path::Path, process::Command};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,17 +48,9 @@ pub(super) fn write_receipt(destination: &Path, record: &serde_json::Value) -> R
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    // Existing receipts escape non-printable ASCII and Unicode as UTF-16 code units.
-    let mut encoded = String::new();
-    for unit in serde_json::to_string(record)?.encode_utf16() {
-        if unit < 0x7f {
-            encoded.push(char::from(unit as u8));
-        } else {
-            write!(encoded, "\\u{unit:04x}")?;
-        }
-    }
-    encoded.push('\n');
-    staged.write_all(encoded.as_bytes())?;
+    let encoded = serde_json::to_string(record)?;
+    staged.write_all(ascii_json(&encoded).as_bytes())?;
+    staged.write_all(b"\n")?;
     staged.persist(destination)?;
     Ok(())
 }

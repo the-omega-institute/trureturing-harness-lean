@@ -48,3 +48,10 @@ pub fn batch_size(remaining: usize) -> usize {
 pub fn requires_host_report(manifest: &[u8], configured_driver: bool) -> bool {
     !manifest.is_empty() || configured_driver
 }
+
+/// Portable sources always require a boolean paired measurement from Lake.
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (!portable || has_boolean)))]
+pub fn accepts_measurement(portable: bool, has_boolean: bool) -> bool {
+    !portable || has_boolean
+}

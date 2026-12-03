@@ -168,6 +168,49 @@ if step == "align":
         self.assertEqual(list(calls), [])
         self.assertEqual(result.stdout.splitlines(), [*expected_output, f"FROZEN_REFRESH_OK selectors={count}"])
 
+    def test_measurement_admits_portable_or_legacy_response_before_replacing_output(self):
+        request = self.root / "module names.json"
+        request.write_text('["D5.Sample"]')
+        self.env["REQUEST"] = str(request.resolve())
+        self.env["LAKE_BIN"] = "my Lake"
+        guard = self.root / "bin/bash"
+        guard.write_text(f"#!{sys.executable}\n" + """
+import os, sys
+from pathlib import Path
+assert sys.argv[1:-2] == ["tools/scripts/worktree/lean-cache-run.sh", "--prebuilt", "my Lake",
+                          "-d", "tools/lean-inspector-reg", "script", "run", "leanInspector/frozenDependencies"]
+assert sys.argv[-2] == os.environ["REQUEST"]
+Path(sys.argv[-1]).write_text(os.environ["MEASURED"])
+sys.exit(int(os.getenv("CHILD_EXIT", "0")))
+""")
+        output = self.root / "measured response.json"
+        module = {"name": "D5.Δ", "declarations": ["\U0001f642"]}
+        self.env["MEASURED"] = json.dumps([module], ensure_ascii=False)
+        self.call("measure-dependencies", request.name, output.name)
+        self.assertEqual(output.read_bytes(), (json.dumps([{**module, "strictEligible": False}],
+                                                           separators=(",", ":")) + "\n").encode())
+        for portable in ["src/D5Checks/portable.py", "src/OmegaChecks/portable.py"]:
+            source = self.root / portable
+            source.parent.mkdir(parents=True)
+            source.touch()
+            for value in [None, False, True, "true"]:
+                measured = module if value is None else {**module, "strictEligible": value}
+                self.env["MEASURED"] = json.dumps([measured])
+                output.write_bytes(b"previous")
+                if isinstance(value, bool):
+                    self.call("measure-dependencies", request, output)
+                    self.assertEqual(json.loads(output.read_text()), [measured])
+                else:
+                    result = self.call("measure-dependencies", request, output, code=1)
+                    self.assertIn("paired measurement response", result.stderr)
+                    self.assertEqual(output.read_bytes(), b"previous")
+            source.unlink()
+        for measured, child, expected in [("{", "0", 1), ("[]", "37", 37)]:
+            self.env.update(MEASURED=measured, CHILD_EXIT=child)
+            self.call("measure-dependencies", request, output, code=expected)
+            self.assertEqual(output.read_bytes(), b"previous")
+        self.assertFalse(list(self.root.glob(".frozen-dependencies.*")))
+
     def test_module_names(self):
         self.check_batches([self.select(f"D5/{name}") for name in VALID_SEGMENTS.split()])
 

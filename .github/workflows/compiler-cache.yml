@@ -60,7 +60,7 @@ jobs:
           package="$RUNNER_TEMP/trureturing-compiler-cache"
           mkdir -p "$package/bin"
           install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-lean-cache-fetch} "$package/bin/"
-          install -m 644 compiler-cache/{restore.py,cache.json,registry.json} "$package/bin/"
+          install -m 644 compiler-cache/{restore.py,exact.py,report.py,fetch.py,ModuleArtifactHashes.lean,cache.json,registry.json} "$package/bin/"
           install -m 644 .chrono-harness/licenses/trureturing-Apache-2.0.txt "$package/LICENSE"
           tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

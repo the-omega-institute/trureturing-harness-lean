@@ -55,6 +55,8 @@ def exercise(chrono, admission, stage):
     check(2)
     archive.write_bytes(b"")
     check(2)
+    from leaf import exercise_leaf
+    exercise_leaf(admission)
     from install import exercise_install
     exercise_install(chrono, admission, stage, planner, request, index, plan)
     archive.unlink()

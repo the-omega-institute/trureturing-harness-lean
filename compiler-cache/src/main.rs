@@ -1,3 +1,4 @@
+mod leaf;
 mod policy;
 mod shard;
 
@@ -191,6 +192,25 @@ fn main() -> std::process::ExitCode {
         .skip(1)
         .map(std::path::PathBuf::from)
         .collect();
+    if let [command, root, name] = paths.as_slice()
+        && command.as_os_str() == "leaf-input"
+    {
+        let resolved = serde_json::from_reader(std::io::stdin().lock())
+            .map_err(Box::<dyn Error>::from)
+            .and_then(|environment| {
+                leaf::input(root, name.to_str().ok_or("non-UTF8 module")?, &environment)
+            });
+        return match resolved {
+            Ok(value) => {
+                println!("{value}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("compiler input: {error}");
+                std::process::ExitCode::from(2)
+            }
+        };
+    }
     let result = match paths.as_slice() {
         [req, index, plan, observation] => admit(req, index, plan, observation).map(|_| ()),
         [

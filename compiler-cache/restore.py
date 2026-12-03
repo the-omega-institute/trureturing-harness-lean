@@ -21,9 +21,11 @@ def publication_plan(index, remote):
 
 
 def admit_staged(root, module, source, current, index, published, archive,
-                 chrono_cache="chrono-cache", admission=HERE / "trureturing-compiler-cache", *, destination=None):
+                 chrono_cache="chrono-cache", admission=HERE / "trureturing-compiler-cache", *, destination=None, environment=None):
     """Check the physical archive already downloaded by the caller for this module."""
-    from lean_module_cache import compiler_environment
+    if environment is None:
+        from lean_module_cache import compiler_environment
+        environment = compiler_environment(root)
 
     # The release transport authenticated the metadata. Retain its headers and the
     # named records needed by the Rust lookup; whole indexes can span tens of MB.
@@ -34,7 +36,7 @@ def admit_staged(root, module, source, current, index, published, archive,
     scoped_index.update(targets={module: target}, shards={shard: index["shards"][shard]})
     scoped_plan = {field: published[field] for field in headers}
     scoped_plan["compiler_dag"] = {"environment": published["compiler_dag"]["environment"]}
-    request = dict(module=module, environment=compiler_environment(root),
+    request = dict(module=module, environment=environment,
                    compiler_input=current.get("compiler_input", current["key"]))
     with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
         stage = Path(temporary).resolve()
@@ -103,6 +105,14 @@ def main():
     parser.add_argument("--admission", required=True)
     args = parser.parse_args()
     root = args.repository.resolve()
+    from exact import Unsupported, restore
+    try:
+        name = restore(root, args.module, args.version, args.destination.absolute(), args.chrono_cache, args.admission)
+    except Unsupported:
+        pass
+    else:
+        print(json.dumps({"restored_module": name}))
+        return
     sys.path.insert(0, str(root / "tools/scripts/worktree"))
     from lean_module_remote import Remote
 

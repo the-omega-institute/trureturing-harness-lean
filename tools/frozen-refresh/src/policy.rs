@@ -41,3 +41,9 @@ pub fn batch_size(remaining: usize) -> usize {
         32
     }
 }
+
+/// A nonempty manifest selects scoped cached facts in the consumer repository.
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures selected == (manifest@.len() > 0)))]
+pub fn uses_cached_facts(manifest: &[u8]) -> bool {
+    !manifest.is_empty()
+}

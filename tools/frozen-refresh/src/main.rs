@@ -3,7 +3,7 @@
 mod policy;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
-    use crate::policy::{batch_size, module_segment};
+    use crate::policy::{batch_size, module_segment, uses_cached_facts};
     use std::env;
     use std::fs;
     use std::io;
@@ -66,6 +66,42 @@ mod refresh {
         )))
     }
 
+    fn produce_report(targets: &str, report: &Path, producer: &std::ffi::OsStr) -> io::Result<()> {
+        let mut command = Command::new("bash");
+        let selection = env::var_os("STRATALINT_REPORT_FACT_SELECTION").unwrap_or_default();
+        if uses_cached_facts(selection.as_encoded_bytes()) {
+            command
+                .args([
+                    "tools/scripts/report/lean-report-scoped.sh",
+                    "--targets",
+                    targets,
+                    "--output",
+                ])
+                .arg(report);
+        } else {
+            command
+                .args([
+                    "tools/scripts/report/report-supervisor.sh",
+                    "--role",
+                    "lean-producer",
+                    "--lean-slot",
+                    "--",
+                    "trureturing-lean-report",
+                    "produce",
+                    "--repository",
+                ])
+                .arg(env::current_dir()?)
+                .args(["--targets", targets, "--report"])
+                .arg(report);
+            if let Some(logs) =
+                env::var_os("STRATALINT_LEAN_REPORT_LOG_DIR").filter(|p| !p.is_empty())
+            {
+                command.arg("--log-dir").arg(logs);
+            }
+        }
+        execute(command.env("STRATALINT_LEAN_PRODUCER_DLL", producer))
+    }
+
     pub fn run() -> io::Result<()> {
         let mut paths = Vec::new();
         let state = Path::new(STATE);
@@ -123,17 +159,7 @@ mod refresh {
                         ])
                         .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
                 )?;
-                execute(
-                    Command::new("bash")
-                        .args([
-                            "tools/scripts/report/lean-report-scoped.sh",
-                            "--targets",
-                            &targets,
-                            "--output",
-                        ])
-                        .arg(&report)
-                        .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
-                )?;
+                produce_report(&targets, &report, &producer)?;
                 let mut align = Command::new("dotnet");
                 align
                     .args([

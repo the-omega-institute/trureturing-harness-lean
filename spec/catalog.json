@@ -16,6 +16,21 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-template/issues/65"
       ]
+    },
+    {
+      "id": "lean/reg-workspace",
+      "title": "Compiler and inventory use the registered Reg interface",
+      "behavior": "The tools installer projects the host Omega lock and the registered Reg interface lock into the Lake workspaces that consume them. The cache consumer checks the same selection and keeps the checked installation stable through Lake use.",
+      "acceptance": [
+        "Cold projection needs only the host locks and tools workspaces. A staged projection rejects symlinks in directory ancestors and in the final stage directory component.",
+        "Reg lock comparison follows Lake in Lean 4.35.0 for inherited in-place and copied paths. The direct host path stays in-place.",
+        "The two Reg consumer workspaces receive the Reg Git pin. The bundled verifier retains its local interface.",
+        "Consumption rejects a missing, stale, corrupt, or unexpected override."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/80"
+      ]
     }
   ],
   "deliveries": []

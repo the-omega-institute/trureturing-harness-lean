@@ -70,6 +70,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "reg-workspace-policy": {
+        "tests": [
+          "test:reg-workspace-policy"
+        ],
+        "report_path": ".chrono-harness/state/reg-workspace-policy/check.json"
       }
     },
     "shared_operations": {},

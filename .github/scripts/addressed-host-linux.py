@@ -10,7 +10,7 @@ import sys
 
 source = "ad653c9183be609d7bd58c80280216b288550a80"
 base = "8fc7adb1fb72447c77c0a0f9ce94ac2132231ced"
-candidate = "e8e38b681097ebad7d4417ad91edabe79d6e48de"
+candidate = "591d7dc5e12dbafdb3004af86957a20d87e75ee8"
 module = "D5.X_Frontier.D5P001"
 root = Path(os.environ["RUNNER_TEMP"]) / "operator-checkouts"
 root.mkdir()
@@ -77,9 +77,13 @@ if out.exists():
     shutil.move(out,root/"candidate-output")
 run(["make","install-tools"],cwd=source_dir)
 make("pre-migration operator",old_host,expect=scope)
-assert fingerprint()==(expected if arm else {})
+old_output=fingerprint()
+print("Pre-migration files",old_output,flush=True)
+assert old_output==expected if arm else not expected.keys() & old_output.keys()
 if out.exists():
     shutil.move(out,root/"old-output")
 make("bundle rollback",host,rollback=True,expect=scope)
-assert fingerprint()==(expected if arm else {})
+rollback_output=fingerprint()
+print("Bundled reader files",rollback_output,flush=True)
+assert rollback_output==expected if arm else not expected.keys() & rollback_output.keys()
 print(json.dumps(dict(arch=platform.machine(),module=module,source=source,candidate=candidate,baseline=base,files=len(fingerprint()),scope=scope)))

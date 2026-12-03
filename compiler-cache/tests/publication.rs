@@ -290,3 +290,61 @@ fn selects_the_named_compiler_shard_with_current_inputs() {
         "shard uses a separate publication owner",
     );
 }
+
+#[test]
+fn probes_the_runnable_bundle_before_returning_its_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = std::env::temp_dir().join(format!("compiler-probe-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let bundle = directory.join("compiler producer");
+    let probe = |status: &str, message: &str| {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("probe-producer")
+            .arg(&bundle)
+            .env("PATH", &directory)
+            .env("PROBE_STATUS", status)
+            .env("PROBE_MESSAGE", message)
+            .output()
+            .unwrap()
+    };
+    let fallback = |result: Output, reason: &str| {
+        assert!(result.status.success());
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(result.stderr).unwrap(),
+            format!("JUDGE_LEAN_PRODUCER fallback reason={reason}\n")
+        );
+    };
+    let expected = "LEAN_PRODUCER_FAILED expected lean-utility-input, ensure-cache, with-cache-reader or with-cache-writer";
+    fallback(probe("2", expected), "bundle-absent");
+    fs::create_dir(&bundle).unwrap();
+    for suffix in ["dll", "deps.json", "runtimeconfig.json"] {
+        fallback(probe("2", expected), "bundle-incomplete");
+        fs::write(bundle.join(format!("StrataLint.Lean.{suffix}")), []).unwrap();
+    }
+    fallback(probe("2", expected), "bundle-not-runnable");
+    let host = directory.join("dotnet");
+    fs::write(
+        &host,
+        "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ -f \"$1\" ] || exit 1\nprintf '%s\\n' \"$PROBE_MESSAGE\" >&2\nexit \"$PROBE_STATUS\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(host, fs::Permissions::from_mode(0o755)).unwrap();
+    fallback(probe("0", expected), "bundle-not-runnable");
+    fallback(probe("2", "unexpected diagnostic"), "bundle-not-runnable");
+    let accepted = probe("2", expected);
+    assert!(accepted.status.success());
+    assert_eq!(accepted.stderr, b"JUDGE_LEAN_PRODUCER reused\n");
+    assert_eq!(
+        String::from_utf8(accepted.stdout).unwrap(),
+        format!(
+            "{}\n",
+            bundle
+                .canonicalize()
+                .unwrap()
+                .join("StrataLint.Lean.dll")
+                .display()
+        )
+    );
+    fs::remove_dir_all(directory).unwrap();
+}

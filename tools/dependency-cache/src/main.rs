@@ -83,7 +83,17 @@ fn archive_paths(root: &Path, check_project: bool) -> Result<Vec<String>> {
     if entries.count() != 1 {
         return Err("cache path manifest must have one literal FILEMAP entry".into());
     }
-    let registration: Registration = serde_json::from_slice(&fs::read(root.join(MANIFEST))?)?;
+    let contents = fs::read(root.join(MANIFEST))?;
+    if check_project {
+        let document: serde_json::Value = serde_json::from_slice(&contents)?;
+        if !document
+            .get("layers")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return Err("expected a cache registration object with a layers object".into());
+        }
+    }
+    let registration: Registration = serde_json::from_slice(&contents)?;
     if registration.schema_version != 1 {
         return Err("expected cache path schema 1".into());
     }

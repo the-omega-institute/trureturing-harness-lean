@@ -103,6 +103,14 @@ class DependencyKeys(unittest.TestCase):
                 self.assertEqual(self.invoke("--check-project-paths"),
                                  expected if valid else (2, "", "previous=1\n"))
 
+    def test_benchmark_requires_registration_and_layer_objects(self):
+        layers = {"dependency": self.paths, "project": [".lake/build"]}
+        cases = [[1, layers], {"schema_version": 1, "layers": list(layers.values())}]
+        for document in cases:
+            with self.subTest(document=document):
+                self.manifest.write_text(json.dumps(document))
+                self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
+
     def test_default_skips_unselected_project_values(self):
         expected = self.invoke()
         self.manifest.write_text('{"schema_version":1,"layers":{"dependency":'

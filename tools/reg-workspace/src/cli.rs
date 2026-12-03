@@ -71,13 +71,14 @@ fn directory_or_absent(path: &Path) -> Result<()> {
 }
 
 fn staging_directory(path: &Path) -> Result<PathBuf> {
-    // Keep the caller's components so the check can see redirected ancestors.
     let absolute = std::path::absolute(path)?;
-    let ancestors: Vec<_> = absolute.ancestors().collect();
-    for ancestor in ancestors.into_iter().rev() {
-        directory_or_absent(ancestor)?;
+    let mut directory = PathBuf::new();
+    // Check each prefix without trailing separators and before traversing the next component.
+    for component in absolute.components() {
+        directory.push(component.as_os_str());
+        directory_or_absent(&directory)?;
     }
-    Ok(absolute)
+    Ok(directory)
 }
 
 fn read_manifest(path: &Path) -> Result<Manifest> {

@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::path::Path;
 
 pub const INTERFACE: &str = "leanInspectorInterface";
 const HOST: &str = "trureturing";
@@ -34,8 +35,7 @@ pub struct Manifest {
 pub enum Source {
     Path {
         dir: String,
-        // Lake treats an omitted copy field as an in-place dependency.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "path_copy")]
         copy: bool,
     },
     Git {
@@ -46,6 +46,11 @@ pub enum Source {
         #[serde(deserialize_with = "nullable")]
         sub_dir: Option<String>,
     },
+}
+
+fn path_copy<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    // Lake's getD defaults a null copy field to false, just like an omitted field.
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or_default())
 }
 
 fn nullable<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
@@ -194,12 +199,15 @@ pub fn registered_interface(
     for (name, package) in root {
         let mut package = package.clone();
         match &mut package.source {
-            Source::Path { dir, .. } => {
+            Source::Path { dir, copy } => {
                 // Lake may omit unused inherited path packages and override them with direct ones.
                 if expected.contains_key(name) || !observed.contains_key(name) {
                     continue;
                 }
-                *dir = format!("../{dir}");
+                // PackageEntry.inDirectory joins only in-place paths to the parent package.
+                if !*copy && !Path::new(dir).is_absolute() {
+                    *dir = format!("../{dir}");
+                }
                 package.manifest_file = Some("lake-manifest.json".into());
             }
             Source::Git { .. } if expected.contains_key(name) => return Err(GIT_ERROR.into()),

@@ -280,45 +280,67 @@ fn locks_and_overrides_require_json_objects() {
 }
 
 #[test]
-fn path_copy_mode_matches_the_lake_declaration_and_inherited_locks() {
+fn direct_host_path_copy_mode_is_in_place() {
     let fixture = Fixture::new(true, true);
     let pins = json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE});
     let reg_path = fixture.root().join("Reg/lake-manifest.json");
     let mut reg: Value = serde_json::from_slice(&fs::read(&reg_path).unwrap()).unwrap();
-    reg["packages"][0]["copy"] = json!(false);
-    write(&reg_path, reg.to_string());
     fixture.succeeds("prepare", &pins);
+    for copy in [json!(false), Value::Null] {
+        reg["packages"][0]["copy"] = copy;
+        write(&reg_path, reg.to_string());
+        fixture.succeeds("prepare", &pins);
+        fixture.succeeds("check", &pins);
+    }
     for (copy, diagnostic) in [
         (json!(true), "REG-MANIFEST-PATH-AGREEMENT"),
         (json!("false"), "expected a boolean"),
-        (Value::Null, "expected a boolean"),
     ] {
         reg["packages"][0]["copy"] = copy;
         write(&reg_path, reg.to_string());
         fixture.fails("prepare", diagnostic);
         fixture.fails("check", diagnostic);
     }
+}
 
-    reg["packages"][0]["copy"] = json!(false);
-    let mut inherited_path = json!({
-        "type": "path", "name": "local", "dir": "src/local", "copy": true,
-        "configFile": "lakefile.toml", "manifestFile": "lake-manifest.json", "inherited": false
-    });
-    fixture.manifest(
-        "lake-manifest.json",
-        ".lake/packages",
-        &[fixture.omega.clone(), inherited_path.clone()],
-    );
-    inherited_path["dir"] = json!("../src/local");
-    reg["packages"]
-        .as_array_mut()
-        .unwrap()
-        .push(inherited(inherited_path));
+#[test]
+fn inherited_path_copy_mode_controls_lake_rebasing() {
+    let fixture = Fixture::new(true, true);
+    let pins = json!({"omegamath": OMEGA, "leanInspectorInterface": SOURCE});
+    let reg_path = fixture.root().join("Reg/lake-manifest.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&reg_path).unwrap()).unwrap();
+    let mut root_rows = vec![fixture.omega.clone()];
+    let reg_rows = reg["packages"].as_array_mut().unwrap();
+    let first_path = reg_rows.len();
+    for (name, root_dir, reg_dir, copy) in [
+        ("inPlace", "src/local", "../src/local", false),
+        ("copied", "src/./copied", "src/./copied", true),
+        ("absolute", "/src/local", "/src/local", false),
+    ] {
+        let root_row = json!({
+            "type": "path", "name": name, "dir": root_dir, "copy": copy,
+            "configFile": "lakefile.toml", "manifestFile": "lake-manifest.json", "inherited": false
+        });
+        let mut reg_row = inherited(root_row.clone());
+        reg_row["dir"] = json!(reg_dir);
+        root_rows.push(root_row);
+        reg_rows.push(reg_row);
+    }
+    fixture.manifest("lake-manifest.json", ".lake/packages", &root_rows);
     write(&reg_path, reg.to_string());
+    fixture.succeeds("prepare", &pins);
     fixture.succeeds("check", &pins);
-    reg["packages"][3]["copy"] = json!(false);
-    write(&reg_path, reg.to_string());
-    fixture.fails("check", "REG-MANIFEST-PATH-AGREEMENT");
+
+    for (index, field, wrong_value) in [
+        (first_path, "dir", json!("src/local")),
+        (first_path + 1, "dir", json!("../src/./copied")),
+        (first_path + 1, "copy", json!(false)),
+    ] {
+        let mut wrong = reg.clone();
+        wrong["packages"][index][field] = wrong_value;
+        write(&reg_path, wrong.to_string());
+        fixture.fails("check", "REG-MANIFEST-PATH-AGREEMENT");
+    }
 }
 
 #[test]
@@ -381,7 +403,8 @@ fn staged_install_prepares_only_the_candidate_archive() {
     fs::rename(&active, &staged).unwrap();
     let output = fixture
         .command("prepare")
-        .arg(staged.canonicalize().unwrap())
+        .current_dir(fixture.root().canonicalize().unwrap())
+        .arg("./stage//tools/")
         .output()
         .unwrap();
     assert!(
@@ -417,6 +440,27 @@ fn staged_install_refuses_symlinked_directory_ancestors() {
     fails(output, "expected a directory at");
     assert_eq!(fs::read(&outside_override).unwrap(), original);
     assert!(!fixture.override_path(WORKSPACES[0]).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_install_checks_the_final_directory_component() {
+    let fixture = Fixture::new(true, true);
+    let root = fixture.root().canonicalize().unwrap();
+    fs::create_dir(root.join("empty-stage")).unwrap();
+    let link = root.join("stage-link");
+    std::os::unix::fs::symlink("empty-stage", &link).unwrap();
+    let diagnostic = format!("expected a directory at {}", link.display());
+
+    for path in ["stage-link", "./stage-link/", "stage-link/."] {
+        let output = fixture
+            .command("prepare")
+            .current_dir(&root)
+            .arg(path)
+            .output()
+            .unwrap();
+        fails(output, &diagnostic);
+    }
 }
 
 #[test]

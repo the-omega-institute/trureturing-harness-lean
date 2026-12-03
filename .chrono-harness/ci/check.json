@@ -70,6 +70,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "lean-slot-policy": {
+        "tests": [
+          "test:lean-slot-policy"
+        ],
+        "report_path": ".chrono-harness/state/lean-slot-policy/check.json"
       }
     },
     "shared_operations": {},

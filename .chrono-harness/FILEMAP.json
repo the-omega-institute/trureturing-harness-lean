@@ -3,6 +3,15 @@
   "status": "active",
   "require_new_file_classification": true,
   "files": [
+    {"path": ".github/workflows/lean-slot.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-slot-policy"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lean-slot/README.md", "owner": "lean-slot", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lean-slot/Cargo.toml", "owner": "lean-slot", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-slot-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/lean-slot.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lean-slot/Cargo.lock", "owner": "lean-slot", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-slot-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/lean-slot.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lean-slot/src/main.rs", "owner": "lean-slot", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-slot-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/lean-slot.yml"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-slot/src/main.rs", "operation": "verify.lean-slot-policy"}]}},
+    {"path": "tools/lean-slot/src/process.rs", "owner": "lean-slot", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-slot-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/lean-slot.yml"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-slot/src/main.rs", "operation": "verify.lean-slot-policy"}]}},
+    {"path": "tools/lean-slot/src/slots.rs", "owner": "lean-slot", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-slot-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/lean-slot.yml"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-slot/src/main.rs", "operation": "verify.lean-slot-policy"}]}},
+    {"path": "tools/lean-slot/src/policy.rs", "owner": "lean-slot-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-slot-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/lean-slot.yml"}, {"kind": "runtime-input", "to": "file:tools/lean-slot/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-slot/src/main.rs", "operation": "verify.lean-slot-policy"}]}},
+    {"path": "tools/lean-slot/src/tests.rs", "owner": "lean-slot-policy", "surface": "test", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:lean-slot-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/lean-slot.yml"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-slot/src/main.rs", "operation": "verify.lean-slot-policy"}]}},
     {"path": ".chrono-harness/.gitignore", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".chrono-harness/FILEMAP.json", "owner": "host", "surface": "judge-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "data", "roots": []}},
     {"path": ".chrono-harness/USAGE.md", "owner": "host", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
@@ -151,6 +160,14 @@
       ],
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152
+    },
+    "test:lean-slot-policy": {
+      "operations": [
+        "verify.lean-slot-policy",
+        "test.lean-slot-admission"
+      ],
+      "timeout_seconds": 300,
+      "output_limit_bytes": 2097152
     }
   },
   "cost_models": {
@@ -189,6 +206,10 @@
     },
     {
       "test": "lean-toolchain-policy",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "lean-slot-policy",
       "cost": "unmeasured"
     }
   ]

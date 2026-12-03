@@ -24,7 +24,8 @@
       "dependency-cache-policy",
       "frozen-refresh-policy",
       "deposit-policy",
-      "lean-toolchain-policy"
+      "lean-toolchain-policy",
+      "lean-slot-policy"
     ],
     "bind": [
       "base",

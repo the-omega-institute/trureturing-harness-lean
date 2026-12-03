@@ -1,4 +1,4 @@
-//! Select the first compatible physical volume in GitHub's publication order.
+//! Select the first compatible verification Release in GitHub's publication order.
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn observer_script() -> &'static str {
     include_str!("../sparse_observer.py")
@@ -9,7 +9,9 @@ pub use runtime::main;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use crate::publication_policy::{accept_sparse_base, inspect_sparse_base};
+    use crate::publication_policy::{
+        accept_verification_base, inspect_compatible_base, inspect_sparse_base,
+    };
     use serde::Deserialize;
     use serde_json::json;
     use std::error::Error;
@@ -61,9 +63,10 @@ mod runtime {
         input: &mut impl BufRead,
         output: &mut impl Write,
         strict: bool,
+        named: bool,
     ) -> Result<(u8, String)> {
         let mut requested_source = None;
-        let mut inspecting = false;
+        let mut inspecting = None;
         let mut finished = false;
         loop {
             match read(input)? {
@@ -76,28 +79,47 @@ mod runtime {
                     schema,
                     scope,
                     producer,
-                } if !inspecting && !finished && requested_source.is_some() => {
+                } if inspecting.is_none() && !finished && requested_source.is_some() => {
                     let (requested, commit) = requested_source.as_ref().expect("protected source");
-                    inspecting = inspect_sparse_base(
-                        schema == "lean-release-seed-v6",
-                        requested.as_bytes(),
-                        scope.as_bytes(),
-                        strict,
-                        commit.as_bytes(),
-                        producer.as_bytes(),
-                    );
-                    respond(output, if inspecting { "inspect" } else { "next" })?;
+                    let physical = schema == "lean-release-seed-v6";
+                    let indexed = physical || schema == "lean-release-seed-v5";
+                    let inspect = if named {
+                        inspect_sparse_base(
+                            physical,
+                            requested.as_bytes(),
+                            scope.as_bytes(),
+                            strict,
+                            commit.as_bytes(),
+                            producer.as_bytes(),
+                        )
+                    } else {
+                        inspect_compatible_base(
+                            indexed || schema == "lean-release-seed-v4",
+                            strict,
+                            commit.as_bytes(),
+                            producer.as_bytes(),
+                        )
+                    };
+                    inspecting = inspect.then_some(indexed);
+                    respond(output, if inspect { "inspect" } else { "next" })?;
                 }
                 Observation::Observed {
                     verified,
                     expected,
                     actual,
-                } if inspecting && !finished => {
-                    inspecting = false;
-                    finished = accept_sparse_base(verified, expected.as_bytes(), actual.as_bytes());
+                } if inspecting.is_some() && !finished => {
+                    let indexed = inspecting.take().expect("observed a requested candidate");
+                    finished = accept_verification_base(
+                        verified,
+                        indexed,
+                        expected.as_bytes(),
+                        actual.as_bytes(),
+                    );
                     respond(output, if finished { "finish" } else { "next" })?;
                 }
-                Observation::End if requested_source.is_some() && !inspecting && !finished => {
+                Observation::End
+                    if requested_source.is_some() && inspecting.is_none() && !finished =>
+                {
                     finished = true;
                     respond(output, "miss")?;
                 }
@@ -106,20 +128,21 @@ mod runtime {
         }
     }
 
-    fn run(args: &[OsString]) -> Result<ExitCode> {
+    fn run(args: &[OsString], named: bool) -> Result<ExitCode> {
         let strict = match args {
             [] => false,
             [flag] if flag == "--previous-commit-only" => true,
-            _ => return Err("usage: select-sparse-verification [--previous-commit-only]".into()),
+            _ => return Err("verification selectors accept only [--previous-commit-only]".into()),
         };
         let mut process = Command::new("python3")
             .args(["-I", "-B", "-c", super::observer_script()])
+            .arg(if named { "named" } else { "compatible" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let mut input = BufReader::new(process.stdout.take().expect("piped stdout"));
         let mut output = process.stdin.take().expect("piped stdin");
-        let selection = select(&mut input, &mut output, strict);
+        let selection = select(&mut input, &mut output, strict, named);
         drop(output);
         drop(input);
         let status = process.wait()?;
@@ -134,8 +157,8 @@ mod runtime {
         Ok(ExitCode::from(code))
     }
 
-    pub fn main(args: &[OsString]) -> ExitCode {
-        match run(args) {
+    pub fn main(args: &[OsString], named: bool) -> ExitCode {
+        match run(args, named) {
             Ok(code) => code,
             Err(e) => {
                 println!(
@@ -153,14 +176,49 @@ mod runtime {
         use serde_json::{Value, json};
 
         fn run(events: &[Value], strict: bool) -> Result<(u8, String, String)> {
+            run_with_scope(events, strict, true)
+        }
+
+        fn run_with_scope(
+            events: &[Value],
+            strict: bool,
+            named: bool,
+        ) -> Result<(u8, String, String)> {
             let mut stream = Vec::new();
             for event in events {
                 serde_json::to_writer(&mut stream, event)?;
                 stream.push(b'\n');
             }
             let mut commands = Vec::new();
-            let (code, result) = select(&mut stream.as_slice(), &mut commands, strict)?;
+            let (code, result) = select(&mut stream.as_slice(), &mut commands, strict, named)?;
             Ok((code, result, String::from_utf8(commands)?))
+        }
+
+        #[test]
+        fn general_lookup_accepts_legacy_and_checks_lake_for_indexed_archives() {
+            for (schema, verified, actual, expected_command) in [
+                ("lean-release-seed-v4", true, "different", "finish"),
+                ("lean-release-seed-v4", false, "", "next"),
+                ("lean-release-seed-v5", true, "lake", "finish"),
+                ("lean-release-seed-v5", true, "different", "next"),
+                ("lean-release-seed-v6", true, "lake", "finish"),
+            ] {
+                let mut events = vec![
+                    json!({"kind":"source","scope":"","commit":"head"}),
+                    json!({"kind":"candidate","schema":schema,"scope":"a different namespace","producer":"prior"}),
+                    json!({"kind":"observed","verified":verified,"expected":"lake","actual":actual}),
+                ];
+                if expected_command == "next" {
+                    events.push(json!({"kind":"end"}));
+                }
+                events.push(json!({"kind":"result","code":0,"receipt":"finished"}));
+                let (code, _, commands) = run_with_scope(&events, true, false).unwrap();
+                assert_eq!(code, 0);
+                assert_eq!(
+                    commands.lines().take(2).collect::<Vec<_>>(),
+                    ["inspect", expected_command]
+                );
+            }
         }
 
         #[test]

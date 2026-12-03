@@ -658,7 +658,13 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|arg| arg == "select-sparse-verification")
     {
-        return sparse_base::main(&args[1..]);
+        return sparse_base::main(&args[1..], true);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "select-verification-base")
+    {
+        return sparse_base::main(&args[1..], false);
     }
     if args.first().is_some_and(|arg| arg == "probe-producer") {
         return probe_producer(&args[1..]).unwrap_or_else(|error| {

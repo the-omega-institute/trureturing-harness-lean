@@ -70,6 +70,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "report-prepare-policy": {
+        "tests": [
+          "test:report-prepare-policy"
+        ],
+        "report_path": ".chrono-harness/state/report-prepare-policy/check.json"
       }
     },
     "shared_operations": {},

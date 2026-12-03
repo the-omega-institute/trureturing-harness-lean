@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -11,6 +10,13 @@ import unittest
 PROGRAM = Path(sys.argv.pop(1)).resolve()
 DLL = 'tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll'
 TARGETS = "D5.S3.One D5.S3.A' D5.S3.One"
+
+
+PROCESS_CASES = "3:3 23:23 127:127 255:255 -15:143"
+
+
+def process_cases():
+    return [tuple(map(int, token.split(':'))) for token in PROCESS_CASES.split()]
 
 
 class ReportPrepare(unittest.TestCase):
@@ -87,13 +93,13 @@ sys.exit(code)
         self.assertFalse((self.root / 'received.json').exists())
 
     def test_dotnet_failure_and_signals_stop_preparation(self):
-        for child, code in ((23, 23), (-signal.SIGTERM, 143)):
+        for child, code in process_cases():
             self.env['RETURN_dotnet'] = str(child)
             self.call('--targets', TARGETS, code=code)
             self.assertFalse((self.root / 'received.json').exists())
 
     def test_cache_failure_replays_both_streams_and_returns_the_status(self):
-        for child, code in ((3, 3), (127, 127), (255, 255), (-signal.SIGTERM, 143)):
+        for child, code in process_cases():
             self.env['RETURN_bash'] = str(child)
             out = self.call('--targets', TARGETS, code=code)
             self.assertEqual(out.stdout, b'producer-build\n')

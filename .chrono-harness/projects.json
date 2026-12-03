@@ -16,7 +16,9 @@
     "deposit",
     "deposit-policy",
     "lean-toolchain",
-    "lean-toolchain-policy"
+    "lean-toolchain-policy",
+    "report-prepare",
+    "report-prepare-policy"
   ],
   "projects": [],
   "scripts": [

@@ -102,3 +102,29 @@ fn main() {
         }
     }
 }
+
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn command_cases() -> &'static str {
+    include_str!("../../../tests/report_prepare.py")
+}
+
+#[cfg(test)]
+mod admission_tests {
+    #[test]
+    fn process_results_match_command_cases() {
+        let cases = super::command_cases()
+            .lines()
+            .find_map(|line| line.strip_prefix("PROCESS_CASES = \""))
+            .expect("missing CLI exit cases")
+            .strip_suffix('"')
+            .unwrap();
+        for case in cases.split_ascii_whitespace() {
+            let (observed, expected) = case.split_once(':').unwrap();
+            assert_eq!(
+                super::policy::process_code(observed.parse().unwrap()),
+                expected.parse::<i32>().unwrap()
+            );
+        }
+    }
+}

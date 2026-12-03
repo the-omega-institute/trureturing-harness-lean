@@ -45,6 +45,9 @@ args = sys.argv[1:]
 if command == "python3" and args == ["-B", "-"]:
     os.execv(sys.executable, [sys.executable, *args])
 step = {"python3": "prepare", "bash": "report", "mise": "report"}.get(command)
+if command == "mise" and "http:trureturing-report-prepare" in args:
+    assert os.environ["MISE_ACTIVATE_AGGRESSIVE"] == "1"
+    step = "pinned-prepare"
 if command == "dotnet":
     step = "build" if args[0] == "build" else "align"
 with open("calls.jsonl", "a") as calls:
@@ -132,7 +135,7 @@ if step == "align":
             link.unlink()
         self.assertFalse(self.trace.exists())
 
-    def check_batches(self, paths):
+    def check_batches(self, paths, pinned=False):
         count = len(paths)
         result = self.call()
         calls = iter(self.calls())
@@ -145,8 +148,13 @@ if step == "align":
             batch = sorted(paths)[start:start + 32]
             targets = " ".join(s.removesuffix(".lean").replace("/", ".") for s in batch)
             expected_output.append(f"FROZEN_REFRESH_BATCH selectors={start + 1}-{start + len(batch)}/{count}")
-            self.assertEqual(next(calls), ["prepare", ["-B", "tools/lean-inspector/build_inputs.py",
-                                                       "prepare", "--targets", targets], producer])
+            if pinned:
+                self.assertEqual(next(calls), ["pinned-prepare", ["-C", "Meta/report-prepare", "exec",
+                    "http:trureturing-report-prepare", "--", "/usr/bin/env", "-C", str(self.root.resolve()),
+                    "trureturing-report-prepare", "--targets", targets], producer])
+            else:
+                self.assertEqual(next(calls), ["prepare", ["-B", "tools/lean-inspector/build_inputs.py",
+                                                           "prepare", "--targets", targets], producer])
             step, args, actual_producer = next(calls)
             if (PROGRAM.suffix == ".sh" or self.env.get("STRATALINT_REPORT_FACT_SELECTION")
                     or "STRATALINT_SCOPED_REPORT_DRIVER" in self.env):
@@ -167,6 +175,18 @@ if step == "align":
             self.assertFalse(Path(report).parent.exists())
         self.assertEqual(list(calls), [])
         self.assertEqual(result.stdout.splitlines(), [*expected_output, f"FROZEN_REFRESH_OK selectors={count}"])
+
+    def test_pinned_preparation_receives_the_same_batch_and_stops_on_failure(self):
+        paths = [self.select("D5/A"), self.select("D5/B")]
+        profile = self.root / "Meta/report-prepare/mise.toml"
+        profile.parent.mkdir(parents=True)
+        profile.touch()
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = str(self.root / "selected producer.dll")
+        self.check_batches(paths, pinned=True)
+        self.trace.unlink()
+        self.env["FAIL_STEP"] = "pinned-prepare"
+        self.assertIn("FROZEN_REFRESH_FAILED exit=19", self.call(code=1).stderr)
+        self.assertEqual([row[0] for row in self.calls()], ["build", "pinned-prepare"])
 
     def test_measurement_admits_portable_or_legacy_response_before_replacing_output(self):
         request = self.root / "module names.json"

@@ -66,6 +66,34 @@ mod refresh {
         )))
     }
 
+    fn prepare(targets: &str, producer: &std::ffi::OsStr) -> io::Result<()> {
+        let mut command = if Path::new("Meta/report-prepare/mise.toml").is_file() {
+            let mut mise = Command::new("mise");
+            mise.args([
+                "-C",
+                "Meta/report-prepare",
+                "exec",
+                "http:trureturing-report-prepare",
+                "--",
+                "/usr/bin/env",
+                "-C",
+            ])
+            .arg(env::current_dir()?)
+            .arg("trureturing-report-prepare")
+            .env("MISE_ACTIVATE_AGGRESSIVE", "1");
+            mise
+        } else {
+            let mut python = Command::new("python3");
+            python.args(["-B", "tools/lean-inspector/build_inputs.py", "prepare"]);
+            python
+        };
+        execute(
+            command
+                .args(["--targets", targets])
+                .env("STRATALINT_LEAN_PRODUCER_DLL", producer),
+        )
+    }
+
     fn produce_report(targets: &str, report: &Path, producer: &std::ffi::OsStr) -> io::Result<()> {
         let selection = env::var_os("STRATALINT_REPORT_FACT_SELECTION").unwrap_or_default();
         let configured_driver = env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").is_some();
@@ -224,17 +252,7 @@ mod refresh {
                     start + 1,
                     paths.len()
                 );
-                execute(
-                    Command::new("python3")
-                        .args([
-                            "-B",
-                            "tools/lean-inspector/build_inputs.py",
-                            "prepare",
-                            "--targets",
-                            &targets,
-                        ])
-                        .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
-                )?;
+                prepare(&targets, &producer)?;
                 produce_report(&targets, &report, &producer)?;
                 let mut align = Command::new("dotnet");
                 align

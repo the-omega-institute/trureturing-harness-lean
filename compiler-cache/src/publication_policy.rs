@@ -353,3 +353,27 @@ pub fn unoverridden(
         && lean_sysroot.is_empty()
         && lean_opts.is_empty()
 }
+
+/// Metadata and provenance are obtained from the consuming checkout's pinned reader.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    physical && requested_scope@ == manifest_scope@ && (!strict || head@ != producer@)
+)))]
+pub fn inspect_sparse_base(
+    physical: bool,
+    requested_scope: &[u8],
+    manifest_scope: &[u8],
+    strict: bool,
+    head: &[u8],
+    producer: &[u8],
+) -> bool {
+    physical
+        && equal_bytes(requested_scope, manifest_scope)
+        && (!strict || !equal_bytes(head, producer))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    verified && manifest_lake@ == current_lake@
+)))]
+pub fn accept_sparse_base(verified: bool, manifest_lake: &[u8], current_lake: &[u8]) -> bool {
+    verified && equal_bytes(manifest_lake, current_lake)
+}

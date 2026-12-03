@@ -8,11 +8,13 @@ mod native {
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, Metadata};
     use std::io::{self, Write};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const RUN_ID: &str = "TRURETURING_MAINTENANCE_RUN_ID";
     const BUILD_REQUIRED: &str =
@@ -87,6 +89,46 @@ mod native {
         log: Option<MaintenanceLog>,
     }
 
+    static FOREGROUND_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn note_interrupt(_: libc::c_int) {
+        FOREGROUND_INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+
+    fn foreground_status(command: &mut Command) -> io::Result<ExitStatus> {
+        FOREGROUND_INTERRUPTED.store(false, Ordering::Relaxed);
+        // A caught signal resets to its default in the exec'd child. The CLI
+        // has a single foreground command and waits to see how it handled SIGINT.
+        // SAFETY: the handler has the required ABI and only stores to an atomic.
+        let previous = unsafe {
+            libc::signal(
+                libc::SIGINT,
+                note_interrupt as *const () as libc::sighandler_t,
+            )
+        };
+        if previous == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        if previous == libc::SIG_IGN {
+            // SAFETY: SIG_IGN is a valid disposition and must survive exec.
+            unsafe { libc::signal(libc::SIGINT, previous) };
+            return command.status();
+        }
+
+        let status = command.status();
+        // SAFETY: signal returned this valid disposition for SIGINT.
+        unsafe { libc::signal(libc::SIGINT, previous) };
+        if FOREGROUND_INTERRUPTED.load(Ordering::Relaxed)
+            && status
+                .as_ref()
+                .is_ok_and(|status| status.signal() == Some(libc::SIGINT))
+        {
+            // SAFETY: deliver SIGINT to this process with its restored disposition.
+            unsafe { libc::raise(libc::SIGINT) };
+        }
+        status
+    }
+
     fn status_code(status: io::Result<ExitStatus>, program: &str) -> i32 {
         match status {
             Ok(status) => status
@@ -109,6 +151,10 @@ mod native {
         bytes
     }
 
+    fn same_directory(left: &Metadata, right: &Metadata) -> bool {
+        left.is_dir() && right.is_dir() && left.dev() == right.dev() && left.ino() == right.ino()
+    }
+
     impl Checkout {
         fn command(&self, program: &str) -> Command {
             let mut command = Command::new(program);
@@ -119,18 +165,25 @@ mod native {
             command
         }
 
-        fn git_dir(&self, argument: &str) -> Option<Metadata> {
+        fn git_directory(&self, argument: &str) -> Option<Metadata> {
             let result = self
                 .command("git")
                 .args(["rev-parse", argument])
                 .stderr(Stdio::inherit())
                 .output()
                 .ok()?;
-            let path = shell_output(&result.stdout);
+            let path = result.stdout.strip_suffix(b"\n")?;
             if !result.status.success() || path.is_empty() {
                 return None;
             }
             fs::metadata(self.root.join(OsStr::from_bytes(path))).ok()
+        }
+
+        fn is_root(&self) -> bool {
+            matches!(
+                (fs::metadata(&self.root), self.git_directory("--show-toplevel")),
+                (Ok(root), Some(top)) if same_directory(&root, &top)
+            )
         }
 
         fn is_main(&self) -> bool {
@@ -138,10 +191,10 @@ mod native {
                 return true;
             }
             // Git uses a .git file both for linked worktrees and for a separate main Git dir.
-            let git_dir = self.git_dir("--git-dir");
-            let common_dir = self.git_dir("--git-common-dir");
+            let git_dir = self.git_directory("--git-dir");
+            let common_dir = self.git_directory("--git-common-dir");
             matches!((git_dir, common_dir), (Some(git), Some(common))
-                if git.dev() == common.dev() && git.ino() == common.ino())
+                if same_directory(&git, &common))
         }
 
         fn observe(&self, step: Step) -> Observation {
@@ -174,18 +227,22 @@ mod native {
                     }
                 }
                 Step::Pull => Observation::Pull(status_code(
-                    self.command("git")
-                        .args(["pull", "--ff-only", "origin", "dev"])
-                        .status(),
+                    foreground_status(self.command("git").args([
+                        "pull",
+                        "--ff-only",
+                        "origin",
+                        "dev",
+                    ])),
                     "git",
                 )),
                 Step::Lean => Observation::Lean(status_code(
-                    self.command("make")
-                        .arg("-C")
-                        .arg(&self.root)
-                        .args(["lean", "FULL_BUILD=1", "LEAN_TARGETS="])
-                        .env("STRATALINT_WARM_DONOR", "1")
-                        .status(),
+                    foreground_status(
+                        self.command("make")
+                            .arg("-C")
+                            .arg(&self.root)
+                            .args(["lean", "FULL_BUILD=1", "LEAN_TARGETS="])
+                            .env("STRATALINT_WARM_DONOR", "1"),
+                    ),
                     "make",
                 )),
             }
@@ -199,6 +256,25 @@ mod native {
                 Next::Observe(next) => step = next,
                 Next::Finish(outcome) => return outcome,
             }
+        }
+    }
+
+    struct ReceiptOutput<'fd>(BorrowedFd<'fd>);
+
+    impl Write for ReceiptOutput<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            // SAFETY: the descriptor and buffer are borrowed for the call.
+            let written =
+                unsafe { libc::write(self.0.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+            if written < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(written as usize)
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
@@ -224,13 +300,11 @@ mod native {
             Outcome::LeanFailed(code) => ("failed", "lean", "\"make lean failed\"", code),
             Outcome::Warmed => ("warmed", "complete", "null", 0),
         };
-        if let Err(error) = writeln!(
-            output,
-            "LEAN_DONOR_WARM {{\"status\":\"{status}\",\"phase\":\"{phase}\",\"reason\":{reason}}}"
-        )
-        .and_then(|()| output.flush())
-        {
-            eprintln!("trureturing-lean-warm-donor: {error}");
+        let receipt = format!(
+            "LEAN_DONOR_WARM {{\"status\":\"{status}\",\"phase\":\"{phase}\",\"reason\":{reason}}}\n"
+        );
+        if let Err(error) = output.write_all(receipt.as_bytes()) {
+            let _ = writeln!(io::stderr().lock(), "trureturing-lean-warm-donor: {error}");
             if status == "warmed" {
                 return 1;
             }
@@ -274,11 +348,17 @@ mod native {
                 return 2;
             }
         };
-        let checkout = Checkout {
-            log: MaintenanceLog::begin(&root),
-            root,
-        };
-        let code = report(run(|step| checkout.observe(step)), io::stdout().lock());
+        let mut checkout = Checkout { root, log: None };
+        if !checkout.is_root() {
+            eprintln!("--repository must name the root of a Git checkout");
+            return 2;
+        }
+        checkout.log = MaintenanceLog::begin(&checkout.root);
+        let outcome = run(|step| checkout.observe(step));
+        // The standard stdout writer can hide EBADF. Report the actual result
+        // of writing the receipt to the inherited descriptor.
+        let stdout = io::stdout();
+        let code = report(outcome, ReceiptOutput(stdout.as_fd()));
         if let Some(log) = checkout.log {
             log.finish(code);
         }
@@ -288,6 +368,24 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn read_only_receipt_descriptor_preserves_exit_status() {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            let file = fs::File::open(manifest).unwrap();
+            let mut output = ReceiptOutput(file.as_fd());
+            assert_eq!(
+                output.write(b"receipt").unwrap_err().raw_os_error(),
+                Some(libc::EBADF)
+            );
+            for (outcome, code) in [
+                (Outcome::Warmed, 1),
+                (Outcome::OtherBranch, 0),
+                (Outcome::PullFailed(19), 19),
+            ] {
+                assert_eq!(report(outcome, ReceiptOutput(file.as_fd())), code);
+            }
+        }
 
         #[test]
         fn admission_and_phase_order() {

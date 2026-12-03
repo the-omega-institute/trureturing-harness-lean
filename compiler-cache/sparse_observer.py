@@ -52,14 +52,65 @@ def named_volume_tags(host, partition, key, deadline):
             yield partition, tag
 
 
-def observe(root, host):
+def install(root, host, args, tag, partition, key, deadline, request, workflow, events):
+    import lean_release_sparse as sparse
+    from lean_artifact_inventory import lake_configuration
+
+    source = next((part for indexed in (True, False) if (part := host.snapshot_partition(
+        root, partition, tag, key, indexed=indexed, verification=True))), None)
+    metadata = host.existing_release(tag, deadline) if source else None
+    if metadata is None or metadata["draft"]:
+        return host.rolling_result(args)
+    with tempfile.TemporaryDirectory(prefix="lean-rolling-base-") as temporary:
+        stage = Path(temporary)
+        snapshot = host.snapshot_manifest(source, tag, stage, deadline, cache_key=key,
+                                          verification=True, metadata=metadata)
+        _, manifest, _ = snapshot
+        producer = manifest["producer_commit_sha"]
+        digest = host.archive_sha(stage / host.MANIFEST, deadline)
+        send("manifest", producer=producer, digest=digest)
+        command = receive()
+        if command == "reject":
+            raise ValueError("rolling base differs from the selected producer or manifest digest")
+        if command != "inspect":
+            raise ValueError("invalid selected manifest response")
+        verified = host.rolling_producer(manifest, args, workflow, events, request)
+        schema = manifest["schema"]
+        indexed = schema in (host.INDEXED_SCHEMA, "lean-release-seed-v6")
+        check_lake = indexed and verified
+        send("install_inputs", schema=schema, verified=verified, native=source == partition,
+             sparse=os.environ.get("LEAN_CACHE_RELEASE_SPARSE") == "1",
+             expected=manifest["lake_inputs_sha256"] if check_lake else "",
+             actual=lake_configuration(root) if check_lake else "")
+        command = receive()
+        if command == "miss":
+            return host.rolling_result(args)
+        with host.cache_guard(root):
+            if command == "sparse":
+                installed = sparse.install(host, root, stage, tag, manifest, digest, args.source_commit,
+                                           args.source_ref, True, deadline)
+                send("sparse", installed=bool(installed))
+                command = receive()
+                if installed and command == "finish":
+                    return host.rolling_result(args, tag, producer, digest, indexed)
+            if command != "full":
+                raise ValueError("invalid selected snapshot restore operation")
+            restored = host.restore_snapshot(root, source, tag, stage, deadline,
+                expected={"producer_commit_sha": producer}, verification_tag=True,
+                cache_key=key, validated_snapshot=snapshot)
+            if not restored:
+                raise ValueError("rolling base needs an empty private project build")
+        return host.rolling_result(args, tag, producer, digest, indexed)
+
+
+def observe(root, host, operation):
     import lean_release_volume_remote as remote
     from lean_artifact_inventory import lake_configuration
 
     named = sys.argv[1] == "named"
-    if named != (os.environ.get("LEAN_CACHE_RELEASE_SPARSE_ONLY") == "1"):
+    if operation == "select-base" and named != (os.environ.get("LEAN_CACHE_RELEASE_SPARSE_ONLY") == "1"):
         raise ValueError("verification selector does not match the requested sparse Release lookup")
-    args = SimpleNamespace(command="select-base", mode="verification", source_ref=os.environ["GITHUB_REF"],
+    args = SimpleNamespace(command=operation, mode="verification", source_ref=os.environ["GITHUB_REF"],
                            source_commit=os.environ["GITHUB_SHA"], repository=root)
     with install_guard(root, host):
         deadline = host.operation_deadline()
@@ -70,6 +121,8 @@ def observe(root, host):
         workflow, events = host.rolling_source(args, deadline, request)
         partition = host.partition_path(root)
         key = host.release_key(root)
+        if operation == "install-base":
+            return install(root, host, args, sys.argv[2], partition, key, deadline, request, workflow, events)
         if named:
             scope = remote.namespace(partition, key, True, "ci-publisher", host,
                                      test_id=os.environ.get("LEAN_CACHE_VOLUME_TEST_ID") or None,
@@ -117,21 +170,22 @@ def main():
     sys.path.insert(0, str(root / "tools/scripts/worktree"))
     import lean_cache_release as host
 
-    host.CURRENT_OPERATION, host.CURRENT_MODE = "select-base", "verification"
+    operation = "install-base" if sys.argv[1] == "install" else "select-base"
+    host.CURRENT_OPERATION, host.CURRENT_MODE = operation, "verification"
     host.LOG = host.MaintenanceLog.from_environment() if host.MaintenanceLog else None
     if host.LOG is not None:
         host.LOG.emit("run_started", action=os.environ.get("TRURETURING_MAINTENANCE_SCRIPT"), operation=None)
         os.environ["TRURETURING_MAINTENANCE_RUN_ID"] = host.LOG.run_id
-        host.LOG.emit("operation_started", operation="select-base", action="select-base", mode="verification")
+        host.LOG.emit("operation_started", operation=operation, action=operation, mode="verification")
     with contextlib.redirect_stdout(io.StringIO()) as receipt:
         try:
-            code = observe(root, host)
+            code = observe(root, host, operation)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            host.receipt("select-base", "failed", _error=error, reason="verification: " + str(error))
+            host.receipt(operation, "failed", _error=error, reason="verification: " + str(error))
             code = 2
     if host.LOG is not None:
         fields = host.LOG_LAST
-        host.LOG.finish(code, operation="select-base", action="select-base", mode="verification",
+        host.LOG.finish(code, operation=operation, action=operation, mode="verification",
                         status=fields.get("status"), outcome=fields.get("outcome"), stage=fields.get("phase"),
                         error_type=fields.get("error_type"), reason_code=fields.get("reason_code"))
     send("result", code=code, receipt=receipt.getvalue())

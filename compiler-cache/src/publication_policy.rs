@@ -395,3 +395,23 @@ pub fn inspect_compatible_base(
 ) -> bool {
     supported && (!strict || !equal_bytes(head, producer))
 }
+
+/// Compare the downloaded manifest identity with the checkout's selected Release.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    selected_producer@ == manifest_producer@ && selected_digest@ == downloaded_digest@
+)))]
+pub fn selected_verification_base(
+    selected_producer: &[u8],
+    manifest_producer: &[u8],
+    selected_digest: &[u8],
+    downloaded_digest: &[u8],
+) -> bool {
+    equal_bytes(selected_producer, manifest_producer)
+        && equal_bytes(selected_digest, downloaded_digest)
+}
+
+/// The protected installer can plan a sparse restore only from native physical volumes.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (physical && native && requested)))]
+pub fn sparse_verification_install(physical: bool, native: bool, requested: bool) -> bool {
+    physical && native && requested
+}

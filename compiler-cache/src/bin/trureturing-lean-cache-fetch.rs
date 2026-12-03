@@ -1,14 +1,79 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
 #[path = "../route_policy.rs"]
 mod route_policy;
 
+#[cfg(not(verus_keep_ghost))]
 use route_policy::Route;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::ffi::{OsStr, OsString};
+#[cfg(not(verus_keep_ghost))]
 use std::io;
+#[cfg(not(verus_keep_ghost))]
 use std::os::unix::process::CommandExt;
+#[cfg(not(verus_keep_ghost))]
 use std::path::{Path, PathBuf};
+#[cfg(not(verus_keep_ghost))]
 use std::process::{Command, ExitCode};
 
+// CI installs these exact adapter sources beside the native executables.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn package_scripts(destination: &std::path::Path) -> std::io::Result<()> {
+    let scripts: &[(&str, &[u8])] = &[
+        ("fetch.py", include_bytes!("../../fetch.py")),
+        ("exact.py", include_bytes!("../../exact.py")),
+        ("restore.py", include_bytes!("../../restore.py")),
+        ("report.py", include_bytes!("../../report.py")),
+        (
+            "ModuleArtifactHashes.lean",
+            include_bytes!("../../ModuleArtifactHashes.lean"),
+        ),
+    ];
+    for (name, bytes) in scripts {
+        std::fs::write(destination.join(name), bytes)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn route_fixtures() -> &'static str {
+    include_str!("../../tests/route.py")
+}
+
+#[cfg(test)]
+#[test]
+fn checks_the_tag_and_checkout_before_addressed_routing() {
+    let sources = route_fixtures()
+        .lines()
+        .find_map(|line| line.strip_prefix("COMPATIBILITY_SOURCES = "))
+        .expect("missing route fixtures");
+    let [invalid, mismatched]: [String; 2] = serde_json::from_str(sources).unwrap();
+    let request = |source: &str| Request {
+        tag: format!("lean-modules-{source}"),
+        ..Request::default()
+    };
+    assert_eq!(request(&invalid).source(), None);
+    assert_eq!(request(&mismatched).source(), Some(mismatched.as_str()));
+    let checkout = "a".repeat(40);
+    let decide = |req: Request| {
+        route_policy::route(
+            req.source().is_some(),
+            true,
+            false,
+            false,
+            false,
+            req.source() == Some(&checkout),
+        )
+    };
+    assert!(matches!(decide(request(&invalid)), Route::Compatibility));
+    assert!(matches!(decide(request(&mismatched)), Route::Compatibility));
+    assert!(matches!(decide(request(&checkout)), Route::Addressed));
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
 struct Request {
     root: PathBuf,
@@ -20,6 +85,7 @@ struct Request {
     indexed: bool,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Request {
     fn parse(args: &[OsString]) -> Option<Self> {
         let mut request = Self {
@@ -54,6 +120,7 @@ impl Request {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn git(root: &Path, args: &[&str]) -> io::Result<String> {
     let output = Command::new("git")
         .arg("-C")
@@ -70,6 +137,7 @@ fn git(root: &Path, args: &[&str]) -> io::Result<String> {
         .to_owned())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn route(request: Option<&Request>) -> io::Result<Route> {
     let Some(req) = request else {
         return Ok(Route::Compatibility);
@@ -106,10 +174,12 @@ fn route(request: Option<&Request>) -> io::Result<Route> {
     ))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn receipt(record: Value) {
     println!("LEAN_CACHE_FETCH {record}");
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn compatibility(component: &Path, args: &[OsString], legacy: bool) -> io::Result<ExitCode> {
     if Path::new("Meta/tools-release.json").is_file() && Path::new("Makefile").is_file() {
         let install = Command::new("make").arg("install-tools").status()?;
@@ -130,12 +200,17 @@ fn compatibility(component: &Path, args: &[OsString], legacy: bool) -> io::Resul
     Err(reader.exec())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn run() -> io::Result<ExitCode> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 2 && args[0] == "--package-scripts" {
+        package_scripts(Path::new(&args[1]))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let executable = std::env::current_exe()?;
     let component = executable
         .parent()
         .ok_or_else(|| io::Error::other("missing installation directory"))?;
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if std::env::var_os("LEAN_COMPILER_CACHE").as_deref() == Some(OsStr::new("bundle")) {
         return compatibility(component, &args, true);
     }
@@ -171,6 +246,7 @@ fn run() -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     run().unwrap_or_else(|error| {
         receipt(json!({"status":"miss","reason":error.to_string()}));

@@ -4,22 +4,42 @@
 //! The compiler operation reads the authenticated index and plan from private
 //! files, retaining the fields needed by the staged compiler admission.
 
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
 #[path = "../publication_policy.rs"]
 mod publication_policy;
 
+// This Cargo integration suite runs the publication binary with release fixtures.
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/publication.rs"]
+mod publication_fixtures;
+
+#[cfg(not(verus_keep_ghost))]
 use publication_policy as policy;
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeMap;
+#[cfg(not(verus_keep_ghost))]
 use std::error::Error;
+#[cfg(not(verus_keep_ghost))]
 use std::ffi::{OsStr, OsString};
+#[cfg(not(verus_keep_ghost))]
 use std::fs::{self, File};
+#[cfg(not(verus_keep_ghost))]
 use std::io::{self, BufReader, Write};
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
+#[cfg(not(verus_keep_ghost))]
 use std::process::{Command, ExitCode, Stdio};
 
+#[cfg(not(verus_keep_ghost))]
 const PLAN_ASSET: &str = "compiler-plan-v2.json";
+#[cfg(not(verus_keep_ghost))]
 const INDEX_ASSET: &str = "index.json";
+#[cfg(not(verus_keep_ghost))]
 const INPUT_PATHS: &[&str] = &[
     "*.lean",
     "lean-toolchain",
@@ -31,38 +51,47 @@ const INPUT_PATHS: &[&str] = &[
     "src/OmegaChecks/*.py",
 ];
 
+#[cfg(not(verus_keep_ghost))]
 enum Failure {
     Unsupported(String),
     Refused(Box<dyn Error>),
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl<E: Into<Box<dyn Error>>> From<E> for Failure {
     fn from(error: E) -> Self {
         Self::Refused(error.into())
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Failure>;
 
+#[cfg(not(verus_keep_ghost))]
 fn unsupported<T>(reason: impl Into<String>) -> Result<T> {
     Err(Failure::Unsupported(reason.into()))
 }
 
+#[cfg(not(verus_keep_ghost))]
 type Environment = (String, Vec<String>, String);
+#[cfg(not(verus_keep_ghost))]
 type Assets = BTreeMap<String, Value>;
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Platform {
     system: String,
     machine: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize, Serialize)]
 struct Input {
     source: String,
     compiler_input: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize, Serialize)]
 struct Checkout {
     source: String,
@@ -70,17 +99,20 @@ struct Checkout {
     input: Input,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Manifest {
     packages: Vec<Package>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Package {
     name: String,
     rev: Option<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn environment(root: &Path, platform: Platform) -> Result<Environment> {
     let overrides = ["LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_OPTS"]
         .map(|name| std::env::var_os(name).unwrap_or_default());
@@ -123,6 +155,7 @@ fn environment(root: &Path, platform: Platform) -> Result<Environment> {
     ))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn git(root: &Path, command: &[&str], paths: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("--no-optional-locks")
@@ -142,6 +175,7 @@ fn git(root: &Path, command: &[&str], paths: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn input_status(
     root: &Path,
     observe_git: impl FnOnce(&Path, &[&str], &[&str]) -> Result<String>,
@@ -153,6 +187,7 @@ fn input_status(
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn leaf(
     root: &Path,
     module: &OsStr,
@@ -184,6 +219,7 @@ fn leaf(
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn checkout(
     root: &Path,
     version: &str,
@@ -214,12 +250,14 @@ fn checkout(
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Recheck {
     original: Checkout,
     platform: Platform,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn recheck(root: &Path, module: &OsStr, admission: &Path, request: Recheck) -> Result<()> {
     let original = request.original;
     let env = environment(root, request.platform)?;
@@ -241,6 +279,7 @@ fn recheck(root: &Path, module: &OsStr, admission: &Path, request: Recheck) -> R
     recheck_checkout(root, &original.source, git)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn recheck_checkout(
     root: &Path,
     source: &str,
@@ -254,6 +293,7 @@ fn recheck_checkout(
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -261,6 +301,7 @@ enum Kind {
     Report,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct ReleaseRequest {
     version: String,
@@ -270,6 +311,7 @@ struct ReleaseRequest {
     reference: GitHubRef,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -278,6 +320,7 @@ struct GitHubRelease {
     assets: Vec<Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct GitHubRef {
     #[serde(rename = "ref")]
@@ -285,6 +328,7 @@ struct GitHubRef {
     object: GitHubObject,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct GitHubObject {
     #[serde(rename = "type")]
@@ -292,6 +336,7 @@ struct GitHubObject {
     sha: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn release(request: ReleaseRequest) -> Result<Assets> {
     let report = matches!(request.kind, Kind::Report);
     let version = request.version.as_bytes();
@@ -334,6 +379,7 @@ fn release(request: ReleaseRequest) -> Result<Assets> {
     Ok(assets)
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize, Serialize)]
 struct Header {
     schema: String,
@@ -343,6 +389,7 @@ struct Header {
     mathlib: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Header {
     fn facts(&self) -> policy::Header<'_> {
         policy::Header {
@@ -355,6 +402,7 @@ impl Header {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Index {
     #[serde(flatten)]
@@ -363,6 +411,7 @@ struct Index {
     shards: BTreeMap<String, Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Plan {
     #[serde(flatten)]
@@ -371,12 +420,14 @@ struct Plan {
     compiler_dag: CompilerDag,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct CompilerDag {
     environment: Value,
     modules: BTreeMap<String, Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct CompilerRequest {
     module: String,
@@ -386,9 +437,11 @@ struct CompilerRequest {
 }
 
 // The producer's seven-slot compiler DAG module row.
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct ModuleRow(String, String, String, Vec<Value>, bool, Vec<Value>, bool);
 
+#[cfg(not(verus_keep_ghost))]
 fn ordinary_module<'a>(plan: &'a Plan, module: &str, source: &str) -> Option<&'a Value> {
     let (graph_name, graph) = plan.targets.get_key_value(module)?;
     let (dag_name, row) = plan.compiler_dag.modules.get_key_value(module)?;
@@ -414,6 +467,7 @@ fn ordinary_module<'a>(plan: &'a Plan, module: &str, source: &str) -> Option<&'a
     .then_some(graph)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn compiler(request: CompilerRequest, index: Index, plan: Plan) -> Result<Value> {
     let checkout = request.checkout;
     let module = request.module;
@@ -489,20 +543,24 @@ fn compiler(request: CompilerRequest, index: Index, plan: Plan) -> Result<Value>
     }))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn string<'a>(row: &'a Value, field: &str) -> Result<&'a str> {
     row[field]
         .as_str()
         .ok_or_else(|| format!("missing or invalid {field}").into())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn request<T: DeserializeOwned>() -> Result<T> {
     Ok(serde_json::from_reader(io::stdin().lock())?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
         [command, root, version, module, admission] if command == "checkout" => {
@@ -533,6 +591,7 @@ fn run(args: &[OsString]) -> Result<Value> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match run(&args) {

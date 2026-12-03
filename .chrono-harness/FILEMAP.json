@@ -150,6 +150,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:.github/workflows/compiler-cache.yml"
         },
         {
@@ -165,8 +169,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/report_policy.rs",
-            "operation": "verify.compiler-cache-report"
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "operation": "verify.compiler-cache-route"
           }
         ]
       }
@@ -207,52 +211,15 @@
       }
     },
     {
-      "path": "compiler-cache/check.sh",
-      "owner": "compiler-cache-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiler-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/policy.rs",
-            "operation": "verify.compiler-cache-policy"
-          },
-          {
-            "path": "compiler-cache/src/route_policy.rs",
-            "operation": "verify.compiler-cache-route"
-          },
-          {
-            "path": "compiler-cache/src/publication_policy.rs",
-            "operation": "verify.compiler-cache-publication"
-          },
-          {
-            "path": "compiler-cache/src/report_policy.rs",
-            "operation": "verify.compiler-cache-report"
-          },
-          {
-            "path": "compiler-cache/src/leaf.rs",
-            "operation": "verify.compiler-cache-leaf"
-          }
-        ]
-      }
-    },
-    {
       "path": "compiler-cache/exact.py",
       "owner": "compiler-cache-publication",
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
+        },
         {
           "kind": "runtime-input",
           "to": "file:.github/workflows/compiler-cache.yml"
@@ -274,8 +241,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/publication_policy.rs",
-            "operation": "verify.compiler-cache-publication"
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "operation": "verify.compiler-cache-route"
           }
         ]
       }
@@ -303,8 +270,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/publication_policy.rs",
-            "operation": "verify.compiler-cache-publication"
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "operation": "verify.compiler-cache-route"
           }
         ]
       }
@@ -341,6 +308,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:.github/workflows/compiler-cache.yml"
         },
         {
@@ -360,8 +331,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/report_policy.rs",
-            "operation": "verify.compiler-cache-report"
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "operation": "verify.compiler-cache-route"
           }
         ]
       }
@@ -374,6 +345,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:.github/workflows/compiler-cache.yml"
         },
         {
@@ -393,8 +368,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/publication_policy.rs",
-            "operation": "verify.compiler-cache-publication"
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "operation": "verify.compiler-cache-route"
           }
         ]
       }
@@ -446,7 +421,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/publication_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
             "operation": "verify.compiler-cache-publication"
           }
         ]
@@ -475,7 +450,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/route_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
             "operation": "verify.compiler-cache-route"
           }
         ]
@@ -504,7 +479,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/report_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-report-admission.rs",
             "operation": "verify.compiler-cache-report"
           }
         ]
@@ -533,8 +508,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/leaf.rs",
-            "operation": "verify.compiler-cache-leaf"
+            "path": "compiler-cache/src/main.rs",
+            "operation": "verify.compiler-cache-policy"
           }
         ]
       }
@@ -570,12 +545,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/policy.rs",
+            "path": "compiler-cache/src/main.rs",
             "operation": "verify.compiler-cache-policy"
-          },
-          {
-            "path": "compiler-cache/src/leaf.rs",
-            "operation": "verify.compiler-cache-leaf"
           }
         ]
       }
@@ -603,7 +574,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/policy.rs",
+            "path": "compiler-cache/src/main.rs",
             "operation": "verify.compiler-cache-policy"
           }
         ]
@@ -632,7 +603,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/publication_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
             "operation": "verify.compiler-cache-publication"
           }
         ]
@@ -661,7 +632,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/report_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-report-admission.rs",
             "operation": "verify.compiler-cache-report"
           }
         ]
@@ -690,7 +661,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/route_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
             "operation": "verify.compiler-cache-route"
           }
         ]
@@ -719,7 +690,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/policy.rs",
+            "path": "compiler-cache/src/main.rs",
             "operation": "verify.compiler-cache-policy"
           }
         ]
@@ -744,7 +715,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/policy.rs",
+            "path": "compiler-cache/src/main.rs",
             "operation": "verify.compiler-cache-policy"
           }
         ]
@@ -773,7 +744,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/policy.rs",
+            "path": "compiler-cache/src/main.rs",
             "operation": "verify.compiler-cache-policy"
           }
         ]
@@ -802,8 +773,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/leaf.rs",
-            "operation": "verify.compiler-cache-leaf"
+            "path": "compiler-cache/src/main.rs",
+            "operation": "verify.compiler-cache-policy"
           }
         ]
       }
@@ -827,7 +798,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/publication_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
             "operation": "verify.compiler-cache-publication"
           }
         ]
@@ -856,7 +827,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/report_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-report-admission.rs",
             "operation": "verify.compiler-cache-report"
           }
         ]
@@ -885,7 +856,7 @@
         "role": "program",
         "roots": [
           {
-            "path": "compiler-cache/src/route_policy.rs",
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
             "operation": "verify.compiler-cache-route"
           }
         ]
@@ -998,8 +969,7 @@
         "verify.compiler-cache-policy",
         "verify.compiler-cache-route",
         "verify.compiler-cache-publication",
-        "verify.compiler-cache-report",
-        "verify.compiler-cache-leaf"
+        "verify.compiler-cache-report"
       ],
       "timeout_seconds": 600,
       "output_limit_bytes": 8388608

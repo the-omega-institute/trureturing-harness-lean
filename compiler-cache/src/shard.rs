@@ -1,14 +1,24 @@
+#[cfg(not(verus_keep_ghost))]
 use crate::{Index, read};
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(verus_keep_ghost))]
 use std::error::Error;
+#[cfg(not(verus_keep_ghost))]
 use std::io::Write;
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
+#[cfg(not(verus_keep_ghost))]
 use std::process::{Command, Stdio};
 
+#[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Member {
     build: String,
@@ -22,6 +32,7 @@ struct Member {
     compiler_assembly: Option<Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn chrono(program: &Path, args: &[&std::ffi::OsStr], request: Value) -> Result<Value> {
     let mut child = Command::new(program)
         .args(args)
@@ -41,6 +52,7 @@ fn chrono(program: &Path, args: &[&std::ffi::OsStr], request: Value) -> Result<V
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn ordinary_paths(name: &str, row: &Member, stage: &Path) -> Result<()> {
     if name.split('.').any(|part| {
         part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -99,6 +111,7 @@ fn ordinary_paths(name: &str, row: &Member, stage: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn install(
     index: &Index,
     name: &str,
@@ -181,4 +194,49 @@ pub(crate) fn install(
         return Err("local compiler products conflict with the publication".into());
     }
     Ok(())
+}
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn install_fixtures() -> &'static str {
+    include_str!("../tests/install.py")
+}
+
+#[cfg(test)]
+#[test]
+fn binds_products_to_the_lake_trace_from_the_command_suite() {
+    use std::fs;
+
+    let outputs: Value = crate::fixture_json(install_fixtures(), "INSTALL_OUTPUTS = ");
+    let stage = std::env::temp_dir().join(format!("lean-cache-shard-{}", std::process::id()));
+    fs::create_dir(&stage).unwrap();
+    let result = (|| {
+        fs::create_dir_all(stage.join("lib/lean/D5")).unwrap();
+        fs::create_dir_all(stage.join("ir/D5")).unwrap();
+        let trace = "lib/lean/D5/Example.trace";
+        fs::write(stage.join(trace), json!({"outputs": outputs}).to_string()).unwrap();
+        let mut paths = vec![trace.to_owned()];
+        for (suffix, output) in [
+            ("olean", &outputs["o"][0]),
+            ("ilean", &outputs["i"]),
+            ("c", &outputs["c"]),
+        ] {
+            let directory = if suffix == "c" { "ir" } else { "lib/lean" };
+            let product = format!("{directory}/D5/Example.{suffix}");
+            let sidecar = format!("{product}.hash");
+            let (hash, _) = output.as_str().unwrap().split_once('.').unwrap();
+            fs::write(stage.join(&product), b"Lean product").unwrap();
+            fs::write(stage.join(&sidecar), hash).unwrap();
+            paths.extend([product, sidecar]);
+        }
+        let member: Member = serde_json::from_value(json!({"build": ".", "paths": paths})).unwrap();
+        let admitted = ordinary_paths("D5.Example", &member, &stage);
+        fs::write(stage.join("ir/D5/Example.c.hash"), b"0000000000000000").unwrap();
+        (admitted, ordinary_paths("D5.Example", &member, &stage))
+    })();
+    fs::remove_dir_all(stage).unwrap();
+    assert!(result.0.is_ok(), "{:?}", result.0);
+    assert_eq!(
+        result.1.unwrap_err().to_string(),
+        "compiler product differs from its Lake trace"
+    );
 }

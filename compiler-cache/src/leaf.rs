@@ -3,6 +3,25 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn header_fixtures() -> &'static str {
+    include_str!("../tests/leaf.py")
+}
+
+#[cfg(test)]
+#[test]
+fn accepts_only_the_ordinary_header_from_the_command_suite() {
+    let mut imports: Vec<Import> = crate::fixture_json(header_fixtures(), "IMPLICIT_IMPORTS = ");
+    assert!(ordinary_header(0, false, &imports));
+    assert!(!ordinary_header(0, true, &imports));
+    assert!(!ordinary_header(1, false, &imports));
+    imports.reverse();
+    assert!(!ordinary_header(0, false, &imports));
+    imports.pop();
+    assert!(!ordinary_header(0, false, &imports));
+}
+
 #[cfg(not(verus_keep_ghost))]
 use {
     serde::Deserialize,

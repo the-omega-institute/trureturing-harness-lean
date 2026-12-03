@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 COMPONENT = Path(__file__).resolve().parents[1]
+ADMISSION_ARCHIVES = ["original archive", "modified archive", ""]
 
 
 def exercise(chrono, admission, stage):
@@ -18,7 +19,8 @@ def exercise(chrono, admission, stage):
         shutil.copyfile(COMPONENT / name, registration / name)
     module = "D5.Example"
     archive = stage / "shard.tar.gz"
-    archive.write_bytes(b"original archive")
+    original, modified, empty = (s.encode() for s in ADMISSION_ARCHIVES)
+    archive.write_bytes(original)
     (stage / "source.lean").write_text("example : True := by trivial\n")
     (stage / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n")
     input_key = "12" * 32
@@ -51,9 +53,9 @@ def exercise(chrono, admission, stage):
         changed = deepcopy(index)
         changed["shards"]["part"]["members"] = members
         check(2, idx=changed)
-    archive.write_bytes(b"modified archive")
+    archive.write_bytes(modified)
     check(2)
-    archive.write_bytes(b"")
+    archive.write_bytes(empty)
     check(2)
     from route import exercise_route
     exercise_route(Path(admission).resolve().with_name("trureturing-lean-cache-fetch"))

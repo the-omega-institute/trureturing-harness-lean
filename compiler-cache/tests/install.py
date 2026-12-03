@@ -14,13 +14,14 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+INSTALL_OUTPUTS = {"o":["1234567890abcdef.olean"],"i":"1234567890abcdef.ilean","c":"1234567890abcdef.c"}
+
 
 def exercise_install(chrono, admission, stage, planner, request, index, plan):
     module = request['module']
     base = module.replace('.', '/')
     trace = 'lib/lean/' + base + '.trace'
-    outputs = dict(o=['1234567890abcdef.olean'], i='1234567890abcdef.ilean', c='1234567890abcdef.c')
-    files = {trace: json.dumps(dict(outputs=outputs)).encode()}
+    files = {trace: json.dumps(dict(outputs=INSTALL_OUTPUTS)).encode()}
     for path in ('lib/lean/' + base + '.olean', 'lib/lean/' + base + '.ilean', 'ir/' + base + '.c'):
         files[path] = b'Lean product'
         files[path + '.hash'] = b'1234567890abcdef'

@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+IMPLICIT_IMPORTS = '[{"module":"Init","importAll":false,"isExported":true,"isMeta":false},{"module":"Init","importAll":false,"isExported":true,"isMeta":true}]'
+
 
 def exercise_leaf(admission):
     def hashed(value):
@@ -37,8 +39,8 @@ print(payload)
 """)
         lean.chmod(0o755)
 
-        init = dict(module='Init', importAll=False, isExported=True, isMeta=False)
-        implicit = [init, dict(init, isMeta=True)]
+        implicit = json.loads(IMPLICIT_IMPORTS)
+        init = implicit[0]
 
         def header(imports, *, is_module=False):
             return dict(imports=[dict(errors=[], result=dict(imports=imports, isModule=is_module))])

@@ -1,3 +1,5 @@
+#![cfg(not(verus_keep_ghost))]
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;

@@ -1,37 +1,59 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
 #[path = "../report_policy.rs"]
 mod report_policy;
 
+#[cfg(not(verus_keep_ghost))]
 use report_policy::{
     bind_archive, bind_archive_members, bind_fields, missing_report_release, selected,
 };
+#[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, de::DeserializeOwned};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeMap;
+#[cfg(not(verus_keep_ghost))]
 use std::error::Error;
+#[cfg(not(verus_keep_ghost))]
 use std::fmt;
+#[cfg(not(verus_keep_ghost))]
 use std::fs::{self, File};
+#[cfg(not(verus_keep_ghost))]
 use std::io::{self, BufRead, BufReader, Write};
+#[cfg(not(verus_keep_ghost))]
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(verus_keep_ghost))]
 use std::process::ExitCode;
 
+#[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+#[cfg(not(verus_keep_ghost))]
 const FORMAT: &str = "stratalint-raw-lean-report-v4";
+#[cfg(not(verus_keep_ghost))]
 const SCHEMA: &str = "lean-module-shards-v1";
+#[cfg(not(verus_keep_ghost))]
 const MANIFEST: &str = "shard-members.json";
+#[cfg(not(verus_keep_ghost))]
 const MAX_METADATA: u64 = 128 * 1024 * 1024;
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 struct Unsupported(&'static str);
 
+#[cfg(not(verus_keep_ghost))]
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Error for Unsupported {}
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Index {
     schema: String,
@@ -46,6 +68,7 @@ struct Index {
     shards: BTreeMap<String, Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Target {
     shard: String,
@@ -53,6 +76,7 @@ struct Target {
     fields: BTreeMap<String, Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Target {
     fn compiler_input(&self) -> Result<&str> {
         match self.fields.get("compiler_input") {
@@ -76,6 +100,7 @@ impl Target {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Shard {
     artifact_kind: String,
@@ -88,12 +113,14 @@ struct Shard {
     archive: BTreeMap<String, Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct CompilerShard {
     key: String,
     members: Vec<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -102,6 +129,7 @@ struct Release {
     assets: Vec<Asset>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct ReleaseLookup {
     exit_code: i32,
@@ -110,6 +138,7 @@ struct ReleaseLookup {
     diagnostic: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct GitHubError {
     message: String,
@@ -117,6 +146,7 @@ struct GitHubError {
     status: Value,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct TagReference {
     #[serde(rename = "ref")]
@@ -124,6 +154,7 @@ struct TagReference {
     object: TagObject,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct TagObject {
     #[serde(rename = "type")]
@@ -131,6 +162,7 @@ struct TagObject {
     sha: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Asset {
     name: String,
@@ -139,6 +171,7 @@ struct Asset {
     upload: serde_json::Map<String, Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Upload {
     id: u64,
@@ -147,6 +180,7 @@ struct Upload {
     digest: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Upload {
     fn sha256(&self, max_size: u64) -> Result<&str> {
         let sha = self.digest.strip_prefix("sha256:");
@@ -165,6 +199,7 @@ impl Upload {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Request {
     root: PathBuf,
@@ -176,18 +211,21 @@ struct Request {
     release_lookup: ReleaseLookup,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct ManifestRow {
     report: bool,
     paths: [String; 3],
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Unpacked {
     members: u64,
     inspector_available: bool,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", tag = "inspector")]
 enum Observations {
@@ -200,12 +238,14 @@ enum Observations {
     },
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct ReportDocument {
     schema: String,
     modules: [ReportRow; 1],
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct ReportRow {
     module: String,
@@ -213,11 +253,13 @@ struct ReportRow {
     source_sha256: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct ReportSelection {
     report_modules: PathSet,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathSet {
@@ -225,6 +267,7 @@ struct PathSet {
     exclude: Vec<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Include {
@@ -233,12 +276,14 @@ struct Include {
     _optional: bool,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn bound(expected: &[&str], actual: &[&str]) -> bool {
     let expected: Vec<_> = expected.iter().map(|s| s.as_bytes()).collect();
     let actual: Vec<_> = actual.iter().map(|s| s.as_bytes()).collect();
     bind_fields(&expected, &actual)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn hex(value: &str, digits: usize) -> bool {
     value.len() == digits
         && value
@@ -246,12 +291,14 @@ fn hex(value: &str, digits: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn module_name(value: &str) -> bool {
     value.split('.').all(|part| {
         !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn regular(root: &Path, relative: &Path) -> Result<File> {
     let mut path = root.to_path_buf();
     let mut parts = relative.components().peekable();
@@ -269,6 +316,7 @@ fn regular(root: &Path, relative: &Path) -> Result<File> {
     Err("report path does not identify a regular file".into())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn read<T: DeserializeOwned>(root: &Path, path: impl AsRef<Path>) -> Result<T> {
     Ok(serde_json::from_reader(BufReader::new(regular(
         root,
@@ -276,16 +324,19 @@ fn read<T: DeserializeOwned>(root: &Path, path: impl AsRef<Path>) -> Result<T> {
     )?))?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn sha256(file: &mut File) -> io::Result<(u64, String)> {
     let mut sha = Sha256::new();
     let length = io::copy(file, &mut sha)?;
     Ok((length, format!("{:x}", sha.finalize())))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn key(value: Value) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn authenticate(file: &mut File, bytes: u64, sha: &str) -> Result<()> {
     if file.metadata()?.len() != bytes {
         return Err("report asset length differs from the publication".into());
@@ -297,6 +348,7 @@ fn authenticate(file: &mut File, bytes: u64, sha: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn validate_compiler(request: &Request) -> Result<()> {
     let compiler = &request.compiler;
     if !module_name(&request.module)
@@ -327,6 +379,7 @@ fn validate_compiler(request: &Request) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn companion_release(lookup: &ReleaseLookup) -> Result<Release> {
     let body = lookup.body.as_deref().unwrap_or_default();
     if lookup.exit_code == 0 && lookup.http_status == Some(200) {
@@ -371,6 +424,7 @@ fn companion_release(lookup: &ReleaseLookup) -> Result<Release> {
     .into())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn release_assets<'a>(
     release: &'a Release,
     reference: &TagReference,
@@ -400,6 +454,7 @@ fn release_assets<'a>(
     Ok(assets)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn paired_shard(request: &Request, report: &Index, version: &str) -> Result<Shard> {
     let compiler = &request.compiler;
     let module = &request.module;
@@ -511,6 +566,7 @@ fn paired_shard(request: &Request, report: &Index, version: &str) -> Result<Shar
     Ok(shard)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn paths(module: &str) -> [String; 3] {
     let zip = format!("lean-inspector/modules/{module}.zip");
     let hash = format!("{zip}.hash");
@@ -518,6 +574,7 @@ fn paths(module: &str) -> [String; 3] {
     [zip, hash, trace]
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn archive_paths(work: &Path, module: &str, shard: &Shard, count: u64) -> Result<[String; 3]> {
     let manifest: BTreeMap<String, ManifestRow> = read(work, "report/shard-members.json")?;
     if !bind_archive_members(shard.members.len(), manifest.len(), count) {
@@ -544,6 +601,7 @@ fn archive_paths(work: &Path, module: &str, shard: &Shard, count: u64) -> Result
         .clone())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn matches_glob(pattern: &str, source: &str) -> Result<bool> {
     if pattern.is_empty()
         || pattern != pattern.trim()
@@ -594,6 +652,7 @@ fn matches_glob(pattern: &str, source: &str) -> Result<bool> {
     Ok(ends[source.len()])
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn select_module(root: &Path, source: &str) -> Result<()> {
     let selection: ReportSelection = read(root, "lean-report-inputs.json")?;
     let includes = selection
@@ -614,17 +673,20 @@ fn select_module(root: &Path, source: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn receive<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T> {
     let mut line = String::new();
     input.read_line(&mut line)?;
     Ok(serde_json::from_str(&line)?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn send(output: &mut impl Write, record: Value) -> Result<()> {
     writeln!(output, "{record}")?;
     Ok(output.flush()?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: Request = receive(input)?;
     validate_compiler(&request)?;
@@ -759,6 +821,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     send(output, json!({"paths": owned}))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let mut output = io::stdout().lock();
     match run(&mut io::stdin().lock(), &mut output) {
@@ -774,6 +837,6 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, verus_keep_ghost))]
 #[path = "../../tests/report_admission/mod.rs"]
 mod tests;

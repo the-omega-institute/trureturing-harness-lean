@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+COMPATIBILITY_SOURCES = ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "0000000000000000000000000000000000000000"]
 
 def exercise_route(fetch):
     with tempfile.TemporaryDirectory() as temp:
@@ -25,5 +26,5 @@ def exercise_route(fetch):
         assert json.loads(run(arguments, STRATALINT_ACTIONS_CACHE_SEEDED='1').removeprefix('LEAN_CACHE_FETCH '))['status'] == 'skipped'
         assert run(arguments, LEAN_COMPILER_CACHE='bundle', GITHUB_ACTIONS='true') == 'compatibility'
         assert run(arguments + ['--target', 'D5.Another']) == 'compatibility'
-        assert run(arguments[:-1] + ['lean-modules-' + 'z' * 40]) == 'compatibility'
-        assert run(arguments[:-1] + ['lean-modules-' + '0' * 40]) == 'compatibility'
+        for source in COMPATIBILITY_SOURCES:
+            assert run(arguments[:-1] + ['lean-modules-' + source]) == 'compatibility'

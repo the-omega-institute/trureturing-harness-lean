@@ -1,3 +1,5 @@
+#![cfg(not(verus_keep_ghost))]
+
 use super::*;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};

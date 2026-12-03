@@ -15,7 +15,7 @@ import publication
 
 ROOT = Path(__file__).resolve().parents[2]
 PRODUCER = ROOT / 'tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll'
-TOOLS = ['leanInspector/inputDiscovery', 'leanInspector/reportInspector']
+TOOLS = ['leanInspector/inputDiscovery', 'leanInspector/reportInspector', 'leanInspector/reportWorkspace']
 
 
 def selected_programs():
@@ -89,7 +89,8 @@ class SparseFallback(Exception):
 def sparse_programs():
     """Resolve concrete program obligations; the installer covers library compiler modules."""
     executables = {'leanInspector/reportInspector': 'Inspector',
-                   'leanInspector/inputDiscovery': 'LeanInformationAudit.Contract.InputDiscovery'}
+                   'leanInspector/inputDiscovery': 'LeanInformationAudit.Contract.InputDiscovery',
+                   'leanInspector/reportWorkspace': 'ReportWorkspace'}
     directories = ('tools/lean-inspector-reg', 'tools/lean-inspector-interface', 'Reg')
     inherited_libraries = {'leanInspector/LeanInformationAudit'}
     for directory in directories:
@@ -124,7 +125,9 @@ def prepare_sparse_inputs(logs, plan, regenerate):
     prepare_producer()
     entry = scoped.Entry(ROOT, logs, logs)
     entry.provision()
-    programs = [name for name, module in sparse_programs().items() if module in changed]
+    reader = ROOT / '.lake/build/lean-inspector/producer/bin/reportWorkspace'
+    programs = [name for name, module in sparse_programs().items()
+                if module in changed or (module == 'ReportWorkspace' and not reader.is_file())]
     if programs:
         entry.phase('programs', ['bash', 'tools/scripts/worktree/lean-cache-run.sh', '--build', *programs])
     # The predecessor's residual frames carry the individual Lake artifacts

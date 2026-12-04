@@ -34,23 +34,26 @@ pub fn select(wanted: bool, observed: Observed, indexed: bool) -> Action {
 pub enum Entry {
     Judge,
     Frozen,
+    Prepare,
 }
 
-/// The frozen report fingerprints the host sources registered by its producer.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen)))]
-pub fn needs_frozen_inputs(selected: &Entry) -> bool {
-    matches!(selected, Entry::Frozen)
+/// Preparation and frozen refresh fingerprint the host sources registered by its producer.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected != Entry::Judge)))]
+pub fn needs_registered_inputs(selected: &Entry) -> bool {
+    matches!(selected, Entry::Frozen | Entry::Prepare)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && frozen),
-    (result == None::<Entry>) <==> (suffix_count > 1 || (suffix_count == 1 && !frozen)),
+    (result == Some(Entry::Prepare)) <==> (suffix_count == 2 && prepare_roots),
+    (result == None::<Entry>) <==> !(suffix_count == 0 || (suffix_count == 1 && frozen) || (suffix_count == 2 && prepare_roots)),
 ))]
-pub fn entry(suffix_count: usize, frozen: bool) -> Option<Entry> {
+pub fn entry(suffix_count: usize, frozen: bool, prepare_roots: bool) -> Option<Entry> {
     match suffix_count {
         0 => Some(Entry::Judge),
         1 if frozen => Some(Entry::Frozen),
+        2 if prepare_roots => Some(Entry::Prepare),
         _ => None,
     }
 }

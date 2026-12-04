@@ -7,7 +7,7 @@ using System.Security.Cryptography;
 var root = Path.GetFullPath(args[0]);
 var managed = Path.GetFullPath(args[1]);
 var component = args[2];
-var project = "tools/StrataLint." + component + "/";
+var project = "tools/" + component + "/";
 var start = new ProcessStartInfo("git") { WorkingDirectory = root, RedirectStandardOutput = true };
 foreach (var arg in new[] { "ls-files", "-z", "--", project + "*.cs" }) start.ArgumentList.Add(arg);
 using var git = Process.Start(start) ?? throw new InvalidOperationException("cannot start git");
@@ -16,8 +16,8 @@ var expected = git.StandardOutput.ReadToEnd().Split('\0', StringSplitOptions.Rem
 git.WaitForExit();
 if (git.ExitCode != 0 || expected.Count == 0) throw new InvalidDataException("missing registered project sources");
 
-var assembly = Path.Combine(managed, "StrataLint." + component + ".dll");
-var symbols = Path.Combine(managed, "StrataLint." + component + ".pdb");
+var assembly = Path.Combine(managed, component + ".dll");
+var symbols = Path.Combine(managed, component + ".pdb");
 using var binary = new PEReader(File.OpenRead(assembly));
 using var pdb = MetadataReaderProvider.FromPortablePdbStream(File.OpenRead(symbols));
 var metadata = pdb.GetMetadataReader();

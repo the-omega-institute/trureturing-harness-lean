@@ -60,7 +60,7 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
-          for component in Lean Engine; do
+          for component in StrataLint.Lean StrataLint.Engine Trureturing.Truth; do
             dotnet run --file "$project/tests/verify-lean-documents.cs" -- pinned-tools-source "$COMPILED_JUDGE_TEST_PAYLOAD/managed" "$component"
           done
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation

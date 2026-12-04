@@ -82,6 +82,7 @@ jobs:
             dotnet run --file "$project/tests/verify-lean-documents.cs" -- pinned-tools-source "$COMPILED_JUDGE_TEST_PAYLOAD/managed" "$component"
           done
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
+          python3 -I -B "$project/tests/cache_scope.py" "$COMPILED_JUDGE_TEST_PAYLOAD"
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         if: matrix.platform != 'linux-aarch64'
         with:

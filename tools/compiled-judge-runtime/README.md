@@ -45,3 +45,5 @@ CI builds Linux x86-64, Linux ARM64 and macOS ARM64 assets and uses the extracte
 COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
+
+The hosted cache step runs `trureturing-compiled-judge-runtime cache-scope HOST PLAN [--report-selection FILE]`. Its standard output is the sorted compiler module list. If requested, it also writes the report roots and members. The command reads the live host sources, the pinned Reg interface, the released Inspector planning inventory and the managed utility reader. Lean supplies imports through `--deps-json --stdin`. The report reader validates the host declaration using the registered configuration files from the released Inspector packages.

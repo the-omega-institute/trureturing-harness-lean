@@ -11,6 +11,9 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
 pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) use native::interface_reader;
+
+#[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
     use crate::policy::{select, Action, Observed};
@@ -168,6 +171,27 @@ mod native {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| ".config/mise/conf.d".into());
         Ok(root.join(config).canonicalize()?)
+    }
+
+    pub(crate) fn interface_reader(root: &Path) -> Result<Option<PathBuf>> {
+        if !root
+            .join(".config/mise/conf.d/reg-interface.toml")
+            .is_file()
+        {
+            return Ok(None);
+        }
+        if let Some(program) =
+            env::var_os("TRURETURING_INTERFACE_INVENTORY").filter(|s| !s.is_empty())
+        {
+            return Ok(Some(program.into()));
+        }
+        let name = "trureturing-interface-inventory";
+        Ok(Some(which(
+            &reg_config(root)?,
+            "reg-interface.toml",
+            "http:trureturing-interface-inventory",
+            name,
+        )?))
     }
 
     fn interface_tools(config: &Path) -> Result<Vec<(&'static str, PathBuf)>> {

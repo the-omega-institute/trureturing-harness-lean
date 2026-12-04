@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -104,6 +105,21 @@ def retain_planning_sources(source, scratch, payload):
     )
 
 
+def cache_scope_catalog(source, scratch, payload):
+    """Retain the pinned suite's own declarations for the native selector."""
+    declared = "tools/tests/StrataLint.DeclaredTemplate.Tests/FourierBridgeSourceInputs.json"
+    compiled = "tools/scripts/compiled-judge-test.sh"
+    extract(source, scratch, [declared, compiled])
+    suites = subprocess.check_output(["bash", scratch / compiled, "--print-lean-targets"], text=True)
+    script = ("import json,sys; sys.path.insert(0,sys.argv[1]); "
+              "from build_inputs import TOOLS; print(json.dumps(TOOLS))")
+    programs = subprocess.check_output(
+        [sys.executable, "-I", "-B", "-c", script, payload / "tools/lean-inspector"], text=True)
+    catalog = {"compiled_tests": suites.split(), "report_programs": json.loads(programs),
+               "source_inputs": json.loads((scratch / declared).read_bytes())}
+    (payload / "hosted-cache-scope.json").write_text(json.dumps(catalog,sort_keys=True) + "\n")
+
+
 def publish(root, payload):
     global_json = root / "global.json"
     config = json.loads(global_json.read_text())
@@ -191,6 +207,7 @@ def main():
             managed_source = stage / "source"
             extract(args.tools_git.resolve(), payload, runtime_files)
             retain_planning_sources(args.tools_git.resolve(), stage / "planning", payload)
+            cache_scope_catalog(args.tools_git.resolve(), stage / "catalog", payload)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}

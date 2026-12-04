@@ -673,6 +673,52 @@ with tarfile.open(first) as archive:
         assert_eq!(fs::read(path).unwrap(), b"edited launcher");
     }
 
+    fn verified_release_preparation() {
+        let f = Fixture::new();
+        let driver = f
+            .package
+            .join("tools/scripts/worktree/lean_cache_release.py");
+        fs::write(&driver, r#"import os,sys
+from pathlib import Path
+assert sys.argv[1:] == ['publish','--repository','.','--mode','verification','--prepare-only','--source-ref','refs/heads/integration-fixture','--source-commit','a'*40,'--indexed']
+assert Path.cwd() == Path(os.environ['FAKE_HOST']) == Path(os.environ['TRURETURING_MAINTENANCE_REPOSITORY'])
+assert os.environ['TRURETURING_MAINTENANCE_SCRIPT'] == 'lean-cache-publish'
+assert 'TRURETURING_MAINTENANCE_RUN_ID' not in os.environ and os.environ['TRURETURING_MAINTENANCE_PARENT_RUN_ID'] == 'parent'
+assert os.environ['STRATALINT_LEAN_PRODUCER_DLL'] == str(Path(os.environ['FAKE_PACKAGE'])/'managed/StrataLint.Lean.dll')
+raise SystemExit(43)
+"#).unwrap();
+        let path = env::join_paths(
+            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let call = || {
+            f.runtime()
+                .arg("prepare-verified-release")
+                .env("PATH", &path)
+                .env("GITHUB_REF", "refs/heads/integration-fixture")
+                .env("GITHUB_SHA", "a".repeat(40))
+                .env("TRURETURING_MAINTENANCE_RUN_ID", "parent")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .output()
+                .unwrap()
+        };
+        let pin = f.host.join("Meta/tools-release.json");
+        fs::write(&pin, "pinned").unwrap();
+        Fixture::assert_run(call(), 43, "");
+        assert!(!f.host.join("tools").exists());
+        fs::remove_file(pin).unwrap();
+        Fixture::assert_run(call(), 43, "");
+        assert!(f.host.join("tools/scripts/worktree/lean-git/git").is_file());
+        Fixture::assert_run(
+            f.runtime()
+                .args(["prepare-verified-release", "extra"])
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
+    }
+
     fn cache_ensure_entries() {
         let f = Fixture::new();
         for entry in ["ensure-cache", "fetch-mathlib"] {
@@ -926,6 +972,7 @@ with tarfile.open(first) as archive:
             public_build_entry,
             cache_preparation_entry,
             cache_ensure_entries,
+            verified_release_preparation,
         ] {
             test();
         }

@@ -39,6 +39,7 @@
         "The runtime activates missing unindexed files, preserves existing matching and unrelated files, and refuses owned collisions. It uses the real Reg workspace binding and runs the original driver with the shared installer lock held.",
         "Only the scoped make lean command receives the runtime marker. The original driver keeps its statuses and reads live D5 and Reg inputs.",
         "Linux x86-64, Linux ARM64 and macOS ARM64 CI package the pinned tools blobs, the native runtime and the 39 managed files, verify archive repeatability and exercise the archived executable.",
+        "The CI plan builds named modules together in Inspector Reg and runs the selected host test modules from its Lake root. Both entries preserve the scoped cache reader and return its exit status.",
         "The frozen-refresh invocation resolves the host's fixed frozen driver and runs it from the live root under the same shared install lock. It preserves the frozen driver's producer selection and exit status."
       ],
       "requires": [

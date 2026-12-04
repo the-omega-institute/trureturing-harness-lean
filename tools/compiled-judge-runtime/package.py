@@ -104,11 +104,11 @@ def publish(root, payload):
         env=dict(os.environ, MSBUILDDISABLENODEREUSE="1"),
         check=True,
     )
-    symbols = {payload / "managed" / name for name in ("StrataLint.Lean.pdb", "StrataLint.Engine.pdb")}
+    symbols = {payload / "managed" / name for name in ("StrataLint.Lean.pdb", "StrataLint.Engine.pdb", "Trureturing.Truth.pdb")}
     for debug_info in (payload / "managed").rglob("*.pdb"):
         if debug_info not in symbols:
             debug_info.unlink()
-    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.pdb", "StrataLint.Engine.pdb", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
+    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.pdb", "StrataLint.Engine.pdb", "Trureturing.Truth.pdb", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
         if not (payload / "managed" / name).is_file():
             raise ValueError(f"dotnet publish is missing {name}")
     files = [path for path in (payload / "managed").rglob("*") if path.is_file()]

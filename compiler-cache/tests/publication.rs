@@ -409,3 +409,57 @@ fn promotion_follows_both_restores_and_retirement_follows_readback() {
         assert!(success && commands.ends_with("finish\n"));
     }
 }
+
+#[test]
+fn public_preflight_preserves_source_and_package_precedence_without_tools() {
+    let root = std::env::temp_dir().join(format!("public-preflight-test-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let manifest = root.join("lake-manifest.json");
+    let reason = |reference: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&root)
+            .env("STRATALINT_CACHE_REPO", "The-Omega-Institute/TRURETURING")
+            .env("TRURETURING_MAINTENANCE_LOG_DIR", root.join("journal"))
+            .env_remove("TRURETURING_REG_CONFIG_DIR")
+            .args(["public-production-preflight", ".", reference, ""])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        let line = String::from_utf8(result.stdout).unwrap();
+        let receipt: Value =
+            serde_json::from_str(line.trim().strip_prefix("LEAN_CACHE_PUBLISH ").unwrap()).unwrap();
+        assert_eq!(receipt["status"], "failed");
+        receipt["reason"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        reason("refs/heads/dev"),
+        "explicit source parameters require verification mode"
+    );
+    assert!(!root.join("build").exists());
+    fs::create_dir(root.join("Meta")).unwrap();
+    fs::write(root.join("Meta/tools-release.json"), "{}").unwrap();
+    fs::write(&manifest, r#"{"packages":[null]}"#).unwrap();
+    assert_eq!(reason(""), "manifest packages must be an array of objects");
+    assert!(root.join("build/tools-releases/install.lock").is_file());
+    fs::write(
+        &manifest,
+        json!({"packages":[{}, {"name":"mathlib","rev":"0".repeat(40)}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(""),
+        "shared Lean cache publication requires Cache Release Publish"
+    );
+    fs::write(
+        &manifest,
+        json!({"packages":[{"name":"mathlib","rev":"A".repeat(40)}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(""),
+        "manifest requires exactly one mathlib package with a resolved 40-hex revision"
+    );
+    let records = fs::read_to_string(root.join("journal/lean-cache-publish.jsonl")).unwrap();
+    assert_eq!(records.lines().count(), 16);
+    fs::remove_dir_all(root).unwrap();
+}

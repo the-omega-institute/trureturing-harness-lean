@@ -53,7 +53,7 @@ Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an
 
 ## Public Make builds
 
-Run `trureturing-compiled-judge-runtime --host-root HOST build [TARGET ...]` in the host without the aggregate pin. The runtime prepares the shared workspace, resolves the host's planner from `Meta/lake-build-plan/mise.toml`, and runs the tools #165 launcher with the target arguments and the host as its working directory. The public launcher is installed at `tools/scripts/worktree/lean-cache-public-build.sh`. Earlier judge and frozen releases can reuse the same checkout and their original launcher.
+Run `trureturing-compiled-judge-runtime --host-root HOST build [TARGET ...]` in the host with its build workspace profile. A host may still declare the aggregate release while adopting this public entry. The runtime prepares the shared workspace, resolves the host's planner from `Meta/lake-build-plan/mise.toml` when present or from the build workspace profile, and runs the tools #165 launcher with the target arguments and the host as its working directory. The public launcher is installed at `tools/scripts/worktree/lean-cache-public-build.sh`. Earlier judge and frozen releases can reuse the same checkout and their original launcher.
 
 Named targets and empty target lists follow the original Make admission rules. A full build requires `FULL_BUILD=1`. The launcher uses the bundled managed cache reader by default and honors a nonempty `STRATALINT_LEAN_PRODUCER_DLL` override.
 

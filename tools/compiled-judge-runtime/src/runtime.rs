@@ -27,6 +27,7 @@ mod native {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
+    const PROGRAM_INPUTS: &str = include_str!("../program-inputs.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const REG_TOOLS: [(&str, &str); 2] = [
@@ -48,7 +49,7 @@ mod native {
     const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | build-programs MODULE ... | test-programs MODULE ...]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -201,9 +202,15 @@ mod native {
         } else {
             ""
         };
+        let program_inputs = if matches!(selected, Entry::BuildPrograms) {
+            PROGRAM_INPUTS
+        } else {
+            ""
+        };
         for name in RUNTIME_FILES
             .lines()
             .chain(registered_inputs.lines())
+            .chain(program_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
         {
             let relative = Path::new(name);
@@ -539,6 +546,24 @@ mod native {
                 )?,
                 "scoped report",
             ),
+            Entry::BuildPrograms | Entry::TestPrograms => {
+                let mut driver = command("/bin/bash");
+                driver
+                    .current_dir(&root)
+                    .env("FULL_BUILD", "0")
+                    .args(["tools/scripts/worktree/lean-cache-run.sh", "lake"]);
+                if matches!(entry, Entry::BuildPrograms) {
+                    driver.args(["-d", "tools/lean-inspector-reg", "build"]);
+                    for module in operands {
+                        let mut target = OsString::from("+");
+                        target.push(module);
+                        driver.arg(target);
+                    }
+                } else {
+                    driver.args(["test", "--"]).args(operands);
+                }
+                (driver, "scoped Lake programs")
+            }
             Entry::VerifyScoped => {
                 let [report, roots] = operands else {
                     return Err("missing report or roots".into());
@@ -567,8 +592,14 @@ mod native {
                 (prepare, PREPARE)
             }
         };
-        if matches!(entry, Entry::Prepare | Entry::Report | Entry::VerifyScoped)
-            && env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
+        if matches!(
+            entry,
+            Entry::Prepare
+                | Entry::Report
+                | Entry::VerifyScoped
+                | Entry::BuildPrograms
+                | Entry::TestPrograms
+        ) && env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
         {
             directories(package, Path::new("managed"), false)?;
             let producer = package.join("managed/StrataLint.Lean.dll");
@@ -596,6 +627,18 @@ mod native {
         })
     }
 
+    fn module_name(name: &OsStr) -> bool {
+        name.as_bytes().split(|&byte| byte == b'.').all(|part| {
+            let Some((&first, rest)) = part.split_first() else {
+                return false;
+            };
+            (first.is_ascii_alphabetic() || first == b'_')
+                && rest
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\''))
+        })
+    }
+
     pub fn main() -> u8 {
         let mut args = env::args_os();
         let name = args.next().unwrap_or_default();
@@ -620,11 +663,18 @@ mod native {
                     Some(b"frozen-refresh") => Some(Entry::Frozen),
                     Some(b"prepare") => Some(Entry::Prepare),
                     Some(b"report") => Some(Entry::Report),
+                    Some(b"build-programs") => Some(Entry::BuildPrograms),
+                    Some(b"test-programs") => Some(Entry::TestPrograms),
                     Some(b"verify-scoped") => Some(Entry::VerifyScoped),
                     _ => None,
                 };
-                let has_operands = suffix.get(1).is_some_and(|arg| !arg.is_empty())
-                    && suffix.get(2).is_none_or(|arg| !arg.is_empty());
+                let has_operands =
+                    if matches!(requested, Some(Entry::BuildPrograms | Entry::TestPrograms)) {
+                        suffix[1..].iter().all(|name| module_name(name))
+                    } else {
+                        suffix.get(1).is_some_and(|arg| !arg.is_empty())
+                            && suffix.get(2).is_none_or(|arg| !arg.is_empty())
+                    };
                 let Some(selected) = entry(suffix.len(), requested, has_operands) else {
                     eprintln!("{USAGE}");
                     return 2;

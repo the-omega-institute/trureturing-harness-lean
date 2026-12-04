@@ -74,7 +74,14 @@ fn checked_paths(mut paths: Vec<String>, base: &str) -> Result<Vec<String>> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn archive_paths(root: &Path, check_project: bool) -> Result<Vec<String>> {
+struct ArchivePaths {
+    dependency: Vec<String>,
+    project: Option<Vec<String>>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn archive_paths(root: &Path, mode: policy::ProjectKeys) -> Result<ArchivePaths> {
+    let (check_project, emit_project) = policy::project_outputs(mode);
     let map: Filemap = toml::from_str(&fs::read_to_string(root.join("Meta/FILEMAP.toml"))?)?;
     let entries = map
         .files
@@ -104,12 +111,18 @@ fn archive_paths(root: &Path, check_project: bool) -> Result<Vec<String>> {
     if !schema_one {
         return Err("expected cache path schema 1".into());
     }
-    let paths = checked_paths(registration.layers.dependency, DEPENDENCY)?;
-    if check_project {
-        let project = registration.layers.project.ok_or("missing project paths")?;
-        checked_paths(serde_json::from_str(project.get())?, ".lake/build")?;
-    }
-    Ok(paths)
+    let dependency = checked_paths(registration.layers.dependency, DEPENDENCY)?;
+    let project = if check_project {
+        let raw = registration.layers.project.ok_or("missing project paths")?;
+        let paths = checked_paths(serde_json::from_str(raw.get())?, ".lake/build")?;
+        emit_project.then_some(paths)
+    } else {
+        None
+    };
+    Ok(ArchivePaths {
+        dependency,
+        project,
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -229,7 +242,7 @@ impl Snapshot {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn keys(root: &Path, check_project: bool) -> Result<()> {
+fn keys(root: &Path, mode: policy::ProjectKeys) -> Result<()> {
     let snapshot = Snapshot::read(root)?;
     let prefix = snapshot.prefix("dependency-v4");
     let key = snapshot.key(&prefix);
@@ -238,8 +251,8 @@ fn keys(root: &Path, check_project: bool) -> Result<()> {
         system,
         arch,
         ..
-    } = snapshot;
-    let paths = archive_paths(root, check_project)?;
+    } = &snapshot;
+    let paths = archive_paths(root, mode)?;
     let platform = format!("{system}-{arch}");
     let elan_prefix = format!("elan-pinned-{platform}");
     let elan = Command::new("chrono-cache")
@@ -265,20 +278,35 @@ fn keys(root: &Path, check_project: bool) -> Result<()> {
     {
         return Err("invalid file-key digest".into());
     }
-    let fields = format!("mathlib_revision={rev}\nos={system}\narch={arch}\npartition={rev}/{platform}\nsave_allowed={}\nrelease_prefix=lean-cache-v2-{rev}-{platform}-\nelan_key={elan}\ndependency_restore_prefix={prefix}\ndependency_key={key}\ndependency_path={DEPENDENCY}\n", save_allowed());
-    let joined = paths.join("\n");
-    let delimiter = format!("STRATALINT_{:x}", Sha256::digest(joined.as_bytes()));
-    if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|p| !p.is_empty()) {
-        let mut out = OpenOptions::new().append(true).create(true).open(path)?;
-        out.write_all(
-            format!("{fields}dependency_archive_path<<{delimiter}\n{joined}\n{delimiter}\n")
-                .as_bytes(),
-        )?;
+    let mut fields = format!("mathlib_revision={rev}\nos={system}\narch={arch}\npartition={rev}/{platform}\nsave_allowed={}\nrelease_prefix=lean-cache-v2-{rev}-{platform}-\nelan_key={elan}\ndependency_restore_prefix={prefix}\ndependency_key={key}\ndependency_path={DEPENDENCY}\n", save_allowed());
+    if paths.project.is_some() {
+        let project_prefix = snapshot.prefix("project-push");
+        let project_key = snapshot.key(&project_prefix);
+        fields.push_str(&format!("project_restore_prefix={project_prefix}\nproject_key={project_key}\nproject_path=.lake/build\n"));
     }
-    print!(
-        "{fields}dependency_archive_path={}\n",
-        serde_json::to_string(&paths)?
-    );
+    let mut actions = fields.clone();
+    let mut stdout = fields;
+    for (layer, paths) in std::iter::once(("dependency", paths.dependency))
+        .chain(paths.project.map(|project| ("project", project)))
+    {
+        let joined = paths.join("\n");
+        let delimiter = format!("STRATALINT_{:x}", Sha256::digest(joined.as_bytes()));
+        actions.push_str(&format!(
+            "{layer}_archive_path<<{delimiter}\n{joined}\n{delimiter}\n"
+        ));
+        stdout.push_str(&format!(
+            "{layer}_archive_path={}\n",
+            serde_json::to_string(&paths)?
+        ));
+    }
+    if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|p| !p.is_empty()) {
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?
+            .write_all(actions.as_bytes())?;
+    }
+    print!("{stdout}");
     Ok(())
 }
 
@@ -287,15 +315,16 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let res = match args.as_slice() {
         [command, flag, root, options @ ..] if command == "keys" && flag == "--repository" => {
-            let check_project = match options {
-                [] => false,
-                [option] if option == "--check-project-paths" => true,
+            let mode = match options {
+                [] => policy::ProjectKeys::Omit,
+                [option] if option == "--check-project-paths" => policy::ProjectKeys::CheckPaths,
+                [option] if option == "--with-project" => policy::ProjectKeys::Emit,
                 _ => {
-                    eprintln!("usage: trureturing-dependency-cache keys --repository DIR [--check-project-paths]");
+                    eprintln!("usage: trureturing-dependency-cache keys --repository DIR [--check-project-paths|--with-project]");
                     return ExitCode::from(2);
                 }
             };
-            keys(Path::new(root), check_project).map(|()| ExitCode::SUCCESS)
+            keys(Path::new(root), mode).map(|()| ExitCode::SUCCESS)
         }
         [command, flag, root, key_flag, key, outcome_flag, outcome, project @ ..]
             if command == "restore" && flag == "--repository" && key_flag == "--dependency-key"
@@ -305,7 +334,7 @@ fn main() -> ExitCode {
         [command, flag, root] if command == "release-handoff" && flag == "--repository" => {
             restore::release_handoff(Path::new(root))
         }
-        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR [--check-project-paths], or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
+        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR [--check-project-paths|--with-project], or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
     };
     match res {
         Ok(code) => code,

@@ -44,6 +44,7 @@ mod controls {
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
+    const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const SPACES: [&str; 3] = [
@@ -102,7 +103,7 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES.lines() {
+            for name in FILES.lines().chain(FROZEN_INPUTS.lines()) {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -339,6 +340,13 @@ mod controls {
                 env_assert("STRATALINT_LEAN_PRODUCER_DLL", "old");
                 env_assert("STRATALINT_NATIVE_DOTNET_CLI", "old");
                 assert!(host().join(PROBE).is_file());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                for input in FROZEN_INPUTS.lines() {
+                    assert_eq!(
+                        fs::read(host().join(input)).unwrap(),
+                        fs::read(package.join(input)).unwrap()
+                    );
+                }
                 for workspace in SPACES {
                     assert!(host()
                         .join(workspace)
@@ -537,9 +545,29 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(call(), 1, "mise.toml");
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "frozen pin").unwrap();
+        Fixture::assert_run(f.invoke(), 0, "");
+        assert!(FROZEN_INPUTS
+            .lines()
+            .all(|input| !f.host.join(input).exists()));
+
+        let project = "tools/StrataLint.Engine/StrataLint.Engine.csproj";
+        let project_path = f.host.join(project);
+        fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+        fs::write(&project_path, "unrelated project edit").unwrap();
+        Fixture::assert_run(call(), 1, "runtime file collision");
+        assert_eq!(fs::read(&project_path).unwrap(), b"unrelated project edit");
+        assert!(!f
+            .host
+            .join("tools/StrataLint.Engine/packages.lock.json")
+            .exists());
+
+        fs::copy(f.package.join(project), &project_path).unwrap();
+        let inode = fs::metadata(&project_path).unwrap().ino();
         for _ in 0..2 {
             Fixture::assert_run(call(), 17, "");
+            assert_eq!(fs::metadata(&project_path).unwrap().ino(), inode);
         }
+        Fixture::assert_run(f.invoke(), 0, "");
         let path = f.host.join(PROBE);
         fs::write(&path, "edited launcher").unwrap();
         Fixture::assert_run(call(), 1, "runtime file collision");

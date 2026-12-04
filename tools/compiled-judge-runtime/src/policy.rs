@@ -36,6 +36,12 @@ pub enum Entry {
     Frozen,
 }
 
+/// The frozen report fingerprints the host sources registered by its producer.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen)))]
+pub fn needs_frozen_inputs(selected: &Entry) -> bool {
+    matches!(selected, Entry::Frozen)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && frozen),

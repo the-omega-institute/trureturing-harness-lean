@@ -111,6 +111,25 @@ class DependencyKeys(unittest.TestCase):
                 self.manifest.write_text(json.dumps(document))
                 self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
 
+    def test_explicit_project_outputs_use_the_run_and_sorted_paths(self):
+        project = [".lake/build/reg", ".lake/build/ir"]
+        self.manifest.write_text(json.dumps({"schema_version": 1, "layers": {
+            "dependency": self.paths, "project": project}}))
+        code, stdout, actions = self.invoke("--with-project")
+        self.assertEqual(code, 0)
+        dependency_prefix = next(line.split("=", 1)[1] for line in stdout.splitlines()
+                                 if line.startswith("dependency_restore_prefix="))
+        prefix = dependency_prefix.replace("lean-dependency-v4-", "lean-project-push-", 1)
+        self.assertIn("project_key=" + prefix + "123-02\n", actions)
+        self.assertIn("project_restore_prefix=" + prefix + "\n", actions)
+        self.assertIn("project_archive_path=" + json.dumps(sorted(project), separators=(",", ":")) + "\n", stdout)
+        paths = "\n".join(sorted(project))
+        delimiter = "STRATALINT_" + hashlib.sha256(paths.encode()).hexdigest()
+        self.assertIn("project_archive_path<<" + delimiter + "\n" + paths + "\n" + delimiter + "\n", actions)
+        self.assertNotIn("project_archive_path", self.invoke("--check-project-paths")[2])
+        self.register(self.paths)
+        self.assertEqual(self.invoke("--with-project"), (2, "", "previous=1\n"))
+
     def test_schema_one_uses_the_selected_reader_contract(self):
         expected = self.invoke()
         for value, legacy, dependency in [("1", True, True), ("1.0", True, False),

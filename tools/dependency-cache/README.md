@@ -15,3 +15,9 @@ Verus checks the production restore decision against the observed action outcome
 The Lean analysis workflow also passes `--project-key KEY --project-outcome OUTCOME` after the dependency arguments. The project receipt reports the snapshot key requested for this run and the key actually matched. A successful project restore removes retired report files directly inside the two report directories and retains the other build products. The command appends `STRATALINT_ACTIONS_CACHE_SEEDED=1` to `GITHUB_ENV` on a project hit and `0` on a miss. An already adopted preparation returns before either layer is changed or the flag is written.
 
 The publication verifier invokes `release-handoff --repository DIR` with the handoff mode (`HANDOFF`), shard availability (`AVAILABLE`), shard completion (`COMPLETE`), resumed shard count (`RESUMED`) and both layers' matched keys and outcomes. The command checks the mode against the shard observations and partial-build sentinel. When both counts are zero it restores both Actions layers. With shards or resumed progress it restores only dependencies. A complete shard seed appends the final seed flag. An inconsistent handoff exits 1 before restore. An unknown non-resumed mode exits 2.
+
+The Lean analysis fixture's three Actions restores consume the Elan key and the
+archive path lists, per-run keys and restore prefixes for both cache layers.
+Use `keys --repository DIR --with-project` for those fields. Both registrations
+must pass before the command appends anything to Actions output. The project
+snapshot key uses the same partition, run and attempt as the dependency key.

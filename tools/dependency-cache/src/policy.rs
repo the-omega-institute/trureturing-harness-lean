@@ -33,3 +33,23 @@ pub fn archive_path_byte(byte: u8) -> bool {
 pub fn archive_root_boundary(suffix: &[u8]) -> bool {
     suffix.is_empty() || suffix[0] == 47
 }
+
+#[derive(Clone, Copy)]
+pub enum ProjectKeys {
+    Omit,
+    CheckPaths,
+    Emit,
+}
+
+// The output mode always validates the registered project layer before emitting it.
+#[cfg_attr(verus_keep_ghost, verus_spec(flags => ensures
+    flags.0 == !matches!(mode, ProjectKeys::Omit),
+    flags.1 == matches!(mode, ProjectKeys::Emit),
+    flags.1 ==> flags.0))]
+pub fn project_outputs(mode: ProjectKeys) -> (bool, bool) {
+    match mode {
+        ProjectKeys::Omit => (false, false),
+        ProjectKeys::CheckPaths => (true, false),
+        ProjectKeys::Emit => (true, true),
+    }
+}

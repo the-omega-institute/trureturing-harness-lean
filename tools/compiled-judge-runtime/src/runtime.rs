@@ -52,7 +52,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | prepare-verified-release]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -205,7 +205,8 @@ mod native {
         } else {
             ""
         };
-        let archive_inputs = if matches!(entry, Entry::EnsureCache) {
+        let archive_inputs = if matches!(entry, Entry::EnsureCache | Entry::PrepareVerifiedRelease)
+        {
             ARCHIVE_INPUTS
         } else {
             ""
@@ -438,11 +439,54 @@ mod native {
         Ok(())
     }
 
+    // The original reader owns the install and cache locks, verifies the protected
+    // run against GitHub, then invokes its sibling --build-release driver.
+    fn verified_release(root: &Path, package: &Path) -> Result<Command> {
+        let script = package.join("tools/scripts/worktree/lean_cache_release.py");
+        require_file(&script)?;
+        let mut driver = command("python3");
+        driver
+            .current_dir(root)
+            .args(["-B"])
+            .arg(script)
+            .args([
+                "publish",
+                "--repository",
+                ".",
+                "--mode",
+                "verification",
+                "--prepare-only",
+                "--source-ref",
+            ])
+            .arg(env::var_os("GITHUB_REF").unwrap_or_default())
+            .arg("--source-commit")
+            .arg(env::var_os("GITHUB_SHA").unwrap_or_default())
+            .arg("--indexed")
+            .env("TRURETURING_MAINTENANCE_REPOSITORY", root)
+            .env("TRURETURING_MAINTENANCE_SCRIPT", "lean-cache-publish")
+            .env_remove("TRURETURING_MAINTENANCE_RUN_ID");
+        if let Some(parent) =
+            env::var_os("TRURETURING_MAINTENANCE_RUN_ID").filter(|id| !id.is_empty())
+        {
+            driver.env("TRURETURING_MAINTENANCE_PARENT_RUN_ID", parent);
+        }
+        cache_reader(&mut driver, package)?;
+        Ok(driver)
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
+        // The canonical verification job has already prepared an aggregate workspace.
+        // Its physical host inputs stay under the original reader's install guard.
+        if matches!(entry, Entry::PrepareVerifiedRelease)
+            && root.join("Meta/tools-release.json").is_file()
+        {
+            let error = verified_release(&root, package)?.exec();
+            return Ok(exec_error("python3", error));
+        }
+        check_host(&root)?;
         let config = reg_config(&root)?;
         let interfaces = interface_tools(&config)?;
         let pin = "reg-workspace.toml";
@@ -522,6 +566,7 @@ mod native {
                 cache_reader(&mut cache, package)?;
                 (cache, "/bin/bash")
             }
+            Entry::PrepareVerifiedRelease => (verified_release(&root, package)?, "python3"),
             Entry::PrepareCache => {
                 let mut prepare = command("python3");
                 let inputs = if targets.is_empty() {
@@ -594,6 +639,7 @@ mod native {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
                     Some("frozen-refresh") => Entry::Frozen,
+                    Some("prepare-verified-release") => Entry::PrepareVerifiedRelease,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,
                     Some("prepare-cache") => Entry::PrepareCache,

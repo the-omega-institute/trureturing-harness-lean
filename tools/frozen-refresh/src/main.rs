@@ -220,7 +220,7 @@ mod refresh {
         Ok(std::process::ExitCode::SUCCESS)
     }
 
-    pub fn run() -> io::Result<()> {
+    pub fn run(packaged: bool) -> io::Result<()> {
         let mut paths = Vec::new();
         let state = Path::new(STATE);
         match state.symlink_metadata() {
@@ -234,7 +234,7 @@ mod refresh {
             Err(error) => return Err(error),
         }
         paths.sort();
-        if !paths.is_empty() {
+        if crate::policy::needs_host_build(paths.len(), packaged) {
             execute(Command::new("dotnet").args([
                 "build",
                 "tools/StrataLint.Cli/StrataLint.Cli.csproj",
@@ -242,8 +242,20 @@ mod refresh {
                 "Release",
                 "--nologo",
             ]))?;
+        }
+        if !paths.is_empty() {
+            let (ledger, default_producer) = if packaged {
+                let managed = env::current_exe()?.with_file_name("managed");
+                let ledger = fs::canonicalize(managed.join("StrataLint.dll"))?;
+                (ledger, managed.join("StrataLint.Lean.dll"))
+            } else {
+                (
+                    std::path::PathBuf::from(CLI),
+                    env::current_dir()?.join(PRODUCER),
+                )
+            };
             let producer = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
-                .unwrap_or(env::current_dir()?.join(PRODUCER).into_os_string());
+                .unwrap_or_else(|| default_producer.into_os_string());
             let temporary = tempfile::Builder::new()
                 .prefix("frozen-refresh-")
                 .tempdir()?;
@@ -270,8 +282,8 @@ mod refresh {
                 produce_report(&targets, &report, &producer)?;
                 let mut align = Command::new("dotnet");
                 align
+                    .arg(&ledger)
                     .args([
-                        CLI,
                         "ledger-align",
                         "--refresh-annotations",
                         "--candidate-lean-report",
@@ -302,14 +314,15 @@ fn main() -> std::process::ExitCode {
             });
         }
     }
-    if !args.is_empty()
+    let packaged = args.len() == 1 && args[0] == "--packaged-runtime";
+    if (!args.is_empty() && !packaged)
         || !std::path::Path::new("lakefile.toml").is_file()
         || !std::path::Path::new("lean-toolchain").is_file()
     {
-        eprintln!("usage: trureturing-frozen-refresh [measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
+        eprintln!("usage: trureturing-frozen-refresh [--packaged-runtime | measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
         return std::process::ExitCode::from(2);
     }
-    match refresh::run() {
+    match refresh::run(packaged) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

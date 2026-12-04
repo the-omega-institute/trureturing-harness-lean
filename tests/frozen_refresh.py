@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -178,6 +179,41 @@ if step == "align":
             self.assertFalse(Path(report).parent.exists())
         self.assertEqual(list(calls), [])
         self.assertEqual(result.stdout.splitlines(), [*expected_output, f"FROZEN_REFRESH_OK selectors={count}"])
+
+    @unittest.skipIf(PROGRAM.suffix == ".sh", "requires the packaged Rust entry")
+    def test_packaged_ledger_runs_without_building_a_host_project(self):
+        dist = self.root / "installed"
+        managed = dist / "managed"
+        managed.mkdir(parents=True)
+        exe = dist / "trureturing-frozen-refresh"
+        shutil.copy2(PROGRAM, exe)
+
+        def run():
+            return subprocess.run([exe, "--packaged-runtime"], cwd=self.root, env=self.env,
+                                  capture_output=True, text=True)
+
+        self.assertEqual(run().stdout, "FROZEN_REFRESH_OK selectors=0\n")
+        self.select("D5/Selected")
+        self.assertEqual(run().returncode, 1)
+        self.assertFalse(self.trace.exists())
+        ledger = managed / "StrataLint.dll"
+        ledger.touch()
+        producer = managed / "StrataLint.Lean.dll"
+        producer.touch()
+        for selected_producer in (producer, self.root / "explicit producer.dll"):
+            if selected_producer != producer:
+                self.env["STRATALINT_LEAN_PRODUCER_DLL"] = str(selected_producer)
+                self.trace.unlink()
+            result = run()
+            self.assertEqual(result.returncode, 0, result)
+            calls = self.calls()
+            self.assertEqual([call[0] for call in calls], ["prepare", "report", "align"])
+            observed = [Path(call[2]).resolve() for call in calls]
+            self.assertEqual(observed, [selected_producer.resolve()] * len(calls), calls)
+            if selected_producer != producer:
+                self.assertEqual(calls[0][2], str(selected_producer))
+            self.assertEqual(calls[-1][1][0], str(ledger.resolve()))
+            self.assertEqual(calls[-1][1][-2:], ["--selector", "D5/Selected.lean"])
 
     def test_shared_slot_wraps_only_the_default_native_report(self):
         path = self.select("D5/A")

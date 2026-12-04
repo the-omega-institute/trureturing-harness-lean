@@ -55,3 +55,10 @@ pub fn requires_host_report(manifest: &[u8], configured_driver: bool) -> bool {
 pub fn accepts_measurement(portable: bool, has_boolean: bool) -> bool {
     !portable || has_boolean
 }
+
+/// A nonempty refresh builds the host project only when using the host ledger.
+#[cfg_attr(verus_keep_ghost, verus_spec(build => ensures
+    build == (records > 0 && !packaged)))]
+pub fn needs_host_build(records: usize, packaged: bool) -> bool {
+    records > 0 && !packaged
+}

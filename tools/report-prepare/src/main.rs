@@ -4,13 +4,16 @@ mod policy;
 
 #[cfg(not(verus_keep_ghost))]
 mod prepare {
-    use crate::policy::{needs_producer_build, process_code};
+    use crate::policy::{
+        full_build_enabled, needs_producer_build, process_code, program_character,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io::{self, BufRead, BufReader, Seek, Write};
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitStatus};
+    use std::process::{Command, ExitStatus, Stdio};
 
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
@@ -38,7 +41,113 @@ mod prepare {
         Ok(())
     }
 
-    pub fn run(root: &Path, targets: &OsStr) -> io::Result<i32> {
+    const DEFAULT_PROGRAMS: &[&str] = &[
+        "leanInspector/LeanInformationAudit",
+        "leanInspector/reportInspector",
+        "leanInspectorInterface/LeanInformationAuditInterface",
+        "reg/Reg",
+    ];
+    const REQUIRED_PROGRAMS: &[&str] = &[
+        "leanInspector/inputDiscovery",
+        "leanInspector/reportInspector",
+        "leanInspector/reportWorkspace",
+    ];
+
+    fn selected_programs() -> io::Result<BTreeSet<String>> {
+        if !full_build_enabled(
+            std::env::var_os("FULL_BUILD")
+                .unwrap_or_default()
+                .as_encoded_bytes(),
+        ) {
+            return Err(io::Error::other(
+                "full report preparation requires FULL_BUILD=1 or explicit LEAN_TARGETS",
+            ));
+        }
+        let programs: Vec<String> = match std::env::var_os("STRATALINT_LEAN_BUILD_TARGETS") {
+            Some(value) => serde_json::from_slice(value.as_encoded_bytes())
+                .map_err(|_| io::Error::other("invalid preparation targets"))?,
+            None => DEFAULT_PROGRAMS
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+        };
+        for name in &programs {
+            let mut parts = name.split('/');
+            if !parts.clone().all(|word| {
+                !word.is_empty()
+                    && word
+                        .bytes()
+                        .enumerate()
+                        .all(|(index, byte)| program_character(byte, index == 0))
+            }) || parts.nth(2).is_some()
+            {
+                return Err(io::Error::other("invalid preparation targets"));
+            }
+        }
+        Ok(programs
+            .into_iter()
+            .chain(REQUIRED_PROGRAMS.iter().map(|name| name.to_string()))
+            .collect())
+    }
+
+    // The registered reader owns host path, Git index and declaration expansion.
+    // Request only the module inventory used by full preparation.
+    const READ_MODULES: &str = r#"import json, runpy, sys
+from pathlib import Path
+try:
+    reader = runpy.run_path('tools/scripts/report/lean-report-selection.py')
+    print(json.dumps(reader['Selection'](Path.cwd()).modules()))
+except (OSError, ValueError) as error:
+    print('lean-report build: ' + str(error), file=sys.stderr)
+    sys.exit(2)
+"#;
+
+    fn full_manifest(root: &Path, producer: &Path, file: &File) -> io::Result<i32> {
+        let inventory = Command::new("python3")
+            .args(["-I", "-B", "-c", READ_MODULES])
+            .current_dir(root)
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !inventory.status.success() {
+            return Ok(code(inventory.status));
+        }
+        let modules: BTreeMap<String, String> = serde_json::from_slice(&inventory.stdout)?;
+        let utilities = Command::new("dotnet")
+            .arg(producer)
+            .arg("lean-utility-input")
+            .current_dir(root)
+            .env("STRATALINT_LEAN_PRODUCER_DLL", producer)
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !utilities.status.success() {
+            return Ok(code(utilities.status));
+        }
+        let paths: BTreeSet<_> = modules.values().map(String::as_str).collect();
+        let claims: Vec<serde_json::Value> = serde_json::from_slice(&utilities.stdout)?;
+        let mut selected: BTreeSet<_> = modules.keys().map(String::as_str).collect();
+        for item in &claims {
+            let path = item["modulePath"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("invalid utility modulePath"))?;
+            if paths.contains(path) {
+                selected.insert(
+                    item["claimModule"]
+                        .as_str()
+                        .ok_or_else(|| io::Error::other("invalid utility claimModule"))?,
+                );
+            }
+        }
+        selected.insert("LeanInformationAudit.TemplateEnrollment");
+        serde_json::to_writer(file, &selected)?;
+        Ok(0)
+    }
+
+    pub fn run(root: &Path, targets: Option<&OsStr>) -> io::Result<i32> {
+        let programs = if targets.is_none() {
+            Some(selected_programs()?)
+        } else {
+            None
+        };
         let configured = std::env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap_or_default();
         let producer = if needs_producer_build(configured.as_encoded_bytes()) {
             let status = Command::new("dotnet")
@@ -63,17 +172,36 @@ mod prepare {
         // Keep arbitrarily large stdout and stderr off the heap on the success path.
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
-        let status = Command::new("bash")
-            .current_dir(root)
-            .args([
-                "tools/scripts/worktree/lean-cache-run.sh",
-                "--build-report-scope",
-            ])
-            .arg(targets)
-            .env("STRATALINT_LEAN_PRODUCER_DLL", producer)
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .status()?;
+        let cache = || {
+            let mut cmd = Command::new("bash");
+            cmd.current_dir(root)
+                .arg("tools/scripts/worktree/lean-cache-run.sh")
+                .env("STRATALINT_LEAN_PRODUCER_DLL", &producer)
+                .stdout(stdout.try_clone()?)
+                .stderr(stderr.try_clone()?);
+            Ok::<_, io::Error>(cmd)
+        };
+        let status = if let Some(roots) = targets {
+            cache()?.arg("--build-report-scope").arg(roots).status()?
+        } else {
+            let manifest = tempfile::NamedTempFile::new()?;
+            let result = full_manifest(root, &producer, manifest.as_file())?;
+            if result != 0 {
+                return Ok(result);
+            }
+            let status = cache()?
+                .arg("--build-report-programs")
+                .args(programs.unwrap())
+                .status()?;
+            if status.success() {
+                cache()?
+                    .arg("--build-report-modules")
+                    .arg(manifest.path())
+                    .status()?
+            } else {
+                status
+            }
+        };
         if !status.success() {
             show_log(&mut stdout)?;
             show_log(&mut stderr)?;
@@ -84,16 +212,16 @@ mod prepare {
 
 #[cfg(not(verus_keep_ghost))]
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let (Some(flag), Some(roots), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: trureturing-report-prepare --targets ROOTS");
-        std::process::exit(64);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let roots = match args.as_slice() {
+        [flag, roots] if flag == "--targets" && !roots.is_empty() => Some(roots.as_os_str()),
+        [flag] if flag == "--full" => None,
+        _ => {
+            eprintln!("usage: trureturing-report-prepare --targets ROOTS | --full");
+            std::process::exit(64);
+        }
     };
-    if flag != "--targets" || roots.is_empty() {
-        eprintln!("usage: trureturing-report-prepare --targets ROOTS");
-        std::process::exit(64);
-    }
-    let result = std::env::current_dir().and_then(|root| prepare::run(&root, &roots));
+    let result = std::env::current_dir().and_then(|root| prepare::run(&root, roots));
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {

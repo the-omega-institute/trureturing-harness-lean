@@ -314,15 +314,14 @@ fn main() -> std::process::ExitCode {
             });
         }
     }
-    let packaged = args.len() == 1 && args[0] == "--packaged-runtime";
-    if (!args.is_empty() && !packaged)
+    if !args.is_empty()
         || !std::path::Path::new("lakefile.toml").is_file()
         || !std::path::Path::new("lean-toolchain").is_file()
     {
-        eprintln!("usage: trureturing-frozen-refresh [--packaged-runtime | measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
+        eprintln!("usage: trureturing-frozen-refresh [measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
         return std::process::ExitCode::from(2);
     }
-    match refresh::run(packaged) {
+    match refresh::run(cfg!(feature = "packaged-runtime")) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

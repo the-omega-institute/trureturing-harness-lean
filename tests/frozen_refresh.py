@@ -11,6 +11,7 @@ import unittest
 
 
 PROGRAM = Path(sys.argv.pop(1)).resolve()
+PACKAGED = Path(os.environ["FROZEN_TEST_PACKAGED"]).resolve() if "FROZEN_TEST_PACKAGED" in os.environ else None
 VALID_SEGMENTS = "A Z9 A_b AZa09 D5 X_Frontier"
 INVALID_SEGMENTS = "a 0A _A A.z A-b Aé"
 CLI = "tools/StrataLint.Cli/bin/Release/net10.0/StrataLint.dll"
@@ -180,16 +181,16 @@ if step == "align":
         self.assertEqual(list(calls), [])
         self.assertEqual(result.stdout.splitlines(), [*expected_output, f"FROZEN_REFRESH_OK selectors={count}"])
 
-    @unittest.skipIf(PROGRAM.suffix == ".sh", "requires the packaged Rust entry")
+    @unittest.skipIf(PACKAGED is None, "requires a packaged driver")
     def test_packaged_ledger_runs_without_building_a_host_project(self):
         dist = self.root / "installed"
         managed = dist / "managed"
         managed.mkdir(parents=True)
         exe = dist / "trureturing-frozen-refresh"
-        shutil.copy2(PROGRAM, exe)
+        shutil.copy2(PACKAGED, exe)
 
         def run():
-            return subprocess.run([exe, "--packaged-runtime"], cwd=self.root, env=self.env,
+            return subprocess.run([exe], cwd=self.root, env=self.env,
                                   capture_output=True, text=True)
 
         self.assertEqual(run().stdout, "FROZEN_REFRESH_OK selectors=0\n")

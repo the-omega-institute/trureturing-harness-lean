@@ -10,6 +10,9 @@
 #[path = "../publication_policy.rs"]
 mod publication_policy;
 
+#[path = "../public_preflight.rs"]
+mod public_preflight;
+
 #[path = "../write_snapshot.rs"]
 mod write_snapshot;
 
@@ -657,6 +660,18 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "public-production-preflight")
+    {
+        return public_preflight::runtime::run(&args[1..], false);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--public-preflight-policy")
+    {
+        return public_preflight::runtime::run(&args[1..], true);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "publish-verified-indexed")

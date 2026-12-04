@@ -451,3 +451,42 @@ pub fn retire_verification(
 ) -> bool {
     equal_bytes(expected, actual) && !draft && confirmed && physical && !previous.is_empty()
 }
+
+pub enum PublicPreflight {
+    WrongDestination,
+    ExplicitSource,
+    ReadManifest,
+    MalformedPackages,
+    InvalidMathlib,
+    SharedPublication,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result is WrongDestination) == !shared,
+    (result is ExplicitSource) == (shared && explicit),
+    (result is ReadManifest) == (shared && !explicit && !read),
+    (result is MalformedPackages) == (shared && !explicit && read && !packages),
+    (result is InvalidMathlib) == (shared && !explicit && read && packages && !revision),
+    (result is SharedPublication) == (shared && !explicit && read && packages && revision),
+))]
+pub fn public_preflight(
+    shared: bool,
+    explicit: bool,
+    read: bool,
+    packages: bool,
+    revision: bool,
+) -> PublicPreflight {
+    if !shared {
+        PublicPreflight::WrongDestination
+    } else if explicit {
+        PublicPreflight::ExplicitSource
+    } else if !read {
+        PublicPreflight::ReadManifest
+    } else if !packages {
+        PublicPreflight::MalformedPackages
+    } else if !revision {
+        PublicPreflight::InvalidMathlib
+    } else {
+        PublicPreflight::SharedPublication
+    }
+}

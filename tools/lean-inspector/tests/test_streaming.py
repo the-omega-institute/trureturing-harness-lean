@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import weakref
 import zipfile
 import zlib
@@ -19,6 +19,8 @@ import materials
 import publication
 import scoped
 import native
+import program_inputs
+import report_trace
 
 
 def manifest_fixture(root):
@@ -34,6 +36,45 @@ def manifest_fixture(root):
 
 def evidence_fixture():
     return dict(schema_version=1, inventory=[], registered=[], records=[])
+
+
+class NativeTraceCaptionTest(unittest.TestCase):
+    def test_reg_package_build_dir_in_object_and_link_traces(self):
+        name = 'LeanInformationAuditInterface.Contract.Core'
+        root = Path('/checkout')
+        c_file = root / '.lake/packages/leanInspectorInterface/reg-interface/../../../build' / 'reg-interface/Core.c'
+        obj = str(c_file) + '.o.export'
+        lean = ['Lean', '407ce514b71d5a10']
+        platform = ['platform', '77c16133d139df5a']
+        args = ['traceArgs', 'c1efb66122fb2b9a']
+        c_hash, obj_hash = '2fa63f62fb62461c', '018cdd8f9426069f'
+        config = {'objects': [[name, c_file, obj, *args]], 'root': 'Inspector',
+                  'tail': [lean, platform], 'exe': args, 'link': args}
+        object_inputs = [[name + ':c', [[str(c_file), c_hash], lean]], lean, args, platform]
+        link_inputs = [['Inspector:linkInfo', [['Module.moreLinkObjs', [[obj, obj_hash]]],
+                       ['Module.moreLinkLibs', report_trace.NIL], args]], args, lean, platform]
+        obj_trace = dict(depHash=report_trace.input_hash(object_inputs), inputs=object_inputs,
+                         outputs=obj_hash + '.o', synthetic=False)
+        link_trace = dict(depHash=report_trace.input_hash(link_inputs), inputs=link_inputs, synthetic=False)
+        verifier = program_inputs.ProgramInputs(root)
+        traces = Mock()
+        traces.workspace.olean_for.return_value = 'Core.olean'
+        module_trace = {'outputs': {'c': c_hash + '.c'}}
+
+        def check(native, link):
+            with patch.object(verifier, 'metadata', side_effect=[module_trace, native]):
+                verifier.check_link(config, link, traces)
+
+        check(obj_trace, link_trace)
+        wrong_owner = copy.deepcopy(obj_trace)
+        wrong_owner['inputs'][0][1][0][0] = str(c_file).replace('leanInspectorInterface/', 'otherPackage/')
+        with self.assertRaisesRegex(ValueError, 'stale native object trace'):
+            check(wrong_owner, link_trace)
+        wrong_link = copy.deepcopy(link_trace)
+        wrong_link['inputs'][0][1][0][1][0][0] = obj.replace('reg-interface/Core', 'interface/Core')
+        with self.assertRaisesRegex(ValueError, 'stale native link trace'):
+            check(obj_trace, wrong_link)
+
 
 
 class EvidenceFormatTests(unittest.TestCase):

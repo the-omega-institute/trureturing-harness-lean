@@ -23,6 +23,28 @@ pub fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     true
 }
 
+/// A native trace may prefix the literal Lake caption with the producing checkout.
+pub fn matches_file_caption(label: &[u8], literal: &[u8]) -> (valid: bool)
+    ensures valid == (0 < literal.len() <= label.len()
+        && (literal.len() == label.len() || label@[label.len() - literal.len() - 1] == 47)
+        && forall|j: int| 0 <= j < literal.len() ==>
+            label@[label.len() - literal.len() + j] == #[trigger] literal@[j]),
+{
+    if literal.is_empty() || literal.len() > label.len() { return false; }
+    let start = label.len() - literal.len();
+    if start > 0 && label[start - 1] != 47 { return false; }
+    let mut i = 0;
+    while i < literal.len()
+        invariant i <= literal.len(), start == label.len() - literal.len(),
+            forall|j: int| 0 <= j < i ==> label@[start + j] == #[trigger] literal@[j],
+        decreases literal.len() - i,
+    {
+        if label[start + i] != literal[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
 #[derive(Default)]
 #[allow(dead_code)]
 pub struct PreparationMember {

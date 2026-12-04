@@ -1,5 +1,6 @@
 """Check the prepared report programs independently of report ZIP compatibility."""
 from contextlib import ExitStack, contextmanager
+import json
 import os
 from pathlib import Path
 import struct
@@ -92,29 +93,59 @@ class ProgramInputs:
     def check_link(self, config, metadata, traces):
         lean, platform = config['tail'][:2]
         objects = []
+        literals = {}
+        comparisons = []
+        errors = []
+
+        def matches(inputs, expected, error):
+            def defer(label, wanted):
+                if wanted not in literals:
+                    return False
+                comparisons.append((label, literals[wanted]))
+                errors.append(error)
+                return True
+            return report_trace.matching_tree(inputs, expected, defer)
+
+        def caption(path):
+            literal = Path(path).absolute()
+            normalized = Path(os.path.abspath(literal))
+            relative = self.relative(normalized)
+            if literal != normalized and literal.is_relative_to(self.root):
+                literals[relative] = self.relative(literal)
+            return relative
+
         for name, c_file, object_file, args_label, args_hash in config['objects']:
-            c_file, object_file = Path(os.path.abspath(c_file)), Path(os.path.abspath(object_file))
+            c_caption, object_caption = caption(c_file), caption(object_file)
+            object_file = Path(os.path.abspath(object_file))
             module = self.metadata(Path(traces.workspace.olean_for(name)).with_suffix('.trace'),
                                    compiler=True)
             output = module['outputs'].get('c')
             if not isinstance(output, str) or not output.endswith('.c') or not report_trace.is_hash(output[:-2]):
                 raise ValueError(f'missing Lean C output descriptor for {name}')
             obj = self.metadata(object_file.with_name(object_file.name + '.trace'))
-            expected = [[name + ':c', [[self.relative(c_file), output[:-2]], lean]],
+            expected = [[name + ':c', [[c_caption, output[:-2]], lean]],
                         lean, [args_label, args_hash], platform]
             digest = obj['outputs']
+            error = f'stale native object trace for {name}'
             if (obj['depHash'] != report_trace.input_hash(expected)
-                    or (not obj['synthetic'] and not report_trace.matching_tree(obj['inputs'], expected))
+                    or (not obj['synthetic'] and not matches(obj['inputs'], expected, error))
                     or not isinstance(digest, str) or not digest.endswith('.o')
                     or not report_trace.is_hash(digest[:-2])):
-                raise ValueError(f'stale native object trace for {name}')
-            objects.append([self.relative(object_file), digest[:-2]])
+                raise ValueError(error)
+            objects.append([object_caption, digest[:-2]])
         expected = [[config['root'] + ':linkInfo',
                      [['Module.moreLinkObjs', objects], ['Module.moreLinkLibs', report_trace.NIL],
                       config['link']]], config['exe'], *config['tail']]
+        error = f"stale native link trace for {config['root']}"
         if (metadata['depHash'] != report_trace.input_hash(expected)
-                or (not metadata['synthetic'] and not report_trace.matching_tree(metadata['inputs'], expected))):
-            raise ValueError(f"stale native link trace for {config['root']}")
+                or (not metadata['synthetic'] and not matches(metadata['inputs'], expected, error))):
+            raise ValueError(error)
+        if comparisons:
+            binary = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
+            output = subprocess.check_output([binary, '--verify-native-captions'], input=json.dumps(comparisons), text=True)
+            rejected = json.loads(output)
+            if rejected is not None:
+                raise ValueError(errors[rejected])
 
     def relative(self, path):
         if not path.is_relative_to(self.root):

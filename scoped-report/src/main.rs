@@ -148,10 +148,20 @@ fn assemble(request: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn verify_native_captions() -> Result<(), Box<dyn Error>> {
+    let rows: Vec<(String, String)> = serde_json::from_reader(io::stdin().lock())?;
+    let rejected = rows.iter().position(|(label, literal)| {
+        !policy::matches_file_caption(label.as_bytes(), literal.as_bytes())
+    });
+    serde_json::to_writer(io::stdout().lock(), &rejected)?;
+    Ok(())
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [flag] if flag == "--preparation-targets" => preparation::print_targets(),
+        [flag] if flag == "--verify-native-captions" => verify_native_captions(),
         [flag] if flag == "--verify-identities" => verify_rows(false),
         [flag] if flag == "--verify-protected-identities" => verify_rows(true),
         [request, output] => assemble(Path::new(request), Path::new(output)),

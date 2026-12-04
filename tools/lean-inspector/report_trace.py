@@ -178,16 +178,19 @@ def module_exports(name, inputs, exports):
     return Exports(arts, {mode: trace_hash(values) for mode, values in trans.items()}), edges
 
 
-def matching_tree(actual, expected):
+def matching_tree(actual, expected, alternate_file=None):
     """File captions in genuine publisher traces may include the publishing worktree."""
     if not pairs(actual) or len(actual) != len(expected):
         return False
     for (label, value), (wanted, child) in zip(actual, expected, strict=True):
-        if label != wanted and not (('/' in wanted or wanted.endswith(('.lean', *PARTS))) and
-                                    label.replace('\\', '/').endswith('/' + wanted)):
-            return False
+        if label != wanted:
+            if '/' not in wanted and not wanted.endswith(('.lean', *PARTS)):
+                return False
+            path = label.replace('\\', '/')
+            if not path.endswith('/' + wanted) and not (alternate_file and alternate_file(path, wanted)):
+                return False
         if isinstance(child, list):
-            if not matching_tree(value, child):
+            if not matching_tree(value, child, alternate_file):
                 return False
         elif value != child:
             return False

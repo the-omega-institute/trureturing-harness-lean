@@ -221,6 +221,11 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let tool = args.last().unwrap();
         let config = match tool.as_str() {
             "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
+            "http:trureturing-lake-build-plan"
+                if env::var_os("TEST_COMBINED_BUILD_PROFILE").is_some() =>
+            {
+                host.join("Meta/lean-build-workspace")
+            }
             "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
             _ => host.join("custom mise/config"),
         };
@@ -845,6 +850,14 @@ raise SystemExit(43)
 
     fn public_build_entry() {
         let f = Fixture::new();
+        // Public builds can precede installation of a host's declared aggregate.
+        let pin = f.host.join("Meta/tools-release.json");
+        fs::write(&pin, "{}").unwrap();
+        Fixture::assert_run(
+            f.runtime().output().unwrap(),
+            1,
+            "use the aggregate host route",
+        );
         let profile = f.host.join("Meta/lake-build-plan");
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "planner pin").unwrap();
@@ -863,9 +876,22 @@ raise SystemExit(43)
         };
         let args = ["Reg.Example", "argument with space"];
         Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        let combined = f.host.join("Meta/lean-build-workspace");
+        fs::rename(&profile, &combined).unwrap();
+        Fixture::assert_run(
+            build()
+                .env("TEST_COMBINED_BUILD_PROFILE", "1")
+                .args(args)
+                .output()
+                .unwrap(),
+            73,
+            "",
+        );
+        fs::rename(&combined, &profile).unwrap();
         let launcher = f.host.join(BUILD);
         let original = fs::metadata(&launcher).unwrap().ino();
         let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();
+        fs::remove_file(&pin).unwrap();
         Fixture::assert_run(f.invoke(), 0, "");
         let dll = f.host.join("override.dll");
         fs::write(&dll, "custom").unwrap();
@@ -904,6 +930,12 @@ raise SystemExit(43)
             "runtime file collision",
         );
         assert_eq!(fs::read(&launcher).unwrap(), b"different contents");
+        symlink("absent-pin", &pin).unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "use the aggregate host route",
+        );
     }
 
     fn exits_and_shared_snapshot() {

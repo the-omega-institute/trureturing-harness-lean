@@ -96,9 +96,10 @@ mod native {
         Ok(true)
     }
 
-    fn check_host(root: &Path) -> Result<()> {
+    fn check_host(root: &Path, entry: &Entry) -> Result<()> {
         if directories(root, Path::new("Meta"), false)?
-            && kind(&root.join("Meta/tools-release.json"))?.is_some()
+            && kind(&root.join("Meta/tools-release.json"))?
+                .is_some_and(|pin| !matches!(entry, Entry::Build) || !pin.is_file())
         {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
@@ -281,8 +282,13 @@ mod native {
         Ok(Observed::Occupied)
     }
 
-    fn activation_plan(root: &Path, stage: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        check_host(root)?;
+    fn activation_plan(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        entry: &Entry,
+    ) -> Result<Vec<PathBuf>> {
+        check_host(root, entry)?;
         let tracked = tracked_paths(root)?;
         let mut additions = Vec::new();
         for path in paths {
@@ -317,15 +323,21 @@ mod native {
         Ok(additions)
     }
 
-    fn install_snapshot(root: &Path, stage: &Path, paths: &[PathBuf], guard: &File) -> Result<()> {
+    fn install_snapshot(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        guard: &File,
+        entry: &Entry,
+    ) -> Result<()> {
         guard.lock_shared()?;
-        if activation_plan(root, stage, paths)?.is_empty() {
+        if activation_plan(root, stage, paths, entry)?.is_empty() {
             return Ok(());
         }
 
         guard.unlock()?;
         guard.lock()?;
-        for path in activation_plan(root, stage, paths)? {
+        for path in activation_plan(root, stage, paths, entry)? {
             directories(root, path.parent().unwrap(), true)?;
             let destination = root.join(&path);
             // Linking a complete staged file is atomic and cannot replace a destination.
@@ -336,7 +348,7 @@ mod native {
         // flock mode conversion need not be atomic. Revalidate under the read lock.
         guard.unlock()?;
         guard.lock_shared()?;
-        if !activation_plan(root, stage, paths)?.is_empty() {
+        if !activation_plan(root, stage, paths, entry)?.is_empty() {
             return Err("runtime files changed while acquiring the shared install lock".into());
         }
         Ok(())
@@ -486,7 +498,7 @@ mod native {
             let error = verified_release(&root, package)?.exec();
             return Ok(exec_error("python3", error));
         }
-        check_host(&root)?;
+        check_host(&root, &entry)?;
         let config = reg_config(&root)?;
         let interfaces = interface_tools(&config)?;
         let pin = "reg-workspace.toml";
@@ -535,7 +547,12 @@ mod native {
                 )
             }
             Entry::Build => {
-                let profile = root.join("Meta/lake-build-plan");
+                let dedicated = root.join("Meta/lake-build-plan");
+                let profile = if kind(&dedicated.join("mise.toml"))?.is_some() {
+                    dedicated
+                } else {
+                    root.join("Meta/lean-build-workspace")
+                };
                 let tool = "http:trureturing-lake-build-plan";
                 install_tool(&profile, "mise.toml", tool)?;
                 let planner = which(&profile, "mise.toml", tool, PLANNER)?;
@@ -596,7 +613,7 @@ mod native {
             }
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
-        install_snapshot(&root, stage.path(), &paths, &guard)?;
+        install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
 
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking

@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - if: matrix.platform != 'linux-aarch64'
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
@@ -32,6 +33,9 @@ jobs:
           cargo fmt --manifest-path scoped-report/Cargo.toml --check
           cargo test --manifest-path scoped-report/Cargo.toml --locked
           cargo build --release --locked --manifest-path scoped-report/Cargo.toml
+          install -d tools/lean-inspector/bin
+          install -m 755 scoped-report/target/release/trureturing-scoped-report tools/lean-inspector/bin/
+          python3 -m unittest discover -s tools/lean-inspector/tests -p test_streaming.py -k test_rejected_complete_bundle -k test_verify -k test_protected_bundle -k test_reg_package_build_dir
           python3 scoped-report/tests/interface_inventory.py scoped-report/target/release/trureturing-interface-inventory
           python3 scoped-report/tests/reg_manifest.py scoped-report/target/release/trureturing-reg-manifest
       - name: Verify the production scope policy

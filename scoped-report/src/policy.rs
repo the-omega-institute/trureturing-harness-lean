@@ -6,7 +6,7 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
-fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
+pub fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     ensures same == (left@ == right@),
 {
     if left.len() != right.len() { return false; }
@@ -20,6 +20,28 @@ fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
         i += 1;
     }
     assert(left@ =~= right@);
+    true
+}
+
+/// A native trace may prefix the literal Lake caption with the producing checkout.
+pub fn matches_file_caption(label: &[u8], literal: &[u8]) -> (valid: bool)
+    ensures valid == (0 < literal.len() <= label.len()
+        && (literal.len() == label.len() || label@[label.len() - literal.len() - 1] == 47)
+        && forall|j: int| 0 <= j < literal.len() ==>
+            label@[label.len() - literal.len() + j] == #[trigger] literal@[j]),
+{
+    if literal.is_empty() || literal.len() > label.len() { return false; }
+    let start = label.len() - literal.len();
+    if start > 0 && label[start - 1] != 47 { return false; }
+    let mut i = 0;
+    while i < literal.len()
+        invariant i <= literal.len(), start == label.len() - literal.len(),
+            forall|j: int| 0 <= j < i ==> label@[start + j] == #[trigger] literal@[j],
+        decreases literal.len() - i,
+    {
+        if label[start + i] != literal[i] { return false; }
+        i += 1;
+    }
     true
 }
 
@@ -94,5 +116,46 @@ pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: b
         i += 1;
     }
     true
+}
+
+#[derive(PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum MaterialCheck {
+    Reject,
+    Full,
+    Digest,
+}
+
+/// Only a matching protected row may omit material, and explicit roots require it.
+#[allow(dead_code)]
+pub fn protected_materials(
+    selected: Option<&[u8]>,
+    digest: &[u8],
+    root: bool,
+    missing: bool,
+) -> (check: MaterialCheck)
+    ensures
+        match check {
+            MaterialCheck::Reject => match selected {
+                Some(expected) => expected@ != digest@ || (root && missing),
+                None => missing,
+            },
+            MaterialCheck::Full => selected is None && !missing,
+            MaterialCheck::Digest => match selected {
+                Some(expected) => expected@ == digest@ && (!root || !missing),
+                None => false,
+            },
+        },
+{
+    match selected {
+        Some(expected) => {
+            if !same_bytes(expected, digest) || (root && missing) {
+                MaterialCheck::Reject
+            } else {
+                MaterialCheck::Digest
+            }
+        }
+        None => if missing { MaterialCheck::Reject } else { MaterialCheck::Full },
+    }
 }
 }

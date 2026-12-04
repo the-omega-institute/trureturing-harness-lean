@@ -30,3 +30,21 @@ pub fn select(wanted: bool, observed: Observed, indexed: bool) -> Action {
         _ => Action::Refuse,
     }
 }
+
+/// Plans without cache_suites predate hosted compiler expansion.
+/// A pull request may still need its report members for one of these plans.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (has_suites_field && (has_modules || has_suites))))]
+pub fn expand_compilers(has_suites_field: bool, has_modules: bool, has_suites: bool) -> bool {
+    has_suites_field && (has_modules || has_suites)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (expand || (report_output && has_roots))))]
+pub fn read_inventory(expand: bool, report_output: bool, has_roots: bool) -> bool {
+    expand || (report_output && has_roots)
+}
+
+/// Typed Catalog and Registration interfaces require the runtime enrollment module.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (catalog || registration)))]
+pub fn needs_runtime_enrollment(catalog: bool, registration: bool) -> bool {
+    catalog || registration
+}

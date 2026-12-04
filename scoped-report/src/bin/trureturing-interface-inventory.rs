@@ -107,6 +107,14 @@ struct Inventory {
     config_dir: PathBuf,
     build: &'static str,
     sources: Vec<PathBuf>,
+    #[serde(skip)]
+    ledger_sources: Vec<LedgerSource>,
+}
+
+#[derive(Serialize)]
+struct LedgerSource {
+    path: String,
+    bytes: Vec<u8>,
 }
 
 fn inventory(root: &Path) -> Result<Inventory> {
@@ -186,6 +194,17 @@ fn inventory(root: &Path) -> Result<Inventory> {
     }
 
     check_lake_paths(&root, &files)?;
+    // The checked source blobs follow the checkout identity and package configuration.
+    let blobs = expected.split_off(expected.len() - files.len());
+    let ledger_sources = files
+        .iter()
+        .copied()
+        .zip(blobs)
+        .map(|(name, bytes)| LedgerSource {
+            path: name.to_owned(),
+            bytes,
+        })
+        .collect();
     Ok(Inventory {
         revision: rev.to_owned(),
         source_dir: Path::new(PACKAGE).join("tools/lean-inspector-interface"),
@@ -195,17 +214,24 @@ fn inventory(root: &Path) -> Result<Inventory> {
             .iter()
             .map(|name| Path::new(PACKAGE).join(name))
             .collect(),
+        ledger_sources,
     })
 }
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
-        [root] => inventory(Path::new(root)).and_then(|value| Ok(serde_json::to_string(&value)?)),
+        [root] => {
+            inventory(Path::new(root)).and_then(|inventory| Ok(serde_json::to_string(&inventory)?))
+        }
+        [mode, root] if mode == "--ledger-sources" => inventory(Path::new(root))
+            .and_then(|inventory| Ok(serde_json::to_string(&inventory.ledger_sources)?)),
         [mode, root] if mode == "--omega-layout" => omega_interface::layout(Path::new(root))
             .and_then(|value| Ok(serde_json::to_string(&value)?)),
         _ => {
-            eprintln!("usage: trureturing-interface-inventory [--omega-layout] HOST_ROOT");
+            eprintln!(
+                "usage: trureturing-interface-inventory [--omega-layout|--ledger-sources] HOST_ROOT"
+            );
             return ExitCode::from(2);
         }
     };

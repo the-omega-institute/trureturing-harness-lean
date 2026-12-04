@@ -53,6 +53,10 @@ class InterfaceInventory(unittest.TestCase):
         if ok:
             return json.loads(result.stdout)
         self.assertEqual(result.stdout, "")
+        ledger = subprocess.run([BINARY, "--ledger-sources", self.root], env=self.env,
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual((ledger.returncode, ledger.stdout, ledger.stderr),
+                         (result.returncode, result.stdout, result.stderr))
 
     def test_omega_layout_uses_active_git_then_archive(self):
         root_manifest = self.root / "lake-manifest.json"
@@ -96,6 +100,16 @@ fi
         self.assertEqual(rolled_back["lakefile"], old_config.read_text())
         self.assertEqual((self.root / rolled_back["library"]).resolve(),
                          self.root / ".lake/build/lean-inspector/interface/lib/lean")
+
+    def test_frozen_ledger_receives_exact_git_bytes_under_the_report_path(self):
+        args = [BINARY, "--ledger-sources", self.root]
+        packet = json.loads(subprocess.check_output(args, env=self.env))
+        self.assertEqual(packet, [{"path": SOURCE.as_posix(), "bytes": list(self.source.read_bytes())}])
+        self.source.write_bytes(self.source.read_bytes() + b"-- altered")
+        refused = subprocess.run(args, env=self.env, capture_output=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, b"")
+        self.assertIn(b"differ from the pin", refused.stderr)
 
     def test_cold_then_warm(self):
         self.assertFalse(self.olean.parent.exists())

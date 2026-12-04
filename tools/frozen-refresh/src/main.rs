@@ -220,7 +220,7 @@ mod refresh {
         Ok(std::process::ExitCode::SUCCESS)
     }
 
-    pub fn run() -> io::Result<()> {
+    pub fn run(packaged: bool) -> io::Result<()> {
         let mut paths = Vec::new();
         let state = Path::new(STATE);
         match state.symlink_metadata() {
@@ -234,7 +234,7 @@ mod refresh {
             Err(error) => return Err(error),
         }
         paths.sort();
-        if !paths.is_empty() {
+        if crate::policy::needs_host_build(paths.len(), packaged) {
             execute(Command::new("dotnet").args([
                 "build",
                 "tools/StrataLint.Cli/StrataLint.Cli.csproj",
@@ -242,8 +242,20 @@ mod refresh {
                 "Release",
                 "--nologo",
             ]))?;
+        }
+        if !paths.is_empty() {
+            let (ledger, default_producer) = if packaged {
+                let managed = env::current_exe()?.with_file_name("managed");
+                let ledger = fs::canonicalize(managed.join("StrataLint.dll"))?;
+                (ledger, managed.join("StrataLint.Lean.dll"))
+            } else {
+                (
+                    std::path::PathBuf::from(CLI),
+                    env::current_dir()?.join(PRODUCER),
+                )
+            };
             let producer = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
-                .unwrap_or(env::current_dir()?.join(PRODUCER).into_os_string());
+                .unwrap_or_else(|| default_producer.into_os_string());
             let temporary = tempfile::Builder::new()
                 .prefix("frozen-refresh-")
                 .tempdir()?;
@@ -270,8 +282,8 @@ mod refresh {
                 produce_report(&targets, &report, &producer)?;
                 let mut align = Command::new("dotnet");
                 align
+                    .arg(&ledger)
                     .args([
-                        CLI,
                         "ledger-align",
                         "--refresh-annotations",
                         "--candidate-lean-report",
@@ -309,7 +321,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("usage: trureturing-frozen-refresh [measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
         return std::process::ExitCode::from(2);
     }
-    match refresh::run() {
+    match refresh::run(cfg!(feature = "packaged-runtime")) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -324,8 +336,54 @@ fn command_cases() -> &'static str {
     include_str!("../../../tests/frozen_refresh.py")
 }
 
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn package_script() -> &'static str {
+    include_str!("../package.py")
+}
+
 #[cfg(test)]
 mod admission_tests {
+    #[test]
+    fn package_carries_both_managed_entrypoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("package.py");
+        std::fs::write(&script, super::package_script()).unwrap();
+        let result = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+from pathlib import Path
+import runpy, sys, tarfile
+
+script = Path(sys.argv[1])
+root = script.parent
+packager = runpy.run_path(str(script))
+inputs = root / "managed"
+inputs.mkdir()
+driver = root / "driver"
+driver.write_bytes(b"native")
+for name in packager["MANAGED_FILES"]:
+    (inputs / name).write_bytes(name.encode())
+archive = root / "frozen.tar.gz"
+packager["write_bundle"](archive, driver, inputs)
+with tarfile.open(archive) as bundle:
+    native = bundle.getmember("trureturing-frozen-refresh")
+    assert native.mode == 0o755 and bundle.extractfile(native).read() == b"native"
+    for name in ("StrataLint.dll", "StrataLint.deps.json", "StrataLint.runtimeconfig.json",
+                 "StrataLint.Lean.dll", "StrataLint.Lean.runtimeconfig.json"):
+        member = bundle.getmember("managed/" + name)
+        assert member.mode == 0o644 and bundle.extractfile(member).read() == name.encode()
+"#,
+            ])
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
+
     #[test]
     fn module_names_match_command_cases() {
         for (prefix, expected) in [("VALID_SEGMENTS", true), ("INVALID_SEGMENTS", false)] {

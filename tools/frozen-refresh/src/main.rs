@@ -220,6 +220,35 @@ mod refresh {
         Ok(std::process::ExitCode::SUCCESS)
     }
 
+    pub fn membership(module: &std::ffi::OsStr) -> io::Result<std::process::ExitCode> {
+        use std::io::Write;
+        let ledger = env::current_exe()?
+            .with_file_name("managed")
+            .join("StrataLint.dll");
+        let ledger = fs::canonicalize(ledger)?;
+        let output = Command::new("dotnet")
+            .arg(ledger)
+            .args(["ledger-frozen", "--target"])
+            .arg(module)
+            .output()?;
+        let status = output.status.code().unwrap_or(-1);
+        let has_output = !output.stdout.is_empty() || !output.stderr.is_empty();
+        let code = crate::policy::membership_status(status, has_output);
+        if code == 2 {
+            let mut errors = io::stderr().lock();
+            errors.write_all(&output.stdout)?;
+            errors.write_all(&output.stderr)?;
+            if !has_output {
+                writeln!(
+                    errors,
+                    "LEDGER_FROZEN_INVALID ledger exited with {}",
+                    output.status
+                )?;
+            }
+        }
+        Ok(std::process::ExitCode::from(code))
+    }
+
     pub fn run(packaged: bool) -> io::Result<()> {
         let mut paths = Vec::new();
         let state = Path::new(STATE);
@@ -306,6 +335,14 @@ mod refresh {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, module] = args.as_slice() {
+        if command == "membership" {
+            return refresh::membership(module).unwrap_or_else(|error| {
+                eprintln!("LEDGER_FROZEN_INVALID {error}");
+                std::process::ExitCode::from(2)
+            });
+        }
+    }
     if let [command, request, output] = args.as_slice() {
         if command == "measure-dependencies" {
             return refresh::measure(request.as_ref(), output.as_ref()).unwrap_or_else(|error| {
@@ -318,7 +355,7 @@ fn main() -> std::process::ExitCode {
         || !std::path::Path::new("lakefile.toml").is_file()
         || !std::path::Path::new("lean-toolchain").is_file()
     {
-        eprintln!("usage: trureturing-frozen-refresh [measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
+        eprintln!("usage: trureturing-frozen-refresh [membership MODULE.lean | measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
         return std::process::ExitCode::from(2);
     }
     match refresh::run(cfg!(feature = "packaged-runtime")) {

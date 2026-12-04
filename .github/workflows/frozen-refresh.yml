@@ -63,6 +63,11 @@ jobs:
           import sys
 
           managed = Path(sys.argv[1])
+          driver = managed.parent / "trureturing-frozen-refresh"
+          usage = subprocess.run([driver, "membership", "D5/notcanonical.lean"],
+                                 capture_output=True, text=True)
+          if usage.returncode != 2 or "USAGE: StrataLint ledger-frozen" not in usage.stderr:
+              raise SystemExit(f"packaged membership query: {usage.returncode} {usage.stderr}")
           for dll, args, diagnostic in [
               ("StrataLint.dll", ["ledger-align", "--unknown"], "LEDGER_ALIGN_FAILED USAGE"),
               ("StrataLint.Lean.dll", ["--unknown"], "LEAN_PRODUCER_FAILED expected lean-utility-input"),

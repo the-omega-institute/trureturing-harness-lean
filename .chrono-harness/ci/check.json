@@ -29,6 +29,12 @@
     "registration_config": ".chrono-harness/config.json",
     "facts_config": ".chrono-harness/config.json",
     "units": {
+      "compiled-judge-policy": {
+        "tests": [
+          "test:compiled-judge-policy"
+        ],
+        "report_path": ".chrono-harness/state/compiled-judge-policy/check.json"
+      },
       "setup": {
         "tests": [
           "test:host-installation"

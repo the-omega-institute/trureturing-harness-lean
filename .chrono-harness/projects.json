@@ -7,6 +7,8 @@
     "host-installation",
     "fork-scope",
     "fork-scope-policy",
+    "compiled-judge",
+    "compiled-judge-policy",
     "omega-release",
     "omega-release-policy",
     "dependency-cache",
@@ -20,6 +22,57 @@
   ],
   "projects": [],
   "scripts": [
+    {
+      "id": "compiled-judge",
+      "language": "rust",
+      "path": "tools/compiled-judge/src/main.rs",
+      "test_script": "compiled-judge-policy",
+      "actions": {
+        "build": {
+          "operation": "build.compiled-judge",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/compiled-judge/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiled-judge/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "compiled-judge-policy",
+      "language": "rust",
+      "path": "tools/compiled-judge/src/policy.rs",
+      "tests_for": "compiled-judge",
+      "actions": {
+        "execute": {
+          "operation": "verify.compiled-judge-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiled-judge-policy.rlib,dep-info={operation_state}/verify.compiled-judge-policy.rlib.d",
+            "tools/compiled-judge/src/main.rs",
+            "-o",
+            "{operation_state}/verify.compiled-judge-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        }
+      }
+    },
     {
       "id": "installer",
       "language": "sh",

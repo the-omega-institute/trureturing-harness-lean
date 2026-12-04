@@ -48,7 +48,7 @@ mod native {
     const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -471,7 +471,7 @@ mod native {
         Ok(driver)
     }
 
-    fn run(host: &OsStr, entry: Entry, roots: Option<&OsString>) -> Result<u8> {
+    fn run(host: &OsStr, entry: Entry, operands: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
@@ -533,9 +533,28 @@ mod native {
                 FROZEN,
             ),
             Entry::Report => (
-                report_command(&root, roots.ok_or("missing scoped report roots")?)?,
+                report_command(
+                    &root,
+                    operands.first().ok_or("missing scoped report roots")?,
+                )?,
                 "scoped report",
             ),
+            Entry::VerifyScoped => {
+                let [report, roots] = operands else {
+                    return Err("missing report or roots".into());
+                };
+                let mut verifier = command("/bin/bash");
+                verifier
+                    .current_dir(&root)
+                    .arg(root.join("tools/scripts/report/lean-report-input.sh"))
+                    .args(["verify-scoped", "--repository"])
+                    .arg(&root)
+                    .arg("--report")
+                    .arg(report)
+                    .arg("--targets")
+                    .arg(roots);
+                (verifier, "scoped report provenance")
+            }
             Entry::Prepare => {
                 let mut prepare = pinned_driver(
                     &root,
@@ -543,12 +562,12 @@ mod native {
                     "http:trureturing-report-prepare",
                     PREPARE,
                 )?;
-                let roots = roots.ok_or("missing explicit report roots")?;
+                let roots = operands.first().ok_or("missing explicit report roots")?;
                 prepare.arg("--targets").arg(roots);
                 (prepare, PREPARE)
             }
         };
-        if matches!(entry, Entry::Prepare | Entry::Report)
+        if matches!(entry, Entry::Prepare | Entry::Report | Entry::VerifyScoped)
             && env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
         {
             directories(package, Path::new("managed"), false)?;
@@ -601,14 +620,16 @@ mod native {
                     Some(b"frozen-refresh") => Some(Entry::Frozen),
                     Some(b"prepare") => Some(Entry::Prepare),
                     Some(b"report") => Some(Entry::Report),
+                    Some(b"verify-scoped") => Some(Entry::VerifyScoped),
                     _ => None,
                 };
-                let has_roots = suffix.get(1).is_some_and(|arg| !arg.is_empty());
-                let Some(selected) = entry(suffix.len(), requested, has_roots) else {
+                let has_operands = suffix.get(1).is_some_and(|arg| !arg.is_empty())
+                    && suffix.get(2).is_none_or(|arg| !arg.is_empty());
+                let Some(selected) = entry(suffix.len(), requested, has_operands) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };
-                return match run(root, selected, suffix.get(1)) {
+                return match run(root, selected, suffix.get(1..).unwrap_or_default()) {
                     Ok(code) => code,
                     Err(error) => {
                         eprintln!("trureturing-compiled-judge-runtime: {error}");

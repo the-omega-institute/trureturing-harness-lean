@@ -132,6 +132,7 @@ mod controls {
             }
             let test = env::current_exe().unwrap();
             for name in [
+                "verify-scoped-control",
                 "git",
                 "mise",
                 "trureturing-reg-workspace",
@@ -324,6 +325,50 @@ mod controls {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
         match name {
+            "verify-scoped-control" => {
+                let host = host();
+                let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                let report = host.join("result folder/report.json");
+                assert_eq!(
+                    args,
+                    [
+                        "verify-scoped",
+                        "--repository",
+                        host.to_str().unwrap(),
+                        "--report",
+                        report.to_str().unwrap(),
+                        "--targets",
+                        "D5.First Reg.Second"
+                    ]
+                );
+                assert_eq!(env::current_dir().unwrap(), host);
+                env_assert(
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    package.join("managed/StrataLint.Lean.dll"),
+                );
+                env_assert(
+                    "TRURETURING_REG_MANIFEST",
+                    bin.join("trureturing-reg-manifest"),
+                );
+                env_assert(
+                    "TRURETURING_INTERFACE_INVENTORY",
+                    bin.join("trureturing-interface-inventory"),
+                );
+                for name in FROZEN_INPUTS.lines() {
+                    assert_eq!(
+                        fs::read(host.join(name)).unwrap(),
+                        fs::read(package.join(name)).unwrap()
+                    );
+                }
+                let lock = File::options()
+                    .append(true)
+                    .open(host.join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                eprintln!("scoped verification control");
+                process::exit(37);
+            }
             "git" => {
                 assert_eq!(&args[..2], ["-C", host().to_str().unwrap()]);
                 match &args[2..] {
@@ -623,6 +668,37 @@ with tarfile.open(first) as archive:
         );
     }
 
+    fn verify_scoped_entry() {
+        let f = Fixture::new();
+        for suffix in [
+            vec!["verify-scoped"],
+            vec!["verify-scoped", "report"],
+            vec!["verify-scoped", "", "D5.First"],
+            vec!["verify-scoped", "report", ""],
+            vec!["verify-scoped", "report", "D5.First", "Reg.Second"],
+        ] {
+            Fixture::assert_run(f.runtime().args(suffix).output().unwrap(), 2, "--host-root");
+        }
+        let script = f.package.join("tools/scripts/report/lean-report-input.sh");
+        fs::write(
+            script,
+            r#"exec "$FAKE_BIN/verify-scoped-control" "$@"
+"#,
+        )
+        .unwrap();
+        Fixture::assert_run(
+            f.runtime()
+                .arg("verify-scoped")
+                .arg(f.host.join("result folder/report.json"))
+                .arg("D5.First Reg.Second")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .output()
+                .unwrap(),
+            37,
+            "scoped verification control",
+        );
+    }
+
     fn prepare_entry() {
         let f = Fixture::new();
         let pin = f.host.join("Meta/report-prepare");
@@ -779,6 +855,7 @@ with tarfile.open(first) as archive:
             frozen_entry,
             prepare_entry,
             report_entry,
+            verify_scoped_entry,
         ] {
             test();
         }

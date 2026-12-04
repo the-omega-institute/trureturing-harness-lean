@@ -136,6 +136,7 @@ mod controls {
                 "mise",
                 "trureturing-reg-workspace",
                 DRIVER,
+                "trureturing-lean-slot",
                 "trureturing-report-prepare",
                 "trureturing-frozen-refresh",
                 "make",
@@ -198,6 +199,8 @@ mod controls {
         let tool = args.last().unwrap();
         let config = if tool == "http:trureturing-frozen-refresh" {
             host.join("Meta/frozen-refresh")
+        } else if tool == "http:trureturing-lean-slot" {
+            host.join("Meta/lean-report-slot")
         } else if tool == "http:trureturing-report-prepare" {
             host.join("Meta/report-prepare")
         } else {
@@ -206,6 +209,7 @@ mod controls {
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
         env_assert("MISE_CEILING_PATHS", config.parent().unwrap());
         let (pin, executable) = match tool.as_str() {
+            "http:trureturing-lean-slot" => ("mise.toml", Some("trureturing-lean-slot")),
             "http:trureturing-report-prepare" => ("mise.toml", Some("trureturing-report-prepare")),
             "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
             "http:trureturing-reg-workspace" => {
@@ -337,6 +341,44 @@ mod controls {
             }
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
+            "trureturing-lean-slot" => {
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    args,
+                    [
+                        "run",
+                        "tools/scripts/report/report-supervisor.sh",
+                        "--role",
+                        "lean-producer",
+                        "--lean-slot",
+                        "--",
+                        "trureturing-lean-report",
+                        "produce",
+                        "--repository",
+                        ".",
+                        "--targets",
+                        "D5.First Reg.Second",
+                        "--report",
+                        "result folder/report.json",
+                        "--log-dir",
+                        "result folder/logs"
+                    ]
+                );
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                env_assert(
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    package.join("managed/StrataLint.Lean.dll"),
+                );
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(19);
+            }
             "trureturing-report-prepare" => {
                 assert_eq!(args, ["--targets", "D5.First Reg.Second"]);
                 assert_eq!(env::current_dir().unwrap(), host());
@@ -558,6 +600,29 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 0, "");
     }
 
+    fn report_entry() {
+        let f = Fixture::new();
+        let slot = f.host.join("Meta/lean-report-slot");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("mise.toml"), "slot pin").unwrap();
+        Fixture::assert_run(
+            f.runtime()
+                .args(["report", "D5.First Reg.Second"])
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .env("LEAN_REPORT", "result folder/report.json")
+                .env("STRATALINT_LEAN_REPORT_LOG_DIR", "result folder/logs")
+                .output()
+                .unwrap(),
+            19,
+            "",
+        );
+        Fixture::assert_run(
+            f.runtime().arg("report").output().unwrap(),
+            2,
+            "--host-root",
+        );
+    }
+
     fn prepare_entry() {
         let f = Fixture::new();
         let pin = f.host.join("Meta/report-prepare");
@@ -713,6 +778,7 @@ with tarfile.open(first) as archive:
             exits_and_shared_snapshot,
             frozen_entry,
             prepare_entry,
+            report_entry,
         ] {
             test();
         }

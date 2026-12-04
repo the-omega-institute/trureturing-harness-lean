@@ -16,6 +16,9 @@ import tempfile
 SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 BUILD_REVISION = "beac0d256a8e748a1ec0ea8e37c4840190463162"
+PREPARE_REVISION = "50ebb299a24d9f9b46ba2c280def6783ae619cb4"
+PREPARE_ROOT = Path("tools/lean-inspector")
+PREPARE_DRIVERS = {"build_inputs.py": "cache_prepare_inputs.py", "native.py": "cache_prepare_native.py"}
 LAUNCHER = Path("tools/scripts/worktree/lean-cache-run.sh")
 BUILD_LAUNCHER = LAUNCHER.with_name("lean-cache-public-build.sh")
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
@@ -167,10 +170,17 @@ def main():
             launcher_source = stage / "launcher"
             extract(args.tools_git.resolve(), launcher_source, [LAUNCHER], revision=BUILD_REVISION)
             (launcher_source / LAUNCHER).rename(payload / BUILD_LAUNCHER)
+            prepare_source = stage / "prepare"
+            extract(args.tools_git.resolve(), prepare_source, [PREPARE_ROOT / name for name in PREPARE_DRIVERS],
+                    revision=PREPARE_REVISION)
+            for source, name in PREPARE_DRIVERS.items():
+                (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
             provenance["build_launcher"] = {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
                                             "installed_path": str(BUILD_LAUNCHER)}
+            provenance["cache_regeneration"] = {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),
+                                                "drivers": PREPARE_DRIVERS}
             shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")

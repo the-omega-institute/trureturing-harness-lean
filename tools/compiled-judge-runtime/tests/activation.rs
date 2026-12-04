@@ -48,6 +48,8 @@ mod controls {
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
@@ -105,7 +107,11 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES.lines().chain(FROZEN_INPUTS.lines()) {
+            for name in FILES
+                .lines()
+                .chain(FROZEN_INPUTS.lines())
+                .chain([CACHE_INPUTS, CACHE_NATIVE])
+            {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -384,13 +390,18 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
                     panic!("cache preparation argv")
                 };
+                let expected = if options.is_empty() {
+                    "tools/lean-inspector/build_inputs.py"
+                } else {
+                    env_assert(
+                        "STRATALINT_LEAN_REGENERATION_DRIVER",
+                        PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(CACHE_NATIVE),
+                    );
+                    CACHE_INPUTS
+                };
                 assert_eq!(
                     (no_bytecode.as_str(), script.as_str(), action.as_str()),
-                    (
-                        "-B",
-                        "tools/lean-inspector/build_inputs.py",
-                        "prepare-cache"
-                    )
+                    ("-B", expected, "prepare-cache")
                 );
                 assert_eq!(env::current_dir().unwrap(), host());
                 assert_eq!(

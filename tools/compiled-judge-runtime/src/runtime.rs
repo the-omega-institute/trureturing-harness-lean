@@ -47,6 +47,8 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
         "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate]]";
@@ -207,6 +209,7 @@ mod native {
             .chain(frozen_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
+            .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
@@ -497,14 +500,20 @@ mod native {
             }
             Entry::PrepareCache => {
                 let mut prepare = command("python3");
+                let inputs = if targets.is_empty() {
+                    "tools/lean-inspector/build_inputs.py"
+                } else {
+                    CACHE_INPUTS
+                };
                 prepare
                     .current_dir(&root)
-                    .args([
-                        "-B",
-                        "tools/lean-inspector/build_inputs.py",
-                        "prepare-cache",
-                    ])
+                    .args(["-B", inputs, "prepare-cache"])
                     .args(targets);
+                if !targets.is_empty() {
+                    let native = package.join(CACHE_NATIVE);
+                    require_file(&native)?;
+                    prepare.env("STRATALINT_LEAN_REGENERATION_DRIVER", native);
+                }
                 cache_reader(&mut prepare, package)?;
                 (prepare, "python3")
             }

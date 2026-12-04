@@ -53,3 +53,9 @@ Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an
 With explicit roots, `--host-root HOST prepare "D5.First Reg.Second"` stages the registered sources under the same workspace lock and passes the original roots argument to the host-pinned `Meta/report-prepare` command. The caller selects its scope reader. A nonempty `STRATALINT_LEAN_PRODUCER_DLL` is passed through for validation by the preparer. Otherwise the workspace supplies its published Lean DLL.
 
 The `report ROOTS` entry runs the public Inspector selected in the caller’s environment, through the workspace report supervisor and the host’s Lean slot when pinned. It uses the host working directory, the original root string, `LEAN_REPORT` and `STRATALINT_LEAN_REPORT_LOG_DIR`. It selects the managed producer as the explicit preparation entry does.
+
+## Validate a FILEMAP report declaration
+
+Run `trureturing-compiled-judge-runtime --host-root HOST validate-inputs` on a Git checkout with the aggregate lock absent. This command runs the issued Lean selection reader on the live `lean-report-inputs.json` and the inputs it selects. It checks the path and content digest of the registered release members before executing the reader. Git and filesystem observations feed the verified Rust eligibility decision. Physical host inputs, index entries and staged deletions take precedence over release members.
+
+The reader expands each authored include and its exclusions on the host and on a temporary directory containing the eligible published files. Validation leaves the host untouched. Success returns 0 with empty output. A declaration rejection returns the reader's diagnostic and status 2. Unreadable or changed component inputs return 1. The runtime trusts the local Git executable, isolated system Python, filesystem observations and the pinned reader's declaration semantics.

@@ -7,17 +7,24 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
     (expected & 0o111) == (actual & 0o111)
 }
 
+// CPython executes the issued reader. Verus verifies supply_report_input in policy.rs.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn declaration_validator() -> &'static str {
+    include_str!("validate_inputs.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::same_executable_mode;
+    use super::{declaration_validator, same_executable_mode};
     use crate::policy::{entry, needs_registered_inputs, select, Action, Entry, Observed};
+    use std::collections::BTreeSet;
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
-    use std::io;
+    use std::io::{self, Seek, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
@@ -48,7 +55,7 @@ mod native {
     const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | validate-inputs]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -92,12 +99,17 @@ mod native {
         Ok(true)
     }
 
-    fn check_host(root: &Path) -> Result<()> {
+    fn check_aggregate(root: &Path) -> Result<()> {
         if directories(root, Path::new("Meta"), false)?
             && kind(&root.join("Meta/tools-release.json"))?.is_some()
         {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
+        Ok(())
+    }
+
+    fn check_host(root: &Path) -> Result<()> {
+        check_aggregate(root)?;
         for input in [
             "Makefile",
             "lakefile.toml",
@@ -218,33 +230,44 @@ mod native {
         Ok(paths)
     }
 
+    fn host_git(root: &Path) -> Command {
+        let mut git = command("git");
+        git.arg("-C")
+            .arg(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_NO_LAZY_FETCH", "1");
+        git
+    }
+
+    fn path_collides(paths: &[PathBuf], requested: &Path) -> bool {
+        paths
+            .iter()
+            .any(|entry| requested.starts_with(entry) || entry.starts_with(requested))
+    }
+
+    fn git_paths(output: &[u8]) -> Vec<PathBuf> {
+        output
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+            .collect()
+    }
+
     fn tracked_paths(root: &Path) -> Result<Vec<PathBuf>> {
-        let git = || {
-            let mut git = command("git");
-            git.args(["-C"])
-                .arg(root)
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .env("GIT_NO_LAZY_FETCH", "1");
-            git
-        };
         if checked_output(
-            git().args(["rev-parse", "--show-prefix"]),
+            host_git(root).args(["rev-parse", "--show-prefix"]),
             "read host Git root",
         )? != b"\n"
         {
             return Err(format!("{} is not a Git worktree root", root.display()).into());
         }
         let output = checked_output(
-            git().args(["ls-files", "--full-name", "--cached", "-z", "--", "tools"]),
+            host_git(root).args(["ls-files", "--full-name", "--cached", "-z", "--", "tools"]),
             "read host tools index",
         )?;
-        Ok(output
-            .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| PathBuf::from(OsStr::from_bytes(path)))
-            .collect())
+        Ok(git_paths(&output))
     }
 
     fn observation(root: &Path, path: &Path, expected: Option<&Path>) -> Result<Observed> {
@@ -280,10 +303,7 @@ mod native {
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
             let observed = observation(root, path, expected)?;
-            let indexed = matches!(observed, Observed::Absent)
-                && tracked
-                    .iter()
-                    .any(|entry| path.starts_with(entry) || entry.starts_with(path));
+            let indexed = matches!(observed, Observed::Absent) && path_collides(&tracked, path);
             match select(expected.is_some(), observed, indexed) {
                 Action::Keep => {}
                 Action::Add => additions.push(path.clone()),
@@ -471,11 +491,69 @@ mod native {
         Ok(driver)
     }
 
+    fn report_input_occupied(root: &Path, relative: &Path) -> Result<bool> {
+        let mut path = root.to_owned();
+        for part in relative.components() {
+            path.push(part);
+            match kind(&path)? {
+                None => return Ok(false),
+                Some(kind) if kind.is_dir() => {}
+                Some(_) => return Ok(true),
+            }
+        }
+        Ok(true)
+    }
+
+    fn validate_inputs(root: &Path, package: &Path) -> Result<u8> {
+        let tracked = tracked_paths(root)?;
+        let removed = checked_output(
+            host_git(root).args([
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=D",
+                "-z",
+                "--",
+                "tools",
+            ]),
+            "read staged tools deletions",
+        )?;
+        let deleted = git_paths(&removed);
+        let members: BTreeSet<_> = RUNTIME_FILES
+            .lines()
+            .chain(FROZEN_INPUTS.lines())
+            .filter(|name| name.starts_with("tools/"))
+            .collect();
+        let mut request = tempfile::tempfile()?;
+        for name in members {
+            let path = Path::new(name);
+            let supply = crate::policy::supply_report_input(
+                report_input_occupied(root, path)?,
+                path_collides(&tracked, path),
+                path_collides(&deleted, path),
+            );
+            writeln!(request, "{}\t{name}", u8::from(supply))?;
+        }
+        request.rewind()?;
+        let status = command("/usr/bin/python3")
+            .args(["-I", "-S", "-B", "-c", declaration_validator()])
+            .arg(root)
+            .arg(package)
+            .stdin(request)
+            .status()?;
+        Ok(exit_status(status))
+    }
+
     fn run(host: &OsStr, entry: Entry, operands: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
+        if matches!(entry, Entry::ValidateInputs) {
+            check_aggregate(&root)?;
+            return validate_inputs(&root, package);
+        }
+        check_host(&root)?;
         let config = reg_config(&root)?;
         let interfaces = interface_tools(&config)?;
         let pin = "reg-workspace.toml";
@@ -539,6 +617,9 @@ mod native {
                 )?,
                 "scoped report",
             ),
+            Entry::ValidateInputs => {
+                unreachable!("read-only validation returns before workspace activation")
+            }
             Entry::VerifyScoped => {
                 let [report, roots] = operands else {
                     return Err("missing report or roots".into());
@@ -620,6 +701,7 @@ mod native {
                     Some(b"frozen-refresh") => Some(Entry::Frozen),
                     Some(b"prepare") => Some(Entry::Prepare),
                     Some(b"report") => Some(Entry::Report),
+                    Some(b"validate-inputs") => Some(Entry::ValidateInputs),
                     Some(b"verify-scoped") => Some(Entry::VerifyScoped),
                     _ => None,
                 };

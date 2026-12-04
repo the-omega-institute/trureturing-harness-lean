@@ -415,3 +415,39 @@ pub fn selected_verification_base(
 pub fn sparse_verification_install(physical: bool, native: bool, requested: bool) -> bool {
     physical && native && requested
 }
+
+/// The authenticated draft locator must refer to the staged tag before it supplies recovery inputs.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (id > 0 && draft && expected@ == actual@)))]
+pub fn verification_draft(expected: &[u8], actual: &[u8], id: u64, draft: bool) -> bool {
+    id > 0 && draft && equal_bytes(expected, actual)
+}
+
+/// Both independent recoveries must finish before the indexed verification draft becomes public.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    identified && modules > 0 && bytes > 0 && bytes < archive && identical && installed
+)))]
+pub fn promote_verification(
+    identified: bool,
+    modules: u64,
+    bytes: u64,
+    archive: u64,
+    identical: bool,
+    installed: bool,
+) -> bool {
+    identified && modules > 0 && bytes > 0 && bytes < archive && identical && installed
+}
+
+/// Retirement is only available for physical publications after the current immutable snapshot was read back.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    expected@ == actual@ && !draft && confirmed && physical && previous@.len() > 0
+)))]
+pub fn retire_verification(
+    expected: &[u8],
+    actual: &[u8],
+    draft: bool,
+    confirmed: bool,
+    physical: bool,
+    previous: &[u8],
+) -> bool {
+    equal_bytes(expected, actual) && !draft && confirmed && physical && !previous.is_empty()
+}

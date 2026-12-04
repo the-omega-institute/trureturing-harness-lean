@@ -10,6 +10,9 @@
 #[path = "../publication_policy.rs"]
 mod publication_policy;
 
+#[path = "../write_snapshot.rs"]
+mod write_snapshot;
+
 #[path = "../sparse_base.rs"]
 mod sparse_base;
 
@@ -654,6 +657,18 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "publish-verified-indexed")
+    {
+        return write_snapshot::runtime::run(&args[1..], false);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--verification-write-sequence")
+    {
+        return write_snapshot::runtime::run(&args[1..], true);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "select-sparse-verification")

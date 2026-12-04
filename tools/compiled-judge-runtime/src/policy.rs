@@ -30,3 +30,21 @@ pub fn select(wanted: bool, observed: Observed, indexed: bool) -> Action {
         _ => Action::Refuse,
     }
 }
+
+pub enum Entry {
+    Judge,
+    Frozen,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Some(Entry::Judge)) <==> (suffix_count == 0),
+    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && frozen),
+    (result == None::<Entry>) <==> (suffix_count > 1 || (suffix_count == 1 && !frozen)),
+))]
+pub fn entry(suffix_count: usize, frozen: bool) -> Option<Entry> {
+    match suffix_count {
+        0 => Some(Entry::Judge),
+        1 if frozen => Some(Entry::Frozen),
+        _ => None,
+    }
+}

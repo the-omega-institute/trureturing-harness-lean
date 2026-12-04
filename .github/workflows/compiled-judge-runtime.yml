@@ -60,6 +60,12 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          git -C pinned-tools-source ls-tree -r --name-only HEAD -- tools/lean-inspector tools/lean-inspector-interface \
+            | awk '/[.]lean$/ && !/\/[.]lake\//' | LC_ALL=C sort > "$RUNNER_TEMP/planning-files.txt"
+          cmp "$RUNNER_TEMP/planning-files.txt" "$COMPILED_JUDGE_TEST_PAYLOAD/inspector-planning-files.txt"
+          while IFS= read -r source; do
+            git diff --no-index --exit-code -- "pinned-tools-source/$source" "$COMPILED_JUDGE_TEST_PAYLOAD/$source"
+          done < "$RUNNER_TEMP/planning-files.txt"
           for name in BannedSymbols.txt BannedSymbols.Determinism.txt BannedSymbols.Guid.txt; do
             input="tools/Architecture/$name"
             git diff --no-index --exit-code -- "pinned-tools-source/$input" "$COMPILED_JUDGE_TEST_PAYLOAD/build-inputs/$input"

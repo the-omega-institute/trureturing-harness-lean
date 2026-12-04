@@ -87,6 +87,23 @@ def extract(source, destination, paths):
             raise ValueError(f"missing source input at {REVISION}: {path}")
 
 
+def retain_planning_sources(source, scratch, payload):
+    roots = ("tools/lean-inspector", "tools/lean-inspector-interface")
+    extract(source, scratch, roots)
+    paths = sorted(
+        file.relative_to(scratch).as_posix() for file in scratch.rglob("*.lean")
+        if ".lake" not in file.relative_to(scratch).parts
+    )
+    for path in paths:
+        target = payload / path
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(scratch / path, target)
+    (payload / "inspector-planning-files.txt").write_text(
+        "".join(path + "\n" for path in paths), encoding="utf-8"
+    )
+
+
 def publish(root, payload):
     global_json = root / "global.json"
     config = json.loads(global_json.read_text())
@@ -173,6 +190,7 @@ def main():
             payload = stage / "payload"
             managed_source = stage / "source"
             extract(args.tools_git.resolve(), payload, runtime_files)
+            retain_planning_sources(args.tools_git.resolve(), stage / "planning", payload)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}

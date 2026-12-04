@@ -366,11 +366,12 @@ fn promotion_follows_both_restores_and_retirement_follows_readback() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut pipe = child.stdin.take().unwrap();
+        // Refusal closes stdin immediately. Send the small fixture as a single pipe write.
+        let mut input = Vec::new();
         for item in observations {
-            writeln!(&mut pipe, "{item}").unwrap();
+            writeln!(&mut input, "{item}").unwrap();
         }
-        drop(pipe);
+        child.stdin.take().unwrap().write_all(&input).unwrap();
         let result = child.wait_with_output().unwrap();
         (
             result.status.success(),

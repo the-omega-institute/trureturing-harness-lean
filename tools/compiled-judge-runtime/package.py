@@ -165,7 +165,7 @@ def main():
             stage = Path(temporary).resolve()
             payload = stage / "payload"
             managed_source = stage / "source"
-            extract(args.tools_git.resolve(), payload, runtime_files + frozen_files)
+            extract(args.tools_git.resolve(), payload, runtime_files + frozen_files + ["tools/scripts/maintenance_log.py"])
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
             launcher_source = stage / "launcher"
             extract(args.tools_git.resolve(), launcher_source, [LAUNCHER], revision=BUILD_REVISION)

@@ -247,15 +247,42 @@ class Restore(unittest.TestCase):
         self.assertTrue(self.packages.is_dir())
 
 
-    def handoff(self, mode, available="0", complete="false", resumed="0", **override):
+    def handoff(self, mode, available="0", complete="false", resumed="0", project_only=False, **override):
         output = self.root / "handoff-env"
         output.write_text("previous=1\n")
         env = self.env | dict(HANDOFF=mode, AVAILABLE=available, COMPLETE=complete, RESUMED=resumed,
                               DEPENDENCY_KEY=self.prefix + "9-2", DEPENDENCY_OUTCOME="success",
                               PROJECT_KEY="other", PROJECT_OUTCOME="success", GITHUB_ENV=str(output)) | override
-        result = subprocess.run([BINARY, "release-handoff", "--repository", self.root],
-                                env=env, text=True, capture_output=True)
+        args = [BINARY, "release-handoff", "--repository", self.root]
+        if project_only:
+            args.append("--project-only")
+        result = subprocess.run(args, env=env, text=True, capture_output=True)
         return result, output.read_text()
+
+    def test_project_only_preserves_the_already_restored_dependency(self):
+        project = self.root / ".lake/build"
+        project.mkdir()
+        key = f"lean-project-push-{self.revision}-{self.platform}-2-1"
+        result, output = self.handoff("legacy", project_only=True, PROJECT_KEY=key,
+                                      DEPENDENCY_OUTCOME="invalid")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        handoff, project_receipt, flag = result.stdout.splitlines()
+        self.assertIn("seed=legacy", handoff)
+        receipt = json.loads(project_receipt.removeprefix("LEAN_ACTIONS_CACHE "))
+        self.assertEqual((receipt["layer"], receipt["status"]), ("project", "restored"))
+        self.assertEqual(output, f"previous=1\n{flag}\n")
+        self.assertEqual(self.record.read_text(), "stale")
+        self.assertTrue(self.packages.is_dir())
+
+    def test_shard_hit_skips_project_and_dependency_observations(self):
+        (self.root / "lake-manifest.json").unlink()
+        result, output = self.handoff("complete", available="3", complete="true",
+                                      project_only=True, PROJECT_OUTCOME="invalid")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "LEAN_RELEASE_HANDOFF seed=complete available=3 complete=true resumed=0"])
+        self.assertEqual(output, "previous=1\nSTRATALINT_ACTIONS_CACHE_SEEDED=1\n")
+        self.assertEqual(self.record.read_text(), "stale")
 
     def test_invalid_handoff_precedes_all_restore_writes(self):
         for mode, available, resumed, code in [

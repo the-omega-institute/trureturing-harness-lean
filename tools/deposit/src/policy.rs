@@ -22,3 +22,10 @@ pub fn membership(status: i32, diagnostic: bool) -> Membership {
         code => Membership::Failed(code),
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (!aggregate && installed)
+))]
+pub fn use_packaged_ledger(aggregate: bool, installed: bool) -> bool {
+    !aggregate && installed
+}

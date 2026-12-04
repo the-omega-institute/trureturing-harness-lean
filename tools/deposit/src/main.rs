@@ -3,7 +3,7 @@ mod policy;
 
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
-    use crate::policy::{membership, Membership};
+    use crate::policy::{membership, use_packaged_ledger, Membership};
     use std::env;
     use std::io::{self, Read, Seek, Write};
     use std::os::unix::process::ExitStatusExt;
@@ -41,27 +41,39 @@ mod deposit {
         }
     }
 
-    fn cli(verb: &str) -> Command {
-        let mut command = Command::new("dotnet");
-        command.args([
-            "run",
-            "--project",
-            PROJECT,
-            "--configuration",
-            "Release",
-            "--",
-            verb,
-        ]);
-        command
-    }
-
     struct Deposit<'a> {
         command: &'a str,
         module: String,
         report: PathBuf,
+        managed: Option<PathBuf>,
     }
 
     impl Deposit<'_> {
+        fn cli(&self, verb: &str) -> Command {
+            let mut command = Command::new("dotnet");
+            if let Some(managed) = &self.managed {
+                command.arg(managed.join("StrataLint.dll"));
+                if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
+                {
+                    command.env(
+                        "STRATALINT_LEAN_PRODUCER_DLL",
+                        managed.join("StrataLint.Lean.dll"),
+                    );
+                }
+            } else {
+                command.args([
+                    "run",
+                    "--project",
+                    PROJECT,
+                    "--configuration",
+                    "Release",
+                    "--",
+                ]);
+            }
+            command.arg(verb);
+            command
+        }
+
         fn step(&self, label: &str, child: &mut Command) -> Result<(), Failure> {
             eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
             check(child.env("STRATALINT_LEAN_REPORT", &self.report))
@@ -71,7 +83,8 @@ mod deposit {
             // The ledger returns a silent status 1 only for absent membership.
             // Capture both streams in their write order, including launcher diagnostics.
             let mut output = tempfile::tempfile()?;
-            let status = cli("ledger-frozen")
+            let status = self
+                .cli("ledger-frozen")
                 .args(["--target", &self.module])
                 .env("STRATALINT_LEAN_REPORT", &self.report)
                 .stdout(output.try_clone()?)
@@ -140,7 +153,7 @@ mod deposit {
             }
             self.step(
                 "deposit-header-check",
-                cli("deposit-header-check").args([
+                self.cli("deposit-header-check").args([
                     "--target",
                     &self.module,
                     "--protected-base",
@@ -174,7 +187,7 @@ mod deposit {
                 Membership::Absent => {
                     self.step(
                         &format!("ledger-align --add {}", self.module),
-                        cli("ledger-align").args([
+                        self.cli("ledger-align").args([
                             "--add",
                             &self.module,
                             "--candidate-lean-report",
@@ -216,7 +229,10 @@ mod deposit {
             eprintln!("PLAYBOOK_INVALID GID does not resolve to a Lean module: {gid}");
             return Err(Failure(2));
         };
+        let managed = env::current_exe()?.with_file_name("managed");
+        let aggregate = Path::new("Meta/tools-release.json").is_file();
         let job = Deposit {
+            managed: use_packaged_ledger(aggregate, managed.is_dir()).then_some(managed),
             command: action,
             module,
             report: env::current_dir()?.join(REPORT),

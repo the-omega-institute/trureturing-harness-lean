@@ -34,9 +34,14 @@ import json, os, sys
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if name == "dotnet":
-    assert args[:6] == ["run","--project","tools/StrataLint.Cli/StrataLint.Cli.csproj",
-                        "--configuration","Release","--"]
-    step = args[6]
+    if args[:1] == ["run"]:
+        assert args[:6] == ["run","--project","tools/StrataLint.Cli/StrataLint.Cli.csproj",
+                            "--configuration","Release","--"]
+        step = args[6]
+    else:
+        assert args[0] == os.environ["EXPECTED_LEDGER"]
+        assert os.environ["STRATALINT_LEAN_PRODUCER_DLL"] == os.environ["EXPECTED_PRODUCER"]
+        step = args[1]
 elif name == "make":
     step = args[0]
 else:
@@ -112,6 +117,29 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
             message, again = self.run_deposit(command, self.base, GID)
             self.assertNotIn("ledger-align",[c[0] for c in again])
             self.assertIn("module-already-frozen",message)
+
+    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical shell uses the host project")
+    def test_packaged_first_freeze_and_aggregate_selection(self):
+        package = self.root / "issued package"
+        managed = package / "managed"
+        managed.mkdir(parents=True)
+        self.program = package / "trureturing-lean-deposit"
+        shutil.copy2(PROGRAM, self.program)
+        self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
+        self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
+        self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
+        _, calls = self.run_deposit()
+        ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
+        self.assertEqual([row[0] for row in ledger], ["deposit-header-check", "ledger-frozen", "ledger-align", "ledger-frozen"])
+        self.assertTrue(all(row[1][:2] == [self.env["EXPECTED_LEDGER"], row[0]] for row in ledger))
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "override.dll")
+        _, calls = self.run_deposit("deposit-uncovered", self.base, GID)
+        self.assertNotIn("ledger-align", [row[0] for row in calls])
+        (self.root / "Meta").mkdir(exist_ok=True)
+        (self.root / "Meta/tools-release.json").touch()
+        _, calls = self.run_deposit()
+        header, = [row for row in calls if row[0] == "deposit-header-check"]
+        self.assertEqual(header[1][:3], ["run", "--project", "tools/StrataLint.Cli/StrataLint.Cli.csproj"])
 
     def test_invalid_invocations(self):
         for args in [["deposit","HEAD"], ["other","HEAD",GID], ["deposit","HEAD","D5/Absent.result"],

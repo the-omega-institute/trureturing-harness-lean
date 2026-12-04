@@ -112,5 +112,83 @@ sys.exit(code)
         self.assertEqual(json.loads((self.root / 'received.json').read_bytes())[0], '  ')
 
 
+class FullPreparation(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        reader = self.root / 'tools/scripts/report/lean-report-selection.py'
+        reader.parent.mkdir(parents=True)
+        reader.write_text("""class Selection:
+    def __init__(self, repository):
+        assert repository.is_dir()
+    def modules(self):
+        return {'D5.Real': 'D5/Real.lean', 'Reg.Other': 'Reg/Other.lean'}
+""")
+        producer = self.root / 'public producer.dll'
+        producer.touch()
+        self.env = os.environ | dict(FULL_BUILD='1', STRATALINT_LEAN_PRODUCER_DLL=str(producer),
+                                     PATH=str(self.root) + os.pathsep + os.environ['PATH'])
+        self.env.pop('STRATALINT_LEAN_BUILD_TARGETS', None)
+        for name, body in {
+            'dotnet': """assert sys.argv[1:] == [os.environ['STRATALINT_LEAN_PRODUCER_DLL'], 'lean-utility-input']
+print(json.dumps([{'modulePath': 'D5/Real.lean', 'claimModule': 'Claims.Real'},
+                  {'modulePath': 'Reg/Other.lean', 'claimModule': 'Claims.Real'},
+                  {'modulePath': 'Else.lean', 'claimModule': 'Claims.Out'}]))
+sys.exit(int(os.environ.get('FAIL_DISCOVERY', '0')))
+""",
+            'bash': """mode = sys.argv[2]
+assert sys.argv[1] == 'tools/scripts/worktree/lean-cache-run.sh'
+row = [mode, *sys.argv[3:]] if mode == '--build-report-programs' else [mode, json.loads(pathlib.Path(sys.argv[3]).read_bytes())]
+with open('calls.jsonl', 'a') as out:
+    print(json.dumps(row), file=out)
+print(mode)
+print(mode + ' stderr', file=sys.stderr)
+if os.environ.get('FAIL_STAGE') == mode:
+    sys.exit(37)
+""",
+        }.items():
+            exe = self.root / name
+            exe.write_text('#!/usr/bin/env python3\nimport json, os, pathlib, sys\n' + body)
+            exe.chmod(0o755)
+
+    def call(self, **extra):
+        log = self.root / 'calls.jsonl'
+        log.unlink(missing_ok=True)
+        p = subprocess.run([PROGRAM, '--full'], cwd=self.root, env=self.env | extra, capture_output=True)
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return p, calls
+
+    def test_programs_and_registered_utility_claims(self):
+        p, calls = self.call(STRATALINT_LEAN_BUILD_TARGETS='["B.A/X","A","A"]')
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b'', b''))
+        self.assertEqual(calls, [['--build-report-programs', 'A', 'B.A/X', 'leanInspector/inputDiscovery',
+                                  'leanInspector/reportInspector', 'leanInspector/reportWorkspace'],
+                                 ['--build-report-modules', ['Claims.Real', 'D5.Real',
+                                                            'LeanInformationAudit.TemplateEnrollment', 'Reg.Other']]])
+        p, calls = self.call()
+        self.assertEqual(p.returncode, 0)
+        self.assertIn('reg/Reg', calls[0])
+
+    def test_explicit_full_consent_and_program_validation_precede_compilation(self):
+        for flags in ({'FULL_BUILD': flag} for flag in ('', '0', '01')):
+            p, calls = self.call(**flags)
+            self.assertEqual((p.returncode, calls), (2, []))
+            self.assertIn(b'full report preparation requires FULL_BUILD=1', p.stderr)
+        for invalid in ('{}', 'null', '["A/B/C"]', '["A/"]', '["/B"]', '["9a"]', '["A/-bad"]', '[false]'):
+            p, calls = self.call(STRATALINT_LEAN_BUILD_TARGETS=invalid)
+            self.assertEqual((p.returncode, calls), (2, []))
+            self.assertIn(b'invalid preparation targets', p.stderr)
+
+    def test_discovery_and_compiler_failures_stop_in_order(self):
+        p, calls = self.call(FAIL_DISCOVERY='39')
+        self.assertEqual((p.returncode, calls), (39, []))
+        for count, stage in enumerate(('--build-report-programs', '--build-report-modules'), 1):
+            p, calls = self.call(FAIL_STAGE=stage)
+            self.assertEqual((p.returncode, len(calls), calls[-1][0]), (37, count, stage))
+            self.assertIn(stage.encode() + b' stderr', p.stderr)
+            self.assertEqual(p.stdout, b'')
+
+
 if __name__ == '__main__':
     unittest.main()

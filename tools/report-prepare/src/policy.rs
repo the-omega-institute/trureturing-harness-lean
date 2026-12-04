@@ -8,6 +8,23 @@ pub fn needs_producer_build(selection: &[u8]) -> bool {
     selection.is_empty()
 }
 
+/// A full build is explicitly enabled with the single ASCII byte '1'.
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == (flag.len() == 1 && flag[0] == 49u8)))]
+pub fn full_build_enabled(flag: &[u8]) -> bool {
+    flag.len() == 1 && flag[0] == 49u8
+}
+
+/// The character grammar of package and target names in the adopted program list.
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == ((65 <= byte <= 90) || (97 <= byte <= 122)
+        || (!first && ((48 <= byte <= 57) || byte == 95 || byte == 46)))))]
+pub fn program_character(byte: u8, first: bool) -> bool {
+    (65u8 <= byte && byte <= 90u8)
+        || (97u8 <= byte && byte <= 122u8)
+        || (!first && ((48u8 <= byte && byte <= 57u8) || byte == 95u8 || byte == 46u8))
+}
+
 /// POSIX wait observations supplied by the process runner are either an exit
 /// code or a terminating signal, just as in Python's subprocess.returncode.
 #[cfg_attr(verus_keep_ghost, verus_spec(code => requires

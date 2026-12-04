@@ -24,6 +24,7 @@
       "dependency-cache-policy",
       "frozen-refresh-policy",
       "deposit-policy",
+      "lake-build-plan-policy",
       "lean-toolchain-policy"
     ],
     "bind": [

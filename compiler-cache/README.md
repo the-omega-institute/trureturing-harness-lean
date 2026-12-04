@@ -1,0 +1,43 @@
+# Lean compiler module restore
+
+For a single requested module in a promoted compiler publication, the adapter checks the current Lean toolchain, dependency partitions, compiler flags, transitive compiler input, named target, shard membership, archive length and SHA-256 before installing its compiler products. The host supplies Lake module inputs. For ordinary root-package modules the standalone adapter checks the physical shard membership, assembly provenance, trace and sidecars. Chrono Cache authenticates and unpacks the archive, then installs the requested file group with conflict protection. The host handles backend variants and native plugin outputs.
+
+Build with the toolchain selected in this directory and use Python 3.12 or newer. The Rust binaries and Verus share the production policies in `src/policy.rs`, `src/route_policy.rs`, `src/publication_policy.rs`, `src/report_policy.rs` and the Lean header predicate in `src/leaf.rs`. The compiler input covers the module graph, sources, package configuration and dependency pins. Chrono Cache v0.1.11-alpha.10 reads the staged files under the declared cache policy. Its release source is `d7493aea72ce06d67e7b0d22e4dc4a00ad31d07a`. The workflow pins the Linux x86-64, Linux arm64 and macOS arm64 assets by SHA-256.
+
+```sh
+cd compiler-cache
+cargo build --release --locked
+bin="${CARGO_TARGET_DIR:-$PWD/target}/release"
+python3 restore.py --repository "$TRURETURING" --version "$PUBLISHED_TAG" \
+  --module "$LEAN_MODULE" --destination "$PRIVATE_BUILD" \
+  --chrono-cache "$CHRONO_CACHE" --admission "$bin/trureturing-compiler-cache"
+```
+
+Supply absolute paths to both executables. The adapter locates the publication reader beside the resolved `--admission` executable. The compatibility layout uses the host bundle installed with `make install-tools`. Use a destination exclusively owned by the caller. The native install stages files in a private directory inside the destination so Chrono can hard-link them even when the destination is a separate mount. The host retains its writer lock when invoking this adapter within an existing restore. A successful standalone restore prints the module and exits 0. Rejected metadata, unavailable assets, local conflicts and child process errors exit 2.
+
+The production Rust function `allow_restore` justifies granting permission only when both module identities, serialized environments and transitive keys match, the requested member occurs exactly once in the shard, the positive byte counts match and the 64-byte digest readings agree. The Rust entry reads typed publication records, checks their shared identity and validates the planner's consumer and staged archive path. Trusted inputs include the host's release promotion and immutable asset transport, Lean/Lake facts, the host's transitive key and installation routines, Serde, SHA-256, Chrono file observations, the private staging filesystem and the compiled executables.
+
+Run `mise run harness-check` from the repository root. The registered proofs use the four production Rust entry points as roots. The compiler admission binary covers both archive admission and the ordinary Lean header predicate. The packaging workflow builds and tests each platform with the released planner. The CLI fixtures cover mismatched toolchains, keys and publications, absent and repeated members, equal-length archive corruption, empty files and missing files. The host can revert its component pin independently and run the existing compiler restore.
+
+The platform archive exposes `trureturing-lean-cache-fetch` through its `bin` directory. The packaging step uses that executable to write the Python adapters and Lake observation helper from the sources included at compile time. Run the host Make target from the consuming checkout with the candidate component pinned there. To exercise a historical publication, use a clean standalone clone at the producing commit. `LEAN_CACHE_REPOSITORY` points at that checkout and the command installs products under its `.lake/build`.
+
+```sh
+source_commit=$(git -C "$HISTORICAL_CHECKOUT" rev-parse HEAD)
+make -C "$HOST_CHECKOUT" lean-cache-from-github-without-mathlib \
+  LEAN_CACHE_REPOSITORY="$HISTORICAL_CHECKOUT" \
+  LEAN_CACHE_TAG="lean-modules-$source_commit" LEAN_CACHE_TARGETS="$LEAN_MODULE"
+```
+
+For an addressed verified compiler publication at a clean producing checkout, the fetch command can restore an ordinary root-package module and its paired report without installing the tools bundle. Use the installed Inspector entry point `trureturing-lean-report`, `chrono-cache` v0.1.11-alpha.10, `gh` and the checkout's Lean toolchain on PATH. The launcher applies its verified route before opening the release. Native publication and report readers check the Git ref, source, archive owner, module membership and paired compiler identity. The native reader derives the compiler key from the current source, resolved package topology, compiler environment and Lake settings. The independent Inspector validates the report and provenance and Lake reads its trace and binary hash. The cache writer guard covers publication reads and the final group installation.
+
+The addressed route accepts a single root-package target with no imports, backend overlays, native plugins or additional report inputs. The selected compiler and report shards must belong to their respective addressed releases. A successful fetch reports `compiler_restored=1` and `reports_restored=1`. A local conflict rejects the whole paired group.
+
+`LEAN_COMPILER_CACHE=bundle` selects the consuming checkout's pinned tools even when `LEAN_CACHE_REPOSITORY` points at a historical checkout. For a separate historical input, run `make -C "$HISTORICAL_CHECKOUT" install-tools` before invoking this compatibility reader. It reads the input revision’s installed Inspector package sources to reconstruct its module graph. The consuming checkout supplies the reader that interprets the release’s promotion marker.
+
+The protected verification job can call `trureturing-compiler-publication select-sparse-verification [--previous-commit-only]` from the checked-out host with its pinned tools installed. Set `LEAN_CACHE_RELEASE_SPARSE_ONLY=1` and use the job's verification namespace and GitHub identity. The Rust selector examines candidates in publication order and decides whether to inspect, skip or accept each volume. Its Verus predicates check the physical schema, exact namespace and the strict-ancestor option before inspection, then require authenticated producer ancestry and matching Lake inputs to accept the candidate. The embedded observation driver uses the pinned host's shared install lock, protected publisher identity checks, Release manifest validation, Lake observation and existing result writer. It writes the selected tag, producer and digest to the existing GitHub outputs. The host can revert the single sparse verification step to its pinned `select-base` command.
+
+The protected general lookup runs `trureturing-compiler-publication select-verification-base [--previous-commit-only]`. The verifier accepts the first supported candidate in publication order across the host's compatible partitions. Legacy v4 archives require a verified producer. Indexed v5 archives and v6 volumes also require current Lake inputs. The direct sparse lookup retains its named v6 namespace requirement.
+
+For verification jobs, `trureturing-compiler-publication install-verification-base TAG PRODUCER MANIFEST_SHA256` installs the selected predecessor in the current protected checkout. It compares the producer and downloaded manifest digest before authenticating provenance and indexed Lake inputs. Native v6 volumes can use sparse installation when requested. A declined sparse plan uses the full restore under the same cache lock. The pinned host provides authenticated manifest and payload I/O, atomic installation and the existing GitHub outputs.
+
+For a prebuilt protected verification source, `trureturing-compiler-publication publish-verified-indexed REPOSITORY SOURCE_REF SOURCE_SHA` writes a v5 indexed snapshot or v6 physical volumes. The consuming checkout supplies its pinned Lake packer, authenticated GitHub transport, locks, scoped restore and full restore. The Rust writer admits the draft locator, checks the scoped byte count and file comparisons and requires successful full installation before promotion. It accepts predecessor retirement for a read-back physical publication, then the host verifies the predecessor's namespace and ownership. Build-and-publish and unindexed operations retain their existing entry.

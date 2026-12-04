@@ -1,0 +1,106 @@
+name: Compiler cache
+on:
+  pull_request:
+    branches: [dev, feature/124-addressed-compiler-fetch]
+  push:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  compiler-cache:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: chrono-cache-linux-x86_64
+            sha256: 31ee20c6477fa07ae4661ba7137b90f640718ec6d321459f6c41ef67c00a38d8
+          - runner: ubuntu-24.04-arm
+            asset: chrono-cache-linux-aarch64
+            sha256: cb195f3fe4a0624eaf0f03c5979becdc27bc7195f8559a134e116d6393786568
+          - runner: macos-15
+            asset: chrono-cache-macos-aarch64
+            sha256: be2d6967deba24f47b3a56f9be2709b88664007b91cadfdf8f581653f6918b8b
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: matrix.runner != 'ubuntu-24.04-arm'
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Build and exercise the adapter with the released planner
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
+          export CHRONO_CACHE="$RUNNER_TEMP/chrono-cache"
+          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-cache/releases/download/v0.1.11-alpha.10/$ASSET" -o "$CHRONO_CACHE"
+          echo "$SHA256  $CHRONO_CACHE" | shasum -a 256 --check
+          chmod +x "$CHRONO_CACHE"
+          (
+            cd compiler-cache
+            cargo fmt --check
+            cargo build --locked --release
+            cargo test --locked --all-targets
+          )
+          python3 -B compiler-cache/tests/admission.py "$CHRONO_CACHE" compiler-cache/target/release/trureturing-compiler-cache
+      - name: Verify the production compiler and report entry points
+        if: matrix.runner != 'ubuntu-24.04-arm'
+        run: |
+          mise trust
+          mise install http:verus
+          verifier=$(mise which verus)
+          for source in compiler-cache/src/main.rs compiler-cache/src/bin/*.rs; do
+            root=$(basename "$source" .rs)
+            "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 "$source" -o "$RUNNER_TEMP/$root.rlib"
+          done
+      - name: Read the pinned Lake publication and recovery modules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: 18c9edf43bf3facb18eee17d9a4d2ddb77bd3f46
+          path: publication-observations
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/scripts/maintenance_log.py
+            /tools/scripts/report/lean-report-selection.py
+            /tools/scripts/worktree/lean_artifact_inventory.py
+            /tools/scripts/worktree/lean_cache.py
+            /tools/scripts/worktree/lean_cache_release.py
+            /tools/scripts/worktree/lean_cache_release_io.py
+            /tools/scripts/worktree/lean_cache_topology.py
+            /tools/scripts/worktree/lean_compile_layers.py
+            /tools/scripts/worktree/lean_release_index.py
+            /tools/scripts/worktree/lean_release_sparse.py
+            /tools/scripts/worktree/lean_release_sparse_pack.py
+            /tools/scripts/worktree/lean_release_volume_remote.py
+            /tools/scripts/worktree/lean_release_volumes.py
+      - name: Package the installed fetch command and admission inputs
+        env:
+          PLANNER_ASSET: ${{ matrix.asset }}
+        run: |
+          platform=${PLANNER_ASSET#chrono-cache-}
+          package="$RUNNER_TEMP/trureturing-compiler-cache"
+          mkdir -p "$package/bin"
+          inputs="$GITHUB_WORKSPACE/compiler-cache/publication-inputs.sha256"
+          (cd publication-observations && shasum -a 256 --check "$inputs")
+          while read -r digest path; do
+            mkdir -p "$package/lib/publication/$(dirname "$path")"
+            cp "publication-observations/$path" "$package/lib/publication/$path"
+          done < "$inputs"
+          install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-compiler-publication,trureturing-report-admission,trureturing-lean-cache-fetch} "$package/bin/"
+          "$package/bin/trureturing-lean-cache-fetch" --package-scripts "$package/bin"
+          install -m 644 compiler-cache/{cache.json,registry.json} "$package/bin/"
+          install -m 644 .chrono-harness/licenses/trureturing-Apache-2.0.txt "$package/LICENSE"
+          tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-compiler-cache-${{ matrix.runner }}
+          path: ${{ runner.temp }}/trureturing-compiler-cache-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3

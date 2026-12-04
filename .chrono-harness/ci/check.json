@@ -70,6 +70,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "compiler-cache-tests": {
+        "tests": [
+          "test:compiler-cache-tests"
+        ],
+        "report_path": ".chrono-harness/state/compiler-cache-tests/check.json"
       }
     },
     "shared_operations": {},

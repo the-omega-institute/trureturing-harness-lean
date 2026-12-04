@@ -66,6 +66,23 @@ jobs:
           while IFS= read -r source; do
             git diff --no-index --exit-code -- "pinned-tools-source/$source" "$COMPILED_JUDGE_TEST_PAYLOAD/$source"
           done < "$RUNNER_TEMP/planning-files.txt"
+          python3 - "$COMPILED_JUDGE_TEST_PAYLOAD/engineering-project-files.txt" <<'PYTHON'
+          import hashlib, pathlib, subprocess, sys
+          source = pathlib.Path("pinned-tools-source")
+          tree = subprocess.check_output(["git", "-C", source, "ls-tree", "-rz", "HEAD", "--", "tools"])
+          records = {}
+          for row in tree.split(b"\0"):
+              if not row:
+                  continue
+              metadata, path = row.split(b"\t", 1)
+              if path.endswith(b".csproj"):
+                  mode, kind, _ = metadata.split()
+                  assert kind == b"blob" and mode in (b"100644", b"100755")
+                  digest = hashlib.sha256((source / path.decode()).read_bytes()).hexdigest().encode()
+                  records[path] = b"\t".join((mode, digest, path)) + b"\n"
+          expected = b"".join(records[name] for name in sorted(records))
+          assert expected and expected == pathlib.Path(sys.argv[1]).read_bytes()
+          PYTHON
           for name in BannedSymbols.txt BannedSymbols.Determinism.txt BannedSymbols.Guid.txt; do
             input="tools/Architecture/$name"
             git diff --no-index --exit-code -- "pinned-tools-source/$input" "$COMPILED_JUDGE_TEST_PAYLOAD/build-inputs/$input"

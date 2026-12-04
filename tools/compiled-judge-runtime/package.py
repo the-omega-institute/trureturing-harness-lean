@@ -3,6 +3,7 @@
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,11 +40,16 @@ MANAGED_INPUTS = (
 )
 
 
-def extract(source, destination, paths):
-    git = ["git", "-C", source]
+def pinned_git_environment():
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
     for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         env.pop(variable, None)
+    return env
+
+
+def extract(source, destination, paths):
+    git = ["git", "-C", source]
+    env = pinned_git_environment()
     tree = subprocess.check_output(
         [*git, "--literal-pathspecs", "ls-tree", "-rz", "--full-tree", REVISION, "--", *paths],
         env=env,
@@ -102,6 +108,23 @@ def retain_planning_sources(source, scratch, payload):
     (payload / "inspector-planning-files.txt").write_text(
         "".join(path + "\n" for path in paths), encoding="utf-8"
     )
+
+
+def record_engineering_projects(source, scratch, payload):
+    listing = subprocess.check_output(
+        ["git", "-C", source, "ls-tree", "-rz", "--name-only", "--full-tree", REVISION, "--", "tools"],
+        env=pinned_git_environment(),
+    )
+    paths = sorted(os.fsdecode(path) for path in listing.split(b"\0") if path.endswith(b".csproj"))
+    if not paths:
+        raise ValueError(f"no engineering projects at {REVISION}")
+    extract(source, scratch, paths)
+    with (payload / "engineering-project-files.txt").open("w", encoding="utf-8", newline="\n") as record:
+        for path in paths:
+            original = scratch / path
+            mode = "100755" if original.stat().st_mode & 0o111 else "100644"
+            digest = hashlib.sha256(original.read_bytes()).hexdigest()
+            record.write(f"{mode}\t{digest}\t{path}\n")
 
 
 def publish(root, payload):
@@ -191,6 +214,7 @@ def main():
             managed_source = stage / "source"
             extract(args.tools_git.resolve(), payload, runtime_files)
             retain_planning_sources(args.tools_git.resolve(), stage / "planning", payload)
+            record_engineering_projects(args.tools_git.resolve(), stage / "projects", payload)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}

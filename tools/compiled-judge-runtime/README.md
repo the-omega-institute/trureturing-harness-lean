@@ -4,6 +4,8 @@ The runtime supplies the compiler cache launcher, Inspector workspaces, compiled
 
 The archive also carries the original Lean modules under the Inspector and Inspector interface directories. The change planner reads their paths from `inspector-planning-files.txt`. The runtime uses `runtime-files.txt` to select files for host activation.
 
+The historical engineering project inventory is available in `engineering-project-files.txt`. Each row records the Git mode, SHA-256 of the original project file and its repository path in ordinal path order.
+
 ## Run
 
 With the archive extracted or installed by the host's versioned mise binding, put its executable and the pinned `trureturing-compiled-judge` on PATH. The runtime resolves its payload next to the physical executable.

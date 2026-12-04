@@ -48,7 +48,7 @@ mod native {
     const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | prepare-full]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -491,15 +491,20 @@ mod native {
                 )?,
                 FROZEN,
             ),
-            Entry::Prepare => {
+            Entry::Prepare | Entry::PrepareFull => {
                 let mut prepare = pinned_driver(
                     &root,
                     "Meta/report-prepare",
                     "http:trureturing-report-prepare",
                     PREPARE,
                 )?;
-                let roots = roots.ok_or("missing explicit report roots")?;
-                prepare.arg("--targets").arg(roots);
+                if matches!(entry, Entry::PrepareFull) {
+                    prepare.arg("--full");
+                } else {
+                    prepare
+                        .arg("--targets")
+                        .arg(roots.ok_or("missing explicit report roots")?);
+                }
                 if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
                 {
                     directories(package, Path::new("managed"), false)?;
@@ -551,10 +556,14 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
-                let frozen = suffix.first().is_some_and(|arg| arg == "frozen-refresh");
-                let prepare_roots =
-                    matches!(suffix, [entry, roots] if entry == "prepare" && !roots.is_empty());
-                let Some(selected) = entry(suffix.len(), frozen, prepare_roots) else {
+                let requested = match suffix.first().map(|arg| arg.as_bytes()) {
+                    Some(b"frozen-refresh") => Some(Entry::Frozen),
+                    Some(b"prepare-full") => Some(Entry::PrepareFull),
+                    Some(b"prepare") => Some(Entry::Prepare),
+                    _ => None,
+                };
+                let has_roots = suffix.get(1).is_some_and(|roots| !roots.is_empty());
+                let Some(selected) = entry(suffix.len(), requested, has_roots) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };

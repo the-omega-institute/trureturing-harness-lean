@@ -35,25 +35,32 @@ pub enum Entry {
     Judge,
     Frozen,
     Prepare,
+    PrepareFull,
 }
 
 /// Preparation and frozen refresh fingerprint the host sources registered by its producer.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected != Entry::Judge)))]
 pub fn needs_registered_inputs(selected: &Entry) -> bool {
-    matches!(selected, Entry::Frozen | Entry::Prepare)
+    matches!(
+        selected,
+        Entry::Frozen | Entry::Prepare | Entry::PrepareFull
+    )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
-    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && frozen),
-    (result == Some(Entry::Prepare)) <==> (suffix_count == 2 && prepare_roots),
-    (result == None::<Entry>) <==> !(suffix_count == 0 || (suffix_count == 1 && frozen) || (suffix_count == 2 && prepare_roots)),
+    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Some(Entry::Frozen)),
+    (result == Some(Entry::PrepareFull)) <==> (suffix_count == 1 && requested == Some(Entry::PrepareFull)),
+    (result == Some(Entry::Prepare)) <==> (suffix_count == 2 && requested == Some(Entry::Prepare) && has_roots),
+    result != Some(Entry::Judge) && result != Some(Entry::Frozen) &&
+      result != Some(Entry::PrepareFull) && result != Some(Entry::Prepare) ==> result == None::<Entry>,
 ))]
-pub fn entry(suffix_count: usize, frozen: bool, prepare_roots: bool) -> Option<Entry> {
-    match suffix_count {
-        0 => Some(Entry::Judge),
-        1 if frozen => Some(Entry::Frozen),
-        2 if prepare_roots => Some(Entry::Prepare),
+pub fn entry(suffix_count: usize, requested: Option<Entry>, has_roots: bool) -> Option<Entry> {
+    match (suffix_count, requested) {
+        (0, _) => Some(Entry::Judge),
+        (1, Some(Entry::Frozen)) => Some(Entry::Frozen),
+        (1, Some(Entry::PrepareFull)) => Some(Entry::PrepareFull),
+        (2, Some(Entry::Prepare)) if has_roots => Some(Entry::Prepare),
         _ => None,
     }
 }

@@ -495,7 +495,7 @@
       }
     },
     {
-      "path": "compiler-cache/custom-v4-inputs.sha256",
+      "path": "compiler-cache/publication-inputs.sha256",
       "owner": "compiler-cache-publication",
       "surface": "product",
       "cost": "unmeasured",
@@ -507,6 +507,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/custom_v4.py"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/write_snapshot.py"
         }
       ],
       "verification": {

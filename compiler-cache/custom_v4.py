@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 
 binary, mode, directory, reference, source = sys.argv[1:]
-scripts = Path(binary).resolve().parent.parent / "lib/custom-v4/tools/scripts/worktree"
+scripts = Path(binary).resolve().parent.parent / "lib/publication/tools/scripts/worktree"
 sys.path.insert(0, str(scripts))
 import lean_cache_release as lake
 

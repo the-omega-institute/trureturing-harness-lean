@@ -663,14 +663,26 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "publish-candidate-v4")
+    {
+        return custom_v4::runtime::run(&args[1..], false, true);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--candidate-v4-sequence")
+    {
+        return custom_v4::runtime::run(&args[1..], true, true);
+    }
     if args.first().is_some_and(|arg| arg == "publish-custom-v4") {
-        return custom_v4::runtime::run(&args[1..], false);
+        return custom_v4::runtime::run(&args[1..], false, false);
     }
     if args
         .first()
         .is_some_and(|arg| arg == "--custom-v4-sequence")
     {
-        return custom_v4::runtime::run(&args[1..], true);
+        return custom_v4::runtime::run(&args[1..], true, false);
     }
     if args
         .first()

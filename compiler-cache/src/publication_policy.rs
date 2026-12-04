@@ -496,6 +496,7 @@ pub enum CustomAction {
     CheckSource,
     Inspect,
     RefuseDraft,
+    RefuseExisting,
     ValidateExisting,
     Exists,
     Pack,
@@ -503,6 +504,8 @@ pub enum CustomAction {
     Upload,
     Promote,
     ReadBack,
+    Recover,
+    Recovered,
     Prune,
     Invalid,
 }
@@ -521,41 +524,65 @@ pub enum CustomObservation {
     Promoted,
     Confirmed,
     Failed,
+    Installed,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result is Inspect) == (previous is CheckSource && observation is Source),
     (result is RefuseDraft) == (previous is Inspect && observation is Draft),
-    (result is ValidateExisting) == (previous is Inspect && observation is Existing),
+    (result is ValidateExisting) == (!candidate && previous is Inspect && observation is Existing),
+    (result is RefuseExisting) == (candidate && previous is Inspect && observation is Existing),
     (result is Exists) == (previous is ValidateExisting && observation is Validated),
     (result is Pack) == (previous is Inspect && observation is Missing),
     (result is Create) == (previous is Pack && observation is Packed),
     (result is Upload) == (previous is Create && observation is Created),
     (result is Promote) == (previous is Upload && observation is Uploaded),
-    (result is ReadBack) == (previous is Promote && observation is Promoted),
-    (result is Prune) == (previous is ReadBack && observation is Confirmed),
+    (result is ReadBack) == (!candidate && previous is Promote && observation is Promoted),
+    (result is Recover) == (candidate && previous is Promote && observation is Promoted),
+    (result is Recovered) == (candidate && previous is Recover && observation is Installed),
+    (result is Prune) == (!candidate && previous is ReadBack && observation is Confirmed),
 ))]
-pub fn custom_v4_next(previous: &CustomAction, observation: &CustomObservation) -> CustomAction {
+pub fn custom_v4_next(
+    previous: &CustomAction,
+    observation: &CustomObservation,
+    candidate: bool,
+) -> CustomAction {
     use CustomAction as A;
     use CustomObservation as O;
     match (previous, observation) {
         (A::CheckSource, O::Source) => A::Inspect,
         (A::Inspect, O::Draft) => A::RefuseDraft,
-        (A::Inspect, O::Existing) => A::ValidateExisting,
+        (A::Inspect, O::Existing) => {
+            if candidate {
+                A::RefuseExisting
+            } else {
+                A::ValidateExisting
+            }
+        }
         (A::ValidateExisting, O::Validated) => A::Exists,
         (A::Inspect, O::Missing) => A::Pack,
         (A::Pack, O::Packed) => A::Create,
         (A::Create, O::Created) => A::Upload,
         (A::Upload, O::Uploaded) => A::Promote,
-        (A::Promote, O::Promoted) => A::ReadBack,
-        (A::ReadBack, O::Confirmed) => A::Prune,
+        (A::Promote, O::Promoted) => {
+            if candidate {
+                A::Recover
+            } else {
+                A::ReadBack
+            }
+        }
+        (A::Recover, O::Installed) if candidate => A::Recovered,
+        (A::ReadBack, O::Confirmed) if !candidate => A::Prune,
         _ => A::Invalid,
     }
 }
 
 /// Remote errors after local admission are optional. Encoding and local observation errors remain hard.
-#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures code == if phase is CheckSource || phase is Pack { 2u8 } else { 0u8 }))]
-pub fn custom_v4_failure(phase: &CustomAction) -> u8 {
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures code == if candidate { 1u8 } else if phase is CheckSource || phase is Pack { 2u8 } else { 0u8 }))]
+pub fn custom_v4_failure(phase: &CustomAction, candidate: bool) -> u8 {
+    if candidate {
+        return 1;
+    }
     match phase {
         CustomAction::CheckSource | CustomAction::Pack => 2,
         _ => 0,

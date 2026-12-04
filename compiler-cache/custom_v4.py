@@ -9,7 +9,7 @@ import sys
 import tarfile
 import tempfile
 
-binary, directory, reference, source = sys.argv[1:]
+binary, mode, directory, reference, source = sys.argv[1:]
 scripts = Path(binary).resolve().parent.parent / "lib/custom-v4/tools/scripts/worktree"
 sys.path.insert(0, str(scripts))
 import lean_cache_release as lake
@@ -17,7 +17,8 @@ import lean_cache_release as lake
 
 @contextmanager
 def transaction():
-    with subprocess.Popen([binary, "--custom-v4-sequence"], stdin=subprocess.PIPE,
+    command = "--candidate-v4-sequence" if mode == "candidate" else "--custom-v4-sequence"
+    with subprocess.Popen([binary, command], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
         def exchange(fact):
             print(json.dumps(fact), file=child.stdin, flush=True)
@@ -36,7 +37,7 @@ def require(actual, expected):
         raise ValueError("unexpected v4 publication command: " + actual)
 
 
-def publish(root, partition, step):
+def publish(root, partition, candidate, step):
     deadline = lake.operation_deadline()
     with tempfile.TemporaryDirectory(prefix="lean-release-") as tmp:
         stage = Path(tmp)
@@ -49,22 +50,26 @@ def publish(root, partition, step):
             if partition != lake.partition_path(root):
                 raise ValueError("publication partition differs from the local tree")
             key = lake.release_key(root)
-            identity = lake.publication_identity(root, deadline)
+            identity = lake.publication_identity(root, deadline, candidate)
             require(step("source"), "inspect-release")
-            tag = lake.prefix(partition, key) + identity["publication_id"]
+            tag = lake.prefix(partition, key, candidate is not None) + identity["publication_id"]
             existing = lake.existing_release(tag, deadline)
             if existing is not None:
                 if existing["draft"]:
                     require(step("draft"), "refuse-draft")
                     lake.receipt("publish", "failed", _error=ValueError(),
                                  reason=f"exact release {tag} is an incomplete draft; refusing to modify it")
+                elif candidate is not None:
+                    require(step("existing"), "refuse-existing")
+                    lake.receipt("publish", "failed", _error=ValueError(),
+                                 reason=f"verification release {tag} already exists; refusing to replace it")
                 else:
                     require(step("existing"), "validate-existing")
                     lake.snapshot_manifest(partition, tag, stage, deadline, expected=identity,
                                            metadata=existing, cache_key=key)
                     require(step("validated"), "exists")
                     lake.receipt("publish", "exists", tag=tag, release_target=existing.get("target_commitish"), **identity)
-                return 0
+                return 1 if candidate is not None else 0
             require(step("missing"), "pack")
             with lake.MultipartArchiveOutput(stage, lake.ASSET, lake.CHUNK_BYTES, deadline) as out:
                 with tarfile.open(stage / lake.ASSET, "w:gz", compresslevel=1, fileobj=out) as archive:
@@ -82,16 +87,28 @@ def publish(root, partition, step):
                 str(manifest), "--repo", lake.REPO)
         require(step("uploaded"), "promote")
         lake.gh(deadline, "release", "edit", tag, "--repo", lake.REPO, "--draft=false")
-        require(step("promoted"), "read-back")
-        current = lake.existing_release(tag, deadline)
-        if current is None or current["draft"]:
-            raise ValueError(f"new snapshot {tag} is not readable as published; pruned nothing")
-        confirmed = stage / "confirmed"
-        confirmed.mkdir()
-        lake.snapshot_manifest(partition, tag, confirmed, deadline, expected=metadata,
-                               metadata=current, cache_key=key)
-        require(step("confirmed"), "prune")
-        pruned, error = lake.prune(partition, tag, deadline)
+        if candidate is not None:
+            require(step("promoted"), "recover")
+            for name in {lake.ASSET, *(part["name"] for part in metadata["parts"])}:
+                (stage / name).unlink(missing_ok=True)
+            downloaded, target = stage / "downloaded", stage / "verified-target"
+            downloaded.mkdir()
+            target.mkdir()
+            if not lake.restore_snapshot(target, partition, tag, downloaded, deadline, metadata, cache_key=key):
+                raise ValueError("candidate snapshot was not installed in the empty target")
+            require(step("installed"), "finish")
+            pruned, error = 0, None
+        else:
+            require(step("promoted"), "read-back")
+            current = lake.existing_release(tag, deadline)
+            if current is None or current["draft"]:
+                raise ValueError(f"new snapshot {tag} is not readable as published; pruned nothing")
+            confirmed = stage / "confirmed"
+            confirmed.mkdir()
+            lake.snapshot_manifest(partition, tag, confirmed, deadline, expected=metadata,
+                                   metadata=current, cache_key=key)
+            require(step("confirmed"), "prune")
+            pruned, error = lake.prune(partition, tag, deadline)
     lake.receipt("publish", "published", tag=tag, pruned=pruned, prune_error=error, **metadata)
     return 0
 
@@ -101,18 +118,24 @@ def main():
         os.environ["TRURETURING_MAINTENANCE_PARENT_RUN_ID"] = inherited
     os.environ.update(TRURETURING_MAINTENANCE_SCRIPT="lean-cache-publish",
                       TRURETURING_MAINTENANCE_REPOSITORY=str(Path.cwd()))
-    lake.CURRENT_OPERATION, lake.CURRENT_MODE = "publish", "production"
+    lake.CURRENT_OPERATION, lake.CURRENT_MODE = "publish", mode
     lake.LOG = lake.MaintenanceLog.from_environment()
     lake.LOG.emit("run_started", action="lean-cache-publish", operation=None)
     os.environ["TRURETURING_MAINTENANCE_RUN_ID"] = lake.LOG.run_id
-    lake.LOG.emit("operation_started", action="publish", operation="publish", mode="production")
+    lake.LOG.emit("operation_started", action="publish", operation="publish", mode=mode)
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lake.interrupt_release)
     code = 2
     try:
         root = Path(directory).resolve()
         with lake.tools_install_guard(root):
-            if reference or source:
+            candidate = None
+            if mode == "candidate":
+                if reference:
+                    raise ValueError("candidate mode requires an explicit local publication or exact fetch")
+                lake.partition_path(root)
+                candidate = lake.candidate_identity(root, source, lake.operation_deadline())
+            elif reference or source:
                 raise ValueError("explicit source parameters require verification mode")
             partition = lake.partition_path(root)
             if lake.REPO.lower() == "the-omega-institute/trureturing":
@@ -121,7 +144,7 @@ def main():
                 raise ValueError("sparse preparation requires the general publisher")
             with transaction() as step:
                 try:
-                    code = publish(root, partition, step)
+                    code = publish(root, partition, candidate, step)
                 except (OSError, EOFError, ValueError, TypeError, KeyError, subprocess.SubprocessError, tarfile.TarError) as error:
                     code = int(step("failed"))
                     lake.receipt("publish", "failed", _error=error, reason=str(error))
@@ -133,7 +156,7 @@ def main():
         lake.receipt("publish", "failed", _error=error, reason=str(error))
     finally:
         fields = lake.LOG_LAST
-        lake.LOG.finish(code, operation="publish", action="publish", mode="production", status=fields.get("status"),
+        lake.LOG.finish(code, operation="publish", action="publish", mode=mode, status=fields.get("status"),
                         outcome=fields.get("outcome"), stage=fields.get("phase"), error_type=fields.get("error_type"),
                         reason_code=fields.get("reason_code"))
     return code

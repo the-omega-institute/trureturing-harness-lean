@@ -39,28 +39,3 @@ pub fn process_code(wait_result: i32) -> i32 {
         wait_result
     }
 }
-
-/// Only printable ASCII excluding backslash and question mark belongs to registered paths.
-#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
-    allowed == (32 <= byte <= 126 && byte != 92 && byte != 63)))]
-pub fn registered_byte(byte: u8) -> bool {
-    (32u8 <= byte && byte <= 126u8) && byte != 92u8 && byte != 63u8
-}
-
-/// Exclusions precede selection. A required include needs a surviving file.
-#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
-    accepted == (optional || count > 0)))]
-pub fn include_satisfied(optional: bool, count: usize) -> bool {
-    optional || count > 0
-}
-
-/// Registered path components exclude the empty, current-directory and parent-directory names.
-#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
-    accepted == (component.len() > 0 &&
-        !(component.len() == 1 && component[0] == 46u8) &&
-        !(component.len() == 2 && component[0] == 46u8 && component[1] == 46u8))))]
-pub fn registered_component(component: &[u8]) -> bool {
-    !component.is_empty()
-        && !(component.len() == 1 && component[0] == 46)
-        && !(component.len() == 2 && component[0] == 46 && component[1] == 46)
-}

@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: da370f5fdaf7aa0e37f4baec5a262aa497b12b80
+          ref: 772d17098db953c833342dc3216ef0a42bebe043
           path: pinned-tools-source
           persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1

@@ -348,3 +348,64 @@ fn probes_the_runnable_bundle_before_returning_its_path() {
     );
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn promotion_follows_both_restores_and_retirement_follows_readback() {
+    let valid = vec![
+        json!({"observed":"staged","tag":"current","bytes":100}),
+        json!({"observed":"draft","tag":"current","draft":true,"id":7}),
+        json!({"observed":"scoped","bytes":10,"modules":2,"identical":true}),
+        json!({"observed":"restored","installed":true}),
+        json!({"observed":"published","tag":"current","draft":false,"confirmed":true,"physical":true,"previous":"previous"}),
+    ];
+    let exercise = |observations: &[Value]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("--verification-write-sequence")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        for item in observations {
+            writeln!(&mut pipe, "{item}").unwrap();
+        }
+        drop(pipe);
+        let result = child.wait_with_output().unwrap();
+        (
+            result.status.success(),
+            String::from_utf8(result.stdout).unwrap(),
+        )
+    };
+    assert_eq!(
+        exercise(&valid),
+        (
+            true,
+            "upload-draft\nrestore-scoped\nrestore-full\npromote\nretire\n".into()
+        )
+    );
+    for (step, key, value, refused) in [
+        (1, "tag", json!("other"), "restore-scoped"),
+        (1, "id", json!(0), "restore-scoped"),
+        (1, "draft", json!(false), "restore-scoped"),
+        (2, "bytes", json!(100), "restore-full"),
+        (2, "identical", json!(false), "restore-full"),
+        (3, "installed", json!(false), "promote"),
+        (4, "confirmed", json!(false), "retire"),
+        (4, "tag", json!("other"), "retire"),
+    ] {
+        let mut rows = valid.clone();
+        rows[step][key] = value;
+        let (success, commands) = exercise(&rows);
+        assert!(
+            !success && !commands.lines().any(|s| s == refused),
+            "{commands}"
+        );
+    }
+    for (key, value) in [("previous", json!("")), ("physical", json!(false))] {
+        let mut rows = valid.clone();
+        rows[4][key] = value;
+        let (success, commands) = exercise(&rows);
+        assert!(success && commands.ends_with("finish\n"));
+    }
+}

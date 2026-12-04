@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 
 launcher = Path.cwd()
-scripts = launcher / "tools/scripts/worktree"
+scripts = Path(sys.argv[1]).resolve().parent.parent / "lib/publication/tools/scripts/worktree"
 sys.path.insert(0, str(scripts))
 import lean_cache_release as host
 import lean_release_index as index
@@ -159,12 +159,10 @@ def publish(binary, root, partition, identity, physical, plan):
 def main(binary, repository, ref, source):
     root = Path(repository).resolve()
     host.CURRENT_OPERATION, host.CURRENT_MODE = "publish", "verification"
-    if (launcher / "tools/scripts/maintenance_log.py").is_file():
-        if parent := os.environ.get("TRURETURING_MAINTENANCE_RUN_ID"):
-            os.environ["TRURETURING_MAINTENANCE_PARENT_RUN_ID"] = parent
-        os.environ.pop("TRURETURING_MAINTENANCE_RUN_ID", None)
-        os.environ.update(TRURETURING_MAINTENANCE_SCRIPT="lean-cache-publish",
-                          TRURETURING_MAINTENANCE_REPOSITORY=str(launcher))
+    if parent := os.environ.pop("TRURETURING_MAINTENANCE_RUN_ID", None):
+        os.environ["TRURETURING_MAINTENANCE_PARENT_RUN_ID"] = parent
+    os.environ.update(TRURETURING_MAINTENANCE_SCRIPT="lean-cache-publish",
+                      TRURETURING_MAINTENANCE_REPOSITORY=str(launcher))
     host.LOG = host.MaintenanceLog.from_environment() if host.MaintenanceLog else None
     if host.LOG is not None:
         host.LOG.emit("run_started", action=os.environ.get("TRURETURING_MAINTENANCE_SCRIPT"), operation=None)

@@ -58,12 +58,12 @@ jobs:
             root=$(basename "$source" .rs)
             "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 "$source" -o "$RUNNER_TEMP/$root.rlib"
           done
-      - name: Read the pinned Lake v4 packaging and inventory observations
+      - name: Read the pinned Lake publication and recovery modules
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
           ref: 18c9edf43bf3facb18eee17d9a4d2ddb77bd3f46
-          path: v4-observations
+          path: publication-observations
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
@@ -74,6 +74,12 @@ jobs:
             /tools/scripts/worktree/lean_cache_release.py
             /tools/scripts/worktree/lean_cache_release_io.py
             /tools/scripts/worktree/lean_cache_topology.py
+            /tools/scripts/worktree/lean_compile_layers.py
+            /tools/scripts/worktree/lean_release_index.py
+            /tools/scripts/worktree/lean_release_sparse.py
+            /tools/scripts/worktree/lean_release_sparse_pack.py
+            /tools/scripts/worktree/lean_release_volume_remote.py
+            /tools/scripts/worktree/lean_release_volumes.py
       - name: Package the installed fetch command and admission inputs
         env:
           PLANNER_ASSET: ${{ matrix.asset }}
@@ -81,11 +87,11 @@ jobs:
           platform=${PLANNER_ASSET#chrono-cache-}
           package="$RUNNER_TEMP/trureturing-compiler-cache"
           mkdir -p "$package/bin"
-          inputs="$GITHUB_WORKSPACE/compiler-cache/custom-v4-inputs.sha256"
-          (cd v4-observations && shasum -a 256 --check "$inputs")
+          inputs="$GITHUB_WORKSPACE/compiler-cache/publication-inputs.sha256"
+          (cd publication-observations && shasum -a 256 --check "$inputs")
           while read -r digest path; do
-            mkdir -p "$package/lib/custom-v4/$(dirname "$path")"
-            cp "v4-observations/$path" "$package/lib/custom-v4/$path"
+            mkdir -p "$package/lib/publication/$(dirname "$path")"
+            cp "publication-observations/$path" "$package/lib/publication/$path"
           done < "$inputs"
           install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-compiler-publication,trureturing-report-admission,trureturing-lean-cache-fetch} "$package/bin/"
           "$package/bin/trureturing-lean-cache-fetch" --package-scripts "$package/bin"

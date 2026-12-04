@@ -7,6 +7,7 @@ mod discovery;
 mod environment;
 mod origin;
 mod pack;
+mod plan_units;
 mod policy;
 mod prepare;
 mod products;
@@ -354,6 +355,15 @@ fn main() -> ExitCode {
         match args.collect::<Vec<_>>().as_slice() {
             [plan, parts] => (collection::run(plan.as_ref(), parts.as_ref(), None), 1),
             _ => (Err("expected verify-results PLAN PARTS".into()), 2),
+        }
+    } else if args.next_if(|name| name == "plan-unit-rows").is_some() {
+        if args.next().is_some() {
+            (
+                Err("expected plan-unit-rows with a JSON plan on stdin".into()),
+                2,
+            )
+        } else {
+            (plan_units::run(), 1)
         }
     } else if args.next_if(|name| name == "collect-reports").is_some() {
         match args.collect::<Vec<_>>().as_slice() {

@@ -20,14 +20,17 @@ RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 42
 SOURCE_COUNT = 181
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
+ANALYZER_INPUTS = (
+    "tools/Architecture/BannedSymbols.txt",
+    "tools/Architecture/BannedSymbols.Determinism.txt",
+    "tools/Architecture/BannedSymbols.Guid.txt",
+)
 MANAGED_INPUTS = (
     ".editorconfig",
     "Directory.Build.props",
     "Directory.Packages.props",
     "global.json",
-    "tools/Architecture/BannedSymbols.txt",
-    "tools/Architecture/BannedSymbols.Determinism.txt",
-    "tools/Architecture/BannedSymbols.Guid.txt",
+    *ANALYZER_INPUTS,
     "tools/StrataLint.Engine",
     "tools/StrataLint.Engineering",
     "tools/StrataLint.Lean",
@@ -124,6 +127,10 @@ def publish(root, payload):
         inputs.mkdir(parents=True)
         for name in names:
             shutil.copy2(root / root_path / name, inputs / name)
+    for name in ANALYZER_INPUTS:
+        destination = payload / "build-inputs" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, destination)
     return version
 
 

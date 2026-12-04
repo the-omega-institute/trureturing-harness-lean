@@ -19,6 +19,7 @@ BUILD_REVISION = "beac0d256a8e748a1ec0ea8e37c4840190463162"
 LAUNCHER = Path("tools/scripts/worktree/lean-cache-run.sh")
 BUILD_LAUNCHER = LAUNCHER.with_name("lean-cache-public-build.sh")
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
+FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 39
 SOURCE_COUNT = 181
@@ -147,6 +148,11 @@ def main():
                 or not all(name == "LICENSE" or name.startswith("tools/") for name in runtime_files)
                 or "LICENSE" not in runtime_files):
             raise ValueError("invalid runtime source manifest")
+        frozen_files = FROZEN_INPUTS.read_text().splitlines()
+        if (not frozen_files or frozen_files != sorted(set(frozen_files))
+                or set(frozen_files).intersection(runtime_files)
+                or not all(name.startswith("tools/") for name in frozen_files)):
+            raise ValueError("invalid frozen report source manifest")
         executable = args.runtime_binary.resolve(strict=True)
         if not executable.is_file() or not executable.stat().st_mode & 0o111:
             raise ValueError(f"expected a native executable at {executable}")
@@ -156,7 +162,7 @@ def main():
             stage = Path(temporary).resolve()
             payload = stage / "payload"
             managed_source = stage / "source"
-            extract(args.tools_git.resolve(), payload, runtime_files)
+            extract(args.tools_git.resolve(), payload, runtime_files + frozen_files)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
             launcher_source = stage / "launcher"
             extract(args.tools_git.resolve(), launcher_source, [LAUNCHER], revision=BUILD_REVISION)

@@ -13,7 +13,7 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, select, Action, Entry, Observed};
+    use crate::policy::{entry, needs_report_inputs, select, Action, Entry, Observed};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -27,6 +27,7 @@ mod native {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
+    const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const REG_TOOLS: [(&str, &str); 2] = [
         (
@@ -196,8 +197,14 @@ mod native {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
+        let frozen_inputs = if needs_report_inputs(entry) {
+            FROZEN_INPUTS
+        } else {
+            ""
+        };
         for name in RUNTIME_FILES
             .lines()
+            .chain(frozen_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
         {

@@ -38,6 +38,12 @@ pub enum Entry {
     PrepareCache,
 }
 
+/// The frozen report and cache preparer both validate the registered producer sources.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache)))]
+pub fn needs_report_inputs(selected: &Entry) -> bool {
+    matches!(selected, Entry::Frozen | Entry::PrepareCache)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
     (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),

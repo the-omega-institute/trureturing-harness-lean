@@ -136,6 +136,7 @@ mod controls {
                 "mise",
                 "trureturing-reg-workspace",
                 DRIVER,
+                "trureturing-report-prepare",
                 "trureturing-frozen-refresh",
                 "make",
                 "trureturing-interface-inventory",
@@ -197,12 +198,15 @@ mod controls {
         let tool = args.last().unwrap();
         let config = if tool == "http:trureturing-frozen-refresh" {
             host.join("Meta/frozen-refresh")
+        } else if tool == "http:trureturing-report-prepare" {
+            host.join("Meta/report-prepare")
         } else {
             host.join("custom mise/config")
         };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
         env_assert("MISE_CEILING_PATHS", config.parent().unwrap());
         let (pin, executable) = match tool.as_str() {
+            "http:trureturing-report-prepare" => ("mise.toml", Some("trureturing-report-prepare")),
             "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
             "http:trureturing-reg-workspace" => {
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
@@ -333,6 +337,31 @@ mod controls {
             }
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
+            "trureturing-report-prepare" => {
+                assert_eq!(args, ["--targets", "D5.First Reg.Second"]);
+                assert_eq!(env::current_dir().unwrap(), host());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                let expected = env::var_os("EXPECTED_PREPARE_DLL")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| package.join("managed/StrataLint.Lean.dll"));
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
+                env_assert(
+                    "STRATALINT_LEAN_SCOPE_SELECTOR",
+                    "trureturing-scoped-report",
+                );
+                for path in FROZEN_INPUTS.lines() {
+                    assert_eq!(
+                        fs::read(host().join(path)).unwrap(),
+                        fs::read(package.join(path)).unwrap()
+                    );
+                }
+                let lock = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                process::exit(23);
+            }
             "trureturing-frozen-refresh" => {
                 assert!(args.is_empty());
                 assert_eq!(env::current_dir().unwrap(), host());
@@ -529,6 +558,52 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 0, "");
     }
 
+    fn prepare_entry() {
+        let f = Fixture::new();
+        let pin = f.host.join("Meta/report-prepare");
+        fs::create_dir_all(&pin).unwrap();
+        fs::write(pin.join("mise.toml"), "prepare pin").unwrap();
+        for suffix in [
+            vec!["prepare"],
+            vec!["prepare", ""],
+            vec!["prepare", "one", "two"],
+        ] {
+            Fixture::assert_run(f.runtime().args(suffix).output().unwrap(), 2, "--host-root");
+        }
+        let prepare = || {
+            let mut cmd = f.runtime();
+            cmd.args(["prepare", "D5.First Reg.Second"]).env(
+                "STRATALINT_LEAN_SCOPE_SELECTOR",
+                "trureturing-scoped-report",
+            );
+            cmd
+        };
+        Fixture::assert_run(
+            prepare()
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
+        Fixture::assert_run(
+            prepare()
+                .env("STRATALINT_LEAN_PRODUCER_DLL", "")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
+        Fixture::assert_run(
+            prepare()
+                .env("EXPECTED_PREPARE_DLL", "old")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
+    }
+
     fn frozen_entry() {
         let f = Fixture::new();
         let profile = f.host.join("Meta/frozen-refresh");
@@ -637,6 +712,7 @@ with tarfile.open(first) as archive:
             refusals_and_recovery,
             exits_and_shared_snapshot,
             frozen_entry,
+            prepare_entry,
         ] {
             test();
         }

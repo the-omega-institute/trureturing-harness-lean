@@ -13,7 +13,7 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, needs_frozen_inputs, select, Action, Entry, Observed};
+    use crate::policy::{entry, needs_registered_inputs, select, Action, Entry, Observed};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -45,9 +45,10 @@ mod native {
         "tools/lean-inspector-interface/.lake/package-overrides.json",
     ];
     const DRIVER: &str = "trureturing-compiled-judge";
+    const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -195,14 +196,14 @@ mod native {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
-        let frozen_inputs = if needs_frozen_inputs(selected) {
+        let registered_inputs = if needs_registered_inputs(selected) {
             FROZEN_INPUTS
         } else {
             ""
         };
         for name in RUNTIME_FILES
             .lines()
-            .chain(frozen_inputs.lines())
+            .chain(registered_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
         {
             let relative = Path::new(name);
@@ -416,7 +417,20 @@ mod native {
         Ok(driver)
     }
 
-    fn run(host: &OsStr, entry: Entry) -> Result<u8> {
+    fn pinned_driver(
+        root: &Path,
+        directory: &str,
+        tool: &str,
+        executable: &str,
+    ) -> Result<Command> {
+        let profile = root.join(directory);
+        install_tool(&profile, "mise.toml", tool)?;
+        let mut driver = command(which(&profile, "mise.toml", tool, executable)?);
+        driver.current_dir(root);
+        Ok(driver)
+    }
+
+    fn run(host: &OsStr, entry: Entry, roots: Option<&OsString>) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
@@ -468,13 +482,32 @@ mod native {
                     DRIVER,
                 )
             }
-            Entry::Frozen => {
-                let profile = root.join("Meta/frozen-refresh");
-                let tool = "http:trureturing-frozen-refresh";
-                install_tool(&profile, "mise.toml", tool)?;
-                let mut frozen = command(which(&profile, "mise.toml", tool, FROZEN)?);
-                frozen.current_dir(&root);
-                (frozen, FROZEN)
+            Entry::Frozen => (
+                pinned_driver(
+                    &root,
+                    "Meta/frozen-refresh",
+                    "http:trureturing-frozen-refresh",
+                    FROZEN,
+                )?,
+                FROZEN,
+            ),
+            Entry::Prepare => {
+                let mut prepare = pinned_driver(
+                    &root,
+                    "Meta/report-prepare",
+                    "http:trureturing-report-prepare",
+                    PREPARE,
+                )?;
+                let roots = roots.ok_or("missing explicit report roots")?;
+                prepare.arg("--targets").arg(roots);
+                if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
+                {
+                    directories(package, Path::new("managed"), false)?;
+                    let producer = package.join("managed/StrataLint.Lean.dll");
+                    require_file(&producer)?;
+                    prepare.env("STRATALINT_LEAN_PRODUCER_DLL", producer);
+                }
+                (prepare, PREPARE)
             }
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
@@ -519,11 +552,13 @@ mod native {
                     && !root.as_bytes().starts_with(b"--") =>
             {
                 let frozen = suffix.first().is_some_and(|arg| arg == "frozen-refresh");
-                let Some(selected) = entry(suffix.len(), frozen) else {
+                let prepare_roots =
+                    matches!(suffix, [entry, roots] if entry == "prepare" && !roots.is_empty());
+                let Some(selected) = entry(suffix.len(), frozen, prepare_roots) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };
-                return match run(root, selected) {
+                return match run(root, selected, suffix.get(1)) {
                     Ok(code) => code,
                     Err(error) => {
                         eprintln!("trureturing-compiled-judge-runtime: {error}");

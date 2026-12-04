@@ -54,7 +54,7 @@ class InterfaceInventory(unittest.TestCase):
             return json.loads(result.stdout)
         self.assertEqual(result.stdout, "")
 
-    def test_omega_layout_uses_active_git_then_archive(self):
+    def prepare_omega_layout(self):
         root_manifest = self.root / "lake-manifest.json"
         root_manifest.write_text(json.dumps(dict(packages=[])))
         host = dict(name="trureturing", type="path", dir="..", inherited=False,
@@ -80,6 +80,11 @@ if [ "$1" = translate-config ] && [ "$2" = toml ]; then
     exit 0
 fi
 """))
+        return select, old_config
+
+    def test_omega_layout_uses_active_git_then_archive(self):
+        select, old_config = self.prepare_omega_layout()
+
         def layout():
             return json.loads(subprocess.check_output([BINARY, "--omega-layout", self.root], env=self.env))
         selected = layout()
@@ -96,6 +101,64 @@ fi
         self.assertEqual(rolled_back["lakefile"], old_config.read_text())
         self.assertEqual((self.root / rolled_back["library"]).resolve(),
                          self.root / ".lake/build/lean-inspector/interface/lib/lean")
+
+    def test_host_headers_validate_source_ownership_and_lean_observations(self):
+        self.prepare_omega_layout()
+        def git(*args):
+            subprocess.run(["git", "-C", self.root, *args], check=True)
+        def source(path, body=""):
+            path = self.root / path
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(body)
+        git("init", "-q")
+        source(".config/mise/conf.d/reg-interface.toml")
+        source("D5/Tracked.lean")
+        source("Reg/Removed.lean")
+        git("add", "D5", "Reg/Removed.lean")
+        (self.root / "Reg/Removed.lean").unlink()
+        for name in ("src/Reg/Untracked.lean", "src/Other/Ignore.lean", "Reg/lakefile.lean",
+                     "Trureturing.lean", "D5/Ignored.lean"):
+            source(name)
+        source(".gitignore", "D5/Ignored.lean\n")
+        parser = self.root / "test-bin/lean"
+        parser.write_text("""#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ["--deps-json", "--stdin"]
+rows = [{"errors": [], "result": {"imports": [{"module": item.strip()}, {"module": "OmegaMath.Base"}]}}
+        for item in sys.stdin]
+case = os.environ.get("HEADER_TEST")
+if case == "short":
+    rows.pop()
+elif case == "long":
+    rows.append(rows[-1])
+elif case == "error":
+    rows[0] = {"result": None, "errors": ["unexpected import"]}
+elif case == "failed":
+    sys.exit(6)
+print(json.dumps({"imports": rows}))
+""")
+        parser.chmod(0o755)
+        def invoke(case=""):
+            return subprocess.run([BINARY, "--omega-host-headers", self.root],
+                                  env=self.env | {"HEADER_TEST": case}, capture_output=True,
+                                  text=True, timeout=20)
+        response = invoke()
+        self.assertEqual(response.returncode, 0, response.stderr)
+        paths = {"D5.Tracked": "D5/Tracked.lean", "Reg.Untracked": "src/Reg/Untracked.lean",
+                 "Trureturing": "Trureturing.lean", "LeanInformationAuditInterface.Entry": (PACKAGE / SOURCE).as_posix()}
+        self.assertEqual(json.loads(response.stdout), {name: sorted([file, "OmegaMath.Base"]) for name, file in paths.items()})
+        for case, diagnostic in (("short", "expected 4"), ("long", "expected 4"),
+                                 ("error", "invalid Lean module header for D5.Tracked"), ("failed", "Lean header parser failed")):
+            with self.subTest(case=case):
+                response = invoke(case)
+                self.assertNotEqual(response.returncode, 0)
+                self.assertEqual(response.stdout, "")
+                self.assertIn(diagnostic, response.stderr)
+        source("src/D5/Tracked.lean")
+        response = invoke()
+        self.assertNotEqual(response.returncode, 0)
+        self.assertEqual(response.stdout, "")
+        self.assertIn("ambiguous module ownership: D5.Tracked", response.stderr)
 
     def test_cold_then_warm(self):
         self.assertFalse(self.olean.parent.exists())

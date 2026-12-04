@@ -60,4 +60,21 @@ pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: b
     }
     true
 }
+
+/// A positional Lean response covers all requested modules exactly once and has no parse errors.
+#[allow(dead_code)]
+pub fn complete_headers(requested: usize, errors: &[usize]) -> (valid: bool)
+    ensures valid == (errors.len() == requested && forall|i: int| 0 <= i < errors.len() ==> (#[trigger] errors@[i]) == 0),
+{
+    if errors.len() != requested { return false; }
+    let mut i = 0;
+    while i < errors.len()
+        invariant i <= errors.len(), forall|j: int| 0 <= j < i ==> (#[trigger] errors@[j]) == 0,
+        decreases errors.len() - i,
+    {
+        if errors[i] != 0 { return false; }
+        i += 1;
+    }
+    true
+}
 }

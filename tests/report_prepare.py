@@ -117,14 +117,18 @@ class FullPreparation(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        reader = self.root / 'tools/scripts/report/lean-report-selection.py'
-        reader.parent.mkdir(parents=True)
-        reader.write_text("""class Selection:
-    def __init__(self, repository):
-        assert repository.is_dir()
-    def modules(self):
-        return {'D5.Real': 'D5/Real.lean', 'Reg.Other': 'Reg/Other.lean'}
-""")
+        self.declaration = self.root / 'lean-report-inputs.json'
+        def paths(*patterns):
+            return {'include': [{'pattern': p, 'optional': False} for p in patterns], 'exclude': []}
+        self.spec = dict(schema_version=1, report_modules=paths('D5/**/*.lean', 'Reg/Other.lean'),
+                         config_inputs=paths(), inspector_sources=paths(),
+                         producer_scopes={'lean-report': paths('lean-report-inputs.json', 'tools/scripts/report/lean-report-selection.py'),
+                                          'scribe-content': paths()})
+        self.declaration.write_text(json.dumps(self.spec))
+        for module in ['D5/Real.lean','Reg/Other.lean']:
+            path=self.root/module
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
         producer = self.root / 'public producer.dll'
         producer.touch()
         self.env = os.environ | dict(FULL_BUILD='1', STRATALINT_LEAN_PRODUCER_DLL=str(producer),
@@ -179,6 +183,62 @@ if os.environ.get('FAIL_STAGE') == mode:
             p, calls = self.call(STRATALINT_LEAN_BUILD_TARGETS=invalid)
             self.assertEqual((p.returncode, calls), (2, []))
             self.assertIn(b'invalid preparation targets', p.stderr)
+
+    def test_declaration_and_registered_file_rejections(self):
+        import copy
+        for case in ('version', 'extra', 'malformed-optional', 'positional-pathset', 'positional-include',
+                     'bad-unexpanded', 'missing-anchor', 'unsafe-path', 'missing-required', 'excluded',
+                     'non-lean', 'duplicate-field', 'module-conflict'):
+            with self.subTest(case=case):
+                data=copy.deepcopy(self.spec)
+                if case=='version': data['schema_version']=True
+                if case=='extra': data['unknown']={}
+                if case=='malformed-optional': data['report_modules']['include'][0]['optional']=1
+                if case=='positional-pathset': data['config_inputs']=[[],[]]
+                if case=='positional-include': data['report_modules']['include'][0]=['D5/**/*.lean',False]
+                if case=='bad-unexpanded': data['dependency_sources']=None
+                if case=='missing-anchor': data['producer_scopes']['lean-report']['include'].pop()
+                if case=='unsafe-path': data['inspector_sources']['exclude']=['a/../b']
+                if case=='missing-required': data['report_modules']['include'][0]['pattern']='missing/*.lean'
+                if case=='excluded': data['report_modules']['exclude']=['D5/**']
+                if case=='non-lean': data['report_modules']['include'][0]['pattern']='lean-report-inputs.json'
+                if case=='module-conflict':
+                    (self.root/'D5.Real.lean').touch()
+                    data['report_modules']['include'].append({'pattern':'D5.Real.lean','optional':False})
+                contents=json.dumps(data)
+                if case=='duplicate-field': contents=contents.replace('"schema_version": 1','"schema_version": 1,"schema_version": 1')
+                self.declaration.write_text(contents)
+                p,calls=self.call()
+                self.assertEqual((p.returncode,calls),(2,[]),p.stderr)
+
+    def test_symlinks_literal_brackets_and_excluded_subtrees(self):
+        import copy
+        import os
+        target=self.root/'D5/Real.lean'
+        (self.root/'D5/link.lean').symlink_to(target)
+        (self.root/'D5/dir.lean').symlink_to(self.root/'Reg',target_is_directory=True)
+        (self.root/'D5/[12].lean').touch()
+        for pattern,exclude,ok in [
+            ('D5/**/*.lean',[],False),('D5/link.lean',[],False),
+            ('D5/dir.lean/*.lean',[],False),('D5/**/*.lean',['D5/link.lean'],True),
+            ('D5/[12].lean',[],True),('**/Real.lean',[],True)]:
+            with self.subTest(pattern=pattern,exclude=exclude):
+                data=copy.deepcopy(self.spec)
+                data['report_modules']={'include':[{'pattern':pattern,'optional':False}],'exclude':exclude}
+                self.declaration.write_text(json.dumps(data))
+                p,calls=self.call()
+                self.assertEqual(p.returncode,0 if ok else 2,p.stderr)
+                if not ok:self.assertEqual(calls,[])
+        (self.root/'D5/link.lean').unlink()
+        os.mkfifo(self.root/'D5/nonregular.lean')
+        self.declaration.write_text(json.dumps(self.spec))
+        p,calls=self.call()
+        self.assertEqual((p.returncode,calls),(2,[]),p.stderr)
+        original=self.root/'original.json'
+        self.declaration.rename(original)
+        self.declaration.symlink_to(original)
+        p,calls=self.call()
+        self.assertEqual((p.returncode,calls),(2,[]),p.stderr)
 
     def test_discovery_and_compiler_failures_stop_in_order(self):
         p, calls = self.call(FAIL_DISCOVERY='39')

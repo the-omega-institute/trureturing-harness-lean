@@ -1,5 +1,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+#[cfg(not(verus_keep_ghost))]
+mod inventory;
 mod policy;
 
 #[cfg(not(verus_keep_ghost))]
@@ -7,7 +9,7 @@ mod prepare {
     use crate::policy::{
         full_build_enabled, needs_producer_build, process_code, program_character,
     };
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io::{self, BufRead, BufReader, Seek, Write};
@@ -90,28 +92,8 @@ mod prepare {
             .collect())
     }
 
-    // The registered reader owns host path, Git index and declaration expansion.
-    // Request only the module inventory used by full preparation.
-    const READ_MODULES: &str = r#"import json, runpy, sys
-from pathlib import Path
-try:
-    reader = runpy.run_path('tools/scripts/report/lean-report-selection.py')
-    print(json.dumps(reader['Selection'](Path.cwd()).modules()))
-except (OSError, ValueError) as error:
-    print('lean-report build: ' + str(error), file=sys.stderr)
-    sys.exit(2)
-"#;
-
     fn full_manifest(root: &Path, producer: &Path, file: &File) -> io::Result<i32> {
-        let inventory = Command::new("python3")
-            .args(["-I", "-B", "-c", READ_MODULES])
-            .current_dir(root)
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !inventory.status.success() {
-            return Ok(code(inventory.status));
-        }
-        let modules: BTreeMap<String, String> = serde_json::from_slice(&inventory.stdout)?;
+        let modules = crate::inventory::modules(root)?;
         let utilities = Command::new("dotnet")
             .arg(producer)
             .arg("lean-utility-input")

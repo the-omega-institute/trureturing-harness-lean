@@ -70,6 +70,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "lake-build-plan-policy": {
+        "tests": [
+          "test:lake-build-plan-policy"
+        ],
+        "report_path": ".chrono-harness/state/lake-build-plan-policy/check.json"
       }
     },
     "shared_operations": {},

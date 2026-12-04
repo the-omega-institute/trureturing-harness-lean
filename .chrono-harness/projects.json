@@ -15,6 +15,8 @@
     "frozen-refresh-policy",
     "deposit",
     "deposit-policy",
+    "lake-build-plan",
+    "lake-build-plan-policy",
     "lean-toolchain",
     "lean-toolchain-policy"
   ],
@@ -493,6 +495,72 @@
             ".chrono-harness/state/lean-toolchain/cargo",
             "--",
             "admission_tests::installation_matches_command_cases",
+            "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lake-build-plan",
+      "language": "rust",
+      "path": "tools/lake-build-plan/src/main.rs",
+      "test_script": "lake-build-plan-policy",
+      "actions": {
+        "build": {
+          "operation": "build.lake-build-plan",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/lake-build-plan/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/lake-build-plan/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lake-build-plan-policy",
+      "language": "rust",
+      "path": "tools/lake-build-plan/src/policy.rs",
+      "tests_for": "lake-build-plan",
+      "actions": {
+        "execute": {
+          "operation": "verify.lake-build-plan-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.lake-build-plan-policy.rlib,dep-info={operation_state}/verify.lake-build-plan-policy.rlib.d",
+            "tools/lake-build-plan/src/main.rs",
+            "-o",
+            "{operation_state}/verify.lake-build-plan-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.lake-build-plan-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/lake-build-plan/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/lake-build-plan/cargo",
+            "--",
+            "admission_tests::routes_program_and_package_targets",
             "--exact"
           ]
         }

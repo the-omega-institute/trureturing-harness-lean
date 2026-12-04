@@ -16,6 +16,20 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-template/issues/65"
       ]
+    },
+    {
+      "id": "trureturing-harness-lean/lake-build-workspaces",
+      "title": "Select Lake workspace invocations for the public build targets",
+      "behavior": "The production plan groups each requested target in the root, Inspector, Reg or downstream workspace under the caller’s build and cache locks.",
+      "acceptance": [
+        "Preserve original tokens, duplicates, workspace order and the downstream sharing of Inspector targets.",
+        "For an explicit full build, include Reg when the host contains Reg/lakefile.toml.",
+        "Refuse empty named targets and an unconfirmed full build before execution."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/113"
+      ]
     }
   ],
   "deliveries": []

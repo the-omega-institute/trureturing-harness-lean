@@ -47,6 +47,7 @@
     {"path": ".github/workflows/frozen-refresh.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/harness-check.yml", "owner": "host", "surface": "judge-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
     {"path": ".github/workflows/issue-roadmap.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
+    {"path": ".github/workflows/lake-build-plan.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/lean-toolchain.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/release.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": "AGENTS.md", "owner": "host", "surface": "instruction-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "symlink": "CLAUDE.md", "verification": {"role": "data", "roots": []}},
@@ -80,6 +81,10 @@
     {"path": "tools/frozen-refresh/Cargo.toml", "owner": "frozen-refresh", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/frozen-refresh/src/main.rs", "owner": "frozen-refresh", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}, {"kind": "test-execution", "to": "test:frozen-refresh-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/frozen-refresh/src/main.rs", "operation": "verify.frozen-refresh-policy"}]}},
     {"path": "tools/frozen-refresh/src/policy.rs", "owner": "frozen-refresh-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}, {"kind": "test-execution", "to": "test:frozen-refresh-policy"}, {"kind": "runtime-input", "to": "file:tools/frozen-refresh/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/frozen-refresh/src/main.rs", "operation": "verify.frozen-refresh-policy"}]}},
+    {"path": "tools/lake-build-plan/Cargo.lock", "owner": "lake-build-plan", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lake-build-plan.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lake-build-plan/Cargo.toml", "owner": "lake-build-plan", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lake-build-plan.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/lake-build-plan/src/main.rs", "owner": "lake-build-plan", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lake-build-plan.yml"}, {"kind": "test-execution", "to": "test:lake-build-plan-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lake-build-plan/src/main.rs", "operation": "verify.lake-build-plan-policy"}]}},
+    {"path": "tools/lake-build-plan/src/policy.rs", "owner": "lake-build-plan-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lake-build-plan.yml"}, {"kind": "test-execution", "to": "test:lake-build-plan-policy"}, {"kind": "runtime-input", "to": "file:tools/lake-build-plan/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/lake-build-plan/src/main.rs", "operation": "verify.lake-build-plan-policy"}]}},
     {"path": "tools/lean-toolchain/Cargo.lock", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/lean-toolchain/Cargo.toml", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/lean-toolchain/mise.toml", "owner": "lean-toolchain", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}], "verification": {"role": "data", "roots": []}},
@@ -144,6 +149,14 @@
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152
     },
+    "test:lake-build-plan-policy": {
+      "operations": [
+        "verify.lake-build-plan-policy",
+        "test.lake-build-plan-admission"
+      ],
+      "timeout_seconds": 300,
+      "output_limit_bytes": 2097152
+    },
     "test:lean-toolchain-policy": {
       "operations": [
         "verify.lean-toolchain-policy",
@@ -185,6 +198,10 @@
     },
     {
       "test": "deposit-policy",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "lake-build-plan-policy",
       "cost": "unmeasured"
     },
     {

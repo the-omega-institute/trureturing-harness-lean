@@ -16,3 +16,5 @@ GitHub Actions 依赖默认每日检查。频率、更新范围和自动合并�
 默认安装全部组件。工具选装、增补本仓指令和 Issue 路线图见[使用说明](.chrono-harness/USAGE.md)。已有项目使用 [Copier 配方](https://github.com/chrono-harness/chrono-harness-copier)。组件清单和开发入口见 [Chrono Harness](https://github.com/chrono-harness/chrono-harness-main)。
 
 模板维护者在功能 PR 中更新相应条款。可按稳定 ID 查阅依赖及已登记的版本记录。[chrono-harness-template 的产品规范](spec/catalog.json) · [版本与发布规范](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/versions.md)
+
+The public Lean build uses `trureturing-lake-build-plan ROOT -- [TARGET ...]` to select Lake workspaces. It writes the arguments for each `lake --log-level=error` invocation as NUL-terminated fields. An empty field ends the invocation. A build with no named target requires `FULL_BUILD=1`. The host runs the plan under its build and cache locks.

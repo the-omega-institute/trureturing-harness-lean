@@ -35,19 +35,28 @@ pub enum Entry {
     Judge,
     Frozen,
     Build,
+    PrepareCache,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
-    (result == Some(Entry::Build)) <==> (suffix_count > 0 && build),
-    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && frozen && !build),
-    (result == None::<Entry>) <==> (suffix_count > 0 && !build && !(suffix_count == 1 && frozen)),
+    (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
+    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Entry::Frozen),
+    (result == Some(Entry::PrepareCache)) <==> (
+        requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate))
+    ),
+    (result == None::<Entry>) <==> (suffix_count > 0
+        && requested != Entry::Build
+        && !(requested == Entry::Frozen && suffix_count == 1)
+        && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
 ))]
-pub fn entry(suffix_count: usize, frozen: bool, build: bool) -> Option<Entry> {
-    match suffix_count {
-        0 => Some(Entry::Judge),
-        _ if build => Some(Entry::Build),
-        1 if frozen => Some(Entry::Frozen),
+pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<Entry> {
+    match (suffix_count, requested) {
+        (0, _) => Some(Entry::Judge),
+        (_, Entry::Build) => Some(Entry::Build),
+        (1, Entry::Frozen) => Some(Entry::Frozen),
+        (1, Entry::PrepareCache) => Some(Entry::PrepareCache),
+        (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,
     }
 }

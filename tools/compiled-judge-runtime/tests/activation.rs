@@ -372,6 +372,46 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 ));
                 process::exit(17);
             }
+            "python3" => {
+                let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
+                    panic!("cache preparation argv")
+                };
+                assert_eq!(
+                    (no_bytecode.as_str(), script.as_str(), action.as_str()),
+                    (
+                        "-B",
+                        "tools/lean-inspector/build_inputs.py",
+                        "prepare-cache"
+                    )
+                );
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    fs::read(host().join(script)).unwrap(),
+                    fs::read(PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(script))
+                        .unwrap()
+                );
+                let expected_dll = if options.is_empty() {
+                    env_assert("FULL_BUILD", "0");
+                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
+                        .join("managed/StrataLint.Lean.dll")
+                } else {
+                    assert_eq!(options, ["--regenerate"]);
+                    env_assert("FULL_BUILD", "1");
+                    PathBuf::from("invalid-override")
+                };
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected_dll);
+                env_assert("STRATALINT_LEAN_BUILD_WORK_FILE", "selected work.json");
+                env_assert("GITHUB_RUN_ATTEMPT", "3");
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(41);
+            }
             PLANNER => {
                 assert_eq!(env::current_dir().unwrap(), host());
                 let [root, separator, targets @ ..] = args.as_slice() else {
@@ -592,6 +632,39 @@ with tarfile.open(first) as archive:
         assert_eq!(fs::read(path).unwrap(), b"edited launcher");
     }
 
+    fn cache_preparation_entry() {
+        let f = Fixture::new();
+        symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+        for args in [vec!["--wrong"], vec!["--regenerate", "extra"]] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("prepare-cache")
+                    .args(args)
+                    .output()
+                    .unwrap(),
+                2,
+                "--host-root",
+            );
+        }
+        assert!(!f.host.join("tools").exists());
+        for regenerate in [false, true] {
+            let mut cmd = f.runtime();
+            cmd.arg("prepare-cache")
+                .env("GITHUB_RUN_ATTEMPT", "3")
+                .env("STRATALINT_LEAN_BUILD_WORK_FILE", "selected work.json");
+            if regenerate {
+                cmd.arg("--regenerate")
+                    .env("FULL_BUILD", "1")
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", "invalid-override");
+            } else {
+                cmd.env("FULL_BUILD", "0")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            }
+            Fixture::assert_run(cmd.output().unwrap(), 41, "");
+            assert!(!f.host.join(BUILD).exists());
+        }
+    }
+
     fn public_build_entry() {
         let f = Fixture::new();
         let profile = f.host.join("Meta/lake-build-plan");
@@ -719,6 +792,7 @@ with tarfile.open(first) as archive:
             exits_and_shared_snapshot,
             frozen_entry,
             public_build_entry,
+            cache_preparation_entry,
         ] {
             test();
         }

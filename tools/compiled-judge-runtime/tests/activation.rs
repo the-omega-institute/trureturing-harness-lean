@@ -338,17 +338,23 @@ mod controls {
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
             "trureturing-report-prepare" => {
-                assert_eq!(args, ["--targets", "D5.First Reg.Second"]);
+                if env::var_os("EXPECT_FULL").is_some() {
+                    assert_eq!(args, ["--full"]);
+                    env_assert("FULL_BUILD", "1");
+                    assert!(env::var_os("STRATALINT_LEAN_SCOPE_SELECTOR").is_none());
+                } else {
+                    assert_eq!(args, ["--targets", "D5.First Reg.Second"]);
+                    env_assert(
+                        "STRATALINT_LEAN_SCOPE_SELECTOR",
+                        "trureturing-scoped-report",
+                    );
+                }
                 assert_eq!(env::current_dir().unwrap(), host());
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                 let expected = env::var_os("EXPECTED_PREPARE_DLL")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| package.join("managed/StrataLint.Lean.dll"));
                 env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
-                env_assert(
-                    "STRATALINT_LEAN_SCOPE_SELECTOR",
-                    "trureturing-scoped-report",
-                );
                 for path in FROZEN_INPUTS.lines() {
                     assert_eq!(
                         fs::read(host().join(path)).unwrap(),
@@ -567,9 +573,22 @@ with tarfile.open(first) as archive:
             vec!["prepare"],
             vec!["prepare", ""],
             vec!["prepare", "one", "two"],
+            vec!["prepare-full", "unexpected"],
         ] {
             Fixture::assert_run(f.runtime().args(suffix).output().unwrap(), 2, "--host-root");
         }
+        Fixture::assert_run(
+            f.runtime()
+                .arg("prepare-full")
+                .env("FULL_BUILD", "1")
+                .env("EXPECT_FULL", "1")
+                .env_remove("STRATALINT_LEAN_SCOPE_SELECTOR")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
         let prepare = || {
             let mut cmd = f.runtime();
             cmd.args(["prepare", "D5.First Reg.Second"]).env(

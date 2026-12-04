@@ -34,6 +34,18 @@ fn module_names(source: &Path, files: Vec<PathBuf>) -> Result<BTreeMap<String, P
     Ok(names)
 }
 
+/// The source-only preflight uses the checked package without translating a compiler layout.
+pub(super) fn host_sources(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    if root
+        .join(".config/mise/conf.d/reg-interface.toml")
+        .is_file()
+    {
+        let data = inventory(root)?;
+        return module_names(&data.source_dir, data.sources);
+    }
+    Ok(layout(root)?.source_files)
+}
+
 fn archive_sources(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;

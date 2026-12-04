@@ -1,3 +1,5 @@
+#[path = "../host_headers.rs"]
+mod host_headers;
 #[path = "../omega_interface.rs"]
 mod omega_interface;
 #[path = "../policy.rs"]
@@ -204,8 +206,13 @@ fn main() -> ExitCode {
         [root] => inventory(Path::new(root)).and_then(|value| Ok(serde_json::to_string(&value)?)),
         [mode, root] if mode == "--omega-layout" => omega_interface::layout(Path::new(root))
             .and_then(|value| Ok(serde_json::to_string(&value)?)),
+        [mode, root] if mode == "--omega-host-headers" => {
+            host_headers::read(Path::new(root)).and_then(|value| Ok(serde_json::to_string(&value)?))
+        }
         _ => {
-            eprintln!("usage: trureturing-interface-inventory [--omega-layout] HOST_ROOT");
+            eprintln!(
+                "usage: trureturing-interface-inventory [--omega-layout|--omega-host-headers] HOST_ROOT"
+            );
             return ExitCode::from(2);
         }
     };

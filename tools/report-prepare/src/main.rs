@@ -92,7 +92,15 @@ mod prepare {
     }
 
     fn full_manifest(root: &Path, producer: &Path, file: &File) -> io::Result<i32> {
-        let modules = crate::inventory::modules(root)?;
+        let modules = match crate::inventory::modules(root)? {
+            crate::inventory::ModuleInventory::Modules(modules) => modules,
+            crate::inventory::ModuleInventory::NonIterableDeclaration => {
+                eprintln!(
+                    "lean-report build: lean-report-inputs.json must contain a declaration object"
+                );
+                return Ok(1);
+            }
+        };
         let utilities = Command::new("dotnet")
             .arg(producer)
             .arg("lean-utility-input")

@@ -211,6 +211,18 @@ if os.environ.get('FAIL_STAGE') == mode:
                 p,calls=self.call()
                 self.assertEqual((p.returncode,calls),(2,[]),p.stderr)
 
+    def test_full_declaration_root_exit_codes(self):
+        for value, status in [
+            ('null', 1), ('true', 1), ('false', 1), ('42', 1), (' -1.25e7\n', 1),
+            ('NaN', 1), ('Infinity', 1), ('-Infinity', 1),
+            ('[]', 2), ('"text"', 2), ('{}', 2), ('', 2), ('tru', 2),
+            ('null false', 2), ('nan', 2), ('1x', 2), ('1e', 2), ('1.', 2),
+        ]:
+            with self.subTest(value=value):
+                self.declaration.write_text(value)
+                process, calls = self.call()
+                self.assertEqual((process.returncode, calls), (status, []), process.stderr)
+
     def test_symlinks_literal_brackets_and_excluded_subtrees(self):
         import copy
         import os

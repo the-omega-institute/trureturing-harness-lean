@@ -27,7 +27,7 @@ pub fn registered_component(component: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use filesystem::modules;
+pub use filesystem::{modules, ModuleInventory};
 
 #[cfg(not(verus_keep_ghost))]
 mod filesystem {
@@ -40,7 +40,7 @@ mod filesystem {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::fs::File;
-    use std::io;
+    use std::io::{self, Read};
     use std::marker::PhantomData;
     use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStrExt;
@@ -321,11 +321,16 @@ mod filesystem {
         actual.len() == expected.len() && expected.iter().all(|x| actual.iter().any(|a| a == x))
     }
 
-    pub fn modules(host: &Path) -> io::Result<BTreeMap<String, String>> {
+    pub enum ModuleInventory {
+        Modules(BTreeMap<String, String>),
+        NonIterableDeclaration,
+    }
+
+    pub fn modules(host: &Path) -> io::Result<ModuleInventory> {
         let host = host.canonicalize()?;
         let root = open(&host, DIRECTORY, Mode::empty())?;
         regular_at(&root, DECLARATION.as_ref(), DECLARATION)?;
-        let declaration = File::from(openat(
+        let mut declaration = File::from(openat(
             &root,
             DECLARATION,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -334,7 +339,28 @@ mod filesystem {
         if !declaration.metadata()?.is_file() {
             return Err(invalid("declaration must be a regular file"));
         }
-        let d: Object<Declaration> = serde_json::from_reader(declaration).map_err(invalid)?;
+        let mut bytes = Vec::new();
+        declaration.read_to_end(&mut bytes)?;
+        // The historical reader asks the decoded root for optional members before
+        // validating its object shape. Non-iterable JSON values exit at that point.
+        let json_space = |b: &u8| matches!(b, b' ' | b'\n' | b'\r' | b'\t');
+        let start = bytes
+            .iter()
+            .position(|b| !json_space(b))
+            .unwrap_or(bytes.len());
+        let end = bytes
+            .iter()
+            .rposition(|b| !json_space(b))
+            .map_or(start, |i| i + 1);
+        let input = &bytes[start..end];
+        if matches!(input, b"NaN" | b"Infinity" | b"-Infinity") {
+            return Ok(ModuleInventory::NonIterableDeclaration);
+        }
+        if matches!(input.first(), Some(b'n' | b't' | b'f' | b'-' | b'0'..=b'9')) {
+            serde_json::from_slice::<serde::de::IgnoredAny>(input).map_err(invalid)?;
+            return Ok(ModuleInventory::NonIterableDeclaration);
+        }
+        let d: Object<Declaration> = serde_json::from_slice(input).map_err(invalid)?;
         if d.schema_version != 1 {
             return Err(invalid("unsupported schema_version"));
         }
@@ -394,6 +420,6 @@ mod filesystem {
                 return Err(invalid(format!("conflicting module name {module}")));
             }
         }
-        Ok(result)
+        Ok(ModuleInventory::Modules(result))
     }
 }

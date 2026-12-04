@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 package, root = map(Path, sys.argv[1:3])
@@ -37,5 +38,10 @@ class RegisteredSelection(module.Selection):
         self._expanded[name] = list(dict.fromkeys(inputs))
         return self._expanded[name]
 
-value = sorted(RegisteredSelection(root).modules())
-print(json.dumps(value))
+try:
+    print(json.dumps(sorted(RegisteredSelection(root).modules())))
+except subprocess.CalledProcessError as error:
+    sys.exit(error.returncode if error.returncode > 0 else 128 - error.returncode)
+except (OSError, ValueError, KeyError) as error:
+    print("CI_PR_LEAN_ERROR " + str(error), file=sys.stderr)
+    sys.exit(2)

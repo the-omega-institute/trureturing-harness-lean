@@ -62,3 +62,18 @@ pub fn accepts_measurement(portable: bool, has_boolean: bool) -> bool {
 pub fn needs_host_build(records: usize, packaged: bool) -> bool {
     records > 0 && !packaged
 }
+
+/// Only a silent answer from the canonical ledger can distinguish membership from absence.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == 0) == (status == 0 && !has_output),
+    (result == 1) == (status == 1 && !has_output),
+    result <= 2))]
+pub fn membership_status(status: i32, has_output: bool) -> u8 {
+    if !has_output && status == 0 {
+        0
+    } else if !has_output && status == 1 {
+        1
+    } else {
+        2
+    }
+}

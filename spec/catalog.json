@@ -16,6 +16,18 @@
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-template/issues/65"
       ]
+    },
+    {
+      "id": "lean/frozen-membership",
+      "title": "Check a module before formalization",
+      "behavior": "Read the canonical frozen record through the installed managed ledger. Only a silent successful query establishes membership or absence. The Rust driver reports invalid records and unsuccessful launches as errors.",
+      "acceptance": [
+        "Exercise present, missing, damaged, untracked and staged records on the formalization caller. Verify the status and output policy in the production Rust implementation."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/189"
+      ]
     }
   ],
   "deliveries": []

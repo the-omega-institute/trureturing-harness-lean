@@ -34,16 +34,19 @@ pub fn select(wanted: bool, observed: Observed, indexed: bool) -> Action {
 pub enum Entry {
     Judge,
     Frozen,
+    Build,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
-    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && frozen),
-    (result == None::<Entry>) <==> (suffix_count > 1 || (suffix_count == 1 && !frozen)),
+    (result == Some(Entry::Build)) <==> (suffix_count > 0 && build),
+    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && frozen && !build),
+    (result == None::<Entry>) <==> (suffix_count > 0 && !build && !(suffix_count == 1 && frozen)),
 ))]
-pub fn entry(suffix_count: usize, frozen: bool) -> Option<Entry> {
+pub fn entry(suffix_count: usize, frozen: bool, build: bool) -> Option<Entry> {
     match suffix_count {
         0 => Some(Entry::Judge),
+        _ if build => Some(Entry::Build),
         1 if frozen => Some(Entry::Frozen),
         _ => None,
     }

@@ -46,6 +46,8 @@ mod controls {
     const FILES: &str = include_str!("../runtime-files.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const PLANNER: &str = "trureturing-lake-build-plan";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
         "tools/lean-inspector-reg",
@@ -111,6 +113,19 @@ mod controls {
                     fs::write(&path, name).unwrap();
                 }
             }
+            if let Some(measured) = &measured {
+                fs::copy(measured.join(BUILD), package.join(BUILD)).unwrap();
+            } else {
+                fs::write(
+                    package.join(BUILD),
+                    r#"
+[[ "$1" == "--build" ]] || exit 84
+shift
+exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
+"#,
+                )
+                .unwrap();
+            }
             let archive_binary = measured
                 .as_ref()
                 .map(|dir| dir.join(RUNTIME))
@@ -135,6 +150,7 @@ mod controls {
                 "mise",
                 "trureturing-reg-workspace",
                 DRIVER,
+                PLANNER,
                 "trureturing-frozen-refresh",
                 "make",
                 "trureturing-interface-inventory",
@@ -194,15 +210,16 @@ mod controls {
     fn mock_mise(args: &[String]) {
         let host = host();
         let tool = args.last().unwrap();
-        let config = if tool == "http:trureturing-frozen-refresh" {
-            host.join("Meta/frozen-refresh")
-        } else {
-            host.join("custom mise/config")
+        let config = match tool.as_str() {
+            "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
+            "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
+            _ => host.join("custom mise/config"),
         };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
         env_assert("MISE_CEILING_PATHS", config.parent().unwrap());
         let (pin, executable) = match tool.as_str() {
             "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
+            "http:trureturing-lake-build-plan" => ("mise.toml", Some(PLANNER)),
             "http:trureturing-reg-workspace" => {
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
             }
@@ -354,6 +371,35 @@ mod controls {
                     Err(fs::TryLockError::WouldBlock)
                 ));
                 process::exit(17);
+            }
+            PLANNER => {
+                assert_eq!(env::current_dir().unwrap(), host());
+                let [root, separator, targets @ ..] = args.as_slice() else {
+                    panic!("planner argv")
+                };
+                assert_eq!(Path::new(root), host());
+                assert_eq!(separator, "--");
+                if targets.is_empty() {
+                    env_assert("FULL_BUILD", "1");
+                } else {
+                    assert_eq!(targets, ["Reg.Example", "argument with space"]);
+                    env_assert("FULL_BUILD", "0");
+                }
+                let expected = env::var_os("EXPECTED_DLL").unwrap_or_else(|| {
+                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
+                        .join("managed/StrataLint.Lean.dll")
+                        .into()
+                });
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(73);
             }
             DRIVER => mock_driver(&args),
             "make" => {
@@ -546,6 +592,69 @@ with tarfile.open(first) as archive:
         assert_eq!(fs::read(path).unwrap(), b"edited launcher");
     }
 
+    fn public_build_entry() {
+        let f = Fixture::new();
+        let profile = f.host.join("Meta/lake-build-plan");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "planner pin").unwrap();
+        let path = env::join_paths(
+            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let build = || {
+            let mut cmd = f.runtime();
+            cmd.arg("build")
+                .env("PATH", &path)
+                .env("LEAN_SKIP_LOCK", "1")
+                .env("FULL_BUILD", "0")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            cmd
+        };
+        let args = ["Reg.Example", "argument with space"];
+        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        let launcher = f.host.join(BUILD);
+        let original = fs::metadata(&launcher).unwrap().ino();
+        let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();
+        Fixture::assert_run(f.invoke(), 0, "");
+        let dll = f.host.join("override.dll");
+        fs::write(&dll, "custom").unwrap();
+        Fixture::assert_run(
+            build()
+                .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+                .env("EXPECTED_DLL", &dll)
+                .env("FULL_BUILD", "1")
+                .output()
+                .unwrap(),
+            73,
+            "",
+        );
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            Fixture::assert_run(
+                build().output().unwrap(),
+                2,
+                "full build requires explicit FULL_BUILD=1",
+            );
+            Fixture::assert_run(
+                build()
+                    .args(args)
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", f.host.join("absent.dll"))
+                    .output()
+                    .unwrap(),
+                2,
+                "candidate producer DLL is absent",
+            );
+        }
+        assert_eq!(fs::metadata(&launcher).unwrap().ino(), original);
+        assert_eq!(fs::metadata(f.host.join(PROBE)).unwrap().ino(), probe);
+        fs::write(&launcher, "different contents").unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        assert_eq!(fs::read(&launcher).unwrap(), b"different contents");
+    }
+
     fn exits_and_shared_snapshot() {
         let f = Fixture::new();
         Fixture::assert_run(
@@ -609,6 +718,7 @@ with tarfile.open(first) as archive:
             refusals_and_recovery,
             exits_and_shared_snapshot,
             frozen_entry,
+            public_build_entry,
         ] {
             test();
         }

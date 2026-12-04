@@ -45,8 +45,10 @@ mod native {
     ];
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
+    const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -189,7 +191,7 @@ mod native {
             .collect()
     }
 
-    fn stage_package(package: &Path, stage: &Path) -> Result<Vec<PathBuf>> {
+    fn stage_package(package: &Path, stage: &Path, entry: &Entry) -> Result<Vec<PathBuf>> {
         if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
             return Err("package source manifest differs from the runtime executable".into());
         }
@@ -197,6 +199,7 @@ mod native {
         for name in RUNTIME_FILES
             .lines()
             .filter(|name| name.starts_with("tools/"))
+            .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
@@ -409,7 +412,7 @@ mod native {
         Ok(driver)
     }
 
-    fn run(host: &OsStr, entry: Entry) -> Result<u8> {
+    fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
@@ -426,7 +429,7 @@ mod native {
         let stage = tempfile::Builder::new()
             .prefix(".compiled-judge-runtime-")
             .tempdir_in(cache)?;
-        let mut paths = stage_package(package, stage.path())?;
+        let mut paths = stage_package(package, stage.path(), &entry)?;
         // The workspace owner reads the caller's live locks and writes only to the staged tools tree.
         checked_status(
             command(workspace)
@@ -460,6 +463,26 @@ mod native {
                     )?,
                     DRIVER,
                 )
+            }
+            Entry::Build => {
+                let profile = root.join("Meta/lake-build-plan");
+                let tool = "http:trureturing-lake-build-plan";
+                install_tool(&profile, "mise.toml", tool)?;
+                let planner = which(&profile, "mise.toml", tool, PLANNER)?;
+                let mut build = command("/bin/bash");
+                build
+                    .current_dir(&root)
+                    .arg(root.join(BUILD_LAUNCHER))
+                    .arg("--build")
+                    .args(targets)
+                    .env("TRURETURING_LAKE_BUILD_PLAN", planner);
+                if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
+                {
+                    let dll = package.join("managed/StrataLint.Lean.dll");
+                    require_file(&dll)?;
+                    build.env("STRATALINT_LEAN_PRODUCER_DLL", dll);
+                }
+                (build, "/bin/bash")
             }
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");
@@ -512,11 +535,12 @@ mod native {
                     && !root.as_bytes().starts_with(b"--") =>
             {
                 let frozen = suffix.first().is_some_and(|arg| arg == "frozen-refresh");
-                let Some(selected) = entry(suffix.len(), frozen) else {
+                let build = suffix.first().is_some_and(|arg| arg == "build");
+                let Some(selected) = entry(suffix.len(), frozen, build) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };
-                return match run(root, selected) {
+                return match run(root, selected, suffix.get(1..).unwrap_or_default()) {
                     Ok(code) => code,
                     Err(error) => {
                         eprintln!("trureturing-compiled-judge-runtime: {error}");

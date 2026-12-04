@@ -464,27 +464,29 @@ fn public_preflight_preserves_source_and_package_precedence_without_tools() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn v4_exchange(command: &str, words: &[&str]) -> (bool, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .arg(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for word in words {
+        writeln!(input, "{}", json!(word)).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
 #[test]
 fn custom_v4_publication_observes_promotion_and_readback_before_retention() {
-    let exchange = |words: &[&str]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
-            .arg("--custom-v4-sequence")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        for word in words {
-            writeln!(input, "{}", json!(word)).unwrap();
-        }
-        drop(input);
-        let output = child.wait_with_output().unwrap();
-        (
-            output.status.success(),
-            String::from_utf8(output.stdout).unwrap(),
-        )
-    };
+    let exchange = |words: &[&str]| v4_exchange("--custom-v4-sequence", words);
     let sequence = [
         "source",
         "missing",
@@ -521,5 +523,39 @@ fn custom_v4_publication_observes_promotion_and_readback_before_retention() {
         if i < 6 {
             assert!(!ok && !commands.lines().any(|line| line == "prune"));
         }
+    }
+}
+
+#[test]
+fn candidate_v4_requires_a_newly_installed_snapshot() {
+    let exchange = |words: &[&str]| v4_exchange("--candidate-v4-sequence", words);
+    let facts = [
+        "source",
+        "missing",
+        "packed",
+        "created",
+        "uploaded",
+        "promoted",
+        "installed",
+    ];
+    assert_eq!(
+        exchange(&facts),
+        (
+            true,
+            "inspect-release\npack\ncreate\nupload\npromote\nrecover\nfinish\n".into()
+        )
+    );
+    assert_eq!(
+        exchange(&["source", "existing"]),
+        (true, "inspect-release\nrefuse-existing\n".into())
+    );
+    for count in 0..facts.len() {
+        let mut prefix = facts[..count].to_vec();
+        prefix.push("failed");
+        let (ok, commands) = exchange(&prefix);
+        assert!(ok && commands.ends_with("1\n") && !commands.lines().any(|word| word == "finish"));
+        prefix.pop();
+        prefix.push("confirmed");
+        assert!(!exchange(&prefix).0);
     }
 }

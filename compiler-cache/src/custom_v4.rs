@@ -14,14 +14,17 @@ pub mod runtime {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, ExitCode};
 
-    fn sequence() -> Result<(), Box<dyn std::error::Error>> {
+    fn sequence(candidate: bool) -> Result<(), Box<dyn std::error::Error>> {
         use CustomAction::*;
         let mut phase = CheckSource;
         let mut input = io::stdin().lock();
         loop {
             let mut row = String::new();
             if input.read_line(&mut row)? == 0 {
-                return if matches!(phase, RefuseDraft | Exists | Prune) {
+                return if matches!(
+                    phase,
+                    RefuseDraft | RefuseExisting | Exists | Prune | Recovered
+                ) {
                     Ok(())
                 } else {
                     Err("incomplete custom publication observations".into())
@@ -29,13 +32,14 @@ pub mod runtime {
             }
             let observed: CustomObservation = serde_json::from_str(&row)?;
             if matches!(observed, CustomObservation::Failed) {
-                println!("{}", custom_v4_failure(&phase));
+                println!("{}", custom_v4_failure(&phase, candidate));
                 return Ok(());
             }
-            phase = custom_v4_next(&phase, &observed);
+            phase = custom_v4_next(&phase, &observed, candidate);
             let command = match phase {
                 Inspect => "inspect-release",
                 RefuseDraft => "refuse-draft",
+                RefuseExisting => "refuse-existing",
                 ValidateExisting => "validate-existing",
                 Exists => "exists",
                 Pack => "pack",
@@ -43,6 +47,8 @@ pub mod runtime {
                 Upload => "upload",
                 Promote => "promote",
                 ReadBack => "read-back",
+                Recover => "recover",
+                Recovered => "finish",
                 Prune => "prune",
                 Invalid | CheckSource => {
                     return Err("unexpected custom publication observation".into());
@@ -53,9 +59,9 @@ pub mod runtime {
         }
     }
 
-    pub fn run(args: &[OsString], internal: bool) -> ExitCode {
+    pub fn run(args: &[OsString], internal: bool, candidate: bool) -> ExitCode {
         if internal && args.is_empty() {
-            return match sequence() {
+            return match sequence(candidate) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{e}");
@@ -64,7 +70,12 @@ pub mod runtime {
             };
         }
         let [root, reference, source] = args else {
-            eprintln!("publish-custom-v4 requires REPOSITORY SOURCE_REF SOURCE_COMMIT");
+            let command = if candidate {
+                "publish-candidate-v4"
+            } else {
+                "publish-custom-v4"
+            };
+            eprintln!("{command} requires REPOSITORY SOURCE_REF SOURCE_COMMIT");
             return ExitCode::from(2);
         };
         let exe = match std::env::current_exe() {
@@ -77,6 +88,7 @@ pub mod runtime {
         let e = Command::new("python3")
             .args(["-I", "-B", "-c", super::observer()])
             .arg(exe)
+            .arg(if candidate { "candidate" } else { "production" })
             .args([root, reference, source])
             .exec();
         eprintln!("could not start v4 publication observations: {e}");

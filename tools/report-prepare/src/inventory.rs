@@ -1,0 +1,399 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// Only printable ASCII excluding backslash and question mark belongs to registered paths.
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == (32 <= byte <= 126 && byte != 92 && byte != 63)))]
+pub fn registered_byte(byte: u8) -> bool {
+    (32u8 <= byte && byte <= 126u8) && byte != 92u8 && byte != 63u8
+}
+
+/// Exclusions precede selection. A required include needs a surviving file.
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (optional || count > 0)))]
+pub fn include_satisfied(optional: bool, count: usize) -> bool {
+    optional || count > 0
+}
+
+/// Registered path components exclude the empty, current-directory and parent-directory names.
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (component.len() > 0 &&
+        !(component.len() == 1 && component[0] == 46u8) &&
+        !(component.len() == 2 && component[0] == 46u8 && component[1] == 46u8))))]
+pub fn registered_component(component: &[u8]) -> bool {
+    !component.is_empty()
+        && !(component.len() == 1 && component[0] == 46)
+        && !(component.len() == 2 && component[0] == 46 && component[1] == 46)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub use filesystem::modules;
+
+#[cfg(not(verus_keep_ghost))]
+mod filesystem {
+    use super::{include_satisfied, registered_byte, registered_component};
+    use regex::bytes::Regex;
+    use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::marker::PhantomData;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const DECLARATION: &str = "lean-report-inputs.json";
+    const LOADER: &str = "tools/scripts/report/lean-report-selection.py";
+    const DIRECTORY: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    fn invalid(message: impl std::fmt::Display) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{DECLARATION}: {message}"),
+        )
+    }
+
+    // Serde also accepts structs encoded as positional arrays. The authored declaration
+    // requires JSON objects, with duplicate and unknown fields rejected at every level.
+    struct Object<T>(T);
+    impl<T> std::ops::Deref for Object<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Fields<T>(PhantomData<T>);
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+                type Value = Object<T>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a declaration object")
+                }
+                fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                    T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+                }
+            }
+            d.deserialize_map(Fields(PhantomData))
+        }
+    }
+    fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<T>, D::Error> {
+        T::deserialize(d).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Declaration {
+        schema_version: u64,
+        report_modules: Object<PathSet>,
+        inspector_sources: Object<PathSet>,
+        #[serde(default, deserialize_with = "present")]
+        dependency_sources: Option<Object<PathSet>>,
+        config_inputs: Object<PathSet>,
+        producer_scopes: Object<Scopes>,
+        #[serde(default, deserialize_with = "present")]
+        report_execution: Option<Object<Execution>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    struct Scopes {
+        lean_report: Object<PathSet>,
+        scribe_content: Object<PathSet>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Execution {
+        toolchain: String,
+        tools: Vec<String>,
+        platform: Vec<String>,
+        environment: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PathSet {
+        include: Vec<Object<Include>>,
+        exclude: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Include {
+        pattern: String,
+        optional: bool,
+    }
+
+    fn valid_path(path: &[u8]) -> bool {
+        path.first() != Some(&b' ')
+            && path.last() != Some(&b' ')
+            && path.iter().all(|b| registered_byte(*b))
+            && path.split(|b| *b == b'/').all(registered_component)
+    }
+
+    fn glob(pattern: &str) -> io::Result<Regex> {
+        if !valid_path(pattern.as_bytes()) {
+            return Err(invalid(format!("unsafe path pattern {pattern:?}")));
+        }
+        let mut expression = String::from(r"(?-u)\A");
+        let mut rest = pattern;
+        while let Some(i) = rest.find('*') {
+            expression.push_str(&regex::escape(&rest[..i]));
+            rest = &rest[i..];
+            if let Some(tail) = rest.strip_prefix("**/") {
+                expression.push_str("(?:.*/)?");
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix("**") {
+                expression.push_str(".*");
+                rest = tail;
+            } else {
+                expression.push_str("[^/]*");
+                rest = &rest[1..];
+            }
+        }
+        expression.push_str(&regex::escape(rest));
+        expression.push_str(r"\z");
+        Regex::new(&expression).map_err(invalid)
+    }
+
+    fn checked_dir(root: &OwnedFd, prefix: &str) -> io::Result<Option<OwnedFd>> {
+        let mut fd = rustix::io::dup(root)?;
+        for part in prefix.split('/').filter(|p| !p.is_empty()) {
+            // A symlink is an error even when the registered glob is optional.
+            match statat(&fd, part, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(s) if FileType::from_raw_mode(s.st_mode) == FileType::Symlink => {
+                    return Err(invalid(format!(
+                        "{prefix}: registered glob root is a symlink"
+                    )))
+                }
+                Err(Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(e.into()),
+                _ => {}
+            }
+            match openat(&fd, part, DIRECTORY, Mode::empty()) {
+                Ok(child) => fd = child,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Some(fd))
+    }
+
+    fn regular_at(parent: &OwnedFd, name: &OsStr, display: &str) -> io::Result<()> {
+        let file = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        match FileType::from_raw_mode(file.st_mode) {
+            FileType::RegularFile => Ok(()),
+            FileType::Symlink => Err(invalid(format!(
+                "{display}: registered input must not traverse a symlink"
+            ))),
+            _ => Err(invalid(format!(
+                "{display}: required registered file is absent or not a regular file"
+            ))),
+        }
+    }
+
+    fn walk(
+        parent: &OwnedFd,
+        prefix: &[u8],
+        matches: &Regex,
+        excludes: &[Regex],
+        files: &mut BTreeSet<String>,
+    ) -> io::Result<()> {
+        for entry in Dir::read_from(parent)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let mut path = prefix.to_vec();
+            path.extend_from_slice(name);
+            let filename = OsStr::from_bytes(name);
+            let kind = match statat(parent, filename, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(s) => FileType::from_raw_mode(s.st_mode),
+                Err(Errno::NOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if kind == FileType::Directory {
+                path.push(b'/');
+                if excludes.iter().any(|e| e.is_match(&path)) {
+                    continue;
+                }
+                match openat(parent, filename, DIRECTORY, Mode::empty()) {
+                    Ok(fd) => walk(&fd, &path, matches, excludes, files)?,
+                    Err(Errno::NOENT) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                // fwalk classifies links to directories with directories but does not descend into them.
+                if kind == FileType::Symlink
+                    && statat(parent, filename, AtFlags::empty())
+                        .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)
+                {
+                    continue;
+                }
+                if !matches.is_match(&path) || excludes.iter().any(|e| e.is_match(&path)) {
+                    continue;
+                }
+                if !valid_path(&path) {
+                    return Err(invalid(format!(
+                        "unsafe path pattern {:?}",
+                        String::from_utf8_lossy(&path)
+                    )));
+                }
+                let path = String::from_utf8(path).map_err(invalid)?;
+                regular_at(parent, filename, &path)?;
+                files.insert(path);
+            }
+        }
+        Ok(())
+    }
+
+    impl PathSet {
+        fn validate(&self) -> io::Result<()> {
+            for p in self
+                .include
+                .iter()
+                .map(|i| &i.pattern)
+                .chain(self.exclude.iter())
+            {
+                glob(p)?;
+            }
+            Ok(())
+        }
+
+        fn requires(&self, path: &str) -> bool {
+            self.include
+                .iter()
+                .any(|i| i.pattern == path && !i.optional)
+        }
+
+        fn files(&self, host: &Path, root: &OwnedFd) -> io::Result<BTreeSet<String>> {
+            let excludes = self
+                .exclude
+                .iter()
+                .map(|e| glob(e))
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut result = BTreeSet::new();
+            for item in &self.include {
+                let p = &item.pattern;
+                let mut matched = BTreeSet::new();
+                if let Some((literal, _)) = p.split_once('*') {
+                    let prefix = literal.rsplit_once('/').map_or("", |(a, _)| a);
+                    if let Some(fd) = checked_dir(root, prefix)? {
+                        let display = if prefix.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{prefix}/")
+                        };
+                        walk(&fd, display.as_bytes(), &glob(p)?, &excludes, &mut matched)?;
+                    }
+                } else if !excludes.iter().any(|e| e.is_match(p.as_bytes()))
+                    && host.join(p).symlink_metadata().is_ok()
+                {
+                    let (prefix, leaf) = p.rsplit_once('/').unwrap_or(("", p));
+                    let fd = checked_dir(root, prefix)?
+                        .ok_or_else(|| invalid(format!("missing input {p}")))?;
+                    regular_at(&fd, leaf.as_ref(), p)?;
+                    matched.insert(p.clone());
+                }
+                if !include_satisfied(item.optional, matched.len()) {
+                    return Err(invalid(format!(
+                        "{p}: required registration has no files after exclusions"
+                    )));
+                }
+                result.extend(matched);
+            }
+            Ok(result)
+        }
+    }
+
+    fn exact(actual: &[String], expected: &[&str]) -> bool {
+        actual.len() == expected.len() && expected.iter().all(|x| actual.iter().any(|a| a == x))
+    }
+
+    pub fn modules(host: &Path) -> io::Result<BTreeMap<String, String>> {
+        let host = host.canonicalize()?;
+        let root = open(&host, DIRECTORY, Mode::empty())?;
+        regular_at(&root, DECLARATION.as_ref(), DECLARATION)?;
+        let declaration = File::from(openat(
+            &root,
+            DECLARATION,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        if !declaration.metadata()?.is_file() {
+            return Err(invalid("declaration must be a regular file"));
+        }
+        let d: Object<Declaration> = serde_json::from_reader(declaration).map_err(invalid)?;
+        if d.schema_version != 1 {
+            return Err(invalid("unsupported schema_version"));
+        }
+        for paths in [
+            &d.report_modules,
+            &d.inspector_sources,
+            &d.config_inputs,
+            &d.producer_scopes.lean_report,
+            &d.producer_scopes.scribe_content,
+        ]
+        .into_iter()
+        .chain(d.dependency_sources.as_ref())
+        {
+            paths.validate()?;
+        }
+        if let Some(e) = &d.report_execution {
+            if e.toolchain != "lean-toolchain"
+                || !d.config_inputs.requires("lean-toolchain")
+                || !d
+                    .config_inputs
+                    .files(&host, &root)?
+                    .contains("lean-toolchain")
+                || !exact(&e.tools, &["lake", "lean"])
+                || !exact(&e.platform, &["system", "machine"])
+                || !exact(
+                    &e.environment,
+                    &[
+                        "LEAN_PATH",
+                        "LEAN_SRC_PATH",
+                        "LEAN_SYSROOT",
+                        "ELAN_TOOLCHAIN",
+                        "LEAN_OPTS",
+                    ],
+                )
+            {
+                return Err(invalid(
+                    "invalid report_execution or required execution toolchain",
+                ));
+            }
+        }
+        for path in [DECLARATION, LOADER] {
+            if !d.producer_scopes.lean_report.requires(path) {
+                return Err(invalid(format!("missing required registration {path}")));
+            }
+        }
+        let mut result = BTreeMap::new();
+        for path in d.report_modules.files(&host, &root)? {
+            let module = path
+                .strip_suffix(".lean")
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "{path}: report_modules must select Lean source files"
+                    ))
+                })?
+                .replace('/', ".");
+            if result.insert(module.clone(), path).is_some() {
+                return Err(invalid(format!("conflicting module name {module}")));
+            }
+        }
+        Ok(result)
+    }
+}

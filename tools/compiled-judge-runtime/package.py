@@ -114,11 +114,15 @@ def publish(root, payload):
     files = [path for path in (payload / "managed").rglob("*") if path.is_file()]
     if len(files) != MANAGED_COUNT:
         raise ValueError(f"expected {MANAGED_COUNT} published managed files, found {len(files)}")
-    for project in ("StrataLint.Engine", "Trureturing.Truth"):
+    for project, names in (
+        ("StrataLint.Lean", ("packages.lock.json",)),
+        ("StrataLint.Engine", ("StrataLint.Engine.csproj", "packages.lock.json")),
+        ("Trureturing.Truth", ("Trureturing.Truth.csproj", "packages.lock.json")),
+    ):
         root_path = Path("tools") / project
         inputs = payload / "build-inputs" / root_path
         inputs.mkdir(parents=True)
-        for name in (project + ".csproj", "packages.lock.json"):
+        for name in names:
             shutil.copy2(root / root_path / name, inputs / name)
     return version
 

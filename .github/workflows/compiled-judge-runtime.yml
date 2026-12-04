@@ -60,6 +60,8 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          lean_lock=tools/StrataLint.Lean/packages.lock.json
+          git diff --no-index --exit-code -- "pinned-tools-source/$lean_lock" "$COMPILED_JUDGE_TEST_PAYLOAD/build-inputs/$lean_lock"
           for project_name in StrataLint.Engine Trureturing.Truth; do
             for input in "$project_name.csproj" packages.lock.json; do
               path="tools/$project_name/$input"

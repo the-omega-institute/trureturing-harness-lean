@@ -49,7 +49,7 @@ mod native {
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
-    const MAINTENANCE_LOG: &str = "tools/scripts/maintenance_log.py";
+    const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
         "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib]";
@@ -205,13 +205,18 @@ mod native {
         } else {
             ""
         };
+        let archive_inputs = if matches!(entry, Entry::EnsureCache) {
+            ARCHIVE_INPUTS
+        } else {
+            ""
+        };
         for name in RUNTIME_FILES
             .lines()
             .chain(frozen_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
-            .chain(matches!(entry, Entry::EnsureCache).then_some(MAINTENANCE_LOG))
+            .chain(archive_inputs.lines())
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();

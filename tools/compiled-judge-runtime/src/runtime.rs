@@ -48,7 +48,7 @@ mod native {
     const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -417,6 +417,47 @@ mod native {
         Ok(driver)
     }
 
+    fn report_command(root: &Path, roots: &OsStr) -> Result<Command> {
+        const SUPERVISOR: &str = "tools/scripts/report/report-supervisor.sh";
+        let slot = root.join("Meta/lean-report-slot/mise.toml");
+        let mut report = if slot.is_file() {
+            let mut slot = pinned_driver(
+                root,
+                "Meta/lean-report-slot",
+                "http:trureturing-lean-slot",
+                "trureturing-lean-slot",
+            )?;
+            slot.arg("run").arg(SUPERVISOR);
+            slot
+        } else {
+            command(root.join(SUPERVISOR))
+        };
+        let output = env::var_os("LEAN_REPORT")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".lake/build/stratalint/scoped-lean-report.json".into());
+        report
+            .current_dir(root)
+            .args([
+                "--role",
+                "lean-producer",
+                "--lean-slot",
+                "--",
+                "trureturing-lean-report",
+                "produce",
+                "--repository",
+                ".",
+                "--targets",
+            ])
+            .arg(roots)
+            .arg("--report")
+            .arg(output);
+        if let Some(logs) = env::var_os("STRATALINT_LEAN_REPORT_LOG_DIR").filter(|s| !s.is_empty())
+        {
+            report.arg("--log-dir").arg(logs);
+        }
+        Ok(report)
+    }
+
     fn pinned_driver(
         root: &Path,
         directory: &str,
@@ -491,6 +532,10 @@ mod native {
                 )?,
                 FROZEN,
             ),
+            Entry::Report => (
+                report_command(&root, roots.ok_or("missing scoped report roots")?)?,
+                "scoped report",
+            ),
             Entry::Prepare => {
                 let mut prepare = pinned_driver(
                     &root,
@@ -500,16 +545,17 @@ mod native {
                 )?;
                 let roots = roots.ok_or("missing explicit report roots")?;
                 prepare.arg("--targets").arg(roots);
-                if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
-                {
-                    directories(package, Path::new("managed"), false)?;
-                    let producer = package.join("managed/StrataLint.Lean.dll");
-                    require_file(&producer)?;
-                    prepare.env("STRATALINT_LEAN_PRODUCER_DLL", producer);
-                }
                 (prepare, PREPARE)
             }
         };
+        if matches!(entry, Entry::Prepare | Entry::Report)
+            && env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
+        {
+            directories(package, Path::new("managed"), false)?;
+            let producer = package.join("managed/StrataLint.Lean.dll");
+            require_file(&producer)?;
+            driver.env("STRATALINT_LEAN_PRODUCER_DLL", producer);
+        }
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, stage.path(), &paths, &guard)?;
 
@@ -551,10 +597,14 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
-                let frozen = suffix.first().is_some_and(|arg| arg == "frozen-refresh");
-                let prepare_roots =
-                    matches!(suffix, [entry, roots] if entry == "prepare" && !roots.is_empty());
-                let Some(selected) = entry(suffix.len(), frozen, prepare_roots) else {
+                let requested = match suffix.first().map(|arg| arg.as_bytes()) {
+                    Some(b"frozen-refresh") => Some(Entry::Frozen),
+                    Some(b"prepare") => Some(Entry::Prepare),
+                    Some(b"report") => Some(Entry::Report),
+                    _ => None,
+                };
+                let has_roots = suffix.get(1).is_some_and(|arg| !arg.is_empty());
+                let Some(selected) = entry(suffix.len(), requested, has_roots) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };

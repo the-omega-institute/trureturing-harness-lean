@@ -40,6 +40,7 @@
     {"path": ".github/dependabot.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/roadmap.cjs", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
     {"path": ".github/workflows/check.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": ".github/workflows/compiled-judge-runtime.yml", "owner": "compiled-judge-runtime", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/compiled-judge.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:compiled-judge-policy"}], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/dependabot-auto-merge.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
     {"path": ".github/workflows/dependency-cache.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
@@ -61,6 +62,15 @@
     {"path": "tests/frozen_refresh.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}, {"kind": "test-execution", "to": "test:frozen-refresh-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/frozen-refresh/src/main.rs", "operation": "verify.frozen-refresh-policy"}]}},
     {"path": "tests/lean_toolchain.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}, {"kind": "test-execution", "to": "test:lean-toolchain-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-toolchain/src/main.rs", "operation": "verify.lean-toolchain-policy"}]}},
     {"path": "tests/omega_release.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/check.yml"}, {"kind": "test-execution", "to": "test:omega-release-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/omega-release/src/main.rs", "operation": "verify.omega-release-policy"}]}},
+    {"path": "tools/compiled-judge-runtime/Cargo.lock", "owner": "compiled-judge-runtime", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge-runtime.yml"}, {"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/compiled-judge-runtime/Cargo.toml", "owner": "compiled-judge-runtime", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge-runtime.yml"}, {"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/compiled-judge-runtime/README.md", "owner": "compiled-judge-runtime", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/compiled-judge-runtime/package.py", "owner": "compiled-judge-runtime", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge-runtime.yml"}, {"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/compiled-judge-runtime/src/main.rs", "operation": "verify.compiled-judge-runtime-policy"}]}},
+    {"path": "tools/compiled-judge-runtime/runtime-files.txt", "owner": "compiled-judge-runtime", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge-runtime.yml"}, {"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}, {"kind": "runtime-input", "to": "file:tools/compiled-judge-runtime/package.py"}, {"kind": "runtime-input", "to": "file:tools/compiled-judge-runtime/src/runtime.rs"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/compiled-judge-runtime/src/main.rs", "owner": "compiled-judge-runtime", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge-runtime.yml"}, {"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/compiled-judge-runtime/src/main.rs", "operation": "verify.compiled-judge-runtime-policy"}]}},
+    {"path": "tools/compiled-judge-runtime/src/policy.rs", "owner": "compiled-judge-runtime-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge-runtime.yml"}, {"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}, {"kind": "runtime-input", "to": "file:tools/compiled-judge-runtime/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/compiled-judge-runtime/src/main.rs", "operation": "verify.compiled-judge-runtime-policy"}]}},
+    {"path": "tools/compiled-judge-runtime/src/runtime.rs", "owner": "compiled-judge-runtime", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge-runtime.yml"}, {"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}, {"kind": "runtime-input", "to": "file:tools/compiled-judge-runtime/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/compiled-judge-runtime/src/main.rs", "operation": "verify.compiled-judge-runtime-policy"}]}},
+    {"path": "tools/compiled-judge-runtime/tests/activation.rs", "owner": "compiled-judge-runtime", "surface": "test", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge-runtime.yml"}, {"kind": "test-execution", "to": "test:compiled-judge-runtime-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/compiled-judge-runtime/src/main.rs", "operation": "verify.compiled-judge-runtime-policy"}]}},
     {"path": "tools/compiled-judge/Cargo.lock", "owner": "compiled-judge", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/compiled-judge/Cargo.toml", "owner": "compiled-judge", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiled-judge.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/compiled-judge/README.md", "owner": "compiled-judge", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
@@ -101,6 +111,14 @@
   ],
   "project_edges": [],
   "execution_plans": {
+    "test:compiled-judge-runtime-policy": {
+      "operations": [
+        "verify.compiled-judge-runtime-policy",
+        "test.compiled-judge-runtime-activation"
+      ],
+      "timeout_seconds": 300,
+      "output_limit_bytes": 2097152
+    },
     "test:compiled-judge-policy": {
       "operations": [
         "verify.compiled-judge-policy"
@@ -177,6 +195,10 @@
     }
   },
   "test_costs": [
+    {
+      "test": "compiled-judge-runtime-policy",
+      "cost": "unmeasured"
+    },
     {
       "test": "compiled-judge-policy",
       "cost": "unmeasured"

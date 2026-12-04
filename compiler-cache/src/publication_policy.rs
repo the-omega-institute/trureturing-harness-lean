@@ -490,3 +490,74 @@ pub fn public_preflight(
         PublicPreflight::SharedPublication
     }
 }
+
+/// Each Release observation advances only the operation that requested it.
+pub enum CustomAction {
+    CheckSource,
+    Inspect,
+    RefuseDraft,
+    ValidateExisting,
+    Exists,
+    Pack,
+    Create,
+    Upload,
+    Promote,
+    ReadBack,
+    Prune,
+    Invalid,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
+pub enum CustomObservation {
+    Source,
+    Missing,
+    Draft,
+    Existing,
+    Validated,
+    Packed,
+    Created,
+    Uploaded,
+    Promoted,
+    Confirmed,
+    Failed,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result is Inspect) == (previous is CheckSource && observation is Source),
+    (result is RefuseDraft) == (previous is Inspect && observation is Draft),
+    (result is ValidateExisting) == (previous is Inspect && observation is Existing),
+    (result is Exists) == (previous is ValidateExisting && observation is Validated),
+    (result is Pack) == (previous is Inspect && observation is Missing),
+    (result is Create) == (previous is Pack && observation is Packed),
+    (result is Upload) == (previous is Create && observation is Created),
+    (result is Promote) == (previous is Upload && observation is Uploaded),
+    (result is ReadBack) == (previous is Promote && observation is Promoted),
+    (result is Prune) == (previous is ReadBack && observation is Confirmed),
+))]
+pub fn custom_v4_next(previous: &CustomAction, observation: &CustomObservation) -> CustomAction {
+    use CustomAction as A;
+    use CustomObservation as O;
+    match (previous, observation) {
+        (A::CheckSource, O::Source) => A::Inspect,
+        (A::Inspect, O::Draft) => A::RefuseDraft,
+        (A::Inspect, O::Existing) => A::ValidateExisting,
+        (A::ValidateExisting, O::Validated) => A::Exists,
+        (A::Inspect, O::Missing) => A::Pack,
+        (A::Pack, O::Packed) => A::Create,
+        (A::Create, O::Created) => A::Upload,
+        (A::Upload, O::Uploaded) => A::Promote,
+        (A::Promote, O::Promoted) => A::ReadBack,
+        (A::ReadBack, O::Confirmed) => A::Prune,
+        _ => A::Invalid,
+    }
+}
+
+/// Remote errors after local admission are optional. Encoding and local observation errors remain hard.
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures code == if phase is CheckSource || phase is Pack { 2u8 } else { 0u8 }))]
+pub fn custom_v4_failure(phase: &CustomAction) -> u8 {
+    match phase {
+        CustomAction::CheckSource | CustomAction::Pack => 2,
+        _ => 0,
+    }
+}

@@ -463,3 +463,63 @@ fn public_preflight_preserves_source_and_package_precedence_without_tools() {
     assert_eq!(records.lines().count(), 16);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn custom_v4_publication_observes_promotion_and_readback_before_retention() {
+    let exchange = |words: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("--custom-v4-sequence")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for word in words {
+            writeln!(input, "{}", json!(word)).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    let sequence = [
+        "source",
+        "missing",
+        "packed",
+        "created",
+        "uploaded",
+        "promoted",
+        "confirmed",
+    ];
+    assert_eq!(
+        exchange(&sequence),
+        (
+            true,
+            "inspect-release\npack\ncreate\nupload\npromote\nread-back\nprune\n".into()
+        )
+    );
+    assert_eq!(
+        exchange(&["source", "existing", "validated"]),
+        (true, "inspect-release\nvalidate-existing\nexists\n".into())
+    );
+    assert_eq!(
+        exchange(&["source", "draft"]),
+        (true, "inspect-release\nrefuse-draft\n".into())
+    );
+    for (i, code) in [2, 0, 2, 0, 0, 0, 0].into_iter().enumerate() {
+        let mut failures = sequence[..i].to_vec();
+        failures.push("failed");
+        let (ok, commands) = exchange(&failures);
+        assert!(ok);
+        assert_eq!(commands.lines().last(), Some(code.to_string().as_str()));
+        failures.pop();
+        failures.push("confirmed");
+        let (ok, commands) = exchange(&failures);
+        if i < 6 {
+            assert!(!ok && !commands.lines().any(|line| line == "prune"));
+        }
+    }
+}

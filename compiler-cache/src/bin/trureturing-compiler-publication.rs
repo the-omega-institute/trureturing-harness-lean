@@ -10,6 +10,9 @@
 #[path = "../publication_policy.rs"]
 mod publication_policy;
 
+#[path = "../custom_v4.rs"]
+mod custom_v4;
+
 #[path = "../public_preflight.rs"]
 mod public_preflight;
 
@@ -660,6 +663,15 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "publish-custom-v4") {
+        return custom_v4::runtime::run(&args[1..], false);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--custom-v4-sequence")
+    {
+        return custom_v4::runtime::run(&args[1..], true);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "public-production-preflight")

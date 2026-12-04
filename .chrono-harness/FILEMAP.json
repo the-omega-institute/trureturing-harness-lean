@@ -470,6 +470,51 @@
       }
     },
     {
+      "path": "compiler-cache/custom_v4.py",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/custom_v4.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/custom-v4-inputs.sha256",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/custom_v4.py"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
       "owner": "compiler-cache-publication",
       "surface": "product",
@@ -502,6 +547,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/public_preflight.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/custom_v4.rs"
         }
       ],
       "verification": {
@@ -866,6 +915,39 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/public_preflight.py"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/custom_v4.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_policy.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/custom_v4.py"
         },
         {
           "kind": "test-execution",

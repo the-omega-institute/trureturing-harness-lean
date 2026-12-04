@@ -107,11 +107,11 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES
-                .lines()
-                .chain(FROZEN_INPUTS.lines())
-                .chain([CACHE_INPUTS, CACHE_NATIVE])
-            {
+            for name in FILES.lines().chain(FROZEN_INPUTS.lines()).chain([
+                CACHE_INPUTS,
+                CACHE_NATIVE,
+                "tools/scripts/maintenance_log.py",
+            ]) {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -671,6 +671,83 @@ with tarfile.open(first) as archive:
         assert_eq!(fs::read(path).unwrap(), b"edited launcher");
     }
 
+    fn cache_ensure_entries() {
+        let f = Fixture::new();
+        for entry in ["ensure-cache", "fetch-mathlib"] {
+            Fixture::assert_run(
+                f.runtime().args([entry, "extra"]).output().unwrap(),
+                2,
+                "--host-root",
+            );
+        }
+        let ensure = "tools/scripts/worktree/lean-cache-ensure.sh";
+        let path = env::join_paths(
+            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "0")
+                    .output()
+                    .unwrap(),
+                2,
+                "requires explicit FULL_BUILD=1",
+            );
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "1")
+                    .env("LEAN_CACHE_RESTORE_DEPENDENCIES", "bad")
+                    .output()
+                    .unwrap(),
+                2,
+                "must be 0 or 1",
+            );
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "1")
+                    .output()
+                    .unwrap(),
+                2,
+                "must be an existing absolute path",
+            );
+        }
+        for (entry, file, shell) in [
+            (
+                "ensure-cache",
+                ensure,
+                "[[ $# == 0 && -f tools/scripts/maintenance_log.py ]] || exit 25",
+            ),
+            (
+                "fetch-mathlib",
+                PROBE,
+                "[[ $# == 4 && $1 == lake && $2 == exe && $3 == cache && $4 == get ]] || exit 26",
+            ),
+        ] {
+            let target = f.package.join(file);
+            fs::write(&target,format!("set -eu\n{shell}\n[[ $PWD == \"$FAKE_HOST\" && $STRATALINT_LEAN_PRODUCER_DLL == \"$FAKE_PACKAGE/managed/StrataLint.Lean.dll\" ]] || exit 24\nexit 71\n")).unwrap();
+            let installed = f.host.join(file);
+            if installed.exists() {
+                fs::remove_file(installed).unwrap();
+            }
+            Fixture::assert_run(
+                f.runtime()
+                    .arg(entry)
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .output()
+                    .unwrap(),
+                71,
+                "",
+            );
+        }
+    }
+
     fn cache_preparation_entry() {
         let f = Fixture::new();
         symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
@@ -846,6 +923,7 @@ with tarfile.open(first) as archive:
             frozen_entry,
             public_build_entry,
             cache_preparation_entry,
+            cache_ensure_entries,
         ] {
             test();
         }

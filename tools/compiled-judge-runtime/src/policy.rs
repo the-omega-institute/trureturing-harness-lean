@@ -36,6 +36,8 @@ pub enum Entry {
     Frozen,
     Build,
     PrepareCache,
+    EnsureCache,
+    FetchMathlib,
 }
 
 /// The frozen report and cache preparer both validate the registered producer sources.
@@ -47,19 +49,23 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
     (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
+    (result == Some(Entry::EnsureCache)) <==> (suffix_count == 1 && requested == Entry::EnsureCache),
+    (result == Some(Entry::FetchMathlib)) <==> (suffix_count == 1 && requested == Entry::FetchMathlib),
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Entry::Frozen),
     (result == Some(Entry::PrepareCache)) <==> (
         requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate))
     ),
     (result == None::<Entry>) <==> (suffix_count > 0
         && requested != Entry::Build
-        && !(requested == Entry::Frozen && suffix_count == 1)
+        && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen))
         && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
 ))]
 pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<Entry> {
     match (suffix_count, requested) {
         (0, _) => Some(Entry::Judge),
         (_, Entry::Build) => Some(Entry::Build),
+        (1, Entry::EnsureCache) => Some(Entry::EnsureCache),
+        (1, Entry::FetchMathlib) => Some(Entry::FetchMathlib),
         (1, Entry::Frozen) => Some(Entry::Frozen),
         (1, Entry::PrepareCache) => Some(Entry::PrepareCache),
         (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),

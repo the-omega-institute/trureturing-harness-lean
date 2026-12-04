@@ -3,6 +3,7 @@ mod artifacts;
 mod audit_restore;
 mod charge;
 mod collection;
+mod compiler_context;
 mod discovery;
 mod environment;
 mod origin;
@@ -355,6 +356,14 @@ fn main() -> ExitCode {
         match args.collect::<Vec<_>>().as_slice() {
             [plan, parts] => (collection::run(plan.as_ref(), parts.as_ref(), None), 1),
             _ => (Err("expected verify-results PLAN PARTS".into()), 2),
+        }
+    } else if args.next_if(|name| name == "compiler-context").is_some() {
+        match args.collect::<Vec<_>>().as_slice() {
+            [root] => (compiler_context::run(root.as_ref()), 1),
+            _ => (
+                Err("expected compiler-context HOST with JSON inputs on stdin".into()),
+                2,
+            ),
         }
     } else if args.next_if(|name| name == "plan-unit-rows").is_some() {
         if args.next().is_some() {

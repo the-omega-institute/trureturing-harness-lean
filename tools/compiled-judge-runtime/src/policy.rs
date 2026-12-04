@@ -37,30 +37,38 @@ pub enum Entry {
     Prepare,
     Report,
     VerifyScoped,
+    ValidateInputs,
 }
 
-/// The report entries fingerprint the registered producer sources.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected != Entry::Judge)))]
+/// The activating report entries stage the registered producer sources.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected != Entry::Judge && *selected != Entry::ValidateInputs)))]
 pub fn needs_registered_inputs(selected: &Entry) -> bool {
-    !matches!(selected, Entry::Judge)
+    !matches!(selected, Entry::Judge | Entry::ValidateInputs)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
+    (result == Some(Entry::ValidateInputs)) <==> (suffix_count == 1 && requested == Some(Entry::ValidateInputs)),
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Some(Entry::Frozen)),
     (result == Some(Entry::Prepare)) <==> (suffix_count == 2 && requested == Some(Entry::Prepare) && has_operands),
     (result == Some(Entry::Report)) <==> (suffix_count == 2 && requested == Some(Entry::Report)),
     (result == Some(Entry::VerifyScoped)) <==> (suffix_count == 3 && requested == Some(Entry::VerifyScoped) && has_operands),
-    result != Some(Entry::VerifyScoped) && result != Some(Entry::Judge) && result != Some(Entry::Frozen) &&
+    result != Some(Entry::ValidateInputs) && result != Some(Entry::VerifyScoped) && result != Some(Entry::Judge) && result != Some(Entry::Frozen) &&
         result != Some(Entry::Prepare) && result != Some(Entry::Report) ==> result == None::<Entry>,
 ))]
 pub fn entry(suffix_count: usize, requested: Option<Entry>, has_operands: bool) -> Option<Entry> {
     match (suffix_count, requested) {
         (0, _) => Some(Entry::Judge),
+        (1, Some(Entry::ValidateInputs)) => Some(Entry::ValidateInputs),
         (1, Some(Entry::Frozen)) => Some(Entry::Frozen),
         (2, Some(Entry::Prepare)) if has_operands => Some(Entry::Prepare),
         (2, Some(Entry::Report)) => Some(Entry::Report),
         (3, Some(Entry::VerifyScoped)) if has_operands => Some(Entry::VerifyScoped),
         _ => None,
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (!occupied && !tracked && !deleted)))]
+pub fn supply_report_input(occupied: bool, tracked: bool, deleted: bool) -> bool {
+    !occupied && !tracked && !deleted
 }

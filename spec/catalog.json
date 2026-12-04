@@ -39,14 +39,16 @@
         "The runtime activates missing unindexed files, preserves existing matching and unrelated files, and refuses owned collisions. It uses the real Reg workspace binding and runs the original driver with the shared installer lock held.",
         "Only the scoped make lean command receives the runtime marker. The original driver keeps its statuses and reads live D5 and Reg inputs.",
         "Linux x86-64, Linux ARM64 and macOS ARM64 CI package the pinned tools blobs, the native runtime and the 39 managed files, verify archive repeatability and exercise the archived executable.",
-        "The frozen-refresh invocation resolves the host's fixed frozen driver and runs it from the live root under the same shared install lock. It preserves the frozen driver's producer selection and exit status."
+        "The frozen-refresh invocation resolves the host's fixed frozen driver and runs it from the live root under the same shared install lock. It preserves the frozen driver's producer selection and exit status.",
+        "The validate-inputs invocation runs the issued selection reader against physical host files and authenticated tools inputs. The Rust decision supplies only absent, untracked paths without a staged deletion. FILEMAP receives the original declaration rejection or a distinct component failure."
       ],
       "requires": [
         "lean/compiled-judge"
       ],
       "evidence": [
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109",
-        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/135"
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/135",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/179"
       ]
     }
   ],

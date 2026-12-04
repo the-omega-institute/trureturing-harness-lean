@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use crate::policy::{select, Action, Observed};
+use crate::policy::{select, supply_report_input, Action, Observed};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -16,6 +16,17 @@ fn activation_expectations() {
     assert(deleted is Refuse);
     let modified = select(true, Observed::Occupied, true);
     assert(modified is Refuse);
+}
+
+fn report_input_expectations() {
+    let absent = supply_report_input(false, false, false);
+    assert(absent);
+    let occupied = supply_report_input(true, false, false);
+    assert(!occupied);
+    let indexed = supply_report_input(false, true, false);
+    assert(!indexed);
+    let deleted = supply_report_input(false, false, true);
+    assert(!deleted);
 }
 }
 
@@ -668,6 +679,97 @@ with tarfile.open(first) as archive:
         );
     }
 
+    fn validate_inputs_entry() {
+        let f = Fixture::new();
+        let execute = || {
+            f.runtime()
+                .env("PATH", env::var_os("PATH").unwrap())
+                .arg("validate-inputs")
+                .output()
+                .unwrap()
+        };
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&f.host)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "--quiet"]);
+        let manifest = f.host.join("lean-report-inputs.json");
+        let declaration = r#"{
+            "schema_version": 1,
+            "report_modules": {"include": [{"pattern":"D5/*.lean","optional":false}],"exclude":[]},
+            "config_inputs": {"include": [{"pattern":"lean-toolchain","optional":false}],"exclude":[]},
+            "inspector_sources": {"include": [{"pattern":"tools/lean-inspector-interface/**/*.lean","optional":false}],"exclude":[]},
+            "producer_scopes": {
+                "lean-report": {"include":[{"pattern":"lean-report-inputs.json","optional":false},
+                    {"pattern":"tools/scripts/report/lean-report-selection.py","optional":false},
+                    {"pattern":"tools/lean-inspector-interface/lakefile.toml","optional":false}],"exclude":[]},
+                "scribe-content": {"include":[],"exclude":[]}
+            }
+        }"#;
+        fs::write(&manifest, declaration).unwrap();
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_none() {
+            // Synthetic file contents cannot authenticate the pinned selector.
+            Fixture::assert_run(execute(), 1, "differ from the released source");
+            return;
+        }
+        let clean = execute();
+        assert!(
+            clean.stdout.is_empty() && clean.stderr.is_empty(),
+            "{clean:?}"
+        );
+        Fixture::assert_run(clean, 0, "");
+        assert!(!f.host.join("tools").exists() && !f.host.join(CACHE).exists());
+        let pattern = "tools/lean-inspector-interface/**/*.lean";
+        let excluded = declaration.replace(
+            &format!(r#""pattern":"{pattern}","optional":false}}],"exclude":[]"#),
+            &format!(r#""pattern":"{pattern}","optional":false}}],"exclude":["{pattern}"]"#),
+        );
+        fs::write(&manifest, excluded).unwrap();
+        Fixture::assert_run(
+            execute(),
+            2,
+            "required registration has no files after exclusions",
+        );
+        fs::write(&manifest, declaration).unwrap();
+        fs::remove_file(f.host.join("lean-toolchain")).unwrap();
+        Fixture::assert_run(execute(), 2, "lean-toolchain: required registration");
+        fs::write(f.host.join("lean-toolchain"), "current host pin").unwrap();
+
+        let name = "tools/lean-inspector-interface/lakefile.toml";
+        let live = f.host.join(name);
+        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        fs::write(&live, "host lakefile").unwrap();
+        Fixture::assert_run(execute(), 0, "");
+        assert_eq!(fs::read(&live).unwrap(), b"host lakefile");
+        git(&["add", "--", name]);
+        fs::remove_file(&live).unwrap();
+        Fixture::assert_run(execute(), 2, "lakefile.toml: required registration");
+        git(&[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "Track the host input",
+        ]);
+        git(&["add", "-u", "--", name]);
+        Fixture::assert_run(execute(), 2, "lakefile.toml: required registration");
+        fs::write(f.package.join(name), "changed release member").unwrap();
+        Fixture::assert_run(execute(), 1, "differ from the released source");
+    }
+
     fn verify_scoped_entry() {
         let f = Fixture::new();
         for suffix in [
@@ -856,6 +958,7 @@ with tarfile.open(first) as archive:
             prepare_entry,
             report_entry,
             verify_scoped_entry,
+            validate_inputs_entry,
         ] {
             test();
         }

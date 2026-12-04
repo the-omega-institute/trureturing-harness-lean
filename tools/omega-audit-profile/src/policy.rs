@@ -417,3 +417,25 @@ pub fn earlier_audit_attempt(other_fields_match: bool, supplied: u64, current: u
 pub fn audit_producer_manifest(bytes: u64) -> bool {
     bytes > 0 && bytes <= 1024
 }
+
+// SHA-256 consumes these slices in order. External encoders supply the three JSON values.
+#[cfg_attr(verus_keep_ghost, verus_spec(parts => ensures
+    parts[0]@ == "[\"lean-compiler-unit-v3\",".spec_bytes(), parts[1]@ == toolchain@,
+    parts[2]@ == ",".spec_bytes(), parts[3]@ == sources@, parts[4]@ == ",".spec_bytes(),
+    parts[5]@ == context@, parts[6]@ == "]".spec_bytes(),
+))]
+pub fn compiler_unit_frame<'a>(
+    toolchain: &'a [u8],
+    sources: &'a [u8],
+    context: &'a [u8],
+) -> [&'a [u8]; 7] {
+    [
+        "[\"lean-compiler-unit-v3\",".as_bytes(),
+        toolchain,
+        ",".as_bytes(),
+        sources,
+        ",".as_bytes(),
+        context,
+        "]".as_bytes(),
+    ]
+}

@@ -46,6 +46,7 @@ jobs:
           mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_audit_profile.py" "$bin"
           mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_worker_charge.py" "$bin"
           mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_prepare_allowance.py" "$bin"
+          python3 tests/omega_plan_unit_rows.py "$bin"
           python3 tests/omega_worker_seal.py "$bin"
           python3 tests/omega_worker_environment.py "$bin"
           python3 tests/omega_compiler_publication.py "$bin"

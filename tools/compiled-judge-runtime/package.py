@@ -114,6 +114,12 @@ def publish(root, payload):
     files = [path for path in (payload / "managed").rglob("*") if path.is_file()]
     if len(files) != MANAGED_COUNT:
         raise ValueError(f"expected {MANAGED_COUNT} published managed files, found {len(files)}")
+    # Preserve the exact two Engine project inputs used by this locked dotnet publish.
+    engine = Path("tools/StrataLint.Engine")
+    inputs = payload / "build-inputs" / engine
+    inputs.mkdir(parents=True)
+    for name in ("StrataLint.Engine.csproj", "packages.lock.json"):
+        shutil.copy2(root / engine / name, inputs / name)
     return version
 
 

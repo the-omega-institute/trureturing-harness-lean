@@ -360,8 +360,7 @@
             "--target-dir",
             ".chrono-harness/state/frozen-refresh/cargo",
             "--",
-            "admission_tests::module_names_match_command_cases",
-            "--exact"
+            "admission_tests::"
           ]
         }
       }

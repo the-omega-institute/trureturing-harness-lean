@@ -31,6 +31,14 @@ def add(archive, name, data, mode):
     archive.addfile(entry, io.BytesIO(data))
 
 
+def write_bundle(bundle, driver, managed):
+    with bundle.open("wb") as raw, gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as archive:
+            add(archive, "trureturing-frozen-refresh", driver.read_bytes(), 0o755)
+            for name in MANAGED_FILES:
+                add(archive, "managed/" + name, (managed / name).read_bytes(), 0o644)
+
+
 def package(tools, revision, driver, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
         stage = Path(temporary)
@@ -53,11 +61,7 @@ def package(tools, revision, driver, output):
             cwd=source, check=True,
         )
         bundle = stage / "frozen-refresh.tar.gz"
-        with bundle.open("wb") as raw, gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as gz:
-            with tarfile.open(fileobj=gz, mode="w") as archive:
-                add(archive, "trureturing-frozen-refresh", driver.read_bytes(), 0o755)
-                for name in MANAGED_FILES:
-                    add(archive, "managed/" + name, (managed / name).read_bytes(), 0o644)
+        write_bundle(bundle, driver, managed)
         os.link(bundle, output)
 
 

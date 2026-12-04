@@ -336,8 +336,54 @@ fn command_cases() -> &'static str {
     include_str!("../../../tests/frozen_refresh.py")
 }
 
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn package_script() -> &'static str {
+    include_str!("../package.py")
+}
+
 #[cfg(test)]
 mod admission_tests {
+    #[test]
+    fn package_carries_both_managed_entrypoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("package.py");
+        std::fs::write(&script, super::package_script()).unwrap();
+        let result = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+from pathlib import Path
+import runpy, sys, tarfile
+
+script = Path(sys.argv[1])
+root = script.parent
+packager = runpy.run_path(str(script))
+inputs = root / "managed"
+inputs.mkdir()
+driver = root / "driver"
+driver.write_bytes(b"native")
+for name in packager["MANAGED_FILES"]:
+    (inputs / name).write_bytes(name.encode())
+archive = root / "frozen.tar.gz"
+packager["write_bundle"](archive, driver, inputs)
+with tarfile.open(archive) as bundle:
+    native = bundle.getmember("trureturing-frozen-refresh")
+    assert native.mode == 0o755 and bundle.extractfile(native).read() == b"native"
+    for name in ("StrataLint.dll", "StrataLint.deps.json", "StrataLint.runtimeconfig.json",
+                 "StrataLint.Lean.dll", "StrataLint.Lean.runtimeconfig.json"):
+        member = bundle.getmember("managed/" + name)
+        assert member.mode == 0o644 and bundle.extractfile(member).read() == name.encode()
+"#,
+            ])
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
+
     #[test]
     fn module_names_match_command_cases() {
         for (prefix, expected) in [("VALID_SEGMENTS", true), ("INVALID_SEGMENTS", false)] {

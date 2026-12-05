@@ -113,21 +113,33 @@ mod runtime {
         Ok(tool)
     }
 
-    pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
-        let usage =
-        "usage: trureturing-fork-scope check --base REV [--repository DIR] [--module D5.NAME]...";
-        let mut repository = PathBuf::from(".");
-        let mut revision = None;
-        let mut modules = Vec::new();
-        while let Some(option) = args.next() {
-            match option.as_str() {
-                "--repository" => repository = args.next().ok_or(usage)?.into(),
-                "--base" => revision = args.next(),
-                "--module" => modules.push(args.next().ok_or(usage)?),
-                _ => return Err(usage.into()),
-            }
-        }
-        let revision = revision.ok_or(usage)?;
+    #[derive(clap::Parser)]
+    #[command(
+        name = "trureturing-fork-scope check",
+        infer_long_args = true,
+        args_override_self = true
+    )]
+    struct Arguments {
+        /// Path to a linked contribution worktree.
+        #[arg(long, default_value = ".")]
+        repository: PathBuf,
+        /// Protected upstream commit for this contribution.
+        #[arg(long = "base", value_name = "REV")]
+        revision: String,
+        /// Explicit D5/Reg dotted module. May be repeated.
+        #[arg(long = "module", value_name = "MODULE")]
+        modules: Vec<String>,
+    }
+
+    pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
+        use clap::Parser;
+        let Arguments {
+            repository,
+            revision,
+            modules,
+        } = Arguments::parse_from(
+            std::iter::once("trureturing-fork-scope check".to_owned()).chain(args),
+        );
         env::set_current_dir(repository)?;
         let root = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?).canonicalize()?;
         env::set_current_dir(&root)?;
@@ -162,11 +174,9 @@ mod runtime {
         if !audit.join("mise.toml").is_file() {
             return Err("missing required fork audit pin".into());
         }
-        let dotnet = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .map(|dir| dir.join("dotnet"))
-            .find(|path| path.is_file())
-            .ok_or("install the .NET SDK selected by the fork's global.json")?
-            .canonicalize()?;
+        let dotnet = output(Command::new("sh").args(["-c", "command -v dotnet"]))
+            .map_err(|_| "install the .NET SDK selected by the fork's global.json")?;
+        let dotnet = Path::new(dotnet.trim_end()).canonicalize()?;
         env::set_var("SCRIBE_DOTNET", dotnet);
         let scratch = tempfile::Builder::new()
             .prefix("lean-fork-check-")

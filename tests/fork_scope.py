@@ -85,6 +85,13 @@ class ForkScope(unittest.TestCase):
         def check(directory, rev):
             return subprocess.run([BINARY, "check", "--repository", directory, "--base", rev],
                                   text=True, capture_output=True)
+        for args, expected in [(["--help"], 0), ([], 2), (["--unknown"], 2)]:
+            completed = subprocess.run([BINARY, "check", *args], capture_output=True)
+            self.assertEqual(completed.returncode, expected)
+        equals = subprocess.run([BINARY, "check", "--repository=" + str(self.root),
+                                 "--base=" + self.base], capture_output=True)
+        self.assertEqual(equals.returncode, 1)
+        self.assertIn(b"use a linked worktree", equals.stderr)
         main = check(self.root, self.base)
         self.assertEqual(main.returncode, 1)
         self.assertIn("use a linked worktree", main.stderr)

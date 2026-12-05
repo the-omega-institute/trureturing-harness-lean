@@ -47,7 +47,7 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh [--driver-profile=frozen-membership]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -468,8 +468,12 @@ mod native {
                     DRIVER,
                 )
             }
-            Entry::Frozen => {
-                let profile = root.join("Meta/frozen-refresh");
+            Entry::Frozen | Entry::FrozenMembership => {
+                let profile = if matches!(entry, Entry::FrozenMembership) {
+                    root.join("Meta/frozen-membership")
+                } else {
+                    root.join("Meta/frozen-refresh")
+                };
                 let tool = "http:trureturing-frozen-refresh";
                 install_tool(&profile, "mise.toml", tool)?;
                 let mut frozen = command(which(&profile, "mise.toml", tool, FROZEN)?);
@@ -519,7 +523,10 @@ mod native {
                     && !root.as_bytes().starts_with(b"--") =>
             {
                 let frozen = suffix.first().is_some_and(|arg| arg == "frozen-refresh");
-                let Some(selected) = entry(suffix.len(), frozen) else {
+                let membership = suffix
+                    .get(1)
+                    .is_some_and(|arg| arg == "--driver-profile=frozen-membership");
+                let Some(selected) = entry(suffix.len(), frozen, membership) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };

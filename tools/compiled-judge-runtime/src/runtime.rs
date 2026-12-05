@@ -55,7 +55,7 @@ mod native {
     const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | validate-inputs]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | validate-inputs [--modules-json]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -504,7 +504,7 @@ mod native {
         Ok(true)
     }
 
-    fn validate_inputs(root: &Path, package: &Path) -> Result<u8> {
+    fn validate_inputs(root: &Path, package: &Path, modules: bool) -> Result<u8> {
         let tracked = tracked_paths(root)?;
         let removed = checked_output(
             host_git(root).args([
@@ -536,22 +536,25 @@ mod native {
             writeln!(request, "{}\t{name}", u8::from(supply))?;
         }
         request.rewind()?;
-        let status = command("/usr/bin/python3")
+        let mut validator = command("/usr/bin/python3");
+        validator
             .args(["-I", "-S", "-B", "-c", declaration_validator()])
             .arg(root)
             .arg(package)
-            .stdin(request)
-            .status()?;
-        Ok(exit_status(status))
+            .stdin(request);
+        if modules {
+            validator.arg("--modules-json");
+        }
+        Ok(exit_status(validator.status()?))
     }
 
     fn run(host: &OsStr, entry: Entry, operands: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
-        if matches!(entry, Entry::ValidateInputs) {
+        if matches!(entry, Entry::ValidateInputs | Entry::ValidateInputModules) {
             check_aggregate(&root)?;
-            return validate_inputs(&root, package);
+            return validate_inputs(&root, package, matches!(entry, Entry::ValidateInputModules));
         }
         check_host(&root)?;
         let config = reg_config(&root)?;
@@ -617,7 +620,7 @@ mod native {
                 )?,
                 "scoped report",
             ),
-            Entry::ValidateInputs => {
+            Entry::ValidateInputs | Entry::ValidateInputModules => {
                 unreachable!("read-only validation returns before workspace activation")
             }
             Entry::VerifyScoped => {
@@ -701,6 +704,11 @@ mod native {
                     Some(b"frozen-refresh") => Some(Entry::Frozen),
                     Some(b"prepare") => Some(Entry::Prepare),
                     Some(b"report") => Some(Entry::Report),
+                    Some(b"validate-inputs")
+                        if suffix.get(1).is_some_and(|arg| arg == "--modules-json") =>
+                    {
+                        Some(Entry::ValidateInputModules)
+                    }
                     Some(b"validate-inputs") => Some(Entry::ValidateInputs),
                     Some(b"verify-scoped") => Some(Entry::VerifyScoped),
                     _ => None,

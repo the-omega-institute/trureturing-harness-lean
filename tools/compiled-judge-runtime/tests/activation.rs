@@ -681,13 +681,15 @@ with tarfile.open(first) as archive:
 
     fn validate_inputs_entry() {
         let f = Fixture::new();
-        let execute = || {
+        let validate = |args: &[&str]| {
             f.runtime()
                 .env("PATH", env::var_os("PATH").unwrap())
                 .arg("validate-inputs")
+                .args(args)
                 .output()
                 .unwrap()
         };
+        let execute = || validate(&[]);
         let git = |args: &[&str]| {
             assert!(Command::new("git")
                 .arg("-C")
@@ -727,6 +729,65 @@ with tarfile.open(first) as archive:
         );
         Fixture::assert_run(clean, 0, "");
         assert!(!f.host.join("tools").exists() && !f.host.join(CACHE).exists());
+        let modules = validate(&["--modules-json"]);
+        assert_eq!(
+            modules.stdout,
+            b"{\"D5.untracked\": \"D5/untracked.lean\"}\n"
+        );
+        assert!(modules.stderr.is_empty());
+        Fixture::assert_run(modules, 0, "");
+        Fixture::assert_run(validate(&["--modules-json", "extra"]), 2, "--host-root");
+        Fixture::assert_run(validate(&["--unknown"]), 2, "--host-root");
+
+        let extra = f.host.join("D5/Extra.lean");
+        fs::write(&extra, "").unwrap();
+        git(&["add", "--", "D5/Extra.lean"]);
+        fs::remove_file(extra).unwrap();
+        let missing = validate(&["--modules-json"]);
+        assert!(missing.stdout.is_empty());
+        Fixture::assert_run(missing, 2, "indexed report source is missing");
+        git(&["rm", "-qf", "--cached", "--", "D5/Extra.lean"]);
+
+        let pruned = declaration.replace(
+            r#""pattern":"D5/*.lean","optional":false}],"exclude":[]"#,
+            r#""pattern":"D5/**/*.lean","optional":false}],"exclude":["D5/*/*"]"#,
+        );
+        fs::write(&manifest, pruned).unwrap();
+        let nested = "D5/Excluded/Nested/Example.lean";
+        fs::create_dir_all(f.host.join("D5/Excluded/Nested")).unwrap();
+        fs::write(f.host.join(nested), "").unwrap();
+        git(&["add", "--", nested]);
+        let inventory = validate(&["--modules-json"]);
+        assert_eq!(
+            inventory.stdout,
+            b"{\"D5.untracked\": \"D5/untracked.lean\"}\n"
+        );
+        Fixture::assert_run(inventory, 0, "");
+        fs::write(f.host.join("D5/Extra.lean"), "").unwrap();
+        git(&["add", "--", "D5/Extra.lean"]);
+        fs::remove_file(f.host.join("D5/Extra.lean")).unwrap();
+        Fixture::assert_run(
+            validate(&["--modules-json"]),
+            2,
+            "D5/Extra.lean: indexed report source is missing",
+        );
+        git(&["rm", "-qf", "--cached", "--", nested, "D5/Extra.lean"]);
+        fs::remove_file(f.host.join(nested)).unwrap();
+        fs::write(&manifest, declaration).unwrap();
+
+        let malformed = f.host.join("D5/Malformed..lean");
+        fs::write(&malformed, "").unwrap();
+        let invalid = validate(&["--modules-json"]);
+        assert!(invalid.stdout.is_empty());
+        Fixture::assert_run(invalid, 2, "module name has an empty component");
+        fs::remove_file(malformed).unwrap();
+
+        let borrowed = declaration.replace("D5/*.lean", "tools/lean-inspector-interface/**/*.lean");
+        fs::write(&manifest, borrowed).unwrap();
+        let rejected = validate(&["--modules-json"]);
+        assert!(rejected.stdout.is_empty());
+        Fixture::assert_run(rejected, 2, "required registered file is absent");
+        fs::write(&manifest, declaration).unwrap();
         let pattern = "tools/lean-inspector-interface/**/*.lean";
         let excluded = declaration.replace(
             &format!(r#""pattern":"{pattern}","optional":false}}],"exclude":[]"#),

@@ -1,9 +1,11 @@
 """Run the pinned declaration reader over the host and the eligible release members."""
 import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -71,11 +73,58 @@ def validate(root, supplement, reader):
             self._expanded[name] = list(paths)
             return self._expanded[name]
 
-    WorkspaceSelection(root).validate("lean-report")
+    selection = WorkspaceSelection(root)
+    selection.validate("lean-report")
+    return selection
+
+
+def source_modules(selection, reader):
+    modules = selection.modules()
+    for name, path in modules.items():
+        if not all(name.split(".")):
+            raise ValueError(f"{path}: module name has an empty component")
+        selection.safe_file(path)
+
+    # Optional globs allow growth and committed deletions. An indexed member
+    # missing from the worktree must not silently shrink a published inventory.
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        env.pop(key, None)
+    git = ["git", "-C", selection.root]
+    indexed = subprocess.check_output(
+        git + ["ls-files", "--cached", "--full-name", "-z"], env=env)
+    deleted = subprocess.check_output(
+        git + ["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "-z"], env=env)
+    declaration = selection.data["report_modules"]
+    exclude = reader["patterns"](declaration["exclude"], "report_modules.exclude")
+    include = []
+    for item in declaration["include"]:
+        pattern = item["pattern"]
+        # The released selector walks below each glob's literal prefix. It
+        # prunes excluded child directories, but never the walk root itself.
+        prefix = Path(pattern.split("*", 1)[0].rpartition("/")[0])
+        depth = len(prefix.parts) if "*" in pattern else None
+        include.append((reader["compile_glob"](pattern, "report_modules"), depth))
+    physical = set(modules.values())
+    for raw in (indexed + deleted).split(b"\0"):
+        path = os.fsdecode(raw)
+        if not path or path in physical or any(p.fullmatch(path) for p in exclude):
+            continue
+        parts = path.split("/")
+        for matcher, depth in include:
+            if not matcher.fullmatch(path):
+                continue
+            if depth is not None and any(
+                p.fullmatch("/".join(parts[:end]) + "/")
+                for end in range(depth + 1, len(parts)) for p in exclude
+            ):
+                continue
+            raise ValueError(f"{path}: indexed report source is missing from the worktree selection")
+    return modules
 
 
 if __name__ == "__main__":
-    repository, workspace = map(Path, sys.argv[1:])
+    repository, workspace = map(Path, sys.argv[1:3])
     with tempfile.TemporaryDirectory(prefix="compiled-judge-inputs-") as scratch:
         supplement = Path(scratch)
         try:
@@ -84,7 +133,9 @@ if __name__ == "__main__":
             print(f"trureturing-compiled-judge-runtime: {error}", file=sys.stderr)
             sys.exit(1)
         try:
-            validate(repository, supplement, reader)
-        except (ValueError, OSError, UnicodeError) as error:
+            selection = validate(repository, supplement, reader)
+            if sys.argv[3:] == ["--modules-json"]:
+                print(json.dumps(source_modules(selection, reader), sort_keys=True))
+        except (ValueError, OSError, UnicodeError, subprocess.CalledProcessError) as error:
             print(f"lean-report-selection: {error}", file=sys.stderr)
             sys.exit(2)

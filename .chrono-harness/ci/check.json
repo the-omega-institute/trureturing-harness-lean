@@ -76,6 +76,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "benchmark-producer-inputs-policy": {
+        "tests": [
+          "test:benchmark-producer-inputs-policy"
+        ],
+        "report_path": ".chrono-harness/state/benchmark-producer-inputs-policy/check.json"
       }
     },
     "shared_operations": {},

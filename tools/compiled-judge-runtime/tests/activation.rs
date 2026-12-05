@@ -1219,6 +1219,10 @@ exit 72
         );
         assert!(!f.host.join(BUILD).exists());
         assert!(!archive_stamp.exists());
+        assert!(FROZEN_INPUTS
+            .lines()
+            .filter(|name| name.starts_with("tools/"))
+            .all(|name| f.host.join(name).is_file()));
         Fixture::assert_run(run(), 0, "");
         let override_path = f.host.join(SPACES[0]).join(".lake/package-overrides.json");
         fs::write(&override_path, "different override").unwrap();

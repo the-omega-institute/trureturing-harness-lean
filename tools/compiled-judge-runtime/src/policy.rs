@@ -102,11 +102,11 @@ pub fn permits_workspace(selected: &Entry, route: HostRoute) -> bool {
 }
 
 /// Report production and archive restoration validate the registered producer sources.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache || *selected == Entry::RegisterCompiler)))]
 pub fn needs_report_inputs(selected: &Entry) -> bool {
     matches!(
         selected,
-        Entry::Frozen | Entry::PrepareCache | Entry::EnsureCache
+        Entry::Frozen | Entry::PrepareCache | Entry::EnsureCache | Entry::RegisterCompiler
     )
 }
 

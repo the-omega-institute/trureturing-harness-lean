@@ -246,16 +246,13 @@ mod native {
         }
         let mut paths = Vec::new();
         let workspace_only = verifies_layer(entry) || registration_only(entry);
+        let report_inputs = needs_report_inputs(entry);
         if workspace_only
             && fs::read(package.join("layer-workspace-files.txt"))? != LAYER_FILES.as_bytes()
         {
             return Err("compiler workspace manifest differs from the runtime executable".into());
         }
-        let frozen_inputs = if needs_report_inputs(entry) {
-            FROZEN_INPUTS
-        } else {
-            ""
-        };
+        let frozen_inputs = if report_inputs { FROZEN_INPUTS } else { "" };
         let archive_inputs = if matches!(entry, Entry::EnsureCache) {
             ARCHIVE_INPUTS
         } else {
@@ -265,7 +262,7 @@ mod native {
             .lines()
             .chain(frozen_inputs.lines())
             .filter(|name| {
-                if workspace_only {
+                if workspace_only && !report_inputs {
                     name.starts_with("tools/lean-inspector/")
                         || name.starts_with("tools/lean-inspector-reg/")
                         || name.starts_with("tools/lean-inspector-interface/")
@@ -280,7 +277,6 @@ mod native {
             } else {
                 "".lines()
             })
-            .chain(matches!(entry, Entry::RegisterCompiler).then_some(CACHE_LAUNCHER))
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
             .chain(archive_inputs.lines())

@@ -22,6 +22,9 @@ mod write_snapshot;
 #[path = "../checkpoint.rs"]
 mod checkpoint;
 
+#[path = "../release_catalog.rs"]
+mod release_catalog;
+
 #[path = "../staged_compiler.rs"]
 mod staged_compiler;
 
@@ -738,6 +741,12 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "install-verification-base")
     {
         return sparse_base::install(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "open-release-catalog")
+    {
+        return release_catalog::runtime::run(&args[1..]);
     }
     if args
         .first()

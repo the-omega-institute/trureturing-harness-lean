@@ -95,3 +95,9 @@ and Unicode escape behavior. Rust hashes those bytes and owns the command's
 exit status and output. Verus checks that the digest input is exactly the
 codec's stdout when the codec exits successfully with nonempty output. The
 Python codec, process observations and SHA-256 implementation are trusted.
+
+`trureturing-compiler-publication open-release-catalog --repository PATH` opens
+the regular compiler Release addressed by the source checkout's Git HEAD. It
+uses the installed publication inputs for authenticated GitHub HTTP and its
+shared request budget. The command prints the addressed Release after accepting
+an existing Release, creating one, or confirming a concurrent creation.

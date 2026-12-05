@@ -94,6 +94,12 @@ to its packaged `StrataLint.Lean.dll` as one UTF-8 line. The runtime checks for
 the DLL, dependency manifest and runtime configuration as regular files.
 The command needs no host checkout and does not run .NET.
 
+The CLI uses the Verus-checked `missing_managed_file` decision to accept exactly
+three regular files and report the first failed check. The verified
+`single_line_path` predicate excludes CR and LF from every byte of the output
+path. Filesystem metadata and canonicalization, UTF-8 decoding, file stability
+during invocation, and writing stdout are trusted runtime inputs and operations.
+
 Use `managed-lean-path --runtime ABSOLUTE_EXECUTABLE` to select the managed
 payload adjacent to another installed runtime executable. This lets a pinned
 selector serve an older payload during a rollback. Success exits 0 and writes

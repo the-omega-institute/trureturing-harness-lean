@@ -24,8 +24,9 @@ pub use native::main;
 mod native {
     use super::compatible_executable_mode;
     use crate::policy::{
-        entry, host_route, needs_report_inputs, permits_workspace, scoped_mathlib, select,
-        supports_issuer, verifies_layer, Action, Entry, HostRoute, Observed,
+        entry, host_route, missing_managed_file, needs_report_inputs, permits_workspace,
+        scoped_mathlib, select, single_line_path, supports_issuer, verifies_layer, Action, Entry,
+        HostRoute, Observed,
     };
     use std::env;
     use std::ffi::{OsStr, OsString};
@@ -99,10 +100,16 @@ mod native {
         if check_directory {
             directories(package, Path::new("managed"), false)?;
         }
-        let dll = managed.join("StrataLint.Lean.dll");
-        require_file(&dll)?;
-        require_file(&managed.join("StrataLint.Lean.deps.json"))?;
-        require_file(&managed.join("StrataLint.Lean.runtimeconfig.json"))?;
+        let files = [
+            managed.join("StrataLint.Lean.dll"),
+            managed.join("StrataLint.Lean.deps.json"),
+            managed.join("StrataLint.Lean.runtimeconfig.json"),
+        ];
+        let mut checks = files.each_ref().map(|file| require_file(file));
+        if let Some(index) = missing_managed_file(checks.each_ref().map(Result::is_ok)) {
+            std::mem::replace(&mut checks[index], Ok(()))?;
+        }
+        let [dll, _, _] = files;
         Ok(dll)
     }
 
@@ -126,7 +133,7 @@ mod native {
         let dll = packaged_managed_dll(package, true)?;
         let line = dll
             .to_str()
-            .filter(|path| !path.contains(['\r', '\n']))
+            .filter(|path| single_line_path(path.as_bytes()))
             .ok_or("managed Lean path must be UTF-8 without line breaks")?;
         writeln!(io::stdout().lock(), "{line}")?;
         Ok(())

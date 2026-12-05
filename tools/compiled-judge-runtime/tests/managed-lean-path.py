@@ -1,6 +1,7 @@
 """Exercise the installed runtime and its legacy package selection."""
 
 import argparse
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -78,9 +79,17 @@ def main():
         run(executable, ["managed-lean-path"], root, 1, error="expected a directory")
         managed.unlink()
         (installation / "moved").rename(managed)
-        unsafe = root / "unsafe\npath"
-        installation.rename(unsafe)
-        run(unsafe / executable.name, ["managed-lean-path"], root, 1, error="without line breaks")
+        for part in (b"unsafe\npath", b"unsafe\rpath", b"invalid-utf8-\xff"):
+            unsafe = root / os.fsdecode(part)
+            try:
+                installation.rename(unsafe)
+            except OSError as error:
+                if part.endswith(b"\xff") and error.errno == errno.EILSEQ:
+                    print("filesystem rejected the non-UTF-8 directory name")
+                    continue
+                raise
+            run(unsafe / executable.name, ["managed-lean-path"], root, 1, error="without line breaks")
+            unsafe.rename(installation)
 
 
 if __name__ == "__main__":

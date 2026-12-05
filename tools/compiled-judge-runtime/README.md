@@ -86,3 +86,21 @@ Both commands check recovered Lake traces and oleans with `lake --no-build`. The
 The packaged planner assigns terminal closures to four workers and extracts shared imports. The pinned Reg owner prepares the Inspector Lake workspace and its overrides from the live host pins. With an installed aggregate, the runtime checks the stamp and compares the workspace inputs with the same package files used by the standalone installation. A host without the aggregate can activate missing unindexed workspace inputs. Both routes hold the shared install lock through verification and use the packaged Git adapter, managed prebuilt reader and verifier. The managed reader holds the canonical workspace writer lock while checking the prepared Git dependencies and calling Lake. It disables the remote Lake cache. Lake may load or elaborate package configuration.
 
 The package includes `layer-workspace-files.txt` for the three additional Inspector sources required by the compiler inventory and `verify-compile-layer.py` for the verification-only entry. Recovery, checkpoint builds and worker support retain their own entry points.
+
+### Select the packaged managed Lean assembly
+
+`trureturing-compiled-judge-runtime managed-lean-path` prints the absolute path
+to its packaged `StrataLint.Lean.dll` as one UTF-8 line. The runtime checks for
+the DLL, dependency manifest and runtime configuration as regular files.
+The command needs no host checkout and does not run .NET.
+
+Use `managed-lean-path --runtime ABSOLUTE_EXECUTABLE` to select the managed
+payload adjacent to another installed runtime executable. This lets a pinned
+selector serve an older payload during a rollback. Success exits 0 and writes
+one path followed by a newline. Invalid arguments exit 2. Package or path
+errors exit 1. Diagnostics go to stderr.
+
+```bash
+dll="$("$selector" managed-lean-path --runtime "$runtime")"
+printf 'STRATALINT_LEAN_PRODUCER_DLL=%s\n' "$dll" >> "$GITHUB_ENV"
+```

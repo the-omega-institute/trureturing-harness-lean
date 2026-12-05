@@ -1,12 +1,19 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 mod inventory;
+mod measurement;
 mod policy;
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn measurement_inputs() -> &'static str {
+    include_str!("measurement_inputs.py")
+}
 
 #[cfg(not(verus_keep_ghost))]
 mod prepare {
     use crate::policy::{
-        full_build_enabled, needs_producer_build, process_code, program_character,
+        full_build_enabled, needs_producer_build, preparation, process_code, program_character,
+        Preparation,
     };
     use std::collections::BTreeSet;
     use std::ffi::OsStr;
@@ -18,6 +25,8 @@ mod prepare {
 
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
+    const MEASURE_AREA: &str = "TRURETURING_REPORT_PREPARE_MEASURE_AREA";
+    const CACHE: &str = "tools/scripts/worktree/lean-cache-run.sh";
 
     fn code(status: ExitStatus) -> i32 {
         let wait_result = status
@@ -132,7 +141,10 @@ mod prepare {
     }
 
     pub fn run(root: &Path, targets: Option<&OsStr>) -> io::Result<i32> {
-        let programs = if targets.is_none() {
+        let area = std::env::var_os(MEASURE_AREA).filter(|value| !value.is_empty());
+        let mode = preparation(targets.is_some(), area.is_some())
+            .ok_or_else(|| io::Error::other("report preparation measurement requires --targets"))?;
+        let programs = if matches!(mode, Preparation::Full) {
             Some(selected_programs()?)
         } else {
             None
@@ -157,6 +169,20 @@ mod prepare {
             )));
         }
 
+        if matches!(mode, Preparation::Measured) {
+            let status = Command::new("bash")
+                .current_dir(root)
+                .arg(CACHE)
+                .arg(std::env::current_exe()?)
+                .arg("--measure-with-writer")
+                .arg(area.unwrap())
+                .arg(targets.unwrap())
+                .env("FULL_BUILD", "0")
+                .env("STRATALINT_LEAN_PRODUCER_DLL", &producer)
+                .status()?;
+            return Ok(code(status));
+        }
+
         // The cache owner holds its existing lock across discovery and compilation.
         // Keep arbitrarily large stdout and stderr off the heap on the success path.
         let mut stdout = tempfile::tempfile()?;
@@ -164,7 +190,7 @@ mod prepare {
         let cache = || {
             let mut cmd = Command::new("bash");
             cmd.current_dir(root)
-                .arg("tools/scripts/worktree/lean-cache-run.sh")
+                .arg(CACHE)
                 .env("STRATALINT_LEAN_PRODUCER_DLL", &producer)
                 .stdout(stdout.try_clone()?)
                 .stderr(stderr.try_clone()?);
@@ -202,6 +228,15 @@ mod prepare {
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, area, roots] = args.as_slice() {
+        if flag == "--measure-with-writer" {
+            if let Err(error) = measurement::run(area.as_ref(), roots) {
+                eprintln!("lean-report build: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     let roots = match args.as_slice() {
         [flag, roots] if flag == "--targets" && !roots.is_empty() => Some(roots.as_os_str()),
         [flag] if flag == "--full" => None,

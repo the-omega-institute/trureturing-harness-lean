@@ -1,6 +1,27 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+pub enum Preparation {
+    Full,
+    Scoped,
+    Measured,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Some(Preparation::Measured)) <==> (has_roots && has_measurement_area),
+    (result == Some(Preparation::Scoped)) <==> (has_roots && !has_measurement_area),
+    (result == Some(Preparation::Full)) <==> (!has_roots && !has_measurement_area),
+    (result == None::<Preparation>) <==> (!has_roots && has_measurement_area),
+))]
+pub fn preparation(has_roots: bool, has_measurement_area: bool) -> Option<Preparation> {
+    match (has_roots, has_measurement_area) {
+        (true, true) => Some(Preparation::Measured),
+        (true, false) => Some(Preparation::Scoped),
+        (false, false) => Some(Preparation::Full),
+        (false, true) => None,
+    }
+}
+
 /// Unset and empty producer selections both request the host's default build.
 #[cfg_attr(verus_keep_ghost, verus_spec(build => ensures
     build == (selection.len() == 0)))]
@@ -37,5 +58,25 @@ pub fn process_code(wait_result: i32) -> i32 {
         128 - wait_result
     } else {
         wait_result
+    }
+}
+
+/// The benchmark charges only the separately built reportWorkspace program.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (count == 1 && contains_workspace)))]
+pub fn workspace_target(count: usize, contains_workspace: bool) -> bool {
+    count == 1 && contains_workspace
+}
+
+/// A missing reader rejects preparation. A retained reader is rebuilt only on a stamp change.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() == present,
+    result == Some(true) <==> (present && changed),
+    result == Some(false) <==> (present && !changed)
+))]
+pub fn reader_rebuilt(present: bool, changed: bool) -> Option<bool> {
+    if present {
+        Some(changed)
+    } else {
+        None
     }
 }

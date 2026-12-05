@@ -10,6 +10,7 @@ import unittest
 PROGRAM = Path(sys.argv.pop(1)).resolve()
 DLL = 'tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll'
 TARGETS = "D5.S3.One D5.S3.A' D5.S3.One"
+MEASURE = 'TRURETURING_REPORT_PREPARE_MEASURE_AREA'
 
 
 PROCESS_CASES = "3:3 23:23 127:127 255:255 -15:143"
@@ -28,6 +29,7 @@ class ReportPrepare(unittest.TestCase):
         self.bin.mkdir()
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
         self.env.pop('STRATALINT_LEAN_PRODUCER_DLL', None)
+        self.env.pop(MEASURE, None)
         for program, script in {
             'dotnet': """import pathlib
 assert sys.argv[1:] == ['build', 'tools/StrataLint.Lean/StrataLint.Lean.csproj', '-c', 'Release', '--nologo']
@@ -112,6 +114,137 @@ sys.exit(code)
         self.assertEqual(json.loads((self.root / 'received.json').read_bytes())[0], '  ')
 
 
+class MeasuredPreparation(unittest.TestCase):
+    """Run the native measurement with instrumented Lake and Inspector entry points."""
+
+    def setUp(self):
+        import shutil
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.area = self.root / 'bench with spaces'
+        self.area.mkdir()
+        self.targets = self.area / 'targets'
+        self.targets.write_text(TARGETS + '\n')
+        self.result = self.area / 'report-prepare.json'
+        producer = self.root / 'released producer.dll'
+        producer.touch()
+        self.env = os.environ | {MEASURE: str(self.area), 'STRATALINT_LEAN_PRODUCER_DLL': str(producer),
+                                 'FULL_BUILD': '1', 'PYTHON': sys.executable, 'BASH': shutil.which('bash')}
+        cache = self.root / 'tools/scripts/worktree/lean-cache-run.sh'
+        cache.parent.mkdir(parents=True)
+        cache.write_text("""set -eu
+test "$FULL_BUILD" = 0
+test -f "$STRATALINT_LEAN_PRODUCER_DLL"
+test -x "$1"
+test "$2" = --measure-with-writer
+echo writer >> calls
+export TEST_WRITER=owned
+exec "$@"
+""")
+        inspector = self.root / 'tools/lean-inspector'
+        inspector.mkdir()
+        (inspector / 'native.py').write_text("""def state(root):
+    return root / '.lake/build/lean-inspector'
+""")
+        (self.root / 'lake.py').write_text("""import os, sys
+from pathlib import Path
+assert os.environ['TEST_WRITER'] == 'owned'
+args = sys.argv[1:]
+with open('calls', 'a') as out:
+    print(' '.join(args), file=out)
+if os.environ.get('FAIL') == args[0]:
+    sys.exit(37)
+if args[0] == '--log-level=info' and os.environ.get('READER') != 'absent':
+    reader = Path('.lake/build/lean-inspector/producer/bin/reportWorkspace')
+    reader.parent.mkdir(parents=True, exist_ok=True)
+    if os.environ.get('READER') != 'reuse':
+        reader.write_text('different executable bytes')
+""")
+        (inspector / 'scoped.py').write_text("""import os, re, sys
+def require_writer():
+    assert os.environ['TEST_WRITER'] == 'owned'
+def parse_targets(value):
+    roots = value.split()
+    if not roots or not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9.']*", name) for name in roots):
+        raise ValueError('invalid scoped roots')
+    return sorted(set(roots))
+class Entry:
+    def __init__(self, root, temporary, logs, *, driver):
+        assert driver == 'lake' and temporary == logs
+        self.environment = dict(os.environ)
+    def provision(self):
+        require_writer()
+        with open('calls', 'a') as out:
+            print('provision', file=out)
+    def discover(self, roots, *, writer_owned=False):
+        assert writer_owned and roots == ["D5.S3.A'", 'D5.S3.One']
+        with open('calls', 'a') as out:
+            print('discover', file=out)
+        return ['Reg.Aux', *roots], None
+    def lake_workspace(self, *args):
+        return [sys.executable, '-I', '-B', 'lake.py', *args]
+def preparation_targets(scope):
+    return ['+mod/' + root for root in scope]
+""")
+        (inspector / 'build_inputs.py').write_text("""import os
+FACET_PROGRAMS = ['leanInspector/inputDiscovery', 'leanInspector/reportInspector']
+TOOLS = [*FACET_PROGRAMS, 'leanInspector/reportWorkspace']
+if os.environ.get('FAIL') == 'targets':
+    TOOLS.append('unexpected')
+def prepare_server(*, environment):
+    assert environment['TEST_WRITER'] == 'owned'
+    with open('calls', 'a') as out:
+        print('verify', file=out)
+    if environment.get('FAIL') == 'verify':
+        raise ValueError('program bytes differ')
+""")
+
+    def call(self, *args, **extra):
+        log = self.root / 'calls'
+        log.unlink(missing_ok=True)
+        self.result.unlink(missing_ok=True)
+        process = subprocess.run([PROGRAM, *args], cwd=self.root, env=self.env | extra, capture_output=True)
+        return process, log.read_text().splitlines() if log.is_file() else []
+
+    def test_split_build_verified_under_one_writer(self):
+        for mode, rebuilt in [('new', 1), ('replace', 1), ('reuse', 0)]:
+            reader = self.root / '.lake/build/lean-inspector/producer/bin/reportWorkspace'
+            if mode == 'replace':
+                reader.write_text('previous executable bytes')
+            process, calls = self.call('--targets', TARGETS, READER=mode)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertEqual(calls, ['writer', 'provision', 'discover',
+                "--log-level=error build leanInspector/inputDiscovery leanInspector/reportInspector +mod/Reg.Aux +mod/D5.S3.A' +mod/D5.S3.One",
+                '--log-level=info build leanInspector/reportWorkspace', 'verify'])
+            metrics = json.loads(self.result.read_bytes())
+            self.assertEqual(set(metrics), {'common_target_seconds', 'extra_build_seconds', 'extra_targets',
+                'program_verification_seconds', 'program_verifications', 'workspace_readers_rebuilt'})
+            self.assertEqual(metrics['extra_targets'], ['leanInspector/reportWorkspace'])
+            self.assertEqual(metrics['program_verifications'], 1)
+            self.assertEqual(metrics['workspace_readers_rebuilt'], rebuilt)
+            for field in ('common_target_seconds', 'extra_build_seconds', 'program_verification_seconds'):
+                self.assertGreater(metrics[field], 0)
+
+    def test_failures_do_not_publish_metrics(self):
+        for failure, reader, status, count in (
+            ('targets', '', 1, 3), ('--log-level=error', '', 1, 4),
+            ('--log-level=info', '', 1, 5), ('', 'absent', 1, 5), ('verify', '', 1, 6),
+        ):
+            with self.subTest(failure=failure, reader=reader):
+                process, calls = self.call('--targets', TARGETS, FAIL=failure, READER=reader)
+                self.assertEqual((process.returncode, len(calls)), (status, count), process.stderr)
+                self.assertFalse(self.result.exists())
+        for args, status, count in [(('--targets', 'Wrong.Root'), 1, 1), (('--full',), 2, 0)]:
+            process, calls = self.call(*args)
+            self.assertEqual((process.returncode, len(calls)), (status, count), process.stderr)
+            self.assertFalse(self.result.exists())
+        self.targets.write_text('\n')
+        process, calls = self.call('--targets', TARGETS)
+        self.assertEqual((process.returncode, calls), (1, ['writer']), process.stderr)
+        self.assertFalse(self.result.exists())
+
+
 class FullPreparation(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -134,6 +267,7 @@ class FullPreparation(unittest.TestCase):
         self.env = os.environ | dict(FULL_BUILD='1', STRATALINT_LEAN_PRODUCER_DLL=str(producer),
                                      PATH=str(self.root) + os.pathsep + os.environ['PATH'])
         self.env.pop('STRATALINT_LEAN_BUILD_TARGETS', None)
+        self.env.pop(MEASURE, None)
         for name, body in {
             'dotnet': """assert sys.argv[1:] == [os.environ['STRATALINT_LEAN_PRODUCER_DLL'], 'lean-utility-input']
 print(json.dumps([{'modulePath': 'D5/Real.lean', 'claimModule': 'Claims.Real'},

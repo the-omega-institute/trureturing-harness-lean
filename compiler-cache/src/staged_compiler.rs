@@ -390,11 +390,12 @@ pub mod runtime {
         };
         // Use the standard library codec with the caller's text and integer settings.
         let wire = concat!(
+            "import sys\nif sys.path[:1] == ['']:\n    del sys.path[0]\n",
             include_str!("python_json_wire.py"),
             "\nwrite_report_wire(sys.argv[1])\n"
         );
         let decoded = Command::new("python3")
-            .args(["-P", "-S", "-B", "-c", wire])
+            .args(["-S", "-B", "-c", wire])
             .arg(path)
             .env_remove("PYTHONPATH")
             .output()?;

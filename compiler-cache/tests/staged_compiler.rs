@@ -239,13 +239,20 @@ fn report_index_digest_respects_python_integer_digit_limit() {
     let fixture = Fixture::new("report-digest-digit-limit");
     for digits in [640, 641] {
         let decimal = format!("-{}", "9".repeat(digits));
-        let output = Command::new(&executable)
-            .arg("report-index-digest")
-            .arg(fixture.file(&digits.to_string(), &decimal))
+        let index = fixture.file(&digits.to_string(), &decimal);
+        let original = Command::new("python3")
+            .args(["-c", "import json,sys; json.load(open(sys.argv[1]))"])
+            .arg(&index)
             .env("PYTHONINTMAXSTRDIGITS", "640")
             .output()
             .unwrap();
-        if digits == 640 {
+        let output = Command::new(&executable)
+            .arg("report-index-digest")
+            .arg(index)
+            .env("PYTHONINTMAXSTRDIGITS", "640")
+            .output()
+            .unwrap();
+        if original.status.success() {
             assert!(output.status.success(), "{output:?}");
             let expected = format!("sha256={:x}\n", Sha256::digest(decimal.as_bytes()));
             assert_eq!(output.stdout, expected.as_bytes());

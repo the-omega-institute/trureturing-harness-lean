@@ -1319,12 +1319,14 @@ exit 72
             fs::copy(f.host.join(name), path).unwrap();
         }
         let outputs = f.host.join("outputs");
+        let environment = f.host.join("environment");
         let run = || {
             let mut command = f.runtime();
             command
                 .arg("release-startup")
                 .env("RELEASE_STARTUP_FIXTURE", "1")
                 .env("GITHUB_OUTPUT", &outputs)
+                .env("GITHUB_ENV", &environment)
                 .env("GITHUB_REPOSITORY", "example/host")
                 .env("TRURETURING_REG_MANIFEST", "different checkout");
             command
@@ -1343,6 +1345,7 @@ exit 72
             ("unused", "invalid".into(), 2, ""),
         ] {
             fs::write(&outputs, "").unwrap();
+            fs::write(&environment, "").unwrap();
             Fixture::assert_run(
                 run()
                     .args(["support", &head])
@@ -1353,6 +1356,17 @@ exit 72
                 "",
             );
             assert_eq!(fs::read_to_string(&outputs).unwrap(), expected);
+            let expected_profile = format!(
+                "TRURETURING_RELEASE_COMPILER_PROFILE={}",
+                f.host.join("Meta/compiler-release-startup").display()
+            );
+            assert_eq!(
+                fs::read_to_string(&environment)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == expected_profile),
+                code == 0
+            );
         }
         Fixture::assert_run(
             run()

@@ -83,6 +83,10 @@ impl<'a> Startup<'a> {
         environment
             .current_dir(root)
             .env(REG_CONFIG, config)
+            .env(
+                "TRURETURING_RELEASE_COMPILER_PROFILE",
+                root.join(STARTUP).parent().unwrap(),
+            )
             .envs(interfaces.iter().cloned());
         let dll = package.join("managed/StrataLint.Lean.dll");
         require_file(&dll)?;

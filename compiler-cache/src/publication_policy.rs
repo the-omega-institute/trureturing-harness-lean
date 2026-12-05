@@ -460,6 +460,36 @@ pub fn retire_verification(
     equal_bytes(expected, actual) && !draft && confirmed && physical && !previous.is_empty()
 }
 
+/// A retirement retry must use a named successor's exact published predecessor binding.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    expected_test@.len() > 0 && expected_test@ == actual_test@
+    && previous@.len() > 0 && previous@ == bound_previous@ && current@ != previous@
+)))]
+pub fn verification_retirement_retry(
+    expected_test: &[u8],
+    actual_test: &[u8],
+    current: &[u8],
+    previous: &[u8],
+    bound_previous: &[u8],
+) -> bool {
+    !expected_test.is_empty()
+        && equal_bytes(expected_test, actual_test)
+        && !previous.is_empty()
+        && equal_bytes(previous, bound_previous)
+        && !equal_bytes(current, previous)
+}
+
+/// The independent reader is confined to the two indexed verification families.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    tag@.len() >= 21 && (tag@.subrange(0, 21) == "lean-cache-verify-v2-".spec_bytes()
+                      || tag@.subrange(0, 21) == "lean-cache-verify-v3-".spec_bytes())
+)))]
+pub fn indexed_verification_tag(tag: &[u8]) -> bool {
+    tag.len() >= 21
+        && (equal_bytes(&tag[0..21], "lean-cache-verify-v2-".as_bytes())
+            || equal_bytes(&tag[0..21], "lean-cache-verify-v3-".as_bytes()))
+}
+
 pub enum PublicPreflight {
     WrongDestination,
     ExplicitSource,

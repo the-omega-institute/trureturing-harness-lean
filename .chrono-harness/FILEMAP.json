@@ -39,6 +39,7 @@
     {"path": ".github/PULL_REQUEST_TEMPLATE.md", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/dependabot.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/roadmap.cjs", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
+    {"path": ".github/workflows/benchmark-producer-inputs.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/check.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/dependabot-auto-merge.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
     {"path": ".github/workflows/dependency-cache.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
@@ -59,6 +60,14 @@
     {"path": "tests/frozen_refresh.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/frozen-refresh.yml"}, {"kind": "test-execution", "to": "test:frozen-refresh-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/frozen-refresh/src/main.rs", "operation": "verify.frozen-refresh-policy"}]}},
     {"path": "tests/lean_toolchain.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/lean-toolchain.yml"}, {"kind": "test-execution", "to": "test:lean-toolchain-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/lean-toolchain/src/main.rs", "operation": "verify.lean-toolchain-policy"}]}},
     {"path": "tests/omega_release.py", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/check.yml"}, {"kind": "test-execution", "to": "test:omega-release-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/omega-release/src/main.rs", "operation": "verify.omega-release-policy"}]}},
+    {"path": "tools/benchmark-producer-inputs/.gitignore", "owner": "benchmark-producer-inputs", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/benchmark-producer-inputs/Cargo.lock", "owner": "benchmark-producer-inputs", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/benchmark-producer-inputs.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/benchmark-producer-inputs/Cargo.toml", "owner": "benchmark-producer-inputs", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/benchmark-producer-inputs.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/benchmark-producer-inputs/README.md", "owner": "host", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/benchmark-producer-inputs/mise.toml", "owner": "benchmark-producer-inputs", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/benchmark-producer-inputs.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/benchmark-producer-inputs/src/command.rs", "owner": "benchmark-producer-inputs", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/benchmark-producer-inputs.yml"}, {"kind": "test-execution", "to": "test:benchmark-producer-inputs-policy"}, {"kind": "runtime-input", "to": "file:tools/benchmark-producer-inputs/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/benchmark-producer-inputs/src/main.rs", "operation": "verify.benchmark-producer-inputs-policy"}]}},
+    {"path": "tools/benchmark-producer-inputs/src/main.rs", "owner": "benchmark-producer-inputs", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/benchmark-producer-inputs.yml"}, {"kind": "test-execution", "to": "test:benchmark-producer-inputs-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/benchmark-producer-inputs/src/main.rs", "operation": "verify.benchmark-producer-inputs-policy"}]}},
+    {"path": "tools/benchmark-producer-inputs/src/policy.rs", "owner": "benchmark-producer-inputs-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/benchmark-producer-inputs.yml"}, {"kind": "test-execution", "to": "test:benchmark-producer-inputs-policy"}, {"kind": "runtime-input", "to": "file:tools/benchmark-producer-inputs/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/benchmark-producer-inputs/src/main.rs", "operation": "verify.benchmark-producer-inputs-policy"}]}},
     {"path": "tools/dependency-cache/.gitignore", "owner": "dependency-cache", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": "tools/dependency-cache/Cargo.lock", "owner": "dependency-cache", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/dependency-cache.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/dependency-cache/Cargo.toml", "owner": "dependency-cache", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/dependency-cache.yml"}], "verification": {"role": "data", "roots": []}},
@@ -152,6 +161,14 @@
       ],
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152
+    },
+    "test:benchmark-producer-inputs-policy": {
+      "operations": [
+        "verify.benchmark-producer-inputs-policy",
+        "test.benchmark-producer-inputs-admission"
+      ],
+      "timeout_seconds": 300,
+      "output_limit_bytes": 2097152
     }
   },
   "cost_models": {
@@ -190,6 +207,10 @@
     },
     {
       "test": "lean-toolchain-policy",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "benchmark-producer-inputs-policy",
       "cost": "unmeasured"
     }
   ]

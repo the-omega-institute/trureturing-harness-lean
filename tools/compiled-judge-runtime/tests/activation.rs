@@ -48,6 +48,7 @@ mod controls {
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
@@ -806,6 +807,109 @@ exit 26
         }
     }
 
+    fn cache_roots_with_issuer() {
+        let f = Fixture::new();
+        let pin = f.host.join("Meta/tools-release.json");
+        let digest = "a".repeat(64);
+        fs::write(&pin, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+        let fetch = || {
+            f.runtime()
+                .env("FULL_BUILD", "1")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .args(["fetch-mathlib-roots", "Mathlib.Init"])
+                .output()
+                .unwrap()
+        };
+        for other in [
+            vec![],
+            vec!["fetch-mathlib"],
+            vec!["ensure-cache"],
+            vec!["build", "Reg"],
+            vec!["prepare-cache"],
+            vec!["frozen-refresh"],
+        ] {
+            Fixture::assert_run(
+                f.runtime().args(other).output().unwrap(),
+                1,
+                "Meta/tools-release.json is present",
+            );
+        }
+
+        let tools = f.host.join("tools");
+        fs::create_dir(&tools).unwrap();
+        let extra = tools.join("unrelated");
+        fs::write(&extra, "keep").unwrap();
+        let lock_path = f.host.join(CACHE).join("install.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock = File::options()
+            .create_new(true)
+            .append(true)
+            .open(lock_path)
+            .unwrap();
+        let installed = f.host.join(PROBE);
+        let shipped = f.package.join(PROBE);
+        fs::remove_file(&shipped).unwrap();
+        Fixture::assert_run(fetch(), 1, PROBE);
+        let launcher = r#"set -eu
+[[ $PWD == "$FAKE_HOST" && $FULL_BUILD == 0 ]] || exit 24
+[[ $# == 5 && $1 == lake && $2 == exe && $3 == cache && $4 == get && $5 == Mathlib.Init ]] || exit 25
+exit 71
+"#;
+        fs::write(&shipped, launcher).unwrap();
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(
+            fetch(),
+            1,
+            "tools installation guard is busy or unavailable",
+        );
+        assert!(!installed.exists());
+        lock.unlock().unwrap();
+        Fixture::assert_run(fetch(), 71, "");
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(fetch(), 71, "");
+        lock.unlock().unwrap();
+
+        let stamp = tools.join(".release-sha256");
+        fs::write(&stamp, "wrong").unwrap();
+        Fixture::assert_run(fetch(), 1, "does not match Meta/tools-release.json");
+        fs::write(&stamp, format!("{digest}\n")).unwrap();
+        fs::write(&installed, "exit 99\n").unwrap();
+        let adapter = f.package.join(GIT_ADAPTER);
+        fs::remove_file(&adapter).unwrap();
+        Fixture::assert_run(fetch(), 1, GIT_ADAPTER);
+        fs::write(&adapter, "pinned adapter").unwrap();
+        Fixture::assert_run(fetch(), 1, "reader Git adapter is not executable");
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
+        let dll = f.package.join("managed/StrataLint.Lean.dll");
+        let saved = fs::read(&dll).unwrap();
+        fs::remove_file(&dll).unwrap();
+        Fixture::assert_run(fetch(), 1, "StrataLint.Lean.dll");
+        fs::write(&dll, saved).unwrap();
+        let dotnet = f.bin.join("dotnet");
+        fs::write(&dotnet, r#"#!/bin/bash
+set -eu
+[[ $PWD == "$FAKE_HOST" && $FULL_BUILD == 0 ]] || exit 24
+[[ $1 == "$STRATALINT_LEAN_PRODUCER_DLL" && $1 == "$FAKE_PACKAGE/managed/StrataLint.Lean.dll" ]] || exit 25
+[[ $2 == with-cache-reader && $3 == -- && $4 == lake && $5 == exe && $6 == cache && $7 == get && $8 == Mathlib.Init && $# == 8 ]] || exit 26
+[[ $STRATALINT_LEAN_READER_GIT == "$FAKE_BIN/git" && $PATH == "$FAKE_PACKAGE/tools/scripts/worktree/lean-git:$FAKE_BIN" ]] || exit 27
+[[ $GIT_CONFIG_COUNT == 1 && $GIT_CONFIG_KEY_0 == diff.autoRefreshIndex && $GIT_CONFIG_VALUE_0 == false ]] || exit 28
+exit 72
+"#).unwrap();
+        fs::set_permissions(dotnet, fs::Permissions::from_mode(0o755)).unwrap();
+        lock.lock().unwrap();
+        Fixture::assert_run(
+            fetch(),
+            1,
+            "tools installation guard is busy or unavailable",
+        );
+        lock.unlock().unwrap();
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(fetch(), 72, "");
+        lock.unlock().unwrap();
+        assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
+    }
+
     fn cache_preparation_entry() {
         let f = Fixture::new();
         symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
@@ -983,6 +1087,7 @@ exit 26
             cache_preparation_entry,
             cache_ensure_entries,
             cache_root_entries,
+            cache_roots_with_issuer,
         ] {
             test();
         }

@@ -41,6 +41,34 @@ pub enum Entry {
     FetchMathlibRoots,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::FetchMathlibRoots)))]
+pub fn scoped_mathlib(selected: &Entry) -> bool {
+    matches!(selected, Entry::FetchMathlibRoots)
+}
+
+pub enum HostRoute {
+    Snapshot,
+    InstalledArchive,
+    Refuse,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == HostRoute::Refuse) <==> (issuer && *selected != Entry::FetchMathlibRoots),
+    (result == HostRoute::InstalledArchive) <==> (issuer && archive && *selected == Entry::FetchMathlibRoots),
+    (result == HostRoute::Snapshot) <==> (!issuer || (!archive && *selected == Entry::FetchMathlibRoots)),
+))]
+pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
+    if !issuer {
+        HostRoute::Snapshot
+    } else if !scoped_mathlib(selected) {
+        HostRoute::Refuse
+    } else if archive {
+        HostRoute::InstalledArchive
+    } else {
+        HostRoute::Snapshot
+    }
+}
+
 /// Report production and archive restoration validate the registered producer sources.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache)))]
 pub fn needs_report_inputs(selected: &Entry) -> bool {

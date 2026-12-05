@@ -17,6 +17,11 @@ SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 BUILD_REVISION = "beac0d256a8e748a1ec0ea8e37c4840190463162"
 PREPARE_REVISION = "50ebb299a24d9f9b46ba2c280def6783ae619cb4"
+REPORT_REVISION = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4"
+REPORT_INPUTS = (
+    "tools/scripts/worktree/lean_generation_facets.py",
+    "tools/scripts/worktree/lean_module_remote.py",
+)
 PREPARE_ROOT = Path("tools/lean-inspector")
 PREPARE_DRIVERS = {"build_inputs.py": "cache_prepare_inputs.py", "native.py": "cache_prepare_native.py"}
 LAUNCHER = Path("tools/scripts/worktree/lean-cache-run.sh")
@@ -178,7 +183,9 @@ def main():
             stage = Path(temporary).resolve()
             payload = stage / "payload"
             managed_source = stage / "source"
-            extract(args.tools_git.resolve(), payload, runtime_files + frozen_files + archive_files + recovery_sources)
+            source_files = runtime_files + frozen_files + archive_files + recovery_sources
+            extract(args.tools_git.resolve(), payload, [name for name in source_files if name not in REPORT_INPUTS])
+            extract(args.tools_git.resolve(), payload, REPORT_INPUTS, revision=REPORT_REVISION)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
             launcher_source = stage / "launcher"
             extract(args.tools_git.resolve(), launcher_source, [LAUNCHER], revision=BUILD_REVISION)
@@ -190,6 +197,7 @@ def main():
                 (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
+            provenance["report_reader"] = {"revision": REPORT_REVISION, "files": REPORT_INPUTS}
             provenance["build_launcher"] = {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
                                             "installed_path": str(BUILD_LAUNCHER)}
             provenance["cache_regeneration"] = {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),

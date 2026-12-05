@@ -145,3 +145,13 @@ recovery. MODE is `targets` for whitespace-delimited modules or
 missing rolling publication permits the caller's local build. Staged reads
 append the original candidate digest to `GITHUB_OUTPUT`. An addressed
 publication failure returns a nonzero exit status.
+
+### Protected report worker
+
+`report-worker prepare` materializes the independent Inspector workspace and
+prints the directory containing the Report reuse readers. The protected
+publisher uses its historical source installer when the assigned checkout has
+an aggregate pin. `report-worker run SCRIPT [ARGS...]` supplies the packaged
+reader and its managed DLL to the verified owner's report worker. The
+`STRATALINT_LEAN_PRODUCER_DLL` reader is packaged from Tools #214. The report
+inventory still checks the compiler plan against the selected checkout.

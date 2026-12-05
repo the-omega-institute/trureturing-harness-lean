@@ -115,3 +115,41 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         _ => None,
     }
 }
+
+pub enum ReportRequest {
+    Prepare,
+    Run,
+    Invalid,
+}
+
+pub enum ReportRoute {
+    PrepareWorkspace,
+    RunManaged,
+    HistoricalSource,
+    Refuse,
+}
+
+/// Historical sources already have their pinned workspace. The forwarding
+/// command remains available for report generation on either workspace.
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == ReportRoute::PrepareWorkspace) <==> (request == ReportRequest::Prepare && !source_pin),
+    (route == ReportRoute::HistoricalSource) <==> (request == ReportRequest::Prepare && source_pin),
+    (route == ReportRoute::RunManaged) <==> (request == ReportRequest::Run),
+    (route == ReportRoute::Refuse) <==> (request == ReportRequest::Invalid),
+))]
+pub fn report_route(request: ReportRequest, source_pin: bool) -> ReportRoute {
+    match request {
+        ReportRequest::Prepare if source_pin => ReportRoute::HistoricalSource,
+        ReportRequest::Prepare => ReportRoute::PrepareWorkspace,
+        ReportRequest::Run => ReportRoute::RunManaged,
+        ReportRequest::Invalid => ReportRoute::Refuse,
+    }
+}
+
+/// The report adapter attributes only a utility call for its selected DLL.
+#[cfg_attr(verus_keep_ghost, verus_spec(managed => ensures
+    managed <==> (in_checkout && utility && selected_dll),
+))]
+pub fn report_managed_call(in_checkout: bool, utility: bool, selected_dll: bool) -> bool {
+    in_checkout && utility && selected_dll
+}

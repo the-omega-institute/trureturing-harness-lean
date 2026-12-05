@@ -13,7 +13,7 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{select, Action, Observed};
+    use crate::policy::{entry, select, Action, Entry, Observed};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -44,7 +44,9 @@ mod native {
         "tools/lean-inspector-interface/.lake/package-overrides.json",
     ];
     const DRIVER: &str = "trureturing-compiled-judge";
-    const USAGE: &str = "Usage: trureturing-compiled-judge-runtime --host-root HOST";
+    const FROZEN: &str = "trureturing-frozen-refresh";
+    const USAGE: &str =
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -381,22 +383,37 @@ mod native {
         exec_error("make", error)
     }
 
-    fn run(host: &OsStr) -> Result<u8> {
+    fn judge_command(root: &Path, exe: &Path, stage: &Path, dll: &Path) -> Result<Command> {
+        let bin = stage.join("bin");
+        fs::create_dir(&bin)?;
+        symlink(exe, bin.join("make"))?;
+        let inherited_path = env::var_os("PATH");
+        let path = inherited_path
+            .clone()
+            .unwrap_or_else(|| "/usr/bin:/bin".into());
+        let paths_for_driver =
+            env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
+
+        let mut driver = command(DRIVER);
+        driver
+            .arg("--host-root")
+            .arg(root)
+            .env("PATH", paths_for_driver)
+            .env(MAKE_ROOT, root)
+            .env("STRATALINT_LEAN_PRODUCER_DLL", dll)
+            .env("STRATALINT_NATIVE_DOTNET_CLI", dll);
+        if let Some(inherited_path) = inherited_path {
+            driver.env(MAKE_PATH, inherited_path);
+        }
+
+        Ok(driver)
+    }
+
+    fn run(host: &OsStr, entry: Entry) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
-        directories(package, Path::new("managed"), false)?;
-        let managed = package.join("managed");
-        let dll = managed.join("StrataLint.Lean.dll");
-        for file in [
-            "StrataLint.Lean.dll",
-            "StrataLint.Lean.deps.json",
-            "StrataLint.Lean.runtimeconfig.json",
-        ] {
-            require_file(&managed.join(file))?;
-        }
-
         let config = reg_config(&root)?;
         let interfaces = interface_tools(&config)?;
         let pin = "reg-workspace.toml";
@@ -423,30 +440,38 @@ mod native {
         )?;
         paths.extend(OVERRIDES.map(PathBuf::from));
 
-        let bin = stage.path().join("bin");
-        fs::create_dir(&bin)?;
-        symlink(&exe, bin.join("make"))?;
-        let inherited_path = env::var_os("PATH");
-        let path = inherited_path
-            .clone()
-            .unwrap_or_else(|| "/usr/bin:/bin".into());
-        let paths_for_driver =
-            env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
+        let (mut driver, name) = match entry {
+            Entry::Judge => {
+                directories(package, Path::new("managed"), false)?;
+                let managed = package.join("managed");
+                for file in [
+                    "StrataLint.Lean.dll",
+                    "StrataLint.Lean.deps.json",
+                    "StrataLint.Lean.runtimeconfig.json",
+                ] {
+                    require_file(&managed.join(file))?;
+                }
+                (
+                    judge_command(
+                        &root,
+                        &exe,
+                        stage.path(),
+                        &managed.join("StrataLint.Lean.dll"),
+                    )?,
+                    DRIVER,
+                )
+            }
+            Entry::Frozen => {
+                let profile = root.join("Meta/frozen-refresh");
+                let tool = "http:trureturing-frozen-refresh";
+                install_tool(&profile, "mise.toml", tool)?;
+                let mut frozen = command(which(&profile, "mise.toml", tool, FROZEN)?);
+                frozen.current_dir(&root);
+                (frozen, FROZEN)
+            }
+        };
+        driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, stage.path(), &paths, &guard)?;
-
-        let mut driver = command(DRIVER);
-        driver
-            .arg("--host-root")
-            .arg(&root)
-            .env("PATH", paths_for_driver)
-            .env(MAKE_ROOT, &root)
-            .env(REG_CONFIG, &config)
-            .envs(interfaces)
-            .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
-            .env("STRATALINT_NATIVE_DOTNET_CLI", &dll);
-        if let Some(inherited_path) = inherited_path {
-            driver.env(MAKE_PATH, inherited_path);
-        }
 
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking
@@ -462,7 +487,7 @@ mod native {
         }
         Ok(match driver.status() {
             Ok(status) => exit_status(status),
-            Err(error) => exec_error(DRIVER, error),
+            Err(error) => exec_error(name, error),
         })
     }
 
@@ -481,12 +506,17 @@ mod native {
                     env!("CARGO_PKG_VERSION")
                 );
             }
-            [flag, root]
+            [flag, root, suffix @ ..]
                 if flag == "--host-root"
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
-                return match run(root) {
+                let frozen = suffix.first().is_some_and(|arg| arg == "frozen-refresh");
+                let Some(selected) = entry(suffix.len(), frozen) else {
+                    eprintln!("{USAGE}");
+                    return 2;
+                };
+                return match run(root, selected) {
                     Ok(code) => code,
                     Err(error) => {
                         eprintln!("trureturing-compiled-judge-runtime: {error}");

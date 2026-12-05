@@ -43,3 +43,7 @@ CI builds Linux x86-64, Linux ARM64 and macOS ARM64 assets and uses the extracte
 COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
+
+## Frozen refresh
+
+Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an installation with the aggregate pin absent. The runtime prepares the same source files and Reg workspace projections under the install lock. It installs and resolves the frozen driver from `HOST/Meta/frozen-refresh/mise.toml`, runs that driver with no arguments from the host root, and holds the shared lock until the child exits. The frozen driver selects its ledger and managed producer.

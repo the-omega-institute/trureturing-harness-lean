@@ -196,7 +196,9 @@ mod controls {
         let host = host();
         let tool = args.last().unwrap();
         let config = if tool == "http:trureturing-frozen-refresh" {
-            host.join("Meta/frozen-refresh")
+            host.join("Meta").join(
+                env::var("EXPECTED_FROZEN_PROFILE").unwrap_or_else(|_| "frozen-refresh".into()),
+            )
         } else {
             host.join("custom mise/config")
         };
@@ -567,6 +569,27 @@ with tarfile.open(first) as archive:
             Fixture::assert_run(call(), 17, "");
             assert_eq!(fs::metadata(&project_path).unwrap().ino(), inode);
         }
+        let membership = f.host.join("Meta/frozen-membership");
+        let from_membership = || {
+            f.runtime()
+                .args(["frozen-refresh", "--driver-profile=frozen-membership"])
+                .env("EXPECTED_FROZEN_PROFILE", "frozen-membership")
+                .output()
+                .unwrap()
+        };
+        Fixture::assert_run(from_membership(), 1, "mise.toml");
+        fs::create_dir(&membership).unwrap();
+        fs::write(membership.join("mise.toml"), "selected membership pin").unwrap();
+        Fixture::assert_run(from_membership(), 17, "");
+        Fixture::assert_run(call(), 17, "");
+        Fixture::assert_run(
+            f.runtime()
+                .args(["frozen-refresh", "--driver-profile=other"])
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
         Fixture::assert_run(f.invoke(), 0, "");
         let path = f.host.join(PROBE);
         fs::write(&path, "edited launcher").unwrap();

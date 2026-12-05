@@ -49,3 +49,5 @@ COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
 ## Frozen refresh
 
 Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an installation with the aggregate pin absent. The runtime prepares the same source files and Reg workspace projections under the install lock. It installs and resolves the frozen driver from `HOST/Meta/frozen-refresh/mise.toml`, runs that driver with no arguments from the host root, and holds the shared lock until the child exits. The frozen driver selects its ledger and managed producer.
+
+A host that pins its packaged ledger in `Meta/frozen-membership/mise.toml` can select that driver with `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh --driver-profile=frozen-membership`. The workspace holds the same shared install lock while this driver prepares the registered inputs and refreshes the ledger.

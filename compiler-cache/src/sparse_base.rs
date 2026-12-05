@@ -406,6 +406,24 @@ mod runtime {
         use super::{Result, select};
         use serde_json::{Value, json};
 
+        #[test]
+        fn marker_must_match_the_workspace_schema_and_checkout() {
+            for (configured, schema, target, code) in [
+                ("", "lean-release-sparse-plan-v1", "head", 0),
+                ("marker", "lean-release-sparse-plan-v1", "head", 0),
+                ("other", "lean-release-sparse-plan-v1", "head", 2),
+                ("marker", "lean-release-sparse-plan-v2", "head", 2),
+                ("marker", "lean-release-sparse-plan-v1", "other", 2),
+            ] {
+                let args = ["marker", configured, schema, "head", target].map(Into::into);
+                assert_eq!(
+                    super::check_marker(&args),
+                    std::process::ExitCode::from(code)
+                );
+            }
+            assert_eq!(super::check_marker(&[]), std::process::ExitCode::from(2));
+        }
+
         fn run(events: &[Value], strict: bool) -> Result<(u8, String, String)> {
             run_with_scope(events, strict, true)
         }

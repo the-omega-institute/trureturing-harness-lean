@@ -43,6 +43,11 @@ mod publication_fixtures;
 #[path = "../../tests/staged_compiler.rs"]
 mod staged_compiler_fixtures;
 
+// The installed-package regressions execute these external inputs in Cargo.
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/package_replays.rs"]
+mod package_replays;
+
 #[cfg(not(verus_keep_ghost))]
 use publication_policy as policy;
 #[cfg(not(verus_keep_ghost))]

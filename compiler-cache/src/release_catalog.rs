@@ -57,6 +57,63 @@ fn observer_script() -> &'static str {
     include_str!("release_catalog_http.py")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_retries_only_transient_statuses_and_stops_after_the_fourth_attempt() {
+        for status in [500, 502, 503, 504] {
+            assert_eq!(
+                [0, 1, 2, 3].map(|attempt| get_retry_delay(status, attempt)),
+                [1, 2, 4, 0]
+            );
+        }
+        for status in [200, 302, 403, 404, 422, 429, 501, 505] {
+            assert_eq!(
+                [0, 1, 2, 3].map(|attempt| get_retry_delay(status, attempt)),
+                [0; 4]
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_preserves_create_failure_only_if_the_reread_is_missing() {
+        assert!(matches!(
+            after_failure(Stage::Lookup, true, true),
+            FailureAction::Create
+        ));
+        assert!(matches!(
+            after_failure(Stage::Lookup, true, false),
+            FailureAction::ReturnError
+        ));
+        assert!(matches!(
+            after_failure(Stage::Create, true, false),
+            FailureAction::Reread
+        ));
+        assert!(matches!(
+            after_failure(Stage::Create, false, false),
+            FailureAction::ReturnError
+        ));
+        assert!(matches!(
+            after_failure(Stage::Reread, true, true),
+            FailureAction::KeepCreateError
+        ));
+        assert!(matches!(
+            after_failure(Stage::Reread, true, false),
+            FailureAction::ReturnError
+        ));
+    }
+
+    #[test]
+    fn catalog_accepts_only_a_regular_release_at_the_requested_tag() {
+        assert!(regular_release(true, false, false));
+        assert!(!regular_release(false, false, false));
+        assert!(!regular_release(true, true, false));
+        assert!(!regular_release(true, false, true));
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;

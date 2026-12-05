@@ -19,3 +19,29 @@ trureturing-benchmark-producer-inputs plan "$scope" "$changed" "$scribe" "$plan_
 ```
 
 The command requires the original commit for the selected benchmark scope. It passes that commit’s parent to Scribe, retains the complete Scribe selection in `plan.json`, and writes `changed`, `roots`, `documents` and `targets` together.
+
+After the scope has been planned, bind its candidate overlay and historical
+comparison base. The controller provides the selected checkout, its commit,
+the historical checkout and commit, the benchmark area, the installed
+chrono-ci executable, the controller commit and selection mode.
+
+```sh
+trureturing-benchmark-producer-inputs bind-comparison \
+  "$candidate" "$candidate_sha" "$historical" "$historical_sha" \
+  "$area" "$chrono_ci" "$controller_sha" ordinary
+```
+
+Use `reviewed` for an explicitly selected candidate, which requires the
+original aggregate pin and does not import supplemental producer paths.
+Ordinary mode supports a committed absence of the candidate lock. Its historical
+working lock must already have been removed, and a candidate with a committed
+lock must have that lock restored after the ordinary planner returns.
+
+The comparison verifies the retained source blobs, the effective paired
+FILEMAP, the selected producer paths and modes, the historical content delta,
+and the original changed-path manifest. It records the paired tree and base,
+candidate selection, present candidate file digests, lock disposition and all
+four manifest digests in `comparison.json`. It changes only the plan's base
+and writes `paired-paths`. The real Git index is preserved. The historical arm
+restores the original overlay files and supplemental paths before running its
+published tools.

@@ -14,7 +14,7 @@ pub(super) const CONTENT: &[&str] = &[
     "Problems/",
     "Reg/",
 ];
-const BOUND: &[&str] = &[
+pub(super) const BOUND: &[&str] = &[
     "Meta/tools-release.json",
     "Meta/FILEMAP.toml",
     "lean-report-inputs.json",
@@ -22,7 +22,20 @@ const BOUND: &[&str] = &[
 const MANIFEST: &str = "lean-report-inputs.json";
 
 pub(super) fn git(repo: &str, args: &[&str], data: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut child = Command::new("git")
+    git_with_index(repo, args, data, None)
+}
+
+pub(super) fn git_with_index(
+    repo: &str,
+    args: &[&str],
+    data: Option<&[u8]>,
+    index: Option<&std::path::Path>,
+) -> Result<Vec<u8>> {
+    let mut command = Command::new("git");
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = command
         .arg("--literal-pathspecs")
         .arg("-C")
         .arg(repo)
@@ -131,9 +144,12 @@ pub(super) fn pattern(s: &str) -> Result<&str> {
     Ok(s)
 }
 
-fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Result<Vec<String>> {
-    let current = tree(candidate, revision)?;
-    let old = tree(historical, base)?;
+pub(super) fn supplemental_paths(
+    candidate: &str,
+    revision: &str,
+    current: &BTreeMap<String, String>,
+    old: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>> {
     let manifest: Registration = serde_json::from_slice(&git(
         candidate,
         &["show", &format!("{revision}:{MANIFEST}")],
@@ -191,6 +207,13 @@ fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Res
             }
         }
     }
+    Ok(selected)
+}
+
+fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Result<Vec<String>> {
+    let current = tree(candidate, revision)?;
+    let old = tree(historical, base)?;
+    let selected = supplemental_paths(candidate, revision, &current, &old)?;
     if selected.is_empty() {
         return Ok(Vec::new());
     }
@@ -243,7 +266,21 @@ pub(super) fn entry() {
     if a == ["--help"] {
         println!("usage: trureturing-benchmark-producer-inputs [paired-filemap] CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
         println!("       trureturing-benchmark-producer-inputs plan SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
+        println!("       trureturing-benchmark-producer-inputs bind-comparison CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA AREA CHRONO_CI CONTROLLER_SHA MODE");
         return;
+    }
+    if let [operation, candidate, revision, historical, head, area, chrono, controller, mode] =
+        a.as_slice()
+    {
+        if operation == "bind-comparison" {
+            if let Err(error) = crate::comparison::run(
+                candidate, revision, historical, head, area, chrono, controller, mode,
+            ) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            return;
+        }
     }
     if let [operation, scope, changed, scribe, directory] = a.as_slice() {
         if operation == "plan" {

@@ -26,3 +26,15 @@ pub fn benchmark_roots(scope: u32, targets: usize, programs: usize) -> bool {
     programs == 0
         && (((scope == 218 || scope == 219) && targets == 20) || (scope == 373 && targets == 28))
 }
+
+/// A retired overlay is authorized only by the ordinary selected Git tree.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result == (ordinary && !candidate_tracks_lock && historical_tracks_lock)
+))]
+pub fn retired_lock(
+    ordinary: bool,
+    candidate_tracks_lock: bool,
+    historical_tracks_lock: bool,
+) -> bool {
+    ordinary && !candidate_tracks_lock && historical_tracks_lock
+}

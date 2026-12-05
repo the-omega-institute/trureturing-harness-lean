@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime]
   push:
     branches: [dev]
 permissions:

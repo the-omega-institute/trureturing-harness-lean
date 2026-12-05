@@ -105,6 +105,10 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /.gitignore
+            /.editorconfig
+            /Directory.Build.props
+            /Directory.Packages.props
+            /global.json
             /.github/scripts/install-tools.py
             /Meta/tools-release.json
             /Makefile

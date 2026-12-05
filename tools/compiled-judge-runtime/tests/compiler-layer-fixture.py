@@ -13,6 +13,7 @@ import tempfile
 
 ROOT_FILES = (
     ".gitignore", "Makefile", "lakefile.toml", "lake-manifest.json", "lean-toolchain",
+    ".editorconfig", "Directory.Build.props", "Directory.Packages.props", "global.json",
     "Reg/lakefile.toml", "Reg/lake-manifest.json", "src/D5Checks/CompareLocalDecls.lean",
     ".config/mise/conf.d/reg-interface.toml", ".config/mise/conf.d/reg-workspace.toml",
 )

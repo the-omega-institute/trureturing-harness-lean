@@ -60,6 +60,18 @@ def replay(root, executable, *, historical, retired=False):
         ("common", ("--target", *TARGETS)), ("0", ()),
     ]
     if historical:
+        config = root / ".config/mise/conf.d"
+        tool = "http:trureturing-interface-inventory"
+        scoped = env | {"MISE_OVERRIDE_CONFIG_FILENAMES": "reg-interface.toml",
+                        "MISE_CEILING_PATHS": str(config.parent)}
+        mise = ["mise", "-C", config]
+        subprocess.run([*mise, "install", tool], cwd=root, env=scoped, check=True)
+        for name, binary in (("TRURETURING_REG_MANIFEST", "trureturing-reg-manifest"),
+                             ("TRURETURING_INTERFACE_INVENTORY", "trureturing-interface-inventory")):
+            path = subprocess.check_output([*mise, "which", binary, "--tool", tool], cwd=root,
+                                           env=scoped, text=True).strip()
+            assert Path(path).is_absolute() and os.access(path, os.X_OK), path
+            env[name] = path
         baselines = [invoke("original", stage, targets) for stage, targets in options[:2]]
         # Use distinct directories because the next call reuses each stage name.
         saved = base / "saved"

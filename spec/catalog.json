@@ -36,6 +36,7 @@
       "title": "Independent runtime for the compiled Lean judge",
       "behavior": "With a genuinely absent aggregate lock and both components pinned, the host can activate the exact compiled judge tools in the live checkout and run the #112 driver against the original managed cache reader.",
       "acceptance": [
+        "Public make lean-cache-prepare with FULL_BUILD=1 runs the host's original cache preparation against the released workspace. It preserves the regeneration flag, sparse fallback, managed reader and invocation-specific work record.",
         "Public make lean and make build can use the same released workspace without aggregate installation. Their named and full builds use the pinned Lake planner and preserve launcher errors, cache-reader overrides and shared installation locking.",
         "The runtime activates missing unindexed files, preserves existing matching and unrelated files, and refuses owned collisions. It uses the real Reg workspace binding and runs the original driver with the shared installer lock held.",
         "Only the scoped make lean command receives the runtime marker. The original driver keeps its statuses and reads live D5 and Reg inputs.",
@@ -48,7 +49,8 @@
       "evidence": [
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109",
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/135",
-        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/142"
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/142",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/153"
       ]
     }
   ],

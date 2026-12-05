@@ -48,7 +48,7 @@ mod native {
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -412,6 +412,15 @@ mod native {
         Ok(driver)
     }
 
+    fn cache_reader(driver: &mut Command, package: &Path) -> Result<()> {
+        if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty()) {
+            let dll = package.join("managed/StrataLint.Lean.dll");
+            require_file(&dll)?;
+            driver.env("STRATALINT_LEAN_PRODUCER_DLL", dll);
+        }
+        Ok(())
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         check_host(&root)?;
@@ -476,13 +485,21 @@ mod native {
                     .arg("--build")
                     .args(targets)
                     .env("TRURETURING_LAKE_BUILD_PLAN", planner);
-                if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
-                {
-                    let dll = package.join("managed/StrataLint.Lean.dll");
-                    require_file(&dll)?;
-                    build.env("STRATALINT_LEAN_PRODUCER_DLL", dll);
-                }
+                cache_reader(&mut build, package)?;
                 (build, "/bin/bash")
+            }
+            Entry::PrepareCache => {
+                let mut prepare = command("python3");
+                prepare
+                    .current_dir(&root)
+                    .args([
+                        "-B",
+                        "tools/lean-inspector/build_inputs.py",
+                        "prepare-cache",
+                    ])
+                    .args(targets);
+                cache_reader(&mut prepare, package)?;
+                (prepare, "python3")
             }
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");
@@ -534,9 +551,14 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
-                let frozen = suffix.first().is_some_and(|arg| arg == "frozen-refresh");
-                let build = suffix.first().is_some_and(|arg| arg == "build");
-                let Some(selected) = entry(suffix.len(), frozen, build) else {
+                let requested = match suffix.first().and_then(|arg| arg.to_str()) {
+                    Some("build") => Entry::Build,
+                    Some("frozen-refresh") => Entry::Frozen,
+                    Some("prepare-cache") => Entry::PrepareCache,
+                    _ => Entry::Judge,
+                };
+                let regenerate = suffix.get(1).is_some_and(|arg| arg == "--regenerate");
+                let Some(selected) = entry(suffix.len(), requested, regenerate) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };

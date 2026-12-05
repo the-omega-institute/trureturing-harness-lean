@@ -181,6 +181,8 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             for name in [
                 "git",
                 "mise",
+                "gh",
+                "trureturing-compiler-publication",
                 "trureturing-reg-workspace",
                 DRIVER,
                 PLANNER,
@@ -245,7 +247,18 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let tool = args.last().unwrap();
         let config = match tool.as_str() {
             "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
-            "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
+            "http:trureturing-lake-build-plan" => {
+                let dedicated = host.join("Meta/lake-build-plan");
+                if dedicated.join("mise.toml").is_file() {
+                    dedicated
+                } else {
+                    host.join("Meta/lean-build-workspace")
+                }
+            }
+            "http:trureturing-compiler-cache" => host.join("Meta/sparse-compiler-handoff"),
+            _ if env::var_os("RELEASE_STARTUP_FIXTURE").is_some() => {
+                host.join(".config/mise/conf.d")
+            }
             _ => host.join("custom mise/config"),
         };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
@@ -257,6 +270,9 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
             }
             "http:trureturing-interface-inventory" => ("reg-interface.toml", None),
+            "http:trureturing-compiler-cache" => {
+                ("mise.toml", Some("trureturing-compiler-publication"))
+            }
             unexpected => panic!("unexpected tool {unexpected}"),
         };
         env_assert("MISE_OVERRIDE_CONFIG_FILENAMES", pin);
@@ -384,8 +400,26 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         }
         match name {
             "git" => {
-                assert_eq!(&args[..2], ["-C", host().to_str().unwrap()]);
-                match &args[2..] {
+                let args = if args[0] == "-C" {
+                    assert_eq!(args[1], host().to_str().unwrap());
+                    &args[2..]
+                } else {
+                    assert_eq!(env::current_dir().unwrap(), host());
+                    &args
+                };
+                match args {
+                    [show, path] if show == "show" && path.starts_with("HEAD:") => {
+                        io::stdout()
+                            .write_all(
+                                &fs::read(host().join("committed").join(&path[5..])).unwrap(),
+                            )
+                            .unwrap();
+                    }
+                    [rev, verify, head]
+                        if [rev, verify, head] == ["rev-parse", "--verify", "HEAD"] =>
+                    {
+                        println!("{}", "a".repeat(40));
+                    }
                     [rev, flag] if rev == "rev-parse" && flag == "--show-prefix" => println!(),
                     [files, full, cached, nul, separator, path]
                         if [files, full, cached, nul, separator, path]
@@ -397,6 +431,38 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                     }
                     _ => panic!("unexpected git arguments {args:?}"),
                 }
+            }
+            "gh" => {
+                assert!(args[0] == "api" && args[1] == "--include");
+                let output = match env::var("RESPONSE").unwrap().as_str() {
+                    "missing" => {
+                        print!("HTTP/2.0 404 Not Found\r\n\r\n");
+                        process::exit(1)
+                    }
+                    "matching" => "HTTP/2.0 200 OK\r\n\r\nsparse pin",
+                    "different" => "HTTP/1.1 200 OK\ncontent-type: text/plain\n\nother",
+                    "malformed" => "HTTP/2.0 200 OK\r\nunterminated header",
+                    _ => unreachable!(),
+                };
+                print!("{output}");
+            }
+            "trureturing-compiler-publication" => {
+                assert_eq!(
+                    args,
+                    [
+                        "select-release-base",
+                        "verification",
+                        "--previous-commit-only"
+                    ]
+                );
+                assert_eq!(env::current_dir().unwrap(), host());
+                env_assert(CONFIG, host().join(".config/mise/conf.d"));
+                env_assert(
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
+                        .join("managed/StrataLint.Lean.dll"),
+                );
+                process::exit(17);
             }
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
@@ -1050,6 +1116,8 @@ exit 72
                 "candidate producer DLL is absent",
             );
         }
+        fs::rename(profile, f.host.join("Meta/lean-build-workspace")).unwrap();
+        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
         assert_eq!(fs::metadata(&launcher).unwrap().ino(), original);
         assert_eq!(fs::metadata(f.host.join(PROBE)).unwrap().ino(), probe);
         fs::write(&launcher, "different contents").unwrap();
@@ -1198,11 +1266,122 @@ exit 72
         ] {
             assert!(!f.host.join(path).exists(), "unrelated input {path}");
         }
+        let compiler = || f.runtime().arg("register-compiler").output().unwrap();
+        fs::write(&pin, "historical").unwrap();
+        Fixture::assert_run(compiler(), 1, "use the aggregate host route");
+        fs::remove_file(&pin).unwrap();
+        assert!(!f.host.join(PROBE).exists());
+        Fixture::assert_run(compiler(), 0, "");
+        assert_eq!(
+            fs::read(f.host.join(PROBE)).unwrap(),
+            fs::read(f.package.join(PROBE)).unwrap()
+        );
+        assert!(!f.host.join(BUILD).exists());
+        assert!(!archive_stamp.exists());
+        assert!(FROZEN_INPUTS
+            .lines()
+            .filter(|name| name.starts_with("tools/"))
+            .all(|name| f.host.join(name).is_file()));
+        Fixture::assert_run(run(), 0, "");
         let override_path = f.host.join(SPACES[0]).join(".lake/package-overrides.json");
         fs::write(&override_path, "different override").unwrap();
         Fixture::assert_run(run(), 1, "runtime file collision");
         assert_eq!(fs::read(override_path).unwrap(), b"different override");
         assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
+    }
+
+    fn release_startup() {
+        let f = Fixture::new();
+        let sparse = "Meta/sparse-compiler-handoff/mise.toml";
+        for (name, bytes) in [
+            ("Meta/compiler-release-startup/mise.toml", "startup pin"),
+            (sparse, "sparse pin"),
+            (".config/mise/conf.d/reg-workspace.toml", "workspace pin"),
+        ] {
+            let path = f.host.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        for name in [
+            "Meta/compiler-release-startup/mise.toml",
+            sparse,
+            "Makefile",
+            "lakefile.toml",
+            "lake-manifest.json",
+            "lean-toolchain",
+            ".config/mise/conf.d/reg-interface.toml",
+            ".config/mise/conf.d/reg-workspace.toml",
+            "Reg/lakefile.toml",
+            "Reg/lake-manifest.json",
+        ] {
+            let path = f.host.join("committed").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(f.host.join(name), path).unwrap();
+        }
+        let outputs = f.host.join("outputs");
+        let environment = f.host.join("environment");
+        let run = || {
+            let mut command = f.runtime();
+            command
+                .arg("release-startup")
+                .env("RELEASE_STARTUP_FIXTURE", "1")
+                .env("GITHUB_OUTPUT", &outputs)
+                .env("GITHUB_ENV", &environment)
+                .env("GITHUB_REPOSITORY", "example/host")
+                .env("TRURETURING_REG_MANIFEST", "different checkout");
+            command
+        };
+        for (response, head, code, expected) in [
+            ("unused", "a".repeat(40), 0, "supported=true\nsparse=true\n"),
+            (
+                "matching",
+                "b".repeat(40),
+                0,
+                "supported=true\nsparse=true\n",
+            ),
+            ("missing", "b".repeat(40), 0, "supported=true\n"),
+            ("different", "b".repeat(40), 0, "supported=true\n"),
+            ("malformed", "b".repeat(40), 1, ""),
+            ("unused", "invalid".into(), 2, ""),
+        ] {
+            fs::write(&outputs, "").unwrap();
+            fs::write(&environment, "").unwrap();
+            Fixture::assert_run(
+                run()
+                    .args(["support", &head])
+                    .env("RESPONSE", response)
+                    .output()
+                    .unwrap(),
+                code,
+                "",
+            );
+            assert_eq!(fs::read_to_string(&outputs).unwrap(), expected);
+            let expected_profile = format!(
+                "TRURETURING_RELEASE_COMPILER_PROFILE={}",
+                f.host.join("Meta/compiler-release-startup").display()
+            );
+            assert_eq!(
+                fs::read_to_string(&environment)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == expected_profile),
+                code == 0
+            );
+        }
+        Fixture::assert_run(
+            run()
+                .args(["select", "verification", "--previous-commit-only"])
+                .output()
+                .unwrap(),
+            17,
+            "",
+        );
+        fs::write(f.host.join(sparse), "changed").unwrap();
+        Fixture::assert_run(
+            run().args(["support", &"a".repeat(40)]).output().unwrap(),
+            1,
+            "differs from the selected checkout",
+        );
     }
 
     pub fn run() {
@@ -1217,6 +1396,7 @@ exit 72
             cold_warm_clean,
             refusals_and_recovery,
             registration_only,
+            release_startup,
             exits_and_shared_snapshot,
             frozen_entry,
             public_build_entry,

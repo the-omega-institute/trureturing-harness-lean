@@ -22,12 +22,14 @@ pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    mod startup;
     use super::compatible_executable_mode;
     use crate::policy::{
         entry, host_route, needs_report_inputs, permits_workspace, registration_only,
         scoped_mathlib, select, supports_issuer, verifies_layer, Action, Entry, HostRoute,
         Observed,
     };
+    use startup::Startup;
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -76,7 +78,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [register-workspace | frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [register-workspace | register-compiler | release-startup OP [ARG ...] | frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -187,6 +189,7 @@ mod native {
         let mut mise = command("mise");
         mise.env("MISE_OVERRIDE_CONFIG_FILENAMES", file)
             .env("MISE_CEILING_PATHS", config.parent().unwrap_or(config))
+            .env("MISE_ACTIVATE_AGGRESSIVE", "1")
             .arg("-C")
             .arg(config);
         mise
@@ -223,10 +226,13 @@ mod native {
         Ok(root.join(config).canonicalize()?)
     }
 
-    fn interface_tools(config: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
+    fn interface_tools(
+        config: &Path,
+        selected_source: bool,
+    ) -> Result<Vec<(&'static str, PathBuf)>> {
         let missing: Vec<_> = REG_TOOLS
             .into_iter()
-            .filter(|(name, _)| env::var_os(name).is_none())
+            .filter(|(name, _)| selected_source || env::var_os(name).is_none())
             .collect();
         if missing.is_empty() {
             return Ok(Vec::new());
@@ -246,16 +252,13 @@ mod native {
         }
         let mut paths = Vec::new();
         let workspace_only = verifies_layer(entry) || registration_only(entry);
+        let report_inputs = needs_report_inputs(entry);
         if workspace_only
             && fs::read(package.join("layer-workspace-files.txt"))? != LAYER_FILES.as_bytes()
         {
             return Err("compiler workspace manifest differs from the runtime executable".into());
         }
-        let frozen_inputs = if needs_report_inputs(entry) {
-            FROZEN_INPUTS
-        } else {
-            ""
-        };
+        let frozen_inputs = if report_inputs { FROZEN_INPUTS } else { "" };
         let archive_inputs = if matches!(entry, Entry::EnsureCache) {
             ARCHIVE_INPUTS
         } else {
@@ -265,7 +268,7 @@ mod native {
             .lines()
             .chain(frozen_inputs.lines())
             .filter(|name| {
-                if workspace_only {
+                if workspace_only && !report_inputs {
                     name.starts_with("tools/lean-inspector/")
                         || name.starts_with("tools/lean-inspector-reg/")
                         || name.starts_with("tools/lean-inspector-interface/")
@@ -691,7 +694,7 @@ mod native {
     ) -> Result<u8> {
         installed_archive(root)?;
         let config = reg_config(root)?;
-        let interfaces = interface_tools(&config)?;
+        let interfaces = interface_tools(&config, false)?;
         install_tool(
             &config,
             "reg-workspace.toml",
@@ -745,7 +748,12 @@ mod native {
         Ok(reader)
     }
 
-    fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
+    fn run(
+        host: &OsStr,
+        entry: Entry,
+        targets: &[OsString],
+        startup: Option<Startup<'_>>,
+    ) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         if !supports_issuer(&entry) {
             check_host(&root, &entry)?;
@@ -765,8 +773,13 @@ mod native {
             }
             guard.unlock()?;
         }
-        let config = reg_config(&root)?;
-        let interfaces = interface_tools(&config)?;
+        let config = if let Some(startup) = &startup {
+            startup.validate_source(&root)?;
+            root.join(".config/mise/conf.d")
+        } else {
+            reg_config(&root)?
+        };
+        let interfaces = interface_tools(&config, startup.is_some())?;
         let pin = "reg-workspace.toml";
         let workspace = "trureturing-reg-workspace";
         let tool = "http:trureturing-reg-workspace";
@@ -797,9 +810,15 @@ mod native {
                 .arg("check")
                 .arg(&root)
                 .env(REG_CONFIG, &config)
-                .envs(interfaces)
+                .envs(interfaces.iter().cloned())
                 .stdout(Stdio::null());
-            return Ok(run_driver(&mut check, "check Reg workspace", &guard));
+            let code = run_driver(&mut check, "check Reg workspace", &guard);
+            return match startup {
+                Some(startup) if code == 0 => {
+                    startup.run(&root, package, &config, &interfaces, &guard)
+                }
+                _ => Ok(code),
+            };
         }
 
         let (mut driver, name) = match entry {
@@ -824,7 +843,12 @@ mod native {
                 )
             }
             Entry::Build => {
-                let profile = root.join("Meta/lake-build-plan");
+                let dedicated = root.join("Meta/lake-build-plan");
+                let profile = if kind(&dedicated.join("mise.toml"))?.is_some() {
+                    dedicated
+                } else {
+                    root.join("Meta/lean-build-workspace")
+                };
                 let tool = "http:trureturing-lake-build-plan";
                 install_tool(&profile, "mise.toml", tool)?;
                 let planner = which(&profile, "mise.toml", tool, PLANNER)?;
@@ -884,7 +908,9 @@ mod native {
                 frozen.current_dir(&root);
                 (frozen, FROZEN)
             }
-            Entry::RegisterWorkspace => unreachable!("registration has no runtime driver"),
+            Entry::RegisterWorkspace | Entry::RegisterCompiler => {
+                unreachable!("registration has no runtime driver")
+            }
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
@@ -910,6 +936,13 @@ mod native {
         }
     }
 
+    fn report(result: Result<u8>) -> u8 {
+        result.unwrap_or_else(|error| {
+            eprintln!("trureturing-compiled-judge-runtime: {error}");
+            1
+        })
+    }
+
     pub fn main() -> u8 {
         let mut args = env::args_os();
         let name = args.next().unwrap_or_default();
@@ -930,8 +963,18 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
+                if let [operation, args @ ..] = suffix {
+                    if operation == "release-startup" {
+                        let Some(startup) = Startup::parse(args) else {
+                            eprintln!("release-startup: expected support SHA, register, register-layer, select MODE [--previous-commit-only], install MODE TAG SHA DIGEST or prepare MODE");
+                            return 2;
+                        };
+                        return report(run(root, Entry::RegisterCompiler, &[], Some(startup)));
+                    }
+                }
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("register-workspace") => Entry::RegisterWorkspace,
+                    Some("register-compiler") => Entry::RegisterCompiler,
                     Some("build") => Entry::Build,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
@@ -953,13 +996,7 @@ mod native {
                     eprintln!("fetch-mathlib-roots: expected explicit Mathlib module roots");
                     return 2;
                 }
-                return match run(root, selected, targets) {
-                    Ok(code) => code,
-                    Err(error) => {
-                        eprintln!("trureturing-compiled-judge-runtime: {error}");
-                        1
-                    }
-                };
+                return report(run(root, selected, targets, None));
             }
             _ => {
                 eprintln!("{USAGE}");

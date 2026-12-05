@@ -41,11 +41,12 @@ pub enum Entry {
     FetchMathlibRoots,
     VerifyCompileLayer,
     RegisterWorkspace,
+    RegisterCompiler,
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::RegisterWorkspace)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::RegisterWorkspace || *selected == Entry::RegisterCompiler)))]
 pub fn registration_only(selected: &Entry) -> bool {
-    matches!(selected, Entry::RegisterWorkspace)
+    matches!(selected, Entry::RegisterWorkspace | Entry::RegisterCompiler)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::FetchMathlibRoots)))]
@@ -101,11 +102,11 @@ pub fn permits_workspace(selected: &Entry, route: HostRoute) -> bool {
 }
 
 /// Report production and archive restoration validate the registered producer sources.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache || *selected == Entry::RegisterCompiler)))]
 pub fn needs_report_inputs(selected: &Entry) -> bool {
     matches!(
         selected,
-        Entry::Frozen | Entry::PrepareCache | Entry::EnsureCache
+        Entry::Frozen | Entry::PrepareCache | Entry::EnsureCache | Entry::RegisterCompiler
     )
 }
 
@@ -118,6 +119,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     (result == Some(Entry::VerifyCompileLayer)) <==> (suffix_count >= 2 && requested == Entry::VerifyCompileLayer),
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Entry::Frozen),
     (result == Some(Entry::RegisterWorkspace)) <==> (suffix_count == 1 && requested == Entry::RegisterWorkspace),
+    (result == Some(Entry::RegisterCompiler)) <==> (suffix_count == 1 && requested == Entry::RegisterCompiler),
     (result == Some(Entry::PrepareCache)) <==> (
         requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate))
     ),
@@ -125,7 +127,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
         && requested != Entry::Build
         && !(suffix_count >= 2 && requested == Entry::FetchMathlibRoots)
         && !(suffix_count >= 2 && requested == Entry::VerifyCompileLayer)
-        && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen || requested == Entry::RegisterWorkspace))
+        && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen || requested == Entry::RegisterWorkspace || requested == Entry::RegisterCompiler))
         && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
 ))]
 pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<Entry> {
@@ -138,6 +140,7 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (count, Entry::VerifyCompileLayer) if count >= 2 => Some(Entry::VerifyCompileLayer),
         (1, Entry::Frozen) => Some(Entry::Frozen),
         (1, Entry::RegisterWorkspace) => Some(Entry::RegisterWorkspace),
+        (1, Entry::RegisterCompiler) => Some(Entry::RegisterCompiler),
         (1, Entry::PrepareCache) => Some(Entry::PrepareCache),
         (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,

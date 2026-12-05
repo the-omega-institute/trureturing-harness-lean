@@ -97,3 +97,39 @@ Both commands check recovered Lake traces and oleans with `lake --no-build`. The
 The packaged planner assigns terminal closures to four workers and extracts shared imports. The pinned Reg owner prepares the Inspector Lake workspace and its overrides from the live host pins. With an installed aggregate, the runtime checks the stamp and compares the workspace inputs with the same package files used by the standalone installation. A host without the aggregate can activate missing unindexed workspace inputs. Both routes hold the shared install lock through verification and use the packaged Git adapter, managed prebuilt reader and verifier. The managed reader holds the canonical workspace writer lock while checking the prepared Git dependencies and calling Lake. It disables the remote Lake cache. Lake may load or elaborate package configuration.
 
 The package includes `layer-workspace-files.txt` for the three additional Inspector sources required by the compiler inventory and `verify-compile-layer.py` for the verification-only entry. Recovery, checkpoint builds and worker support retain their own entry points.
+
+## Start a Release compiler from the selected checkout
+
+Use `trureturing-compiled-judge-runtime --host-root HOST release-startup OPERATION`
+from the selected source's runtime binding. This entry authenticates working
+copies of the pinned Reg, Lake and compiler inputs against the selected Git
+commit, registers the compiler workspace, and takes the shared installation
+lock before calling the next component. The selected Reg profile and managed
+reader paths are used for child commands and exported for registered workflow
+steps.
+
+| Operation | Contract |
+|---|---|
+| `support CONSUMER_SHA` | Emit `supported=true` after registration and report sparse support for the same checkout or an equal consumer sparse pin. An explicit GitHub 404 leaves regular support available. Other observation errors fail. |
+| `register` | Register and export the selected source's compiler environment. |
+| `register-layer` | Also export the separately pinned layer compiler command. |
+| `select MODE [--previous-commit-only]` | Ask the compiler publication component to select a Release base using the protected publisher identity. |
+| `install MODE TAG PRODUCER MANIFEST_SHA256` | Install the exact base through the compiler publication component. |
+| `prepare MODE` | Use the pinned publication preparer for sparse plans, including its full retry. With the sparse pin absent, perform a guarded full Release build using the packaged launcher. A remaining sparse marker without its pin is refused. |
+
+The fallback compiler publication pin in `Meta/compiler-release-startup/mise.toml`
+supports regular selection and full restore. The optional
+`Meta/sparse-compiler-handoff/mise.toml` enables sparse selection, installation
+and preparation. Removing only the optional pin from the selected source
+provides a full-build rollback. Restore the matching pin before opening a
+persisted sparse plan.
+
+The executable calls the same `startup_policy.rs` functions verified by the
+pinned native workflow. The proof covers SHA format, the status and pin-match
+decision, sparse support, and whether preparation uses the publisher, the
+guarded full launcher, or refusal. The Rust boundary trusts Git's selected
+tree and file bytes, the authenticated `gh api` response, local filesystem and
+locking observations, and mise's checksum verification and executable
+resolution. The compiler publication pin supplies its own protected source
+admission and snapshot verification. Lake, the Reg tools, and the managed
+compiler reader supply the native compilation and cache evidence.

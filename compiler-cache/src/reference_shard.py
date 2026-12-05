@@ -1,6 +1,7 @@
 """Bind the installed cache issuer's inventory and checked report packer."""
 import json
 from pathlib import Path
+import shutil
 import sys
 
 package, repository = map(Path, sys.argv[1:])
@@ -11,6 +12,20 @@ from lean_module_shards import report_paths
 request = json.load(sys.stdin)
 members = request["members"]
 modules, targets = cache.checkout_targets(repository, kind="report", requested=members)
+if "restore" in request:
+    restore = request["restore"]
+
+    class DownloadedShard:
+        def download(self, row, destination):
+            shutil.copyfile(restore["archive"], destination)
+
+    hits = cache.restore_artifacts(
+        repository, modules, targets, restore["index"], set(members), DownloadedShard(),
+        repository / ".lake/build", "report", report_candidates=restore["candidates"],
+    )
+    print(json.dumps(sorted(hits)))
+    sys.exit(0)
+
 revision, _ = cache.publication_mathlib(repository)
 
 

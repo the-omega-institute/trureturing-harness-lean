@@ -4,8 +4,47 @@ fn observer_script() -> &'static str {
     include_str!("../sparse_observer.py")
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (expected_path && schema_v1 && target_matches),
+))]
+fn accepts_marker(expected_path: bool, schema_v1: bool, target_matches: bool) -> bool {
+    expected_path && schema_v1 && target_matches
+}
+
+enum PrepareRoute {
+    Sparse,
+    Verified,
+    Publisher,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route is Sparse) == marked,
+    (route is Verified) == (!marked && verification && indexed && same_checkout && pinned),
+    (route is Publisher) == (!marked && !(verification && indexed && same_checkout && pinned)),
+))]
+fn prepare_route(
+    marked: bool,
+    verification: bool,
+    indexed: bool,
+    same_checkout: bool,
+    pinned: bool,
+) -> PrepareRoute {
+    if marked {
+        PrepareRoute::Sparse
+    } else if verification && indexed && same_checkout && pinned {
+        PrepareRoute::Verified
+    } else {
+        PrepareRoute::Publisher
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{install, main};
+pub use runtime::{
+    check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -17,6 +56,8 @@ mod runtime {
     use std::error::Error;
     use std::ffi::OsString;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::PathBuf;
     use std::process::{Command, ExitCode, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -247,20 +288,47 @@ mod runtime {
         Ok(ExitCode::from(code))
     }
 
-    fn run(args: &[OsString], named: bool) -> Result<ExitCode> {
+    fn run(args: &[OsString], named: bool, mode: Option<&str>) -> Result<ExitCode> {
         let strict = match args {
             [] => false,
             [flag] if flag == "--previous-commit-only" => true,
-            _ => return Err("verification selectors accept only [--previous-commit-only]".into()),
+            _ => return Err("Release selectors accept only [--previous-commit-only]".into()),
         };
-        observe(
-            &[if named { "named" } else { "compatible" }],
-            |input, output| select(input, output, strict, named),
-        )
+        let mut command = vec![if named { "named" } else { "compatible" }];
+        let inputs;
+        if let Some(mode) = mode {
+            inputs = packaged_inputs()?;
+            command.extend([
+                mode,
+                inputs
+                    .to_str()
+                    .ok_or("invalid installed publication path")?,
+            ]);
+        }
+        observe(&command, |input, output| {
+            select(input, output, strict, named)
+        })
     }
 
-    pub fn install(args: &[OsString]) -> ExitCode {
-        fn run(args: &[OsString]) -> Result<ExitCode> {
+    pub fn select_packaged(args: &[OsString]) -> ExitCode {
+        let Some((mode, rest)) = args.split_first() else {
+            eprintln!("usage: select-release-base MODE [--previous-commit-only]");
+            return ExitCode::from(2);
+        };
+        let mode = match mode.to_str() {
+            Some(mode @ ("production" | "verification")) => mode,
+            _ => {
+                eprintln!("usage: select-release-base MODE [--previous-commit-only]");
+                return ExitCode::from(2);
+            }
+        };
+        let named = std::env::var_os("LEAN_CACHE_RELEASE_SPARSE_ONLY").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        report_selection(run(rest, named, Some(mode)), mode)
+    }
+
+    fn install_base(args: &[OsString], mode: Option<&str>) -> ExitCode {
+        fn run(args: &[OsString], mode: Option<&str>) -> Result<ExitCode> {
             let [tag, producer, digest] = args else {
                 return Err(
                     "install-verification-base requires TAG PRODUCER MANIFEST_SHA256".into(),
@@ -284,26 +352,212 @@ mod runtime {
                     "install-base requires an exact Release tag and producer commit".into(),
                 );
             }
-            observe(&["install", tag], |input, output| {
+            let mut command = vec!["install", tag];
+            let inputs;
+            if let Some(mode) = mode {
+                inputs = packaged_inputs()?;
+                let path = inputs
+                    .to_str()
+                    .ok_or("invalid installed publication path")?;
+                command.extend([mode, path]);
+            }
+            observe(&command, |input, output| {
                 installation(input, output, producer, digest)
             })
         }
-        run(args).unwrap_or_else(|error| {
+        run(args, mode).unwrap_or_else(|error| {
             println!(
                 "LEAN_CACHE_INSTALL-BASE {}",
-                json!({"status":"failed","reason":format!("verification: {error}")})
+                json!({"status":"failed","reason":format!("{}{error}", if mode == Some("production") { "" } else { "verification: " })})
             );
             ExitCode::from(2)
         })
     }
 
+    fn packaged_inputs() -> Result<PathBuf> {
+        let exe = std::env::current_exe()?;
+        let bin = exe
+            .parent()
+            .ok_or("missing compiler publication binary directory")?;
+        Ok(bin.join("../lib/publication/tools/scripts/worktree"))
+    }
+
+    pub fn install(args: &[OsString]) -> ExitCode {
+        install_base(args, None)
+    }
+
+    pub fn install_sparse(args: &[OsString]) -> ExitCode {
+        match args.split_first() {
+            Some((mode, rest)) if mode == "production" => install_base(rest, Some("production")),
+            Some((mode, rest)) if mode == "verification" => {
+                install_base(rest, Some("verification"))
+            }
+            _ => {
+                eprintln!("usage: install-sparse-base MODE TAG PRODUCER MANIFEST_SHA256");
+                ExitCode::from(2)
+            }
+        }
+    }
+
+    pub fn check_marker(args: &[OsString]) -> ExitCode {
+        let [marker, configured, schema, head, target] = args else {
+            return ExitCode::from(2);
+        };
+        let path_matches = configured.is_empty() || marker == configured;
+        let schema_matches = schema == "lean-release-sparse-plan-v1";
+        let target_matches = head == target;
+        if super::accepts_marker(path_matches, schema_matches, target_matches) {
+            return ExitCode::SUCCESS;
+        }
+        if !path_matches {
+            println!("sparse Release plan does not belong to this workspace");
+        } else {
+            println!("sparse Release plan does not match the target checkout");
+        }
+        ExitCode::from(2)
+    }
+
+    fn sparse_command(mode: &str) -> Result<Command> {
+        let mut command = Command::new("python3");
+        command
+            .args(["-I", "-B", "-c", super::observer_script(), "prepare", mode])
+            .arg(packaged_inputs()?)
+            .arg(std::env::current_exe()?);
+        Ok(command)
+    }
+
+    pub fn prepare_sparse(args: &[OsString]) -> ExitCode {
+        let mode = match args {
+            [mode] if mode == "production" => "production",
+            [mode] if mode == "verification" => "verification",
+            _ => {
+                eprintln!("usage: prepare-sparse-base MODE");
+                return ExitCode::from(2);
+            }
+        };
+        let result = sparse_command(mode).and_then(|mut command| {
+            let status = command.status()?;
+            Ok(ExitCode::from(
+                status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8,
+            ))
+        });
+        result.unwrap_or_else(|error| {
+            eprintln!("prepare-sparse-base: {error}");
+            ExitCode::from(2)
+        })
+    }
+
+    pub fn prepare_release(args: &[OsString]) -> ExitCode {
+        fn run(args: &[OsString]) -> Result<ExitCode> {
+            use super::PrepareRoute;
+            use std::{env, fs, io};
+
+            let [driver] = args else {
+                return Err("usage: prepare-release-compiler DRIVER".into());
+            };
+            let driver = fs::canonicalize(driver)?;
+            let checkout = env::current_dir()?.canonicalize()?;
+            let mode = env::var("LEAN_CACHE_MODE").unwrap_or_default();
+            let mode = if mode.is_empty() { "production" } else { &mode };
+            let verification = mode == "verification";
+            let source = if verification {
+                let reference = env::var("GITHUB_REF")?;
+                let sha = env::var("GITHUB_SHA")?;
+                if reference.is_empty() || sha.is_empty() {
+                    return Err("verification requires GITHUB_REF and GITHUB_SHA".into());
+                }
+                Some((reference, sha))
+            } else {
+                None
+            };
+            let indexed = env::var_os("LEAN_CACHE_INDEXED").is_some_and(|v| v == "1");
+            let configured = env::var_os("LEAN_CACHE_SPARSE_PLAN").is_some_and(|v| !v.is_empty());
+            let marked = configured
+                || match fs::symlink_metadata(checkout.join(".lake/lean-release-sparse-plan.json"))
+                {
+                    Ok(_) => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error.into()),
+                };
+            let profile = driver.join("Meta/verified-release-compiler");
+            let mut command = match super::prepare_route(
+                marked,
+                verification,
+                indexed,
+                checkout == driver,
+                profile.join("mise.toml").is_file(),
+            ) {
+                PrepareRoute::Sparse => sparse_command(mode)?,
+                PrepareRoute::Verified => {
+                    let mut command = Command::new("mise");
+                    command
+                        .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                        .arg("-C")
+                        .arg(profile)
+                        .args([
+                            "exec",
+                            "http:trureturing-compiled-judge-runtime",
+                            "--",
+                            "/usr/bin/env",
+                            "-C",
+                        ])
+                        .arg(&checkout)
+                        .args(["trureturing-compiled-judge-runtime", "--host-root"])
+                        .arg(&checkout)
+                        .arg("prepare-verified-release");
+                    command
+                }
+                PrepareRoute::Publisher => {
+                    let mut command = Command::new("bash");
+                    command
+                        .arg(driver.join("tools/scripts/worktree/lean-cache-publish.sh"))
+                        .args([
+                            "publish",
+                            "--repository",
+                            ".",
+                            "--mode",
+                            mode,
+                            "--prepare-only",
+                        ]);
+                    if let Some((reference, sha)) = source {
+                        command
+                            .arg("--source-ref")
+                            .arg(reference)
+                            .arg("--source-commit")
+                            .arg(sha);
+                    }
+                    if indexed {
+                        command.arg("--indexed");
+                    }
+                    command
+                }
+            };
+            Err(command
+                .env("FULL_BUILD", "1")
+                .env("PYTHONUNBUFFERED", "1")
+                .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
+                .exec()
+                .into())
+        }
+        run(args).unwrap_or_else(|error| {
+            eprintln!("prepare-release-compiler: {error}");
+            ExitCode::from(2)
+        })
+    }
+
     pub fn main(args: &[OsString], named: bool) -> ExitCode {
-        match run(args, named) {
+        report_selection(run(args, named, None), "verification")
+    }
+
+    fn report_selection(result: Result<ExitCode>, mode: &str) -> ExitCode {
+        match result {
             Ok(code) => code,
             Err(e) => {
                 println!(
                     "LEAN_CACHE_SELECT-BASE {}",
-                    json!({"status": "failed", "reason": format!("verification: {e}")})
+                    json!({"status": "failed", "reason": format!("{mode}: {e}")})
                 );
                 ExitCode::from(2)
             }
@@ -314,6 +568,24 @@ mod runtime {
     mod tests {
         use super::{Result, select};
         use serde_json::{Value, json};
+
+        #[test]
+        fn marker_must_match_the_workspace_schema_and_checkout() {
+            for (configured, schema, target, code) in [
+                ("", "lean-release-sparse-plan-v1", "head", 0),
+                ("marker", "lean-release-sparse-plan-v1", "head", 0),
+                ("other", "lean-release-sparse-plan-v1", "head", 2),
+                ("marker", "lean-release-sparse-plan-v2", "head", 2),
+                ("marker", "lean-release-sparse-plan-v1", "other", 2),
+            ] {
+                let args = ["marker", configured, schema, "head", target].map(Into::into);
+                assert_eq!(
+                    super::check_marker(&args),
+                    std::process::ExitCode::from(code)
+                );
+            }
+            assert_eq!(super::check_marker(&[]), std::process::ExitCode::from(2));
+        }
 
         fn run(events: &[Value], strict: bool) -> Result<(u8, String, String)> {
             run_with_scope(events, strict, true)

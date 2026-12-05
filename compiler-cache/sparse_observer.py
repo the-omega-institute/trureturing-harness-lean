@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tarfile
 from types import SimpleNamespace
 
 protocol = sys.stdout
@@ -44,8 +45,8 @@ def install_guard(root, host):
         yield
 
 
-def named_volume_tags(host, partition, key, deadline):
-    prefix = host.prefix(partition, key, True, indexed="volumes")
+def named_volume_tags(host, partition, key, deadline, verification):
+    prefix = host.prefix(partition, key, verification, indexed="volumes")
     for item in host.release_tags(deadline):
         tag = item["tagName"]
         if item["isDraft"] is False and tag.startswith(prefix) and host.valid_publication_id(tag[len(prefix):]):
@@ -56,15 +57,16 @@ def install(root, host, args, tag, partition, key, deadline, request, workflow, 
     import lean_release_sparse as sparse
     from lean_artifact_inventory import lake_configuration
 
+    verification = args.mode == "verification"
     source = next((part for indexed in (True, False) if (part := host.snapshot_partition(
-        root, partition, tag, key, indexed=indexed, verification=True))), None)
+        root, partition, tag, key, indexed=indexed, verification=verification))), None)
     metadata = host.existing_release(tag, deadline) if source else None
     if metadata is None or metadata["draft"]:
         return host.rolling_result(args)
     with tempfile.TemporaryDirectory(prefix="lean-rolling-base-") as temporary:
         stage = Path(temporary)
         snapshot = host.snapshot_manifest(source, tag, stage, deadline, cache_key=key,
-                                          verification=True, metadata=metadata)
+                                          verification=verification, metadata=metadata)
         _, manifest, _ = snapshot
         producer = manifest["producer_commit_sha"]
         digest = host.archive_sha(stage / host.MANIFEST, deadline)
@@ -88,7 +90,7 @@ def install(root, host, args, tag, partition, key, deadline, request, workflow, 
         with host.cache_guard(root):
             if command == "sparse":
                 installed = sparse.install(host, root, stage, tag, manifest, digest, args.source_commit,
-                                           args.source_ref, True, deadline)
+                                           args.source_ref, verification, deadline)
                 send("sparse", installed=bool(installed))
                 command = receive()
                 if installed and command == "finish":
@@ -96,22 +98,28 @@ def install(root, host, args, tag, partition, key, deadline, request, workflow, 
             if command != "full":
                 raise ValueError("invalid selected snapshot restore operation")
             restored = host.restore_snapshot(root, source, tag, stage, deadline,
-                expected={"producer_commit_sha": producer}, verification_tag=True,
+                expected={"producer_commit_sha": producer}, verification_tag=verification,
                 cache_key=key, validated_snapshot=snapshot)
             if not restored:
                 raise ValueError("rolling base needs an empty private project build")
         return host.rolling_result(args, tag, producer, digest, indexed)
 
 
-def observe(root, host, operation):
+def observe(root, host, operation, mode):
     import lean_release_volume_remote as remote
     from lean_artifact_inventory import lake_configuration
 
     named = sys.argv[1] == "named"
     if operation == "select-base" and named != (os.environ.get("LEAN_CACHE_RELEASE_SPARSE_ONLY") == "1"):
         raise ValueError("verification selector does not match the requested sparse Release lookup")
-    args = SimpleNamespace(command=operation, mode="verification", source_ref=os.environ["GITHUB_REF"],
-                           source_commit=os.environ["GITHUB_SHA"], repository=root)
+    verification = mode == "verification"
+    if mode == "production":
+        ref = "refs/heads/dev"
+        commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=root, text=True).strip()
+    else:
+        ref, commit = os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"]
+    args = SimpleNamespace(command=operation, mode=mode, source_ref=ref,
+                           source_commit=commit, repository=root)
     with install_guard(root, host):
         deadline = host.operation_deadline()
 
@@ -124,14 +132,14 @@ def observe(root, host, operation):
         if operation == "install-base":
             return install(root, host, args, sys.argv[2], partition, key, deadline, request, workflow, events)
         if named:
-            scope = remote.namespace(partition, key, True, "ci-publisher", host,
+            scope = remote.namespace(partition, key, verification, "ci-publisher", host,
                                      test_id=os.environ.get("LEAN_CACHE_VOLUME_TEST_ID") or None,
                                      source_ref=args.source_ref)
-            candidates = named_volume_tags(host, partition, key, deadline)
+            candidates = named_volume_tags(host, partition, key, deadline, verification)
         else:
             scope = ""
             candidates = host.snapshot_candidates(root, partition, deadline, key, indexed=True,
-                                                  fallback=True, rolling_mode="verification")
+                                                  fallback=True, rolling_mode=mode)
         send("source", scope=scope, commit=args.source_commit)
         for candidate_partition, tag in candidates:
             metadata = host.existing_release(tag, deadline)
@@ -140,7 +148,7 @@ def observe(root, host, operation):
             with tempfile.TemporaryDirectory(prefix="lean-rolling-base-") as stage_name:
                 stage = Path(stage_name)
                 _, manifest, _ = host.snapshot_manifest(candidate_partition, tag, stage, deadline, cache_key=key,
-                                                        verification=True, metadata=metadata)
+                                                        verification=verification, metadata=metadata)
                 send("candidate", tag=tag, schema=manifest["schema"], scope=manifest.get("volume_scope", ""),
                      producer=manifest["producer_commit_sha"])
                 command = receive()
@@ -167,29 +175,89 @@ def observe(root, host, operation):
 
 def main():
     root = Path.cwd().resolve()
-    sys.path.insert(0, str(root / "tools/scripts/worktree"))
+    operation = "install-base" if sys.argv[1] == "install" else "select-base"
+    base_count = 3 if operation == "install-base" else 2
+    mode, scripts = (sys.argv[base_count:] or
+                     ["verification", root / "tools/scripts/worktree"])
+    scripts = Path(scripts)
+    sys.path.insert(0, str(scripts.resolve()))
     import lean_cache_release as host
 
-    operation = "install-base" if sys.argv[1] == "install" else "select-base"
-    host.CURRENT_OPERATION, host.CURRENT_MODE = operation, "verification"
+    host.CURRENT_OPERATION, host.CURRENT_MODE = operation, mode
     host.LOG = host.MaintenanceLog.from_environment() if host.MaintenanceLog else None
     if host.LOG is not None:
         host.LOG.emit("run_started", action=os.environ.get("TRURETURING_MAINTENANCE_SCRIPT"), operation=None)
         os.environ["TRURETURING_MAINTENANCE_RUN_ID"] = host.LOG.run_id
-        host.LOG.emit("operation_started", operation=operation, action=operation, mode="verification")
+        host.LOG.emit("operation_started", operation=operation, action=operation, mode=mode)
     with contextlib.redirect_stdout(io.StringIO()) as receipt:
         try:
-            code = observe(root, host, operation)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            host.receipt(operation, "failed", _error=error, reason="verification: " + str(error))
+            code = observe(root, host, operation, mode)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as error:
+            host.receipt(operation, "failed", _error=error,
+                         reason=("verification: " if mode == "verification" else "") + str(error))
             code = 2
     if host.LOG is not None:
         fields = host.LOG_LAST
-        host.LOG.finish(code, operation=operation, action=operation, mode="verification",
+        host.LOG.finish(code, operation=operation, action=operation, mode=mode,
                         status=fields.get("status"), outcome=fields.get("outcome"), stage=fields.get("phase"),
                         error_type=fields.get("error_type"), reason_code=fields.get("reason_code"))
     send("result", code=code, receipt=receipt.getvalue())
 
 
+def prepare():
+    mode, scripts, executable = sys.argv[2:]
+    root = Path.cwd().resolve()
+    sys.path.insert(0, str(Path(scripts).resolve()))
+    import lean_cache_release as host
+
+    import lean_release_sparse as sparse
+
+    def check_plan(workspace):
+        marker = sparse.plan_path(workspace)
+        configured = os.environ.get("LEAN_CACHE_SPARSE_PLAN")
+        if configured and Path(configured) != marker:
+            validate(marker, Path(configured), "", "", "")
+        if marker.is_symlink():
+            raise ValueError("sparse Release plan must be a regular file")
+        if not marker.exists() and not configured:
+            return None
+        plan = json.loads(marker.read_bytes())
+        schema = plan.get("schema")
+        target = plan.get("target_commit")
+        head = sparse.compiler.checkout(workspace) if schema == sparse.SCHEMA else ""
+        validate(marker, "", schema, head, target)
+        print("LEAN_CACHE_COMPILER_PLAN " + json.dumps({
+            "target": head, "base": plan.get("base_commit"),
+            "manifest_sha256": plan.get("base_manifest_sha256"),
+        }, sort_keys=True), flush=True)
+        return plan
+
+    def validate(marker, configured, schema, head, target):
+        result = subprocess.run(
+            [executable, "check-sparse-marker", marker, configured,
+             schema if isinstance(schema, str) else "",
+             head, target if isinstance(target, str) else ""],
+            stdout=subprocess.PIPE, text=True, check=False,
+        )
+        if result.returncode:
+            raise ValueError(result.stdout.rstrip("\n") or "sparse Release marker validation failed")
+
+    sparse.read_plan = check_plan
+
+    # Keep the selected source's historical full build launcher for a coherent
+    # retry. The marker, Git checks, range reads and rollback use the package.
+    host.__file__ = str(root / "tools/scripts/worktree/lean_cache_release.py")
+    sys.argv = ["prepare-sparse-base", "publish", "--repository", str(root),
+                "--mode", mode, "--prepare-only"]
+    if mode == "verification":
+        sys.argv.extend(["--source-ref", os.environ["GITHUB_REF"],
+                         "--source-commit", os.environ["GITHUB_SHA"]])
+    if os.environ.get("LEAN_CACHE_INDEXED") == "1":
+        sys.argv.append("--indexed")
+    return host.main()
+
+
+if sys.argv[1] == "prepare":
+    raise SystemExit(prepare())
 with contextlib.redirect_stdout(sys.stderr):
     main()

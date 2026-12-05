@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support]
   push:
     branches: [dev]
 permissions:
@@ -30,7 +30,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
       - if: matrix.runner != 'ubuntu-24.04-arm'
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
         with:
@@ -112,10 +116,13 @@ jobs:
       - name: Package the installed fetch command and admission inputs
         env:
           PLANNER_ASSET: ${{ matrix.asset }}
+          PACKAGE_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           platform=${PLANNER_ASSET#chrono-cache-}
           package="$RUNNER_TEMP/trureturing-compiler-cache"
+          [[ "$PACKAGE_SOURCE" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$PACKAGE_SOURCE" ]]
           mkdir -p "$package/bin"
+          printf '%s\n' "$PACKAGE_SOURCE" > "$package/SOURCE_COMMIT"
           inputs="$GITHUB_WORKSPACE/compiler-cache/publication-inputs.sha256"
           (cd publication-observations && shasum -a 256 --check "$inputs")
           while read -r digest path; do
@@ -152,10 +159,23 @@ jobs:
           "$RUNNER_TEMP/checkpoint-elan/elan-init" -y --default-toolchain none --no-modify-path
           export PATH="$ELAN_HOME/bin:$PATH"
           elan toolchain install leanprover/lean4:v4.35.0
-          python3 -B compiler-cache/tests/checkpoint.py "$RUNNER_TEMP/trureturing-compiler-cache/bin/trureturing-compiler-publication"
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.12'
+          COMPILER_CACHE_PACKAGE="$RUNNER_TEMP/trureturing-compiler-cache" \
+            cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
+              --ignored --exact installed::checkpoint --nocapture
+          echo "ELAN_HOME=$ELAN_HOME" >> "$GITHUB_ENV"
+          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: Produce and consume a sparse plan from the packaged compiler
+        env:
+          PLANNER_ASSET: ${{ matrix.asset }}
+          PACKAGE_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          platform=${PLANNER_ASSET#chrono-cache-}
+          install_root="$RUNNER_TEMP/sparse-install"
+          mkdir -p "$install_root"
+          tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
+          COMPILER_CACHE_PACKAGE="$install_root/trureturing-compiler-cache" COMPILER_CACHE_SOURCE="$PACKAGE_SOURCE" \
+            cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
+              --ignored --exact installed::sparse --nocapture
       - name: Replay the installed Release catalog opener against the pinned host
         env:
           PLANNER_ASSET: ${{ matrix.asset }}
@@ -164,8 +184,9 @@ jobs:
           install_root="$RUNNER_TEMP/catalog-install"
           mkdir -p "$install_root"
           tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
-          python3 -B compiler-cache/tests/catalog/replay.py \
-            "$install_root/trureturing-compiler-cache/bin/trureturing-compiler-publication"
+          COMPILER_CACHE_PACKAGE="$install_root/trureturing-compiler-cache" \
+            cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
+              --ignored --exact installed::catalog --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-compiler-cache-${{ matrix.runner }}

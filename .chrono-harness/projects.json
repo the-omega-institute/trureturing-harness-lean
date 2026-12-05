@@ -165,6 +165,28 @@
             "version": "0.2026.04.24.f8e1704",
             "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
           }
+        },
+        "prove-reference-seed": {
+          "operation": "verify.compiler-cache-reference-seed",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-reference-seed.rlib,dep-info={operation_state}/verify.compiler-cache-reference-seed.rlib.d",
+            "compiler-cache/src/bin/trureturing-reference-seed.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-reference-seed.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
         }
       }
     }

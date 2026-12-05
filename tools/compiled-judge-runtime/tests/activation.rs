@@ -44,6 +44,7 @@ mod controls {
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
+    const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
@@ -107,11 +108,12 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES.lines().chain(FROZEN_INPUTS.lines()).chain([
-                CACHE_INPUTS,
-                CACHE_NATIVE,
-                "tools/scripts/maintenance_log.py",
-            ]) {
+            for name in FILES
+                .lines()
+                .chain(FROZEN_INPUTS.lines())
+                .chain(ARCHIVE_INPUTS.lines())
+                .chain([CACHE_INPUTS, CACHE_NATIVE])
+            {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -722,7 +724,7 @@ with tarfile.open(first) as archive:
             (
                 "ensure-cache",
                 ensure,
-                "[[ $# == 0 && -f tools/scripts/maintenance_log.py ]] || exit 25",
+                "[[ $# == 0 && -f tools/scripts/maintenance_log.py && -f tools/scripts/worktree/lean-cache-publish.sh && -f tools/scripts/worktree/lean_module_cache.py ]] || exit 25",
             ),
             (
                 "fetch-mathlib",

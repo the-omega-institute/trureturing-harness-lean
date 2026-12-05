@@ -17,6 +17,9 @@ SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 BUILD_REVISION = "beac0d256a8e748a1ec0ea8e37c4840190463162"
 PREPARE_REVISION = "50ebb299a24d9f9b46ba2c280def6783ae619cb4"
+REPORT_REVISION = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4"
+REPORT_FACETS = Path("tools/scripts/worktree/lean_generation_facets.py")
+REPORT_READERS = Path("pr-report-readers")
 PREPARE_ROOT = Path("tools/lean-inspector")
 PREPARE_DRIVERS = {"build_inputs.py": "cache_prepare_inputs.py", "native.py": "cache_prepare_native.py"}
 LAUNCHER = Path("tools/scripts/worktree/lean-cache-run.sh")
@@ -181,12 +184,20 @@ def main():
                     revision=PREPARE_REVISION)
             for source, name in PREPARE_DRIVERS.items():
                 (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
+            report_source = stage / "report"
+            extract(args.tools_git.resolve(), report_source, [REPORT_FACETS], revision=REPORT_REVISION)
+            readers = payload / REPORT_READERS
+            readers.mkdir()
+            (report_source / REPORT_FACETS).rename(readers / REPORT_FACETS.name)
+            shutil.copyfile(Path(__file__).with_name("restore_pr_reports.py"), readers / "restore_pr_reports.py")
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
             provenance["build_launcher"] = {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
                                             "installed_path": str(BUILD_LAUNCHER)}
             provenance["cache_regeneration"] = {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),
                                                 "drivers": PREPARE_DRIVERS}
+            provenance["pr_report_reader"] = {"revision": REPORT_REVISION, "source_path": str(REPORT_FACETS),
+                                              "installed_path": str(REPORT_READERS / REPORT_FACETS.name)}
             shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")

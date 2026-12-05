@@ -50,6 +50,8 @@ mod native {
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
+    const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
+    const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
@@ -469,18 +471,31 @@ mod native {
         Ok(snapshot)
     }
 
-    fn report_restore_command(root: &Path, selection: &Path) -> Command {
+    fn report_restore_command(
+        root: &Path,
+        selection: &Path,
+        package: Option<&Path>,
+    ) -> Result<Command> {
         let mut restore = command("python3");
+        let script = match package {
+            Some(package) => {
+                let reader = package.join(PR_RESTORE);
+                let dll = package.join("managed/StrataLint.Lean.dll");
+                require_file(&reader)?;
+                require_file(&package.join(PR_FACETS))?;
+                require_file(&dll)?;
+                restore.arg("-I").env("STRATALINT_LEAN_PRODUCER_DLL", dll);
+                reader
+            }
+            None => root.join(".github/scripts/restore_report_progress.py"),
+        };
         restore
             .current_dir(root)
-            .args([
-                "-B",
-                ".github/scripts/restore_report_progress.py",
-                "--actions-only",
-                "--report-selection",
-            ])
+            .arg("-B")
+            .arg(script)
+            .args(["--actions-only", "--report-selection"])
             .arg(selection);
-        restore
+        Ok(restore)
     }
 
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
@@ -490,7 +505,7 @@ mod native {
             if kind(&root.join("Meta/tools-release.json"))?.is_some() {
                 require_file(&root.join("Meta/tools-release.json"))?;
                 return Ok(exit_status(
-                    report_restore_command(&root, snapshot.path()).status()?,
+                    report_restore_command(&root, snapshot.path(), None)?.status()?,
                 ));
             }
             Some(snapshot)
@@ -529,7 +544,10 @@ mod native {
         let (mut driver, name) = match entry {
             Entry::RestorePrReports => {
                 let selection = selection.as_ref().ok_or("missing PR report selection")?;
-                (report_restore_command(&root, selection.path()), "python3")
+                (
+                    report_restore_command(&root, selection.path(), Some(package))?,
+                    "python3",
+                )
             }
             Entry::Judge => {
                 directories(package, Path::new("managed"), false)?;

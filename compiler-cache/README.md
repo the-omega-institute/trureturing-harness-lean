@@ -43,3 +43,22 @@ For verification jobs, `trureturing-compiler-publication install-verification-ba
 For a prebuilt protected verification source, `trureturing-compiler-publication publish-verified-indexed REPOSITORY SOURCE_REF SOURCE_SHA` writes a v5 indexed snapshot or v6 physical volumes. The consuming checkout supplies its pinned Lake packer, authenticated GitHub transport, locks, scoped restore and full restore. The Rust writer admits the draft locator, checks the scoped byte count and file comparisons and requires successful full installation before promotion. It accepts predecessor retirement for a read-back physical publication, then the host verifies the predecessor's namespace and ownership. Build-and-publish and unindexed operations retain their existing entry.
 
 `trureturing-compiler-cache legacy-seed-key INDEX` reads a complete historical Actions shard index and prints its snapshot key. It validates the owner, group hashes, module membership, and required artifact inventory. The action uses the key to match a cache entry before checking its publisher and fetching payloads. The original v1 and runtime-bound v2 addresses use Python’s canonical JSON encoding. A rejected index exits 1.
+
+The protected plan and writer retry use
+`trureturing-compiler-publication check-staged-compiler --repository ROOT --plan PLAN`.
+The plan is the caller's saved module plan. ROOT is the compiler checkout and the
+component is installed from the release workflow's pin. The reader prefers the
+uploaded candidate index and falls back to the uploaded final index. It writes
+the selected index's authenticated `candidate_sha256` to `GITHUB_OUTPUT` before
+checking whether the index and its groups match the saved inputs. A missing
+index or absent shard writes `staged_complete=false`. A matching index with
+all shards confirmed writes `staged_complete=true`. Conflicting metadata or
+inputs exit 1. The command only issues Release reads.
+
+The production Verus root is `src/bin/trureturing-compiler-publication.rs`.
+The staged predicates characterize index precedence, plan header rejection order,
+group checks, the coherent import flag, and physical shard confirmation.
+The trusted observations are the duplicate-rejecting JSON reader, projected
+plan and index fields, canonical encoding and SHA-256, GitHub Release metadata
+and authenticated index bytes. The packaged CLI fixture uses the same observer
+with a controlled HTTP boundary and checks output bytes, exit codes and GETs.

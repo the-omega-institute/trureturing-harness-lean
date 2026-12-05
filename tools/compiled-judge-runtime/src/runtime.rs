@@ -10,6 +10,11 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub use native::main;
 
+#[cfg(verus_keep_ghost)]
+mod native {
+    mod module_shard;
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;

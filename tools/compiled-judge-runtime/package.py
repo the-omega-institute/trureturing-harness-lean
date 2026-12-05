@@ -26,7 +26,7 @@ FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
 ARCHIVE_INPUTS = Path(__file__).with_name("archive-inputs.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 39
-SOURCE_COUNT = 181
+SOURCE_COUNT = 182
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
 MANAGED_INPUTS = (
     ".editorconfig",

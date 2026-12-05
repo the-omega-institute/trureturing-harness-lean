@@ -876,6 +876,11 @@ raise SystemExit(43)
         };
         let args = ["Reg.Example", "argument with space"];
         Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        let dependency_main = "tools/lean-inspector/DependencyReadoutMain.lean";
+        assert_eq!(
+            fs::read(f.host.join(dependency_main)).unwrap(),
+            fs::read(f.package.join(dependency_main)).unwrap()
+        );
         let combined = f.host.join("Meta/lean-build-workspace");
         fs::rename(&profile, &combined).unwrap();
         Fixture::assert_run(

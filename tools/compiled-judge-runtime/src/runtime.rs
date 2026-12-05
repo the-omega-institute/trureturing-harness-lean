@@ -76,7 +76,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [register-workspace | frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [register-workspace | register-compiler | frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -280,6 +280,7 @@ mod native {
             } else {
                 "".lines()
             })
+            .chain(matches!(entry, Entry::RegisterCompiler).then_some(CACHE_LAUNCHER))
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
             .chain(archive_inputs.lines())
@@ -824,7 +825,12 @@ mod native {
                 )
             }
             Entry::Build => {
-                let profile = root.join("Meta/lake-build-plan");
+                let dedicated = root.join("Meta/lake-build-plan");
+                let profile = if kind(&dedicated.join("mise.toml"))?.is_some() {
+                    dedicated
+                } else {
+                    root.join("Meta/lean-build-workspace")
+                };
                 let tool = "http:trureturing-lake-build-plan";
                 install_tool(&profile, "mise.toml", tool)?;
                 let planner = which(&profile, "mise.toml", tool, PLANNER)?;
@@ -884,7 +890,9 @@ mod native {
                 frozen.current_dir(&root);
                 (frozen, FROZEN)
             }
-            Entry::RegisterWorkspace => unreachable!("registration has no runtime driver"),
+            Entry::RegisterWorkspace | Entry::RegisterCompiler => {
+                unreachable!("registration has no runtime driver")
+            }
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
@@ -932,6 +940,7 @@ mod native {
             {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("register-workspace") => Entry::RegisterWorkspace,
+                    Some("register-compiler") => Entry::RegisterCompiler,
                     Some("build") => Entry::Build,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,

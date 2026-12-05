@@ -245,7 +245,14 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let tool = args.last().unwrap();
         let config = match tool.as_str() {
             "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
-            "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
+            "http:trureturing-lake-build-plan" => {
+                let dedicated = host.join("Meta/lake-build-plan");
+                if dedicated.join("mise.toml").is_file() {
+                    dedicated
+                } else {
+                    host.join("Meta/lean-build-workspace")
+                }
+            }
             _ => host.join("custom mise/config"),
         };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
@@ -1050,6 +1057,8 @@ exit 72
                 "candidate producer DLL is absent",
             );
         }
+        fs::rename(profile, f.host.join("Meta/lean-build-workspace")).unwrap();
+        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
         assert_eq!(fs::metadata(&launcher).unwrap().ino(), original);
         assert_eq!(fs::metadata(f.host.join(PROBE)).unwrap().ino(), probe);
         fs::write(&launcher, "different contents").unwrap();
@@ -1198,6 +1207,19 @@ exit 72
         ] {
             assert!(!f.host.join(path).exists(), "unrelated input {path}");
         }
+        let compiler = || f.runtime().arg("register-compiler").output().unwrap();
+        fs::write(&pin, "historical").unwrap();
+        Fixture::assert_run(compiler(), 1, "use the aggregate host route");
+        fs::remove_file(&pin).unwrap();
+        assert!(!f.host.join(PROBE).exists());
+        Fixture::assert_run(compiler(), 0, "");
+        assert_eq!(
+            fs::read(f.host.join(PROBE)).unwrap(),
+            fs::read(f.package.join(PROBE)).unwrap()
+        );
+        assert!(!f.host.join(BUILD).exists());
+        assert!(!archive_stamp.exists());
+        Fixture::assert_run(run(), 0, "");
         let override_path = f.host.join(SPACES[0]).join(".lake/package-overrides.json");
         fs::write(&override_path, "different override").unwrap();
         Fixture::assert_run(run(), 1, "runtime file collision");

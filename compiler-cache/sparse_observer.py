@@ -45,8 +45,8 @@ def install_guard(root, host):
         yield
 
 
-def named_volume_tags(host, partition, key, deadline):
-    prefix = host.prefix(partition, key, True, indexed="volumes")
+def named_volume_tags(host, partition, key, deadline, verification):
+    prefix = host.prefix(partition, key, verification, indexed="volumes")
     for item in host.release_tags(deadline):
         tag = item["tagName"]
         if item["isDraft"] is False and tag.startswith(prefix) and host.valid_publication_id(tag[len(prefix):]):
@@ -105,14 +105,14 @@ def install(root, host, args, tag, partition, key, deadline, request, workflow, 
         return host.rolling_result(args, tag, producer, digest, indexed)
 
 
-def observe(root, host, operation):
+def observe(root, host, operation, mode):
     import lean_release_volume_remote as remote
     from lean_artifact_inventory import lake_configuration
 
     named = sys.argv[1] == "named"
     if operation == "select-base" and named != (os.environ.get("LEAN_CACHE_RELEASE_SPARSE_ONLY") == "1"):
         raise ValueError("verification selector does not match the requested sparse Release lookup")
-    mode = sys.argv[3] if operation == "install-base" and len(sys.argv) == 5 else "verification"
+    verification = mode == "verification"
     if mode == "production":
         ref = "refs/heads/dev"
         commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=root, text=True).strip()
@@ -132,14 +132,14 @@ def observe(root, host, operation):
         if operation == "install-base":
             return install(root, host, args, sys.argv[2], partition, key, deadline, request, workflow, events)
         if named:
-            scope = remote.namespace(partition, key, True, "ci-publisher", host,
+            scope = remote.namespace(partition, key, verification, "ci-publisher", host,
                                      test_id=os.environ.get("LEAN_CACHE_VOLUME_TEST_ID") or None,
                                      source_ref=args.source_ref)
-            candidates = named_volume_tags(host, partition, key, deadline)
+            candidates = named_volume_tags(host, partition, key, deadline, verification)
         else:
             scope = ""
             candidates = host.snapshot_candidates(root, partition, deadline, key, indexed=True,
-                                                  fallback=True, rolling_mode="verification")
+                                                  fallback=True, rolling_mode=mode)
         send("source", scope=scope, commit=args.source_commit)
         for candidate_partition, tag in candidates:
             metadata = host.existing_release(tag, deadline)
@@ -148,7 +148,7 @@ def observe(root, host, operation):
             with tempfile.TemporaryDirectory(prefix="lean-rolling-base-") as stage_name:
                 stage = Path(stage_name)
                 _, manifest, _ = host.snapshot_manifest(candidate_partition, tag, stage, deadline, cache_key=key,
-                                                        verification=True, metadata=metadata)
+                                                        verification=verification, metadata=metadata)
                 send("candidate", tag=tag, schema=manifest["schema"], scope=manifest.get("volume_scope", ""),
                      producer=manifest["producer_commit_sha"])
                 command = receive()
@@ -175,13 +175,14 @@ def observe(root, host, operation):
 
 def main():
     root = Path.cwd().resolve()
-    packaged = (sys.argv[1] == "install" and len(sys.argv) == 5)
-    scripts = Path(sys.argv[4]) if packaged else root / "tools/scripts/worktree"
+    operation = "install-base" if sys.argv[1] == "install" else "select-base"
+    base_count = 3 if operation == "install-base" else 2
+    mode, scripts = (sys.argv[base_count:] or
+                     ["verification", root / "tools/scripts/worktree"])
+    scripts = Path(scripts)
     sys.path.insert(0, str(scripts.resolve()))
     import lean_cache_release as host
 
-    operation = "install-base" if sys.argv[1] == "install" else "select-base"
-    mode = sys.argv[3] if packaged else "verification"
     host.CURRENT_OPERATION, host.CURRENT_MODE = operation, mode
     host.LOG = host.MaintenanceLog.from_environment() if host.MaintenanceLog else None
     if host.LOG is not None:
@@ -190,7 +191,7 @@ def main():
         host.LOG.emit("operation_started", operation=operation, action=operation, mode=mode)
     with contextlib.redirect_stdout(io.StringIO()) as receipt:
         try:
-            code = observe(root, host, operation)
+            code = observe(root, host, operation, mode)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as error:
             host.receipt(operation, "failed", _error=error,
                          reason=("verification: " if mode == "verification" else "") + str(error))

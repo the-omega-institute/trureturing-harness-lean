@@ -127,3 +127,10 @@ Verus checks the sparse route and its admission condition against the
 observations supplied by the native command. Git resolves the selected source,
 GitHub supplies the consumer pin, and the selected source's installer
 authenticates and prepares the archive.
+
+The standalone runtime calls `trureturing-compiler-publication select-release-base
+MODE [--previous-commit-only]` with the selected host as its working directory.
+Production and verification use the same selection predicates. The package
+supplies the Release observations and obtains the selected source through the
+existing protected publisher contract. `LEAN_CACHE_RELEASE_SPARSE_ONLY=1` limits
+the lookup to native physical volumes in the requested namespace.

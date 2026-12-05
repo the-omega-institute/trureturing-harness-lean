@@ -729,6 +729,9 @@ fn main() -> ExitCode {
     {
         return write_snapshot::runtime::run(&args[1..], true);
     }
+    if args.first().is_some_and(|arg| arg == "select-release-base") {
+        return sparse_base::select_packaged(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "select-sparse-verification")

@@ -42,7 +42,9 @@ fn prepare_route(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{check_marker, install, install_sparse, main, prepare_release, prepare_sparse};
+pub use runtime::{
+    check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -286,16 +288,43 @@ mod runtime {
         Ok(ExitCode::from(code))
     }
 
-    fn run(args: &[OsString], named: bool) -> Result<ExitCode> {
+    fn run(args: &[OsString], named: bool, mode: Option<&str>) -> Result<ExitCode> {
         let strict = match args {
             [] => false,
             [flag] if flag == "--previous-commit-only" => true,
-            _ => return Err("verification selectors accept only [--previous-commit-only]".into()),
+            _ => return Err("Release selectors accept only [--previous-commit-only]".into()),
         };
-        observe(
-            &[if named { "named" } else { "compatible" }],
-            |input, output| select(input, output, strict, named),
-        )
+        let mut command = vec![if named { "named" } else { "compatible" }];
+        let inputs;
+        if let Some(mode) = mode {
+            inputs = packaged_inputs()?;
+            command.extend([
+                mode,
+                inputs
+                    .to_str()
+                    .ok_or("invalid installed publication path")?,
+            ]);
+        }
+        observe(&command, |input, output| {
+            select(input, output, strict, named)
+        })
+    }
+
+    pub fn select_packaged(args: &[OsString]) -> ExitCode {
+        let Some((mode, rest)) = args.split_first() else {
+            eprintln!("usage: select-release-base MODE [--previous-commit-only]");
+            return ExitCode::from(2);
+        };
+        let mode = match mode.to_str() {
+            Some(mode @ ("production" | "verification")) => mode,
+            _ => {
+                eprintln!("usage: select-release-base MODE [--previous-commit-only]");
+                return ExitCode::from(2);
+            }
+        };
+        let named = std::env::var_os("LEAN_CACHE_RELEASE_SPARSE_ONLY").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        report_selection(run(rest, named, Some(mode)), mode)
     }
 
     fn install_base(args: &[OsString], mode: Option<&str>) -> ExitCode {
@@ -519,12 +548,16 @@ mod runtime {
     }
 
     pub fn main(args: &[OsString], named: bool) -> ExitCode {
-        match run(args, named) {
+        report_selection(run(args, named, None), "verification")
+    }
+
+    fn report_selection(result: Result<ExitCode>, mode: &str) -> ExitCode {
+        match result {
             Ok(code) => code,
             Err(e) => {
                 println!(
                     "LEAN_CACHE_SELECT-BASE {}",
-                    json!({"status": "failed", "reason": format!("verification: {e}")})
+                    json!({"status": "failed", "reason": format!("{mode}: {e}")})
                 );
                 ExitCode::from(2)
             }

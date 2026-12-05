@@ -27,6 +27,10 @@ def main(args):
         destination = Path(args[args.index("--dir") + 1])
         name = args[args.index("--pattern") + 1]
         shutil.copyfile(store / args[2] / name, destination / name)
+    elif args[:2] == ["api", "graphql"]:
+        assert args[-2:] == ["--jq", ".data.repository.releases"]
+        print(json.dumps({"nodes": [{"tagName": entry.name, "isDraft": False} for entry in sorted(store.iterdir())],
+                          "pageInfo": {"hasNextPage": False, "endCursor": None}}))
     elif args[0] == "api" and "/releases/tags/" in args[1]:
         tag = args[1].rsplit("/", 1)[1]
         matches = [

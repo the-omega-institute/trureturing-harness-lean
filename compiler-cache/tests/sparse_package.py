@@ -99,15 +99,16 @@ def paths(*patterns):
     return {"include": [{"pattern": pattern, "optional": False} for pattern in patterns], "exclude": []}
 
 
-def create_volume(root, store, base):
+def create_volume(root, store, base, *, verification=True):
     release = importlib.import_module("lean_cache_release")
     volumes = importlib.import_module("lean_release_volumes")
     remote = importlib.import_module("lean_release_volume_remote")
     partition = release.partition_path(root)
     key = release.release_key(root)
-    tag = release.prefix(partition, key, True, indexed="volumes") + "ci-1-1"
-    scope = remote.namespace(partition, key, True, "ci-1-1", release,
-                             source_ref=REF, test_id="packaged-fixture")
+    tag = release.prefix(partition, key, verification, indexed="volumes") + "ci-1-1"
+    identity = {"source_ref": REF, "volume_test_id": "packaged-fixture"} if verification else {}
+    scope = remote.namespace(partition, key, verification, "ci-1-1", release,
+                             source_ref=identity.get("source_ref"), test_id=identity.get("volume_test_id"))
     snapshot = store / tag
     snapshot.mkdir(parents=True)
 
@@ -124,15 +125,19 @@ def create_volume(root, store, base):
         **contents, "schema": remote.SCHEMA, "partition": partition, "cache_key": key,
         "producer_commit_sha": base, "publication_id": "ci-1-1",
         "workflow_run_id": "1", "workflow_run_attempt": "1",
-        "source_ref": REF, "volume_test_id": "packaged-fixture", "volume_scope": scope,
+        **identity, "volume_scope": scope,
         "index": {"name": index.name, "bytes": index.stat().st_size, "sha256": digest(index)},
     }))
     return tag, digest(manifest), contents["archive_bytes"]
 
 
-def fixture_api(root, store, base, head):
+def fixture_api(root, store, base, head, *, verification=True):
     repo = "the-omega-institute/trureturing"
-    branch = REF.removeprefix("refs/heads/")
+    ref = REF if verification else "refs/heads/dev"
+    workflow = WORKFLOW if verification else ".github/workflows/lean-cache-publish.yml"
+    event = "workflow_dispatch" if verification else "push"
+    branch = ref.removeprefix("refs/heads/")
+    root.mkdir(parents=True, exist_ok=True)
     api = {
         f"repos/{repo}/branches/{branch}": {"name": branch, "protected": True, "commit": {"sha": head}},
         f"repos/{repo}/compare/{base}...{head}": {"status": "ahead", "merge_base_commit": {"sha": base}},
@@ -140,8 +145,8 @@ def fixture_api(root, store, base, head):
     }
     for number, sha in ((1, base), (2, head)):
         api[f"repos/{repo}/actions/runs/{number}/attempts/1"] = {
-            "id": number, "run_attempt": 1, "path": WORKFLOW, "repository": {"full_name": repo},
-            "event": "workflow_dispatch", "head_sha": sha, "head_branch": branch,
+            "id": number, "run_attempt": 1, "path": workflow, "repository": {"full_name": repo},
+            "event": event, "head_sha": sha, "head_branch": branch,
         }
     replies = root / "api.json"
     replies.write_text(json.dumps(api), encoding="utf-8")
@@ -153,13 +158,32 @@ def fixture_api(root, store, base, head):
         **os.environ, "PATH": str(fake_gh.parent) + os.pathsep + os.environ["PATH"],
         "SPARSE_FIXTURE_RELEASES": str(store), "SPARSE_FIXTURE_API": str(replies),
         "GITHUB_ACTIONS": "true", "GITHUB_REF_PROTECTED": "true", "GITHUB_REPOSITORY": repo,
-        "GITHUB_REF": REF, "GITHUB_SHA": head, "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_WORKFLOW_REF": f"{repo}/{WORKFLOW}@{REF}", "GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_REF": ref, "GITHUB_SHA": head, "GITHUB_EVENT_NAME": event,
+        "GITHUB_WORKFLOW_REF": f"{repo}/{workflow}@{ref}", "GITHUB_RUN_ID": "2", "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_OUTPUT": str(root / "outputs"), "GITHUB_ENV": str(root / "environment"),
-        "LEAN_CACHE_SPARSE_PLAN": "", "LEAN_CACHE_VOLUME_TEST_ID": "packaged-fixture",
+        "LEAN_CACHE_SPARSE_PLAN": "", "LEAN_CACHE_VOLUME_TEST_ID": "packaged-fixture" if verification else "",
         "LEAN_CACHE_RELEASE_SPARSE": "1", "LEAN_CACHE_RELEASE_VOLUMES": "1",
         "LEAN_CACHE_INDEXED": "1", "FULL_BUILD": "1", "STRATALINT_CACHE_REPO": repo,
     }
+
+
+def select_releases(executable, root, env, mode, base, tag, manifest, *, strict=True):
+    # No publication helper exists in the selected checkout.
+    assert not (root / "tools/scripts/worktree/lean_cache_release.py").exists()
+    args = (executable, "select-release-base", mode)
+    for named in ("0", "1"):
+        selection = env | {"LEAN_CACHE_RELEASE_SPARSE_ONLY": named}
+        flags = ("--previous-commit-only",) if strict else ()
+        output = run(root, *args, *flags, env=selection)
+        receipt, = [line.removeprefix("LEAN_CACHE_SELECT-BASE ") for line in output.splitlines()
+                    if line.startswith("LEAN_CACHE_SELECT-BASE ")]
+        row = json.loads(receipt)
+        assert (row["status"], row["tag"], row["producer"], row["manifest_sha256"]) == ("hit", tag, base, manifest)
+        if not strict:
+            run(root, *args, "--previous-commit-only", env=selection, contains='"status":"miss"')
+    bad = env | {"GITHUB_REF_PROTECTED": "false"}
+    run(root, *args, env=bad, code=2, contains="matching protected Release publisher")
+    run(root, *args, "--unknown", env=env, code=2, contains="previous-commit-only")
 
 
 def replay(directory, executable, publication):
@@ -168,11 +192,19 @@ def replay(directory, executable, publication):
     old_b = digest(source / ".lake/build/lib/lean/D5/B.olean")
     store = directory / "releases"
     tag, manifest, full_bytes = create_volume(source, store, base)
+    production = create_volume(source, store, base, verification=False)
+    for verification, identity in ((True, (tag, manifest)), (False, production[:2])):
+        mode = "verification" if verification else "production"
+        env = fixture_api(directory / ("current-" + mode), store, base, base, verification=verification)
+        select_releases(executable, source, env, mode, base, *identity, strict=False)
     write(source, "D5/B.lean", "import D5.A\ndef valB : Nat := valA + 2\n")
     head = commit(source, "Change one module")
     root = directory / "consumer with spaces"
     run(directory, "git", "clone", "-q", str(source), str(root))
     env = fixture_api(directory, store, base, head) | {"GITHUB_WORKSPACE": str(root)}
+    select_releases(executable, root, env, "verification", base, tag, manifest)
+    prod_env = fixture_api(directory / "production", store, base, head, verification=False)
+    select_releases(executable, root, prod_env, "production", base, production[0], production[1])
     marker = root / MARKER
     install = (executable, "install-release-base", "verification", tag, base)
     prepare = (executable, "prepare-release-compiler", root)
@@ -280,6 +312,7 @@ def main(package, source):
         prepare_routes(root, executable)
         result = replay(root, executable, publication)
         result["prepare_routes"] = ["sparse", "verified", "publisher"]
+        result["selected_modes"] = ["verification", "production"]
     print("SPARSE_PACKAGE " + json.dumps({"source": source, **result}, sort_keys=True))
 
 

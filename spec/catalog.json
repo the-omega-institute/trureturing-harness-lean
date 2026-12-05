@@ -37,6 +37,7 @@
       "behavior": "With a genuinely absent aggregate lock and both components pinned, the host can activate the exact compiled judge tools in the live checkout and run the #112 driver against the original managed cache reader.",
       "acceptance": [
         "Public make lean-cache-ensure and the compile layer can use the released launcher and native reader, including the maintenance observer and guarded Mathlib cache fallback.",
+        "Compiler-layer verification checks the recovered common stage or release roots through Lake without rebuilding, using the packaged planner and managed reader with the pinned Inspector Reg workspace on both aggregate and retired hosts.",
         "Public make lean-cache-prepare with FULL_BUILD=1 runs the host's original cache preparation against the released workspace and the 162 registered source files required by the host's report input selector. It preserves the regeneration flag, sparse fallback, managed reader and invocation-specific work record.",
         "Public make lean and make build can use the same released workspace without aggregate installation. Their named and full builds use the pinned Lake planner and preserve launcher errors, cache-reader overrides and shared installation locking.",
         "The runtime activates missing unindexed files, preserves existing matching and unrelated files, and refuses owned collisions. It uses the real Reg workspace binding and runs the original driver with the shared installer lock held.",

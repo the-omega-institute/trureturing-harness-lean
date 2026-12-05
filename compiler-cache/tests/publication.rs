@@ -578,3 +578,54 @@ fn cold_support_skips_an_absent_compile_action() {
     assert_eq!(fs::read_to_string(output_path).unwrap(), "existing=1\n");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn retirement_retry_requires_the_exact_named_predecessor() {
+    for (test, observed, current, previous, bound, expected) in [
+        ("pair", "pair", "new", "old", "old", 0),
+        ("", "", "new", "old", "old", 1),
+        ("pair", "other", "new", "old", "old", 1),
+        ("pair", "pair", "new", "", "", 1),
+        ("pair", "pair", "new", "other", "old", 1),
+        ("pair", "pair", "new", "new", "new", 1),
+    ] {
+        let output =
+            std::process::Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                .args([
+                    "--verification-retirement-policy",
+                    test,
+                    observed,
+                    current,
+                    previous,
+                    bound,
+                ])
+                .output()
+                .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{test:?} {observed:?} {current:?} {previous:?} {bound:?}"
+        );
+    }
+}
+
+#[test]
+fn verification_reader_refuses_other_release_families_before_reading() {
+    for tag in [
+        "",
+        "lean-cache-verify-v1-sample",
+        "lean-cache-v4-sample",
+        "lean-modules-sample",
+    ] {
+        let output =
+            std::process::Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                .args(["restore-verified-indexed", ".", tag, "source"])
+                .output()
+                .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{tag}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("requires an indexed verification tag")
+        );
+    }
+}

@@ -203,4 +203,50 @@ def main(binary, repository, ref, source):
     return code
 
 
-sys.exit(main(*sys.argv[1:]))
+def recheck_retirement(binary, current_tag, previous_tag, test_id):
+    env = os.environ
+    deadline = host.operation_deadline()
+    root = Path(env["GITHUB_WORKSPACE"]).resolve()
+    if env.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise ValueError("retirement recheck requires the protected verification dispatch")
+    identity = host.verification_identity(root, env["GITHUB_REF"], env["GITHUB_SHA"], deadline)
+    partition = host.partition_path(root)
+    key = host.release_key(root)
+    expected_tag = host.prefix(partition, key, True, indexed="volumes") + (
+        f'ci-{identity["workflow_run_id"]}-{identity["workflow_run_attempt"]}')
+    if current_tag != expected_tag:
+        raise ValueError("successor tag differs from this verification publication")
+    with tempfile.TemporaryDirectory(prefix="lean-volume-recheck-") as temp:
+        _, manifest, _ = host.snapshot_manifest(partition, current_tag, Path(temp), deadline,
+                                                expected=identity, verification=True, cache_key=key)
+    bound = manifest.get("volume_predecessor")
+    observed_test = manifest.get("volume_test_id")
+    if not isinstance(observed_test, str) or not remote.valid_binding(bound, previous_tag):
+        raise ValueError("successor has no valid binding for this predecessor")
+    subprocess.run([binary, "--verification-retirement-policy", test_id, observed_test,
+                    current_tag, previous_tag, bound["tag"]], check=True)
+    remote.retire_verification(host, partition, key, current_tag, manifest, previous_tag, deadline)
+    return 0
+
+
+def restore_indexed(repository, tag, producer, *targets):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        raise ValueError("indexed verification recovery requires the independent consumer context")
+    sys.argv = ["trureturing-compiler-publication", "fetch", "--mode=candidate",
+                f"--repository={repository}", f"--tag={tag}", f"--source-commit={producer}",
+                *(f"--target={target}" for target in targets)]
+    return host.main()
+
+
+binary, operation, *args = sys.argv[1:]
+if operation == "publish":
+    sys.exit(main(binary, *args))
+try:
+    if operation == "restore":
+        sys.exit(restore_indexed(*args))
+    if operation == "recheck":
+        sys.exit(recheck_retirement(binary, *args))
+    raise ValueError("unknown indexed verification operation")
+except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+    print(f"indexed verification {operation}: {error}", file=sys.stderr)
+    sys.exit(1)

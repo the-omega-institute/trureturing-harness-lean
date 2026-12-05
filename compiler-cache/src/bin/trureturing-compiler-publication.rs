@@ -720,6 +720,24 @@ fn main() -> ExitCode {
     }
     if args
         .first()
+        .is_some_and(|arg| arg == "restore-verified-indexed")
+    {
+        return write_snapshot::runtime::restore(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "recheck-verification-retirement")
+    {
+        return write_snapshot::runtime::recheck(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--verification-retirement-policy")
+    {
+        return write_snapshot::runtime::retirement_policy(&args[1..]);
+    }
+    if args
+        .first()
         .is_some_and(|arg| arg == "--verification-write-sequence")
     {
         return write_snapshot::runtime::run(&args[1..], true);

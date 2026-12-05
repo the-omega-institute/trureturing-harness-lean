@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use crate::policy::{select, Action, Observed};
+use crate::policy::{entry, host_route, select, Action, Entry, HostRoute, Observed};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -16,6 +16,14 @@ fn activation_expectations() {
     assert(deleted is Refuse);
     let modified = select(true, Observed::Occupied, true);
     assert(modified is Refuse);
+    let selected = entry(1, Entry::RegisterWorkspace, false);
+    assert(selected == Some(Entry::RegisterWorkspace));
+    let extra = entry(2, Entry::RegisterWorkspace, false);
+    assert(extra == None::<Entry>);
+    let aggregate = host_route(&Entry::RegisterWorkspace, true, true);
+    assert(aggregate == HostRoute::Refuse);
+    let retired = host_route(&Entry::RegisterWorkspace, false, false);
+    assert(retired == HostRoute::Snapshot);
 }
 }
 
@@ -46,6 +54,8 @@ mod controls {
     const FILES: &str = include_str!("../runtime-files.txt");
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
+    const LAYER_FILES: &str = include_str!("../layer-workspace-files.txt");
+    const INSPECTOR_LOCK: &str = "tools/lean-inspector/lake-manifest.json";
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
@@ -78,6 +88,7 @@ mod controls {
                 host.join("D5"),
                 host.join("Meta"),
                 host.join("custom mise/config"),
+                host.join(".config/mise/conf.d"),
                 package.join("managed"),
                 bin.clone(),
             ] {
@@ -92,6 +103,8 @@ mod controls {
                 fs::write(host.join(path), "live host").unwrap();
             }
             fs::write(host.join("Reg/lake-manifest.json"), "live Reg lock").unwrap();
+            fs::write(host.join("Reg/lakefile.toml"), "Reg configuration").unwrap();
+            fs::write(host.join(".config/mise/conf.d/reg-interface.toml"), "pin").unwrap();
             fs::write(host.join("D5/untracked.lean"), "live untracked input").unwrap();
             for pin in ["reg-workspace", "reg-interface"] {
                 fs::write(host.join(format!("custom mise/config/{pin}.toml")), "pin").unwrap();
@@ -113,6 +126,7 @@ mod controls {
                 .lines()
                 .chain(FROZEN_INPUTS.lines())
                 .chain(ARCHIVE_INPUTS.lines())
+                .chain(LAYER_FILES.lines())
                 .chain([CACHE_INPUTS, CACHE_NATIVE])
             {
                 let path = package.join(name);
@@ -153,6 +167,15 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 fs::copy(archived_manifest, installed_manifest).unwrap();
             } else {
                 fs::write(installed_manifest, FILES).unwrap();
+            }
+            if let Some(measured) = &measured {
+                fs::copy(
+                    measured.join("layer-workspace-files.txt"),
+                    package.join("layer-workspace-files.txt"),
+                )
+                .unwrap();
+            } else {
+                fs::write(package.join("layer-workspace-files.txt"), LAYER_FILES).unwrap();
             }
             let test = env::current_exe().unwrap();
             for name in [
@@ -261,6 +284,24 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
     }
 
     fn mock_workspace(args: &[String]) {
+        if args == &["check", host().to_str().unwrap()] {
+            let writer = File::options()
+                .append(true)
+                .open(host().join(CACHE).join("install.lock"))
+                .unwrap();
+            assert!(matches!(
+                writer.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            let lock = fs::read(host().join("Reg/lake-manifest.json")).unwrap();
+            for workspace in SPACES {
+                assert_eq!(
+                    fs::read(host().join(workspace).join(".lake/package-overrides.json")).unwrap(),
+                    lock
+                );
+            }
+            return;
+        }
         assert_eq!(&args[..2], ["prepare", host().to_str().unwrap()]);
         let staging = Path::new(&args[2]);
         assert!(staging.starts_with(host().join(CACHE)));
@@ -1070,6 +1111,100 @@ exit 72
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
+    fn registration_only() {
+        let f = Fixture::new();
+        let call = || {
+            let mut command = f.runtime();
+            command.arg("register-workspace");
+            command
+        };
+        let run = || call().output().unwrap();
+        let tools = f.host.join("tools");
+        let pin = f.host.join("Meta/tools-release.json");
+        let archive_stamp = tools.join(".release-sha256");
+        Fixture::assert_run(call().arg("extra").output().unwrap(), 2, "--host-root");
+        fs::write(&pin, "historical").unwrap();
+        Fixture::assert_run(run(), 1, "use the aggregate host route");
+        assert!(!tools.exists());
+        fs::remove_file(&pin).unwrap();
+        fs::create_dir(&tools).unwrap();
+        symlink("missing", &archive_stamp).unwrap();
+        Fixture::assert_run(run(), 1, "present without its aggregate pin");
+        fs::remove_file(&archive_stamp).unwrap();
+
+        let package_manifest = f.package.join("layer-workspace-files.txt");
+        fs::write(&package_manifest, "tampered").unwrap();
+        Fixture::assert_run(run(), 1, "manifest differs from the runtime executable");
+        fs::write(&package_manifest, LAYER_FILES).unwrap();
+        let config = f.host.join("custom mise/config/reg-interface.toml");
+        fs::remove_file(&config).unwrap();
+        Fixture::assert_run(run(), 1, "reg-interface.toml");
+        fs::write(&config, "pin").unwrap();
+        let source = f.package.join(INSPECTOR_LOCK);
+        let contents = fs::read(&source).unwrap();
+        fs::remove_file(&source).unwrap();
+        Fixture::assert_run(run(), 1, INSPECTOR_LOCK);
+        fs::write(source, contents).unwrap();
+        Fixture::assert_run(
+            call().env("INDEXED", INSPECTOR_LOCK).output().unwrap(),
+            1,
+            "restore the indexed host path",
+        );
+        Fixture::assert_run(
+            call().env("PREPARE_FAIL", "1").output().unwrap(),
+            1,
+            "prepare Reg workspace",
+        );
+        assert_eq!(fs::read_dir(&tools).unwrap().count(), 0);
+
+        let guard = File::options()
+            .append(true)
+            .open(f.host.join(CACHE).join("install.lock"))
+            .unwrap();
+        guard.lock().unwrap();
+        Fixture::assert_run(run(), 1, "tools installation guard is busy");
+        guard.unlock().unwrap();
+        guard.lock_shared().unwrap();
+        Fixture::assert_run(run(), 1, "tools installation guard is busy");
+        assert_eq!(fs::read_dir(&tools).unwrap().count(), 0);
+        guard.unlock().unwrap();
+
+        let occupied = f.host.join(INSPECTOR_LOCK);
+        fs::create_dir_all(occupied.parent().unwrap()).unwrap();
+        fs::write(&occupied, "dirty").unwrap();
+        Fixture::assert_run(run(), 1, "runtime file collision");
+        assert_eq!(fs::read(&occupied).unwrap(), b"dirty");
+        fs::remove_file(&occupied).unwrap();
+        let product = f.host.join(".lake/build/lib/lean/D5/Preserved.olean");
+        fs::create_dir_all(product.parent().unwrap()).unwrap();
+        fs::write(&product, "product").unwrap();
+        let extra = tools.join("extra");
+        fs::write(&extra, "extra host input").unwrap();
+        Fixture::assert_run(run(), 0, "");
+        let inode = fs::metadata(&occupied).unwrap().ino();
+        guard.lock_shared().unwrap();
+        Fixture::assert_run(run(), 0, "");
+        guard.unlock().unwrap();
+        assert_eq!(fs::metadata(&occupied).unwrap().ino(), inode);
+        assert_eq!(fs::read(&product).unwrap(), b"product");
+        assert_eq!(fs::read(&extra).unwrap(), b"extra host input");
+        assert!(LAYER_FILES.lines().all(|name| f.host.join(name).is_file()));
+        for path in [
+            PROBE,
+            BUILD,
+            CACHE_INPUTS,
+            CACHE_NATIVE,
+            "tools/StrataLint.Lean",
+        ] {
+            assert!(!f.host.join(path).exists(), "unrelated input {path}");
+        }
+        let override_path = f.host.join(SPACES[0]).join(".lake/package-overrides.json");
+        fs::write(&override_path, "different override").unwrap();
+        Fixture::assert_run(run(), 1, "runtime file collision");
+        assert_eq!(fs::read(override_path).unwrap(), b"different override");
+        assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -1081,6 +1216,7 @@ exit 72
             packed_layout,
             cold_warm_clean,
             refusals_and_recovery,
+            registration_only,
             exits_and_shared_snapshot,
             frozen_entry,
             public_build_entry,

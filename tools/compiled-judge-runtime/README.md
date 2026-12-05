@@ -46,6 +46,17 @@ COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
 
+## Register the checkpoint workspace
+
+Run `trureturing-compiled-judge-runtime --host-root HOST register-workspace`
+before a checkpoint operation in a checkout without the aggregate tools pin.
+The runtime installs the shared Inspector workspace sources and uses the
+pinned Reg owner to prepare and check the package overrides. It uses the same
+manifest, collision checks and install lock as compiler-layer verification.
+The command returns after the Reg check. Lake resolution remains a separate
+step for the caller. A busy install lock returns an error and the caller can
+retry after the current operation completes.
+
 ## Frozen refresh
 
 Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an installation with the aggregate pin absent. The runtime prepares the same source files and Reg workspace projections under the install lock. It installs and resolves the frozen driver from `HOST/Meta/frozen-refresh/mise.toml`, runs that driver with no arguments from the host root, and holds the shared lock until the child exits. The frozen driver selects its ledger and managed producer.

@@ -24,8 +24,9 @@ pub use native::main;
 mod native {
     use super::compatible_executable_mode;
     use crate::policy::{
-        entry, host_route, needs_report_inputs, permits_workspace, scoped_mathlib, select,
-        supports_issuer, verifies_layer, Action, Entry, HostRoute, Observed,
+        entry, host_route, needs_report_inputs, permits_workspace, registration_only,
+        scoped_mathlib, select, supports_issuer, verifies_layer, Action, Entry, HostRoute,
+        Observed,
     };
     use std::env;
     use std::ffi::{OsStr, OsString};
@@ -42,6 +43,7 @@ mod native {
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
+    const INTERFACE_PIN: &str = ".config/mise/conf.d/reg-interface.toml";
     const REG_TOOLS: [(&str, &str); 2] = [
         (
             "TRURETURING_INTERFACE_INVENTORY",
@@ -74,7 +76,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [register-workspace | frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -132,6 +134,12 @@ mod native {
         if matches!(route, HostRoute::Refuse) {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
+        if registration_only(entry)
+            && directories(root, Path::new("tools"), false)?
+            && kind(&root.join(ARCHIVE_STAMP))?.is_some()
+        {
+            return Err("tools/.release-sha256 is present without its aggregate pin".into());
+        }
         for input in [
             "Makefile",
             "lakefile.toml",
@@ -139,6 +147,13 @@ mod native {
             "lean-toolchain",
         ] {
             require_file(&root.join(input))?;
+        }
+        if registration_only(entry) {
+            directories(root, Path::new(".config/mise/conf.d"), false)?;
+            directories(root, Path::new("Reg"), false)?;
+            require_file(&root.join(INTERFACE_PIN))?;
+            require_file(&root.join("Reg/lakefile.toml"))?;
+            require_file(&root.join("Reg/lake-manifest.json"))?;
         }
         Ok(route)
     }
@@ -230,8 +245,10 @@ mod native {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
-        let layer = verifies_layer(entry);
-        if layer && fs::read(package.join("layer-workspace-files.txt"))? != LAYER_FILES.as_bytes() {
+        let workspace_only = verifies_layer(entry) || registration_only(entry);
+        if workspace_only
+            && fs::read(package.join("layer-workspace-files.txt"))? != LAYER_FILES.as_bytes()
+        {
             return Err("compiler workspace manifest differs from the runtime executable".into());
         }
         let frozen_inputs = if needs_report_inputs(entry) {
@@ -248,7 +265,7 @@ mod native {
             .lines()
             .chain(frozen_inputs.lines())
             .filter(|name| {
-                if layer {
+                if workspace_only {
                     name.starts_with("tools/lean-inspector/")
                         || name.starts_with("tools/lean-inspector-reg/")
                         || name.starts_with("tools/lean-inspector-interface/")
@@ -258,7 +275,7 @@ mod native {
                     name.starts_with("tools/")
                 }
             })
-            .chain(if layer {
+            .chain(if workspace_only {
                 LAYER_FILES.lines()
             } else {
                 "".lines()
@@ -392,7 +409,7 @@ mod native {
     }
 
     fn read_guard(guard: &File, entry: &Entry) -> Result<()> {
-        if supports_issuer(entry) {
+        if supports_issuer(entry) || registration_only(entry) {
             guard.try_lock_shared().map_err(|error| {
                 format!("tools installation guard is busy or unavailable: {error}")
             })?;
@@ -415,7 +432,7 @@ mod native {
         }
 
         guard.unlock()?;
-        if supports_issuer(entry) {
+        if supports_issuer(entry) || registration_only(entry) {
             guard.try_lock().map_err(|error| {
                 format!("tools installation guard is busy or unavailable: {error}")
             })?;
@@ -736,6 +753,10 @@ mod native {
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
         let (cache, guard) = shared_guard(&root)?;
+        if registration_only(&entry) {
+            read_guard(&guard, &entry)?;
+            check_host(&root, &entry)?;
+        }
         if scoped_mathlib(&entry) {
             // Read the issuer and installed stamp under the same guard as the launcher.
             read_guard(&guard, &entry)?;
@@ -758,7 +779,7 @@ mod native {
         let mut paths = stage_package(package, stage.path(), &entry)?;
         // The workspace owner reads the caller's live locks and writes only to the staged tools tree.
         checked_status(
-            command(workspace)
+            command(&workspace)
                 .arg("prepare")
                 .arg(&root)
                 .arg(stage.path().join("tools"))
@@ -768,6 +789,18 @@ mod native {
             "prepare Reg workspace",
         )?;
         paths.extend(OVERRIDES.map(PathBuf::from));
+
+        if registration_only(&entry) {
+            install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
+            let mut check = command(workspace);
+            check
+                .arg("check")
+                .arg(&root)
+                .env(REG_CONFIG, &config)
+                .envs(interfaces)
+                .stdout(Stdio::null());
+            return Ok(run_driver(&mut check, "check Reg workspace", &guard));
+        }
 
         let (mut driver, name) = match entry {
             Entry::Judge => {
@@ -851,6 +884,7 @@ mod native {
                 frozen.current_dir(&root);
                 (frozen, FROZEN)
             }
+            Entry::RegisterWorkspace => unreachable!("registration has no runtime driver"),
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
@@ -897,6 +931,7 @@ mod native {
                     && !root.as_bytes().starts_with(b"--") =>
             {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
+                    Some("register-workspace") => Entry::RegisterWorkspace,
                     Some("build") => Entry::Build,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,

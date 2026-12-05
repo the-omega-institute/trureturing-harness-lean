@@ -24,6 +24,7 @@ BUILD_LAUNCHER = LAUNCHER.with_name("lean-cache-public-build.sh")
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
 ARCHIVE_INPUTS = Path(__file__).with_name("archive-inputs.txt")
+RECOVERY_SOURCES = Path(__file__).with_name("recovery-sources.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 39
 SOURCE_COUNT = 181
@@ -162,6 +163,12 @@ def main():
                 or set(archive_files).intersection(runtime_files + frozen_files)
                 or not all(name.startswith("tools/scripts/") for name in archive_files)):
             raise ValueError("invalid archive reader source manifest")
+        recovery_sources = RECOVERY_SOURCES.read_text().splitlines()
+        if (not recovery_sources or recovery_sources != sorted(set(recovery_sources))
+                or set(recovery_sources).intersection(runtime_files + frozen_files + archive_files)
+                or not all(name.startswith("tools/lean-inspector/") and name.endswith(".lean")
+                           for name in recovery_sources)):
+            raise ValueError("invalid compiler recovery source manifest")
         executable = args.runtime_binary.resolve(strict=True)
         if not executable.is_file() or not executable.stat().st_mode & 0o111:
             raise ValueError(f"expected a native executable at {executable}")
@@ -171,7 +178,7 @@ def main():
             stage = Path(temporary).resolve()
             payload = stage / "payload"
             managed_source = stage / "source"
-            extract(args.tools_git.resolve(), payload, runtime_files + frozen_files + archive_files)
+            extract(args.tools_git.resolve(), payload, runtime_files + frozen_files + archive_files + recovery_sources)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
             launcher_source = stage / "launcher"
             extract(args.tools_git.resolve(), launcher_source, [LAUNCHER], revision=BUILD_REVISION)
@@ -188,6 +195,7 @@ def main():
             provenance["cache_regeneration"] = {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),
                                                 "drivers": PREPARE_DRIVERS}
             shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
+            shutil.copyfile(RECOVERY_SOURCES, payload / RECOVERY_SOURCES.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
             archive = stage / "runtime.tar.gz"

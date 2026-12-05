@@ -49,6 +49,11 @@ fn remove_report(
         }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures selected == (no_shards && no_resume)))]
+fn select_project_layer(no_shards: bool, no_resume: bool) -> bool {
+    no_shards && no_resume
+}
+
 enum HandoffMode {
     AutoOrLegacy,
     Complete,
@@ -113,8 +118,8 @@ pub(crate) use native::{from_args, release_handoff};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{
-        handoff_decision, remove_report, restore_decision, HandoffDecision, HandoffMode,
-        RestoreDecision,
+        handoff_decision, remove_report, restore_decision, select_project_layer, HandoffDecision,
+        HandoffMode, RestoreDecision,
     };
     use crate::{Result, Snapshot};
     use cap_fs_ext::DirExt;
@@ -258,7 +263,10 @@ mod native {
             && value.bytes().all(|b| b.is_ascii_digit())
     }
 
-    pub fn release_handoff(root: &Path) -> Result<std::process::ExitCode> {
+    pub fn release_handoff(
+        root: &Path,
+        include_dependency: bool,
+    ) -> Result<std::process::ExitCode> {
         use crate::variable;
         use std::process::ExitCode;
         let handoff = variable("HANDOFF");
@@ -304,14 +312,18 @@ mod native {
         println!("LEAN_RELEASE_HANDOFF seed={handoff} available={available} complete={complete} resumed={resumed}");
         let dependency_key = variable("DEPENDENCY_KEY");
         let dependency_outcome = variable("DEPENDENCY_OUTCOME");
-        let dependency = Action::parse(
-            "dependency",
-            dependency_key.as_ref(),
-            dependency_outcome.as_ref(),
-        )?;
+        let dependency = if include_dependency {
+            Some(Action::parse(
+                "dependency",
+                dependency_key.as_ref(),
+                dependency_outcome.as_ref(),
+            )?)
+        } else {
+            None
+        };
         let project_key = variable("PROJECT_KEY");
         let project_outcome = variable("PROJECT_OUTCOME");
-        let project = if available == "0" && no_resume {
+        let project = if select_project_layer(available == "0", no_resume) {
             Some(Action::parse(
                 "project",
                 project_key.as_ref(),
@@ -320,7 +332,9 @@ mod native {
         } else {
             None
         };
-        restore(root, dependency, project)?;
+        if dependency.is_some() || project.is_some() {
+            restore(root, dependency, project)?;
+        }
         if complete == "true" {
             // Shard completeness sets the flag after the native restore, including adopted preparations.
             let output = variable("GITHUB_ENV");
@@ -353,10 +367,14 @@ mod native {
             }
             _ => return Err("expected --project-key KEY --project-outcome OUTCOME".into()),
         };
-        restore(root, dependency, project)
+        restore(root, Some(dependency), project)
     }
 
-    fn restore(root: &Path, dependency: Action<'_>, project: Option<Action<'_>>) -> Result<()> {
+    fn restore(
+        root: &Path,
+        dependency: Option<Action<'_>>,
+        project: Option<Action<'_>>,
+    ) -> Result<()> {
         let root = root.canonicalize()?;
         let snapshot = Snapshot::read(&root)?;
         let repo = Dir::open_ambient_dir(&root, ambient_authority())?;
@@ -375,13 +393,17 @@ mod native {
                 );
                 return Ok(());
             }
-            match cache.remove_file(RECORD) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
         }
-        restore_layer(&repo, &snapshot, Layer::Dependency, dependency)?;
+        if let Some(action) = dependency {
+            if let Some(cache) = &cache {
+                match cache.remove_file(RECORD) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            restore_layer(&repo, &snapshot, Layer::Dependency, action)?;
+        }
         if let Some(action) = project {
             let accepted = restore_layer(&repo, &snapshot, Layer::Project, action)?;
             let flag = format!("STRATALINT_ACTIONS_CACHE_SEEDED={}\n", u8::from(accepted));

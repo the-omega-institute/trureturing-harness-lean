@@ -266,9 +266,14 @@ fn main() -> ExitCode {
                     restore::from_args(Path::new(root), key, outcome, project).map(|()| ExitCode::SUCCESS)
                 }
         [command, flag, root] if command == "release-handoff" && flag == "--repository" => {
-            restore::release_handoff(Path::new(root))
+            restore::release_handoff(Path::new(root), true)
         }
-        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR, or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
+        [command, flag, root, layer]
+            if command == "release-handoff" && flag == "--repository" && layer == "--project-only" =>
+        {
+            restore::release_handoff(Path::new(root), false)
+        }
+        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR [--project-only], keys --repository DIR, or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
     };
     match res {
         Ok(code) => code,

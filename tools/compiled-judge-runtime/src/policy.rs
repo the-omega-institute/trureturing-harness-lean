@@ -116,6 +116,67 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
     }
 }
 
+pub enum ModuleShardRoute {
+    Standalone,
+    SourceArchive,
+    WorkflowTransport,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == ModuleShardRoute::Standalone) <==> !source_pin,
+    (route == ModuleShardRoute::SourceArchive) <==> (source_pin && !exact),
+    (route == ModuleShardRoute::WorkflowTransport) <==> (source_pin && exact),
+))]
+pub fn module_shard_route(source_pin: bool, exact: bool) -> ModuleShardRoute {
+    match (source_pin, exact) {
+        (false, _) => ModuleShardRoute::Standalone,
+        (true, false) => ModuleShardRoute::SourceArchive,
+        (true, true) => ModuleShardRoute::WorkflowTransport,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted <==> (status == 0 || (status == 3 && !addressed)),
+))]
+pub fn module_shard_restore_accepted(status: u8, addressed: bool) -> bool {
+    status == 0 || (status == 3 && !addressed)
+}
+
+pub enum ShardTargets {
+    Skip,
+    File,
+    Inline,
+    Default,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == ShardTargets::Skip) <==> (file && empty_file),
+    (route == ShardTargets::File) <==> (file && !empty_file),
+    (route == ShardTargets::Inline) <==> (!file && inline),
+    (route == ShardTargets::Default) <==> (!file && !inline),
+))]
+pub fn module_shard_forward(file: bool, empty_file: bool, inline: bool) -> ShardTargets {
+    match (file, empty_file, inline) {
+        (true, true, _) => ShardTargets::Skip,
+        (true, false, _) => ShardTargets::File,
+        (false, _, true) => ShardTargets::Inline,
+        (false, _, false) => ShardTargets::Default,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid <==> (known_kind && known_mode && (!staged || (addressed && explicit_kind))),
+))]
+pub fn module_shard_valid(
+    staged: bool,
+    addressed: bool,
+    explicit_kind: bool,
+    known_kind: bool,
+    known_mode: bool,
+) -> bool {
+    known_kind && known_mode && (!staged || (addressed && explicit_kind))
+}
+
 pub enum RecoveryMember {
     Manifest,
     Output,

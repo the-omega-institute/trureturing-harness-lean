@@ -910,6 +910,97 @@ exit 72
         assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
     }
 
+    fn module_shard_dispatch() {
+        let f = Fixture::new();
+        symlink("/usr/bin/true", f.bin.join("dotnet")).unwrap();
+        let call = |arguments: &[&str]| {
+            f.runtime()
+                .arg("module-shard-recovery")
+                .args(arguments)
+                .output()
+                .unwrap()
+        };
+        let scope = f.host.join("empty scope");
+        fs::write(&scope, "\n").unwrap();
+        let empty = [
+            "restore",
+            "compiler",
+            "true",
+            "lean-modules-address",
+            "targets-file",
+            scope.to_str().unwrap(),
+        ];
+        let python = r#"#!/bin/sh
+case "$1" in
+    .github/scripts/install-tools.py) printf source > dispatch ;;
+    -E)
+        [ "$4" = "$FAKE_PACKAGE/tools/scripts/worktree/lean_module_cache.py" ] || exit 82
+        [ "$5" = restore ] || exit 83
+        [ "$LEAN_MODULE_ACTIONS_CACHE" = 1 ] || exit 84
+        exit 3
+        ;;
+    *) exit 81 ;;
+esac
+"#;
+        fs::write(f.bin.join("python3"), python).unwrap();
+        fs::set_permissions(f.bin.join("python3"), fs::Permissions::from_mode(0o755)).unwrap();
+        let node = r#"#!/bin/sh
+[ "$1" = .github/actions/lean-cache-shards/run.mjs ] || exit 85
+[ "$2" = restore-published ] || exit 86
+[ "$INPUT_STAGED" = true ] && [ "$INPUT_VERSION" = lean-modules-address ] || exit 87
+exit 41
+"#;
+        fs::write(f.bin.join("node"), node).unwrap();
+        fs::set_permissions(f.bin.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+        Fixture::assert_run(call(&empty), 0, "");
+        Fixture::assert_run(
+            call(&["restore", "", "false", "", "targets", "D5.X"]),
+            0,
+            "",
+        );
+        Fixture::assert_run(
+            call(&[
+                "restore",
+                "compiler",
+                "false",
+                "lean-modules-address",
+                "targets",
+                "D5.X",
+            ]),
+            3,
+            "",
+        );
+        Fixture::assert_run(
+            call(&["restore", "compiler", "true", "", "targets", "D5.X"]),
+            1,
+            "invalid module shard restore inputs",
+        );
+        let pin = f.host.join("Meta/tools-release.json");
+        let tools = f.host.join("tools");
+        let digest = "f".repeat(64);
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(&pin, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+        fs::write(tools.join(".release-sha256"), "mismatch").unwrap();
+        fs::create_dir_all(f.host.join(".github/scripts")).unwrap();
+        fs::write(f.host.join(".github/scripts/install-tools.py"), "").unwrap();
+        Fixture::assert_run(
+            call(&["prepare", "release-workflow", "false"]),
+            1,
+            "does not match Meta/tools-release.json",
+        );
+        assert_eq!(
+            fs::read_to_string(f.host.join("dispatch")).unwrap(),
+            "source"
+        );
+        fs::write(tools.join(".release-sha256"), digest).unwrap();
+        Fixture::assert_run(call(&empty), 41, "");
+        Fixture::assert_run(
+            call(&["prepare", "release-workflow", "true"]),
+            1,
+            "install-release-tools.sh",
+        );
+    }
+
     fn cache_preparation_entry() {
         let f = Fixture::new();
         symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
@@ -1088,6 +1179,7 @@ exit 72
             cache_ensure_entries,
             cache_root_entries,
             cache_roots_with_issuer,
+            module_shard_dispatch,
         ] {
             test();
         }

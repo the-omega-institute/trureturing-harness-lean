@@ -30,6 +30,8 @@ mod native {
     use std::process::{Command, ExitStatus, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    mod module_shard;
+
     const RECOVERY_PLAN: &str = include_str!("../recovery-plan.py");
     const RECOVERY_SOURCES: &str = include_str!("../recovery-sources.txt");
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
@@ -650,6 +652,43 @@ mod native {
         Ok(run_driver(&mut reader, "dotnet", guard))
     }
 
+    fn prepare_recovery_workspace(
+        root: &Path,
+        package: &Path,
+        config: &Path,
+        interfaces: &[(&'static str, PathBuf)],
+        cache: &Path,
+        guard: &File,
+    ) -> Result<()> {
+        let selected = Entry::RecoverCompileLayer;
+        let pin = "reg-workspace.toml";
+        let tool = "http:trureturing-reg-workspace";
+        install_tool(config, pin, tool)?;
+        let workspace = which(config, pin, tool, "trureturing-reg-workspace")?;
+        if fs::read(package.join("recovery-sources.txt"))? != RECOVERY_SOURCES.as_bytes() {
+            return Err(
+                "package recovery source manifest differs from the runtime executable".into(),
+            );
+        }
+        let stage = tempfile::Builder::new()
+            .prefix(".compile-layer-workspace-")
+            .tempdir_in(cache)?;
+        let mut paths = stage_package(package, stage.path(), &selected)?;
+        checked_status(
+            command(workspace)
+                .arg("prepare")
+                .arg(root)
+                .arg(stage.path().join("tools"))
+                .env(REG_CONFIG, config)
+                .envs(interfaces.iter().cloned())
+                .stdout(Stdio::null()),
+            "prepare Reg workspace",
+        )?;
+        paths.extend(OVERRIDES.map(PathBuf::from));
+        install_snapshot(root, stage.path(), &paths, guard, &selected)?;
+        Ok(())
+    }
+
     fn recover_layer(host: &OsStr, args: &recovery::Arguments) -> Result<()> {
         let root = Path::new(host).canonicalize()?;
         let exe = env::current_exe()?.canonicalize()?;
@@ -666,32 +705,7 @@ mod native {
                 "aggregate"
             }
             HostRoute::Snapshot => {
-                let pin = "reg-workspace.toml";
-                let tool = "http:trureturing-reg-workspace";
-                install_tool(&config, pin, tool)?;
-                let workspace = which(&config, pin, tool, "trureturing-reg-workspace")?;
-                if fs::read(package.join("recovery-sources.txt"))? != RECOVERY_SOURCES.as_bytes() {
-                    return Err(
-                        "package recovery source manifest differs from the runtime executable"
-                            .into(),
-                    );
-                }
-                let stage = tempfile::Builder::new()
-                    .prefix(".compile-layer-workspace-")
-                    .tempdir_in(cache)?;
-                let mut paths = stage_package(package, stage.path(), &selected)?;
-                checked_status(
-                    command(workspace)
-                        .arg("prepare")
-                        .arg(&root)
-                        .arg(stage.path().join("tools"))
-                        .env(REG_CONFIG, &config)
-                        .envs(interfaces.iter().cloned())
-                        .stdout(Stdio::null()),
-                    "prepare Reg workspace",
-                )?;
-                paths.extend(OVERRIDES.map(PathBuf::from));
-                install_snapshot(&root, stage.path(), &paths, &guard, &selected)?;
+                prepare_recovery_workspace(&root, package, &config, &interfaces, &cache, &guard)?;
                 "managed"
             }
             HostRoute::Refuse => return Err("compiler recovery refused this host".into()),
@@ -869,6 +883,9 @@ mod native {
         if Path::new(&name).file_name() == Some(OsStr::new("make")) {
             return make_proxy(&args);
         }
+        if let Some(code) = module_shard::transport(&name, &args) {
+            return code;
+        }
         match args.as_slice() {
             [flag] if flag == "--help" => println!("{USAGE}"),
             [flag] if flag == "--version" => {
@@ -882,6 +899,15 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
+                if suffix
+                    .first()
+                    .is_some_and(|arg| arg == "module-shard-recovery")
+                {
+                    return module_shard::run(root, &suffix[1..]).unwrap_or_else(|error| {
+                        eprintln!("module-shard-recovery: {error}");
+                        1
+                    });
+                }
                 if suffix
                     .first()
                     .is_some_and(|arg| arg == "recover-compile-layer")

@@ -399,27 +399,32 @@ mod controls {
             "trureturing-reg-workspace" => mock_workspace(&args),
             "trureturing-lean-slot" => {
                 assert_eq!(env::current_dir().unwrap(), host());
-                assert_eq!(
-                    args,
-                    [
-                        "run",
-                        "tools/scripts/report/report-supervisor.sh",
-                        "--role",
-                        "lean-producer",
-                        "--lean-slot",
-                        "--",
-                        "trureturing-lean-report",
-                        "produce",
-                        "--repository",
-                        ".",
-                        "--targets",
-                        "D5.First Reg.Second",
-                        "--report",
-                        "result folder/report.json",
-                        "--log-dir",
-                        "result folder/logs"
-                    ]
-                );
+                let mut expected = vec![
+                    "run",
+                    "tools/scripts/report/report-supervisor.sh",
+                    "--role",
+                    "lean-producer",
+                    "--lean-slot",
+                    "--",
+                ];
+                match env::var("STRATALINT_SCOPED_REPORT_DRIVER").as_deref() {
+                    Ok(_) => {
+                        expected.extend(["python3", "-B", "tools/lean-inspector/scoped.py"]);
+                    }
+                    _ => expected.push("trureturing-lean-report"),
+                }
+                expected.extend([
+                    "produce",
+                    "--repository",
+                    ".",
+                    "--targets",
+                    "D5.First Reg.Second",
+                    "--report",
+                    "result folder/report.json",
+                    "--log-dir",
+                    "result folder/logs",
+                ]);
+                assert_eq!(args, expected);
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                 env_assert(
                     "STRATALINT_LEAN_PRODUCER_DLL",
@@ -661,17 +666,30 @@ with tarfile.open(first) as archive:
         let slot = f.host.join("Meta/lean-report-slot");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("mise.toml"), "slot pin").unwrap();
-        Fixture::assert_run(
-            f.runtime()
-                .args(["report", "D5.First Reg.Second"])
-                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
-                .env("LEAN_REPORT", "result folder/report.json")
-                .env("STRATALINT_LEAN_REPORT_LOG_DIR", "result folder/logs")
-                .output()
-                .unwrap(),
-            19,
-            "",
-        );
+        for driver in [
+            None,
+            Some("lake"),
+            Some("direct"),
+            Some(""),
+            Some("unknown"),
+        ] {
+            let mut report = f.runtime();
+            report.env_remove("STRATALINT_SCOPED_REPORT_DRIVER");
+            if let Some(driver) = driver {
+                report.env("STRATALINT_SCOPED_REPORT_DRIVER", driver);
+            }
+            Fixture::assert_run(
+                report
+                    .args(["report", "D5.First Reg.Second"])
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .env("LEAN_REPORT", "result folder/report.json")
+                    .env("STRATALINT_LEAN_REPORT_LOG_DIR", "result folder/logs")
+                    .output()
+                    .unwrap(),
+                19,
+                "",
+            );
+        }
         Fixture::assert_run(
             f.runtime().arg("report").output().unwrap(),
             2,

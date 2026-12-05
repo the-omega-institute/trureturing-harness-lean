@@ -457,17 +457,18 @@ mod native {
             .unwrap_or_else(|| ".lake/build/stratalint/scoped-lean-report.json".into());
         report
             .current_dir(root)
-            .args([
-                "--role",
-                "lean-producer",
-                "--lean-slot",
-                "--",
-                "trureturing-lean-report",
-                "produce",
-                "--repository",
-                ".",
-                "--targets",
-            ])
+            .args(["--role", "lean-producer", "--lean-slot", "--"]);
+        let configured = env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").is_some();
+        match crate::policy::scoped_producer(configured) {
+            crate::policy::ScopedProducer::Inspector => {
+                report.args(["python3", "-B", "tools/lean-inspector/scoped.py"]);
+            }
+            crate::policy::ScopedProducer::Installed => {
+                report.arg("trureturing-lean-report");
+            }
+        }
+        report
+            .args(["produce", "--repository", ".", "--targets"])
             .arg(roots)
             .arg("--report")
             .arg(output);

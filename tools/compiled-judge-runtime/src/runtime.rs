@@ -70,6 +70,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const LAYER_FILES: &str = include_str!("../layer-workspace-files.txt");
     const LAYER_VERIFY: &str = "verify-compile-layer.py";
+    const INTERFACE_SELECTION: &str = "tools/scripts/report/lean-report-selection.py";
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
@@ -251,6 +252,8 @@ mod native {
                     name.starts_with("tools/lean-inspector/")
                         || name.starts_with("tools/lean-inspector-reg/")
                         || name.starts_with("tools/lean-inspector-interface/")
+                        // The pinned Reg interface reader runs native.py in the live workspace.
+                        || matches!(*name, INTERFACE_SELECTION | GIT_ADAPTER)
                 } else {
                     name.starts_with("tools/")
                 }

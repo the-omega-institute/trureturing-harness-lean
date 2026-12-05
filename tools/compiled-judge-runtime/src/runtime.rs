@@ -1,6 +1,11 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn recovery_plan() -> &'static str {
+    include_str!("../recovery-plan.py")
+}
+
 /// Archive and host retain their own permission masks. Only execute bits affect dispatch.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == ((expected & 0o111u32) == (actual & 0o111u32))))]
 fn same_executable_mode(expected: u32, actual: u32) -> bool {
@@ -37,7 +42,6 @@ mod native {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     mod module_shard;
 
-    const RECOVERY_PLAN: &str = include_str!("../recovery-plan.py");
     const RECOVERY_SOURCES: &str = include_str!("../recovery-sources.txt");
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
@@ -727,7 +731,7 @@ mod native {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .args(["-I", "-B", "-c", RECOVERY_PLAN])
+            .args(["-I", "-B", "-c", super::recovery_plan()])
             .arg(package)
             .args([mode, &args.stage])
             .args(&args.targets);

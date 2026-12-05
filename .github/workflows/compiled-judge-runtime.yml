@@ -124,7 +124,9 @@ jobs:
           gh release download "$tag" --repo the-omega-institute/trureturing-tools \
             --pattern trureturing-tools.tar.gz --dir "$RUNNER_TEMP"
           export RECOVERY_FIXTURE_PLANNER="$GITHUB_WORKSPACE/tools/compiled-judge-runtime/recovery-plan.py"
-          python3 -I -B tools/compiled-judge-runtime/tests/recovery-fixture.py \
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/compiled-judge-runtime-target"
+          cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml \
+            --test activation -- --recovery-fixture \
             "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
             --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz" --managed \
             --report "$RUNNER_TEMP/compiler-layer-recovery.json"

@@ -24,6 +24,11 @@ fn packager() -> &'static str {
     include_str!("../package.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn recovery_fixture() -> &'static str {
+    include_str!("recovery-fixture.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -1232,6 +1237,15 @@ exit 41
         if env::var_os("FAKE_HOST").is_some() {
             mock(name);
             return;
+        }
+        let mut args = env::args_os().skip(1);
+        if args.next().as_deref() == Some(OsStr::new("--recovery-fixture")) {
+            use std::os::unix::process::CommandExt;
+            let err = Command::new("python3")
+                .args(["-I", "-B", "-c", super::recovery_fixture()])
+                .args(args)
+                .exec();
+            panic!("start the compiler layer recovery fixture: {err}");
         }
         for test in [
             packed_layout,

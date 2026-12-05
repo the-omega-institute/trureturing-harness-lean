@@ -250,6 +250,53 @@ mod tests {
     }
 
     #[test]
+    fn an_absent_constructor_value_and_an_observed_empty_value_have_distinct_edges() {
+        let mut raw = snapshot();
+        let mut carrier = row("Carrier", "A", &[], &[], false);
+        carrier["kind"] = json!("inductive");
+        carrier["value"] = Value::Null;
+        raw["modules"][0]["declarations"]
+            .as_array_mut()
+            .unwrap()
+            .push(carrier);
+
+        let result = report(raw, true, true);
+        assert_eq!(result["complete"], true);
+        let declarations = result["declarations"].as_array().unwrap();
+        let value = |name: &str| &declarations.iter().find(|r| r["name"] == name).unwrap()["value"];
+        assert_eq!(value("Carrier")["status"], "no_value");
+        assert!(value("Carrier")["forward"].is_null());
+        assert_eq!(value("seed")["status"], "observed");
+        assert_eq!(value("seed")["forward"]["direct"], json!([]));
+    }
+
+    #[test]
+    fn generated_value_intermediates_keep_their_paths_and_outside_edges_end_the_search() {
+        let mut raw = snapshot();
+        let declarations = raw["modules"][1]["declarations"].as_array_mut().unwrap();
+        let mut generated = row("user.match_1", "B", &[], &["helper"], false);
+        generated["internal"] = json!(true);
+        declarations.push(generated);
+        declarations[1]["value"] = json!(["user.match_1"]);
+        let result = report(raw.clone(), true, true);
+        let query = &result["queries"][0];
+        assert_eq!(query["external_value_users"], json!(["user"]));
+        assert_eq!(
+            query["value_paths"]["user"],
+            json!(["user", "user.match_1", "helper", "seed"])
+        );
+
+        raw["modules"][1]["declarations"][1]["value"] = json!(["outside"]);
+        let result = report(raw, true, true);
+        assert_eq!(result["queries"][0]["external_value_user_count"], 0);
+        assert_eq!(result["boundary_constants"], json!(["outside"]));
+        assert_eq!(
+            result["path_scope"],
+            "intermediate declarations in domain modules only"
+        );
+    }
+
+    #[test]
     fn incomplete_inputs_carry_observations_without_an_exact_count() {
         let mut missing = snapshot();
         missing["modules"][1]["declarations"][0]["value"] = Value::Null;
@@ -260,7 +307,16 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(snapshot()["modules"][0].clone());
+        let mut absent_module = snapshot();
+        absent_module["modules"].as_array_mut().unwrap().pop();
+        let mut unknown_target = snapshot();
+        unknown_target["modules"][0]["declarations"]
+            .as_array_mut()
+            .unwrap()
+            .clear();
         for (raw, domain, acquired, expected) in [
+            (absent_module, true, true, "MISSING_MODULE"),
+            (unknown_target, true, true, "UNKNOWN_DECLARATION"),
             (snapshot(), false, true, "USER_DOMAIN_INCOMPLETE"),
             (snapshot(), true, false, "ACQUISITION_INCOMPLETE"),
             (missing, true, true, "MISSING_REQUIRED_VALUE"),

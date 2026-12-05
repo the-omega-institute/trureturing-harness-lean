@@ -38,6 +38,19 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(run.stdout).unwrap().trim().to_owned()
 }
 
+#[cfg(not(verus_keep_ghost))]
+fn invoke(root: &Path, args: &[&str], request: &Value) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"))
+        .arg(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.take().unwrap(), "{request}").unwrap();
+    child.wait_with_output().unwrap()
+}
+
 #[test]
 fn missing_revision_artifacts_and_rejected_arguments_are_observable_through_the_cli() {
     let checkout = tempfile::tempdir().unwrap();
@@ -71,20 +84,7 @@ fn missing_revision_artifacts_and_rejected_arguments_are_observable_through_the_
         if expected == "INVALID_REQUEST" {
             request["domain"]["modules"] = json!(["../bad"]);
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"))
-            .arg(root)
-            .arg("--no-build")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(request.to_string().as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
+        let output = invoke(root, &["--no-build"], &request);
         assert_eq!(output.status.code(), Some(2));
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         if expected == "INVALID_REQUEST" {
@@ -145,19 +145,58 @@ fn fresh_build_reads_without_a_restore_stamp_and_no_build_remains_partial() {
         (vec![], "built", Some(0)),
         (vec!["--no-build"], "missing_artifacts", None),
     ] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"))
-            .arg(root)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write!(child.stdin.take().unwrap(), "{request}").unwrap();
-        let output = child.wait_with_output().unwrap();
+        let output = invoke(root, &args, &request);
         assert_eq!(output.status.code(), Some(2));
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["acquisition"]["status"], expected);
         assert_eq!(report["acquisition"]["reader_exit"].as_i64(), reader);
         assert!(report["queries"][0]["external_value_user_count"].is_null());
+    }
+}
+
+#[test]
+fn malformed_finite_domains_and_an_unavailable_checkout_preserve_the_request_contract() {
+    let temporary = tempfile::tempdir().unwrap();
+    let missing = temporary.path().join("absent checkout");
+    let valid = json!({"revision":"a".repeat(40), "domain":{"modules":["A"],"complete":true}, "targets":["seed"]});
+
+    let output = invoke(&missing, &[], &valid);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["acquisition"]["status"], "runtime_unavailable");
+    assert_eq!(report["queries"][0]["target"], "seed");
+    assert!(report["queries"][0]["external_value_user_count"].is_null());
+
+    let mut invalid = Vec::new();
+    for field in ["revision", "domain", "targets"] {
+        let mut request = valid.clone();
+        request.as_object_mut().unwrap().remove(field);
+        invalid.push((request, "REQUEST_FIELDS"));
+    }
+    for modules in [
+        json!([]),
+        json!(["../bad"]),
+        json!(["A", "A"]),
+        json!(["bad module"]),
+    ] {
+        let mut request = valid.clone();
+        request["domain"]["modules"] = modules;
+        invalid.push((request, "MODULES"));
+    }
+    let mut request = valid;
+    request["domain"]["complete"] = json!("yes");
+    invalid.push((request, "DOMAIN_COMPLETE"));
+    for (request, subject) in invalid {
+        let output = invoke(&missing, &[], &request);
+        assert_eq!(output.status.code(), Some(2));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["gaps"][0]["code"], "INVALID_REQUEST");
+        assert!(
+            report["gaps"][0]["subject"]
+                .as_str()
+                .unwrap()
+                .starts_with(subject)
+        );
     }
 }

@@ -1,0 +1,425 @@
+#![cfg_attr(verus_keep_ghost, allow(dead_code))]
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn observer() -> &'static str {
+    include_str!("../staged_observer.py")
+}
+
+#[cfg(verus_keep_ghost)]
+macro_rules! verus_exec {
+    ($($tokens:tt)*) => { verus! { $($tokens)* } };
+}
+#[cfg(not(verus_keep_ghost))]
+macro_rules! verus_exec {
+    ($( $(#[$attr:meta])* fn $name:ident($($arg:ident : $ty:ty),* $(,)?) -> ($res:ident : $ret:ty)
+        ensures $spec:expr, $body:block )*) => {
+        $( $(#[$attr])* fn $name($($arg: $ty),*) -> $ret $body )*
+    };
+}
+
+verus_exec! {
+    fn candidate(candidate_uploaded: bool, index_uploaded: bool) -> (selected: u8)
+        ensures
+            ((selected == 1) == candidate_uploaded)
+                && ((selected == 2) == (!candidate_uploaded && index_uploaded))
+                && ((selected == 0) == (!candidate_uploaded && !index_uploaded)),
+    {
+        if candidate_uploaded { 1 } else if index_uploaded { 2 } else { 0 }
+    }
+
+    fn plan_gate(kind: bool, versions: bool, headers: bool) -> (failure: u8)
+        ensures
+            ((failure == 1) == !kind)
+                && ((failure == 2) == (kind && !versions))
+                && ((failure == 3) == (kind && versions && !headers))
+                && ((failure == 0) == (kind && versions && headers)),
+    {
+        if !kind { 1 } else if !versions { 2 } else if !headers { 3 } else { 0 }
+    }
+
+    fn imports_admitted(coherent: bool, verified: bool) -> (accepted: bool)
+        ensures accepted == (!coherent || verified),
+    {
+        !coherent || verified
+    }
+
+    fn group_matches(members_match: bool, fingerprint_matches: bool) -> (accepted: bool)
+        ensures accepted == (members_match && fingerprint_matches),
+    {
+        members_match && fingerprint_matches
+    }
+
+    fn confirmation(present: bool, uploaded: bool, same_size: bool, same_digest: bool) -> (status: u8)
+        ensures
+            ((status == 0) == !present)
+                && ((status == 1) == (present && uploaded && same_size && same_digest))
+                && ((status == 2) == (present && !(uploaded && same_size && same_digest))),
+    {
+        if !present { 0 } else if uploaded && same_size && same_digest { 1 } else { 2 }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub mod runtime {
+    use super::*;
+    use crate::publication_policy::addressed_tag;
+    use serde_json::{Map, Value, json};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::env;
+    use std::error::Error;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::OpenOptions;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::Path;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+
+    const SCHEMA: &str = "lean-module-shards-v1";
+    const CANDIDATE: &str = "candidate-index.json";
+    const INDEX: &str = "index.json";
+    const MAX_INDEX: u64 = 128 * 1024 * 1024;
+    const SHARD_MISMATCH: &str = "staged module shards differ from indexed targets";
+    type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+    struct Observer {
+        child: Child,
+        input: ChildStdin,
+        output: BufReader<ChildStdout>,
+        catalogs: BTreeMap<String, Map<String, Value>>,
+        transient_catalog: Map<String, Value>,
+    }
+
+    impl Observer {
+        fn start(root: &OsStr) -> Result<Self> {
+            let executable = env::current_exe()?;
+            let bin = executable
+                .parent()
+                .ok_or("missing compiler-cache bin directory")?;
+            let mut child = Command::new("python3")
+                .args(["-u", "-B", "-c", observer()])
+                .arg(bin.join("../lib/publication/tools/scripts/worktree"))
+                .arg(root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let input = child.stdin.take().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            Ok(Self {
+                child,
+                input,
+                output,
+                catalogs: BTreeMap::new(),
+                transient_catalog: Map::new(),
+            })
+        }
+
+        fn read(&mut self, request: Value) -> Result<Value> {
+            serde_json::to_writer(&mut self.input, &request)?;
+            self.input.write_all(b"\n")?;
+            let mut line = String::new();
+            if self.output.read_line(&mut line)? == 0 {
+                return Err("staged compiler observer exited without an observation".into());
+            }
+            let mut reply: Value = serde_json::from_str(&line)?;
+            match reply.get("error").and_then(Value::as_str) {
+                Some(message) => Err(message.into()),
+                None => Ok(reply["observation"].take()),
+            }
+        }
+
+        fn catalog(&mut self, tag: &str) -> Result<&Map<String, Value>> {
+            if self.catalogs.contains_key(tag) {
+                return Ok(&self.catalogs[tag]);
+            }
+            let release = self.read(json!(["catalog", tag]))?;
+            let mut assets = Map::new();
+            if !release.is_null() {
+                if release["tag_name"] != tag || release["draft"] != false {
+                    return Err(format!("unexpected module Release: {tag}").into());
+                }
+                for asset in release["assets"]
+                    .as_array()
+                    .ok_or("invalid module Release assets")?
+                {
+                    assets.insert(field(asset, "name")?.into(), asset.clone());
+                }
+            }
+            if truthy(&release["prerelease"]) {
+                self.transient_catalog = assets;
+                return Ok(&self.transient_catalog);
+            }
+            Ok(self.catalogs.entry(tag.into()).or_insert(assets))
+        }
+    }
+
+    impl Drop for Observer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
+        row[key]
+            .as_str()
+            .ok_or_else(|| format!("missing or invalid {key}").into())
+    }
+
+    fn source(tag: &str) -> Option<&str> {
+        let source = tag.strip_prefix("lean-modules-")?.get(..40)?;
+        addressed_tag(
+            format!("lean-modules-{source}").as_bytes(),
+            source.as_bytes(),
+            false,
+        )
+        .then_some(source)
+    }
+
+    fn shard_tag(tag: &str) -> bool {
+        if source(tag).is_none() {
+            return false;
+        }
+        let suffix = &tag[53..];
+        suffix.is_empty()
+            || suffix.strip_prefix("-part-").is_some_and(|part| {
+                !part.starts_with('0')
+                    && part != "1"
+                    && !part.is_empty()
+                    && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    }
+
+    fn uploaded(asset: Option<&Value>) -> bool {
+        asset.is_some_and(|asset| asset["state"] == "uploaded")
+    }
+
+    fn digest(asset: &Value) -> Option<&str> {
+        let raw = asset["digest"].as_str()?;
+        let digest = raw.strip_prefix("sha256:").unwrap_or(raw);
+        (digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then_some(digest)
+    }
+
+    fn write_output(name: &str, value: &str) -> Result<()> {
+        let output = env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?;
+        let mut file = OpenOptions::new().create(true).append(true).open(output)?;
+        writeln!(file, "{name}={value}")?;
+        Ok(())
+    }
+
+    fn check(observer: &mut Observer, plan: &Value) -> Result<bool> {
+        if plan["kind"] != "compiler" {
+            return Err("expected a compiler publication plan".into());
+        }
+        let tag = field(plan, "version")?;
+        let source = source(tag)
+            .filter(|_| tag.len() == 53)
+            .ok_or("invalid staged module version")?;
+        let catalog = observer.catalog(tag)?;
+        let name = match candidate(
+            uploaded(catalog.get(CANDIDATE)),
+            uploaded(catalog.get(INDEX)),
+        ) {
+            1 => CANDIDATE,
+            2 => INDEX,
+            _ => return Ok(false),
+        };
+        let selected_digest = digest(&catalog[name]).map(str::to_owned);
+        let asset = observer
+            .catalog(tag)?
+            .get(name)
+            .filter(|asset| {
+                uploaded(Some(asset))
+                    && asset["size"]
+                        .as_u64()
+                        .is_some_and(|size| (1..=MAX_INDEX).contains(&size))
+            })
+            .cloned()
+            .ok_or_else(|| format!("missing complete module version index: {tag}"))?;
+        let address = digest(&asset).ok_or_else(|| format!("incomplete Release asset: {name}"))?;
+        let index = observer.read(json!(["index", tag, asset, address]))?;
+        if index["schema"] != SCHEMA
+            || index["version"] != tag
+            || index["source"] != source
+            || index.get("kind").is_some_and(|kind| kind != "compiler")
+        {
+            return Err("module index identity differs from its version".into());
+        }
+        if env::var_os("GITHUB_OUTPUT").is_some_and(|output| !output.is_empty()) {
+            write_output(
+                "candidate_sha256",
+                selected_digest
+                    .as_deref()
+                    .ok_or("invalid candidate index digest")?,
+            )?;
+        }
+        check_plan(plan, &index)?;
+        confirm_shards(observer, index["shards"].as_object().unwrap())
+    }
+
+    fn truthy(value: &Value) -> bool {
+        match value {
+            Value::Null | Value::Bool(false) => false,
+            Value::Number(number) => number.as_f64() != Some(0.0),
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+            Value::Bool(true) => true,
+        }
+    }
+
+    fn check_plan(plan: &Value, index: &Value) -> Result<()> {
+        let expected_kind = if truthy(&plan["historical_index"]) {
+            &Value::Null
+        } else {
+            &plan["kind"]
+        };
+        let targets = index["targets"]
+            .as_object()
+            .ok_or("invalid indexed targets")?;
+        let planned = plan["targets"]
+            .as_object()
+            .ok_or("invalid planned targets")?;
+        match plan_gate(
+            &index["kind"] == expected_kind,
+            ["compiler_version", "combined_report_version"]
+                .iter()
+                .all(|field| index[*field] == plan[*field]),
+            ["schema", "source", "version", "mathlib"]
+                .iter()
+                .all(|field| index[*field] == plan[*field])
+                && targets.keys().eq(planned.keys()),
+        ) {
+            1 => return Err("staged module publication kind differs from plan".into()),
+            2 => return Err("staged publication input version differs from plan".into()),
+            3 => return Err("staged module index differs from publication plan".into()),
+            _ => {}
+        }
+        let mut members: BTreeMap<&str, Vec<(&str, &Value)>> = BTreeMap::new();
+        for (name, row) in targets {
+            let mut input = row.as_object().ok_or("invalid indexed target")?.clone();
+            input.insert("shard".into(), planned[name]["shard"].clone());
+            if Value::Object(input) != planned[name] {
+                return Err(
+                    format!("staged module inputs differ from publication plan: {name}").into(),
+                );
+            }
+            members
+                .entry(field(row, "shard")?)
+                .or_default()
+                .push((name, &row["key"]));
+        }
+        let shards = index["shards"].as_object().ok_or(SHARD_MISMATCH)?;
+        if !members
+            .keys()
+            .copied()
+            .eq(shards.keys().map(String::as_str))
+        {
+            return Err(SHARD_MISMATCH.into());
+        }
+        for (group, row) in shards {
+            let members = &members[group.as_str()];
+            let names: Vec<_> = members.iter().map(|(name, _)| name).collect();
+            let domain = if index["kind"].is_null() {
+                json!(SCHEMA)
+            } else {
+                json!([SCHEMA, index["kind"]])
+            };
+            let address = fingerprint(&json!([domain, plan["mathlib"], members]))?;
+            if !group_matches(
+                row["members"] == json!(names),
+                row["fingerprint"] == address,
+            ) {
+                return Err(SHARD_MISMATCH.into());
+            }
+        }
+        let verified = index["compiler_imports_verified"].as_f64() == Some(1.0)
+            || index["compiler_imports_verified"] == true;
+        if !imports_admitted(truthy(&plan["compiler_dag"]["coherent"]), verified) {
+            return Err(
+                "existing immutable compiler index has no verified import selection".into(),
+            );
+        }
+        Ok(())
+    }
+
+    // Python's compact JSON encodes non-ASCII scalars as UTF-16 escape sequences.
+    fn fingerprint(value: &Value) -> Result<String> {
+        let serialized = serde_json::to_string(value)?;
+        let mut encoded = String::with_capacity(serialized.len());
+        for character in serialized.chars() {
+            if character >= '\u{7f}' {
+                use std::fmt::Write;
+                for word in character.encode_utf16(&mut [0; 2]) {
+                    write!(encoded, "\\u{word:04x}")?;
+                }
+            } else {
+                encoded.push(character);
+            }
+        }
+        Ok(format!("{:x}", Sha256::digest(encoded)))
+    }
+
+    fn confirm_shards(observer: &mut Observer, shards: &Map<String, Value>) -> Result<bool> {
+        let mut unconfirmed = Vec::new();
+        for row in shards.values() {
+            let owner = field(row, "version")?;
+            if !shard_tag(owner) {
+                return Err("invalid module cache release tag".into());
+            }
+            let name = field(row, "asset")?;
+            let catalog = observer.catalog(owner)?;
+            let asset = catalog.get(name);
+            let status = confirmation(
+                asset.is_some(),
+                uploaded(asset),
+                asset.is_some_and(|asset| asset["size"] == row["bytes"]),
+                asset.is_some_and(|asset| {
+                    row["sha256"]
+                        .as_str()
+                        .is_some_and(|sha| asset["digest"] == format!("sha256:{sha}"))
+                }),
+            );
+            if status != 1 {
+                unconfirmed.push((owner, name));
+            }
+        }
+        for (owner, name) in &unconfirmed {
+            if observer.catalog(owner)?.contains_key(*name) {
+                return Err(
+                    format!("compiler shard conflicts with the staged index: {name}").into(),
+                );
+            }
+        }
+        Ok(unconfirmed.is_empty())
+    }
+
+    pub fn run(args: &[OsString]) -> ExitCode {
+        fn execute(args: &[OsString]) -> Result<()> {
+            let [repository, root, plan_arg, path] = args else {
+                return Err("usage: check-staged-compiler --repository ROOT --plan PLAN".into());
+            };
+            if repository != "--repository" || plan_arg != "--plan" {
+                return Err("usage: check-staged-compiler --repository ROOT --plan PLAN".into());
+            }
+            let mut observer = Observer::start(root)?;
+            let plan = observer.read(json!(["plan", Path::new(path)]))?;
+            let complete = check(&mut observer, &plan)?;
+            write_output("staged_complete", if complete { "true" } else { "false" })
+        }
+
+        match execute(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}

@@ -88,6 +88,12 @@
           "test:benchmark-producer-inputs-policy"
         ],
         "report_path": ".chrono-harness/state/benchmark-producer-inputs-policy/check.json"
+      },
+      "compiler-cache-tests": {
+        "tests": [
+          "test:compiler-cache-tests"
+        ],
+        "report_path": ".chrono-harness/state/compiler-cache-tests/check.json"
       }
     },
     "shared_operations": {},

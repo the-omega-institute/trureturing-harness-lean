@@ -14,7 +14,7 @@ pub use native::main;
 mod native {
     use super::same_executable_mode;
     use crate::policy::{
-        accepts_supervisor_command, entry, needs_report_inputs, select, supervisor_worker_status,
+        accepts_supervisor_command, entry, needs_report_inputs, select, supervisor_status_override,
         Action, Entry, Observed,
     };
     use std::collections::BTreeSet;
@@ -384,20 +384,6 @@ mod native {
     }
 
     fn compiler_supervisor(args: &[OsString]) -> u8 {
-        // Only the packaged backend calls this after waiting for its worker.
-        if let [flag, timed_out, wait_status] = args {
-            if flag == "--worker-status" {
-                if let (Some("0" | "1"), Some(status)) = (
-                    timed_out.to_str(),
-                    wait_status.to_str().and_then(|value| value.parse().ok()),
-                ) {
-                    println!("{}", supervisor_worker_status(timed_out == "1", status));
-                    return 0;
-                }
-                eprintln!("{SUPERVISOR}: invalid worker status");
-                return 2;
-            }
-        }
         if matches!(args, [flag] if flag == "--help") {
             println!("{SUPERVISOR_USAGE}");
             return 0;
@@ -436,7 +422,13 @@ mod native {
                 require_file(&package.join(path))?;
             }
             let mut bash = Command::new("bash");
-            bash.arg(&script).arg(host).arg(&exe).arg(role).args(worker);
+            bash.arg(&script).arg(host).arg(role);
+            // An empty override tells Bash to preserve its actual wait status.
+            for timed_out in [false, true] {
+                let status = supervisor_status_override(timed_out);
+                bash.arg(status.map(|code| code.to_string()).unwrap_or_default());
+            }
+            bash.args(worker);
             Ok(bash)
         };
         match invocation() {

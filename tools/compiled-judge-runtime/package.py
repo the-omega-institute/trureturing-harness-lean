@@ -167,11 +167,11 @@ def supervisor_payload(tools_git, executable, payload):
         raise ValueError("expected one argument parser in the pinned supervisor")
     start = source.index(parser_start)
     end = source.index(parser_end, start)
-    # The standalone native entry validates the public CLI. The no-slot
-    # backend receives three private positional operands before the worker.
+    # The native entry supplies the host, role and two status overrides before
+    # the worker argv. BUILD_TIMED_OUT selects the applicable override.
     replace_once(script, (
-        (source[start:end], b'\nREPOSITORY_ROOT="$1"\nNATIVE_SUPERVISOR="$2"\nROLE="$3"\n'
-         b'shift 3\nLEAN_SLOT=0\n'),
+        (source[start:end], b'\nREPOSITORY_ROOT="$1"\nROLE="$2"\nSTATUS_OVERRIDES=("$3" "$4")\n'
+         b'shift 4\nLEAN_SLOT=0\n'),
         (b'REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"',
          b'SUPPORT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"'),
         (b'$REPOSITORY_ROOT/tools/scripts/lib/resource-observation-lib.sh',
@@ -181,7 +181,7 @@ def supervisor_payload(tools_git, executable, payload):
          b'if [[ -f "$SUPPORT_ROOT/tools/scripts/lib/maintenance-log-lib.sh" ]]; then\n'
          b'  source "$SUPPORT_ROOT/tools/scripts/lib/maintenance-log-lib.sh"'),
         (b'if [[ "$BUILD_TIMED_OUT" == "1" ]]; then rc=124; fi\nexit "$rc"\n',
-         b'rc="$("$NATIVE_SUPERVISOR" --worker-status "$BUILD_TIMED_OUT" "$rc")"\nexit "$rc"\n'),
+         b'exit "${STATUS_OVERRIDES[$BUILD_TIMED_OUT]:-$rc}"\n'),
     ))
     replace_once(payload / MAINTENANCE_LIB, (
         (b'$repository/tools/scripts/maintenance_log.py', b'$SUPPORT_ROOT/tools/scripts/maintenance_log.py'),

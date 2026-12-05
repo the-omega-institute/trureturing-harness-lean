@@ -2,11 +2,13 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
+use std::time::Duration;
 
 const ENTRY: &str = "trureturing-report-supervisor";
 const SCRIPT: &str = "tools/scripts/report/report-supervisor.sh";
@@ -27,6 +29,7 @@ const LAYER: [&str; 11] = [
 ];
 const EXTERNAL: &str = "independent compiler";
 const WORKER_OUTPUT: &[u8] = b"worker stdout \xff";
+const WORKER_ERROR: &[u8] = b"worker stderr \xfe\n";
 
 fn external_args() -> [&'static OsStr; 4] {
     [
@@ -225,6 +228,46 @@ pub fn mock(name: &str) -> bool {
             std::thread::park();
         }
     }
+    if mode == "orphan-parent" {
+        assert!(unsafe { libc::setsid() } > 0);
+        Command::new(env::current_exe().unwrap())
+            .env("SUPERVISOR_TEST", "orphan")
+            .env("ORPHAN_PARENT", process::id().to_string())
+            .spawn()
+            .unwrap();
+        return true;
+    }
+    if mode == "orphan" {
+        // The worker closes this pipe only after the intermediate parent exits.
+        let mut byte = [0];
+        assert_eq!(io::stdin().read(&mut byte).unwrap(), 0);
+        let parent = var("ORPHAN_PARENT").to_str().unwrap().parse().unwrap();
+        assert_ne!(unsafe { libc::getppid() }, parent);
+        assert_eq!(unsafe { libc::getpgrp() }, parent);
+        assert!(unsafe { libc::fcntl(9, libc::F_GETFD) } >= 0);
+        let lock = File::create(var("ORPHAN_LOCK")).unwrap();
+        lock.lock().unwrap();
+        let ready = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        ready
+            .connect(var("ORPHAN_READY").to_str().unwrap())
+            .unwrap();
+        ready
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        ready.send(b"R").unwrap();
+        let _ = ready.recv(&mut byte);
+        return true;
+    }
+    if mode == "unrelated" {
+        let mut byte = [0];
+        process::exit(
+            if io::stdin().read_exact(&mut byte).is_ok() && byte == [b'P'] {
+                0
+            } else {
+                1
+            },
+        );
+    }
     let args: Vec<_> = env::args_os().skip(1).collect();
     match name {
         "df" => {
@@ -281,6 +324,37 @@ pub fn mock(name: &str) -> bool {
                 assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
                 panic!("SIGTERM did not terminate the worker");
             }
+            if mode == "revoke-entry" || mode == "remove-entry" {
+                let entry = var("PRIVATE_SUPERVISOR_ENTRY");
+                if mode == "revoke-entry" {
+                    fs::set_permissions(entry, fs::Permissions::from_mode(0o644)).unwrap();
+                } else {
+                    fs::remove_file(entry).unwrap();
+                }
+                io::stdout().write_all(WORKER_OUTPUT).unwrap();
+                io::stdout().flush().unwrap();
+                io::stderr().write_all(WORKER_ERROR).unwrap();
+                if mode == "remove-entry" {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            }
+            if mode == "orphan-worker" {
+                let mut parent = Command::new(env::current_exe().unwrap())
+                    .env("SUPERVISOR_TEST", "orphan-parent")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let ready = parent.stdin.take().unwrap();
+                assert!(parent.wait().unwrap().success());
+                drop(ready);
+                loop {
+                    std::thread::park();
+                }
+            }
             process::exit(37);
         }
         "python3" => {
@@ -314,6 +388,111 @@ pub fn mock(name: &str) -> bool {
         name => panic!("unexpected supervisor mock {name}"),
     }
     true
+}
+
+fn unavailable_entry(root: &Path, payload: &Path) {
+    let mut outcomes = Vec::new();
+    for (mode, timeout) in [("revoke-entry", "0"), ("remove-entry", "3")] {
+        let case = root.join(mode);
+        let package = case.join("package");
+        for name in [
+            "LICENSE",
+            "provenance.json",
+            ENTRY,
+            SCRIPT,
+            OBSERVATION,
+            "tools/scripts/lib/maintenance-log-lib.sh",
+            MAINTENANCE,
+        ] {
+            let target = package.join(name);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::copy(payload.join(name), target).unwrap();
+        }
+        let f = Package::new(&case, package);
+        let entry = f.path.join(ENTRY);
+        let role = "lean-release-build";
+        let mut command = f.invoke(role);
+        f.maintenance(&mut command);
+        let output = command
+            .arg(f.bin.join(EXTERNAL))
+            .args(external_args())
+            .env("SUPERVISOR_TEST", mode)
+            .env("PRIVATE_SUPERVISOR_ENTRY", &entry)
+            .env("STRATALINT_BUILD_TIMEOUT_SECONDS", timeout)
+            .output()
+            .unwrap();
+        if mode == "revoke-entry" {
+            assert_eq!(fs::metadata(entry).unwrap().permissions().mode() & 0o111, 0);
+        } else {
+            assert!(!entry.exists());
+            status(
+                &output,
+                output.status.code().unwrap(),
+                "build exceeded 3s wall-clock budget",
+            );
+        }
+        let observed = output.status.code().unwrap();
+        f.observed(&output, role, observed);
+        assert_eq!(output.stdout, WORKER_OUTPUT);
+        assert!(output
+            .stderr
+            .windows(WORKER_ERROR.len())
+            .any(|line| line == WORKER_ERROR));
+        outcomes.push(observed);
+    }
+    assert_eq!(outcomes, [37, 124], "revoked entry, then removed entry");
+    println!("unavailable supervisor entry preserved exit 37 and timeout 124");
+}
+
+fn orphan_cleanup(f: &Package, root: &Path) {
+    let role = "lean-layer-0";
+    let lock = root.join("orphan.lock");
+    let ready = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    ready
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut unrelated = Command::new(env::current_exe().unwrap())
+        .env_clear()
+        .env("SUPERVISOR_TEST", "unrelated")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut command = f.invoke(role);
+    f.maintenance(&mut command);
+    let child = command
+        .arg(f.bin.join(EXTERNAL))
+        .args(external_args())
+        .env("SUPERVISOR_TEST", "orphan-worker")
+        .env("ORPHAN_LOCK", &lock)
+        .env("ORPHAN_READY", ready.local_addr().unwrap().to_string())
+        .env("STRATALINT_BUILD_TIMEOUT_SECONDS", "30")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut message = [0; 2];
+    let announcement = ready.recv_from(&mut message);
+    let term = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let output = child.wait_with_output().unwrap();
+    let probe = unrelated.stdin.take().unwrap().write_all(b"P");
+    let unrelated_status = unrelated.wait().unwrap();
+
+    let (length, peer) = announcement.expect("orphan did not announce readiness");
+    let orphan_exit = File::options()
+        .read(true)
+        .write(true)
+        .open(lock)
+        .unwrap()
+        .try_lock();
+    // Release a surviving orphan before reporting a cleanup failure.
+    let _ = ready.send_to(b"X", peer);
+    assert_eq!(&message[..length], b"R");
+    assert_eq!(term, 0);
+    f.observed(&output, role, 143);
+    orphan_exit.expect("marker-only orphan survived supervisor TERM");
+    probe.unwrap();
+    assert!(unrelated_status.success());
+    println!("TERM cleaned up the marker-only orphan and spared the unrelated worker");
 }
 
 fn archived(root: &Path, path: PathBuf) {
@@ -422,6 +601,7 @@ fn archived(root: &Path, path: PathBuf) {
         .unwrap();
     status(&output, 124, "build exceeded 1s wall-clock budget");
     f.observed(&output, role, 124);
+    orphan_cleanup(&f, root);
 }
 
 pub fn run() {
@@ -432,6 +612,7 @@ pub fn run() {
     let root = temporary.path().canonicalize().unwrap();
     admission(&root);
     if let Some(path) = env::var_os("COMPILER_SUPERVISOR_TEST_PAYLOAD") {
+        unavailable_entry(&root, Path::new(&path));
         archived(&root, path.into());
         println!("archived compiler supervisor controls passed");
     }

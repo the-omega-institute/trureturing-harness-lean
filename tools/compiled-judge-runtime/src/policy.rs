@@ -129,14 +129,14 @@ pub fn accepts_supervisor_command(role: &[u8], worker_words: usize) -> bool {
 }
 
 /// A deadline termination overrides the status returned by the worker wait.
-#[cfg_attr(verus_keep_ghost, verus_spec(status => ensures
-    timed_out ==> status == 124,
-    !timed_out ==> status == wait_status,
+#[cfg_attr(verus_keep_ghost, verus_spec(override_status => ensures
+    timed_out ==> override_status == Some(124u8),
+    !timed_out ==> override_status == None::<u8>,
 ))]
-pub fn supervisor_worker_status(timed_out: bool, wait_status: u8) -> u8 {
+pub fn supervisor_status_override(timed_out: bool) -> Option<u8> {
     if timed_out {
-        124
+        Some(124)
     } else {
-        wait_status
+        None
     }
 }

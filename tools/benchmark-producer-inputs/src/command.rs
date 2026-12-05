@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const CONTENT: &[&str] = &[
+pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(super) const CONTENT: &[&str] = &[
     "Blueprint/",
     "D5/",
     "Golden/Frozen/state/",
@@ -21,7 +21,7 @@ const BOUND: &[&str] = &[
 ];
 const MANIFEST: &str = "lean-report-inputs.json";
 
-fn git(repo: &str, args: &[&str], data: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(super) fn git(repo: &str, args: &[&str], data: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut child = Command::new("git")
         .arg("--literal-pathspecs")
         .arg("-C")
@@ -45,7 +45,7 @@ fn git(repo: &str, args: &[&str], data: Option<&[u8]>) -> Result<Vec<u8>> {
     Ok(result.stdout)
 }
 
-fn tree(repo: &str, sha: &str) -> Result<BTreeMap<String, String>> {
+pub(super) fn tree(repo: &str, sha: &str) -> Result<BTreeMap<String, String>> {
     if sha.len() != 40
         || !sha
             .bytes()
@@ -67,7 +67,7 @@ fn tree(repo: &str, sha: &str) -> Result<BTreeMap<String, String>> {
 
 /// Match the case-sensitive FILEMAP language used by the released Inspector.
 /// A double star followed by slash includes zero directory components.
-fn matches(pattern: &[u8], path: &[u8]) -> bool {
+pub(super) fn matches(pattern: &[u8], path: &[u8]) -> bool {
     if pattern.starts_with(b"**/") {
         return matches(&pattern[3..], path)
             || path
@@ -120,7 +120,7 @@ struct Registration {
     inspector_sources: PathSet,
 }
 
-fn pattern(s: &str) -> Result<&str> {
+pub(super) fn pattern(s: &str) -> Result<&str> {
     if s.trim() != s
         || s.bytes()
             .any(|b| !(32..=126).contains(&b) || b == b'?' || b == b'\\')
@@ -241,8 +241,20 @@ fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Res
 pub(super) fn entry() {
     let a: Vec<_> = std::env::args().skip(1).collect();
     if a == ["--help"] {
-        println!("usage: trureturing-benchmark-producer-inputs CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
+        println!("usage: trureturing-benchmark-producer-inputs [paired-filemap] CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
         return;
+    }
+    if let [operation, candidate, revision, historical, base] = a.as_slice() {
+        if operation == "paired-filemap" {
+            match crate::filemap::paired(candidate, revision, historical, base) {
+                Ok(text) => print!("{text}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
     }
     let result: Result<_> = match a.as_slice() {
         [candidate, revision, historical, base] => project(candidate,revision,historical,base),

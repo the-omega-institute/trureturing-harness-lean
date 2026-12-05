@@ -26,7 +26,8 @@
       "dependency-cache-policy",
       "frozen-refresh-policy",
       "deposit-policy",
-      "lean-toolchain-policy"
+      "lean-toolchain-policy",
+      "benchmark-producer-inputs-policy"
     ],
     "bind": [
       "base",

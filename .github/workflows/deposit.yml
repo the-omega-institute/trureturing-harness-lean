@@ -55,13 +55,15 @@ jobs:
               -p:UseAppHost=false -p:RestoreLockedMode=true "-p:PathMap=$PWD=/trureturing-tools" \
               --output "$RUNNER_TEMP/deposit-managed"
           )
-          python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$asset.tar.gz"
-          python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$RUNNER_TEMP/repeat.tar.gz"
+          python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$asset.tar.gz" --source-root pinned-tools-source
+          python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$RUNNER_TEMP/repeat.tar.gz" --source-root pinned-tools-source
           cmp "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"
           mkdir "$RUNNER_TEMP/issued-deposit"
           tar -xzf "$asset.tar.gz" -C "$RUNNER_TEMP/issued-deposit"
           cmp "$binary" "$RUNNER_TEMP/issued-deposit/trureturing-lean-deposit"
           cd pinned-tools-source
+          writer=tools/StrataLint.Cli/Commands/Ledger/DagLedgerAlignWriter.cs
+          cmp "$writer" "$RUNNER_TEMP/issued-deposit/sources/$writer"
           ledger="$RUNNER_TEMP/issued-deposit/managed/StrataLint.dll"
           rc=0
           dotnet "$ledger" deposit-header-check > "$RUNNER_TEMP/header.log" 2>&1 || rc=$?

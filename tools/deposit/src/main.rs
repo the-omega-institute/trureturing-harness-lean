@@ -291,8 +291,17 @@ for name in names:
     path = managed / name
     path.write_bytes(name.encode())
     expected[str(path)] = (path.read_bytes(), 0o644)
+command = [sys.executable, "-I", "-B", "package.py", driver, managed]
+subprocess.run([*command, "driver-only.tar.gz"], check=True)
+with tarfile.open("driver-only.tar.gz") as bundle:
+    assert sorted(bundle.getnames()) == sorted(expected)
+writer = Path("tools/StrataLint.Cli/Commands/Ledger/DagLedgerAlignWriter.cs")
+pinned = Path("pinned-tools-source")
+(pinned / writer).parent.mkdir(parents=True)
+(pinned / writer).write_bytes(b"internal static class DagLedgerAlignWriter {}\n")
+expected["sources/" + writer.as_posix()] = ((pinned / writer).read_bytes(), 0o644)
 for output in ("first.tar.gz", "repeat.tar.gz"):
-    subprocess.run([sys.executable, "-I", "-B", "package.py", driver, managed, output], check=True)
+    subprocess.run([*command, output, "--source-root", pinned], check=True)
 with tarfile.open("first.tar.gz") as bundle:
     assert sorted(bundle.getnames()) == sorted(expected)
     for member in bundle.getmembers():

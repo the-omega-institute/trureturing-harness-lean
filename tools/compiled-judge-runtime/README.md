@@ -72,3 +72,21 @@ Use `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST ensure-cac
 `trureturing-compiled-judge-runtime --host-root HOST restore-pr-reports SELECTION` runs the current PR report-cache reader for the supplied selection. It reads the roots and members once, validates the Lean module names, and passes that snapshot to the host's existing read-only report transport. The authenticated aggregate route uses the host's installed readers. A retired checkout activates the packaged archive readers and the host's pinned Reg workspace and provides the packaged managed utility reader to the same transport. The independently pinned PR Report facets reader lives in the release under `pr-report-readers/`.
 
 `policy::entry` checks the operand count. `policy::accepts_report_selection` accepts the selection exactly when the names are valid and every root is a member. JSON decoding, filesystem reads, the installed Reg workspace and the remaining report-cache transport are trusted inputs to these decisions. The activation controls exercise both host layouts, repeated and empty selections, invalid entries and the child exit code.
+
+## Run the standalone report supervisor
+
+The Lean #209 rollback baseline provides `trureturing-report-supervisor --host-root HOST --role ROLE -- COMMAND [ARG ...]` for the compile checkpoint, Release seed and cache slice. Install the platform archive with its flat layout and keep the executable name. Pass the live checkout root as `HOST` and invoke from the caller's working directory.
+
+The launcher resolves `HOST` to an existing directory, then replaces itself with Bash and passes every argument after `HOST` to the pinned script. The shell parses the historical role and runs the worker with the supplied argument vector, working directory and inherited streams. TERM sent to the launcher PID reaches the shell that owns the worker group. The shell creates scratch, relays output, and cleans up the worker group and observed descendants. An invalid role or an expired outer deadline at admission returns 2. A running worker terminated at either deadline returns 124. The shell reads the clock and selects the deadline at the historical points in the run.
+
+The archive uses the supervisor, resource library, maintenance shell helper and Python emitter from tools revision `46ede580147cee8cf0cf0f717e274ee7b7e017a7`. The packager adjusts support paths in the supervisor and maintenance helper so they load code from the archive and use the live host root for disk observation and maintenance. It copies the resource library and emitter byte for byte. With `TRURETURING_MAINTENANCE_SCRIPT=lean-report`, the helper can log the run and pass its run ID to the worker. The caller supplies Bash, the worker and its compiler inputs.
+
+```sh
+python3 -I -B tools/compiled-judge-runtime/package.py --compiler-supervisor /absolute/tools-git \
+  /absolute/build/release/trureturing-compiled-judge-runtime \
+  /absolute/stage/trureturing-report-supervisor-PLATFORM.tar.gz
+```
+
+This mode packages the existing native build, four shell and Python files, the tools license and provenance. It needs the pinned Git objects and can run without .NET.
+
+Hosts with an installed aggregate and hosts that have retired it use the same standalone archive and invocation. To roll back from a later supervisor release, select this baseline's archive URL and digest in the existing platform pin and install it.

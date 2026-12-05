@@ -54,6 +54,10 @@ mod native {
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
+    const SUPERVISOR: &str = "trureturing-report-supervisor";
+    const SUPERVISOR_SCRIPT: &str = "tools/scripts/report/report-supervisor.sh";
+    const SUPERVISOR_USAGE: &str =
+        "Usage: trureturing-report-supervisor --host-root HOST --role ROLE -- COMMAND [ARG ...]";
     const USAGE: &str =
         "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION]";
 
@@ -376,6 +380,49 @@ mod native {
         }
     }
 
+    fn compiler_supervisor(args: &[OsString]) -> u8 {
+        if matches!(args, [flag] if flag == "--help") {
+            println!("{SUPERVISOR_USAGE}");
+            return 0;
+        }
+        let [host_flag, host, shell_args @ ..] = args else {
+            eprintln!("{SUPERVISOR_USAGE}");
+            return 2;
+        };
+        if host_flag != "--host-root" || host.is_empty() {
+            eprintln!("{SUPERVISOR_USAGE}");
+            return 2;
+        }
+
+        let invocation = || -> Result<Command> {
+            let host = Path::new(host).canonicalize()?;
+            if !host.is_dir() {
+                return Err(format!("expected a host directory at {}", host.display()).into());
+            }
+            let exe = env::current_exe()?.canonicalize()?;
+            let script = exe.parent().unwrap().join(SUPERVISOR_SCRIPT);
+            let mut bash = Command::new("bash");
+            bash.arg(script).arg(host).args(shell_args);
+            Ok(bash)
+        };
+        match invocation() {
+            Ok(mut bash) => {
+                // TERM must reach the shell that owns the process group and scratch.
+                let error = bash.exec();
+                eprintln!("{SUPERVISOR}: bash: {error}");
+                if error.kind() == io::ErrorKind::NotFound {
+                    127
+                } else {
+                    126
+                }
+            }
+            Err(error) => {
+                eprintln!("{SUPERVISOR}: {error}");
+                1
+            }
+        }
+    }
+
     fn make_proxy(args: &[OsString]) -> u8 {
         let nested_lean = matches!(args, [flag, host, target, targets]
         if flag == "-C" && Some(host.as_os_str()) == env::var_os(MAKE_ROOT).as_deref()
@@ -656,6 +703,9 @@ mod native {
         let args: Vec<_> = args.collect();
         if Path::new(&name).file_name() == Some(OsStr::new("make")) {
             return make_proxy(&args);
+        }
+        if Path::new(&name).file_name() == Some(OsStr::new(SUPERVISOR)) {
+            return compiler_supervisor(&args);
         }
         match args.as_slice() {
             [flag] if flag == "--help" => println!("{USAGE}"),

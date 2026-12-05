@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the original compiled-judge inputs and managed cache reader."""
+"""Package the compiled judge runtime or the standalone compiler supervisor."""
 
 import argparse
 import gzip
@@ -28,6 +28,13 @@ RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
 ARCHIVE_INPUTS = Path(__file__).with_name("archive-inputs.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
+SUPERVISOR = "trureturing-report-supervisor"
+SUPERVISOR_SCRIPT = Path("tools/scripts/report/report-supervisor.sh")
+MAINTENANCE_LIB = Path("tools/scripts/lib/maintenance-log-lib.sh")
+SUPERVISOR_FILES = (
+    "LICENSE", SUPERVISOR_SCRIPT, Path("tools/scripts/lib/resource-observation-lib.sh"),
+    MAINTENANCE_LIB, Path("tools/scripts/maintenance_log.py"),
+)
 MANAGED_COUNT = 39
 SOURCE_COUNT = 181
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
@@ -142,11 +149,47 @@ def package(payload, output):
                     archive.addfile(entry, contents)
 
 
+def replace_once(path, replacements):
+    source = path.read_bytes()
+    for old, new in replacements:
+        if source.count(old) != 1:
+            raise ValueError(f"expected exactly one support lookup in {path}: {old!r}")
+        source = source.replace(old, new, 1)
+    path.write_bytes(source)
+
+
+def supervisor_payload(tools_git, executable, payload):
+    extract(tools_git, payload, SUPERVISOR_FILES)
+    # Only the standalone variant separates the verified support tree from the
+    # live checkout. Its native entry supplies the first, private positional arg.
+    replace_once(payload / SUPERVISOR_SCRIPT, (
+        (b'export LC_ALL=C\n', b'export LC_ALL=C\n\nREPOSITORY_ROOT="$1"\nshift\n'),
+        (b'REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"',
+         b'SUPPORT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"'),
+        (b'$REPOSITORY_ROOT/tools/scripts/lib/resource-observation-lib.sh',
+         b'$SUPPORT_ROOT/tools/scripts/lib/resource-observation-lib.sh'),
+        (b'if [[ -f "$REPOSITORY_ROOT/tools/scripts/lib/maintenance-log-lib.sh" ]]; then\n'
+         b'  source "$REPOSITORY_ROOT/tools/scripts/lib/maintenance-log-lib.sh"',
+         b'if [[ -f "$SUPPORT_ROOT/tools/scripts/lib/maintenance-log-lib.sh" ]]; then\n'
+         b'  source "$SUPPORT_ROOT/tools/scripts/lib/maintenance-log-lib.sh"'),
+    ))
+    replace_once(payload / MAINTENANCE_LIB, (
+        (b'$repository/tools/scripts/maintenance_log.py', b'$SUPPORT_ROOT/tools/scripts/maintenance_log.py'),
+    ))
+    shutil.copyfile(executable, payload / SUPERVISOR).chmod(0o755)
+    provenance = {
+        "source": SOURCE, "revision": REVISION, "component": SUPERVISOR,
+        "support_root_adjustments": [str(SUPERVISOR_SCRIPT), str(MAINTENANCE_LIB)],
+    }
+    (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools_git", type=Path, help="local Git repository containing the pinned tools commit")
     parser.add_argument("runtime_binary", type=Path, help="built native runtime executable for this platform")
     parser.add_argument("output", type=Path, help="new .tar.gz path with an existing parent directory")
+    parser.add_argument("--compiler-supervisor", action="store_true", help="package only compiler supervision support")
     args = parser.parse_args()
     output = args.output.absolute()
     try:
@@ -173,6 +216,12 @@ def main():
         with tempfile.TemporaryDirectory(prefix=".compiled-judge-", dir=output.parent) as temporary:
             stage = Path(temporary).resolve()
             payload = stage / "payload"
+            archive = stage / "runtime.tar.gz"
+            if args.compiler_supervisor:
+                supervisor_payload(args.tools_git.resolve(), executable, payload)
+                package(payload, archive)
+                os.link(archive, output)
+                return
             managed_source = stage / "source"
             extract(args.tools_git.resolve(), payload, runtime_files + frozen_files + archive_files)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
@@ -201,7 +250,6 @@ def main():
             shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
-            archive = stage / "runtime.tar.gz"
             package(payload, archive)
             os.link(archive, output)
     except subprocess.CalledProcessError as error:

@@ -30,6 +30,10 @@ fn report_bootstrap() -> &'static str {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = "activation/compiler_supervisor.rs"]
+mod compiler_supervisor;
+
+#[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
 }
@@ -1046,8 +1050,18 @@ sys.exit(17)
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
+        if super::compiler_supervisor::mock(name) {
+            return;
+        }
         if env::var_os("FAKE_HOST").is_some() {
             mock(name);
+            return;
+        }
+        if env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--compiler-supervisor")
+        {
+            super::compiler_supervisor::run();
             return;
         }
         for test in [
@@ -1064,6 +1078,7 @@ sys.exit(17)
         ] {
             test();
         }
+        super::compiler_supervisor::run();
         io::stdout()
             .write_all(b"compiled judge runtime activation controls passed\n")
             .unwrap();

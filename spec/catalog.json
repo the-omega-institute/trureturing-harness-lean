@@ -54,6 +54,21 @@
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/153",
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/162"
       ]
+    },
+    {
+      "id": "lean/compiler-supervisor",
+      "title": "Independent supervision for checkpoint, Release seed and cache compilation",
+      "behavior": "The three no-slot compiler callers can select a standalone rollback baseline that runs the historical supervisor with private packaged support and observes the caller's live host filesystem.",
+      "acceptance": [
+        "The launcher consumes --host-root HOST and execs Bash. The pinned shell owns role admission and forwards the worker argument bytes, including literal leading flags and multiple modules after one --target. An invalid historical role exits 2.",
+        "The supervisor preserves caller working directory, streams, deadline results, TERM handling and descendant cleanup. Observation and maintenance records use the live host root.",
+        "The platform workflow exercises an extracted standalone archive on Linux x86-64, Linux ARM64 and macOS ARM64. Packaging uses the existing pinned tools source and can run without .NET.",
+        "Hosts with the aggregate installed and hosts that have retired it can roll back to this baseline by changing only the platform pin. Both use the same executable name and arguments."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/209"
+      ]
     }
   ],
   "deliveries": []

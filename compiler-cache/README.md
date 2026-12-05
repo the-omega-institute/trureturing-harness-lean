@@ -94,3 +94,22 @@ the regular compiler Release addressed by the source checkout's Git HEAD. It
 uses the installed publication inputs for authenticated GitHub HTTP and its
 shared request budget. The command prints the addressed Release after accepting
 an existing Release, creating one, or confirming a concurrent creation.
+
+The cold Release workflow calls
+`trureturing-compiler-publication cold-compiler-support --sparse-consumer SHA`
+from the selected source checkout. The caller passes the commit used by the
+job that would consume the sparse plan. The compiler publication component
+comes from the workflow revision's dedicated Mise profile. If the selected
+source has the compiler-layer action, its existing installer authenticates and
+prepares its aggregate before the command writes `supported=true`. A sparse
+preparer at the same commit enables `sparse=true`. Across commits, the
+consumer's aggregate SHA-256 must be valid and equal to the source's
+authenticated pin. An unavailable consumer pin is an error and a valid
+different pin leaves only `supported=true`. Output is appended to
+`GITHUB_OUTPUT` in that order. This command serves the aggregate-backed
+entry and leaves the standalone compiler capability unclassified.
+
+Verus checks the sparse route and its admission condition against the
+observations supplied by the native command. Git resolves the selected source,
+GitHub supplies the consumer pin, and the selected source's installer
+authenticates and prepares the archive.

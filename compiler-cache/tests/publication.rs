@@ -560,3 +560,21 @@ fn candidate_v4_requires_a_newly_installed_snapshot() {
         assert!(!exchange(&prefix).0);
     }
 }
+
+#[test]
+fn cold_support_skips_an_absent_compile_action() {
+    let root = std::env::temp_dir().join(format!("cold-support-test-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let output_path = root.join("output");
+    fs::write(&output_path, "existing=1\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .args(["cold-compiler-support", "--sparse-consumer", COMMIT])
+        .env("GITHUB_OUTPUT", &output_path)
+        .env_remove("GITHUB_REPOSITORY")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(output_path).unwrap(), "existing=1\n");
+    fs::remove_dir_all(root).unwrap();
+}

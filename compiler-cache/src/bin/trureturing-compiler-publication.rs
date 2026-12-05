@@ -31,6 +31,9 @@ mod staged_compiler;
 #[path = "../sparse_base.rs"]
 mod sparse_base;
 
+#[path = "../cold_support.rs"]
+mod cold_support;
+
 // This Cargo integration suite runs the publication binary with release fixtures.
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/publication.rs"]
@@ -738,6 +741,12 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "install-verification-base")
     {
         return sparse_base::install(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "cold-compiler-support")
+    {
+        return cold_support::runtime::run(&args[1..]);
     }
     if args
         .first()

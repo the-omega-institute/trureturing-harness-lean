@@ -55,16 +55,16 @@ fn joined(value: &[u8], front: &[u8], back: &[u8]) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
-    value@.len() == 40 && forall|j: int| 0 <= j < value@.len() ==>
+    value@.len() == width && forall|j: int| 0 <= j < value@.len() ==>
         (('0' as u8) <= (#[trigger] value@[j]) <= ('9' as u8) || ('a' as u8) <= value@[j] <= ('f' as u8))
 )))]
-pub fn commit_id(value: &[u8]) -> bool {
-    if value.len() != 40 {
+pub fn lowercase_hex(value: &[u8], width: usize) -> bool {
+    if value.len() != width {
         return false;
     }
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant value.len() == 40, i <= value.len(),
+        invariant value.len() == width, i <= value.len(),
             forall|j: int| 0 <= j < i ==>
                 (('0' as u8) <= (#[trigger] value@[j]) <= ('9' as u8) || ('a' as u8) <= value@[j] <= ('f' as u8)),
         decreases value.len() - i,
@@ -79,6 +79,14 @@ pub fn commit_id(value: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    value@.len() == 40 && forall|j: int| 0 <= j < value@.len() ==>
+        (('0' as u8) <= (#[trigger] value@[j]) <= ('9' as u8) || ('a' as u8) <= value@[j] <= ('f' as u8))
+)))]
+pub fn commit_id(value: &[u8]) -> bool {
+    lowercase_hex(value, 40)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures

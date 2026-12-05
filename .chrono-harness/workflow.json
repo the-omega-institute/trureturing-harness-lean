@@ -26,7 +26,8 @@
       "dependency-cache-policy",
       "frozen-refresh-policy",
       "deposit-policy",
-      "lean-toolchain-policy"
+      "lean-toolchain-policy",
+      "final-report-seed-policy"
     ],
     "bind": [
       "base",

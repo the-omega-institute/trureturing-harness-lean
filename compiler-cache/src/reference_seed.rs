@@ -1,6 +1,17 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// Both embeddings belong to the compiled entry's dependency graph.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn inspector_origin_reader() -> &'static str {
+    include_str!("reference_origin.py")
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn cache_shard_reader() -> &'static str {
+    include_str!("reference_shard.py")
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
     selected == ((typed && typed_left) || (!typed && plain_left > 0)),
 ))]
@@ -409,7 +420,7 @@ mod runtime {
 
     fn origin_readout(executable: &Path, root: &Path, inspector: &Path) -> Result<Value> {
         let output = Command::new("python3")
-            .args(["-I", "-B", "-c", include_str!("reference_origin.py")])
+            .args(["-I", "-B", "-c", super::inspector_origin_reader()])
             .arg(inspector.parent().ok_or("missing Inspector directory")?)
             .arg(root)
             .arg(executable)
@@ -590,7 +601,7 @@ mod runtime {
         request: &Value,
     ) -> Result<T> {
         let mut child = Command::new("python3")
-            .args(["-I", "-B", "-c", include_str!("reference_shard.py")])
+            .args(["-I", "-B", "-c", super::cache_shard_reader()])
             .arg(package)
             .arg(root)
             .env("COMPILER_CACHE_UTILITY_READER", utility)

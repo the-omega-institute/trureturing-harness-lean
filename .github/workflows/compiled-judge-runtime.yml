@@ -81,6 +81,8 @@ jobs:
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         with:
           version: 2026.11.12
+          working_directory: ${{ runner.temp }}
+          env: false
           install: false
           cache: false
       - name: Verify the production admission decision

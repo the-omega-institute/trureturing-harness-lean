@@ -40,9 +40,17 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 #[cfg(not(verus_keep_ghost))]
 fn invoke(root: &Path, args: &[&str], request: &Value) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"))
-        .arg(root)
-        .args(args)
+    run_request(
+        Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"))
+            .arg(root)
+            .args(args),
+        request,
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn run_request(command: &mut Command, request: &Value) -> std::process::Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -151,6 +159,41 @@ fn fresh_build_reads_without_a_restore_stamp_and_no_build_remains_partial() {
         assert_eq!(report["acquisition"]["status"], expected);
         assert_eq!(report["acquisition"]["reader_exit"].as_i64(), reader);
         assert!(report["queries"][0]["external_value_user_count"].is_null());
+    }
+
+    let workspace = root.join("Meta/lean-build-workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("mise.toml"), "").unwrap();
+    let installed = root.join("pinned runtime");
+    fs::create_dir_all(installed.join("managed")).unwrap();
+    let assembly = installed.join("managed/StrataLint.Lean.dll");
+    fs::write(&assembly, "published assembly").unwrap();
+
+    let mise = root.join("mise");
+    fs::write(&mise, "#!/bin/sh\n[ \"$PWD\" = \"$TEST_PROFILE\" ] && [ \"$#\" = 2 ] && [ \"$1\" = where ] && [ \"$2\" = http:trureturing-compiled-judge-runtime ] || exit 3\nprintf '%s\\n' \"$TEST_INSTALL\"\n").unwrap();
+    fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("tools/scripts/worktree/lean-cache-run.sh"),
+        "test \"$STRATALINT_LEAN_PRODUCER_DLL\" = \"$TEST_EXPECTED\" || exit 4\nshift 4\nexec \"$@\"\n").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for supplied in [None, Some(root.join("explicit assembly.dll"))] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"));
+        cmd.arg(root)
+            .env("PATH", &path)
+            .env("TEST_PROFILE", workspace.canonicalize().unwrap())
+            .env("TEST_INSTALL", &installed)
+            .env("TEST_EXPECTED", supplied.as_ref().unwrap_or(&assembly))
+            .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+        if let Some(explicit) = supplied {
+            cmd.env("STRATALINT_LEAN_PRODUCER_DLL", explicit);
+        }
+        let output = run_request(&mut cmd, &request);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["acquisition"]["status"], "built", "{report}");
+        assert_eq!(report["acquisition"]["reader_exit"], 0);
     }
 }
 

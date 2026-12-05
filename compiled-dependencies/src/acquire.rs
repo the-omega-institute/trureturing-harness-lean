@@ -67,6 +67,49 @@ fn head(root: &Path) -> Result<String, Failure> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn cache_reader(root: &Path) -> Result<Command, Failure> {
+    let mut command = Command::new("/bin/bash");
+    command
+        .arg(root.join("tools/scripts/worktree/lean-cache-run.sh"))
+        .arg("lake");
+    let profile = root.join("Meta/lean-build-workspace");
+    if profile.join("mise.toml").is_file()
+        && std::env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|path| path.is_empty())
+    {
+        let installed = Command::new("mise")
+            .current_dir(profile)
+            .args(["where", "http:trureturing-compiled-judge-runtime"])
+            .output()?;
+        if !installed.status.success() {
+            return Err(format!(
+                "resolve the Lean build workspace ({}): {}",
+                installed.status,
+                String::from_utf8_lossy(&installed.stderr)
+            )
+            .into());
+        }
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let directory = Path::new(OsStr::from_bytes(
+            installed
+                .stdout
+                .strip_suffix(b"\n")
+                .unwrap_or(&installed.stdout),
+        ));
+        let assembly = directory.join("managed/StrataLint.Lean.dll");
+        if !assembly.is_absolute() || !assembly.is_file() {
+            return Err(format!(
+                "missing Lean cache reader assembly at {}",
+                assembly.display()
+            )
+            .into());
+        }
+        command.env("STRATALINT_LEAN_PRODUCER_DLL", assembly);
+    }
+    Ok(command)
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn execute(root: &Path, command: &mut Command) -> Result<i32, Failure> {
     let outcome = command
         .current_dir(root)
@@ -144,10 +187,7 @@ pub fn acquire(root: &Path, query: &Request, no_build: bool) -> Result<(Value, V
     let mut command = if no_build {
         Command::new("lake")
     } else {
-        let mut cmd = Command::new("/bin/bash");
-        cmd.arg(root.join("tools/scripts/worktree/lean-cache-run.sh"))
-            .arg("lake");
-        cmd
+        cache_reader(root)?
     };
     command
         .args(["-d", "tools/lean-inspector-reg", "env"])

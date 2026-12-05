@@ -11,3 +11,11 @@ The command reads the candidate commit's registered Lean, Inspector and Scribe p
 The report issuer independently validates the tool-owned inputs named by the same declaration when it builds and admits a full report.
 
 The `paired-filemap` operation takes the same two checkouts and commit IDs and writes the effective root FILEMAP to standard output. It carries forward the original literal declaration for a retained historical infrastructure file when the candidate removed both that file and its registration. Candidate declarations and historical content keep their existing registrations. The historical CLI reads the effective FILEMAP before comparing the same content delta under the same overlay.
+
+The ordinary comparison captures its original changed paths before applying any candidate files. In the historical checkout, run the published Scribe to select the affected Lean targets and write the benchmark manifests.
+
+```sh
+trureturing-benchmark-producer-inputs plan "$scope" "$changed" "$scribe" "$plan_directory"
+```
+
+The command requires the original commit for the selected benchmark scope. It passes that commit’s parent to Scribe, retains the complete Scribe selection in `plan.json`, and writes `changed`, `roots`, `documents` and `targets` together.

@@ -242,7 +242,17 @@ pub(super) fn entry() {
     let a: Vec<_> = std::env::args().skip(1).collect();
     if a == ["--help"] {
         println!("usage: trureturing-benchmark-producer-inputs [paired-filemap] CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
+        println!("       trureturing-benchmark-producer-inputs plan SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
         return;
+    }
+    if let [operation, scope, changed, scribe, directory] = a.as_slice() {
+        if operation == "plan" {
+            if let Err(error) = crate::plan::run(scope, changed, scribe, directory) {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            return;
+        }
     }
     if let [operation, candidate, revision, historical, base] = a.as_slice() {
         if operation == "paired-filemap" {

@@ -51,6 +51,12 @@ fn regular_release(same_tag: bool, draft: bool, prerelease: bool) -> bool {
     same_tag && !draft && !prerelease
 }
 
+// The HTTP transport is an external input to the verified retry policy.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn observer_script() -> &'static str {
+    include_str!("release_catalog_http.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -146,7 +152,7 @@ pub mod runtime {
             let exe = env::current_exe()?;
             let bin = exe.parent().ok_or("missing compiler-cache bin directory")?;
             let mut child = Command::new("python3")
-                .args(["-u", "-B", "-c", include_str!("release_catalog_http.py")])
+                .args(["-u", "-B", "-c", super::observer_script()])
                 .arg(bin.join("../lib/publication/tools/scripts/worktree"))
                 .current_dir(root)
                 .stdin(Stdio::piped())

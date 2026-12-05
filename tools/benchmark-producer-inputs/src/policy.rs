@@ -38,3 +38,12 @@ pub fn retired_lock(
 ) -> bool {
     ordinary && !candidate_tracks_lock && historical_tracks_lock
 }
+
+/// The ordinary benchmark carries the protected admission registration only for
+/// a selected Git tree that explicitly retired its aggregate pin.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result == (!candidate_has_pin && binding_registered)
+))]
+pub fn project_protected_admission(candidate_has_pin: bool, binding_registered: bool) -> bool {
+    !candidate_has_pin && binding_registered
+}

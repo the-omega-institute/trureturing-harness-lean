@@ -49,9 +49,10 @@ mod native {
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
+    const MAINTENANCE_LOG: &str = "tools/scripts/maintenance_log.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -210,6 +211,7 @@ mod native {
             .filter(|name| name.starts_with("tools/"))
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
+            .chain(matches!(entry, Entry::EnsureCache).then_some(MAINTENANCE_LOG))
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
@@ -498,6 +500,23 @@ mod native {
                 cache_reader(&mut build, package)?;
                 (build, "/bin/bash")
             }
+            Entry::EnsureCache | Entry::FetchMathlib => {
+                let mut cache = command("/bin/bash");
+                cache.current_dir(&root);
+                if matches!(entry, Entry::EnsureCache) {
+                    cache.arg("tools/scripts/worktree/lean-cache-ensure.sh");
+                } else {
+                    cache.args([
+                        "tools/scripts/worktree/lean-cache-run.sh",
+                        "lake",
+                        "exe",
+                        "cache",
+                        "get",
+                    ]);
+                }
+                cache_reader(&mut cache, package)?;
+                (cache, "/bin/bash")
+            }
             Entry::PrepareCache => {
                 let mut prepare = command("python3");
                 let inputs = if targets.is_empty() {
@@ -570,6 +589,8 @@ mod native {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
                     Some("frozen-refresh") => Entry::Frozen,
+                    Some("ensure-cache") => Entry::EnsureCache,
+                    Some("fetch-mathlib") => Entry::FetchMathlib,
                     Some("prepare-cache") => Entry::PrepareCache,
                     _ => Entry::Judge,
                 };

@@ -1,7 +1,6 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 mod leaf;
-#[cfg(not(verus_keep_ghost))]
 mod legacy_seed;
 mod policy;
 mod shard;
@@ -266,7 +265,7 @@ fn main() -> std::process::ExitCode {
         .collect();
     let result = match paths.as_slice() {
         [command, index] if command.as_os_str() == "legacy-seed-key" => {
-            match legacy_seed::validate(index) {
+            match legacy_seed::runtime::validate(index) {
                 Ok(key) => println!("{key}"),
                 Err(error) => {
                     eprintln!("legacy seed: {error}");

@@ -8,6 +8,10 @@ import sys
 import tempfile
 
 
+# Shared with the native seed layout decision test.
+SEED_LAYOUT_CASES = '[[[["D5.A","Reg.Ω"]],true],[[["0"],["1"],["2"],["3"],["4"],["5"],["6"],["7"],["8"]],false],[[["A","B","C","D","E"]],false]]'
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -34,7 +38,8 @@ def exercise(command):
             assert proc.returncode == (0 if key else 1), (proc.args, proc.stdout, proc.stderr)
             assert proc.stdout == ((key + "\n").encode() if key else b"")
 
-        base = record([["D5.A", "Reg.Ω"]], {})
+        layouts = json.loads(SEED_LAYOUT_CASES)
+        base = record(layouts[0][0], {})
         run(base, "lean-shard-index-v1-" + digest({}) + "-snapshot-23-4")
         domain = {"schema": "lean-actions-shards-v1", "mathlib": "a" * 40,
                   "os": "linux", "arch": "arm64", "runtime": "b" * 64}
@@ -59,8 +64,9 @@ def exercise(command):
         run(with_extras, "lean-shard-index-v1-" + digest({}) + "-snapshot-23-4")
         run(with_extras | {"required": {"extras": ["staged"]}})
         run(record([["A"], ["A"]], {}))
-        run(record([[str(i)] for i in range(9)], {}))
-        run(record([list("ABCDE")], {}))
+        for layout, accepted in layouts[1:]:
+            assert not accepted
+            run(record(layout, {}))
         run(b'{"owner":{},"owner":{}}')
         run(json.dumps(base).replace('"binding": {}', '"binding": {"x":1,"x":2}').encode())
         run(b' ' * (32 * 1024 * 1024 + 1))

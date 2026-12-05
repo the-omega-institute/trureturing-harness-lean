@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MANIFEST: &str = "compile-layer.json";
+const PENDING: &str = ".compile-layer-recovery-pending-v1";
 
 pub struct Arguments {
     pub stage: String,
@@ -321,15 +322,68 @@ fn conflict(path: &Path) -> Box<dyn std::error::Error> {
     .into()
 }
 
+fn reachable(root: &Path, path: &Path) -> io::Result<bool> {
+    let mut parent = root.to_owned();
+    if unsafe_parent(&parent)? {
+        return Ok(false);
+    }
+    for component in path.parent().into_iter().flat_map(Path::components) {
+        parent.push(component);
+        if unsafe_parent(&parent)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// A validated stage remains a second link to every inode we might publish.
+// Moving the directory into or out of PENDING is the transaction boundary.
+fn undo_pending(lake: &Path, build: &Path) -> Result<()> {
+    let pending = lake.join(PENDING);
+    if !exists(&pending)? {
+        return Ok(());
+    }
+    let outputs = pending.join("outputs");
+    let record = pending.join("paths.json");
+    if unsafe_parent(&pending)? || unsafe_parent(&outputs)? || !record.symlink_metadata()?.is_file()
+    {
+        return Err("invalid pending compiler recovery".into());
+    }
+    let paths: Vec<String> = serde_json::from_reader(File::open(record)?)?;
+    for name in paths {
+        if !safe_path(&name) {
+            return Err("invalid pending compiler output path".into());
+        }
+        let path = Path::new(&name);
+        if !reachable(&outputs, path)? {
+            return Err("invalid pending compiler output directory".into());
+        }
+        if !reachable(build, path)? {
+            continue;
+        }
+        let original = outputs.join(path).symlink_metadata()?;
+        if !original.is_file() {
+            return Err("invalid pending compiler output".into());
+        }
+        let dest = build.join(path);
+        match dest.symlink_metadata() {
+            Ok(meta) if meta.dev() == original.dev() && meta.ino() == original.ino() => {
+                fs::remove_file(dest)?;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let discard = tempfile::tempdir_in(lake)?;
+    fs::rename(pending, discard.path().join("abandoned"))?;
+    Ok(())
+}
+
 fn publish(target: &Path, stage: &Path, paths: impl Iterator<Item = PathBuf>) -> Result<()> {
     let paths: Vec<_> = paths.collect();
     for path in &paths {
-        for parent in path.ancestors().skip(1) {
-            if unsafe_parent(&target.join(parent))? {
-                return Err(conflict(path));
-            }
-        }
-        if exists(&target.join(path))? {
+        if !reachable(target, path)? || exists(&target.join(path))? {
             return Err(conflict(path));
         }
     }
@@ -428,6 +482,7 @@ pub fn recover(root: &Path, arguments: &Arguments, plan: Plan) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
+    undo_pending(&lake, &build)?;
     let source = root
         .join(&arguments.artifacts)
         .join(format!("{}.tar.gz", arguments.stage));
@@ -438,9 +493,24 @@ pub fn recover(root: &Path, arguments: &Arguments, plan: Plan) -> Result<()> {
         .ok()
         .filter(|file| file.metadata().is_ok_and(|meta| meta.is_file()))
         .ok_or_else(|| format!("unavailable compile layer: {}", source.display()))?;
-    let stage = tempfile::tempdir_in(&lake)?;
-    let paths = stage_archive(file, stage.path(), &plan)?;
-    publish(&build, stage.path(), paths.into_keys())
+    let scratch = tempfile::tempdir_in(&lake)?;
+    let staged = scratch.path().join("staged");
+    let outputs = staged.join("outputs");
+    fs::create_dir_all(&outputs)?;
+    let paths: Vec<_> = stage_archive(file, &outputs, &plan)?.into_keys().collect();
+    serde_json::to_writer(File::create(staged.join("paths.json"))?, &paths)?;
+    let pending = lake.join(PENDING);
+    fs::rename(&staged, &pending)?;
+    if let Err(error) = publish(&build, &pending.join("outputs"), paths.into_iter()) {
+        // Preserve the original failure. If cleanup itself fails, the next
+        // lock holder still has the complete pending stage to finish it.
+        if let Err(cleanup) = undo_pending(&lake, &build) {
+            return Err(format!("{error}; pending compiler recovery: {cleanup}").into());
+        }
+        return Err(error);
+    }
+    fs::rename(pending, staged)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 
 import argparse
 from io import BytesIO
+import fcntl
 import hashlib
 import json
 import os
@@ -135,6 +136,61 @@ def native(root, env, executable, artifacts, stage, *extra, code=0, marker=None)
                        stage, "--artifacts", artifacts, *extra], env, code, marker)
 
 
+def historical_reg_environment(root, env):
+    config = root / ".config/mise/conf.d"
+    tool = "http:trureturing-interface-inventory"
+    scoped = env | {"MISE_OVERRIDE_CONFIG_FILENAMES": "reg-interface.toml",
+                    "MISE_CEILING_PATHS": str(config.parent)}
+    mise = ["mise", "-C", config]
+    call(root, [*mise, "install", tool], scoped)
+    result = env.copy()
+    for name, binary in (("TRURETURING_REG_MANIFEST", "trureturing-reg-manifest"),
+                         ("TRURETURING_INTERFACE_INVENTORY", "trureturing-interface-inventory")):
+        path = run(root, *mise, "which", binary, "--tool", tool, env=scoped,
+                   stdout=subprocess.PIPE).stdout.strip()
+        assert Path(path).is_absolute() and os.access(path, os.X_OK), path
+        result[name] = path
+    return result
+
+
+def interrupted_replay(root, env, executable, artifacts):
+    archive = artifacts / "0.tar.gz"
+    records = read_archive(archive)
+    hashes = json.loads(records.pop("compile-layer.json"))["files"]
+    build = root / TARGET
+    pending = root / ".lake/.compile-layer-recovery-pending-v1"
+    for foreign in (True, False):
+        outputs = pending / "outputs"
+        for name, data in records.items():
+            path = outputs / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        (pending / "paths.json").write_text(json.dumps(sorted(records)))
+        first, second = sorted(records)[:2]
+        linked = build / first
+        linked.parent.mkdir(parents=True, exist_ok=True)
+        os.link(outputs / first, linked)
+        if foreign:
+            key = hashlib.sha256(os.fsencode((root / ".lake").resolve())).hexdigest()
+            guard = Path.home() / ".cache/stratalint-lean-cache-guards" / (key + ".lock")
+            with guard.open("a+b") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                native(root, env, executable, artifacts, "0", code=1, marker="cache writer guard is busy")
+                assert linked.samefile(outputs / first) and pending.is_dir()
+            neighbor = build / second
+            neighbor.parent.mkdir(parents=True, exist_ok=True)
+            neighbor.write_bytes(records[second])
+            before = neighbor.stat().st_ino
+            native(root, env, executable, artifacts, "0", code=1, marker="conflicts with a local artifact path")
+            assert neighbor.stat().st_ino == before and neighbor.read_bytes() == records[second]
+            assert not linked.exists()
+            neighbor.unlink()
+        else:
+            native(root, env, executable, artifacts, "0")
+            assert contents(build) == hashes
+        assert not pending.exists()
+
+
 def aggregate(root, source, executable, archive, env, artifacts, host):
     for name in AGGREGATE_FILES:
         path = root / name
@@ -147,8 +203,9 @@ def aggregate(root, source, executable, archive, env, artifacts, host):
     stamp = root / "tools/.release-sha256"
     assert stamp.read_text().strip() == pin
     producer = ["python3", "-B", SCRIPT, "build", "--artifacts", artifacts]
+    historical_env = historical_reg_environment(root, env)
     for stage in STAGES:
-        call(root, [*producer, "--stage", stage], env)
+        call(root, [*producer, "--stage", stage], historical_env)
     originals = artifacts.parent / "original-archives"
     shutil.copytree(artifacts, originals)
     expected_products = {}
@@ -167,7 +224,7 @@ def aggregate(root, source, executable, archive, env, artifacts, host):
     if host:
         original_script = shell(Path(os.environ["RECOVERY_FIXTURE_ORIGINAL_ACTION"]))
         for stage in STAGES:
-            execute_shell(root, env, original_script, stage)
+            execute_shell(root, historical_env, original_script, stage)
         assert not list(artifacts.iterdir()) and contents(root / TARGET) == expected_products
         shutil.rmtree(root / TARGET)
         for archive in originals.iterdir():
@@ -237,11 +294,12 @@ def aggregate(root, source, executable, archive, env, artifacts, host):
            marker="unknown Lean modules")
     native(root, env, executable, artifacts, "0", "--target", code=2, marker="expected at least one argument")
     assert not build.exists() and digest(staged) == digest(first)
-    native(root, env, executable, artifacts, "0")
+    interrupted_replay(root, env, executable, artifacts)
     assert digest(staged) == digest(first)
     assert "POISONED_HOST_RECOVERY" in (root / SCRIPT).read_text()
     assert stamp.read_text().strip() == pin
     return {"pin": pin, "identities": identities, "products": expected_products,
+            "interrupted_retry": True, "foreign_inode_preserved": True,
             "archives": {path.name: digest(path) for path in originals.iterdir()}}
 
 

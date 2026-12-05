@@ -108,5 +108,9 @@ files privately under `.lake`, checks for destination conflicts across the
 whole stage, and creates non-replacing links. On an installation error it
 rolls back its links and empty directories. Same-source Verus checks the
 member and publication decisions. Filesystem and decoder behavior are
-exercised by the packaged replay fixture. An abrupt termination during a
-multi-file publication can leave some linked outputs.
+exercised by the packaged replay fixture. During publication,
+`.lake/.compile-layer-recovery-pending-v1` holds the validated outputs and
+their relative paths. If publication is interrupted, the next recovery
+acquires the writer lock, removes links that still match those staged
+inodes, and retries from the archive. Replaced files retain their ownership
+and the normal destination-conflict checks apply.

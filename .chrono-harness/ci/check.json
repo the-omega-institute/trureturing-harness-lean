@@ -70,6 +70,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "scoped-benchmark-summary-policy": {
+        "tests": [
+          "test:scoped-benchmark-summary-policy"
+        ],
+        "report_path": ".chrono-harness/state/scoped-benchmark-summary-policy/check.json"
       }
     },
     "shared_operations": {},

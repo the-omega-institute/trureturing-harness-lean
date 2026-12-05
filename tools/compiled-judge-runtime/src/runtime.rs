@@ -13,7 +13,10 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, needs_report_inputs, select, Action, Entry, Observed};
+    use crate::policy::{
+        entry, host_route, needs_report_inputs, scoped_mathlib, select, Action, Entry, HostRoute,
+        Observed,
+    };
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -47,12 +50,17 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const CACHE_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
+    const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
+    const ISSUER: &str = "Meta/tools-release.json";
+    const ARCHIVE_STAMP: &str = "tools/.release-sha256";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ...]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -96,10 +104,18 @@ mod native {
         Ok(true)
     }
 
-    fn check_host(root: &Path) -> Result<()> {
-        if directories(root, Path::new("Meta"), false)?
-            && kind(&root.join("Meta/tools-release.json"))?.is_some()
-        {
+    fn check_host(root: &Path, entry: &Entry) -> Result<HostRoute> {
+        let issuer =
+            directories(root, Path::new("Meta"), false)? && kind(&root.join(ISSUER))?.is_some();
+        let archive = if issuer && scoped_mathlib(entry) {
+            require_file(&root.join(ISSUER))?;
+            directories(root, Path::new("tools"), false)?
+                && kind(&root.join(ARCHIVE_STAMP))?.is_some()
+        } else {
+            false
+        };
+        let route = host_route(entry, issuer, archive);
+        if matches!(route, HostRoute::Refuse) {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
         for input in [
@@ -110,7 +126,7 @@ mod native {
         ] {
             require_file(&root.join(input))?;
         }
-        Ok(())
+        Ok(route)
     }
 
     fn command(program: impl AsRef<OsStr>) -> Command {
@@ -280,8 +296,17 @@ mod native {
         Ok(Observed::Occupied)
     }
 
-    fn activation_plan(root: &Path, stage: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        check_host(root)?;
+    fn activation_plan(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        entry: &Entry,
+    ) -> Result<Vec<PathBuf>> {
+        if !matches!(check_host(root, entry)?, HostRoute::Snapshot) {
+            return Err(
+                "the host tools archive became active during cache activation; retry".into(),
+            );
+        }
         let tracked = tracked_paths(root)?;
         let mut additions = Vec::new();
         for path in paths {
@@ -316,15 +341,38 @@ mod native {
         Ok(additions)
     }
 
-    fn install_snapshot(root: &Path, stage: &Path, paths: &[PathBuf], guard: &File) -> Result<()> {
-        guard.lock_shared()?;
-        if activation_plan(root, stage, paths)?.is_empty() {
+    fn read_guard(guard: &File, entry: &Entry) -> Result<()> {
+        if scoped_mathlib(entry) {
+            guard.try_lock_shared().map_err(|error| {
+                format!("tools installation guard is busy or unavailable: {error}")
+            })?;
+        } else {
+            guard.lock_shared()?;
+        }
+        Ok(())
+    }
+
+    fn install_snapshot(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        guard: &File,
+        entry: &Entry,
+    ) -> Result<()> {
+        read_guard(guard, entry)?;
+        if activation_plan(root, stage, paths, entry)?.is_empty() {
             return Ok(());
         }
 
         guard.unlock()?;
-        guard.lock()?;
-        for path in activation_plan(root, stage, paths)? {
+        if scoped_mathlib(entry) {
+            guard.try_lock().map_err(|error| {
+                format!("tools installation guard is busy or unavailable: {error}")
+            })?;
+        } else {
+            guard.lock()?;
+        }
+        for path in activation_plan(root, stage, paths, entry)? {
             directories(root, path.parent().unwrap(), true)?;
             let destination = root.join(&path);
             // Linking a complete staged file is atomic and cannot replace a destination.
@@ -334,8 +382,8 @@ mod native {
 
         // flock mode conversion need not be atomic. Revalidate under the read lock.
         guard.unlock()?;
-        guard.lock_shared()?;
-        if !activation_plan(root, stage, paths)?.is_empty() {
+        read_guard(guard, entry)?;
+        if !activation_plan(root, stage, paths, entry)?.is_empty() {
             return Err("runtime files changed while acquiring the shared install lock".into());
         }
         Ok(())
@@ -429,6 +477,23 @@ mod native {
         Ok(driver)
     }
 
+    fn explicit_mathlib_root(target: &OsStr) -> bool {
+        let Some(target) = target.to_str() else {
+            return false;
+        };
+        if target == "Mathlib" {
+            return true;
+        }
+        target.strip_prefix("Mathlib.").is_some_and(|suffix| {
+            suffix.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '\'')
+            })
+        })
+    }
+
     fn cache_reader(driver: &mut Command, package: &Path) -> Result<()> {
         if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty()) {
             let dll = package.join("managed/StrataLint.Lean.dll");
@@ -438,11 +503,148 @@ mod native {
         Ok(())
     }
 
+    fn mathlib_command(root: &Path, targets: &[OsString]) -> Command {
+        let mut cache = command("/bin/bash");
+        cache
+            .current_dir(root)
+            .arg(root.join(CACHE_LAUNCHER))
+            .args(["lake", "exe", "cache", "get"])
+            .args(targets);
+        cache
+    }
+
+    fn installed_archive(root: &Path) -> Result<()> {
+        let stamp = root.join(ARCHIVE_STAMP);
+        require_file(&stamp)?;
+        let pin: serde_json::Value = serde_json::from_reader(File::open(root.join(ISSUER))?)?;
+        let digest = pin["sha256"]
+            .as_str()
+            .filter(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            .ok_or("invalid SHA-256 in Meta/tools-release.json")?;
+        if fs::read_to_string(&stamp)?.trim() != digest {
+            return Err(
+                "the installed tools archive does not match Meta/tools-release.json".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn installed_mathlib(
+        root: &Path,
+        package: &Path,
+        targets: &[OsString],
+        guard: &File,
+    ) -> Result<u8> {
+        installed_archive(root)?;
+        let adapter = package.join(GIT_ADAPTER);
+        require_file(&adapter)?;
+        if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "reader Git adapter is not executable: {}",
+                adapter.display()
+            )
+            .into());
+        }
+        let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let native_git = match env::var_os(READER_GIT).filter(|path| !path.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => env::split_paths(&path)
+                .map(|path| root.join(path).join("git"))
+                .find(|git| {
+                    fs::metadata(git)
+                        .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+                })
+                .ok_or("git is required")?,
+        };
+        let reader_path = env::join_paths(
+            std::iter::once(adapter.parent().unwrap().to_owned()).chain(env::split_paths(&path)),
+        )?;
+        let count = env::var("GIT_CONFIG_COUNT").or_else(|error| match error {
+            env::VarError::NotPresent => Ok(String::from("0")),
+            error => Err(error),
+        })?;
+        let index = count
+            .parse::<i32>()
+            .ok()
+            .filter(|_| count.bytes().all(|byte| byte.is_ascii_digit()))
+            .filter(|count| *count < i32::MAX)
+            .ok_or("invalid GIT_CONFIG_COUNT")?;
+        let dll = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
+            .filter(|dll| !dll.is_empty())
+            .map(PathBuf::from);
+        let dll = match dll {
+            Some(dll) => {
+                if !dll.is_absolute() || !dll.is_file() {
+                    return Err("candidate producer DLL is absent".into());
+                }
+                dll
+            }
+            None => {
+                let managed = package.join("managed");
+                for file in [
+                    "StrataLint.Lean.dll",
+                    "StrataLint.Lean.deps.json",
+                    "StrataLint.Lean.runtimeconfig.json",
+                ] {
+                    require_file(&managed.join(file))?;
+                }
+                managed.join("StrataLint.Lean.dll")
+            }
+        };
+
+        let config = reg_config(root)?;
+        let interfaces = interface_tools(&config)?;
+        install_tool(
+            &config,
+            "reg-workspace.toml",
+            "http:trureturing-reg-workspace",
+        )?;
+        let mut reader = command("dotnet");
+        reader
+            .current_dir(root)
+            .env(REG_CONFIG, config)
+            .envs(interfaces)
+            .env("FULL_BUILD", "0")
+            .env("PATH", reader_path)
+            .env(READER_GIT, native_git)
+            .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+            .env(format!("GIT_CONFIG_KEY_{index}"), "diff.autoRefreshIndex")
+            .env(format!("GIT_CONFIG_VALUE_{index}"), "false")
+            .env("GIT_CONFIG_COUNT", (index + 1).to_string())
+            .arg(&dll)
+            .arg("with-cache-reader");
+        if let Some(donor) =
+            env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|path| !path.is_empty())
+        {
+            reader.arg("--donor-repository").arg(donor);
+        }
+        reader
+            .args(["--", "lake", "exe", "cache", "get"])
+            .args(targets);
+        Ok(run_driver(&mut reader, "dotnet", guard))
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        check_host(&root)?;
+        if !scoped_mathlib(&entry) {
+            check_host(&root, &entry)?;
+        }
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
+        let (cache, guard) = shared_guard(&root)?;
+        if scoped_mathlib(&entry) {
+            // Read the issuer and installed stamp under the same guard as the launcher.
+            read_guard(&guard, &entry)?;
+            if matches!(check_host(&root, &entry)?, HostRoute::InstalledArchive) {
+                return installed_mathlib(&root, package, targets, &guard);
+            }
+            guard.unlock()?;
+        }
         let config = reg_config(&root)?;
         let interfaces = interface_tools(&config)?;
         let pin = "reg-workspace.toml";
@@ -451,7 +653,6 @@ mod native {
         install_tool(&config, pin, tool)?;
         let workspace = which(&config, pin, tool, workspace)?;
 
-        let (cache, guard) = shared_guard(&root)?;
         let stage = tempfile::Builder::new()
             .prefix(".compiled-judge-runtime-")
             .tempdir_in(cache)?;
@@ -505,19 +706,18 @@ mod native {
                 cache_reader(&mut build, package)?;
                 (build, "/bin/bash")
             }
-            Entry::EnsureCache | Entry::FetchMathlib => {
-                let mut cache = command("/bin/bash");
-                cache.current_dir(&root);
-                if matches!(entry, Entry::EnsureCache) {
-                    cache.arg("tools/scripts/worktree/lean-cache-ensure.sh");
+            Entry::EnsureCache | Entry::FetchMathlib | Entry::FetchMathlibRoots => {
+                let mut cache = if matches!(entry, Entry::EnsureCache) {
+                    let mut ensure = command("/bin/bash");
+                    ensure
+                        .current_dir(&root)
+                        .arg("tools/scripts/worktree/lean-cache-ensure.sh");
+                    ensure
                 } else {
-                    cache.args([
-                        "tools/scripts/worktree/lean-cache-run.sh",
-                        "lake",
-                        "exe",
-                        "cache",
-                        "get",
-                    ]);
+                    mathlib_command(&root, targets)
+                };
+                if scoped_mathlib(&entry) {
+                    cache.env("FULL_BUILD", "0");
                 }
                 cache_reader(&mut cache, package)?;
                 (cache, "/bin/bash")
@@ -551,8 +751,11 @@ mod native {
             }
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
-        install_snapshot(&root, stage.path(), &paths, &guard)?;
+        install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
+        Ok(run_driver(&mut driver, name, &guard))
+    }
 
+    fn run_driver(driver: &mut Command, name: &str, guard: &File) -> u8 {
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking
         // this open file description after it has been inherited.
@@ -565,10 +768,10 @@ mod native {
                 Ok(())
             });
         }
-        Ok(match driver.status() {
+        match driver.status() {
             Ok(status) => exit_status(status),
             Err(error) => exec_error(name, error),
-        })
+        }
     }
 
     pub fn main() -> u8 {
@@ -596,6 +799,7 @@ mod native {
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,
+                    Some("fetch-mathlib-roots") => Entry::FetchMathlibRoots,
                     Some("prepare-cache") => Entry::PrepareCache,
                     _ => Entry::Judge,
                 };
@@ -604,7 +808,14 @@ mod native {
                     eprintln!("{USAGE}");
                     return 2;
                 };
-                return match run(root, selected, suffix.get(1..).unwrap_or_default()) {
+                let targets = suffix.get(1..).unwrap_or_default();
+                if matches!(selected, Entry::FetchMathlibRoots)
+                    && !targets.iter().all(|target| explicit_mathlib_root(target))
+                {
+                    eprintln!("fetch-mathlib-roots: expected explicit Mathlib module roots");
+                    return 2;
+                }
+                return match run(root, selected, targets) {
                     Ok(code) => code,
                     Err(error) => {
                         eprintln!("trureturing-compiled-judge-runtime: {error}");

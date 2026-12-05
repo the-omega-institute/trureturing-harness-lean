@@ -38,6 +38,35 @@ pub enum Entry {
     PrepareCache,
     EnsureCache,
     FetchMathlib,
+    FetchMathlibRoots,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::FetchMathlibRoots)))]
+pub fn scoped_mathlib(selected: &Entry) -> bool {
+    matches!(selected, Entry::FetchMathlibRoots)
+}
+
+pub enum HostRoute {
+    Snapshot,
+    InstalledArchive,
+    Refuse,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == HostRoute::Refuse) <==> (issuer && *selected != Entry::FetchMathlibRoots),
+    (result == HostRoute::InstalledArchive) <==> (issuer && archive && *selected == Entry::FetchMathlibRoots),
+    (result == HostRoute::Snapshot) <==> (!issuer || (!archive && *selected == Entry::FetchMathlibRoots)),
+))]
+pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
+    if !issuer {
+        HostRoute::Snapshot
+    } else if !scoped_mathlib(selected) {
+        HostRoute::Refuse
+    } else if archive {
+        HostRoute::InstalledArchive
+    } else {
+        HostRoute::Snapshot
+    }
 }
 
 /// Report production and archive restoration validate the registered producer sources.
@@ -54,12 +83,14 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
     (result == Some(Entry::EnsureCache)) <==> (suffix_count == 1 && requested == Entry::EnsureCache),
     (result == Some(Entry::FetchMathlib)) <==> (suffix_count == 1 && requested == Entry::FetchMathlib),
+    (result == Some(Entry::FetchMathlibRoots)) <==> (suffix_count >= 2 && requested == Entry::FetchMathlibRoots),
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Entry::Frozen),
     (result == Some(Entry::PrepareCache)) <==> (
         requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate))
     ),
     (result == None::<Entry>) <==> (suffix_count > 0
         && requested != Entry::Build
+        && !(suffix_count >= 2 && requested == Entry::FetchMathlibRoots)
         && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen))
         && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
 ))]
@@ -69,6 +100,7 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (_, Entry::Build) => Some(Entry::Build),
         (1, Entry::EnsureCache) => Some(Entry::EnsureCache),
         (1, Entry::FetchMathlib) => Some(Entry::FetchMathlib),
+        (count, Entry::FetchMathlibRoots) if count >= 2 => Some(Entry::FetchMathlibRoots),
         (1, Entry::Frozen) => Some(Entry::Frozen),
         (1, Entry::PrepareCache) => Some(Entry::PrepareCache),
         (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),

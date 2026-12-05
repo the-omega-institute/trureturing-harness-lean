@@ -1,6 +1,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 mod leaf;
+mod legacy_seed;
 mod policy;
 mod shard;
 
@@ -263,6 +264,16 @@ fn main() -> std::process::ExitCode {
         .map(std::path::PathBuf::from)
         .collect();
     let result = match paths.as_slice() {
+        [command, index] if command.as_os_str() == "legacy-seed-key" => {
+            match legacy_seed::runtime::validate(index) {
+                Ok(key) => println!("{key}"),
+                Err(error) => {
+                    eprintln!("legacy seed: {error}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
+            Ok(())
+        }
         [command, root, name] if command.as_os_str() == "leaf-input" => {
             let resolved = serde_json::from_reader(std::io::stdin().lock())
                 .map_err(Box::<dyn Error>::from)

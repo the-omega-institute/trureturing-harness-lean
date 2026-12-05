@@ -21,6 +21,8 @@ mod write_snapshot;
 
 #[path = "../checkpoint.rs"]
 mod checkpoint;
+#[path = "../progress.rs"]
+mod progress;
 
 #[path = "../release_catalog.rs"]
 mod release_catalog;
@@ -676,6 +678,12 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "compiler-progress" || arg == "--compiler-progress-observation")
+    {
+        return progress::runtime::run(&args);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "publish-candidate-v4")

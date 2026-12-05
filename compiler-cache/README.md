@@ -94,3 +94,18 @@ the regular compiler Release addressed by the source checkout's Git HEAD. It
 uses the installed publication inputs for authenticated GitHub HTTP and its
 shared request budget. The command prints the addressed Release after accepting
 an existing Release, creating one, or confirming a concurrent creation.
+
+The protected layer worker uses `trureturing-compiler-publication compiler-progress
+mark|changed|save|restore ROOT DIRECTORY` to snapshot completed Lake outputs.
+The baseline records inode, size and modification time for each trace. A
+successful trace can admit its group only when every observed product and hash
+companion was present by its completion time. The probe returns 1 while no
+complete group has changed. Restore checks the source, run, platform, seed,
+compressed digest and extracted member count before installing the checkpoint.
+Changed seeds leave the current build in place.
+
+Rust decides trace completion, source and seed admission, and the verified
+member count. The packaged Python filesystem observer reads Lake metadata
+and uses the fixed historical checkpoint library for locks, archive bytes
+and replacement. The compiler-cache workflow compares the original helper
+and installed command against local outputs of the pinned Lean compiler.

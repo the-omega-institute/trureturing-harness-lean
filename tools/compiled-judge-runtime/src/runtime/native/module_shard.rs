@@ -254,35 +254,15 @@ fn bind_commands(reader: &mut Command, root: &Path, package: &Path, stage: &Path
     Ok(())
 }
 
-fn source_inventory(root: &Path, git: &Path) -> Result<()> {
-    let tracked = checked_output(
-        command(git).current_dir(root).args([
-            "ls-files",
-            "-z",
-            "--",
-            "D5",
-            "Reg",
-            "src",
-            "Trureturing.lean",
-        ]),
-        "read the tracked Lean source inventory",
+fn source_inventory(root: &Path, git: &Path, args: &[OsString]) -> Result<()> {
+    let listing = checked_output(
+        command(git).current_dir(root).args(args),
+        "read the workspace Lean source inventory",
     )?;
-    let mut sources = BTreeSet::new();
-    for file in tracked
+    let mut sources: BTreeSet<&[u8]> = listing
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
-    {
-        let source = Path::new(OsStr::from_bytes(file));
-        if source.extension() == Some(OsStr::new("lean"))
-            && (source.starts_with("D5")
-                || source.starts_with("Reg")
-                || source == Path::new("Trureturing.lean"))
-            && !root.join(source).is_file()
-        {
-            return Err(format!("release compiler source is absent: {}", source.display()).into());
-        }
-        sources.insert(file);
-    }
+        .collect();
     for file in RUNTIME_FILES
         .lines()
         .chain(RECOVERY_SOURCES.lines())
@@ -325,7 +305,7 @@ fn transport_command(name: &str, args: &[OsString], root: &Path) -> Result<u8> {
                     "tools/lean-inspector",
                 ]
         {
-            source_inventory(root, &git)?;
+            source_inventory(root, &git, args)?;
             return Ok(0);
         }
         return Err(command(git).arg0("git").args(args).exec().into());

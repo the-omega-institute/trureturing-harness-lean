@@ -910,6 +910,71 @@ exit 72
         assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
     }
 
+    fn module_shard_workspace_sources() {
+        let f = Fixture::new();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&f.host)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result);
+            result.stdout
+        };
+        git(&["init", "-q"]);
+        fs::write(f.host.join(".gitignore"), "/D5/ignored.lean\n/tools/\n").unwrap();
+        for path in [
+            "D5/tracked.lean",
+            "D5/ignored.lean",
+            "D5/work in progress.lean",
+        ] {
+            fs::write(f.host.join(path), "").unwrap();
+        }
+        git(&["add", "--", "D5/tracked.lean"]);
+        let installed = "tools/lean-inspector/ReportWorkspace.lean";
+        let inspector = f.host.join(installed);
+        fs::create_dir_all(inspector.parent().unwrap()).unwrap();
+        fs::write(inspector, "").unwrap();
+        let args = [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "D5",
+            "Reg",
+            "src",
+            "Trureturing.lean",
+            "tools/lean-inspector",
+        ];
+        let list = git(&args);
+        let mut expected: Vec<_> = list.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+        assert!(expected.contains(&b"D5/work in progress.lean".as_slice()));
+        assert!(!expected.contains(&b"D5/ignored.lean".as_slice()));
+        expected.push(installed.as_bytes());
+        expected.sort_unstable();
+        let transport = f.package.join("git");
+        symlink(f.package.join(RUNTIME), &transport).unwrap();
+        let output = Command::new(transport)
+            .args(args)
+            .current_dir(&f.host)
+            .env("TRURETURING_SHARD_READER_HOST", &f.host)
+            .env("TRURETURING_SHARD_READER_GIT", "git")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            output
+                .stdout
+                .strip_suffix(&[0])
+                .unwrap()
+                .split(|b| *b == 0)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     fn module_shard_dispatch() {
         let f = Fixture::new();
         symlink("/usr/bin/true", f.bin.join("dotnet")).unwrap();
@@ -1179,6 +1244,7 @@ exit 41
             cache_ensure_entries,
             cache_root_entries,
             cache_roots_with_issuer,
+            module_shard_workspace_sources,
             module_shard_dispatch,
         ] {
             test();

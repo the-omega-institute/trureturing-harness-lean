@@ -132,8 +132,8 @@ runs the workflow installer. The original action reads that installed
 archive. With the issuer absent, preparation activates the pinned Reg
 workspace and the packaged Inspector sources. The runtime runs the pinned
 published-shard reader directly. Within that process tree, its workspace
-inventory uses the tracked project sources and installed Inspector sources from
-the package manifests. The utility parser uses the packaged .NET build and its
+inventory keeps the original Git selection, including untracked, non-ignored
+sources, and adds installed Inspector sources from the package manifests. The utility parser uses the packaged .NET build and its
 existing command-line contract. The caller runs the source action tests with
 the tools directory provided by preparation. The source's
 Chrono selection, cache keys, Elan, and Lake verification are caller steps.

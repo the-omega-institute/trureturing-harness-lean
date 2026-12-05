@@ -114,3 +114,34 @@ their relative paths. If publication is interrupted, the next recovery
 acquires the writer lock, removes links that still match those staged
 inodes, and retries from the archive. Replaced files retain their ownership
 and the normal destination-conflict checks apply.
+
+## Verify published module shards
+
+The selected source and the protected workflow checkout are separate inputs.
+
+```sh
+trureturing-compiled-judge-runtime --host-root HOST module-shard-recovery prepare WORKFLOW EXACT
+trureturing-compiled-judge-runtime --host-root HOST module-shard-recovery utility-inputs MODULE
+trureturing-compiled-judge-runtime --host-root HOST module-shard-recovery restore KIND STAGED VERSION MODE TARGETS
+```
+
+Use `true` or `false` for EXACT and STAGED. WORKFLOW is the protected checkout,
+resolved relative to HOST when supplied as a relative path. With a source
+issuer, ordinary preparation runs the source installer and exact preparation
+runs the workflow installer. The original action reads that installed
+archive. With the issuer absent, preparation activates the pinned Reg
+workspace and the packaged Inspector sources. The runtime runs the pinned
+published-shard reader directly. Within that process tree, its workspace
+inventory keeps the original Git selection, including untracked, non-ignored
+sources, and adds installed Inspector sources from the package manifests. The utility parser uses the packaged .NET build and its
+existing command-line contract. The caller runs the source action tests with
+the tools directory provided by preparation. The source's
+Chrono selection, cache keys, Elan, and Lake verification are caller steps.
+
+KIND is `compiler`, `report`, or an empty string for ordinary combined
+recovery. VERSION is the addressed Release tag or an empty string for rolling
+recovery. MODE is `targets` for whitespace-delimited modules or
+`targets-file` for a file. An empty target file exits successfully. A
+missing rolling publication permits the caller's local build. Staged reads
+append the original candidate digest to `GITHUB_OUTPUT`. An addressed
+publication failure returns a nonzero exit status.

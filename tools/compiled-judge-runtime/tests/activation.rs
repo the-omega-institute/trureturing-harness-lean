@@ -24,6 +24,11 @@ fn packager() -> &'static str {
     include_str!("../package.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn recovery_fixture() -> &'static str {
+    include_str!("recovery-fixture.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -910,6 +915,162 @@ exit 72
         assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
     }
 
+    fn module_shard_workspace_sources() {
+        let f = Fixture::new();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&f.host)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result);
+            result.stdout
+        };
+        git(&["init", "-q"]);
+        fs::write(f.host.join(".gitignore"), "/D5/ignored.lean\n/tools/\n").unwrap();
+        for path in [
+            "D5/tracked.lean",
+            "D5/ignored.lean",
+            "D5/work in progress.lean",
+        ] {
+            fs::write(f.host.join(path), "").unwrap();
+        }
+        git(&["add", "--", "D5/tracked.lean"]);
+        let installed = "tools/lean-inspector/ReportWorkspace.lean";
+        let inspector = f.host.join(installed);
+        fs::create_dir_all(inspector.parent().unwrap()).unwrap();
+        fs::write(inspector, "").unwrap();
+        let args = [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "D5",
+            "Reg",
+            "src",
+            "Trureturing.lean",
+            "tools/lean-inspector",
+        ];
+        let list = git(&args);
+        let mut expected: Vec<_> = list.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+        assert!(expected.contains(&b"D5/work in progress.lean".as_slice()));
+        assert!(!expected.contains(&b"D5/ignored.lean".as_slice()));
+        expected.push(installed.as_bytes());
+        expected.sort_unstable();
+        let transport = f.package.join("git");
+        symlink(f.package.join(RUNTIME), &transport).unwrap();
+        let output = Command::new(transport)
+            .args(args)
+            .current_dir(&f.host)
+            .env("TRURETURING_SHARD_READER_HOST", &f.host)
+            .env("TRURETURING_SHARD_READER_GIT", "git")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            output
+                .stdout
+                .strip_suffix(&[0])
+                .unwrap()
+                .split(|b| *b == 0)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    fn module_shard_dispatch() {
+        let f = Fixture::new();
+        symlink("/usr/bin/true", f.bin.join("dotnet")).unwrap();
+        let call = |arguments: &[&str]| {
+            f.runtime()
+                .arg("module-shard-recovery")
+                .args(arguments)
+                .output()
+                .unwrap()
+        };
+        let scope = f.host.join("empty scope");
+        fs::write(&scope, "\n").unwrap();
+        let empty = [
+            "restore",
+            "compiler",
+            "true",
+            "lean-modules-address",
+            "targets-file",
+            scope.to_str().unwrap(),
+        ];
+        let python = r#"#!/bin/sh
+case "$1" in
+    .github/scripts/install-tools.py) printf source > dispatch ;;
+    -E)
+        [ "$4" = "$FAKE_PACKAGE/tools/scripts/worktree/lean_module_cache.py" ] || exit 82
+        [ "$5" = restore ] || exit 83
+        [ "$LEAN_MODULE_ACTIONS_CACHE" = 1 ] || exit 84
+        exit 3
+        ;;
+    *) exit 81 ;;
+esac
+"#;
+        fs::write(f.bin.join("python3"), python).unwrap();
+        fs::set_permissions(f.bin.join("python3"), fs::Permissions::from_mode(0o755)).unwrap();
+        let node = r#"#!/bin/sh
+[ "$1" = .github/actions/lean-cache-shards/run.mjs ] || exit 85
+[ "$2" = restore-published ] || exit 86
+[ "$INPUT_STAGED" = true ] && [ "$INPUT_VERSION" = lean-modules-address ] || exit 87
+exit 41
+"#;
+        fs::write(f.bin.join("node"), node).unwrap();
+        fs::set_permissions(f.bin.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+        Fixture::assert_run(call(&empty), 0, "");
+        Fixture::assert_run(
+            call(&["restore", "", "false", "", "targets", "D5.X"]),
+            0,
+            "",
+        );
+        Fixture::assert_run(
+            call(&[
+                "restore",
+                "compiler",
+                "false",
+                "lean-modules-address",
+                "targets",
+                "D5.X",
+            ]),
+            3,
+            "",
+        );
+        Fixture::assert_run(
+            call(&["restore", "compiler", "true", "", "targets", "D5.X"]),
+            1,
+            "invalid module shard restore inputs",
+        );
+        let pin = f.host.join("Meta/tools-release.json");
+        let tools = f.host.join("tools");
+        let digest = "f".repeat(64);
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(&pin, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+        fs::write(tools.join(".release-sha256"), "mismatch").unwrap();
+        fs::create_dir_all(f.host.join(".github/scripts")).unwrap();
+        fs::write(f.host.join(".github/scripts/install-tools.py"), "").unwrap();
+        Fixture::assert_run(
+            call(&["prepare", "release-workflow", "false"]),
+            1,
+            "does not match Meta/tools-release.json",
+        );
+        assert_eq!(
+            fs::read_to_string(f.host.join("dispatch")).unwrap(),
+            "source"
+        );
+        fs::write(tools.join(".release-sha256"), digest).unwrap();
+        Fixture::assert_run(call(&empty), 41, "");
+        Fixture::assert_run(
+            call(&["prepare", "release-workflow", "true"]),
+            1,
+            "install-release-tools.sh",
+        );
+    }
+
     fn cache_preparation_entry() {
         let f = Fixture::new();
         symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
@@ -1077,6 +1238,15 @@ exit 72
             mock(name);
             return;
         }
+        let mut args = env::args_os().skip(1);
+        if args.next().as_deref() == Some(OsStr::new("--recovery-fixture")) {
+            use std::os::unix::process::CommandExt;
+            let err = Command::new("python3")
+                .args(["-I", "-B", "-c", super::recovery_fixture()])
+                .args(args)
+                .exec();
+            panic!("start the compiler layer recovery fixture: {err}");
+        }
         for test in [
             packed_layout,
             cold_warm_clean,
@@ -1088,6 +1258,8 @@ exit 72
             cache_ensure_entries,
             cache_root_entries,
             cache_roots_with_issuer,
+            module_shard_workspace_sources,
+            module_shard_dispatch,
         ] {
             test();
         }

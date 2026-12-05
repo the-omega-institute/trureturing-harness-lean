@@ -23,6 +23,7 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::compatible_executable_mode;
+    use crate::build_layer;
     use crate::policy::{
         entry, host_route, needs_report_inputs, permits_workspace, scoped_mathlib, select,
         supports_issuer, verifies_layer, Action, Entry, HostRoute, Observed,
@@ -74,7 +75,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | build-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -840,6 +841,20 @@ mod native {
                 cache_reader(&mut prepare, package)?;
                 (prepare, "python3")
             }
+            Entry::BuildCompileLayer => {
+                let mut reader = managed_reader(&root, package, &config, &entry)?;
+                if let Some(donor) = env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY")
+                    .filter(|path| !path.is_empty())
+                {
+                    reader.arg("--donor-repository").arg(donor);
+                }
+                reader
+                    .arg("--")
+                    .arg(&exe)
+                    .arg("--compile-layer-worker")
+                    .args(targets);
+                (reader, "dotnet")
+            }
             Entry::VerifyCompileLayer => {
                 (layer_command(&root, package, &config, targets)?, "dotnet")
             }
@@ -854,6 +869,9 @@ mod native {
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
+        if matches!(entry, Entry::BuildCompileLayer) {
+            drop(stage);
+        }
         Ok(run_driver(&mut driver, name, &guard))
     }
 
@@ -883,6 +901,21 @@ mod native {
         if Path::new(&name).file_name() == Some(OsStr::new("make")) {
             return make_proxy(&args);
         }
+        if let [flag, rest @ ..] = args.as_slice() {
+            if flag == "--compile-layer-worker" {
+                let result = env::current_exe()
+                    .and_then(|path| path.canonicalize())
+                    .map_err(Into::into)
+                    .and_then(|exe| build_layer::worker(exe.parent().unwrap(), rest));
+                return match result {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("build-compile-layer: {error}");
+                        1
+                    }
+                };
+            }
+        }
         match args.as_slice() {
             [flag] if flag == "--help" => println!("{USAGE}"),
             [flag] if flag == "--version" => {
@@ -902,6 +935,7 @@ mod native {
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,
                     Some("fetch-mathlib-roots") => Entry::FetchMathlibRoots,
+                    Some("build-compile-layer") => Entry::BuildCompileLayer,
                     Some("verify-compile-layer") => Entry::VerifyCompileLayer,
                     Some("prepare-cache") => Entry::PrepareCache,
                     _ => Entry::Judge,
@@ -912,6 +946,12 @@ mod native {
                     return 2;
                 };
                 let targets = suffix.get(1..).unwrap_or_default();
+                if matches!(selected, Entry::BuildCompileLayer) {
+                    if let Err(error) = build_layer::parse(targets) {
+                        eprintln!("build-compile-layer: {error}");
+                        return 2;
+                    }
+                }
                 if matches!(selected, Entry::FetchMathlibRoots)
                     && !targets.iter().all(|target| explicit_mathlib_root(target))
                 {

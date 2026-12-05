@@ -77,6 +77,7 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          "$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiled-judge-runtime" --help | grep -F build-compile-layer
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         with:
@@ -95,7 +96,6 @@ jobs:
           mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 --num-threads 2 \
             tools/compiled-judge-runtime/src/main.rs -o "$RUNNER_TEMP/compiled-judge-runtime-policy.rlib"
       - name: Check out the real compiler fixture inputs
-        if: matrix.platform == 'linux-aarch64'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing
@@ -117,8 +117,7 @@ jobs:
             /src/D5Checks/CompareLocalDecls.lean
             /.config/mise/conf.d/reg-interface.toml
             /.config/mise/conf.d/reg-workspace.toml
-      - name: Verify compiler layers using the packaged command and real Lake
-        if: matrix.platform == 'linux-aarch64'
+      - name: Build and verify compiler layers using the installed commands and real Lake
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,7 +138,7 @@ jobs:
             --pattern trureturing-tools.tar.gz --dir "$RUNNER_TEMP"
           python3 -I -B tools/compiled-judge-runtime/tests/compiler-layer-fixture.py \
             "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
-            --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz"
+            --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz" --build-stage
       - name: Record archive and workflow identities
         shell: bash
         env:

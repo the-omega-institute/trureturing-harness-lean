@@ -38,7 +38,7 @@ class DependencyKeys(unittest.TestCase):
     def register(self, paths):
         self.manifest.write_text(json.dumps({"schema_version": 1, "layers": {"dependency": paths}}))
 
-    def invoke(self, **environment):
+    def invoke(self, *options, **environment):
         output = self.root / "actions"
         output.write_text("previous=1\n")
         env = os.environ | {
@@ -47,7 +47,7 @@ class DependencyKeys(unittest.TestCase):
             "GITHUB_REF_PROTECTED": "false", "STRATALINT_CACHE_WRITES": "true",
             "STRATALINT_CHECK_SUCCEEDED": "true",
         } | environment
-        p = subprocess.run([BINARY, "keys", "--repository", self.root], capture_output=True, text=True, env=env)
+        p = subprocess.run([BINARY, "keys", "--repository", self.root, *options], capture_output=True, text=True, env=env)
         return p.returncode, p.stdout, output.read_text()
 
     def test_keys_and_archive_list(self):
@@ -84,6 +84,51 @@ class DependencyKeys(unittest.TestCase):
         for paths in ([], [ACCEPTED_INPUT, ACCEPTED_INPUT], *([path] for path in REJECTED_INPUTS)):
             self.register(paths)
             self.assertEqual(self.invoke(), (2, "", "previous=1\n"))
+
+    def test_project_path_checks_preserve_dependency_keys(self):
+        expected = self.invoke()
+        self.assertEqual(expected[0], 0)
+        self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
+        for paths, valid in [
+            ([".lake/build", ".lake/build/ir/**/*.o*"], True),
+            ([], False), (None, False), ([".lake/build"] * 2, False),
+            ([".lake/build2/ir"], False), ([".lake/build/../ir"], False),
+            ([".lake/packages"], False), ([1], False), (".lake/build", False),
+        ]:
+            with self.subTest(paths=paths):
+                self.manifest.write_text(json.dumps({"schema_version": 1, "layers": {
+                    "dependency": self.paths, "project": paths,
+                }}))
+                self.assertEqual(self.invoke(), expected)
+                self.assertEqual(self.invoke("--check-project-paths"),
+                                 expected if valid else (2, "", "previous=1\n"))
+
+    def test_benchmark_requires_registration_and_layer_objects(self):
+        layers = {"dependency": self.paths, "project": [".lake/build"]}
+        cases = [[1, layers], {"schema_version": 1, "layers": list(layers.values())}]
+        for document in cases:
+            with self.subTest(document=document):
+                self.manifest.write_text(json.dumps(document))
+                self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
+
+    def test_schema_one_uses_the_selected_reader_contract(self):
+        expected = self.invoke()
+        for value, legacy, dependency in [("1", True, True), ("1.0", True, False),
+                                          ("1e0", True, False), ("true", True, False),
+                                          ("2", False, False), ("false", False, False)]:
+            with self.subTest(value=value):
+                self.manifest.write_text('{"schema_version":' + value + ',"layers":'
+                                         + json.dumps({"dependency": self.paths, "project": [".lake/build"]}) + '}')
+                invalid = (2, "", "previous=1\n")
+                self.assertEqual(self.invoke("--check-project-paths"), expected if legacy else invalid)
+                self.assertEqual(self.invoke(), expected if dependency else invalid)
+
+    def test_default_skips_unselected_project_values(self):
+        expected = self.invoke()
+        self.manifest.write_text('{"schema_version":1,"layers":{"dependency":'
+                                 + json.dumps(self.paths) + ',"project":1e400}}')
+        self.assertEqual(self.invoke(), expected)
+        self.assertEqual(self.invoke("--check-project-paths"), (2, "", "previous=1\n"))
 
     def test_missing_pin_preserves_outputs(self):
         (self.root / "lean-toolchain").unlink()

@@ -14,9 +14,10 @@ pub use native::main;
 mod native {
     use super::same_executable_mode;
     use crate::policy::{
-        entry, host_route, needs_report_inputs, scoped_mathlib, select, Action, Entry, HostRoute,
-        Observed,
+        accepts_installed_archive, entry, host_route, needs_report_inputs, scoped_mathlib, select,
+        Action, Entry, HostRoute, Observed,
     };
+    use crate::recovery;
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -29,6 +30,8 @@ mod native {
     use std::process::{Command, ExitStatus, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const RECOVERY_PLAN: &str = include_str!("../recovery-plan.py");
+    const RECOVERY_SOURCES: &str = include_str!("../recovery-sources.txt");
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
@@ -60,7 +63,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ...]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -107,13 +110,18 @@ mod native {
     fn check_host(root: &Path, entry: &Entry) -> Result<HostRoute> {
         let issuer =
             directories(root, Path::new("Meta"), false)? && kind(&root.join(ISSUER))?.is_some();
-        let archive = if issuer && scoped_mathlib(entry) {
+        let archive = if issuer && accepts_installed_archive(entry) {
             require_file(&root.join(ISSUER))?;
             directories(root, Path::new("tools"), false)?
                 && kind(&root.join(ARCHIVE_STAMP))?.is_some()
         } else {
             false
         };
+        if issuer && !archive && matches!(entry, Entry::RecoverCompileLayer) {
+            return Err(
+                "compiler recovery requires the installed tools archive for this issuer".into(),
+            );
+        }
         let route = host_route(entry, issuer, archive);
         if matches!(route, HostRoute::Refuse) {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
@@ -233,6 +241,19 @@ mod native {
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
             .chain(archive_inputs.lines())
+            .chain(
+                matches!(entry, Entry::RecoverCompileLayer)
+                    .then_some(RECOVERY_SOURCES)
+                    .into_iter()
+                    .flat_map(str::lines),
+            )
+            .filter(|name| {
+                !matches!(entry, Entry::RecoverCompileLayer)
+                    || name.starts_with("tools/lean-inspector/")
+                        && (name.ends_with(".lean") || name.ends_with("lake-manifest.json"))
+                    || name.starts_with("tools/lean-inspector-reg/")
+                    || name.starts_with("tools/lean-inspector-interface/lake")
+            })
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
@@ -342,7 +363,7 @@ mod native {
     }
 
     fn read_guard(guard: &File, entry: &Entry) -> Result<()> {
-        if scoped_mathlib(entry) {
+        if accepts_installed_archive(entry) {
             guard.try_lock_shared().map_err(|error| {
                 format!("tools installation guard is busy or unavailable: {error}")
             })?;
@@ -365,7 +386,7 @@ mod native {
         }
 
         guard.unlock()?;
-        if scoped_mathlib(entry) {
+        if accepts_installed_archive(entry) {
             guard.try_lock().map_err(|error| {
                 format!("tools installation guard is busy or unavailable: {error}")
             })?;
@@ -629,6 +650,72 @@ mod native {
         Ok(run_driver(&mut reader, "dotnet", guard))
     }
 
+    fn recover_layer(host: &OsStr, args: &recovery::Arguments) -> Result<()> {
+        let root = Path::new(host).canonicalize()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let package = exe.parent().unwrap();
+        let selected = Entry::RecoverCompileLayer;
+        let (cache, guard) = shared_guard(&root)?;
+        read_guard(&guard, &selected)?;
+        let route = check_host(&root, &selected)?;
+        let config = reg_config(&root)?;
+        let interfaces = interface_tools(&config)?;
+        let mode = match route {
+            HostRoute::InstalledArchive => {
+                installed_archive(&root)?;
+                "aggregate"
+            }
+            HostRoute::Snapshot => {
+                let pin = "reg-workspace.toml";
+                let tool = "http:trureturing-reg-workspace";
+                install_tool(&config, pin, tool)?;
+                let workspace = which(&config, pin, tool, "trureturing-reg-workspace")?;
+                if fs::read(package.join("recovery-sources.txt"))? != RECOVERY_SOURCES.as_bytes() {
+                    return Err(
+                        "package recovery source manifest differs from the runtime executable"
+                            .into(),
+                    );
+                }
+                let stage = tempfile::Builder::new()
+                    .prefix(".compile-layer-workspace-")
+                    .tempdir_in(cache)?;
+                let mut paths = stage_package(package, stage.path(), &selected)?;
+                checked_status(
+                    command(workspace)
+                        .arg("prepare")
+                        .arg(&root)
+                        .arg(stage.path().join("tools"))
+                        .env(REG_CONFIG, &config)
+                        .envs(interfaces.iter().cloned())
+                        .stdout(Stdio::null()),
+                    "prepare Reg workspace",
+                )?;
+                paths.extend(OVERRIDES.map(PathBuf::from));
+                install_snapshot(&root, stage.path(), &paths, &guard, &selected)?;
+                "managed"
+            }
+            HostRoute::Refuse => return Err("compiler recovery refused this host".into()),
+        };
+        if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
+            return Err("package source manifest differs from the runtime executable".into());
+        }
+        let mut planner = command("python3");
+        planner
+            .current_dir(&root)
+            .env(REG_CONFIG, &config)
+            .envs(interfaces)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args(["-I", "-B", "-c", RECOVERY_PLAN])
+            .arg(package)
+            .args([mode, &args.stage])
+            .args(&args.targets);
+        let plan = checked_output(&mut planner, "observe compiler layer workspace")?;
+        recovery::recover(&root, args, serde_json::from_slice(&plan)?)
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         if !scoped_mathlib(&entry) {
@@ -741,6 +828,7 @@ mod native {
                 cache_reader(&mut prepare, package)?;
                 (prepare, "python3")
             }
+            Entry::RecoverCompileLayer => unreachable!("recovery has its own arguments"),
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");
                 let tool = "http:trureturing-frozen-refresh";
@@ -794,6 +882,25 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
+                if suffix
+                    .first()
+                    .is_some_and(|arg| arg == "recover-compile-layer")
+                {
+                    let args = match recovery::Arguments::parse(&suffix[1..]) {
+                        Ok(args) => args,
+                        Err(error) => {
+                            eprintln!("recover-compile-layer: {error}");
+                            return 2;
+                        }
+                    };
+                    return match recover_layer(root, &args) {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            eprintln!("recover-compile-layer: {error}");
+                            1
+                        }
+                    };
+                }
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
                     Some("frozen-refresh") => Entry::Frozen,

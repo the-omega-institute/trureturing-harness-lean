@@ -149,6 +149,22 @@ def test(directory, real_sources=None):
         raise ValueError(candidate.stderr.decode())
     assert json.loads(candidate.stdout) == json.loads(historical.stdout)
     assert inventory(build) == legacy
+    if ISSUER == "3965a19507e1736dfd1a6239cd9b0d0b4c12df32":
+        default_command = [BINARY, "restore-lake-seed", "--repository", host, "--targets-file", requested]
+        pin = host / "Meta/tools-release.json"
+        assert not pin.exists()
+        shutil.rmtree(build)
+        packaged = run(default_command, cwd=host, env=env)
+        assert packaged.returncode == 0, packaged.stderr.decode()
+        assert json.loads(packaged.stdout) == json.loads(historical.stdout)
+        assert inventory(build) == legacy
+        put(pin, json.dumps({"source_sha": "a" * 40, "sha256": "b" * 64}))
+        explicit = restore(BINARY, host, requested, env)
+        assert explicit.returncode == 1 and b"differs from requested" in explicit.stderr
+        # The historical checkout's inventory still identifies its original archive.
+        unprepared = run(default_command, cwd=host, env=env)
+        assert unprepared.returncode == 1 and (b"b" * 64 + b".tar.gz") in unprepared.stderr
+        pin.unlink()
     print(json.dumps({"result": json.loads(candidate.stdout), "files": legacy,
                       "fixture_sources": [str(name) for name in names]}, sort_keys=True))
 

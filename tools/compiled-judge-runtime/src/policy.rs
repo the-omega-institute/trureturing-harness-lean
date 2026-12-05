@@ -31,6 +31,24 @@ pub fn select(wanted: bool, observed: Observed, indexed: bool) -> Action {
     }
 }
 
+pub enum ScopedProducer {
+    Installed,
+    Inspector,
+}
+
+/// An explicit driver is interpreted by the issued Inspector, including its validation errors.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == ScopedProducer::Inspector) <==> driver_configured,
+    (result == ScopedProducer::Installed) <==> !driver_configured,
+))]
+pub fn scoped_producer(driver_configured: bool) -> ScopedProducer {
+    if driver_configured {
+        ScopedProducer::Inspector
+    } else {
+        ScopedProducer::Installed
+    }
+}
+
 pub enum Entry {
     Judge,
     Frozen,

@@ -1,21 +1,35 @@
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn http_fixture() -> &'static [u8] {
+    include_bytes!("fixtures/staged_http.py")
+}
+
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
 use std::fs;
+#[cfg(not(verus_keep_ghost))]
 use std::path::PathBuf;
+#[cfg(not(verus_keep_ghost))]
 use std::process::Command;
 
+#[cfg(not(verus_keep_ghost))]
 fn response(status: u16, body: &[u8]) -> Value {
     json!([status, std::str::from_utf8(body).unwrap()])
 }
 
+#[cfg(not(verus_keep_ghost))]
 struct Fixture(PathBuf);
 
+#[cfg(not(verus_keep_ghost))]
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Fixture {
     fn new(case: &str) -> Self {
         let root = std::env::temp_dir().join(format!("lean-staged-{}-{case}", std::process::id()));
@@ -30,6 +44,7 @@ impl Fixture {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 #[ignore = "requires the assembled compiler-cache Release layout"]
 fn protected_check_runs_through_publication_cli() {
@@ -64,10 +79,7 @@ fn protected_check_runs_through_publication_cli() {
         ("mismatch", false, None, None),
     ] {
         let fixture = Fixture::new(case);
-        fixture.file(
-            "sitecustomize.py",
-            include_bytes!("fixtures/staged_http.py"),
-        );
+        fixture.file("sitecustomize.py", http_fixture());
         let plan_path = fixture.file("plan.json", serde_json::to_vec(&plan).unwrap());
         let trace = fixture.0.join("http.log");
         let outputs = fixture.0.join("github-output");

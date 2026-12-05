@@ -3,6 +3,11 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn observer() -> &'static str {
+    include_str!("../staged_observer.py")
+}
+
 #[cfg(verus_keep_ghost)]
 macro_rules! verus_exec {
     ($($tokens:tt)*) => { verus! { $($tokens)* } };
@@ -94,7 +99,7 @@ pub mod runtime {
                 .parent()
                 .ok_or("missing compiler-cache bin directory")?;
             let mut child = Command::new("python3")
-                .args(["-u", "-B", "-c", include_str!("../staged_observer.py")])
+                .args(["-u", "-B", "-c", observer()])
                 .arg(bin.join("../lib/publication/tools/scripts/worktree"))
                 .arg(root)
                 .stdin(Stdio::piped())

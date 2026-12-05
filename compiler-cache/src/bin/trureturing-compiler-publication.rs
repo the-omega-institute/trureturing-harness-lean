@@ -30,6 +30,10 @@ mod sparse_base;
 #[path = "../../tests/publication.rs"]
 mod publication_fixtures;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/staged_compiler.rs"]
+mod staged_compiler_fixtures;
+
 #[cfg(not(verus_keep_ghost))]
 use publication_policy as policy;
 #[cfg(not(verus_keep_ghost))]

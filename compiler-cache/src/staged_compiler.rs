@@ -8,6 +8,15 @@ fn observer() -> &'static str {
     include_str!("../staged_observer.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn report_wire_reader() -> &'static str {
+    concat!(
+        "import sys\nif sys.path[:1] == ['']:\n    del sys.path[0]\n",
+        include_str!("python_json_wire.py"),
+        "\nwrite_report_wire(sys.argv[1])\n"
+    )
+}
+
 #[cfg(verus_keep_ghost)]
 macro_rules! verus_exec {
     ($($tokens:tt)*) => { verus! { $($tokens)* } };
@@ -389,13 +398,8 @@ pub mod runtime {
             return Err("usage: trureturing-compiler-publication report-index-digest INDEX".into());
         };
         // Use the standard library codec with the caller's text and integer settings.
-        let wire = concat!(
-            "import sys\nif sys.path[:1] == ['']:\n    del sys.path[0]\n",
-            include_str!("python_json_wire.py"),
-            "\nwrite_report_wire(sys.argv[1])\n"
-        );
         let decoded = Command::new("python3")
-            .args(["-S", "-B", "-c", wire])
+            .args(["-S", "-B", "-c", report_wire_reader()])
             .arg(path)
             .env_remove("PYTHONPATH")
             .output()?;

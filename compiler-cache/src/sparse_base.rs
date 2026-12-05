@@ -4,8 +4,18 @@ fn observer_script() -> &'static str {
     include_str!("../sparse_observer.py")
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (expected_path && schema_v1 && target_matches),
+))]
+fn accepts_marker(expected_path: bool, schema_v1: bool, target_matches: bool) -> bool {
+    expected_path && schema_v1 && target_matches
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{install, main};
+pub use runtime::{check_marker, install, install_sparse, main, prepare_sparse};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -17,6 +27,8 @@ mod runtime {
     use std::error::Error;
     use std::ffi::OsString;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::PathBuf;
     use std::process::{Command, ExitCode, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -259,8 +271,8 @@ mod runtime {
         )
     }
 
-    pub fn install(args: &[OsString]) -> ExitCode {
-        fn run(args: &[OsString]) -> Result<ExitCode> {
+    fn install_base(args: &[OsString], mode: Option<&str>) -> ExitCode {
+        fn run(args: &[OsString], mode: Option<&str>) -> Result<ExitCode> {
             let [tag, producer, digest] = args else {
                 return Err(
                     "install-verification-base requires TAG PRODUCER MANIFEST_SHA256".into(),
@@ -284,15 +296,94 @@ mod runtime {
                     "install-base requires an exact Release tag and producer commit".into(),
                 );
             }
-            observe(&["install", tag], |input, output| {
+            let mut command = vec!["install", tag];
+            let inputs;
+            if let Some(mode) = mode {
+                inputs = packaged_inputs()?;
+                let path = inputs
+                    .to_str()
+                    .ok_or("invalid installed publication path")?;
+                command.extend([mode, path]);
+            }
+            observe(&command, |input, output| {
                 installation(input, output, producer, digest)
             })
         }
-        run(args).unwrap_or_else(|error| {
+        run(args, mode).unwrap_or_else(|error| {
             println!(
                 "LEAN_CACHE_INSTALL-BASE {}",
-                json!({"status":"failed","reason":format!("verification: {error}")})
+                json!({"status":"failed","reason":format!("{}{error}", if mode == Some("production") { "" } else { "verification: " })})
             );
+            ExitCode::from(2)
+        })
+    }
+
+    fn packaged_inputs() -> Result<PathBuf> {
+        let exe = std::env::current_exe()?;
+        let bin = exe
+            .parent()
+            .ok_or("missing compiler publication binary directory")?;
+        Ok(bin.join("../lib/publication/tools/scripts/worktree"))
+    }
+
+    pub fn install(args: &[OsString]) -> ExitCode {
+        install_base(args, None)
+    }
+
+    pub fn install_sparse(args: &[OsString]) -> ExitCode {
+        match args.split_first() {
+            Some((mode, rest)) if mode == "production" => install_base(rest, Some("production")),
+            Some((mode, rest)) if mode == "verification" => {
+                install_base(rest, Some("verification"))
+            }
+            _ => {
+                eprintln!("usage: install-sparse-base MODE TAG PRODUCER MANIFEST_SHA256");
+                ExitCode::from(2)
+            }
+        }
+    }
+
+    pub fn check_marker(args: &[OsString]) -> ExitCode {
+        let [marker, configured, schema, head, target] = args else {
+            return ExitCode::from(2);
+        };
+        let path_matches = configured.is_empty() || marker == configured;
+        let schema_matches = schema == "lean-release-sparse-plan-v1";
+        let target_matches = head == target;
+        if super::accepts_marker(path_matches, schema_matches, target_matches) {
+            return ExitCode::SUCCESS;
+        }
+        if !path_matches {
+            println!("sparse Release plan does not belong to this workspace");
+        } else {
+            println!("sparse Release plan does not match the target checkout");
+        }
+        ExitCode::from(2)
+    }
+
+    pub fn prepare_sparse(args: &[OsString]) -> ExitCode {
+        let mode = match args {
+            [mode] if mode == "production" => "production",
+            [mode] if mode == "verification" => "verification",
+            _ => {
+                eprintln!("usage: prepare-sparse-base MODE");
+                return ExitCode::from(2);
+            }
+        };
+        let result = packaged_inputs().and_then(|path| {
+            let status = Command::new("python3")
+                .args(["-I", "-B", "-c", super::observer_script(), "prepare", mode])
+                .arg(path)
+                .arg(std::env::current_exe()?)
+                .status()?;
+            Ok(ExitCode::from(
+                status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8,
+            ))
+        });
+        result.unwrap_or_else(|error| {
+            eprintln!("prepare-sparse-base: {error}");
             ExitCode::from(2)
         })
     }

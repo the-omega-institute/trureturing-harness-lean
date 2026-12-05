@@ -40,6 +40,20 @@ The protected general lookup runs `trureturing-compiler-publication select-verif
 
 For verification jobs, `trureturing-compiler-publication install-verification-base TAG PRODUCER MANIFEST_SHA256` installs the selected predecessor in the current protected checkout. It compares the producer and downloaded manifest digest before authenticating provenance and indexed Lake inputs. Native v6 volumes can use sparse installation when requested. A declined sparse plan uses the full restore under the same cache lock. The pinned host provides authenticated manifest and payload I/O, atomic installation and the existing GitHub outputs.
 
+The sparse installer is `trureturing-compiler-publication install-sparse-base
+MODE TAG PRODUCER MANIFEST_SHA256`. It reads the selected checkout and uses the
+package's pinned publication observations for Release metadata and ranges. The
+selected v6 base installs compatible prerequisites and writes the existing
+`lean-release-sparse-plan-v1` file. When sparse installation declines, the
+installer restores the selected snapshot under the same cache writer guard.
+
+`trureturing-compiler-publication prepare-sparse-base MODE` runs in the
+checkout that owns this marker. The Rust admission checks the marker address,
+schema and target commit. The pinned preparation driver compiles its named Lake
+targets. A persisted full-restore retry reopens the authenticated selected
+base, restores it and runs the checkout's full Release build launcher. The
+checkout supplies its registered Lake workspace and build launcher.
+
 For a prebuilt protected verification source, `trureturing-compiler-publication publish-verified-indexed REPOSITORY SOURCE_REF SOURCE_SHA` writes a v5 indexed snapshot or v6 physical volumes. The consuming checkout supplies its pinned Lake packer, authenticated GitHub transport, locks, scoped restore and full restore. The Rust writer admits the draft locator, checks the scoped byte count and file comparisons and requires successful full installation before promotion. It accepts predecessor retirement for a read-back physical publication, then the host verifies the predecessor's namespace and ownership. Build-and-publish and unindexed operations retain their existing entry.
 
 `trureturing-compiler-cache legacy-seed-key INDEX` reads a complete historical Actions shard index and prints its snapshot key. It validates the owner, group hashes, module membership, and required artifact inventory. The action uses the key to match a cache entry before checking its publisher and fetching payloads. The original v1 and runtime-bound v2 addresses use Python’s canonical JSON encoding. A rejected index exits 1.

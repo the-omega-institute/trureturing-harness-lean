@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check]
   push:
     branches: [dev]
 permissions:
@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - if: matrix.runner != 'ubuntu-24.04-arm'
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
@@ -75,6 +76,7 @@ jobs:
             /tools/scripts/worktree/lean_cache_release.py
             /tools/scripts/worktree/lean_cache_release_io.py
             /tools/scripts/worktree/lean_cache_topology.py
+            /tools/scripts/worktree/lean_generation_objects.py
             /tools/scripts/worktree/lean_compile_layers.py
             /tools/scripts/worktree/lean_release_index.py
             /tools/scripts/worktree/lean_release_sparse.py
@@ -84,10 +86,13 @@ jobs:
       - name: Package the installed fetch command and admission inputs
         env:
           PLANNER_ASSET: ${{ matrix.asset }}
+          SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           platform=${PLANNER_ASSET#chrono-cache-}
           package="$RUNNER_TEMP/trureturing-compiler-cache"
           mkdir -p "$package/bin"
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          printf '%s\n' "$SOURCE_COMMIT" > "$package/SOURCE_COMMIT"
           inputs="$GITHUB_WORKSPACE/compiler-cache/publication-inputs.sha256"
           (cd publication-observations && shasum -a 256 --check "$inputs")
           while read -r digest path; do
@@ -98,6 +103,11 @@ jobs:
           "$package/bin/trureturing-lean-cache-fetch" --package-scripts "$package/bin"
           install -m 644 compiler-cache/{cache.json,registry.json} "$package/bin/"
           install -m 644 .chrono-harness/licenses/trureturing-Apache-2.0.txt "$package/LICENSE"
+          (
+            cd compiler-cache
+            STAGED_PUBLICATION_BINARY="$package/bin/trureturing-compiler-publication" \
+              cargo test --locked --test staged_compiler -- --ignored
+          )
           tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

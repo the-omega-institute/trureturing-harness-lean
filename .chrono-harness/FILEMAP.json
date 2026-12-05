@@ -3,8 +3,8 @@
   "status": "active",
   "require_new_file_classification": true,
   "files": [
-    {"path": "compiler-cache/src/legacy_seed.rs", "owner": "compiler-cache-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiler-cache.yml"}, {"kind": "test-execution", "to": "test:compiler-cache-tests"}, {"kind": "compile", "to": "file:compiler-cache/src/main.rs"}, {"kind": "runtime-input", "to": "file:compiler-cache/src/legacy_seed_wire.py"}], "verification": {"role": "program", "roots": [{"path": "compiler-cache/src/main.rs", "operation": "verify.compiler-cache-policy"}]}},
-    {"path": "compiler-cache/src/legacy_seed_wire.py", "owner": "compiler-cache-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiler-cache.yml"}, {"kind": "test-execution", "to": "test:compiler-cache-tests"}, {"kind": "runtime-input", "to": "file:compiler-cache/src/legacy_seed.rs"}], "verification": {"role": "program", "roots": [{"path": "compiler-cache/src/main.rs", "operation": "verify.compiler-cache-policy"}]}},
+    {"path": "compiler-cache/src/legacy_seed.rs", "owner": "compiler-cache-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiler-cache.yml"}, {"kind": "test-execution", "to": "test:compiler-cache-tests"}, {"kind": "compile", "to": "file:compiler-cache/src/main.rs"}, {"kind": "runtime-input", "to": "file:compiler-cache/src/python_json_wire.py"}], "verification": {"role": "program", "roots": [{"path": "compiler-cache/src/main.rs", "operation": "verify.compiler-cache-policy"}]}},
+    {"path": "compiler-cache/src/python_json_wire.py", "owner": "compiler-cache-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiler-cache.yml"}, {"kind": "test-execution", "to": "test:compiler-cache-tests"}, {"kind": "runtime-input", "to": "file:compiler-cache/src/legacy_seed.rs"}, {"kind": "runtime-input", "to": "file:compiler-cache/src/staged_compiler.rs"}], "verification": {"role": "program", "roots": [{"path": "compiler-cache/src/main.rs", "operation": "verify.compiler-cache-policy"}, {"path": "compiler-cache/src/bin/trureturing-compiler-publication.rs", "operation": "verify.compiler-cache-publication"}]}},
     {"path": "compiler-cache/tests/legacy_seed.py", "owner": "compiler-cache-fixtures", "surface": "test", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiler-cache.yml"}, {"kind": "test-execution", "to": "test:compiler-cache-tests"}], "verification": {"role": "program", "roots": [{"path": "compiler-cache/src/main.rs", "operation": "verify.compiler-cache-policy"}]}},
     {"path": ".chrono-harness/.gitignore", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".chrono-harness/FILEMAP.json", "owner": "host", "surface": "judge-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "data", "roots": []}},
@@ -558,6 +558,130 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/custom_v4.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/staged_compiler.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/staged_compiler.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/staged_compiler.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_policy.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/python_json_wire.py"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/staged_observer.py"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/staged_observer.py",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/staged_compiler.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/tests/staged_compiler.rs",
+      "owner": "compiler-cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/staged_http.py"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/tests/fixtures/staged_http.py",
+      "owner": "compiler-cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
         }
       ],
       "verification": {

@@ -19,6 +19,9 @@ mod public_preflight;
 #[path = "../write_snapshot.rs"]
 mod write_snapshot;
 
+#[path = "../staged_compiler.rs"]
+mod staged_compiler;
+
 #[path = "../sparse_base.rs"]
 mod sparse_base;
 
@@ -26,6 +29,10 @@ mod sparse_base;
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/publication.rs"]
 mod publication_fixtures;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/staged_compiler.rs"]
+mod staged_compiler_fixtures;
 
 #[cfg(not(verus_keep_ghost))]
 use publication_policy as policy;
@@ -663,6 +670,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "report-index-digest") {
+        return staged_compiler::runtime::report_index_digest(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "publish-candidate-v4")
@@ -725,6 +735,12 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "install-verification-base")
     {
         return sparse_base::install(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "check-staged-compiler")
+    {
+        return staged_compiler::runtime::run(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "probe-producer") {
         return probe_producer(&args[1..]).unwrap_or_else(|error| {

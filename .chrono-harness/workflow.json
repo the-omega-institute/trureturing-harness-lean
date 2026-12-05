@@ -21,6 +21,7 @@
       "host-installation",
       "fork-scope-policy",
       "compiled-judge-policy",
+      "compiled-judge-runtime-policy",
       "omega-release-policy",
       "dependency-cache-policy",
       "frozen-refresh-policy",

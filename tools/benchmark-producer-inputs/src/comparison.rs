@@ -182,6 +182,14 @@ pub(super) fn run(
     if retired && !tree_entry(LOCK)?.is_empty() {
         return Err("retired historical lock was not deleted from the paired tree".into());
     }
+    let filemap_entry = tree_entry(FILEMAP)?;
+    let filemap_mode = current[FILEMAP]
+        .split_whitespace()
+        .next()
+        .ok_or("missing FILEMAP mode")?;
+    if !filemap_entry.starts_with(format!("{filemap_mode} blob ").as_bytes()) {
+        return Err("paired FILEMAP mode differs from the selected candidate".into());
+    }
     // Check the exact object and mode, including new executable producer files.
     for path in BOUND
         .iter()

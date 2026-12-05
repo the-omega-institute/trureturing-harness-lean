@@ -54,6 +54,22 @@
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/153",
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/162"
       ]
+    },
+    {
+      "id": "lean/compiler-supervisor",
+      "title": "Independent supervision for checkpoint, Release seed and cache compilation",
+      "behavior": "The three no-slot compiler callers can select one pinned executable with private supervisor support and observe the caller's live host filesystem.",
+      "acceptance": [
+        "Verus checks production admission for the historical lowercase ASCII role grammar and a nonempty worker vector. The checkpoint, Release seed and cache producer callers own the opaque worker argv.",
+        "The executable passes its verified status dispositions before replacing itself with the packaged supervisor. The backend preserves worker argument bytes, cwd and streams. It returns 124 for a timeout and the wait status otherwise, even if the native executable becomes unavailable after worker startup. Historical cleanup and live-host observation and maintenance remain active on deadline, signal and process failures.",
+        "The public CLI is trureturing-report-supervisor --host-root HOST --role ROLE -- COMMAND [ARG ...] across both standalone package revisions, so the host can switch revisions with one profile pin.",
+        "The platform workflow exercises an extracted standalone archive on Linux x86-64, Linux ARM64 and macOS ARM64. Packaging uses the existing pinned tools source and can run without .NET.",
+        "Callers can remove their new binding and invoke the previous shell entry. The caller owns the versioned support paths needed to replay the previous entry in a clean checkout."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/209"
+      ]
     }
   ],
   "deliveries": []

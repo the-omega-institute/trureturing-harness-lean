@@ -13,7 +13,10 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, needs_report_inputs, select, Action, Entry, Observed};
+    use crate::policy::{
+        accepts_supervisor_command, entry, needs_report_inputs, select, supervisor_status_override,
+        Action, Entry, Observed,
+    };
     use std::collections::BTreeSet;
     use std::env;
     use std::ffi::{OsStr, OsString};
@@ -54,6 +57,10 @@ mod native {
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
+    const SUPERVISOR: &str = "trureturing-report-supervisor";
+    const SUPERVISOR_SCRIPT: &str = "tools/scripts/report/report-supervisor.sh";
+    const SUPERVISOR_USAGE: &str =
+        "Usage: trureturing-report-supervisor --host-root HOST --role ROLE -- COMMAND [ARG ...]";
     const USAGE: &str =
         "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION]";
 
@@ -376,6 +383,72 @@ mod native {
         }
     }
 
+    fn compiler_supervisor(args: &[OsString]) -> u8 {
+        if matches!(args, [flag] if flag == "--help") {
+            println!("{SUPERVISOR_USAGE}");
+            return 0;
+        }
+        let [host_flag, host, role_flag, role, separator, worker @ ..] = args else {
+            eprintln!("{SUPERVISOR_USAGE}");
+            return 2;
+        };
+        if host_flag != "--host-root"
+            || host.is_empty()
+            || role_flag != "--role"
+            || separator != "--"
+        {
+            eprintln!("{SUPERVISOR_USAGE}");
+            return 2;
+        }
+        if !accepts_supervisor_command(role.as_bytes(), worker.len()) {
+            eprintln!("{SUPERVISOR}: invalid role or missing command after --");
+            return 2;
+        }
+
+        let invocation = || -> Result<Command> {
+            let host = Path::new(host).canonicalize()?;
+            if !host.is_dir() {
+                return Err(format!("expected a host directory at {}", host.display()).into());
+            }
+            let exe = env::current_exe()?.canonicalize()?;
+            let package = exe.parent().unwrap();
+            let script = package.join(SUPERVISOR_SCRIPT);
+            for path in [
+                SUPERVISOR_SCRIPT,
+                "tools/scripts/lib/resource-observation-lib.sh",
+                "tools/scripts/lib/maintenance-log-lib.sh",
+                "tools/scripts/maintenance_log.py",
+            ] {
+                require_file(&package.join(path))?;
+            }
+            let mut bash = Command::new("bash");
+            bash.arg(&script).arg(host).arg(role);
+            // An empty override tells Bash to preserve its actual wait status.
+            for timed_out in [false, true] {
+                let status = supervisor_status_override(timed_out);
+                bash.arg(status.map(|code| code.to_string()).unwrap_or_default());
+            }
+            bash.args(worker);
+            Ok(bash)
+        };
+        match invocation() {
+            Ok(mut bash) => {
+                // TERM must reach the shell that owns the process group and scratch.
+                let error = bash.exec();
+                eprintln!("{SUPERVISOR}: bash: {error}");
+                if error.kind() == io::ErrorKind::NotFound {
+                    127
+                } else {
+                    126
+                }
+            }
+            Err(error) => {
+                eprintln!("{SUPERVISOR}: {error}");
+                1
+            }
+        }
+    }
+
     fn make_proxy(args: &[OsString]) -> u8 {
         let nested_lean = matches!(args, [flag, host, target, targets]
         if flag == "-C" && Some(host.as_os_str()) == env::var_os(MAKE_ROOT).as_deref()
@@ -656,6 +729,9 @@ mod native {
         let args: Vec<_> = args.collect();
         if Path::new(&name).file_name() == Some(OsStr::new("make")) {
             return make_proxy(&args);
+        }
+        if Path::new(&name).file_name() == Some(OsStr::new(SUPERVISOR)) {
+            return compiler_supervisor(&args);
         }
         match args.as_slice() {
             [flag] if flag == "--help" => println!("{USAGE}"),

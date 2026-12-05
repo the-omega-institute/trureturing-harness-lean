@@ -87,3 +87,56 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
 pub fn accepts_report_selection(names_valid: bool, missing_roots: usize) -> bool {
     names_valid && missing_roots == 0
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn role_alphanumeric(byte: u8) -> bool {
+        (48 <= byte && byte <= 57) || (97 <= byte && byte <= 122)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == role_alphanumeric(byte)))]
+fn is_role_alphanumeric(byte: u8) -> bool {
+    // ASCII '0' through '9' or 'a' through 'z'.
+    (48 <= byte && byte <= 57) || (97 <= byte && byte <= 122)
+}
+
+/// The supervisor needs an observation label and at least one worker word.
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == (
+    worker_words > 0 && role.len() > 0 && role_alphanumeric(role@[0]) &&
+    (forall|j: int| 1 <= j < role.len() ==>
+        role_alphanumeric(#[trigger] role@[j]) || role@[j] == 45)
+)))]
+pub fn accepts_supervisor_command(role: &[u8], worker_words: usize) -> bool {
+    if worker_words == 0 || role.is_empty() || !is_role_alphanumeric(role[0]) {
+        return false;
+    }
+    let mut i = 1;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 1 <= i <= role.len(),
+            forall|j: int| 1 <= j < i ==>
+                role_alphanumeric(#[trigger] role@[j]) || role@[j] == 45,
+        decreases role.len() - i,
+    ))]
+    while i < role.len() {
+        let byte = role[i];
+        if !is_role_alphanumeric(byte) && byte != 45 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A deadline termination overrides the status returned by the worker wait.
+#[cfg_attr(verus_keep_ghost, verus_spec(override_status => ensures
+    timed_out ==> override_status == Some(124u8),
+    !timed_out ==> override_status == None::<u8>,
+))]
+pub fn supervisor_status_override(timed_out: bool) -> Option<u8> {
+    if timed_out {
+        Some(124)
+    } else {
+        None
+    }
+}

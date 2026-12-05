@@ -52,7 +52,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ...]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -429,6 +429,23 @@ mod native {
         Ok(driver)
     }
 
+    fn explicit_mathlib_root(target: &OsStr) -> bool {
+        let Some(target) = target.to_str() else {
+            return false;
+        };
+        if target == "Mathlib" {
+            return true;
+        }
+        target.strip_prefix("Mathlib.").is_some_and(|suffix| {
+            suffix.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '\'')
+            })
+        })
+    }
+
     fn cache_reader(driver: &mut Command, package: &Path) -> Result<()> {
         if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty()) {
             let dll = package.join("managed/StrataLint.Lean.dll");
@@ -505,19 +522,21 @@ mod native {
                 cache_reader(&mut build, package)?;
                 (build, "/bin/bash")
             }
-            Entry::EnsureCache | Entry::FetchMathlib => {
+            Entry::EnsureCache | Entry::FetchMathlib | Entry::FetchMathlibRoots => {
                 let mut cache = command("/bin/bash");
                 cache.current_dir(&root);
                 if matches!(entry, Entry::EnsureCache) {
                     cache.arg("tools/scripts/worktree/lean-cache-ensure.sh");
                 } else {
-                    cache.args([
-                        "tools/scripts/worktree/lean-cache-run.sh",
-                        "lake",
-                        "exe",
-                        "cache",
-                        "get",
-                    ]);
+                    cache
+                        .args([
+                            "tools/scripts/worktree/lean-cache-run.sh",
+                            "lake",
+                            "exe",
+                            "cache",
+                            "get",
+                        ])
+                        .args(targets);
                 }
                 cache_reader(&mut cache, package)?;
                 (cache, "/bin/bash")
@@ -596,6 +615,7 @@ mod native {
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,
+                    Some("fetch-mathlib-roots") => Entry::FetchMathlibRoots,
                     Some("prepare-cache") => Entry::PrepareCache,
                     _ => Entry::Judge,
                 };
@@ -604,7 +624,14 @@ mod native {
                     eprintln!("{USAGE}");
                     return 2;
                 };
-                return match run(root, selected, suffix.get(1..).unwrap_or_default()) {
+                let targets = suffix.get(1..).unwrap_or_default();
+                if matches!(selected, Entry::FetchMathlibRoots)
+                    && !targets.iter().all(|target| explicit_mathlib_root(target))
+                {
+                    eprintln!("fetch-mathlib-roots: expected explicit Mathlib module roots");
+                    return 2;
+                }
+                return match run(root, selected, targets) {
                     Ok(code) => code,
                     Err(error) => {
                         eprintln!("trureturing-compiled-judge-runtime: {error}");

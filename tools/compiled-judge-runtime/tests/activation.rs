@@ -750,6 +750,62 @@ with tarfile.open(first) as archive:
         }
     }
 
+    fn cache_root_entries() {
+        let f = Fixture::new();
+        for roots in [
+            vec![],
+            vec![""],
+            vec!["--help"],
+            vec!["--repo=foo/bar"],
+            vec!["Mathlib.*"],
+            vec!["Mathlib/Init.lean"],
+            vec!["Mathlib."],
+            vec!["Mathlib.Init", "Mathlib. Data"],
+            vec!["Mathlib.Init", "--unsafe"],
+            vec!["extra"],
+        ] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("fetch-mathlib-roots")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .args(roots)
+                    .output()
+                    .unwrap(),
+                2,
+                "",
+            );
+        }
+        assert!(!f.host.join("tools").exists());
+        fs::write(f.package.join(PROBE), r#"set -eu
+[[ $PWD == "$FAKE_HOST" && $STRATALINT_LEAN_PRODUCER_DLL == "$FAKE_PACKAGE/managed/StrataLint.Lean.dll" ]] || exit 24
+[[ $1 == lake && $2 == exe && $3 == cache && $4 == get ]] || exit 25
+shift 4
+if [[ $# == 1 && $1 == Mathlib ]]; then exit 71; fi
+if [[ $# == 2 && $1 == Mathlib.Tactic && $2 == Mathlib.Analysis.Fourier.Inversion ]]; then exit 72; fi
+if [[ $# == 1 && $1 == Mathlib.NoSuchModule ]]; then exit 1; fi
+exit 26
+"#).unwrap();
+        for (roots, code) in [
+            (vec!["Mathlib"], 71),
+            (
+                vec!["Mathlib.Tactic", "Mathlib.Analysis.Fourier.Inversion"],
+                72,
+            ),
+            (vec!["Mathlib.NoSuchModule"], 1),
+        ] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("fetch-mathlib-roots")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .args(roots)
+                    .output()
+                    .unwrap(),
+                code,
+                "",
+            );
+        }
+    }
+
     fn cache_preparation_entry() {
         let f = Fixture::new();
         symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
@@ -926,6 +982,7 @@ with tarfile.open(first) as archive:
             public_build_entry,
             cache_preparation_entry,
             cache_ensure_entries,
+            cache_root_entries,
         ] {
             test();
         }

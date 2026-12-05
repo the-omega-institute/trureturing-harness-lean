@@ -66,3 +66,7 @@ Explicit report regeneration uses the two original tools #174 drivers from `50eb
 ## Ensure the compiler cache
 
 Use `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST ensure-cache` for the public cache ensure command. The runtime activates the original launcher and maintenance observer, selects the managed cache reader and forwards the native receipt. A caller may supply a donor or a reader and set `LEAN_CACHE_RESTORE_DEPENDENCIES=1` for a linked checkout. The compile layer uses `fetch-mathlib` to run the original guarded `lake exe cache get` when the receipt identifies missing dependency oleans.
+
+For explicit Mathlib module roots, run
+`trureturing-compiled-judge-runtime --host-root HOST fetch-mathlib-roots ROOT ...`.
+At least one `Mathlib` or dotted `Mathlib.*` module name is required. The runtime passes each root unchanged to the same guarded `lake exe cache get` launcher. Options, file paths and glob expressions are outside this named-root command. The compile-layer `fetch-mathlib` entry still accepts no suffix arguments.

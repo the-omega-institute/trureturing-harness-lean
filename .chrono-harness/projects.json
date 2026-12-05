@@ -20,7 +20,9 @@
     "deposit",
     "deposit-policy",
     "lean-toolchain",
-    "lean-toolchain-policy"
+    "lean-toolchain-policy",
+    "final-report-seed",
+    "final-report-seed-policy"
   ],
   "projects": [],
   "scripts": [
@@ -615,6 +617,72 @@
             "--",
             "admission_tests::installation_matches_command_cases",
             "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "final-report-seed",
+      "language": "rust",
+      "path": "tools/final-report-seed/src/main.rs",
+      "test_script": "final-report-seed-policy",
+      "actions": {
+        "build": {
+          "operation": "build.final-report-seed",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/final-report-seed/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/final-report-seed/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "final-report-seed-policy",
+      "language": "rust",
+      "path": "tools/final-report-seed/tests/lane.rs",
+      "tests_for": "final-report-seed",
+      "actions": {
+        "execute": {
+          "operation": "verify.final-report-seed-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.final-report-seed-policy.rlib,dep-info={operation_state}/verify.final-report-seed-policy.rlib.d",
+            "tools/final-report-seed/src/main.rs",
+            "-o",
+            "{operation_state}/verify.final-report-seed-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "lane": {
+          "operation": "test.final-report-seed-lane",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/final-report-seed/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/final-report-seed/cargo",
+            "--test",
+            "lane"
           ]
         }
       }

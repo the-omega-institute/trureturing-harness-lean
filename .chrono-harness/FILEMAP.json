@@ -45,6 +45,7 @@
     {"path": ".github/workflows/dependabot-auto-merge.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
     {"path": ".github/workflows/dependency-cache.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/deposit.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": ".github/workflows/final-report-seed.yml", "owner": "final-report-seed", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:final-report-seed-policy"}], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/fork-scope.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/frozen-refresh.yml", "owner": "host", "surface": "product", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
     {"path": ".github/workflows/harness-check.yml", "owner": "host", "surface": "judge-policy", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:host-installation"}], "verification": {"role": "program", "roots": [{"path": ".chrono-harness/ci/host_adapters.rs", "operation": "verify.host-adapters"}]}},
@@ -90,6 +91,14 @@
     {"path": "tools/deposit/Cargo.toml", "owner": "deposit", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/deposit.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/deposit/src/main.rs", "owner": "deposit", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/deposit.yml"}, {"kind": "test-execution", "to": "test:deposit-policy"}], "verification": {"role": "program", "roots": [{"path": "tools/deposit/src/main.rs", "operation": "verify.deposit-policy"}]}},
     {"path": "tools/deposit/src/policy.rs", "owner": "deposit-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/deposit.yml"}, {"kind": "test-execution", "to": "test:deposit-policy"}, {"kind": "runtime-input", "to": "file:tools/deposit/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/deposit/src/main.rs", "operation": "verify.deposit-policy"}]}},
+    {"path": "tools/final-report-seed/Cargo.lock", "owner": "final-report-seed", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/final-report-seed.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/final-report-seed/Cargo.toml", "owner": "final-report-seed", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/final-report-seed.yml"}], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/final-report-seed/README.md", "owner": "final-report-seed", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
+    {"path": "tools/final-report-seed/src/main.rs", "owner": "final-report-seed-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:final-report-seed-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/final-report-seed.yml"}], "verification": {"role": "program", "roots": [{"path": "tools/final-report-seed/src/main.rs", "operation": "verify.final-report-seed-policy"}]}},
+    {"path": "tools/final-report-seed/src/policy.rs", "owner": "final-report-seed-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:final-report-seed-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/final-report-seed.yml"}, {"kind": "runtime-input", "to": "file:tools/final-report-seed/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/final-report-seed/src/main.rs", "operation": "verify.final-report-seed-policy"}]}},
+    {"path": "tools/final-report-seed/src/runtime.rs", "owner": "final-report-seed-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:final-report-seed-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/final-report-seed.yml"}, {"kind": "runtime-input", "to": "file:tools/final-report-seed/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/final-report-seed/src/main.rs", "operation": "verify.final-report-seed-policy"}]}},
+    {"path": "tools/final-report-seed/src/transport.py", "owner": "final-report-seed-policy", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:final-report-seed-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/final-report-seed.yml"}, {"kind": "runtime-input", "to": "file:tools/final-report-seed/src/main.rs"}], "verification": {"role": "program", "roots": [{"path": "tools/final-report-seed/src/main.rs", "operation": "verify.final-report-seed-policy"}]}},
+    {"path": "tools/final-report-seed/tests/lane.rs", "owner": "final-report-seed-policy", "surface": "test", "cost": "unmeasured", "edges": [{"kind": "test-execution", "to": "test:final-report-seed-policy"}, {"kind": "runtime-input", "to": "file:.github/workflows/final-report-seed.yml"}], "verification": {"role": "program", "roots": [{"path": "tools/final-report-seed/src/main.rs", "operation": "verify.final-report-seed-policy"}]}},
     {"path": "tools/fork-scope/Cargo.lock", "owner": "fork-scope", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/fork-scope.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/fork-scope/Cargo.toml", "owner": "fork-scope", "surface": "product", "cost": "unmeasured", "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/fork-scope.yml"}], "verification": {"role": "data", "roots": []}},
     {"path": "tools/fork-scope/README.md", "owner": "host", "surface": "documentation", "cost": "unmeasured", "edges": [], "verification": {"role": "data", "roots": []}},
@@ -113,6 +122,14 @@
   ],
   "project_edges": [],
   "execution_plans": {
+  "test:final-report-seed-policy": {
+    "operations": [
+      "verify.final-report-seed-policy",
+      "test.final-report-seed-lane"
+    ],
+    "timeout_seconds": 300,
+    "output_limit_bytes": 2097152
+  },
     "test:compiled-judge-runtime-policy": {
       "operations": [
         "verify.compiled-judge-runtime-policy",
@@ -197,6 +214,7 @@
     }
   },
   "test_costs": [
+    {"test": "final-report-seed-policy", "cost": "unmeasured"},
     {
       "test": "compiled-judge-runtime-policy",
       "cost": "unmeasured"

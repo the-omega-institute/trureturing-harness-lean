@@ -82,6 +82,12 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "final-report-seed-policy": {
+        "tests": [
+          "test:final-report-seed-policy"
+        ],
+        "report_path": ".chrono-harness/state/final-report-seed-policy/check.json"
       }
     },
     "shared_operations": {},

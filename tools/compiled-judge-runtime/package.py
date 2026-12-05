@@ -229,7 +229,7 @@ def main():
                 provenance = populate_from_source(args.tools_git.resolve(), stage, payload,
                                                   runtime_files + frozen_files + archive_files)
             extract(args.tools_git.resolve(), payload, layer_files)
-            for source in (RUNTIME_FILES, LAYER_FILES, LAYER_VERIFY):
+            for source in (RUNTIME_FILES, LAYER_FILES, LAYER_VERIFY, Path(__file__).with_name("build-compile-layer.py")):
                 shutil.copyfile(source, payload / source.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")

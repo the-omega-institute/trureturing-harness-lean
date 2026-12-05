@@ -4,13 +4,16 @@ import argparse
 import hashlib
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 
 ROOT_FILES = (
     ".gitignore", "Makefile", "lakefile.toml", "lake-manifest.json", "lean-toolchain",
+    ".editorconfig", "Directory.Build.props", "Directory.Packages.props", "global.json",
     "Reg/lakefile.toml", "Reg/lake-manifest.json", "src/D5Checks/CompareLocalDecls.lean",
     ".config/mise/conf.d/reg-interface.toml", ".config/mise/conf.d/reg-workspace.toml",
 )
@@ -66,7 +69,7 @@ def verify(root, executable, args, code, marker):
     print(f"{args}: exit {code}, {marker}", flush=True)
 
 
-def verify_installed(root, source, executable, archive):
+def verify_installed(root, source, executable, archive, build_fixture=None, action_case=None):
     for name in AGGREGATE_FILES:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,6 +84,13 @@ def verify_installed(root, source, executable, archive):
     with archive.open("rb") as contents:
         if hashlib.file_digest(contents, "sha256").hexdigest() != pin:
             raise ValueError("aggregate fixture bytes differ from the issuer")
+    if action_case:
+        action_case(root, False)
+    if build_fixture:
+        build_fixture(root, executable, historical=True)
+        verify(root, executable, ["--stage", "common"], 0, "roots=1")
+        verify(root, executable, [], 0, "roots=4")
+        return
     host_verifier = root / "tools/scripts/worktree/lean_compile_layers.py"
     host_verifier.write_text("raise SystemExit('POISONED_HOST_VERIFIER')\n")
     (root / "tools/scripts/worktree/lean-cache-run.sh").write_text("exit 97\n")
@@ -97,7 +107,21 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("--local-packages", type=Path)
     parser.add_argument("--aggregate", type=Path)
+    parser.add_argument("--build-stage", action="store_true")
+    parser.add_argument("--action-data", type=Path)
+    parser.add_argument("--action-results", type=Path)
     args = parser.parse_args()
+    if bool(args.action_data) != bool(args.action_results):
+        parser.error("--action-data and --action-results must be used together")
+    def action_case(root, retired):
+        lane = "retired" if retired else "installed"
+        with tempfile.TemporaryDirectory(prefix=f"compiler-action-{lane}-") as work:
+            script = args.action_data / "replay.py"
+            command = ["python3", "-I", "-B", script, root, args.action_data, work]
+            if retired:
+                command.append("--retired")
+            run(root, *command)
+            shutil.copyfile(Path(work) / "receipt.json", args.action_results / f"{lane}.json")
     source = args.source.resolve(strict=True)
     executable = args.executable.resolve(strict=True)
     local_packages = args.local_packages.resolve(strict=True) if args.local_packages else None
@@ -126,8 +150,29 @@ def main():
         verify(root, executable, [], 0, "roots=4")
         if workspace.read_bytes() != expected_bytes:
             raise ValueError("verification changed the earlier installation")
+        build_replay = None
+        if args.build_stage:
+            build_fixture = runpy.run_path(str(Path(__file__).with_name("compiler-layer-build.py")))
+            build_replay = build_fixture["replay"]
+            build_replay(root, executable, historical=False, retired=True)
+        if args.action_data:
+            if args.aggregate:
+                # Provide the checkpoint transport's existing read-only imports
+                # in the test fixture. The stage package does not own them.
+                support = ["tools/scripts/worktree/" + module + ".py"
+                           for module in ("lean_actions", "lean_actions_shards", "lean_cache_shards")]
+                if not (args.action_data / "supervisor.toml").is_file():
+                    support.extend(("tools/scripts/report/report-supervisor.sh",
+                                    "tools/scripts/lib/resource-observation-lib.sh",
+                                    "tools/scripts/lib/maintenance-log-lib.sh",
+                                    "tools/scripts/maintenance_log.py"))
+                with tarfile.open(args.aggregate) as packaged:
+                    for name in support:
+                        packaged.extract(packaged.getmember(name), root, filter="data")
+            action_case(root, True)
         if args.aggregate:
-            verify_installed(root, source, executable, args.aggregate.resolve(strict=True))
+            verify_installed(root, source, executable, args.aggregate.resolve(strict=True),
+                             build_replay, action_case if args.action_data else None)
         verify(root, executable, ["--target", MODULE + ".Missing"], 1, "unknown Lean modules")
         verify(root, executable, ["--target"], 2, "expected at least one argument")
         olean = root / ".lake/build/lib/lean/D5Checks/CompareLocalDecls.olean"

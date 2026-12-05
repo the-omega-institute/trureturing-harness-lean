@@ -85,4 +85,21 @@ Both commands check recovered Lake traces and oleans with `lake --no-build`. The
 
 The packaged planner assigns terminal closures to four workers and extracts shared imports. The pinned Reg owner prepares the Inspector Lake workspace and its overrides from the live host pins. With an installed aggregate, the runtime checks the stamp and compares the workspace inputs with the same package files used by the standalone installation. A host without the aggregate can activate missing unindexed workspace inputs. Both routes hold the shared install lock through verification and use the packaged Git adapter, managed prebuilt reader and verifier. The managed reader holds the canonical workspace writer lock while checking the prepared Git dependencies and calling Lake. It disables the remote Lake cache. Lake may load or elaborate package configuration.
 
-The package includes `layer-workspace-files.txt` for the three additional Inspector sources required by the compiler inventory and `verify-compile-layer.py` for the verification-only entry. Recovery, checkpoint builds and worker support retain their own entry points.
+The package includes `layer-workspace-files.txt` for the three additional Inspector sources required by the compiler inventory and `verify-compile-layer.py` for the verification-only entry. Recovery and worker support retain their own entry points.
+
+## Build a compiler layer
+
+```sh
+trureturing-compiled-judge-runtime --host-root HOST build-compile-layer \
+  --stage 0 --artifacts DIR --target D5.Example
+```
+
+The stage builder uses the same checked Reg workspace as layer verification.
+The packaged observer enumerates project sources and local imports through Git,
+the pinned Reg interface inventory and Lean's header reader. Its output feeds
+the Rust partition, Lake target batching and artifact admission. The managed
+reader owns the writer guard while Lake builds the selected terminal roots.
+The guarded child publishes `DIR/STAGE.tar.gz` after validating the Lake trace
+and hash companions. Python's gzip and tar writer preserve the historical
+encoding and record SHA-256 for the admitted members in `compile-layer.json`.
+The output replaces the previous stage archive atomically.

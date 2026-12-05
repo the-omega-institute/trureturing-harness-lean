@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/benchmark-lake-seed]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/benchmark-lake-seed, feature/benchmark-lake-seed-packaged-source]
   push:
     branches: [dev]
 permissions:
@@ -166,7 +166,7 @@ jobs:
             cp "checkpoint-observations/$path" "$package/lib/checkpoint/$path"
           done < "$checkpoint_inputs"
           compiler-cache/target/release/trureturing-compiler-publication --package-lake-seed lake-seed-observations lake-seed-historical "$package/lib/lake-seed"
-          install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-compiler-publication,trureturing-report-admission,trureturing-lean-cache-fetch} "$package/bin/"
+          install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-compiler-publication,trureturing-report-admission,trureturing-lean-cache-fetch,trureturing-reference-seed} "$package/bin/"
           "$package/bin/trureturing-lean-cache-fetch" --package-scripts "$package/bin"
           install -m 644 compiler-cache/{cache.json,registry.json} "$package/bin/"
           install -m 644 .chrono-harness/licenses/trureturing-Apache-2.0.txt "$package/LICENSE"

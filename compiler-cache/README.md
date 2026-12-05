@@ -134,3 +134,28 @@ Production and verification use the same selection predicates. The package
 supplies the Release observations and obtains the selected source through the
 existing protected publisher contract. `LEAN_CACHE_RELEASE_SPARSE_ONLY=1` limits
 the lookup to native physical volumes in the requested namespace.
+
+## Restore a scoped benchmark selection
+
+```sh
+trureturing-compiler-publication restore-lake-seed --repository "$checkout" \
+  --targets-file "$targets" --issuer "$tools_source_sha" --utility-reader "$managed_reader"
+```
+
+The issuer is the tools commit for the selected input overlay. The package
+includes readers for current tools source `3965a19507e1736dfd1a6239cd9b0d0b4c12df32`
+and the reviewed historical candidate `2357651bf339ec2e691a62f4a8dc8445a09276d4`.
+Other explicitly selected issuers use their own installed aggregate reader
+after the launcher checks the pin and installation stamp. Use `--version`
+to address a promoted Release. An omitted version uses the issuer's rolling
+publication lookup.
+
+Each issuer supplies its own scoped graph, compiler and report input keys,
+exact restore, compatible Lake seeding and missing-publication exit status.
+The installed launcher selects the reader and provides the verified
+Inspector input manifest for checkouts without an aggregate. The pinned
+reader retains its Git source query, which includes tracked files and
+nonignored untracked files. The caller supplies the matching managed utility
+reader. The historical benchmark builds it from the selected archive. A
+registered independent runtime can supply its assembly through
+`managed-lean-path` when it provides the selected issuer's utility parser.

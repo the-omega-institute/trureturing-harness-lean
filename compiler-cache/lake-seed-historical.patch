@@ -1,0 +1,93 @@
+--- a/tools/scripts/worktree/lean_artifact_inventory.py
++++ b/tools/scripts/worktree/lean_artifact_inventory.py
+@@ -63,4 +63,12 @@
+                 members[artifact.module].append(artifact)
+         return members
++
++
++# The installed launcher supplies paths selected from the issuer input manifest.
++compiler_cache_inputs = json.loads(os.environ.get("COMPILER_CACHE_INSPECTOR_INPUTS", "{}"))
++
++
++def workspace_input(root, relative):
++    return Path(compiler_cache_inputs.get(relative.as_posix(), root / relative))
+
+
+@@ -107,5 +115,5 @@
+ def workspace_modules(root: Path) -> dict[str, Module]:
+     """Read the current project source set without building any Lean target."""
+-    reg_inspector_config = tomllib.loads((root / REG_INSPECTOR / "lakefile.toml").read_text())
++    reg_inspector_config = tomllib.loads(workspace_input(root, REG_INSPECTOR / "lakefile.toml").read_text())
+     reg_inspector_globs = {
+         pattern
+@@ -115,5 +123,5 @@
+     packages = {}
+     for directory in (Path("."), Path("Reg"), INTERFACE, REG_INSPECTOR):
+-        config = tomllib.loads((root / directory / "lakefile.toml").read_text())
++        config = tomllib.loads(workspace_input(root, directory / "lakefile.toml").read_text())
+         build = Path(os.path.normpath(directory / config.get("buildDir", ".lake/build")))
+         packages[directory] = (config["name"], build.relative_to(PROJECT_BUILD))
+@@ -129,4 +137,5 @@
+     ).stdout
+     names = set(os.fsdecode(sources).split("\0"))
++    names.update(compiler_cache_inputs)
+     if packaged:
+         names.update(inspector_release_sources(root, pin))
+@@ -134,5 +143,5 @@
+     for name in sorted(names):
+         source = Path(name)
+-        if source.suffix != ".lean" or source.name == "lakefile.lean" or not (root / source).is_file():
++        if source.suffix != ".lean" or source.name == "lakefile.lean" or not workspace_input(root, source).is_file():
+             continue
+         relative = source.relative_to("src") if source.parts[0] == "src" else source
+@@ -175,5 +184,5 @@
+     headers = subprocess.run(
+         ["lean", "--deps-json", "--stdin"], cwd=root, check=True,
+-        input="".join(f"{modules[name].source.as_posix()}\n" for name in names),
++        input="".join(f"{workspace_input(root, modules[name].source)}\n" for name in names),
+         text=True, stdout=subprocess.PIPE,
+     )
+--- a/tools/scripts/worktree/lean_module_cache.py
++++ b/tools/scripts/worktree/lean_module_cache.py
+@@ -261,5 +261,5 @@
+
+ def dependency_inputs(root, directory, config):
+-    manifest = root / directory / 'lake-manifest.json'
++    manifest = inventory.workspace_input(root, directory / 'lake-manifest.json')
+     lock = json.loads(manifest.read_bytes()) if manifest.is_file() else {}
+     packages = sorted(lock.pop('packages', []), key=lambda row: row['name'])
+@@ -368,10 +368,9 @@
+     for package in {modules[n].package for n in graph}:
+         directory = directories[package]
+-        path = root / directory
+-        dsl = path / 'lakefile.lean'
++        dsl = inventory.workspace_input(root, directory / 'lakefile.lean')
+         if dsl.is_file():
+             config = {'lakefile.lean': file_digest(dsl)}
+         else:
+-            config = tomllib.loads((path / 'lakefile.toml').read_text())
++            config = tomllib.loads(inventory.workspace_input(root, directory / 'lakefile.toml').read_text())
+         pins[package] = dependency_inputs(root, directory, config)
+         configs[package] = {k: v for k, v in config.items() if k != 'require'}
+@@ -382,5 +381,5 @@
+         module = modules[name]
+         dependencies = sorted(graph[name])
+-        source = file_digest(root / module.source)
++        source = file_digest(inventory.workspace_input(root, module.source))
+         settings = module_settings(configs[module.package], name)
+         # Overlay construction and plugin targets have additional dependencies
+--- a/tools/scripts/worktree/lean_generation_facets.py
++++ b/tools/scripts/worktree/lean_generation_facets.py
+@@ -50,9 +50,7 @@
+
+ def utility_inputs(root, requested=None, *, scope_inputs=None):
+-    project = 'tools/StrataLint.Lean/StrataLint.Lean.csproj'
+-    # Run the snapshot's own utility parser to bind claims outside Lean imports.
+-    subprocess.run(['dotnet', 'build', project, '-c', 'Release', '--nologo',
+-                    '--verbosity', 'quiet'], cwd=root, check=True, stdout=subprocess.DEVNULL)
+-    dll = 'tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll'
++    dll = os.environ.get('COMPILER_CACHE_UTILITY_READER')
++    if dll is None:
++        raise FileNotFoundError('the installed cache launcher requires an explicit utility reader')
+     command = ['dotnet', dll, 'lean-utility-input']
+     args = [] if requested is None else ['--targets', ' '.join(sorted(requested))]

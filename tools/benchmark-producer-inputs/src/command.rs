@@ -181,6 +181,77 @@ fn protected_rule_inputs(
     Ok(())
 }
 
+const CHECKS: &str = "Meta/ci-checks.json";
+const INSPECTOR_PROFILE: &str = "Meta/inspector-manifests/mise.toml";
+
+#[derive(Deserialize)]
+struct CheckMaterials {
+    materials: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct CheckRegistration {
+    #[serde(default)]
+    published_materials: BTreeMap<String, String>,
+    checks: Vec<CheckMaterials>,
+}
+
+fn released_material_inputs(
+    candidate: &str,
+    revision: &str,
+    current: &BTreeMap<String, String>,
+    old: &BTreeMap<String, String>,
+    selected: &mut BTreeSet<String>,
+) -> Result<()> {
+    if current.contains_key("Meta/tools-release.json") {
+        return Ok(());
+    }
+    let mut project = |path: &str| -> Result<()> {
+        let regular = |entry: &String| entry.starts_with("100644 blob ");
+        let source = current
+            .get(path)
+            .filter(|row| regular(row))
+            .ok_or_else(|| format!("missing regular released material registration: {path}"))?;
+        if old.get(path).is_some_and(|row| !regular(row)) {
+            return Err(format!("invalid historical material registration: {path}").into());
+        }
+        if old.get(path) != Some(source) {
+            selected.insert(path.to_owned());
+        }
+        Ok(())
+    };
+    if current.contains_key(INSPECTOR_PROFILE) {
+        project(INSPECTOR_PROFILE)?;
+    }
+    if current.contains_key(CHECKS) {
+        let identity = &current[CHECKS];
+        if !identity.starts_with("100644 blob ") {
+            return Err("invalid check material registration mode".into());
+        }
+        let registration: CheckRegistration = serde_json::from_slice(&git(
+            candidate,
+            &["show", &format!("{revision}:{CHECKS}")],
+            None,
+        )?)?;
+        if !registration.published_materials.is_empty() {
+            project(CHECKS)?;
+            for path in [
+                ".config/mise/conf.d/reg-interface.toml",
+                ".config/mise/conf.d/reg-workspace.toml",
+            ] {
+                if registration
+                    .checks
+                    .iter()
+                    .any(|row| row.materials.iter().any(|p| p == path))
+                {
+                    project(path)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn supplemental_paths(
     candidate: &str,
     revision: &str,
@@ -245,6 +316,7 @@ pub(super) fn supplemental_paths(
         }
     }
     protected_rule_inputs(current, old, &mut selected)?;
+    released_material_inputs(candidate, revision, current, old, &mut selected)?;
     Ok(selected)
 }
 
@@ -255,28 +327,48 @@ fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Res
     if selected.is_empty() {
         return Ok(Vec::new());
     }
-    // Git applies all additions together and validates paths, modes and existing files.
-    // A retry can reuse imports only when their index and working bytes are identical.
+    // Build one patch so a conflict cannot leave part of a registration installed.
+    // Unselected paths have no entries in the temporary patch-base tree.
+    let temp = tempfile::tempdir()?;
+    let index = temp.path().join("index");
+    let indexed =
+        |args: &[&str], input: Option<&[u8]>| git_with_index(candidate, args, input, Some(&index));
+    indexed(&["read-tree", "--empty"], None)?;
     let mut remaining = Vec::new();
     for name in &selected {
         let staged = git(historical, &["ls-files", "--stage", "-z", "--", name], None)?;
-        if staged.is_empty() {
-            remaining.push(name.as_str());
+        let index_entry = |identity: &str| {
+            let fields: Vec<_> = identity.split_ascii_whitespace().collect();
+            format!("{} {} 0\t{}\0", fields[0], fields[2], name)
+        };
+        if staged == index_entry(&current[name]).as_bytes() {
+            git(historical, &["diff", "--quiet", "--", name], None)?;
             continue;
         }
-        let identity: Vec<_> = current[name].split_ascii_whitespace().collect();
-        let expected = format!("{} {} 0\t{}\0", identity[0], identity[2], name);
-        if staged != expected.as_bytes() {
+        if let Some(original) = old.get(name) {
+            if staged != index_entry(original).as_bytes() {
+                return Err(format!("conflicting historical index entry for {name}").into());
+            }
+            let data = git(historical, &["show", &format!("{base}:{name}")], None)?;
+            let object = git(candidate, &["hash-object", "-w", "--stdin"], Some(&data))?;
+            let expected = original
+                .split_ascii_whitespace()
+                .last()
+                .ok_or("invalid Git entry")?;
+            if object != format!("{expected}\n").as_bytes() {
+                return Err(format!("historical material identity differs for {name}").into());
+            }
+            indexed(
+                &["update-index", "-z", "--index-info"],
+                Some(index_entry(original).as_bytes()),
+            )?;
+        } else if !staged.is_empty() {
             return Err(format!("conflicting index entry for {name}").into());
         }
-        git(historical, &["diff", "--quiet", "--", name], None)?;
+        remaining.push(name.as_str());
     }
     if !remaining.is_empty() {
-        let empty = String::from_utf8(git(
-            candidate,
-            &["hash-object", "-t", "tree", "--stdin"],
-            Some(&[]),
-        )?)?;
+        let before = String::from_utf8(indexed(&["write-tree"], None)?)?;
         let mut diff = vec![
             "diff",
             "--no-ext-diff",
@@ -284,7 +376,7 @@ fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Res
             "--no-renames",
             "--binary",
             "--full-index",
-            empty.trim(),
+            before.trim(),
             revision,
             "--",
         ];
@@ -422,5 +514,84 @@ mod protected_rule_input_tests {
         candidate.remove("Meta/tools-release.json");
         candidate.remove(ADMISSION_PROFILE);
         assert!(protected_rule_inputs(&candidate, &BTreeMap::new(), &mut selected).is_err());
+    }
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn retired_materials_replace_an_authentic_historical_registration_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let src = path.join("source");
+        let old = path.join("snapshot");
+        let source = src.to_str().unwrap();
+        let snapshot = old.to_str().unwrap();
+        fs::create_dir(&src).unwrap();
+        let run = |args: &[&str]| git(source, args, None).unwrap();
+        let commit = |name: &str| {
+            run(&["add", "-A"]);
+            run(&[
+                "-c",
+                "user.email=test@invalid",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-qm",
+                name,
+            ]);
+            String::from_utf8(run(&["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let write = |repo: &Path, name: &str, bytes: &str| {
+            let file = repo.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        };
+        let empty = serde_json::json!({"include":[],"exclude":[]});
+        let manifest = serde_json::json!({"schema_version":1,"producer_scopes":{"lean-report":empty,"scribe-content":empty},"inspector_sources":empty});
+        run(&["init", "-q"]);
+        write(&src, MANIFEST, &manifest.to_string());
+        write(
+            &src,
+            CHECKS,
+            r#"{"schema":"ci-check-input-registration-v2","checks":[]}"#,
+        );
+        write(&src, BOUND[0], "old pin");
+        let base = commit("historical registration");
+        run(&["clone", "-q", "--no-local", source, snapshot]);
+        let interface = ".config/mise/conf.d/reg-interface.toml";
+        let reg = serde_json::json!({"schema":"ci-check-input-registration-v2","published_materials":{"tools/TOWER.yaml":"digest"},"checks":[{"materials":[interface]}]});
+        write(&src, CHECKS, &reg.to_string());
+        write(&src, interface, "interface");
+        write(&src, INSPECTOR_PROFILE, "profile");
+        let pinned = commit("install released inputs");
+        assert!(project(source, &pinned, snapshot, &base)
+            .unwrap()
+            .is_empty());
+        fs::remove_file(src.join(BOUND[0])).unwrap();
+        let retired = commit("retire pin");
+        write(&old, CHECKS, "local edit");
+        assert!(project(source, &retired, snapshot, &base).is_err());
+        assert!(!old.join(INSPECTOR_PROFILE).exists() && !old.join(interface).exists());
+        git(snapshot, &["checkout", "--", CHECKS], None).unwrap();
+        let selected = project(source, &retired, snapshot, &base).unwrap();
+        assert_eq!(selected, [interface, CHECKS, INSPECTOR_PROFILE]);
+        assert_eq!(
+            project(source, &retired, snapshot, &base).unwrap(),
+            selected
+        );
+        for name in selected {
+            assert_eq!(
+                fs::read(old.join(&name)).unwrap(),
+                fs::read(src.join(&name)).unwrap()
+            );
+        }
     }
 }

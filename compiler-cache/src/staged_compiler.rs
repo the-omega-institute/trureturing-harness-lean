@@ -21,6 +21,12 @@ macro_rules! verus_exec {
 }
 
 verus_exec! {
+    fn needs_ascii_escape(codepoint: u32) -> (escape: bool)
+        ensures escape == (codepoint >= 0x7f),
+    {
+        codepoint >= 0x7f
+    }
+
     fn candidate(candidate_uploaded: bool, index_uploaded: bool) -> (selected: u8)
         ensures
             ((selected == 1) == candidate_uploaded)
@@ -72,8 +78,8 @@ pub mod runtime {
     use std::env;
     use std::error::Error;
     use std::ffi::{OsStr, OsString};
-    use std::fs::OpenOptions;
-    use std::io::{BufRead, BufReader, Write};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, BufRead, BufReader, Write};
     use std::path::Path;
     use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 
@@ -354,7 +360,7 @@ pub mod runtime {
         let serialized = serde_json::to_string(value)?;
         let mut encoded = String::with_capacity(serialized.len());
         for character in serialized.chars() {
-            if character >= '\u{7f}' {
+            if needs_ascii_escape(character as u32) {
                 use std::fmt::Write;
                 for word in character.encode_utf16(&mut [0; 2]) {
                     write!(encoded, "\\u{word:04x}")?;
@@ -364,6 +370,39 @@ pub mod runtime {
             }
         }
         Ok(format!("{:x}", Sha256::digest(encoded)))
+    }
+
+    // Report indexes contain integer byte counts and sizes. Refuse numbers
+    // that serde_json would round or format differently from json.dumps.
+    fn index_numbers_are_integers(value: &Value) -> bool {
+        match value {
+            Value::Number(number) => number.is_i64() || number.is_u64(),
+            Value::Array(items) => items.iter().all(index_numbers_are_integers),
+            Value::Object(fields) => fields.values().all(index_numbers_are_integers),
+            _ => true,
+        }
+    }
+
+    fn write_report_index_digest(args: &[OsString]) -> Result<()> {
+        let [path] = args else {
+            return Err("usage: trureturing-compiler-publication report-index-digest INDEX".into());
+        };
+        let index = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+        if !index_numbers_are_integers(&index) {
+            return Err("report index numbers must be signed or unsigned 64-bit integers".into());
+        }
+        writeln!(io::stdout().lock(), "sha256={}", fingerprint(&index)?)?;
+        Ok(())
+    }
+
+    pub fn report_index_digest(args: &[OsString]) -> ExitCode {
+        match write_report_index_digest(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("report index digest: {error}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn confirm_shards(observer: &mut Observer, shards: &Map<String, Value>) -> Result<bool> {

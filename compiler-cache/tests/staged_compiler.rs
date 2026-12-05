@@ -154,3 +154,49 @@ fn protected_check_runs_through_publication_cli() {
         assert_eq!(fs::read_to_string(trace).unwrap(), requests, "{case}");
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+#[ignore = "requires the assembled compiler-cache Release layout"]
+fn report_index_digest_runs_through_publication_cli() {
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap();
+    let fixture = Fixture::new("report-digest");
+    let expected = br#"{"a":[true,null,18446744073709551615],"z":{"a":"\n\t\u0000\u007f","b":"\u00e9\ud83d\ude00","\ue000":1,"\ud800\udc00":2}}"#;
+    let expected_output = format!("sha256={:x}\n", Sha256::digest(expected));
+    let unordered = "{ \"z\" : {\"𐀀\":2,\"b\":\"é😀\",\"\":1,\"a\":\"\\n\\t\\u0000\\u007f\" },\n \"a\": [ true,null,18446744073709551615 ] }\r\n";
+    for (name, input) in [
+        ("canonical", expected.as_slice()),
+        ("unordered", unordered.as_bytes()),
+    ] {
+        let path = fixture.file(name, input);
+        let output = Command::new(&executable)
+            .arg("report-index-digest")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        assert_eq!(output.stdout, expected_output.as_bytes(), "{name}");
+        assert!(output.stderr.is_empty(), "{name}");
+    }
+
+    for (name, input) in [
+        ("missing", None),
+        ("malformed", Some(b"{\"kind\":".as_slice())),
+        ("trailing", Some(b"{} {}")),
+        ("invalid-utf8", Some(b"\"\xff\"")),
+        ("fraction", Some(b"1e-7")),
+    ] {
+        let path = match input {
+            Some(data) => fixture.file(name, data),
+            None => fixture.0.join(name),
+        };
+        let output = Command::new(&executable)
+            .arg("report-index-digest")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert!(output.stdout.is_empty(), "{name}");
+        assert!(!output.stderr.is_empty(), "{name}");
+    }
+}

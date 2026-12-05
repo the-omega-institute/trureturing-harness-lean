@@ -2,6 +2,7 @@
 
 mod policy;
 mod runtime;
+mod startup_policy;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

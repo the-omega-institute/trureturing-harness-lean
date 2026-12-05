@@ -9,6 +9,7 @@ tools/lean-inspector-interface/lake-manifest.json
 tools/lean-inspector-interface/lakefile.toml
 tools/lean-inspector-reg/lake-manifest.json
 tools/lean-inspector-reg/lakefile.toml
+tools/lean-inspector/DependencyReadoutMain.lean
 tools/lean-inspector/Inspector.lean
 tools/lean-inspector/LeanInformationAudit/ArtifactAssessment.lean
 tools/lean-inspector/LeanInformationAudit/ArtifactRegistration.lean

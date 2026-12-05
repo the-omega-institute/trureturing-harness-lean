@@ -112,7 +112,7 @@ mod controls {
                 .lines()
                 .chain(FROZEN_INPUTS.lines())
                 .chain(ARCHIVE_INPUTS.lines())
-                .chain([CACHE_INPUTS, CACHE_NATIVE])
+                .chain([CACHE_INPUTS, CACHE_NATIVE, "installed-report-input.sh"])
             {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -876,6 +876,48 @@ raise SystemExit(43)
         };
         let args = ["Reg.Example", "argument with space"];
         Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        let report_path = "tools/scripts/report/lean-report-input.sh";
+        let installed = f.host.join(report_path);
+        let reference = f.package.join("installed-report-input.sh");
+        let stamp = f.host.join("tools/.release-sha256");
+        fs::copy(&reference, &installed).unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        fs::write(&stamp, "installed").unwrap();
+        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        assert_eq!(fs::read(&installed).unwrap(), fs::read(&reference).unwrap());
+        let mode = fs::metadata(&reference).unwrap().permissions().mode();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        fs::set_permissions(&installed, fs::Permissions::from_mode(mode)).unwrap();
+        fs::write(&installed, "different report input").unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        fs::remove_file(&installed).unwrap();
+        symlink(&reference, &installed).unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        fs::remove_file(&installed).unwrap();
+        fs::copy(f.package.join(report_path), &installed).unwrap();
+        fs::remove_file(stamp).unwrap();
+        let dependency_main = "tools/lean-inspector/DependencyReadoutMain.lean";
+        assert_eq!(
+            fs::read(f.host.join(dependency_main)).unwrap(),
+            fs::read(f.package.join(dependency_main)).unwrap()
+        );
         let combined = f.host.join("Meta/lean-build-workspace");
         fs::rename(&profile, &combined).unwrap();
         Fixture::assert_run(

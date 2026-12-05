@@ -62,3 +62,28 @@ The trusted observations are the duplicate-rejecting JSON reader, projected
 plan and index fields, canonical encoding and SHA-256, GitHub Release metadata
 and authenticated index bytes. The packaged CLI fixture uses the same observer
 with a controlled HTTP boundary and checks output bytes, exit codes and GETs.
+
+For protected cold verification runs the publication command also accepts
+`checkpoint-pack --state resume --artifact-directory DIRECTORY --anchor SHA`
+and `checkpoint-restore --state resume --artifact-directory DIRECTORY
+--previous-run RUN --previous-attempt ATTEMPT`. Pack accepts the previous index
+and its producing run/attempt when a checkpoint was resumed. The Rust entry
+authorizes the protected integration event and scenario, compares the source,
+run and attempt with the predecessor, selects the payload digests and requires
+all selected material before authorizing a commit. It writes the number of
+distinct digests to the existing GitHub output after successful installation
+or packing. The production publication Verus root verifies the authorization,
+predecessor and commit predicates.
+
+The component ships SHA-256-pinned observations from the historical tools
+source. The packaged Python observer obtains the Lake configuration and
+compiler source inventory, derives the existing layout and fingerprints,
+produces the historical gzip/tar and JSON bytes, checks the received archive
+digests and native products, and commits the filesystem transaction using the
+existing continuation installer and rollback. The host's tools installation
+guard remains in force for aggregate pins and Reg workspaces. When the
+aggregate pin is absent, the independently installed public build workspace's
+registered tool sources supplement Git source discovery; its live pin and
+installed source bytes identify these inputs. The host must prepare those
+workspace inputs before checkpoint recovery. The package reads the same
+historical archive cache under its actual aggregate pin when it coexists.

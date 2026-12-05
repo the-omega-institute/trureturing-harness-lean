@@ -519,7 +519,11 @@ mod runtime {
 
     // The historical worktrees ignore tools/. The report workspace installs the
     // registered Inspector inputs there before the issuer computes shard keys.
-    fn workspace_inputs(root: &Path, workspace: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    fn workspace_inputs(
+        root: &Path,
+        workspace: &Path,
+        require_active: bool,
+    ) -> Result<BTreeMap<String, PathBuf>> {
         let package = workspace.parent().ok_or("missing workspace directory")?;
         let manifest = fs::read_to_string(safe_file(package, Path::new("runtime-files.txt"))?)?;
         let independent_interface = root
@@ -535,12 +539,21 @@ mod runtime {
             if !inspector {
                 continue;
             }
-            let installed = safe_file(root, relative)?;
             let source = safe_file(package, relative)?;
-            require(
-                file_sha(&installed)? == file_sha(&source)?,
-                format!("activated Inspector input differs from its published workspace: {name}"),
-            )?;
+            // Preparation leaves the independently packaged sources outside the checkout.
+            // If an activation exists, bind every selected input to the same bytes.
+            let installed = if !require_active && missing(&root.join("tools"))? {
+                source
+            } else {
+                let active = safe_file(root, relative)?;
+                require(
+                    file_sha(&active)? == file_sha(&source)?,
+                    format!(
+                        "activated Inspector input differs from its published workspace: {name}"
+                    ),
+                )?;
+                active
+            };
             require(
                 files.insert(name.to_owned(), installed).is_none(),
                 "duplicate workspace input",
@@ -590,13 +603,23 @@ mod runtime {
         assert!(listed.status.success() && listed.stdout.is_empty());
         let workspace = package.join("trureturing-compiled-judge-runtime");
         let expected = BTreeMap::from([(name.to_owned(), checkout.join(name))]);
-        assert_eq!(workspace_inputs(&checkout, &workspace).unwrap(), expected);
+        assert_eq!(
+            workspace_inputs(&checkout, &workspace, true).unwrap(),
+            expected
+        );
         fs::write(checkout.join(name), b"import Lake\n").unwrap();
-        assert!(workspace_inputs(&checkout, &workspace).is_err());
+        assert!(workspace_inputs(&checkout, &workspace, true).is_err());
         fs::remove_file(checkout.join(name)).unwrap();
-        assert!(workspace_inputs(&checkout, &workspace).is_err());
+        assert!(workspace_inputs(&checkout, &workspace, true).is_err());
         fs::copy(package.join(name), checkout.join(name)).unwrap();
-        assert_eq!(workspace_inputs(&checkout, &workspace).unwrap(), expected);
+        assert_eq!(
+            workspace_inputs(&checkout, &workspace, true).unwrap(),
+            expected
+        );
+        fs::rename(checkout.join("tools"), checkout.join("withdrawn")).unwrap();
+        let published = workspace_inputs(&checkout, &workspace, false).unwrap();
+        assert_eq!(published[name], package.join(name));
+        assert!(workspace_inputs(&checkout, &workspace, true).is_err());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -606,6 +629,7 @@ mod runtime {
         utility: &Path,
         workspace: &Path,
         request: &Value,
+        require_active: bool,
     ) -> Result<T> {
         let mut child = Command::new("python3")
             .args(["-I", "-B", "-c", super::cache_shard_reader()])
@@ -614,7 +638,7 @@ mod runtime {
             .env("COMPILER_CACHE_UTILITY_READER", utility)
             .env(
                 "COMPILER_CACHE_INSPECTOR_INPUTS",
-                serde_json::to_string(&workspace_inputs(root, workspace)?)?,
+                serde_json::to_string(&workspace_inputs(root, workspace, require_active)?)?,
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -737,6 +761,7 @@ mod runtime {
                     "index": index, "archive": directory.join("report.tar.gz"), "candidates": candidates
                 }
             }),
+            false,
         )?;
         require(
             hits == supplied,
@@ -897,6 +922,7 @@ mod runtime {
                 "full": remote.join("report.tar.gz"),
                 "partial": partial.join("report.tar.gz"), "kept": kept,
             }),
+            true,
         )?;
         require(
             inputs.schema == "lean-module-shards-v1"

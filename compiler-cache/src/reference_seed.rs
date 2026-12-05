@@ -39,12 +39,19 @@ fn omission_count(scope: usize) -> usize {
     if scope == 373 { 19 } else { 11 }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (listed && !(partial && omitted)),
+))]
+fn restore_member(listed: bool, partial: bool, omitted: bool) -> bool {
+    listed && !(partial && omitted)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::run;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{cold, omission_count, omit};
+    use super::{cold, omission_count, omit, restore_member};
     use serde::Deserialize;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -98,7 +105,7 @@ mod runtime {
         "remote.sha256",
         "partial.sha256",
     ];
-    const COMMAND: &str = "usage: trureturing-reference-seed seed REPOSITORY AREA SCOPE WORKSPACE INSPECTOR | audit-pair SCOPE FULL PARTIAL FULL_SHA PARTIAL_SHA | audit-history SCOPE COLD_SAMPLE PARTIAL_SAMPLE";
+    const COMMAND: &str = "usage: trureturing-reference-seed seed REPOSITORY AREA SCOPE WORKSPACE INSPECTOR | restore REPOSITORY WORKSPACE REFERENCE_JSON DIRECTORY ANCHOR_FILE SCENARIO DRIVER | audit-pair SCOPE FULL PARTIAL FULL_SHA PARTIAL_SHA | audit-history SCOPE COLD_SAMPLE PARTIAL_SAMPLE";
 
     #[derive(Deserialize)]
     struct Selection {
@@ -171,7 +178,7 @@ mod runtime {
         local: Vec<PathBuf>,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, serde::Serialize)]
     #[serde(deny_unknown_fields)]
     struct Index {
         schema: String,
@@ -180,14 +187,14 @@ mod runtime {
         shards: BTreeMap<String, Shard>,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, serde::Serialize)]
     #[serde(deny_unknown_fields)]
     struct Target {
         key: String,
         shard: String,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, serde::Serialize)]
     #[serde(deny_unknown_fields)]
     struct Shard {
         sha256: String,
@@ -512,7 +519,11 @@ mod runtime {
 
     // The historical worktrees ignore tools/. The report workspace installs the
     // registered Inspector inputs there before the issuer computes shard keys.
-    fn workspace_inputs(root: &Path, workspace: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    fn workspace_inputs(
+        root: &Path,
+        workspace: &Path,
+        require_active: bool,
+    ) -> Result<BTreeMap<String, PathBuf>> {
         let package = workspace.parent().ok_or("missing workspace directory")?;
         let manifest = fs::read_to_string(safe_file(package, Path::new("runtime-files.txt"))?)?;
         let independent_interface = root
@@ -528,12 +539,21 @@ mod runtime {
             if !inspector {
                 continue;
             }
-            let installed = safe_file(root, relative)?;
             let source = safe_file(package, relative)?;
-            require(
-                file_sha(&installed)? == file_sha(&source)?,
-                format!("activated Inspector input differs from its published workspace: {name}"),
-            )?;
+            // Preparation leaves the independently packaged sources outside the checkout.
+            // If an activation exists, bind every selected input to the same bytes.
+            let installed = if !require_active && missing(&root.join("tools"))? {
+                source
+            } else {
+                let active = safe_file(root, relative)?;
+                require(
+                    file_sha(&active)? == file_sha(&source)?,
+                    format!(
+                        "activated Inspector input differs from its published workspace: {name}"
+                    ),
+                )?;
+                active
+            };
             require(
                 files.insert(name.to_owned(), installed).is_none(),
                 "duplicate workspace input",
@@ -583,13 +603,23 @@ mod runtime {
         assert!(listed.status.success() && listed.stdout.is_empty());
         let workspace = package.join("trureturing-compiled-judge-runtime");
         let expected = BTreeMap::from([(name.to_owned(), checkout.join(name))]);
-        assert_eq!(workspace_inputs(&checkout, &workspace).unwrap(), expected);
+        assert_eq!(
+            workspace_inputs(&checkout, &workspace, true).unwrap(),
+            expected
+        );
         fs::write(checkout.join(name), b"import Lake\n").unwrap();
-        assert!(workspace_inputs(&checkout, &workspace).is_err());
+        assert!(workspace_inputs(&checkout, &workspace, true).is_err());
         fs::remove_file(checkout.join(name)).unwrap();
-        assert!(workspace_inputs(&checkout, &workspace).is_err());
+        assert!(workspace_inputs(&checkout, &workspace, true).is_err());
         fs::copy(package.join(name), checkout.join(name)).unwrap();
-        assert_eq!(workspace_inputs(&checkout, &workspace).unwrap(), expected);
+        assert_eq!(
+            workspace_inputs(&checkout, &workspace, true).unwrap(),
+            expected
+        );
+        fs::rename(checkout.join("tools"), checkout.join("withdrawn")).unwrap();
+        let published = workspace_inputs(&checkout, &workspace, false).unwrap();
+        assert_eq!(published[name], package.join(name));
+        assert!(workspace_inputs(&checkout, &workspace, true).is_err());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -599,6 +629,7 @@ mod runtime {
         utility: &Path,
         workspace: &Path,
         request: &Value,
+        require_active: bool,
     ) -> Result<T> {
         let mut child = Command::new("python3")
             .args(["-I", "-B", "-c", super::cache_shard_reader()])
@@ -607,7 +638,7 @@ mod runtime {
             .env("COMPILER_CACHE_UTILITY_READER", utility)
             .env(
                 "COMPILER_CACHE_INSPECTOR_INPUTS",
-                serde_json::to_string(&workspace_inputs(root, workspace)?)?,
+                serde_json::to_string(&workspace_inputs(root, workspace, require_active)?)?,
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -627,12 +658,13 @@ mod runtime {
     }
 
     fn check_index(dir: &Path, anchor: &str) -> Result<Index> {
-        let path = dir.join("index.json");
+        let path = safe_file(dir, Path::new("index.json"))?;
+        let bytes = fs::read(path)?;
         require(
-            hex(anchor) && file_sha(&path)? == anchor,
+            hex(anchor) && sha(&bytes) == anchor,
             "downloaded index changed",
         )?;
-        let index: Index = read(&path)?;
+        let index: Index = serde_json::from_slice(&bytes)?;
         require(
             index.schema == "lean-module-shards-v1"
                 && index.kind == "report"
@@ -651,7 +683,7 @@ mod runtime {
                     .all(|target| target.shard == "scope" && hex(&target.key)),
             "shard descriptor does not cover the indexed report targets",
         )?;
-        let archive = dir.join("report.tar.gz");
+        let archive = safe_file(dir, Path::new("report.tar.gz"))?;
         require(
             shard.bytes > 0
                 && fs::metadata(&archive)?.len() == shard.bytes
@@ -660,6 +692,92 @@ mod runtime {
             "shard archive differs from its descriptor",
         )?;
         Ok(index)
+    }
+
+    fn restore(
+        root: &Path,
+        workspace: &Path,
+        reference: &Path,
+        directory: &Path,
+        anchor: &Path,
+        scenario: &OsStr,
+        driver: &OsStr,
+    ) -> Result<()> {
+        let root = root.canonicalize()?;
+        require(
+            missing(&root.join("Meta/tools-release.json"))?,
+            "ordinary restore requires the independent workspace",
+        )?;
+        let partial = match scenario.to_str() {
+            Some("remote") => false,
+            Some("partial") => true,
+            _ => return Err(COMMAND.into()),
+        };
+        let candidates = match driver.to_str() {
+            Some("lake") => false,
+            Some("direct") => true,
+            _ => return Err(COMMAND.into()),
+        };
+        #[derive(Deserialize)]
+        struct Reference {
+            names: Vec<String>,
+            omitted: Vec<String>,
+        }
+        let reference: Reference = read(reference)?;
+        let scope = reference.names.len();
+        let (_, _, digest) = case(OsStr::new(&scope.to_string()))?;
+        let names: Names = reference.names.into_iter().collect();
+        check_names(&names, scope, digest)?;
+        let omitted: Names = reference.omitted.iter().cloned().collect();
+        require(
+            omitted.len() == reference.omitted.len()
+                && omitted.len() == omission_count(scope)
+                && omitted.is_subset(&names),
+            "invalid reference omissions",
+        )?;
+        let directory = directory.canonicalize()?;
+        let index = check_index(&directory, fs::read_to_string(anchor)?.trim())?;
+        let supplied: Names = index.targets.keys().cloned().collect();
+        require(
+            names.union(&supplied).all(|n| {
+                supplied.contains(n)
+                    == restore_member(names.contains(n), partial, omitted.contains(n))
+            }),
+            "downloaded shard membership differs from the requested scenario",
+        )?;
+        let workspace = workspace.canonicalize()?;
+        let utility = safe_file(
+            workspace.parent().ok_or("missing workspace directory")?,
+            Path::new("managed/StrataLint.Lean.dll"),
+        )?;
+        let package = installed_issuer()?;
+        let hits: Names = reader(
+            &package,
+            &root,
+            &utility,
+            &workspace,
+            &json!({
+                "members": names, "restore": {
+                    "index": index, "archive": directory.join("report.tar.gz"), "candidates": candidates
+                }
+            }),
+            false,
+        )?;
+        require(
+            hits == supplied,
+            "installed issuer did not restore the requested report members",
+        )?;
+        println!("{}", serde_json::to_string(&hits)?);
+        Ok(())
+    }
+
+    fn installed_issuer() -> Result<PathBuf> {
+        Ok(env::current_exe()?
+            .parent()
+            .ok_or("missing package directory")?
+            .join("../lib/lake-seed")
+            .join(ISSUER)
+            .canonicalize()?)
     }
 
     fn audit_pair(
@@ -804,6 +922,7 @@ mod runtime {
                 "full": remote.join("report.tar.gz"),
                 "partial": partial.join("report.tar.gz"), "kept": kept,
             }),
+            true,
         )?;
         require(
             inputs.schema == "lean-module-shards-v1"
@@ -900,12 +1019,7 @@ mod runtime {
             "incorrect historical checkout",
         )?;
         let roots = fs::read_to_string(area.join("targets"))?;
-        let package = env::current_exe()?
-            .parent()
-            .ok_or("missing package directory")?
-            .join("../lib/lake-seed")
-            .join(ISSUER)
-            .canonicalize()?;
+        let package = installed_issuer()?;
         let state = root.join(BUILD).join(STATE);
         require(
             state.canonicalize()? == state && state.is_dir(),
@@ -982,6 +1096,24 @@ mod runtime {
 
     pub fn run(args: Vec<OsString>) -> Result<()> {
         match args.as_slice() {
+            [
+                op,
+                root,
+                workspace,
+                reference,
+                directory,
+                anchor,
+                scenario,
+                driver,
+            ] if op == "restore" => restore(
+                Path::new(root),
+                Path::new(workspace),
+                Path::new(reference),
+                Path::new(directory),
+                Path::new(anchor),
+                scenario,
+                driver,
+            ),
             [op, root, area, scope, workspace, inspector] if op == "seed" => seed(
                 Path::new(root),
                 Path::new(area),

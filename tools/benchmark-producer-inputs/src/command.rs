@@ -1,0 +1,300 @@
+#![cfg(not(verus_keep_ghost))]
+
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::process::{Command, Stdio};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const CONTENT: &[&str] = &[
+    "Blueprint/",
+    "D5/",
+    "Golden/Frozen/state/",
+    "Library/",
+    "Problems/",
+    "Reg/",
+];
+const BOUND: &[&str] = &[
+    "Meta/tools-release.json",
+    "Meta/FILEMAP.toml",
+    "lean-report-inputs.json",
+];
+const MANIFEST: &str = "lean-report-inputs.json";
+
+fn git(repo: &str, args: &[&str], data: Option<&[u8]>) -> Result<Vec<u8>> {
+    let mut child = Command::new("git")
+        .arg("--literal-pathspecs")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(if data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    if let Some(data) = data {
+        child.stdin.take().unwrap().write_all(data)?;
+    }
+    let result = child.wait_with_output()?;
+    if !result.status.success() {
+        return Err(format!("git {} failed in {repo}", args[0]).into());
+    }
+    Ok(result.stdout)
+}
+
+fn tree(repo: &str, sha: &str) -> Result<BTreeMap<String, String>> {
+    if sha.len() != 40
+        || !sha
+            .bytes()
+            .all(|x| x.is_ascii_hexdigit() && !x.is_ascii_uppercase())
+        || git(repo, &["rev-parse", "HEAD"], None)? != format!("{sha}\n").as_bytes()
+    {
+        return Err("the selected commit differs from checkout HEAD".into());
+    }
+    let raw = git(repo, &["ls-tree", "-rz", sha], None)?;
+    let mut entries = BTreeMap::new();
+    for row in raw.split(|&c| c == 0).filter(|s| !s.is_empty()) {
+        let (identity, path) = std::str::from_utf8(row)?
+            .split_once('\t')
+            .ok_or("malformed Git tree")?;
+        entries.insert(path.to_owned(), identity.to_owned());
+    }
+    Ok(entries)
+}
+
+/// Match the case-sensitive FILEMAP language used by the released Inspector.
+/// A double star followed by slash includes zero directory components.
+fn matches(pattern: &[u8], path: &[u8]) -> bool {
+    if pattern.starts_with(b"**/") {
+        return matches(&pattern[3..], path)
+            || path
+                .iter()
+                .enumerate()
+                .any(|(i, &c)| c == b'/' && matches(&pattern[3..], &path[i + 1..]));
+    }
+    if pattern.starts_with(b"**") {
+        return (0..=path.len()).any(|i| matches(&pattern[2..], &path[i..]));
+    }
+    if pattern.starts_with(b"*") {
+        let end = path.iter().position(|&c| c == b'/').unwrap_or(path.len());
+        return (0..=end).any(|i| matches(&pattern[1..], &path[i..]));
+    }
+    let end = pattern
+        .iter()
+        .position(|&c| c == b'*')
+        .unwrap_or(pattern.len());
+    if end == 0 {
+        return path.is_empty();
+    }
+    path.starts_with(&pattern[..end]) && matches(&pattern[end..], &path[end..])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Include {
+    pattern: String,
+    optional: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathSet {
+    include: Vec<Include>,
+    exclude: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct ProducerScopes {
+    lean_report: PathSet,
+    scribe_content: PathSet,
+}
+
+#[derive(Deserialize)]
+struct Registration {
+    schema_version: u32,
+    producer_scopes: ProducerScopes,
+    inspector_sources: PathSet,
+}
+
+fn pattern(s: &str) -> Result<&str> {
+    if s.trim() != s
+        || s.bytes()
+            .any(|b| !(32..=126).contains(&b) || b == b'?' || b == b'\\')
+        || s.split('/').any(|c| matches!(c, "" | "." | ".."))
+    {
+        return Err(format!("invalid producer pattern {s:?}").into());
+    }
+    Ok(s)
+}
+
+fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Result<Vec<String>> {
+    let current = tree(candidate, revision)?;
+    let old = tree(historical, base)?;
+    let manifest: Registration = serde_json::from_slice(&git(
+        candidate,
+        &["show", &format!("{revision}:{MANIFEST}")],
+        None,
+    )?)?;
+    if manifest.schema_version != 1 {
+        return Err("unsupported declaration schema".into());
+    }
+    let mut selected = BTreeSet::new();
+    for set in [
+        &manifest.producer_scopes.lean_report,
+        &manifest.inspector_sources,
+        &manifest.producer_scopes.scribe_content,
+    ] {
+        let excludes = set
+            .exclude
+            .iter()
+            .map(|rule| pattern(rule))
+            .collect::<Result<Vec<_>>>()?;
+        for row in &set.include {
+            let include = pattern(&row.pattern)?;
+            let prefix = include.split('*').next().unwrap();
+            let mut count = 0;
+            for (name, identity) in current.range(prefix.to_string()..) {
+                if !name.starts_with(prefix) {
+                    break;
+                }
+                if !matches(include.as_bytes(), name.as_bytes())
+                    || excludes
+                        .iter()
+                        .any(|e| matches(e.as_bytes(), name.as_bytes()))
+                {
+                    continue;
+                }
+                count += 1;
+                if crate::policy::supplemental(
+                    true,
+                    old.contains_key(name),
+                    CONTENT.iter().any(|p| name.starts_with(p)),
+                    BOUND.contains(&name.as_str()),
+                ) {
+                    if !(identity.starts_with("100644 blob ")
+                        || identity.starts_with("100755 blob "))
+                        || name.contains(['\n', '\r'])
+                    {
+                        return Err(format!("invalid supplemental input {name:?}").into());
+                    }
+                    selected.insert(name.clone());
+                }
+            }
+            // The full report issuer validates required release-owned files.
+            // This projection only admits committed host files into the historical tree.
+            if count == 0 && !row.optional && !include.starts_with("tools/") {
+                return Err(format!("missing registered host producer input {include}").into());
+            }
+        }
+    }
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Git applies all additions together and validates paths, modes and existing files.
+    // A retry can reuse imports only when their index and working bytes are identical.
+    let mut remaining = Vec::new();
+    for name in &selected {
+        let staged = git(historical, &["ls-files", "--stage", "-z", "--", name], None)?;
+        if staged.is_empty() {
+            remaining.push(name.as_str());
+            continue;
+        }
+        let identity: Vec<_> = current[name].split_ascii_whitespace().collect();
+        let expected = format!("{} {} 0\t{}\0", identity[0], identity[2], name);
+        if staged != expected.as_bytes() {
+            return Err(format!("conflicting index entry for {name}").into());
+        }
+        git(historical, &["diff", "--quiet", "--", name], None)?;
+    }
+    if !remaining.is_empty() {
+        let empty = String::from_utf8(git(
+            candidate,
+            &["hash-object", "-t", "tree", "--stdin"],
+            Some(&[]),
+        )?)?;
+        let mut diff = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--binary",
+            "--full-index",
+            empty.trim(),
+            revision,
+            "--",
+        ];
+        diff.extend(remaining);
+        let patch = git(candidate, &diff, None)?;
+        git(
+            historical,
+            &["apply", "--index", "--whitespace=nowarn", "-"],
+            Some(&patch),
+        )?;
+    }
+    Ok(selected.into_iter().collect())
+}
+
+pub(super) fn entry() {
+    let a: Vec<_> = std::env::args().skip(1).collect();
+    if a == ["--help"] {
+        println!("usage: trureturing-benchmark-producer-inputs CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
+        return;
+    }
+    let result: Result<_> = match a.as_slice() {
+        [candidate, revision, historical, base] => project(candidate,revision,historical,base),
+        _ => Err("usage: trureturing-benchmark-producer-inputs CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA".into()),
+    };
+    match result {
+        Ok(paths) => {
+            let mut output = io::BufWriter::new(io::stdout().lock());
+            for path in paths {
+                writeln!(output, "{path}").unwrap();
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches;
+    #[test]
+    fn filemap_wildcards_are_case_sensitive_and_brackets_are_literal() {
+        for (pattern, path, expected) in [
+            ("**/*.cs", "a.cs", true),
+            ("a/**/*.cs", "a/b/c.cs", true),
+            ("a/*.cs", "a/b/c.cs", false),
+            ("a/[x]", "a/x", false),
+            ("a/[x]", "a/[x]", true),
+            ("a", "A", false),
+        ] {
+            assert_eq!(matches(pattern.as_bytes(), path.as_bytes()), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod registered_inputs {
+    use super::*;
+
+    #[test]
+    fn an_issuer_cannot_supply_two_different_rules_for_the_same_field() {
+        let invalid =
+            r#"{"include":[{"pattern":"X","pattern":"Y","optional":false}],"exclude":[]}"#;
+        assert!(serde_json::from_str::<PathSet>(invalid).is_err());
+    }
+
+    #[test]
+    fn every_pattern_admitted_by_the_host_stays_within_the_tree() {
+        for name in ["/X", "../X", "a/./b", "a//b", "a\\b", "a?b", "a\nb"] {
+            assert!(pattern(name).is_err(), "{name}");
+        }
+    }
+}

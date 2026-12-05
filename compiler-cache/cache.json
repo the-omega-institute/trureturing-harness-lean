@@ -1,0 +1,56 @@
+{
+  "schema": "chrono-cache/v2",
+  "namespace": "lean-compiler",
+  "artifact_registry": ".chrono-harness/registry.json",
+  "inputs": {
+    "toolchain": {
+      "kind": "file",
+      "path": "lean-toolchain",
+      "presence": "present"
+    },
+    "source": {
+      "kind": "file",
+      "path": "source.lean",
+      "presence": "present"
+    },
+    "shard": {
+      "kind": "file",
+      "path": "shard.tar.gz",
+      "presence": "present"
+    }
+  },
+  "artifacts": {
+    "compiler": {
+      "owner": "lean",
+      "path": "restored"
+    }
+  },
+  "consumer_operations": {
+    "lean.restore": [
+      {
+        "registry": ".chrono-harness/registry.json",
+        "pointer": "/operations"
+      }
+    ]
+  },
+  "caches": {
+    "lean.compiler": {
+      "owner": "lean",
+      "producer": "lake.build",
+      "consumers": [
+        "lean.restore"
+      ],
+      "artifacts": [
+        "compiler"
+      ],
+      "compatibility_inputs": [
+        "toolchain"
+      ],
+      "source_inputs": [
+        "source",
+        "shard"
+      ],
+      "restore": "exact"
+    }
+  }
+}

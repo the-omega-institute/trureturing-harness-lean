@@ -27,7 +27,8 @@
       "frozen-refresh-policy",
       "deposit-policy",
       "lean-toolchain-policy",
-      "benchmark-producer-inputs-policy"
+      "benchmark-producer-inputs-policy",
+      "compiler-cache-tests"
     ],
     "bind": [
       "base",

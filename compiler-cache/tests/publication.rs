@@ -1,0 +1,580 @@
+#![cfg(not(verus_keep_ghost))]
+
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+const OTHER: &str = "abcdef0123456789abcdef0123456789abcdef01";
+const INPUT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const MODULE: &str = "D5.Example";
+const SOURCE: &str = "D5/Example.lean";
+const SHARD_ASSET: &str = "shard.tar.gz";
+
+fn run(command: &str, paths: &[&Path], request: &Value) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .arg(command)
+        .args(paths)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(request).unwrap())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn admitted(output: Output) -> Value {
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn rejects(output: Output, code: i32, reason: &str) {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stderr).unwrap().trim(), reason);
+}
+
+fn release_request() -> Value {
+    let version = format!("lean-modules-{COMMIT}");
+    json!({
+        "version": version,
+        "source": COMMIT,
+        "kind": "compiler",
+        "release": {
+            "tag_name": version,
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"id": 11, "name": "index.json", "label": "verified-compiler-index"},
+                {"id": 12, "name": "compiler-plan-v2.json"},
+                {"id": 13, "name": SHARD_ASSET},
+            ],
+        },
+        "reference": {
+            "ref": format!("refs/tags/{version}"),
+            "object": {"type": "commit", "sha": COMMIT},
+        }
+    })
+}
+
+#[test]
+fn promotes_only_the_regular_release_at_the_addressed_commit() {
+    let request = release_request();
+    let assets = admitted(run("release", &[], &request));
+    assert_eq!(assets[SHARD_ASSET]["id"], 13);
+
+    for (pointer, substitute) in [
+        ("/release/tag_name", json!("different-tag")),
+        ("/release/draft", json!(true)),
+        ("/release/prerelease", json!(true)),
+        ("/reference/ref", json!("refs/tags/different-tag")),
+        ("/reference/object/type", json!("tag")),
+        ("/reference/object/sha", json!(OTHER)),
+    ] {
+        let mut changed = request.clone();
+        *changed.pointer_mut(pointer).unwrap() = substitute;
+        rejects(
+            run("release", &[], &changed),
+            1,
+            "release does not identify the published source",
+        );
+    }
+
+    let mut changed = request.clone();
+    changed["release"]["assets"][0]["label"] = json!("verified-report-index");
+    rejects(
+        run("release", &[], &changed),
+        2,
+        "promotion requires the rolling publication reader",
+    );
+
+    let mut changed = request.clone();
+    changed["release"]["assets"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    rejects(
+        run("release", &[], &changed),
+        2,
+        "publication does not supply a compiler DAG",
+    );
+
+    let mut changed = request.clone();
+    changed["release"]["assets"][2]["name"] = json!("index.json");
+    rejects(run("release", &[], &changed), 1, "duplicate release asset");
+
+    let mut report = request;
+    let version = format!("lean-modules-{COMMIT}-report");
+    report["version"] = json!(version);
+    report["kind"] = json!("report");
+    report["release"]["tag_name"] = json!(version);
+    report["release"]["assets"] = json!([
+        {"id": 15, "name":"index.json", "label":"verified-report-index"}
+    ]);
+    report["reference"]["ref"] = json!(format!("refs/tags/{version}"));
+    assert_eq!(
+        admitted(run("release", &[], &report))["index.json"]["id"],
+        15
+    );
+}
+
+struct Fixture {
+    directory: PathBuf,
+    request: Value,
+    index: Value,
+    plan: Value,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory =
+            std::env::temp_dir().join(format!("lean-publication-fixture-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+
+        let version = format!("lean-modules-{COMMIT}");
+        let environment = json!(["fixture-lean", [format!("{OTHER}/linux-x64")], ""]);
+        let header = json!({
+            "schema": "lean-module-shards-v1",
+            "kind": "compiler",
+            "source": COMMIT,
+            "version": version,
+            "mathlib": OTHER,
+        });
+        let mut index = header.clone();
+        index["targets"] = json!({MODULE: {"key": INPUT, "shard": "partition-7"}});
+        index["shards"] = json!({"partition-7": {
+            "version": version,
+            "asset": SHARD_ASSET,
+            "sha256": INPUT,
+            "bytes": 42,
+        }});
+        let mut plan = header;
+        plan["targets"] = json!({MODULE: {"key": INPUT, "deps": []}});
+        plan["compiler_dag"] = json!({
+            "environment": environment,
+            "modules": {MODULE: ["trureturing", SOURCE, ".", [], false, [], false]},
+        });
+        let request = json!({
+            "module": MODULE,
+            "version": version,
+            "assets": {SHARD_ASSET: {"name": SHARD_ASSET, "id": 13}},
+            "checkout": {
+                "source": COMMIT,
+                "environment": environment,
+                "input": {"source": SOURCE, "compiler_input": INPUT},
+            },
+        });
+        Self {
+            directory,
+            request,
+            index,
+            plan,
+        }
+    }
+
+    fn run(&self, index: &Value, plan: &Value, request: &Value) -> Output {
+        let index_path = self.directory.join("index.json");
+        let plan_path = self.directory.join("plan.json");
+        fs::write(&index_path, serde_json::to_vec(index).unwrap()).unwrap();
+        fs::write(&plan_path, serde_json::to_vec(plan).unwrap()).unwrap();
+        run("compiler", &[&index_path, &plan_path], request)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.directory).unwrap();
+    }
+}
+
+#[test]
+fn selects_the_named_compiler_shard_with_current_inputs() {
+    let fixture = Fixture::new();
+    let selected = admitted(fixture.run(&fixture.index, &fixture.plan, &fixture.request));
+    assert_eq!(selected["asset"]["id"], 13);
+    assert_eq!(selected["sha256"], INPUT);
+    assert_eq!(selected["bytes"], 42);
+    assert_eq!(
+        selected["plan"]["compiler_dag"]["environment"],
+        fixture.request["checkout"]["environment"]
+    );
+
+    let mut index = fixture.index.clone();
+    index["targets"][MODULE]["key"] = json!("legacy-target-key");
+    index["targets"][MODULE]["compiler_input"] = json!(INPUT);
+    admitted(fixture.run(&index, &fixture.plan, &fixture.request));
+
+    for (field, value) in [
+        ("schema", json!("different-schema")),
+        ("kind", json!("report")),
+        ("source", json!(OTHER)),
+        ("version", json!("different-version")),
+        ("mathlib", json!(COMMIT)),
+    ] {
+        let mut plan = fixture.plan.clone();
+        plan[field] = value;
+        rejects(
+            fixture.run(&fixture.index, &plan, &fixture.request),
+            1,
+            "compiler publication identity mismatch",
+        );
+    }
+
+    let mut plan = fixture.plan.clone();
+    plan["compiler_dag"]["environment"][2] = json!("changed-elan");
+    rejects(
+        fixture.run(&fixture.index, &plan, &fixture.request),
+        1,
+        "compiler inputs do not match the published plan",
+    );
+    let mut plan = fixture.plan.clone();
+    plan["targets"][MODULE]["key"] = json!("different-transitive-key");
+    rejects(
+        fixture.run(&fixture.index, &plan, &fixture.request),
+        1,
+        "compiler inputs do not match the published plan",
+    );
+    let mut index = fixture.index.clone();
+    index["targets"].as_object_mut().unwrap().remove(MODULE);
+    rejects(
+        fixture.run(&index, &fixture.plan, &fixture.request),
+        1,
+        "compiler inputs do not match the published plan",
+    );
+
+    let mut plan = fixture.plan.clone();
+    plan["targets"][MODULE]["deps"] = json!(["D5.Imported"]);
+    rejects(
+        fixture.run(&fixture.index, &plan, &fixture.request),
+        2,
+        "module has dependency or backend obligations",
+    );
+    for (slot, value) in [
+        (0, json!("another-package")),
+        (1, json!("D5/Other.lean")),
+        (2, json!("another-build")),
+        (3, json!(["extra-build"])),
+        (4, json!(true)),
+        (5, json!(["shared-build"])),
+        (6, json!(true)),
+    ] {
+        let mut plan = fixture.plan.clone();
+        plan["compiler_dag"]["modules"][MODULE][slot] = value;
+        rejects(
+            fixture.run(&fixture.index, &plan, &fixture.request),
+            2,
+            "module has dependency or backend obligations",
+        );
+    }
+
+    let mut index = fixture.index.clone();
+    index["shards"]["partition-7"]["version"] = json!("different-owner");
+    rejects(
+        fixture.run(&index, &fixture.plan, &fixture.request),
+        2,
+        "shard uses a separate publication owner",
+    );
+    let mut request = fixture.request.clone();
+    request["assets"] = json!({});
+    rejects(
+        fixture.run(&fixture.index, &fixture.plan, &request),
+        2,
+        "shard uses a separate publication owner",
+    );
+}
+
+#[test]
+fn probes_the_runnable_bundle_before_returning_its_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = std::env::temp_dir().join(format!("compiler-probe-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let bundle = directory.join("compiler producer");
+    let probe = |status: &str, message: &str| {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("probe-producer")
+            .arg(&bundle)
+            .env("PATH", &directory)
+            .env("PROBE_STATUS", status)
+            .env("PROBE_MESSAGE", message)
+            .output()
+            .unwrap()
+    };
+    let fallback = |result: Output, reason: &str| {
+        assert!(result.status.success());
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(result.stderr).unwrap(),
+            format!("JUDGE_LEAN_PRODUCER fallback reason={reason}\n")
+        );
+    };
+    let expected = "LEAN_PRODUCER_FAILED expected lean-utility-input, ensure-cache, with-cache-reader or with-cache-writer";
+    fallback(probe("2", expected), "bundle-absent");
+    fs::create_dir(&bundle).unwrap();
+    for suffix in ["dll", "deps.json", "runtimeconfig.json"] {
+        fallback(probe("2", expected), "bundle-incomplete");
+        fs::write(bundle.join(format!("StrataLint.Lean.{suffix}")), []).unwrap();
+    }
+    fallback(probe("2", expected), "bundle-not-runnable");
+    let host = directory.join("dotnet");
+    fs::write(
+        &host,
+        "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ -f \"$1\" ] || exit 1\nprintf '%s\\n' \"$PROBE_MESSAGE\" >&2\nexit \"$PROBE_STATUS\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(host, fs::Permissions::from_mode(0o755)).unwrap();
+    fallback(probe("0", expected), "bundle-not-runnable");
+    fallback(probe("2", "unexpected diagnostic"), "bundle-not-runnable");
+    let accepted = probe("2", expected);
+    assert!(accepted.status.success());
+    assert_eq!(accepted.stderr, b"JUDGE_LEAN_PRODUCER reused\n");
+    assert_eq!(
+        String::from_utf8(accepted.stdout).unwrap(),
+        format!(
+            "{}\n",
+            bundle
+                .canonicalize()
+                .unwrap()
+                .join("StrataLint.Lean.dll")
+                .display()
+        )
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn promotion_follows_both_restores_and_retirement_follows_readback() {
+    let valid = vec![
+        json!({"observed":"staged","tag":"current","bytes":100}),
+        json!({"observed":"draft","tag":"current","draft":true,"id":7}),
+        json!({"observed":"scoped","bytes":10,"modules":2,"identical":true}),
+        json!({"observed":"restored","installed":true}),
+        json!({"observed":"published","tag":"current","draft":false,"confirmed":true,"physical":true,"previous":"previous"}),
+    ];
+    let exercise = |observations: &[Value]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("--verification-write-sequence")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Refusal closes stdin immediately. Send the small fixture as a single pipe write.
+        let mut input = Vec::new();
+        for item in observations {
+            writeln!(&mut input, "{item}").unwrap();
+        }
+        child.stdin.take().unwrap().write_all(&input).unwrap();
+        let result = child.wait_with_output().unwrap();
+        (
+            result.status.success(),
+            String::from_utf8(result.stdout).unwrap(),
+        )
+    };
+    assert_eq!(
+        exercise(&valid),
+        (
+            true,
+            "upload-draft\nrestore-scoped\nrestore-full\npromote\nretire\n".into()
+        )
+    );
+    for (step, key, value, refused) in [
+        (1, "tag", json!("other"), "restore-scoped"),
+        (1, "id", json!(0), "restore-scoped"),
+        (1, "draft", json!(false), "restore-scoped"),
+        (2, "bytes", json!(100), "restore-full"),
+        (2, "identical", json!(false), "restore-full"),
+        (3, "installed", json!(false), "promote"),
+        (4, "confirmed", json!(false), "retire"),
+        (4, "tag", json!("other"), "retire"),
+    ] {
+        let mut rows = valid.clone();
+        rows[step][key] = value;
+        let (success, commands) = exercise(&rows);
+        assert!(
+            !success && !commands.lines().any(|s| s == refused),
+            "{commands}"
+        );
+    }
+    for (key, value) in [("previous", json!("")), ("physical", json!(false))] {
+        let mut rows = valid.clone();
+        rows[4][key] = value;
+        let (success, commands) = exercise(&rows);
+        assert!(success && commands.ends_with("finish\n"));
+    }
+}
+
+#[test]
+fn public_preflight_preserves_source_and_package_precedence_without_tools() {
+    let root = std::env::temp_dir().join(format!("public-preflight-test-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let manifest = root.join("lake-manifest.json");
+    let reason = |reference: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&root)
+            .env("STRATALINT_CACHE_REPO", "The-Omega-Institute/TRURETURING")
+            .env("TRURETURING_MAINTENANCE_LOG_DIR", root.join("journal"))
+            .env_remove("TRURETURING_REG_CONFIG_DIR")
+            .args(["public-production-preflight", ".", reference, ""])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        let line = String::from_utf8(result.stdout).unwrap();
+        let receipt: Value =
+            serde_json::from_str(line.trim().strip_prefix("LEAN_CACHE_PUBLISH ").unwrap()).unwrap();
+        assert_eq!(receipt["status"], "failed");
+        receipt["reason"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        reason("refs/heads/dev"),
+        "explicit source parameters require verification mode"
+    );
+    assert!(!root.join("build").exists());
+    fs::create_dir(root.join("Meta")).unwrap();
+    fs::write(root.join("Meta/tools-release.json"), "{}").unwrap();
+    fs::write(&manifest, r#"{"packages":[null]}"#).unwrap();
+    assert_eq!(reason(""), "manifest packages must be an array of objects");
+    assert!(root.join("build/tools-releases/install.lock").is_file());
+    fs::write(
+        &manifest,
+        json!({"packages":[{}, {"name":"mathlib","rev":"0".repeat(40)}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(""),
+        "shared Lean cache publication requires Cache Release Publish"
+    );
+    fs::write(
+        &manifest,
+        json!({"packages":[{"name":"mathlib","rev":"A".repeat(40)}]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(""),
+        "manifest requires exactly one mathlib package with a resolved 40-hex revision"
+    );
+    let records = fs::read_to_string(root.join("journal/lean-cache-publish.jsonl")).unwrap();
+    assert_eq!(records.lines().count(), 16);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn v4_exchange(command: &str, words: &[&str]) -> (bool, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .arg(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for word in words {
+        writeln!(input, "{}", json!(word)).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn custom_v4_publication_observes_promotion_and_readback_before_retention() {
+    let exchange = |words: &[&str]| v4_exchange("--custom-v4-sequence", words);
+    let sequence = [
+        "source",
+        "missing",
+        "packed",
+        "created",
+        "uploaded",
+        "promoted",
+        "confirmed",
+    ];
+    assert_eq!(
+        exchange(&sequence),
+        (
+            true,
+            "inspect-release\npack\ncreate\nupload\npromote\nread-back\nprune\n".into()
+        )
+    );
+    assert_eq!(
+        exchange(&["source", "existing", "validated"]),
+        (true, "inspect-release\nvalidate-existing\nexists\n".into())
+    );
+    assert_eq!(
+        exchange(&["source", "draft"]),
+        (true, "inspect-release\nrefuse-draft\n".into())
+    );
+    for (i, code) in [2, 0, 2, 0, 0, 0, 0].into_iter().enumerate() {
+        let mut failures = sequence[..i].to_vec();
+        failures.push("failed");
+        let (ok, commands) = exchange(&failures);
+        assert!(ok);
+        assert_eq!(commands.lines().last(), Some(code.to_string().as_str()));
+        failures.pop();
+        failures.push("confirmed");
+        let (ok, commands) = exchange(&failures);
+        if i < 6 {
+            assert!(!ok && !commands.lines().any(|line| line == "prune"));
+        }
+    }
+}
+
+#[test]
+fn candidate_v4_requires_a_newly_installed_snapshot() {
+    let exchange = |words: &[&str]| v4_exchange("--candidate-v4-sequence", words);
+    let facts = [
+        "source",
+        "missing",
+        "packed",
+        "created",
+        "uploaded",
+        "promoted",
+        "installed",
+    ];
+    assert_eq!(
+        exchange(&facts),
+        (
+            true,
+            "inspect-release\npack\ncreate\nupload\npromote\nrecover\nfinish\n".into()
+        )
+    );
+    assert_eq!(
+        exchange(&["source", "existing"]),
+        (true, "inspect-release\nrefuse-existing\n".into())
+    );
+    for count in 0..facts.len() {
+        let mut prefix = facts[..count].to_vec();
+        prefix.push("failed");
+        let (ok, commands) = exchange(&prefix);
+        assert!(ok && commands.ends_with("1\n") && !commands.lines().any(|word| word == "finish"));
+        prefix.pop();
+        prefix.push("confirmed");
+        assert!(!exchange(&prefix).0);
+    }
+}
+
+#[test]
+fn cold_support_skips_an_absent_compile_action() {
+    let root = std::env::temp_dir().join(format!("cold-support-test-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let output_path = root.join("output");
+    fs::write(&output_path, "existing=1\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .args(["cold-compiler-support", "--sparse-consumer", COMMIT])
+        .env("GITHUB_OUTPUT", &output_path)
+        .env_remove("GITHUB_REPOSITORY")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(output_path).unwrap(), "existing=1\n");
+    fs::remove_dir_all(root).unwrap();
+}

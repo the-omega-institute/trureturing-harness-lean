@@ -24,6 +24,11 @@ fn packager() -> &'static str {
     include_str!("../package.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn report_bootstrap() -> &'static str {
+    include_str!("../restore_pr_reports.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -51,6 +56,8 @@ mod controls {
     const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
+    const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
+    const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
@@ -112,7 +119,7 @@ mod controls {
                 .lines()
                 .chain(FROZEN_INPUTS.lines())
                 .chain(ARCHIVE_INPUTS.lines())
-                .chain([CACHE_INPUTS, CACHE_NATIVE])
+                .chain([CACHE_INPUTS, CACHE_NATIVE, PR_RESTORE, PR_FACETS])
             {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -386,6 +393,40 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                     writer.try_lock(),
                     Err(fs::TryLockError::WouldBlock)
                 ));
+                process::exit(17);
+            }
+            "python3" if args.iter().any(|arg| arg == "--report-selection") => {
+                let retired = !host().join("Meta/tools-release.json").exists();
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                let script = if retired {
+                    assert_eq!(args[0], "-I");
+                    assert_eq!(
+                        env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap(),
+                        package.join("managed/StrataLint.Lean.dll")
+                    );
+                    assert!(package.join(PR_FACETS).is_file());
+                    package.join(PR_RESTORE)
+                } else {
+                    host().join(".github/scripts/restore_report_progress.py")
+                };
+                let args = &args[usize::from(retired)..];
+                assert_eq!(args.len(), 5);
+                assert_eq!(args[0], "-B");
+                assert_eq!(Path::new(&args[1]), script);
+                assert_eq!(&args[2..4], ["--actions-only", "--report-selection"]);
+                assert_eq!(
+                    fs::read(&args[4]).unwrap(),
+                    fs::read(host().join("protected selection.json")).unwrap()
+                );
+                assert_ne!(Path::new(&args[4]), host().join("protected selection.json"));
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    host()
+                        .join("tools/scripts/worktree/lean_module_cache.py")
+                        .is_file(),
+                    retired
+                );
+                println!("consumed protected report selection");
                 process::exit(17);
             }
             "python3" => {
@@ -910,6 +951,98 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
+    fn isolated_report_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = temp.path().join("host");
+        let readers = temp.path().join("package");
+        let scripts = host.join(".github/scripts");
+        let shared = host.join("tools/scripts/worktree");
+        for path in [&readers, &scripts, &shared] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let bootstrap = readers.join("restore_pr_reports.py");
+        fs::write(&bootstrap, super::report_bootstrap()).unwrap();
+        fs::write(
+            shared.join("lean_generation_facets.py"),
+            "raise RuntimeError('loaded older shared reader')",
+        )
+        .unwrap();
+        fs::write(shared.join("activated.py"), "value = 42").unwrap();
+        fs::write(
+            readers.join("lean_generation_facets.py"),
+            "from activated import value",
+        )
+        .unwrap();
+        fs::write(scripts.join("restore_report_progress.py"), r#"
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path.cwd() / "tools/scripts/worktree"))
+from lean_generation_facets import value
+assert value == 42 and sys.argv[1:] == ["--actions-only", "--report-selection", "protected selection"]
+sys.exit(17)
+"#).unwrap();
+        let result = Command::new("python3")
+            .current_dir(host)
+            .args(["-I", "-B"])
+            .arg(bootstrap)
+            .args([
+                "--actions-only",
+                "--report-selection",
+                "protected selection",
+            ])
+            .output()
+            .unwrap();
+        Fixture::assert_run(result, 17, "");
+    }
+
+    fn pr_report_selection() {
+        for aggregate in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if aggregate {
+                fs::write(
+                    f.host.join("Meta/tools-release.json"),
+                    "existing pinned tools",
+                )
+                .unwrap();
+            }
+            let selection = f.host.join("protected selection.json");
+            let invoke = || {
+                f.runtime()
+                    .arg("restore-pr-reports")
+                    .arg(&selection)
+                    .output()
+                    .unwrap()
+            };
+            for invalid in [
+                r#"{"roots":["D5.A"],"members":[]}"#,
+                r#"{"roots":["D5..A"],"members":["D5..A"]}"#,
+                r#"{"roots":4,"members":[]}"#,
+                r#"{"roots":[],"members":[false]}"#,
+            ] {
+                fs::write(&selection, invalid).unwrap();
+                Fixture::assert_run(invoke(), 1, "invalid PR Report selection");
+                assert!(!f
+                    .host
+                    .join("tools/scripts/worktree/lean_module_cache.py")
+                    .exists());
+            }
+            for valid in [
+                r#"{"roots":["D5.A","D5.A"],"members":["D5.A","Utility.One-2"]}"#,
+                r#"{"roots":[],"members":[]}"#,
+            ] {
+                fs::write(&selection, valid).unwrap();
+                let observed = invoke();
+                assert_eq!(observed.stdout, b"consumed protected report selection\n");
+                Fixture::assert_run(observed, 17, "");
+            }
+            if !aggregate {
+                fs::remove_file(f.package.join("managed/StrataLint.Lean.dll")).unwrap();
+                Fixture::assert_run(invoke(), 1, "managed/StrataLint.Lean.dll");
+            }
+        }
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -926,6 +1059,8 @@ with tarfile.open(first) as archive:
             public_build_entry,
             cache_preparation_entry,
             cache_ensure_entries,
+            isolated_report_reader,
+            pr_report_selection,
         ] {
             test();
         }

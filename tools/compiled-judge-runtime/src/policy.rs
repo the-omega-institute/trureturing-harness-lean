@@ -38,14 +38,15 @@ pub enum Entry {
     PrepareCache,
     EnsureCache,
     FetchMathlib,
+    RestorePrReports,
 }
 
 /// Report production and archive restoration validate the registered producer sources.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache || *selected == Entry::RestorePrReports)))]
 pub fn needs_report_inputs(selected: &Entry) -> bool {
     matches!(
         selected,
-        Entry::Frozen | Entry::PrepareCache | Entry::EnsureCache
+        Entry::Frozen | Entry::PrepareCache | Entry::EnsureCache | Entry::RestorePrReports
     )
 }
 
@@ -54,12 +55,14 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
     (result == Some(Entry::EnsureCache)) <==> (suffix_count == 1 && requested == Entry::EnsureCache),
     (result == Some(Entry::FetchMathlib)) <==> (suffix_count == 1 && requested == Entry::FetchMathlib),
+    (result == Some(Entry::RestorePrReports)) <==> (suffix_count == 2 && requested == Entry::RestorePrReports),
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Entry::Frozen),
     (result == Some(Entry::PrepareCache)) <==> (
         requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate))
     ),
     (result == None::<Entry>) <==> (suffix_count > 0
         && requested != Entry::Build
+        && !(suffix_count == 2 && requested == Entry::RestorePrReports)
         && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen))
         && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
 ))]
@@ -69,9 +72,18 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (_, Entry::Build) => Some(Entry::Build),
         (1, Entry::EnsureCache) => Some(Entry::EnsureCache),
         (1, Entry::FetchMathlib) => Some(Entry::FetchMathlib),
+        (2, Entry::RestorePrReports) => Some(Entry::RestorePrReports),
         (1, Entry::Frozen) => Some(Entry::Frozen),
         (1, Entry::PrepareCache) => Some(Entry::PrepareCache),
         (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,
     }
+}
+
+/// A PR report selection contains well-formed module names and covers every requested root.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (names_valid && missing_roots == 0),
+))]
+pub fn accepts_report_selection(names_valid: bool, missing_roots: usize) -> bool {
+    names_valid && missing_roots == 0
 }

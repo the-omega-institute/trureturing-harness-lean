@@ -31,6 +31,9 @@ mod staged_compiler;
 #[path = "../sparse_base.rs"]
 mod sparse_base;
 
+#[path = "../lake_seed.rs"]
+mod lake_seed;
+
 #[path = "../cold_support.rs"]
 mod cold_support;
 
@@ -684,6 +687,18 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--package-lake-seed") {
+        return match lake_seed::runtime::package(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Lake seed packaging: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().is_some_and(|arg| arg == "restore-lake-seed") {
+        return lake_seed::runtime::run(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "publish-candidate-v4")

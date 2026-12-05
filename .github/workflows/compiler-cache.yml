@@ -48,6 +48,7 @@ jobs:
             cargo test --locked --all-targets
           )
           python3 -B compiler-cache/tests/admission.py "$CHRONO_CACHE" compiler-cache/target/release/trureturing-compiler-cache
+          python3 -B compiler-cache/tests/legacy_seed.py compiler-cache/target/release/trureturing-compiler-cache legacy-seed-key
       - name: Verify the production compiler and report entry points
         if: matrix.runner != 'ubuntu-24.04-arm'
         run: |

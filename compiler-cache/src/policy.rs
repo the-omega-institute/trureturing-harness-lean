@@ -87,3 +87,32 @@ pub fn allow_restore(
         && equal_bytes(&request.input, &published.input)
         && unique_member(members, &request.module)
 }
+
+/// A seed index may name its immutable snapshot only after all required inventories agree.
+#[cfg_attr(verus_keep_ghost, verus_spec(admitted => ensures admitted == (
+    complete && owner && entries && fingerprints && sources && coverage
+)))]
+pub fn complete_seed(
+    complete: bool,
+    owner: bool,
+    entries: bool,
+    fingerprints: bool,
+    sources: bool,
+    coverage: bool,
+) -> bool {
+    complete && owner && entries && fingerprints && sources && coverage
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == (digest_matches && 1 <= shards && shards <= 8),
+))]
+pub fn seed_group(digest_matches: bool, shards: usize) -> bool {
+    digest_matches && shards >= 1 && shards <= 8
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == (1 <= modules && modules <= 4),
+))]
+pub fn seed_shard(modules: usize) -> bool {
+    modules >= 1 && modules <= 4
+}

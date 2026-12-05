@@ -19,6 +19,9 @@ mod public_preflight;
 #[path = "../write_snapshot.rs"]
 mod write_snapshot;
 
+#[path = "../checkpoint.rs"]
+mod checkpoint;
+
 #[path = "../staged_compiler.rs"]
 mod staged_compiler;
 
@@ -741,6 +744,12 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "check-staged-compiler")
     {
         return staged_compiler::runtime::run(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "checkpoint-pack" || arg == "checkpoint-restore")
+    {
+        return checkpoint::runtime::run(&args);
     }
     if args.first().is_some_and(|arg| arg == "probe-producer") {
         return probe_producer(&args[1..]).unwrap_or_else(|error| {

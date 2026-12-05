@@ -4,7 +4,10 @@ use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn wire_reader() -> &'static str {
-    include_str!("legacy_seed_wire.py")
+    concat!(
+        include_str!("python_json_wire.py"),
+        "\nwrite_seed_wire(sys.argv[1])\n"
+    )
 }
 
 /// A seed index may name its immutable snapshot only after all required inventories agree.

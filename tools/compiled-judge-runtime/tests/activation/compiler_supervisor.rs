@@ -12,20 +12,28 @@ const ENTRY: &str = "trureturing-report-supervisor";
 const SCRIPT: &str = "tools/scripts/report/report-supervisor.sh";
 const OBSERVATION: &str = "tools/scripts/lib/resource-observation-lib.sh";
 const MAINTENANCE: &str = "tools/scripts/maintenance_log.py";
-const WORKER: &str = "compiler-worker";
-const OPAQUE_ARG: &[u8] = b"value \xff with spaces";
-const WORKER_STDERR: &[u8] = b"worker stderr\0\xff\n";
+const LAYER: [&str; 11] = [
+    "python3",
+    "tools/scripts/worktree/lean_compile_layers.py",
+    "build",
+    "--stage",
+    "0",
+    "--artifacts",
+    "artifacts with spaces",
+    "--target",
+    "Omega.First",
+    "Omega.Second",
+    "Omega.Third",
+];
+const EXTERNAL: &str = "independent compiler";
+const WORKER_OUTPUT: &[u8] = b"worker stdout \xff";
 
-fn worker() -> [&'static OsStr; 8] {
+fn external_args() -> [&'static OsStr; 4] {
     [
-        WORKER.as_ref(),
-        "--literal".as_ref(),
-        "-x".as_ref(),
-        OsStr::from_bytes(OPAQUE_ARG),
-        "".as_ref(),
-        "--target".as_ref(),
-        "First.Module".as_ref(),
-        "Second.Module".as_ref(),
+        OsStr::new("--"),
+        OsStr::new(""),
+        OsStr::new("--role"),
+        OsStr::from_bytes(b"arg \xff\n"),
     ]
 }
 
@@ -35,32 +43,62 @@ fn status(output: &Output, expected: i32, diagnostic: &str) {
     assert!(stderr.contains(diagnostic), "{stderr}");
 }
 
-fn invoke(binary: &Path, host: &Path, role: &str) -> Command {
+fn invoke(binary: &Path, host: &Path, role: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(binary);
     command
-        .args(["--host-root"])
+        .arg("--host-root")
         .arg(host)
-        .args(["--role", role, "--"]);
+        .arg("--role")
+        .arg(role)
+        .arg("--");
     command
 }
 
-fn launcher_syntax(root: &Path) {
+fn admission(root: &Path) {
     let binary = root.join(ENTRY);
     symlink(
         env!("CARGO_BIN_EXE_trureturing-compiled-judge-runtime"),
         &binary,
     )
     .unwrap();
+    for role in [
+        b"".as_slice(),
+        b"-leading",
+        b"Lean",
+        b"lean_0",
+        b"lean/0",
+        b"a\xff",
+    ] {
+        status(
+            &invoke(&binary, root, OsStr::from_bytes(role))
+                .arg(EXTERNAL)
+                .output()
+                .unwrap(),
+            2,
+            "invalid role or missing command after --",
+        );
+    }
     status(
-        &Command::new(&binary).arg("--host-root").output().unwrap(),
+        &invoke(&binary, root, "0").output().unwrap(),
+        2,
+        "invalid role or missing command after --",
+    );
+    status(
+        &Command::new(&binary)
+            .arg("--host-root")
+            .arg(root)
+            .args([
+                "--role",
+                "lean-release-build",
+                "--lean-slot",
+                "--",
+                EXTERNAL,
+            ])
+            .output()
+            .unwrap(),
         2,
         "Usage:",
     );
-    let help = Command::new(&binary).arg("--help").output().unwrap();
-    assert!(help.status.success());
-    assert!(help
-        .stdout
-        .starts_with(b"Usage: trureturing-report-supervisor --host-root HOST"));
 }
 
 struct Package {
@@ -77,10 +115,24 @@ impl Package {
         let cwd = host.join("caller cwd");
         let bin = root.join("mock-bin");
         let state = root.join("state");
-        for directory in [&cwd, &bin] {
+        for directory in [
+            &cwd,
+            &host.join("Meta"),
+            &host.join("tools/scripts/lib"),
+            &host.join("tools/scripts/report"),
+            &bin,
+        ] {
             fs::create_dir_all(directory).unwrap();
         }
-        for name in ["python3", "maintenance-worker", WORKER, "bash", "df"] {
+        for name in [
+            "tools/scripts/lib/maintenance-log-lib.sh",
+            MAINTENANCE,
+            OBSERVATION,
+            SCRIPT,
+        ] {
+            fs::write(host.join(name), "wrong support tree").unwrap();
+        }
+        for name in ["python3", EXTERNAL, "bash", "df"] {
             symlink(env::current_exe().unwrap(), bin.join(name)).unwrap();
         }
         Self {
@@ -112,6 +164,27 @@ impl Package {
             .env("STRATALINT_BUILD_TIMEOUT_SECONDS", "0")
             .current_dir(&self.cwd);
         command
+    }
+
+    fn maintenance(&self, command: &mut Command) {
+        command
+            .env("TRURETURING_MAINTENANCE_SCRIPT", "lean-report")
+            .env(
+                "MAINTENANCE_RECEIPT",
+                self.state.join("maintenance-finished"),
+            );
+    }
+
+    fn observed(&self, output: &Output, role: &str, expected: i32) {
+        status(
+            output,
+            expected,
+            &format!("stage=report-supervisor-{role} disk_free_kb=123456"),
+        );
+        let receipt = self.state.join("maintenance-finished");
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), expected.to_string());
+        fs::remove_file(receipt).unwrap();
+        self.assert_clean();
     }
 
     fn assert_clean(&self) {
@@ -179,36 +252,40 @@ pub fn mock(name: &str) -> bool {
                     println!("1234567890abcdef1234567890abcdef:saved");
                 }
                 "finish" => {
+                    assert_eq!(args.len(), 8);
                     assert_eq!(
-                        args[4..],
+                        args[4..7],
                         [
                             "--state",
                             "1234567890abcdef1234567890abcdef:saved",
-                            "--exit-code",
-                            "17"
+                            "--exit-code"
                         ]
                     );
-                    fs::write(var("MAINTENANCE_RECEIPT"), b"finish").unwrap();
+                    fs::write(var("MAINTENANCE_RECEIPT"), args[7].as_bytes()).unwrap();
                 }
                 arg => panic!("unexpected maintenance command {arg}"),
             }
         }
         "bash" => {
+            assert!(Path::new(&args[0]).is_absolute());
             panic!("{}", Command::new("/bin/bash").args(args).exec());
         }
-        "maintenance-worker" => {
+        EXTERNAL => {
             assert_worker();
-            assert!(args.is_empty());
-            assert!(env::var_os("PREFLIGHT_DEADLINE_AT").is_none());
+            assert_eq!(args, external_args());
             assert_eq!(
                 var("TRURETURING_MAINTENANCE_RUN_ID"),
                 "1234567890abcdef1234567890abcdef"
             );
-            process::exit(17);
+            if mode == "signal-worker" {
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                panic!("SIGTERM did not terminate the worker");
+            }
+            process::exit(37);
         }
-        WORKER => {
+        "python3" => {
             assert_worker();
-            assert_eq!(&args, &worker()[1..]);
+            assert_eq!(args, LAYER[1..]);
             if env::var_os("HOLD").is_some() {
                 let mut detached = Command::new(env::current_exe().unwrap());
                 unsafe {
@@ -230,8 +307,8 @@ pub fn mock(name: &str) -> bool {
             let mut input = Vec::new();
             io::stdin().read_to_end(&mut input).unwrap();
             assert_eq!(input, b"input\0bytes");
-            io::stdout().write_all(OPAQUE_ARG).unwrap();
-            io::stderr().write_all(WORKER_STDERR).unwrap();
+            io::stdout().write_all(WORKER_OUTPUT).unwrap();
+            eprintln!("worker stderr");
             process::exit(67);
         }
         name => panic!("unexpected supervisor mock {name}"),
@@ -241,78 +318,57 @@ pub fn mock(name: &str) -> bool {
 
 fn archived(root: &Path, path: PathBuf) {
     let f = Package::new(root, path);
-    for role in ["lean-layer-common", "compile-fixture"] {
-        let mut child = f
-            .invoke(role)
-            .args(worker())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"input\0bytes")
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        status(
-            &output,
-            67,
-            &format!("stage=report-supervisor-{role} disk_free_kb=123456"),
-        );
-        assert_eq!(output.stdout, OPAQUE_ARG);
-        assert!(output.stderr.starts_with(WORKER_STDERR));
-        f.assert_clean();
-    }
-
-    let output = f.invoke("Invalid_Role").args(worker()).output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        output.stderr,
-        b"report-supervisor: --role must use lowercase ASCII words\n"
+    let role = "lean-layer-0";
+    let mut child = f
+        .invoke(role)
+        .args(LAYER)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"input\0bytes")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    status(&output, 67, "worker stderr");
+    status(
+        &output,
+        67,
+        "stage=report-supervisor-lean-layer-0 disk_free_kb=123456",
     );
+    assert_eq!(output.stdout, WORKER_OUTPUT);
+    f.assert_clean();
+
+    // Exercise the same package with the aggregate marker present.
+    fs::write(f.host.join("Meta/tools-release.json"), "aggregate marker").unwrap();
+    let external_role = "0-external--";
+    let mut external = f.invoke(external_role);
+    external.arg(f.bin.join(EXTERNAL)).args(external_args());
+    f.maintenance(&mut external);
+    let output = external.output().unwrap();
+    f.observed(&output, external_role, 37);
     assert!(output.stdout.is_empty());
 
-    for role in ["lean-release-build", "lean-cache-slice"] {
-        if role == "lean-cache-slice" {
-            // Simulate the installed aggregate with conflicting host copies.
-            let marker = f.host.join("Meta/tools-release.json");
-            fs::create_dir_all(marker.parent().unwrap()).unwrap();
-            fs::write(marker, "aggregate marker").unwrap();
-            for name in [
-                SCRIPT,
-                OBSERVATION,
-                "tools/scripts/lib/maintenance-log-lib.sh",
-                MAINTENANCE,
-            ] {
-                let path = f.host.join(name);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, "wrong support tree").unwrap();
-            }
-        }
-        let receipt = root.join(format!("maintenance-finished-{role}"));
-        let output = f
-            .invoke(role)
-            .args(["env", "-u", "PREFLIGHT_DEADLINE_AT", "maintenance-worker"])
-            .env("TRURETURING_MAINTENANCE_SCRIPT", "lean-report")
-            .env("MAINTENANCE_RECEIPT", &receipt)
-            .env("PREFLIGHT_DEADLINE_AT", "99999999999")
-            .output()
-            .unwrap();
-        status(
-            &output,
-            17,
-            &format!("stage=report-supervisor-{role} disk_free_kb=123456"),
-        );
-        assert_eq!(fs::read(receipt).unwrap(), b"finish");
-        f.assert_clean();
+    let output = external
+        .env("SUPERVISOR_TEST", "signal-worker")
+        .output()
+        .unwrap();
+    f.observed(&output, external_role, 143);
+
+    for executable in ["", "missing-supervisor-test-compiler"] {
+        let mut command = f.invoke(external_role);
+        f.maintenance(&mut command);
+        let output = command.arg(executable).output().unwrap();
+        f.observed(&output, external_role, 127);
     }
 
     let output = f
-        .invoke("lean-layer-0")
-        .args(worker())
+        .invoke(role)
+        .args(LAYER)
         .env("PREFLIGHT_DEADLINE_AT", "1")
         .output()
         .unwrap();
@@ -326,9 +382,10 @@ fn archived(root: &Path, path: PathBuf) {
 
     let worker_lock = root.join("worker.lock");
     let detached_lock = root.join("detached.lock");
-    let mut command = f.invoke("lean-layer-0");
+    let mut command = f.invoke(role);
+    f.maintenance(&mut command);
     command
-        .args(worker())
+        .args(LAYER)
         .env("HOLD", "1")
         .env("WORKER_LOCK", &worker_lock)
         .env("DETACHED_LOCK", &detached_lock);
@@ -349,11 +406,7 @@ fn archived(root: &Path, path: PathBuf) {
         0
     );
     let output = child.wait_with_output().unwrap();
-    status(
-        &output,
-        143,
-        "stage=report-supervisor-lean-layer-0 disk_free_kb=123456",
-    );
+    f.observed(&output, role, 143);
     for lock in [&worker_lock, &detached_lock] {
         File::options()
             .read(true)
@@ -363,14 +416,12 @@ fn archived(root: &Path, path: PathBuf) {
             .try_lock()
             .unwrap();
     }
-    f.assert_clean();
-
     let output = command
         .env("STRATALINT_BUILD_TIMEOUT_SECONDS", "1")
         .output()
         .unwrap();
     status(&output, 124, "build exceeded 1s wall-clock budget");
-    f.assert_clean();
+    f.observed(&output, role, 124);
 }
 
 pub fn run() {
@@ -379,7 +430,7 @@ pub fn run() {
         .tempdir()
         .unwrap();
     let root = temporary.path().canonicalize().unwrap();
-    launcher_syntax(&root);
+    admission(&root);
     if let Some(path) = env::var_os("COMPILER_SUPERVISOR_TEST_PAYLOAD") {
         archived(&root, path.into());
         println!("archived compiler supervisor controls passed");

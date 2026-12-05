@@ -58,12 +58,13 @@
     {
       "id": "lean/compiler-supervisor",
       "title": "Independent supervision for checkpoint, Release seed and cache compilation",
-      "behavior": "The three no-slot compiler callers can select a standalone rollback baseline that runs the historical supervisor with private packaged support and observes the caller's live host filesystem.",
+      "behavior": "The three no-slot compiler callers can select one pinned executable with private supervisor support and observe the caller's live host filesystem.",
       "acceptance": [
-        "The launcher consumes --host-root HOST and execs Bash. The pinned shell owns role admission and forwards the worker argument bytes, including literal leading flags and multiple modules after one --target. An invalid historical role exits 2.",
-        "The supervisor preserves caller working directory, streams, deadline results, TERM handling and descendant cleanup. Observation and maintenance records use the live host root.",
+        "Verus checks production admission for the historical lowercase ASCII role grammar and a nonempty worker vector. The checkpoint, Release seed and cache producer callers own the opaque worker argv.",
+        "The executable replaces itself with the packaged supervisor and preserves the worker argument bytes, cwd and streams. After wait, the backend calls verified native status selection once, returning 124 for a timeout and the wait status otherwise. Historical cleanup and live-host observation and maintenance remain active on deadline, signal and process failures.",
+        "The public CLI is trureturing-report-supervisor --host-root HOST --role ROLE -- COMMAND [ARG ...] across both standalone package revisions, so the host can switch revisions with one profile pin.",
         "The platform workflow exercises an extracted standalone archive on Linux x86-64, Linux ARM64 and macOS ARM64. Packaging uses the existing pinned tools source and can run without .NET.",
-        "Hosts with the aggregate installed and hosts that have retired it can roll back to this baseline by changing only the platform pin. Both use the same executable name and arguments."
+        "Callers can remove their new binding and invoke the previous shell entry. The caller owns the versioned support paths needed to replay the previous entry in a clean checkout."
       ],
       "requires": [],
       "evidence": [

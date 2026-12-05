@@ -13,7 +13,10 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, needs_report_inputs, select, Action, Entry, Observed};
+    use crate::policy::{
+        accepts_supervisor_command, entry, needs_report_inputs, select, supervisor_worker_status,
+        Action, Entry, Observed,
+    };
     use std::collections::BTreeSet;
     use std::env;
     use std::ffi::{OsStr, OsString};
@@ -381,16 +384,38 @@ mod native {
     }
 
     fn compiler_supervisor(args: &[OsString]) -> u8 {
+        // Only the packaged backend calls this after waiting for its worker.
+        if let [flag, timed_out, wait_status] = args {
+            if flag == "--worker-status" {
+                if let (Some("0" | "1"), Some(status)) = (
+                    timed_out.to_str(),
+                    wait_status.to_str().and_then(|value| value.parse().ok()),
+                ) {
+                    println!("{}", supervisor_worker_status(timed_out == "1", status));
+                    return 0;
+                }
+                eprintln!("{SUPERVISOR}: invalid worker status");
+                return 2;
+            }
+        }
         if matches!(args, [flag] if flag == "--help") {
             println!("{SUPERVISOR_USAGE}");
             return 0;
         }
-        let [host_flag, host, shell_args @ ..] = args else {
+        let [host_flag, host, role_flag, role, separator, worker @ ..] = args else {
             eprintln!("{SUPERVISOR_USAGE}");
             return 2;
         };
-        if host_flag != "--host-root" || host.is_empty() {
+        if host_flag != "--host-root"
+            || host.is_empty()
+            || role_flag != "--role"
+            || separator != "--"
+        {
             eprintln!("{SUPERVISOR_USAGE}");
+            return 2;
+        }
+        if !accepts_supervisor_command(role.as_bytes(), worker.len()) {
+            eprintln!("{SUPERVISOR}: invalid role or missing command after --");
             return 2;
         }
 
@@ -400,9 +425,18 @@ mod native {
                 return Err(format!("expected a host directory at {}", host.display()).into());
             }
             let exe = env::current_exe()?.canonicalize()?;
-            let script = exe.parent().unwrap().join(SUPERVISOR_SCRIPT);
+            let package = exe.parent().unwrap();
+            let script = package.join(SUPERVISOR_SCRIPT);
+            for path in [
+                SUPERVISOR_SCRIPT,
+                "tools/scripts/lib/resource-observation-lib.sh",
+                "tools/scripts/lib/maintenance-log-lib.sh",
+                "tools/scripts/maintenance_log.py",
+            ] {
+                require_file(&package.join(path))?;
+            }
             let mut bash = Command::new("bash");
-            bash.arg(script).arg(host).args(shell_args);
+            bash.arg(&script).arg(host).arg(&exe).arg(role).args(worker);
             Ok(bash)
         };
         match invocation() {

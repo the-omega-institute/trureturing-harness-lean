@@ -76,7 +76,7 @@ jobs:
           version: 2026.11.12
           install: false
           cache: false
-      - name: Verify the production admission decision
+      - name: Verify production runtime and compiler supervision policy
         if: matrix.platform != 'linux-aarch64'
         shell: bash
         run: |

@@ -47,6 +47,8 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const REPORT_INPUT: &str = "tools/scripts/report/lean-report-input.sh";
+    const INSTALLED_REPORT_INPUT: &str = "installed-report-input.sh";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
@@ -201,6 +203,11 @@ mod native {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
+        if matches!(entry, Entry::Build) {
+            let reference = package.join(INSTALLED_REPORT_INPUT);
+            require_file(&reference)?;
+            fs::copy(reference, stage.join(INSTALLED_REPORT_INPUT))?;
+        }
         let frozen_inputs = if needs_report_inputs(entry) {
             FROZEN_INPUTS
         } else {
@@ -298,7 +305,22 @@ mod native {
                 None if OVERRIDES.contains(&path.to_str().unwrap_or_default()) => None,
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
-            let observed = observation(root, path, expected)?;
+            let mut observed = observation(root, path, expected)?;
+            if matches!(observed, Observed::Occupied)
+                && matches!(entry, Entry::Build)
+                && path == Path::new(REPORT_INPUT)
+                && root.join("Meta/tools-release.json").is_file()
+                && kind(&root.join("tools/.release-sha256"))?.is_some_and(|kind| kind.is_file())
+            {
+                // The installed aggregate can supply its published emission verifier.
+                // Compare its regular file and executable mode under the same install lock.
+                if matches!(
+                    observation(root, path, Some(&stage.join(INSTALLED_REPORT_INPUT)))?,
+                    Observed::Matching
+                ) {
+                    observed = Observed::Matching;
+                }
+            }
             let indexed = matches!(observed, Observed::Absent)
                 && tracked
                     .iter()

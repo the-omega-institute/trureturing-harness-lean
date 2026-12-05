@@ -30,7 +30,10 @@ class FrozenRefresh(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{programs}:{os.environ['PATH']}"}
         self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
         self.env.pop("FAIL_STEP", None)
-        for name in ["dotnet", "python3", "bash"]:
+        self.env.pop("STRATALINT_REPORT_FACT_SELECTION", None)
+        self.env.pop("STRATALINT_SCOPED_REPORT_DRIVER", None)
+        self.env.pop("STRATALINT_LEAN_REPORT_LOG_DIR", None)
+        for name in ["dotnet", "python3", "bash", "mise"]:
             # Allow the adopted shell entry to start its embedded Python during comparison.
             shim = programs / name
             shim.write_text(f"#!{sys.executable}\n" + """
@@ -41,7 +44,7 @@ command = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if command == "python3" and args == ["-B", "-"]:
     os.execv(sys.executable, [sys.executable, *args])
-step = {"python3": "prepare", "bash": "report"}.get(command)
+step = {"python3": "prepare", "bash": "report", "mise": "report"}.get(command)
 if command == "dotnet":
     step = "build" if args[0] == "build" else "align"
 with open("calls.jsonl", "a") as calls:
@@ -49,7 +52,8 @@ with open("calls.jsonl", "a") as calls:
 if os.getenv("FAIL_STEP") == step:
     sys.exit(19)
 if step == "report":
-    Path(args[args.index("--output") + 1]).write_text(args[args.index("--targets") + 1])
+    destination = "--report" if "--report" in args else "--output"
+    Path(args[args.index(destination) + 1]).write_text(args[args.index("--targets") + 1])
 if step == "align":
     report = Path(args[args.index("--candidate-lean-report") + 1]).read_text()
     modules = [p.removesuffix(".lean").replace("/", ".") for p in args[6::2]]
@@ -144,10 +148,19 @@ if step == "align":
             self.assertEqual(next(calls), ["prepare", ["-B", "tools/lean-inspector/build_inputs.py",
                                                        "prepare", "--targets", targets], producer])
             step, args, actual_producer = next(calls)
-            report = args[-1]
-            self.assertEqual([step, args, actual_producer],
-                             ["report", ["tools/scripts/report/lean-report-scoped.sh", "--targets",
-                                         targets, "--output", report], producer])
+            if (PROGRAM.suffix == ".sh" or self.env.get("STRATALINT_REPORT_FACT_SELECTION")
+                    or "STRATALINT_SCOPED_REPORT_DRIVER" in self.env):
+                report = args[-1]
+                expected = ["tools/scripts/report/lean-report-scoped.sh", "--targets", targets, "--output", report]
+            else:
+                report = args[args.index("--report") + 1]
+                expected = ["exec", "http:trureturing-lean-report", "--",
+                            "tools/scripts/report/report-supervisor.sh", "--role", "lean-producer",
+                            "--lean-slot", "--", "trureturing-lean-report", "produce", "--repository",
+                            str(self.root.resolve()), "--targets", targets, "--report", report]
+                if log_dir := self.env.get("STRATALINT_LEAN_REPORT_LOG_DIR"):
+                    expected.extend(["--log-dir", log_dir])
+            self.assertEqual([step, args, actual_producer], ["report", expected, producer])
             self.assertEqual(next(calls), ["align", [CLI, "ledger-align", "--refresh-annotations",
                                                      "--candidate-lean-report", report,
                                                      *(arg for s in batch for arg in ["--selector", s])], producer])
@@ -164,6 +177,23 @@ if step == "align":
         self.trace.unlink()
         self.env["STRATALINT_LEAN_PRODUCER_DLL"] = "caller-supplied.dll"
         self.check_batches([*paths, self.select("D5/A32")])
+
+    def test_report_selection_and_log_directory(self):
+        path = self.select("D5/Selected")
+        self.env["STRATALINT_LEAN_REPORT_LOG_DIR"] = str(self.root / "report logs")
+        for selection in ("", str(self.root / "selected fact keys.json"), " "):
+            with self.subTest(selection=selection):
+                self.env["STRATALINT_REPORT_FACT_SELECTION"] = selection
+                self.check_batches([path])
+                self.trace.unlink()
+
+    def test_explicit_driver_uses_the_host_reader(self):
+        path = self.select("D5/Selected")
+        for driver in ("", "direct", "lake", "unsupported"):
+            with self.subTest(driver=driver):
+                self.env["STRATALINT_SCOPED_REPORT_DRIVER"] = driver
+                self.check_batches([path])
+                self.trace.unlink()
 
     def test_child_failure_stops_following_steps(self):
         self.select("D5/Selected")

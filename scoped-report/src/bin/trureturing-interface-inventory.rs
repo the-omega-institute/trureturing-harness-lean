@@ -5,6 +5,9 @@ mod policy;
 #[path = "../reg_manifest.rs"]
 mod reg_manifest;
 
+#[path = "../protected_interface.rs"]
+mod protected_interface;
+
 use serde::Serialize;
 use serde_json::Value;
 use std::error::Error;
@@ -120,6 +123,9 @@ struct LedgerSource {
 fn inventory(root: &Path) -> Result<Inventory> {
     let root = root.canonicalize()?;
     let manifest: Value = serde_json::from_slice(&fs::read(root.join("Reg/lake-manifest.json"))?)?;
+    if protected_interface::is_path(&manifest) {
+        return protected_interface::inventory(&root);
+    }
     let packages = manifest["packages"]
         .as_array()
         .ok_or("missing Lake packages")?;
@@ -221,16 +227,32 @@ fn inventory(root: &Path) -> Result<Inventory> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
+        [mode] if mode == "--protected-ledger-sources" => {
+            serde_json::from_reader::<_, protected_interface::Inputs>(std::io::stdin().lock())
+                .map_err(Into::into)
+                .and_then(|input| input.ledger())
+                .and_then(|rows| Ok(serde_json::to_string(&rows)?))
+        }
         [root] => {
             inventory(Path::new(root)).and_then(|inventory| Ok(serde_json::to_string(&inventory)?))
         }
-        [mode, root] if mode == "--ledger-sources" => inventory(Path::new(root))
-            .and_then(|inventory| Ok(serde_json::to_string(&inventory.ledger_sources)?)),
+        [mode, root] if mode == "--ledger-sources" => {
+            let root = Path::new(root);
+            let read = || -> Result<Vec<LedgerSource>> {
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(root.join("Reg/lake-manifest.json"))?)?;
+                if protected_interface::is_path(&manifest) {
+                    return protected_interface::Inputs::read(root)?.ledger();
+                }
+                Ok(inventory(root)?.ledger_sources)
+            };
+            read().and_then(|rows| Ok(serde_json::to_string(&rows)?))
+        }
         [mode, root] if mode == "--omega-layout" => omega_interface::layout(Path::new(root))
             .and_then(|value| Ok(serde_json::to_string(&value)?)),
         _ => {
             eprintln!(
-                "usage: trureturing-interface-inventory [--omega-layout|--ledger-sources] HOST_ROOT"
+                "usage: trureturing-interface-inventory [--omega-layout|--ledger-sources] HOST_ROOT | --protected-ledger-sources"
             );
             return ExitCode::from(2);
         }

@@ -78,22 +78,40 @@ jobs:
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
+      - name: Isolate mise from the repository bootstrap
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/compiled-judge-mise"
+          python3 - "$RUNNER_TEMP/compiled-judge-mise/mise.toml" <<'PY'
+          import pathlib, re, sys, tomllib
+          source = pathlib.Path(".config/mise/conf.d/chrono-harness.toml").read_text()
+          profile = "".join(re.findall(r'(?ms)^\[tools\."http:verus"(?:\.platforms)?\]\n.*?(?=^\[|\Z)', source))
+          assert tomllib.loads(profile)["tools"]["http:verus"] == tomllib.loads(source)["tools"]["http:verus"]
+          pathlib.Path(sys.argv[1]).write_text(profile)
+          PY
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
+        env:
+          MISE_OVERRIDE_CONFIG_FILENAMES: mise.toml
+          MISE_CEILING_PATHS: ${{ runner.temp }}
         with:
           version: 2026.11.12
-          working_directory: ${{ runner.temp }}
-          env: false
+          working_directory: ${{ runner.temp }}/compiled-judge-mise
           install: false
+          env: false
           cache: false
       - name: Verify the production admission decision
         if: matrix.platform != 'linux-aarch64'
+        env:
+          MISE_OVERRIDE_CONFIG_FILENAMES: mise.toml
+          MISE_CEILING_PATHS: ${{ runner.temp }}
         shell: bash
         run: |
           set -euo pipefail
-          mise trust
-          mise install http:verus
-          mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 --num-threads 2 \
-            tools/compiled-judge-runtime/src/main.rs -o "$RUNNER_TEMP/compiled-judge-runtime-policy.rlib"
+          profile="$RUNNER_TEMP/compiled-judge-mise"
+          mise -C "$profile" trust
+          mise -C "$profile" install http:verus
+          mise -C "$profile" exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 --num-threads 2 \
+            "$GITHUB_WORKSPACE/tools/compiled-judge-runtime/src/main.rs" -o "$RUNNER_TEMP/compiled-judge-runtime-policy.rlib"
       - name: Check out the real compiler fixture inputs
         if: matrix.platform == 'linux-aarch64'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -62,3 +62,11 @@ The trusted observations are the duplicate-rejecting JSON reader, projected
 plan and index fields, canonical encoding and SHA-256, GitHub Release metadata
 and authenticated index bytes. The packaged CLI fixture uses the same observer
 with a controlled HTTP boundary and checks output bytes, exit codes and GETs.
+
+`trureturing-compiler-publication report-index-digest INDEX` reads a staged
+report index and prints one `sha256=<hex>` line. The embedded Python codec
+supplies the historical compact, sorted JSON bytes, including Python's numeric
+and Unicode escape behavior. Rust hashes those bytes and owns the command's
+exit status and output. Verus checks that the digest input is exactly the
+codec's stdout when the codec exits successfully with nonempty output. The
+Python codec, process observations and SHA-256 implementation are trusted.

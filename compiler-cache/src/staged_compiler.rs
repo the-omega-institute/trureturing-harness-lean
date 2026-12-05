@@ -20,6 +20,18 @@ macro_rules! verus_exec {
     };
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(canonical => ensures
+    canonical.is_some() == (success && stdout@.len() > 0),
+    canonical.is_some() ==> canonical.unwrap()@ == stdout@,
+))]
+fn report_wire_bytes(success: bool, stdout: &[u8]) -> Option<&[u8]> {
+    if success && !stdout.is_empty() {
+        Some(stdout)
+    } else {
+        None
+    }
+}
+
 verus_exec! {
     fn needs_ascii_escape(codepoint: u32) -> (escape: bool)
         ensures escape == (codepoint >= 0x7f),
@@ -78,7 +90,7 @@ pub mod runtime {
     use std::env;
     use std::error::Error;
     use std::ffi::{OsStr, OsString};
-    use std::fs::{File, OpenOptions};
+    use std::fs::OpenOptions;
     use std::io::{self, BufRead, BufReader, Write};
     use std::path::Path;
     use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
@@ -372,26 +384,33 @@ pub mod runtime {
         Ok(format!("{:x}", Sha256::digest(encoded)))
     }
 
-    // Report indexes contain integer byte counts and sizes. Refuse numbers
-    // that serde_json would round or format differently from json.dumps.
-    fn index_numbers_are_integers(value: &Value) -> bool {
-        match value {
-            Value::Number(number) => number.is_i64() || number.is_u64(),
-            Value::Array(items) => items.iter().all(index_numbers_are_integers),
-            Value::Object(fields) => fields.values().all(index_numbers_are_integers),
-            _ => true,
-        }
-    }
-
     fn write_report_index_digest(args: &[OsString]) -> Result<()> {
         let [path] = args else {
             return Err("usage: trureturing-compiler-publication report-index-digest INDEX".into());
         };
-        let index = serde_json::from_reader(BufReader::new(File::open(path)?))?;
-        if !index_numbers_are_integers(&index) {
-            return Err("report index numbers must be signed or unsigned 64-bit integers".into());
-        }
-        writeln!(io::stdout().lock(), "sha256={}", fingerprint(&index)?)?;
+        // Use the standard library codec with the caller's text and integer settings.
+        let wire = concat!(
+            include_str!("python_json_wire.py"),
+            "\nwrite_report_wire(sys.argv[1])\n"
+        );
+        let decoded = Command::new("python3")
+            .args(["-P", "-S", "-B", "-c", wire])
+            .arg(path)
+            .env_remove("PYTHONPATH")
+            .output()?;
+        let canonical =
+            report_wire_bytes(decoded.status.success(), &decoded.stdout).ok_or_else(|| {
+                format!(
+                    "JSON codec returned no usable bytes ({}): {}",
+                    decoded.status,
+                    String::from_utf8_lossy(&decoded.stderr).trim_end()
+                )
+            })?;
+        writeln!(
+            io::stdout().lock(),
+            "sha256={:x}",
+            Sha256::digest(canonical)
+        )?;
         Ok(())
     }
 

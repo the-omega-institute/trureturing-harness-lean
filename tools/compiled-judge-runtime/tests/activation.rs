@@ -388,6 +388,34 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 ));
                 process::exit(17);
             }
+            "python3"
+                if args
+                    .get(1)
+                    .is_some_and(|arg| arg == ".github/scripts/restore_report_progress.py") =>
+            {
+                assert_eq!(
+                    &args[..4],
+                    [
+                        "-B",
+                        ".github/scripts/restore_report_progress.py",
+                        "--actions-only",
+                        "--report-selection"
+                    ]
+                );
+                assert_eq!(args.len(), 5);
+                assert_eq!(
+                    fs::read(&args[4]).unwrap(),
+                    fs::read(host().join("protected selection.json")).unwrap()
+                );
+                assert_ne!(Path::new(&args[4]), host().join("protected selection.json"));
+                assert_eq!(env::current_dir().unwrap(), host());
+                let activated = host()
+                    .join("tools/scripts/worktree/lean_module_cache.py")
+                    .is_file();
+                assert_eq!(activated, !host().join("Meta/tools-release.json").exists());
+                println!("consumed protected report selection");
+                process::exit(17);
+            }
             "python3" => {
                 let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
                     panic!("cache preparation argv")
@@ -910,6 +938,50 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
+    fn pr_report_selection() {
+        for aggregate in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if aggregate {
+                fs::write(
+                    f.host.join("Meta/tools-release.json"),
+                    "existing pinned tools",
+                )
+                .unwrap();
+            }
+            let selection = f.host.join("protected selection.json");
+            let invoke = || {
+                f.runtime()
+                    .arg("restore-pr-reports")
+                    .arg(&selection)
+                    .output()
+                    .unwrap()
+            };
+            for invalid in [
+                r#"{"roots":["D5.A"],"members":[]}"#,
+                r#"{"roots":["D5..A"],"members":["D5..A"]}"#,
+                r#"{"roots":4,"members":[]}"#,
+                r#"{"roots":[],"members":[false]}"#,
+            ] {
+                fs::write(&selection, invalid).unwrap();
+                Fixture::assert_run(invoke(), 1, "invalid PR Report selection");
+                assert!(!f
+                    .host
+                    .join("tools/scripts/worktree/lean_module_cache.py")
+                    .exists());
+            }
+            for valid in [
+                r#"{"roots":["D5.A","D5.A"],"members":["D5.A","Utility.One-2"]}"#,
+                r#"{"roots":[],"members":[]}"#,
+            ] {
+                fs::write(&selection, valid).unwrap();
+                let observed = invoke();
+                assert_eq!(observed.stdout, b"consumed protected report selection\n");
+                Fixture::assert_run(observed, 17, "");
+            }
+        }
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -926,6 +998,7 @@ with tarfile.open(first) as archive:
             public_build_entry,
             cache_preparation_entry,
             cache_ensure_entries,
+            pr_report_selection,
         ] {
             test();
         }

@@ -1,0 +1,8 @@
+[package]
+name = "trureturing-compiled-judge"
+version = "0.1.0-alpha.1"
+edition = "2021"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

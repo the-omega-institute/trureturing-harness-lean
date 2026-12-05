@@ -225,6 +225,10 @@ def prepare():
         target = plan.get("target_commit")
         head = sparse.compiler.checkout(workspace) if schema == sparse.SCHEMA else ""
         validate(marker, "", schema, head, target)
+        print("LEAN_CACHE_COMPILER_PLAN " + json.dumps({
+            "target": head, "base": plan.get("base_commit"),
+            "manifest_sha256": plan.get("base_manifest_sha256"),
+        }, sort_keys=True), flush=True)
         return plan
 
     def validate(marker, configured, schema, head, target):

@@ -741,11 +741,20 @@ fn main() -> ExitCode {
     {
         return sparse_base::main(&args[1..], false);
     }
-    if args.first().is_some_and(|arg| arg == "install-sparse-base") {
+    if args
+        .first()
+        .is_some_and(|arg| arg == "install-release-base" || arg == "install-sparse-base")
+    {
         return sparse_base::install_sparse(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "check-sparse-marker") {
         return sparse_base::check_marker(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "prepare-release-compiler")
+    {
+        return sparse_base::prepare_release(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "prepare-sparse-base") {
         return sparse_base::prepare_sparse(&args[1..]);

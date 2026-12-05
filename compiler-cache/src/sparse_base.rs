@@ -14,8 +14,35 @@ fn accepts_marker(expected_path: bool, schema_v1: bool, target_matches: bool) ->
     expected_path && schema_v1 && target_matches
 }
 
+enum PrepareRoute {
+    Sparse,
+    Verified,
+    Publisher,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route is Sparse) == marked,
+    (route is Verified) == (!marked && verification && indexed && same_checkout && pinned),
+    (route is Publisher) == (!marked && !(verification && indexed && same_checkout && pinned)),
+))]
+fn prepare_route(
+    marked: bool,
+    verification: bool,
+    indexed: bool,
+    same_checkout: bool,
+    pinned: bool,
+) -> PrepareRoute {
+    if marked {
+        PrepareRoute::Sparse
+    } else if verification && indexed && same_checkout && pinned {
+        PrepareRoute::Verified
+    } else {
+        PrepareRoute::Publisher
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{check_marker, install, install_sparse, main, prepare_sparse};
+pub use runtime::{check_marker, install, install_sparse, main, prepare_release, prepare_sparse};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -27,7 +54,7 @@ mod runtime {
     use std::error::Error;
     use std::ffi::OsString;
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::PathBuf;
     use std::process::{Command, ExitCode, Stdio};
 
@@ -361,6 +388,15 @@ mod runtime {
         ExitCode::from(2)
     }
 
+    fn sparse_command(mode: &str) -> Result<Command> {
+        let mut command = Command::new("python3");
+        command
+            .args(["-I", "-B", "-c", super::observer_script(), "prepare", mode])
+            .arg(packaged_inputs()?)
+            .arg(std::env::current_exe()?);
+        Ok(command)
+    }
+
     pub fn prepare_sparse(args: &[OsString]) -> ExitCode {
         let mode = match args {
             [mode] if mode == "production" => "production",
@@ -370,12 +406,8 @@ mod runtime {
                 return ExitCode::from(2);
             }
         };
-        let result = packaged_inputs().and_then(|path| {
-            let status = Command::new("python3")
-                .args(["-I", "-B", "-c", super::observer_script(), "prepare", mode])
-                .arg(path)
-                .arg(std::env::current_exe()?)
-                .status()?;
+        let result = sparse_command(mode).and_then(|mut command| {
+            let status = command.status()?;
             Ok(ExitCode::from(
                 status
                     .code()
@@ -384,6 +416,104 @@ mod runtime {
         });
         result.unwrap_or_else(|error| {
             eprintln!("prepare-sparse-base: {error}");
+            ExitCode::from(2)
+        })
+    }
+
+    pub fn prepare_release(args: &[OsString]) -> ExitCode {
+        fn run(args: &[OsString]) -> Result<ExitCode> {
+            use super::PrepareRoute;
+            use std::{env, fs, io};
+
+            let [driver] = args else {
+                return Err("usage: prepare-release-compiler DRIVER".into());
+            };
+            let driver = fs::canonicalize(driver)?;
+            let checkout = env::current_dir()?.canonicalize()?;
+            let mode = env::var("LEAN_CACHE_MODE").unwrap_or_default();
+            let mode = if mode.is_empty() { "production" } else { &mode };
+            let verification = mode == "verification";
+            let source = if verification {
+                let reference = env::var("GITHUB_REF")?;
+                let sha = env::var("GITHUB_SHA")?;
+                if reference.is_empty() || sha.is_empty() {
+                    return Err("verification requires GITHUB_REF and GITHUB_SHA".into());
+                }
+                Some((reference, sha))
+            } else {
+                None
+            };
+            let indexed = env::var_os("LEAN_CACHE_INDEXED").is_some_and(|v| v == "1");
+            let configured = env::var_os("LEAN_CACHE_SPARSE_PLAN").is_some_and(|v| !v.is_empty());
+            let marked = configured
+                || match fs::symlink_metadata(checkout.join(".lake/lean-release-sparse-plan.json"))
+                {
+                    Ok(_) => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error.into()),
+                };
+            let profile = driver.join("Meta/verified-release-compiler");
+            let mut command = match super::prepare_route(
+                marked,
+                verification,
+                indexed,
+                checkout == driver,
+                profile.join("mise.toml").is_file(),
+            ) {
+                PrepareRoute::Sparse => sparse_command(mode)?,
+                PrepareRoute::Verified => {
+                    let mut command = Command::new("mise");
+                    command
+                        .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                        .arg("-C")
+                        .arg(profile)
+                        .args([
+                            "exec",
+                            "http:trureturing-compiled-judge-runtime",
+                            "--",
+                            "/usr/bin/env",
+                            "-C",
+                        ])
+                        .arg(&checkout)
+                        .args(["trureturing-compiled-judge-runtime", "--host-root"])
+                        .arg(&checkout)
+                        .arg("prepare-verified-release");
+                    command
+                }
+                PrepareRoute::Publisher => {
+                    let mut command = Command::new("bash");
+                    command
+                        .arg(driver.join("tools/scripts/worktree/lean-cache-publish.sh"))
+                        .args([
+                            "publish",
+                            "--repository",
+                            ".",
+                            "--mode",
+                            mode,
+                            "--prepare-only",
+                        ]);
+                    if let Some((reference, sha)) = source {
+                        command
+                            .arg("--source-ref")
+                            .arg(reference)
+                            .arg("--source-commit")
+                            .arg(sha);
+                    }
+                    if indexed {
+                        command.arg("--indexed");
+                    }
+                    command
+                }
+            };
+            Err(command
+                .env("FULL_BUILD", "1")
+                .env("PYTHONUNBUFFERED", "1")
+                .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
+                .exec()
+                .into())
+        }
+        run(args).unwrap_or_else(|error| {
+            eprintln!("prepare-release-compiler: {error}");
             ExitCode::from(2)
         })
     }

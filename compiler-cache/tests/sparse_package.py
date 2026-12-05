@@ -174,8 +174,14 @@ def replay(directory, executable, publication):
     run(directory, "git", "clone", "-q", str(source), str(root))
     env = fixture_api(directory, store, base, head) | {"GITHUB_WORKSPACE": str(root)}
     marker = root / MARKER
-    install = (executable, "install-sparse-base", "verification", tag, base)
-    prepare = (executable, "prepare-sparse-base", "verification")
+    install = (executable, "install-release-base", "verification", tag, base)
+    prepare = (executable, "prepare-release-compiler", root)
+    env["LEAN_CACHE_MODE"] = "verification"
+    full = directory / "full consumer"
+    run(directory, "git", "clone", "-q", str(source), str(full))
+    run(full, *install, manifest, env=env | {"GITHUB_WORKSPACE": str(full), "LEAN_CACHE_RELEASE_SPARSE": "0"},
+        contains='"status":"hit"')
+    assert (full / ".lake/build/lib/lean/D5/C.olean").is_file() and not (full / MARKER).exists()
     run(root, *install, "0" * 64, env=env, code=2, contains="manifest digest")
     assert not marker.exists()
     run(root, executable, "install-sparse-base", "verification", tag, head, manifest,
@@ -202,13 +208,19 @@ def replay(directory, executable, publication):
         run(root, *prepare, env=env, code=2, contains=reason)
         assert not (products / "B.olean").exists()
     marker.unlink()
+    marker.symlink_to(root / "missing-plan")
+    run(root, *prepare, env=env, code=2, contains="must be a regular file")
+    marker.unlink()
     run(root, *prepare, env=env | {"LEAN_CACHE_SPARSE_PLAN": str(marker)}, code=2, contains="No such file")
     marker.write_text(json.dumps(plan), encoding="utf-8")
     run(root, *prepare, env=env | {"LEAN_CACHE_SPARSE_PLAN": str(directory / "wrong.json")},
         code=2, contains="does not belong to this workspace")
     run(root, *prepare, env=env | {"LEAN_CACHE_RELEASE_VOLUMES": "0"},
         code=2, contains="requires completed volume Release preparation")
-    run(root, *prepare, env=env, contains='"sparse":true')
+    output = run(root, *prepare, env=env, contains='"sparse":true')
+    loaded = [json.loads(line.split(" ", 1)[1]) for line in output.splitlines()
+              if line.startswith("LEAN_CACHE_COMPILER_PLAN ")]
+    assert loaded and all(row == {"base": base, "target": head, "manifest_sha256": manifest} for row in loaded)
     assert digest(products / "B.olean") != old_b
     assert (products / "S0/Tower/GoldenGapWord.olean").is_file()
     assert not (products / "C.olean").exists() and json.loads(marker.read_bytes()) == plan
@@ -222,6 +234,40 @@ def replay(directory, executable, publication):
             "rebuilt": plan["rebuild_modules"], "full_retry": "passed"}
 
 
+def prepare_routes(directory, executable):
+    driver = directory / "driver with spaces"
+    checkout = directory / "selected checkout"
+    checkout.mkdir()
+    profile = write(driver, "Meta/verified-release-compiler/mise.toml", "")
+    capture = """[[ "$FULL_BUILD" == 1 && "$STRATALINT_ACCEPT_COLD_BUILD" == 1 && "$PYTHONUNBUFFERED" == 1 ]] || exit 3
+printf '%s\n' "$PWD" "$0" "$@"
+"""
+    publisher = write(driver, "tools/scripts/worktree/lean-cache-publish.sh", capture)
+    mise = write(directory, "commands/mise", "#!/bin/bash\n" + capture)
+    mise.chmod(0o755)
+    env = os.environ | {"PATH": str(mise.parent) + os.pathsep + os.environ["PATH"],
+                        "LEAN_CACHE_SPARSE_PLAN": "", "LEAN_CACHE_MODE": "verification",
+                        "LEAN_CACHE_INDEXED": "1", "GITHUB_REF": REF, "GITHUB_SHA": "a" * 40}
+    command = (executable, "prepare-release-compiler", driver)
+    assert run(driver, *command, env=env).splitlines() == [
+        str(driver), str(mise), "-C", str(profile.parent), "exec", "http:trureturing-compiled-judge-runtime",
+        "--", "/usr/bin/env", "-C", str(driver), "trureturing-compiled-judge-runtime",
+        "--host-root", str(driver), "prepare-verified-release",
+    ]
+    for path, mode, indexed in ((checkout, "verification", "1"), (driver, "production", "1"),
+                                (driver, "verification", "0")):
+        expected = [str(path), str(publisher), "publish", "--repository", ".", "--mode", mode, "--prepare-only"]
+        if mode == "verification":
+            expected += ["--source-ref", REF, "--source-commit", env["GITHUB_SHA"]]
+        if indexed == "1":
+            expected += ["--indexed"]
+        assert run(path, *command, env=env | {"LEAN_CACHE_MODE": mode, "LEAN_CACHE_INDEXED": indexed}).splitlines() == expected
+    profile.unlink()
+    assert run(driver, *command, env=env).splitlines()[1] == str(publisher)
+    run(driver, *command, env=env | {"GITHUB_REF": ""}, code=2, contains="requires GITHUB_REF")
+
+
+
 def main(package, source):
     package = package.resolve()
     assert re.fullmatch("[0-9a-f]{40}", source)
@@ -229,7 +275,11 @@ def main(package, source):
     publication = package / "lib/publication"
     sys.path.insert(0, str(publication / "tools/scripts/worktree"))
     with tempfile.TemporaryDirectory(prefix="compiler-sparse-package-") as directory:
-        result = replay(Path(directory).resolve(), package / "bin/trureturing-compiler-publication", publication)
+        root = Path(directory).resolve()
+        executable = package / "bin/trureturing-compiler-publication"
+        prepare_routes(root, executable)
+        result = replay(root, executable, publication)
+        result["prepare_routes"] = ["sparse", "verified", "publisher"]
     print("SPARSE_PACKAGE " + json.dumps({"source": source, **result}, sort_keys=True))
 
 

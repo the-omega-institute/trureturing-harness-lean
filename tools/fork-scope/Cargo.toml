@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 serde_json = "1"
+tempfile = "3"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

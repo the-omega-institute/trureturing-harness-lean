@@ -1,21 +1,31 @@
 """Bind the selected final lane to the workflow's existing protected Release reader."""
 
+from importlib.machinery import PathFinder
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
 
-def worktree_readers(root):
-    tools = root / "tools"
-    local = tools / "scripts/worktree"
-    if (tools / ".release-sha256").is_file() and (local / "lean_module_cache.py").is_file():
-        return local
-    runtime = shutil.which("trureturing-compiled-judge-runtime")
-    if runtime is None:
+def bind_reader(root, helpers, reader_root):
+    worktree = Path("tools/scripts/worktree")
+    readers = reader_root.resolve() / worktree
+    if not (readers / "lean_module_cache.py").is_file():
         raise RuntimeError("the pinned Lean archive reader is unavailable")
-    return Path(runtime).resolve().parent / "tools/scripts/worktree"
+    helpers = helpers.resolve()
+    checkout_readers = {str(root / worktree), str(helpers.parents[1] / worktree)}
+
+    # The protected helper prepends its checkout's tools directory during import.
+    # Keep it out of Python's search in this entry point, including lazy imports.
+    class ProfilePathFinder(PathFinder):
+        @classmethod
+        def find_spec(cls, fullname, path=None, target=None):
+            if path is None:
+                path = [entry for entry in sys.path if entry not in checkout_readers]
+            return super().find_spec(fullname, path, target)
+
+    sys.meta_path[sys.meta_path.index(PathFinder)] = ProfilePathFinder
+    sys.path[:0] = [str(readers), str(helpers)]
 
 
 def policy(executable, *args, value):
@@ -26,9 +36,9 @@ def policy(executable, *args, value):
     return result.stdout
 
 
-def seed(executable, helpers, plan_path, lane):
+def seed(executable, reader_root, helpers, plan_path, lane):
     root = Path.cwd()
-    sys.path[:0] = [str(helpers.resolve()), str(worktree_readers(root))]
+    bind_reader(root, helpers, reader_root)
 
     import restore_report_progress as reader
     from lean_compile_layers import checkout
@@ -67,5 +77,5 @@ def seed(executable, helpers, plan_path, lane):
 
 
 if __name__ == "__main__":
-    _, executable, helpers, plan, lane = sys.argv
-    seed(executable, Path(helpers), Path(plan), int(lane))
+    _, executable, reader_root, helpers, plan, lane = sys.argv
+    seed(executable, Path(reader_root), Path(helpers), Path(plan), int(lane))

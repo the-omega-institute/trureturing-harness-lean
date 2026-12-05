@@ -18,7 +18,7 @@ mod native {
 
     const SCHEMA: &str = "lean-module-shards-v1";
     const USAGE: &str =
-        "Usage: trureturing-final-report-seed --helpers DIR --plan FILE --lane NUMBER";
+        "Usage: trureturing-final-report-seed --reader-root DIR --helpers DIR --plan FILE --lane NUMBER";
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     #[derive(Deserialize)]
@@ -115,15 +115,16 @@ mod native {
             }
             [flag] if flag == "--verify-mathlib" => verify_mathlib()?,
             [flag] if flag == "--verify-targets" => verify_targets()?,
-            [helpers_flag, helpers, plan_flag, plan, lane_flag, lane]
-                if helpers_flag == "--helpers"
+            [reader_flag, reader_root, helpers_flag, helpers, plan_flag, plan, lane_flag, lane]
+                if reader_flag == "--reader-root"
+                    && helpers_flag == "--helpers"
                     && plan_flag == "--plan"
                     && lane_flag == "--lane" =>
             {
                 let status = Command::new("python3")
                     .args(["-I", "-B", "-c", super::transport()])
                     .arg(env::current_exe()?)
-                    .args([helpers, plan, lane])
+                    .args([reader_root, helpers, plan, lane])
                     .status()?;
                 return Ok(ExitCode::from(
                     status

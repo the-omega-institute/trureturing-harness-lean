@@ -219,29 +219,19 @@ pub mod runtime {
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
-        let [
-            repo_option,
-            root,
-            targets_option,
-            targets,
-            issuer_option,
-            issuer,
-            options @ ..,
-        ] = args
-        else {
+        let [repo_option, root, targets_option, targets, options @ ..] = args else {
             return usage();
         };
-        if repo_option != "--repository"
-            || targets_option != "--targets-file"
-            || issuer_option != "--issuer"
-        {
+        if repo_option != "--repository" || targets_option != "--targets-file" {
             return usage();
         }
+        let mut issuer = None;
         let mut utility = None;
         let mut version = None;
         let mut options = options.chunks_exact(2);
         for pair in &mut options {
             match pair[0].to_str() {
+                Some("--issuer") if issuer.is_none() => issuer = Some(pair[1].as_os_str()),
                 Some("--utility-reader") if utility.is_none() => {
                     utility = Some(pair[1].as_os_str())
                 }
@@ -263,7 +253,7 @@ pub mod runtime {
 
     fn usage() -> ExitCode {
         eprintln!(
-            "usage: trureturing-compiler-publication restore-lake-seed --repository PATH --targets-file FILE --issuer SHA [--utility-reader DLL] [--version RELEASE]"
+            "usage: trureturing-compiler-publication restore-lake-seed --repository PATH --targets-file FILE [--issuer SHA] [--utility-reader DLL] [--version RELEASE]"
         );
         ExitCode::from(2)
     }
@@ -271,11 +261,12 @@ pub mod runtime {
     fn restore(
         root: &OsStr,
         targets: &OsStr,
-        issuer: &OsStr,
+        requested_issuer: Option<&OsStr>,
         utility: Option<&OsStr>,
         version: Option<&OsStr>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let issuer = issuer
+        let issuer = requested_issuer
+            .unwrap_or_else(|| OsStr::new(CURRENT))
             .to_str()
             .filter(|sha| {
                 sha.len() == 40
@@ -285,7 +276,9 @@ pub mod runtime {
             })
             .ok_or("expected a full tools issuer SHA")?;
         let repository = Path::new(root).canonicalize()?;
-        let installed = source_pin(&repository, issuer)?.is_some();
+        // An explicit issuer identifies the selected tools checkout. The default
+        // uses this release's reader even when measuring a different historical tree.
+        let installed = requested_issuer.is_some() && source_pin(&repository, issuer)?.is_some();
         let source = select_issuer(issuer == CURRENT, issuer == HISTORICAL, installed);
         let entry = Path::new("tools/scripts/worktree/lean_module_cache.py");
         let (entry, projected_inputs) = match source {

@@ -11,7 +11,9 @@ from lean_module_shards import report_paths
 
 request = json.load(sys.stdin)
 members = request["members"]
-modules, targets = cache.checkout_targets(repository, kind="report", requested=members)
+modules, targets = cache.checkout_targets(
+    repository, kind="report", requested=members, report_modules=request.get("report_modules"),
+)
 if "restore" in request:
     restore = request["restore"]
 

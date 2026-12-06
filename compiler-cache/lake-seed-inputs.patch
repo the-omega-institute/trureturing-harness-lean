@@ -56,6 +56,18 @@
 +    manifest = inventory.workspace_input(root, directory / 'lake-manifest.json')
      lock = json.loads(manifest.read_bytes()) if manifest.is_file() else {}
      packages = sorted(lock.pop('packages', []), key=lambda row: row['name'])
+@@ -319,3 +319,3 @@
+-def checkout_targets(root, *, kind='compiler', requested=None, restore_only=False, scope_roots=None):
++def checkout_targets(root, *, kind='compiler', requested=None, restore_only=False, scope_roots=None, report_modules=None):
+     modules = inventory.workspace_modules(root)
+     roots = inventory.release_roots(modules) | omega_roots(root, modules)
+@@ -335,5 +335,5 @@
+         from lean_cache_release import report_selection
+         from lean_generation_facets import module_report_targets, utility_inputs
+-        reported = report_selection.Selection(root).modules()
++        reported = report_selection.Selection(root).modules() if report_modules is None else report_modules
+         if not reported.keys() <= scope:
+             raise ValueError('reported module is outside the compiler release')
 @@ -372,10 +372,9 @@
      for package in {modules[n].package for n in graph}:
          directory = directories[package]

@@ -542,17 +542,25 @@ mod runtime {
             let source = safe_file(package, relative)?;
             // Preparation leaves the independently packaged sources outside the checkout.
             // If an activation exists, bind every selected input to the same bytes.
-            let installed = if !require_active && missing(&root.join("tools"))? {
-                source
-            } else {
-                let active = safe_file(root, relative)?;
-                require(
-                    file_sha(&active)? == file_sha(&source)?,
-                    format!(
-                        "activated Inspector input differs from its published workspace: {name}"
-                    ),
-                )?;
-                active
+            let installed = match safe_file(root, relative) {
+                Ok(active) => {
+                    require(
+                        file_sha(&active)? == file_sha(&source)?,
+                        format!(
+                            "activated Inspector input differs from its published workspace: {name}"
+                        ),
+                    )?;
+                    active
+                }
+                Err(error)
+                    if !require_active
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+                {
+                    source
+                }
+                Err(error) => return Err(error),
             };
             require(
                 files.insert(name.to_owned(), installed).is_none(),
@@ -617,6 +625,7 @@ mod runtime {
             expected
         );
         fs::rename(checkout.join("tools"), checkout.join("withdrawn")).unwrap();
+        fs::create_dir_all(checkout.join("tools/lean-inspector-reg/.lake/config")).unwrap();
         let published = workspace_inputs(&checkout, &workspace, false).unwrap();
         assert_eq!(published[name], package.join(name));
         assert!(workspace_inputs(&checkout, &workspace, true).is_err());
@@ -750,6 +759,21 @@ mod runtime {
             workspace.parent().ok_or("missing workspace directory")?,
             Path::new("managed/StrataLint.Lean.dll"),
         )?;
+        let selected = Command::new(&workspace)
+            .arg("--host-root")
+            .arg(&root)
+            .args(["validate-inputs", "--modules-json"])
+            .stderr(Stdio::inherit())
+            .output()?;
+        require(
+            selected.status.success(),
+            "workspace rejected registered report inputs",
+        )?;
+        let report_modules: BTreeMap<String, String> = serde_json::from_slice(&selected.stdout)?;
+        require(
+            names.iter().all(|name| report_modules.contains_key(name)),
+            "requested module is outside the workspace declaration",
+        )?;
         let package = installed_issuer()?;
         let hits: Names = reader(
             &package,
@@ -757,7 +781,7 @@ mod runtime {
             &utility,
             &workspace,
             &json!({
-                "members": names, "restore": {
+                "members": names, "report_modules": report_modules, "restore": {
                     "index": index, "archive": directory.join("report.tar.gz"), "candidates": candidates
                 }
             }),

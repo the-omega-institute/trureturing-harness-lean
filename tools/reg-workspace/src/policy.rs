@@ -76,6 +76,18 @@ pub fn retire_after_prepare(staged: bool, has_omega: bool) -> bool {
     !staged && has_omega
 }
 
+/// A validated historical path is resolved by the installed Lake workspace.
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    selected == if is_git { Some(registered) } else { None },
+))]
+pub fn interface_override<P>(registered: P, is_git: bool) -> Option<P> {
+    if is_git {
+        Some(registered)
+    } else {
+        None
+    }
+}
+
 pub enum Workspace {
     Inspector,
     RegInspector,
@@ -98,5 +110,42 @@ pub fn workspace_pins<P>(
     match workspace {
         Workspace::Inspector | Workspace::RegInspector => (omega, interface),
         Workspace::Bundled => (omega, None),
+    }
+}
+
+pub enum MaterializedAction {
+    Keep,
+    RestoreMissing,
+    PreserveAndRepair,
+}
+
+/// Compare the observed regular source file with the selected independent runtime bytes.
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action is Keep) == (present && same),
+    (action is RestoreMissing) == !present,
+    (action is PreserveAndRepair) == (present && !same),
+))]
+pub fn materialized_action(present: bool, same: bool) -> MaterializedAction {
+    if !present {
+        MaterializedAction::RestoreMissing
+    } else if same {
+        MaterializedAction::Keep
+    } else {
+        MaterializedAction::PreserveAndRepair
+    }
+}
+
+/// Only an inapplicable check hands the target to the next allocator.
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    (code == 0) == accepted,
+    (code == 78) == (checking && !accepted),
+    (code == 1) == (!checking && !accepted)))]
+pub fn contributor_exit(checking: bool, accepted: bool) -> u8 {
+    if accepted {
+        0
+    } else if checking {
+        78
+    } else {
+        1
     }
 }

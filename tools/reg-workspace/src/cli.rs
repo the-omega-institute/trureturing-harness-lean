@@ -1,6 +1,8 @@
 #![cfg(not(verus_keep_ghost))]
 
-use crate::policy::{complete_scope, exact_oid, retire_after_prepare, workspace_pins, Workspace};
+use crate::policy::{
+    complete_scope, exact_oid, interface_override, retire_after_prepare, workspace_pins, Workspace,
+};
 use crate::reg_manifest::{
     encode, indexed, parse, registered_interface, Manifest, Package, Result, Source, INTERFACE,
 };
@@ -130,7 +132,10 @@ fn select(root: &Path, mode: Mode) -> Result<Option<Pins>> {
     }
     Ok(Some(Pins {
         omega: omega.map(inherited),
-        interface: interface.map(inherited),
+        interface: interface.and_then(|package| {
+            let is_git = matches!(package.source, Source::Git { .. });
+            interface_override(package, is_git).map(inherited)
+        }),
     }))
 }
 
@@ -335,11 +340,48 @@ fn process(root: PathBuf, tools: Option<PathBuf>, mode: Mode) -> Result<BTreeMap
         .collect())
 }
 
+pub(super) fn prepare_and_check(target: &Path) -> Result<()> {
+    process(target.into(), None, Mode::Prepare)?;
+    process(target.into(), None, Mode::Check)?;
+    Ok(())
+}
+
 pub fn run() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, phase, source, target, _base, _reference] = args.as_slice() {
+        if command == "prepare-contributor" {
+            return crate::contributor::run(
+                phase.to_str().unwrap_or(""),
+                Path::new(source),
+                Path::new(target),
+            );
+        }
+    }
     if args.len() == 1 && args[0] == "--version" {
         println!("trureturing-reg-workspace {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    if let [mode, root, distribution] = args.as_slice() {
+        if mode == "check-materialized"
+            || mode == "restore-materialized"
+            || mode == "admit-materialized"
+            || mode == "check-materialized-pins"
+        {
+            return match crate::materialized::restore(
+                Path::new(root),
+                Path::new(distribution),
+                mode.to_str().unwrap(),
+            ) {
+                Ok(()) => {
+                    println!("{{}}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Reg workspace: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
     }
     let (mode, root, tools) = match args.as_slice() {
         [mode, root] if mode == "prepare" => (Mode::Prepare, root, None),

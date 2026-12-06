@@ -24,7 +24,7 @@
       "acceptance": [
         "Cold projection needs only the host locks and tools workspaces. A staged projection rejects symlinks in directory ancestors and in the final stage directory component.",
         "Reg lock comparison follows Lake in Lean 4.35.0 for inherited in-place and copied paths. The direct host path stays in-place.",
-        "The two Reg consumer workspaces receive the Reg Git pin. The bundled verifier retains its local interface.",
+        "When Reg declares a Git interface, both consumer workspaces inherit that pin. When Reg declares the archived interface path, Lake resolves the installed local package and preparation removes stale Git overrides. The bundled verifier retains its local interface.",
         "Consumption rejects a missing, stale, corrupt, or unexpected override."
       ],
       "requires": [],

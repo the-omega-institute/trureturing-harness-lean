@@ -22,7 +22,9 @@
     "lean-toolchain",
     "lean-toolchain-policy",
     "benchmark-producer-inputs",
-    "benchmark-producer-inputs-policy"
+    "benchmark-producer-inputs-policy",
+    "report-prepare",
+    "report-prepare-policy"
   ],
   "projects": [],
   "scripts": [
@@ -680,6 +682,72 @@
             "tools/benchmark-producer-inputs/Cargo.toml",
             "--target-dir",
             ".chrono-harness/state/benchmark-producer-inputs/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "report-prepare",
+      "language": "rust",
+      "path": "tools/report-prepare/src/main.rs",
+      "test_script": "report-prepare-policy",
+      "actions": {
+        "build": {
+          "operation": "build.report-prepare",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/report-prepare/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/report-prepare/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "report-prepare-policy",
+      "language": "rust",
+      "path": "tools/report-prepare/src/policy.rs",
+      "tests_for": "report-prepare",
+      "actions": {
+        "execute": {
+          "operation": "verify.report-prepare-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.report-prepare-policy.rlib,dep-info={operation_state}/verify.report-prepare-policy.rlib.d",
+            "tools/report-prepare/src/main.rs",
+            "-o",
+            "{operation_state}/verify.report-prepare-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.report-prepare-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/report-prepare/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/report-prepare/cargo",
+            "--",
+            "admission_tests::process_results_match_command_cases",
+            "--exact"
           ]
         }
       }

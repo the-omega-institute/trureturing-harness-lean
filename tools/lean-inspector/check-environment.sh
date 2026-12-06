@@ -59,18 +59,9 @@ cp -R "$runtime/tools/scripts" "$runtime/tools/StrataLint.Lean" "$host/tools/"
 export STRATALINT_NATIVE_SOURCE_ROOT="$host"
 export STRATALINT_NATIVE_DOTNET_CLI="$runtime/managed/StrataLint.Lean.dll"
 
-# These are the Mathlib roots imported by the registered Inspector fixtures.
+# The registered D5 automata and divergence fixtures import the Mathlib umbrella.
 export MATHLIB_NO_CACHE_ON_UPDATE=1
-(cd "$host" && lake exe cache get \
-    Mathlib.Algebra.BigOperators.Field Mathlib.Algebra.BigOperators.Fin \
-    Mathlib.Algebra.BigOperators.Group.Finset.Basic Mathlib.Algebra.BigOperators.Ring.Finset \
-    Mathlib.Algebra.Order.Ring.Rat Mathlib.Data.Finset.Card Mathlib.Data.Finset.Fold \
-    Mathlib.Data.Finset.SDiff Mathlib.Data.Fintype.Basic Mathlib.Data.Fintype.EquivFin \
-    Mathlib.Data.Fintype.Lattice Mathlib.Data.Fintype.Pi Mathlib.Data.Fintype.Prod \
-    Mathlib.Data.Fintype.Sum Mathlib.Data.Quot Mathlib.Data.Rat.Cast.Order \
-    Mathlib.Data.Set.Basic Mathlib.Data.Set.Card Mathlib.Data.Set.Image Mathlib.Data.Set.Lattice \
-    Mathlib.Data.Setoid.Basic Mathlib.Logic.Equiv.Sum Mathlib.Logic.Function.Basic \
-    Mathlib.Order.Fin.Basic Mathlib.Tactic.FinCases Mathlib.Tactic.TFAE)
+(cd "$host" && lake exe cache get Mathlib)
 (cd "$host/tools/lean-inspector" && lake build reportInspector inputDiscovery +DependencyReadoutMain:olean)
 targets=(+LeanInformationAuditRegTests.DependencyReadoutTests:olean)
 for side in Source Left Right ConflictRight SharedRight; do

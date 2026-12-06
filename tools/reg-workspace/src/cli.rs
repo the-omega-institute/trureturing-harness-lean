@@ -340,8 +340,23 @@ fn process(root: PathBuf, tools: Option<PathBuf>, mode: Mode) -> Result<BTreeMap
         .collect())
 }
 
+pub(super) fn prepare_and_check(target: &Path) -> Result<()> {
+    process(target.into(), None, Mode::Prepare)?;
+    process(target.into(), None, Mode::Check)?;
+    Ok(())
+}
+
 pub fn run() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, phase, source, target, _base, _reference] = args.as_slice() {
+        if command == "prepare-contributor" {
+            return crate::contributor::run(
+                phase.to_str().unwrap_or(""),
+                Path::new(source),
+                Path::new(target),
+            );
+        }
+    }
     if args.len() == 1 && args[0] == "--version" {
         println!("trureturing-reg-workspace {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;

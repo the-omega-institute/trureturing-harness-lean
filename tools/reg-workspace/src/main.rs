@@ -1,5 +1,6 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod contributor;
 mod materialized;
 mod policy;
 mod reg_manifest;

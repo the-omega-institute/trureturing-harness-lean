@@ -2688,6 +2688,27 @@
       }
     },
     {
+      "path": "tools/lean-inspector/tests/test_native_support.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_guarded_command.py",
+            "operation": "verify.inspector-native-test-support"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/lean-inspector/materials.py",
       "owner": "scoped-report",
       "surface": "product",
@@ -2918,7 +2939,8 @@
         "verify.scoped-report-assembly-tests",
         "verify.inspector-build-work",
         "verify.inspector-selection",
-        "verify.scoped-report-package"
+        "verify.scoped-report-package",
+        "verify.inspector-native-test-support"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300

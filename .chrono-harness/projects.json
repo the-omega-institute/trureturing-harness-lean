@@ -952,6 +952,16 @@
             "version": "0.2026.04.24.f8e1704",
             "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
           }
+        },
+        "inspect_native_test_support": {
+          "operation": "verify.inspector-native-test-support",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/lean-inspector/tests/test_native_support.py",
+            "tools/lean-inspector/tests/test_guarded_command.py"
+          ]
         }
       }
     }

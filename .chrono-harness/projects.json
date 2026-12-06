@@ -2532,6 +2532,127 @@
             "LeanInformationAuditRegTests.Fixtures.CompiledInputs",
             "RegisteredCompiledInputs"
           ]
+        },
+        "check_native_entry_lake": {
+          "operation": "verify.inspector-native-lake",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lake-config",
+            "tools/lean-inspector/lakefile.lean",
+            "tools/lean-inspector/tests/RegisteredLakeScripts.lean",
+            "RegisteredLakeScripts"
+          ]
+        },
+        "check_native_entry_invalidation": {
+          "operation": "verify.inspector-native-invalidation",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/test_native_invalidation.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeTests.test_native_format_preimage"
+          ]
+        },
+        "check_native_entry_packaging": {
+          "operation": "verify.inspector-native-packaging",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/test_native_packaging.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeTests.test_native_workload_rejects_nonfixture_before_writes"
+          ]
+        },
+        "check_native_entry_workload": {
+          "operation": "verify.inspector-native-workload",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/native_workload.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeTests.test_native_workload_requires_four_modules_before_creating_output"
+          ]
+        },
+        "check_native_entry_interface": {
+          "operation": "verify.inspector-native-interface",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/test_native_interface.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeTests.test_interface_standalone_core_only"
+          ]
+        },
+        "check_native_entry_reg": {
+          "operation": "verify.inspector-native-reg",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/packages/reg.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeTests.test_reg_manifest_rejected_before_materialization"
+          ]
+        },
+        "check_native_entry_publication": {
+          "operation": "verify.inspector-native-publication",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/test_native_publication.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeTests.test_native_compiler_seed_is_private"
+          ]
+        },
+        "check_native_entry_recovery": {
+          "operation": "verify.inspector-native-recovery",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/test_native_recovery.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeRecoveryTests.test_partition_preserves_membership_and_order"
+          ]
+        },
+        "check_native_entry_records": {
+          "operation": "verify.inspector-native-records",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/test_native_records.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeRoutingTests.test_report_scope_includes_the_executable_root_and_its_imports"
+          ]
+        },
+        "check_native_entry_reuse": {
+          "operation": "verify.inspector-native-reuse",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/tests/test_native_reuse.py",
+            "tools/lean-inspector/tests/test_native.py",
+            "NativeLocalReportTests.test_canonical_reader_runs_executable_git_adapter"
+          ]
+        },
+        "check_native_entry_typed_capacity": {
+          "operation": "verify.inspector-native-typed-capacity",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/native.py",
+            "tools/lean-inspector/tests/test_typed_capacity.py",
+            "TypedCapacityTests.test_typed_generated_identity_and_publication"
+          ]
         }
       }
     }

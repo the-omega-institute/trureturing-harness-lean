@@ -2771,6 +2771,10 @@
           {
             "path": "tools/lean-inspector/tests/test_streaming.py",
             "operation": "verify.inspector-native"
+          },
+          {
+            "path": "tools/lean-inspector/tests/test_typed_capacity.py",
+            "operation": "verify.inspector-native-typed-capacity"
           }
         ]
       }
@@ -6417,6 +6421,311 @@
           }
         ]
       }
+    },
+    {
+      "path": "tools/lean-inspector/lakefile.lean",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredLakeScripts.lean",
+            "operation": "verify.inspector-native-lake"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/RegisteredLakeScripts.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/lakefile.lean",
+            "operation": "verify.inspector-native-lake"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_native_invalidation.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-invalidation"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_native.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native_invalidation.py",
+            "operation": "verify.inspector-native-invalidation"
+          },
+          {
+            "path": "tools/lean-inspector/tests/test_native_packaging.py",
+            "operation": "verify.inspector-native-packaging"
+          },
+          {
+            "path": "tools/lean-inspector/tests/native_workload.py",
+            "operation": "verify.inspector-native-workload"
+          },
+          {
+            "path": "tools/lean-inspector/tests/test_native_interface.py",
+            "operation": "verify.inspector-native-interface"
+          },
+          {
+            "path": "tools/lean-inspector/tests/packages/reg.py",
+            "operation": "verify.inspector-native-reg"
+          },
+          {
+            "path": "tools/lean-inspector/tests/test_native_publication.py",
+            "operation": "verify.inspector-native-publication"
+          },
+          {
+            "path": "tools/lean-inspector/tests/test_native_recovery.py",
+            "operation": "verify.inspector-native-recovery"
+          },
+          {
+            "path": "tools/lean-inspector/tests/test_native_records.py",
+            "operation": "verify.inspector-native-records"
+          },
+          {
+            "path": "tools/lean-inspector/tests/test_native_reuse.py",
+            "operation": "verify.inspector-native-reuse"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_native_packaging.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-packaging"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/native_workload.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-workload"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_native_interface.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-interface"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/packages/reg.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-reg"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_native_publication.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_native_recovery.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-recovery"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_native_records.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-records"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_native_reuse.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_native.py",
+            "operation": "verify.inspector-native-reuse"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/test_typed_capacity.py",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/native.py",
+            "operation": "verify.inspector-native-typed-capacity"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -6657,7 +6966,18 @@
         "verify.inspector-reg-fixture-template-bodies",
         "verify.inspector-reg-fixture-cohort-arena",
         "verify.inspector-reg-fixture-shared-arena-finite-templates",
-        "verify.inspector-reg-fixture-compiled-inputs"
+        "verify.inspector-reg-fixture-compiled-inputs",
+        "verify.inspector-native-lake",
+        "verify.inspector-native-invalidation",
+        "verify.inspector-native-packaging",
+        "verify.inspector-native-workload",
+        "verify.inspector-native-interface",
+        "verify.inspector-native-reg",
+        "verify.inspector-native-publication",
+        "verify.inspector-native-recovery",
+        "verify.inspector-native-records",
+        "verify.inspector-native-reuse",
+        "verify.inspector-native-typed-capacity"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300,
@@ -6717,6 +7037,10 @@
         "verify.inspector-reg-import-compiled-calculations-into-compiled-discovery": {
           "timeout_seconds": 300,
           "output_limit_bytes": 4194304
+        },
+        "verify.inspector-native-lake": {
+          "timeout_seconds": 300,
+          "output_limit_bytes": 8388608
         }
       }
     }

@@ -1,10 +1,10 @@
 name: Scoped Lean preparation
 on:
   pull_request:
-    paths: ['.github/workflows/report-prepare.yml', 'tools/report-prepare/**', 'tests/report_prepare.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/report-prepare.yml', 'tools/report-prepare/**', 'tools/benchmark-checkout/**', 'tests/report_prepare.py', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/report-prepare.yml', 'tools/report-prepare/**', 'tests/report_prepare.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/report-prepare.yml', 'tools/report-prepare/**', 'tools/benchmark-checkout/**', 'tests/report_prepare.py', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:

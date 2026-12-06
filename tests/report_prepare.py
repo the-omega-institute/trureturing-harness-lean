@@ -245,6 +245,115 @@ def prepare_server(*, environment):
         self.assertFalse(self.result.exists())
 
 
+class BenchmarkCheckout(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        self.root, self.area, self.control = [base / name for name in ('host', 'bench area', 'controller')]
+        for path in (self.root / 'Meta', self.area, self.control / 'Meta/report-prepare',
+                     self.control / '.config/mise/conf.d'):
+            path.mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        (self.area / 'targets').write_text(TARGETS + '\n')
+        (self.control / 'Meta/report-prepare/mise.toml').write_text('pin')
+        for name in ('reg-interface', 'reg-workspace'):
+            (self.control / '.config/mise/conf.d' / (name + '.toml')).touch()
+        self.workspace = base / 'workspace'
+        self.workspace.write_text("""#!/usr/bin/env python3
+import os, signal, sys
+from pathlib import Path
+root = Path.cwd()
+assert sys.argv[1:] == ['--host-root', str(root), 'prepare', os.environ['ROOTS']]
+assert 'STRATALINT_LEAN_PRODUCER_DLL' not in os.environ
+assert Path(os.environ['TRURETURING_REG_CONFIG_DIR']) == Path(os.environ['CONTROL']) / '.config/mise/conf.d'
+assert not os.path.lexists(root / 'tools') and not os.path.lexists(root / 'Meta/tools-release.json')
+assert (root / 'Meta/report-prepare/mise.toml').read_text() == 'pin'
+mode = os.environ['MODE']
+out = Path(os.environ['TRURETURING_REPORT_PREPARE_MEASURE_AREA'])
+assert (out / 'targets').read_text().rstrip('\\n') == sys.argv[-1]
+config = root / 'tools/lean-inspector-reg/.lake/config'
+if mode == 'linked-parent':
+    (root / 'tools').symlink_to(os.environ['CONTROL'], target_is_directory=True)
+else:
+    config.parent.mkdir(parents=True)
+    if mode == 'linked-config':
+        config.symlink_to(root / 'Meta', target_is_directory=True)
+    else:
+        config.mkdir()
+        (config / 'result').write_text('compiled')
+if mode == 'interrupt':
+    os.kill(os.getppid(), signal.SIGKILL)
+if mode != 'missing':
+    (out / 'report-prepare.json').write_text('' if mode == 'empty' else '{"program_verifications":1}')
+sys.exit(23 if mode == 'failure' else 0)
+""")
+        self.workspace.chmod(0o755)
+        self.env = os.environ | dict(CONTROL=str(self.control), ROOTS=TARGETS, STRATALINT_LEAN_PRODUCER_DLL='old')
+        self.tools = self.root / 'tools'
+        self.lock = self.root / 'Meta/tools-release.json'
+        self.slot = self.root / 'Meta/report-prepare'
+        self.config = self.area / 'prepared-lake-config'
+        self.metrics = self.area / 'report-prepare.json'
+
+    def call(self, mode, code):
+        result = subprocess.run([PROGRAM, 'benchmark', '--area', self.area, '--workspace', self.workspace,
+                                 '--controller', self.control], cwd=self.root, env=self.env | {'MODE':mode},
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, code, result.stderr)
+        return result
+
+    def test_success_and_failures_restore_original_paths_and_protect_outputs(self):
+        self.tools.symlink_to('missing-tools')
+        self.lock.symlink_to('missing-lock')
+        for mode, code in [('failure',23), ('missing',2), ('empty',2), ('linked-config',2), ('linked-parent',2), ('ok',0)]:
+            with self.subTest(mode=mode):
+                self.call(mode, code)
+                self.assertEqual(os.readlink(self.tools), 'missing-tools')
+                self.assertEqual(os.readlink(self.lock), 'missing-lock')
+                self.assertFalse(os.path.lexists(self.slot))
+                self.assertEqual(self.metrics.exists(), code == 0)
+                self.assertEqual(self.config.exists(), code == 0)
+        self.assertEqual((self.config / 'result').read_text(), 'compiled')
+        self.assertEqual(json.loads(self.metrics.read_bytes()), {'program_verifications':1})
+        self.assertIn(b'already occupied', self.call('ok',2).stderr)
+
+    def test_interrupted_child_recovery_and_retry(self):
+        self.tools.mkdir()
+        (self.tools / 'historical').write_text('retained')
+        self.call('interrupt', -9)
+        self.call('ok', 0)
+        self.assertEqual((self.tools / 'historical').read_text(), 'retained')
+        self.assertFalse(os.path.lexists(self.lock))
+        self.assertFalse(os.path.lexists(self.slot))
+        self.assertTrue(self.metrics.is_file())
+
+    def test_refuse_tracked_tools_and_preexisting_slot(self):
+        self.slot.symlink_to('missing')
+        self.call('ok', 2)
+        self.assertEqual(os.readlink(self.slot), 'missing')
+        self.slot.unlink()
+        self.tools.mkdir()
+        (self.tools / 'tracked').write_text('keep')
+        subprocess.run(['git', 'add', '--', 'tools'], cwd=self.root, check=True)
+        self.call('ok', 2)
+        self.assertEqual((self.tools / 'tracked').read_text(), 'keep')
+        self.assertFalse(self.metrics.exists())
+
+    def test_recover_interrupted_output_renames(self):
+        work = self.area / '.report-prepare-work'
+        work.mkdir()
+        (work / 'targets').write_bytes((self.area / 'targets').read_bytes())
+        (work / 'ready').touch()
+        (work / 'report-prepare.json').write_text('{"program_verifications":1}')
+        self.config.mkdir()
+        (self.config / 'result').write_text('original')
+        self.call('failure', 0)
+        self.assertEqual((self.config / 'result').read_text(), 'original')
+        self.assertEqual(json.loads(self.metrics.read_bytes()), {'program_verifications':1})
+        self.assertFalse(work.exists())
+
+
 class FullPreparation(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

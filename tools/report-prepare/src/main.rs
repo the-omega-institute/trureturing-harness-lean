@@ -1,5 +1,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod benchmark;
+#[path = "../../benchmark-checkout/checkout.rs"]
+mod checkout;
 mod inventory;
 mod measurement;
 mod policy;
@@ -28,7 +31,7 @@ mod prepare {
     const MEASURE_AREA: &str = "TRURETURING_REPORT_PREPARE_MEASURE_AREA";
     const CACHE: &str = "tools/scripts/worktree/lean-cache-run.sh";
 
-    fn code(status: ExitStatus) -> i32 {
+    pub(super) fn code(status: ExitStatus) -> i32 {
         let wait_result = status
             .code()
             .unwrap_or_else(|| -status.signal().unwrap_or(1));
@@ -237,15 +240,33 @@ fn main() {
             return;
         }
     }
-    let roots = match args.as_slice() {
-        [flag, roots] if flag == "--targets" && !roots.is_empty() => Some(roots.as_os_str()),
-        [flag] if flag == "--full" => None,
+    let result = match args.as_slice() {
+        [command, area_flag, area, workspace_flag, workspace, controller_flag, controller]
+            if command == "benchmark"
+                && area_flag == "--area"
+                && workspace_flag == "--workspace"
+                && controller_flag == "--controller" =>
+        {
+            std::env::current_dir().and_then(|root| {
+                benchmark::run(
+                    &root,
+                    area.as_ref(),
+                    workspace.as_ref(),
+                    controller.as_ref(),
+                )
+            })
+        }
+        [flag, roots] if flag == "--targets" && !roots.is_empty() => {
+            std::env::current_dir().and_then(|root| prepare::run(&root, Some(roots)))
+        }
+        [flag] if flag == "--full" => {
+            std::env::current_dir().and_then(|root| prepare::run(&root, None))
+        }
         _ => {
-            eprintln!("usage: trureturing-report-prepare --targets ROOTS | --full");
+            eprintln!("usage: trureturing-report-prepare --targets ROOTS | --full | benchmark --area AREA --workspace EXE --controller DIR");
             std::process::exit(64);
         }
     };
-    let result = std::env::current_dir().and_then(|root| prepare::run(&root, roots));
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {

@@ -962,6 +962,96 @@
             "tools/lean-inspector/tests/test_native_support.py",
             "tools/lean-inspector/tests/test_guarded_command.py"
           ]
+        },
+        "check_typed_core": {
+          "operation": "verify.inspector-registered-core",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Core.lean",
+            "tools/lean-inspector-interface/tests/RegisteredCore.lean"
+          ]
+        },
+        "check_typed_source": {
+          "operation": "verify.inspector-registered-source",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Analysis/Source.lean",
+            "tools/lean-inspector-interface/tests/RegisteredSource.lean"
+          ]
+        },
+        "check_typed_registration": {
+          "operation": "verify.inspector-registered-registration",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Registration.lean",
+            "tools/lean-inspector-interface/tests/RegisteredRegistration.lean"
+          ]
+        },
+        "check_typed_implementation": {
+          "operation": "verify.inspector-registered-implementation",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Implementation.lean",
+            "tools/lean-inspector-interface/tests/RegisteredImplementation.lean"
+          ]
+        },
+        "check_typed_catalog": {
+          "operation": "verify.inspector-registered-catalog",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "tools/lean-inspector-interface/tests/RegisteredCatalog.lean"
+          ]
+        },
+        "inspect_execution_selection": {
+          "operation": "verify.inspector-execution-selection",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/scripts/report/lean-report-selection.py",
+            "tools/lean-inspector/tests/test_reuse.py"
+          ]
+        },
+        "inspect_build_input_targets": {
+          "operation": "verify.inspector-prepare-targets",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/lean-inspector/build_inputs.py",
+            "tools/lean-inspector/tests/test_reuse.py"
+          ]
+        },
+        "check_compiled_dependencies": {
+          "operation": "verify.inspector-compiled-dependencies",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector/LeanInformationAuditRegTests/DependencyReadoutTests.lean",
+            "tools/lean-inspector/tests/RegisteredReadoutParts.lean"
+          ]
+        },
+        "check_inspector_producer": {
+          "operation": "verify.inspector-producer-report",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector/Inspector.lean",
+            "tools/lean-inspector/tests/RegisteredInspector.lean"
+          ]
         }
       }
     }

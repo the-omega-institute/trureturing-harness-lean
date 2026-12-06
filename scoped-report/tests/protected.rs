@@ -1,7 +1,38 @@
+#![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+#[path = "../src/facts.rs"]
+mod facts;
+#[cfg(verus_keep_ghost)]
+#[path = "../src/json_input.rs"]
+mod json_input;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn stored_keys_and_duplicate_fields_are_rejected_at_the_reader() {
+    let short = vec![48u8, 97u8];
+    let short_accepted = facts::valid_digest(&short);
+    assert(!short_accepted);
+    let valid = vec![102u8; 64];
+    assert forall|i: int| 0 <= i < 64 implies facts::hex_digit(#[trigger] valid@[i]) by {};
+    let valid_accepted = facts::valid_digest(&valid);
+    assert(valid_accepted);
+    let fresh = json_input::require_unique(false, || -> u8 { 2u8 });
+    assert(fresh.is_ok());
+    let duplicate = json_input::require_unique(true, || -> (code: u8) ensures code == 2, { 2u8 });
+    assert(duplicate == Err::<(), u8>(2u8));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use flate2::{Compression, write::GzEncoder};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::{fs, io::Write, path::Path, process::Command};
 
+#[cfg(not(verus_keep_ghost))]
 fn store(folder: &Path, name: &str, key: &str, facts: Value) {
     let path = folder
         .join("lean-inspector/report-facts")
@@ -16,6 +47,7 @@ fn store(folder: &Path, name: &str, key: &str, facts: Value) {
     encoder.finish().unwrap();
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn protected_facts_bind_to_the_source_graph_and_original_digest() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,7 +1,5 @@
 #![allow(unexpected_cfgs)]
-#[cfg(not(verus_keep_ghost))]
 mod facts;
-#[cfg(not(verus_keep_ghost))]
 mod json_input;
 mod policy;
 

@@ -1,4 +1,5 @@
 """Byte and failure regressions for the statement-v1 stream contract."""
+import hashlib
 import importlib
 import io
 import json
@@ -18,6 +19,7 @@ import materials
 import publication
 import scoped
 import native
+import protected
 
 
 def manifest_fixture(root):
@@ -33,6 +35,28 @@ def manifest_fixture(root):
 
 def evidence_fixture():
     return dict(schema_version=1, inventory=[], registered=[], records=[])
+
+
+class ProtectedRowTests(unittest.TestCase):
+    def test_trusted_row_digests_and_module_archive_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            manifest = build / 'selection.json'
+            raw = b'{"modules":[{"module":"A"}]}'
+            digest = hashlib.sha256(raw).hexdigest()
+            with patch.dict(os.environ, STRATALINT_REPORT_FACT_SELECTION=str(manifest)):
+                manifest.write_text(json.dumps(dict(schema='lean-report-fact-selection-v1', rows={'A': digest})))
+                self.assertEqual(protected.trusted_rows(), {'A': digest})
+                manifest.write_text(json.dumps(dict(schema='lean-report-fact-selection-v1', rows={'A': 'wrong'})))
+                with self.assertRaisesRegex(ValueError, 'invalid protected module report digests'):
+                    protected.trusted_rows()
+            for dirname, payload in [('modules', b'different'), ('report-candidates', raw)]:
+                folder = build / dirname
+                folder.mkdir()
+                with zipfile.ZipFile(folder / 'A.zip', 'w') as archive:
+                    archive.writestr(publication.RAW, payload)
+            self.assertEqual(protected.module_archive(build, 'A', digest), build / 'report-candidates/A.zip')
+            self.assertIsNone(protected.module_archive(build, 'A', '0' * 64))
 
 
 class EvidenceFormatTests(unittest.TestCase):

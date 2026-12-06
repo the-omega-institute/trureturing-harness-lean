@@ -1,17 +1,59 @@
 //! Select protected report rows using the current source scope and the restore manifest.
+#[cfg(not(verus_keep_ghost))]
+use verus_builtin_macros::verus;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+verus! {
+pub open spec fn hex_digit(byte: u8) -> bool {
+    (48u8 <= byte <= 57u8) || (97u8 <= byte <= 102u8)
+}
+
+/// Stored keys are SHA-256 digests encoded as exactly 64 lowercase hexadecimal bytes.
+pub fn valid_digest(digest: &[u8]) -> (valid: bool)
+    ensures valid == (digest.len() == 64 && forall|i: int| 0 <= i < digest.len()
+        ==> hex_digit(#[trigger] digest@[i])),
+{
+    if digest.len() != 64 { return false; }
+    let mut index = 0;
+    while index < digest.len()
+        invariant index <= digest.len(),
+            forall|i: int| 0 <= i < index ==> hex_digit(#[trigger] digest@[i]),
+        decreases digest.len() - index,
+    {
+        let byte = digest[index];
+        if !(48u8 <= byte && byte <= 57u8 || 97u8 <= byte && byte <= 102u8) { return false; }
+        index += 1;
+    }
+    true
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use crate::policy;
+#[cfg(not(verus_keep_ghost))]
 use flate2::read::MultiGzDecoder;
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Map, Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(verus_keep_ghost))]
 use std::error::Error;
+#[cfg(not(verus_keep_ghost))]
 use std::fs::File;
+#[cfg(not(verus_keep_ghost))]
 use std::io::{BufReader, ErrorKind};
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 
+#[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+#[cfg(not(verus_keep_ghost))]
 type Rows = BTreeMap<String, Value>;
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Scope {
     roots: Vec<String>,
@@ -19,18 +61,21 @@ struct Scope {
     modules: Vec<Member>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Dependency {
     module: String,
     imports: Vec<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 struct Member {
     module: String,
     source_path: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Utility {
@@ -38,10 +83,12 @@ struct Utility {
     input_modules: Vec<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn file(path: &Path) -> Result<Value> {
     Ok(crate::json_input::read(BufReader::new(File::open(path)?))?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn valid_module(name: &str) -> bool {
     name.split('.').all(|part| {
         let mut chars = part.bytes();
@@ -52,13 +99,7 @@ fn valid_module(name: &str) -> bool {
     })
 }
 
-fn valid_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
+#[cfg(not(verus_keep_ghost))]
 fn addresses(value: &Value, error: &'static str) -> Result<BTreeMap<String, String>> {
     value
         .as_object()
@@ -66,7 +107,7 @@ fn addresses(value: &Value, error: &'static str) -> Result<BTreeMap<String, Stri
         .iter()
         .map(|(name, raw)| {
             let digest = raw.as_str().ok_or(error)?;
-            if !valid_module(name) || !valid_digest(digest) {
+            if !valid_module(name) || !valid_digest(digest.as_bytes()) {
                 return Err(error.into());
             }
             Ok((name.clone(), digest.to_owned()))
@@ -74,6 +115,7 @@ fn addresses(value: &Value, error: &'static str) -> Result<BTreeMap<String, Stri
         .collect()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn load(build: &Path, name: &str, key: &str) -> Result<Option<Rows>> {
     let path = build
         .join("lean-inspector/report-facts")
@@ -101,6 +143,7 @@ fn load(build: &Path, name: &str, key: &str) -> Result<Option<Rows>> {
     Ok(Some(rows))
 }
 
+#[cfg(not(verus_keep_ghost))]
 const FIELDS: [&str; 7] = [
     "name",
     "name_key",
@@ -111,6 +154,7 @@ const FIELDS: [&str; 7] = [
     "type_sha256",
 ];
 
+#[cfg(not(verus_keep_ghost))]
 fn expand(fact: Value) -> Result<Value> {
     let mut row = fact["header"]
         .as_object()
@@ -145,6 +189,7 @@ fn expand(fact: Value) -> Result<Value> {
     Ok(json!({"row":row,"origin":fact.get("origin").ok_or("missing fact origin")?}))
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub fn select(manifest: &Path, scope: &Path, utilities: &Path, build: &Path) -> Result<Value> {
     let selection = file(manifest)?;
     if selection["schema"] != "lean-report-fact-selection-v1" || !selection["keys"].is_object() {

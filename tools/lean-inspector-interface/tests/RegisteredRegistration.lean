@@ -8,6 +8,6 @@ example {P : Prop} {target : P} {Readout From : Type} {Residual : Sort u}
     Obligation registration.realization.Sensitivity := registration.sensitivity
 
 example {P : Prop} {target : P} {Readout From : Type} {Residual : Sort u}
-    (registration : Registration target Readout From Residual) : True := by
-  fail_if_success have h : registration.realization.Sensitivity := registration.sensitivity
+    (_registration : Registration target Readout From Residual) : True := by
+  fail_if_success have h : _registration.realization.Sensitivity := _registration.sensitivity
   trivial

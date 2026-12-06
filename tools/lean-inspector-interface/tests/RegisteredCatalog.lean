@@ -5,6 +5,6 @@ open LeanInformationAudit.Contract
 
 example (expected : ExpectedOccurrence) : expected.statement := expected.proof
 
-example (expected : ExpectedOccurrence) : True := by
-  fail_if_success have h : False := expected.proof
+example (_expected : ExpectedOccurrence) : True := by
+  fail_if_success have h : False := _expected.proof
   trivial

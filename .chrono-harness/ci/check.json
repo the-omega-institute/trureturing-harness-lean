@@ -103,6 +103,7 @@
       }
     },
     "shared_operations": {},
-    "adoption_base": "a9f52b6c96a8044167b149460f2d07a98605e031"
+    "adoption_base": "a9f52b6c96a8044167b149460f2d07a98605e031",
+    "global_execution_evidence": "retained-results/v1"
   }
 }

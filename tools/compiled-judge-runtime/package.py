@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Package the original compiled-judge inputs and managed cache reader."""
+
+import argparse
+import gzip
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+
+
+SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
+REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
+RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
+RUNTIME = "trureturing-compiled-judge-runtime"
+MANAGED_COUNT = 39
+SOURCE_COUNT = 181
+MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
+MANAGED_INPUTS = (
+    ".editorconfig",
+    "Directory.Build.props",
+    "Directory.Packages.props",
+    "global.json",
+    "tools/Architecture/BannedSymbols.txt",
+    "tools/Architecture/BannedSymbols.Determinism.txt",
+    "tools/Architecture/BannedSymbols.Guid.txt",
+    "tools/StrataLint.Engine",
+    "tools/StrataLint.Engineering",
+    "tools/StrataLint.Lean",
+    "tools/StrataLint.Runtime",
+    "tools/Trureturing.Truth",
+)
+
+
+def extract(source, destination, paths):
+    git = ["git", "-C", source]
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        env.pop(variable, None)
+    tree = subprocess.check_output(
+        [*git, "--literal-pathspecs", "ls-tree", "-rz", "--full-tree", REVISION, "--", *paths],
+        env=env,
+    )
+    entries = []
+    for record in tree.split(b"\0")[:-1]:
+        info, name = record.split(b"\t", 1)
+        mode, kind, oid = info.split()
+        path = Path(os.fsdecode(name))
+        if (kind != b"blob" or mode not in {b"100644", b"100755"} or path.is_absolute()
+                or ".." in path.parts or ".git" in path.parts
+                or not any(path == Path(selected) or Path(selected) in path.parents for selected in paths)):
+            raise ValueError(f"invalid source entry at {REVISION}: {path}")
+        entries.append((path, mode, oid))
+    if len({path for path, _, _ in entries}) != len(entries):
+        raise ValueError(f"duplicate source entry at {REVISION}")
+    blobs = subprocess.check_output(
+        [*git, "cat-file", "--batch"], env=env,
+        input=b"".join(oid + b"\n" for _, _, oid in entries),
+    )
+    offset = 0
+    for path, mode, oid in entries:
+        end = blobs.index(b"\n", offset)
+        header = blobs[offset:end].split()
+        if len(header) != 3 or header[:2] != [oid, b"blob"]:
+            raise ValueError(f"missing Git blob for {path} at {REVISION}")
+        offset = end + 1
+        end = offset + int(header[2])
+        if blobs[end:end + 1] != b"\n":
+            raise ValueError(f"truncated Git blob for {path} at {REVISION}")
+        target = destination / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as stream:
+            stream.write(blobs[offset:end])
+        target.chmod(int(mode, 8) & 0o777)
+        offset = end + 1
+    if offset != len(blobs):
+        raise ValueError("unexpected data after the last Git blob")
+    for path in paths:
+        if not (destination / path).exists():
+            raise ValueError(f"missing source input at {REVISION}: {path}")
+
+
+def publish(root, payload):
+    global_json = root / "global.json"
+    config = json.loads(global_json.read_text())
+    version = config["sdk"]["version"]
+    config["sdk"]["rollForward"] = "disable"
+    global_json.write_text(json.dumps(config) + "\n")
+    sdk = subprocess.check_output(["dotnet", "--version"], cwd=root, text=True).strip()
+    if sdk != version:
+        raise ValueError(f"expected .NET SDK {version}, selected {sdk}")
+    subprocess.run(
+        [
+            "dotnet", "publish", MANAGED_PROJECT, "--configuration", "Release",
+            "--self-contained", "false", "-p:UseAppHost=false", "-p:RestoreLockedMode=true",
+            "-p:ContinuousIntegrationBuild=true",
+            f"-p:PathMap={root}=/trureturing-tools", "--output", payload / "managed",
+        ],
+        cwd=root,
+        env=dict(os.environ, MSBUILDDISABLENODEREUSE="1"),
+        check=True,
+    )
+    for debug_info in (payload / "managed").rglob("*.pdb"):
+        debug_info.unlink()
+    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
+        if not (payload / "managed" / name).is_file():
+            raise ValueError(f"dotnet publish is missing {name}")
+    files = [path for path in (payload / "managed").rglob("*") if path.is_file()]
+    if len(files) != MANAGED_COUNT:
+        raise ValueError(f"expected {MANAGED_COUNT} published managed files, found {len(files)}")
+    return version
+
+
+def package(payload, output):
+    with output.open("wb") as stream, gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=0) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w") as archive:
+            for path in sorted(payload.rglob("*")):
+                if stat.S_ISDIR(path.lstat().st_mode):
+                    continue
+                entry = archive.gettarinfo(path, path.relative_to(payload).as_posix())
+                if not entry.isfile():
+                    raise ValueError(f"expected a regular package file: {path}")
+                entry.uid = entry.gid = entry.mtime = 0
+                entry.uname = entry.gname = ""
+                entry.mode = 0o755 if entry.mode & 0o111 else 0o644
+                with path.open("rb") as contents:
+                    archive.addfile(entry, contents)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tools_git", type=Path, help="local Git repository containing the pinned tools commit")
+    parser.add_argument("runtime_binary", type=Path, help="built native runtime executable for this platform")
+    parser.add_argument("output", type=Path, help="new .tar.gz path with an existing parent directory")
+    args = parser.parse_args()
+    output = args.output.absolute()
+    try:
+        runtime_files = RUNTIME_FILES.read_text().splitlines()
+        if (len(runtime_files) != SOURCE_COUNT or len(set(runtime_files)) != SOURCE_COUNT
+                or not all(name == "LICENSE" or name.startswith("tools/") for name in runtime_files)
+                or "LICENSE" not in runtime_files):
+            raise ValueError("invalid runtime source manifest")
+        executable = args.runtime_binary.resolve(strict=True)
+        if not executable.is_file() or not executable.stat().st_mode & 0o111:
+            raise ValueError(f"expected a native executable at {executable}")
+        if os.path.lexists(output):
+            raise FileExistsError(f"output already exists: {output}")
+        with tempfile.TemporaryDirectory(prefix=".compiled-judge-", dir=output.parent) as temporary:
+            stage = Path(temporary).resolve()
+            payload = stage / "payload"
+            managed_source = stage / "source"
+            extract(args.tools_git.resolve(), payload, runtime_files)
+            extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
+            sdk = publish(managed_source, payload)
+            provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
+            shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
+            shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
+            (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+            archive = stage / "runtime.tar.gz"
+            package(payload, archive)
+            os.link(archive, output)
+    except subprocess.CalledProcessError as error:
+        parser.exit(1, f"compiled judge runtime: {error.cmd[0]} exited {error.returncode}\n")
+    except (OSError, ValueError, tarfile.TarError) as error:
+        parser.exit(1, f"compiled judge runtime: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

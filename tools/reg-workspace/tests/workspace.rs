@@ -673,3 +673,77 @@ fn no_omega_or_sparse_prepare_preserves_host_imports() {
     fixture.succeeds("prepare", &json!({}));
     assert_eq!(fs::read(&stale).unwrap(), b"keep");
 }
+
+#[test]
+fn restores_only_published_materialized_members_and_preserves_the_previous_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("host");
+    let runtime = temp.path().join("selected-runtime");
+    for workspace in WORKSPACES {
+        let config = if workspace == "lean-inspector" {
+            "lakefile.lean"
+        } else {
+            "lakefile.toml"
+        };
+        for name in ["lake-manifest.json", config] {
+            for root in [&host, &runtime] {
+                write(
+                    &root.join("tools").join(workspace).join(name),
+                    format!("{workspace}/{name}"),
+                );
+            }
+        }
+    }
+    let apply = |mode: &str| {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-reg-workspace"))
+            .arg(mode)
+            .arg(&host)
+            .arg(&runtime)
+            .output()
+            .unwrap()
+    };
+    assert!(apply("check-materialized").status.success());
+    let tools = host.join("tools");
+    let broken = tools.join("lean-inspector-reg/lake-manifest.json");
+    let missing = tools.join("lean-inspector-interface/lake-manifest.json");
+    write(&broken, "contributor bytes");
+    fs::remove_file(&missing).unwrap();
+    write(&tools.join("retained-file"), "unrelated contributor file");
+    assert!(apply("admit-materialized").status.success());
+    assert!(!apply("check-materialized").status.success());
+    assert!(!host.join("build").exists());
+    assert!(apply("restore-materialized").status.success());
+    assert!(apply("check-materialized").status.success());
+    assert_eq!(
+        fs::read(&broken).unwrap(),
+        b"lean-inspector-reg/lake-manifest.json"
+    );
+    assert_eq!(
+        fs::read(&missing).unwrap(),
+        b"lean-inspector-interface/lake-manifest.json"
+    );
+    let recovery = host.join("build/retained-inspectors");
+    let saved = fs::read_dir(&recovery)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|entry| entry.is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        fs::read(saved[0].join("tools/lean-inspector-reg/lake-manifest.json")).unwrap(),
+        b"contributor bytes"
+    );
+    assert_eq!(
+        fs::read(saved[0].join("tools/retained-file")).unwrap(),
+        b"unrelated contributor file"
+    );
+    assert_eq!(
+        fs::read(tools.join("retained-file")).unwrap(),
+        b"unrelated contributor file"
+    );
+    assert!(!saved[0]
+        .join("tools/lean-inspector-interface/lake-manifest.json")
+        .exists());
+    assert!(apply("restore-materialized").status.success());
+    assert_eq!(fs::read_dir(&recovery).unwrap().count(), 2);
+}

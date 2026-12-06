@@ -112,3 +112,25 @@ pub fn workspace_pins<P>(
         Workspace::Bundled => (omega, None),
     }
 }
+
+pub enum MaterializedAction {
+    Keep,
+    RestoreMissing,
+    PreserveAndRepair,
+}
+
+/// Compare the observed regular source file with the selected independent runtime bytes.
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action is Keep) == (present && same),
+    (action is RestoreMissing) == !present,
+    (action is PreserveAndRepair) == (present && !same),
+))]
+pub fn materialized_action(present: bool, same: bool) -> MaterializedAction {
+    if !present {
+        MaterializedAction::RestoreMissing
+    } else if same {
+        MaterializedAction::Keep
+    } else {
+        MaterializedAction::PreserveAndRepair
+    }
+}

@@ -346,6 +346,27 @@ pub fn run() -> ExitCode {
         println!("trureturing-reg-workspace {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if let [mode, root, distribution] = args.as_slice() {
+        if mode == "check-materialized"
+            || mode == "restore-materialized"
+            || mode == "admit-materialized"
+        {
+            return match crate::materialized::restore(
+                Path::new(root),
+                Path::new(distribution),
+                mode.to_str().unwrap(),
+            ) {
+                Ok(()) => {
+                    println!("{{}}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Reg workspace: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     let (mode, root, tools) = match args.as_slice() {
         [mode, root] if mode == "prepare" => (Mode::Prepare, root, None),
         [mode, root, tools] if mode == "prepare" => (Mode::Prepare, root, Some(tools.into())),

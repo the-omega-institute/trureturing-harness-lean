@@ -46,6 +46,6 @@ and writes `paired-paths`. The real Git index is preserved. The historical arm
 restores the original overlay files and supplemental paths before running its
 published tools.
 
-After the untouched historical report and request finish, `pair-reference-inputs CANDIDATE SHA HISTORICAL HEAD AREA` installs the report configuration additions authenticated by the candidate comparison. It records both original registrations, their published tools locks and the added profiles in `AREA/reference-input-pair.json`. The historical producer keeps its own executable and producer registrations.
+After the untouched historical report and request finish, `pair-reference-inputs CANDIDATE SHA HISTORICAL HEAD AREA` installs the report configuration additions authenticated by the candidate comparison. It records both original registrations, their published tools locks and the added profiles in `AREA/reference-input-pair.json`. The receipt includes the historical publisher’s selected source digests and both canonical Lean report registration projections. The verifier reconstructs each historical issuer from those bytes and checks the executable and source digests in every module origin.
 
 Run its report generation again in a separate directory, then invoke `verify-reference-inputs CANDIDATE_AREA HISTORICAL_AREA PAIRED_AREA`. It validates all five members of the three actual reports, the original and effective source-input maps, each issuer, and the common report and input attestation. The result is `PAIRED_AREA/reference-input-verdict.json`.

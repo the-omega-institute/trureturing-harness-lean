@@ -1574,6 +1574,16 @@
             "LeanInformationAudit.TemplateWire",
             "LeanInformationAudit.TemplateEnrollment"
           ]
+        },
+        "check_input_discovery": {
+          "operation": "verify.inspector-input-discovery",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector/LeanInformationAudit/Contract/InputDiscovery.lean",
+            "tools/lean-inspector/tests/RegisteredInputDiscovery.lean"
+          ]
         }
       }
     }

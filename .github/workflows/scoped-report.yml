@@ -157,6 +157,9 @@ jobs:
           (
             cd "$GITHUB_WORKSPACE"
             export LEAN_PATH="$lean_path"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/LeanInformationAudit/Contract/InputDiscovery.lean \
+              tools/lean-inspector/tests/RegisteredInputDiscovery.lean > "$archive/input-discovery-receipt.json"
             mkdir -p "$archive/imports"
             jq -r '.scripts[] | select(.id == "scoped-report-policy") | .actions[] |
               select(.tool == "chrono-harness" and .argv[1] == "lean-import") |

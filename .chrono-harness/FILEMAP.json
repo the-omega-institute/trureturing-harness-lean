@@ -3085,6 +3085,118 @@
           {
             "path": "tools/lean-inspector-interface/tests/RegisteredCatalog.lean",
             "operation": "verify.inspector-registered-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Complete/RootCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-complete-root-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Complete/SealedCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-complete-sealed-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/DuplicateCatalog/RootCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-duplicate-catalog-root-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/DuplicateSeal/SealedCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-duplicate-seal-sealed-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/IndependentExpected/SealedCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-independent-expected-sealed-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Membership/RootCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-membership-root-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/MissingCatalog/SealedCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-missing-catalog-sealed-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/MissingSeal/SealedCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-missing-seal-sealed-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Ordinary/Entry.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-ordinary-entry"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Spelling/RootCatalogs.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-spelling-root-catalogs"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Spelling/Rootcatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-spelling-rootcatalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/UnexpectedCatalog/Entry.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-unexpected-catalog-entry"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/UnexpectedSeal/RootCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-unexpected-seal-root-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/Complete.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-complete"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/DuplicateCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-duplicate-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/DuplicateSeal.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-duplicate-seal"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/Empty.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-empty"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/HiddenCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/HiddenExpected.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-expected"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/HiddenSeal.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-seal"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/IndependentExpected.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-independent-expected"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/MissingCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-missing-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/MissingSeal.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-missing-seal"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/UnexpectedCatalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-unexpected-catalog"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/UnexpectedSeal.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-unexpected-seal"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/WrongCatalogOwner.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-wrong-catalog-owner"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/WrongSealOwner.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-wrong-seal-owner"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractTypeCarrierFixture.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-type-carrier-fixture"
           }
         ]
       }
@@ -4850,6 +4962,594 @@
           }
         ]
       }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Complete/RootCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-complete-root-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Complete/SealedCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-complete-sealed-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/DuplicateCatalog/RootCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-duplicate-catalog-root-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/DuplicateSeal/SealedCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-duplicate-seal-sealed-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/IndependentExpected/SealedCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-independent-expected-sealed-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Membership/RootCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-membership-root-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/MissingCatalog/SealedCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-missing-catalog-sealed-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/MissingSeal/SealedCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-missing-seal-sealed-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Ordinary/Entry.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-ordinary-entry"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Spelling/RootCatalogs.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-spelling-root-catalogs"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Spelling/Rootcatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-spelling-rootcatalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/UnexpectedCatalog/Entry.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-unexpected-catalog-entry"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/UnexpectedSeal/RootCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-unexpected-seal-root-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/Complete.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-complete"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/DuplicateCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-duplicate-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/DuplicateSeal.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-duplicate-seal"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/Empty.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-empty"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/HiddenCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/HiddenExpected.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-expected"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/HiddenSeal.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-seal"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/IndependentExpected.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-independent-expected"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/MissingCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-missing-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/MissingSeal.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-missing-seal"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/UnexpectedCatalog.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-unexpected-catalog"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/UnexpectedSeal.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-unexpected-seal"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/WrongCatalogOwner.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-wrong-catalog-owner"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRootFixtures/WrongSealOwner.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-root-fixtures-wrong-seal-owner"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractTypeCarrierFixture.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "operation": "verify.inspector-catalog-consumer-contract-type-carrier-fixture"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -5033,7 +5733,35 @@
         "verify.inspector-wire-compiled-quantum-wire",
         "verify.inspector-wire-compiled-source-wire",
         "verify.inspector-wire-compiled-torus-wire",
-        "verify.inspector-wire-cyclic-source-inventory"
+        "verify.inspector-wire-cyclic-source-inventory",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-complete-root-catalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-complete-sealed-catalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-duplicate-catalog-root-catalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-duplicate-seal-sealed-catalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-independent-expected-sealed-catalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-membership-root-catalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-missing-catalog-sealed-catalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-missing-seal-sealed-catalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-ordinary-entry",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-spelling-root-catalogs",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-spelling-rootcatalog",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-unexpected-catalog-entry",
+        "verify.inspector-catalog-consumer-contract-path-fixtures-reg-catalogs-unexpected-seal-root-catalog",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-complete",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-duplicate-catalog",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-duplicate-seal",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-empty",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-catalog",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-expected",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-hidden-seal",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-independent-expected",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-missing-catalog",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-missing-seal",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-unexpected-catalog",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-unexpected-seal",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-wrong-catalog-owner",
+        "verify.inspector-catalog-consumer-contract-root-fixtures-wrong-seal-owner",
+        "verify.inspector-catalog-consumer-contract-type-carrier-fixture"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300,

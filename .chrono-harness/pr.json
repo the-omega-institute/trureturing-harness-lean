@@ -1,0 +1,13 @@
+{
+  "api_timeout_seconds": 60,
+  "base": "dev",
+  "gh": "gh",
+  "output_limit_bytes": 1048576,
+  "repository": "the-omega-institute/trureturing-harness-lean",
+  "required_checks": [
+    "check"
+  ],
+  "schema": "chrono-pr-config/v3",
+  "watch_interval_seconds": 60,
+  "watch_timeout_seconds": 3600
+}

@@ -1,10 +1,35 @@
+#![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+#[path = "../src/main.rs"]
+mod assembler;
+
+#[cfg(verus_keep_ghost)]
+use vstd::{prelude::*, vpanic as panic};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn finishing_the_report_requires_the_exact_requested_rows() {
+    let row = vec![vec![1u8]];
+    let no_rows = Vec::<Vec<u8>>::new();
+    let never = || -> u8 requires false, { panic!() };
+    let missing = assembler::finish_scope(&row, &no_rows, never);
+    assert(missing.is_none());
+    let publish = || -> (out: u8) ensures out == 17, { 17u8 };
+    let complete = assembler::finish_scope(&row, &row, publish);
+    assert(complete == Some(17u8));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use serde_json::json;
+#[cfg(not(verus_keep_ghost))]
 use std::{
     fs,
     io::Write,
     process::{Command, Stdio},
 };
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn only_the_requested_rows_can_replace_the_report() {
     let work = tempfile::tempdir().unwrap();

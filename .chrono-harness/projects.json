@@ -1052,6 +1052,16 @@
             "tools/lean-inspector/Inspector.lean",
             "tools/lean-inspector/tests/RegisteredInspector.lean"
           ]
+        },
+        "check_dependency_reader": {
+          "operation": "verify.inspector-dependency-readout",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector/LeanInformationAudit/DependencyReadout.lean",
+            "tools/lean-inspector/tests/RegisteredDependencyReadout.lean"
+          ]
         }
       }
     }

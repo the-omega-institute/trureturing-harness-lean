@@ -157,6 +157,9 @@ jobs:
             "$harness" native-source-v1 lean-check \
               tools/lean-inspector/Inspector.lean \
               tools/lean-inspector/tests/RegisteredInspector.lean > "$archive/producer-receipt.json"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/LeanInformationAudit/DependencyReadout.lean \
+              tools/lean-inspector/tests/RegisteredDependencyReadout.lean > "$archive/dependency-reader-receipt.json"
           )
           printf '%s\n' '{"modules":["LeanInformationAuditInterface.Contract.Core","MissingRegisteredInspectorModule"]}' > "$archive/readout-request.json"
           lake env lean --run DependencyReadoutMain.lean "$archive/readout-request.json" "$archive/readout-result.json"

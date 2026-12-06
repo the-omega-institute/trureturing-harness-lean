@@ -3239,6 +3239,48 @@
           }
         ]
       }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAudit/DependencyReadout.lean",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredDependencyReadout.lean",
+            "operation": "verify.inspector-dependency-readout"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/RegisteredDependencyReadout.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAudit/DependencyReadout.lean",
+            "operation": "verify.inspector-dependency-readout"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -3355,7 +3397,8 @@
         "verify.inspector-execution-selection",
         "verify.inspector-prepare-targets",
         "verify.inspector-compiled-dependencies",
-        "verify.inspector-producer-report"
+        "verify.inspector-producer-report",
+        "verify.inspector-dependency-readout"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300,

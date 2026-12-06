@@ -267,6 +267,130 @@ pub(super) fn pair(
     write_json(&dir.join(PAIR), &receipt)
 }
 
+/// Give the historical protected-delta reader the same report configuration on
+/// both sides of its original change. Keep the real historical HEAD and index.
+pub(super) fn bind_base(historical: &str, head: &str, candidate: &str, paired: &str) -> Result<()> {
+    use crate::comparison::{matched_delta, oid};
+
+    let candidate = Path::new(candidate);
+    let paired = Path::new(paired);
+    let proof = read(&candidate.join(PAIR))?;
+    let comparison = read(&candidate.join("comparison.json"))?;
+    let plan_path = paired.join("plan.json");
+    let mut plan = read(&plan_path)?;
+    let base = oid(git(historical, &["rev-parse", "--verify", "HEAD^1"], None)?)?;
+    if oid(git(historical, &["rev-parse", "--verify", "HEAD"], None)?)? != head
+        || proof["historical"] != head
+        || comparison["historical_head"] != head
+        || comparison["historical_base"] != base
+        || proof["candidate"] != comparison["candidate_sha"]
+        || hash(&regular(&paired.join("changed"))?) != comparison["manifest_sha256"]["changed"]
+    {
+        return Err("historical plan or reference inputs belong to a different comparison".into());
+    }
+    let mut entries = Vec::new();
+    let profiles = proof["profiles"]
+        .as_object()
+        .ok_or("missing paired profiles")?;
+    let mut paths = Vec::new();
+    for (path, identity) in profiles {
+        let name = pattern(path)?;
+        let blob = identity["blob"]
+            .as_str()
+            .ok_or("missing profile Git identity")?;
+        if !name.starts_with(".config/mise/conf.d/")
+            || !name.ends_with(".toml")
+            || name.contains('*')
+            || identity["sha256"] != comparison["candidate_files_sha256"][name]
+        {
+            return Err("reference profile is outside the selected candidate inputs".into());
+        }
+        paths.push((name, &identity["sha256"], Some(blob)));
+    }
+    paths.push((MANIFEST, &proof["paired_registration"], None));
+    let temporary = tempfile::tempdir()?;
+    let index = temporary.path().join("index");
+    let indexed =
+        |args: &[&str], data: Option<&[u8]>| git_with_index(historical, args, data, Some(&index));
+    for (name, expected, selected) in paths {
+        let raw = regular(&Path::new(historical).join(name))?;
+        let object = oid(git(historical, &["hash-object", "--stdin"], Some(&raw))?)?;
+        let mode = match selected {
+            None => "100644",
+            Some(blob) if blob == format!("100644 blob {object}") => "100644",
+            Some(blob) if blob == format!("100755 blob {object}") => "100755",
+            _ => return Err(format!("paired profile Git identity differs: {name}").into()),
+        };
+        let staged = git(historical, &["ls-files", "--stage", "-z", "--", name], None)?;
+        if hash(&raw) != *expected || staged != format!("{mode} {object} 0\t{name}\0").as_bytes() {
+            return Err(format!("paired historical file or index changed: {name}").into());
+        }
+        entries.extend(staged);
+    }
+    // Start each temporary tree from the corresponding original revision. Additional
+    // staged or working changes cannot disappear into the derived comparison.
+    let overlay = |revision: &str| -> Result<String> {
+        indexed(&["read-tree", revision], None)?;
+        indexed(&["update-index", "-z", "--index-info"], Some(&entries))?;
+        oid(indexed(&["write-tree"], None)?)
+    };
+    let paired_base = overlay(&base)?;
+    let paired_head = overlay(head)?;
+    let delta = matched_delta(historical, &base, head, &paired_base, &paired_head)?;
+    if oid(git(historical, &["write-tree"], None)?)? != paired_head
+        || hash(&delta) != comparison["raw_delta_sha256"]
+    {
+        return Err(
+            "paired historical index differs from its registered inputs or original change".into(),
+        );
+    }
+    git(historical, &["diff", "--quiet", &paired_head, "--"], None)?;
+    if !git(
+        historical,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        None,
+    )?
+    .is_empty()
+    {
+        return Err("untracked paths in paired historical checkout".into());
+    }
+    // Repeated binding accepts only the exact same tree and original parent.
+    if plan["base"] != base {
+        let old = plan["base"]
+            .as_str()
+            .ok_or("missing historical plan base")?;
+        if old.len() != 40
+            || !old.bytes().all(|c| c.is_ascii_hexdigit())
+            || oid(git(
+                historical,
+                &["show", "-s", "--format=%T %P", old],
+                None,
+            )?)? != format!("{paired_base} {base}")
+        {
+            return Err("historical plan base differs from its original parent".into());
+        }
+        return Ok(());
+    }
+    let parent = oid(git(
+        historical,
+        &[
+            "-c",
+            "user.name=Benchmark",
+            "-c",
+            "user.email=benchmark@invalid",
+            "commit-tree",
+            &paired_base,
+            "-p",
+            &base,
+            "-m",
+            "Historical parent with paired report configuration",
+        ],
+        None,
+    )?)?;
+    plan["base"] = parent.into();
+    write_json(&plan_path, &plan)
+}
+
 // Match the historical producer's sorted UTF-8 JSON and default separators.
 struct InputFormat;
 impl serde_json::ser::Formatter for InputFormat {
@@ -425,6 +549,78 @@ pub(super) fn verify(candidate: &str, historical: &str, paired: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_protected_base_excludes_only_the_bound_configuration() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("historical");
+        let area = temp.path().join("reports");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&area).unwrap();
+        let cwd = repo.to_str().unwrap();
+        let area_path = area.to_str().unwrap();
+        let run = |args: &[&str]| git(cwd, args, None).unwrap();
+        let rev = |name: &str| crate::comparison::oid(run(&["rev-parse", name])).unwrap();
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Benchmark"]);
+        run(&["config", "user.email", "benchmark@invalid"]);
+        fs::write(repo.join("content"), "first").unwrap();
+        fs::write(repo.join(MANIFEST), "old").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "parent"]);
+        let base = rev("HEAD");
+        fs::write(repo.join("content"), "second").unwrap();
+        run(&["commit", "-qam", "change content"]);
+        let head = rev("HEAD");
+        let raw = run(&[
+            "diff-tree",
+            "--no-commit-id",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "-r",
+            "-z",
+            &base,
+            &head,
+        ]);
+        let profile = ".config/mise/conf.d/lean-inspector.toml";
+        fs::create_dir_all(repo.join(".config/mise/conf.d")).unwrap();
+        fs::write(repo.join(profile), "profile").unwrap();
+        fs::write(repo.join(MANIFEST), "new").unwrap();
+        run(&["add", "."]);
+        let changed = b"content\0";
+        fs::write(area.join("changed"), changed).unwrap();
+        write_json(
+            &area.join(PAIR),
+            &json!({"candidate":head,"historical":head,
+            "profiles":{(profile):{"sha256":hash(b"profile"),"blob":format!("100644 blob {}",rev(&format!(":{profile}")))}},"paired_registration":hash(b"new")}),
+        )
+        .unwrap();
+        write_json(&area.join("comparison.json"), &json!({"candidate_sha":head,"historical_head":head,"historical_base":base,
+            "candidate_files_sha256":{(profile):hash(b"profile")},"manifest_sha256":{"changed":hash(changed)},"raw_delta_sha256":hash(&raw)})).unwrap();
+        let plan = area.join("plan.json");
+        write_json(&plan, &json!({"base":base,"other":true})).unwrap();
+        let bind = || bind_base(cwd, &head, area_path, area_path);
+        bind().unwrap();
+        let bound = read(&plan).unwrap();
+        let parent = bound["base"].as_str().unwrap();
+        assert_eq!(
+            changed.as_slice(),
+            run(&["diff", "--name-only", "-z", parent])
+        );
+        assert_eq!(base, rev(&format!("{parent}^")));
+        assert_eq!(bound["other"], true);
+        bind().unwrap();
+        assert_eq!(read(&plan).unwrap(), bound);
+        fs::write(repo.join(profile), "different").unwrap();
+        assert!(bind().is_err());
+        fs::write(repo.join(profile), "profile").unwrap();
+        fs::write(repo.join("unrelated"), "extra").unwrap();
+        run(&["add", "unrelated"]);
+        assert!(bind().is_err());
+        assert_eq!(read(&plan).unwrap(), bound);
+    }
+
     #[test]
     fn additional_profile_requires_a_literal_required_registration() {
         let shared = json!({"pattern":"Reg/lakefile.toml","optional":false});

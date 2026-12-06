@@ -47,3 +47,11 @@ pub fn retired_lock(
 pub fn project_protected_admission(candidate_has_pin: bool, binding_registered: bool) -> bool {
     !candidate_has_pin && binding_registered
 }
+
+/// A paired Git comparison must retain a nonempty, byte-identical raw delta.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result == (original_length > 0 && identical)
+))]
+pub fn exact_content_delta(original_length: usize, identical: bool) -> bool {
+    original_length > 0 && identical
+}

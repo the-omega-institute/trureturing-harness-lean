@@ -412,12 +412,16 @@ pub(super) fn entry() {
         println!("       trureturing-benchmark-producer-inputs plan SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
         println!("       trureturing-benchmark-producer-inputs bind-comparison CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA AREA CHRONO_CI CONTROLLER_SHA MODE");
         println!("       trureturing-benchmark-producer-inputs pair-reference-inputs CANDIDATE SHA HISTORICAL HEAD AREA");
+        println!("       trureturing-benchmark-producer-inputs bind-reference-base HISTORICAL HEAD CANDIDATE_AREA PAIRED_AREA");
         println!("       trureturing-benchmark-producer-inputs verify-reference-inputs CANDIDATE_AREA HISTORICAL_AREA PAIRED_AREA");
         return;
     }
     let reference = match a.as_slice() {
         [op, candidate, revision, historical, head, area] if op == "pair-reference-inputs" => Some(
             crate::reference::pair(candidate, revision, historical, head, area),
+        ),
+        [op, historical, head, candidate, paired] if op == "bind-reference-base" => Some(
+            crate::reference::bind_base(historical, head, candidate, paired),
         ),
         [op, candidate, historical, paired] if op == "verify-reference-inputs" => {
             Some(crate::reference::verify(candidate, historical, paired))

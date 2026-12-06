@@ -1,9 +1,9 @@
 name: Scoped report
 on:
   pull_request:
-    branches: [dev]
+    branches: [dev, feature/123-scoped-report]
   push:
-    branches: [dev]
+    branches: [dev, feature/123-scoped-report]
 permissions:
   contents: read
 jobs:

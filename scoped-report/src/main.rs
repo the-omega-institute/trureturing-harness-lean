@@ -1,3 +1,5 @@
+mod facts;
+mod json_input;
 mod policy;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +20,7 @@ fn encode(row: &Identity) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(row)
 }
 
-fn assemble(request: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
+fn assemble(request: &Path, destination: &Path, schema: &str) -> Result<(), Box<dyn Error>> {
     let request: Vec<Identity> = serde_json::from_reader(BufReader::new(File::open(request)?))?;
     if request
         .windows(2)
@@ -48,7 +50,7 @@ fn assemble(request: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
         if !policy::complete_scope(&expected, &observed) {
             return Err("incomplete or mismatched scoped report membership".into());
         }
-        writer.write_all(b"], \"schema\": \"stratalint-scoped-lean-report-v2\"}\n")?;
+        writeln!(writer, "], \"schema\": \"{schema}\"}}")?;
         writer.flush()?;
     }
     scratch.persist(destination)?;
@@ -58,7 +60,28 @@ fn assemble(request: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
-        [request, output] => assemble(Path::new(request), Path::new(output)),
+        [command, manifest, scope, utilities, build] if command == "protected-facts" => {
+            facts::select(
+                Path::new(manifest),
+                Path::new(scope),
+                Path::new(utilities),
+                Path::new(build),
+            )
+            .and_then(|plan| {
+                serde_json::to_writer(io::stdout().lock(), &plan)?;
+                Ok(())
+            })
+        }
+        [command, request, output] if command == "assemble-protected" => assemble(
+            Path::new(request),
+            Path::new(output),
+            "stratalint-scoped-lean-report-facts-v1",
+        ),
+        [request, output] => assemble(
+            Path::new(request),
+            Path::new(output),
+            "stratalint-scoped-lean-report-v2",
+        ),
         _ => Err("usage: trureturing-scoped-report REQUEST OUTPUT < canonical-rows.jsonl".into()),
     };
     if let Err(error) = result {

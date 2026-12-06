@@ -618,6 +618,14 @@ def aggregate_module(name, artifact, report_stream, material_spool, material_off
     return origin, declarations
 
 
+def scoped_identities(coordinates):
+    return [
+        dict(module=row['module'], source_path=row['source_path'],
+             source_sha256='sha256:' + coordinates['files'][row['source_path']], imports=row['imports'])
+        for row in coordinates['scope']['modules']
+    ]
+
+
 def aggregate(root, output, *artifacts, config, schema, write_sidecars):
     """Concatenate module artifacts that were validated when produced."""
     root, output = Path(root), Path(output)
@@ -625,11 +633,7 @@ def aggregate(root, output, *artifacts, config, schema, write_sidecars):
         raise ValueError('native aggregate membership mismatch')
     output.parent.mkdir(parents=True, exist_ok=True)
     coordinates = config['coordinates']
-    identities = [
-        dict(module=row['module'], source_path=row['source_path'],
-             source_sha256='sha256:' + coordinates['files'][row['source_path']], imports=row['imports'])
-        for row in coordinates['scope']['modules']
-    ]
+    identities = scoped_identities(coordinates)
     with tempfile.TemporaryDirectory(prefix='.aggregate.', dir=output.parent) as directory, \
             tempfile.TemporaryFile(dir=output.parent) as material_spool:
         directory = Path(directory)

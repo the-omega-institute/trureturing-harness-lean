@@ -2586,6 +2586,64 @@
         "role": "data",
         "roots": []
       }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAudit/Sha256.lean",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/sha256-known-answer.json",
+            "operation": "verify.inspector-lean"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/scoped.py",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_streaming.py",
+            "operation": "verify.inspector-python"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/sha256-known-answer.json",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     }
   ],
   "project_edges": [],
@@ -2682,7 +2740,9 @@
     "test:scoped-report-policy": {
       "operations": [
         "verify.scoped-report-policy",
-        "test.scoped-report-assembly"
+        "test.scoped-report-assembly",
+        "verify.inspector-lean",
+        "verify.inspector-python"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300

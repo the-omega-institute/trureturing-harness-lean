@@ -816,6 +816,26 @@
             "--test",
             "assembly"
           ]
+        },
+        "inspect_lean": {
+          "operation": "verify.inspector-lean",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector/LeanInformationAudit/Sha256.lean",
+            "tools/lean-inspector/tests/sha256-known-answer.json"
+          ]
+        },
+        "inspect_python": {
+          "operation": "verify.inspector-python",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/lean-inspector/scoped.py",
+            "tools/lean-inspector/tests/test_streaming.py"
+          ]
         }
       }
     }

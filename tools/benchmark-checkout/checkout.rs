@@ -20,7 +20,7 @@ pub use runtime::with_clean_tools;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use rustix::io::{fcntl_setfd, FdFlags};
+    use rustix::io as file_descriptor;
     use serde::{Deserialize, Serialize};
     use std::ffi::OsStr;
     use std::fs;
@@ -99,7 +99,7 @@ mod runtime {
                 None if !present(&active)? => {
                     return Err(io::Error::other(
                         "missing original benchmark checkout entry",
-                    ))
+                    ));
                 }
                 None => {}
             }
@@ -119,7 +119,8 @@ mod runtime {
     ) -> Result<T, E> {
         let lock = fs::File::open(root)?;
         lock.lock()?;
-        fcntl_setfd(&lock, FdFlags::empty()).map_err(io::Error::from)?;
+        file_descriptor::fcntl_setfd(&lock, file_descriptor::FdFlags::empty())
+            .map_err(io::Error::from)?;
         if git_path(root, "--show-toplevel")? != root
             || !fs::symlink_metadata(root.join("Meta"))?.is_dir()
         {

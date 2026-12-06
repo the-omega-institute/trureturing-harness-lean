@@ -56,6 +56,18 @@
 +    manifest = inventory.workspace_input(root, directory / 'lake-manifest.json')
      lock = json.loads(manifest.read_bytes()) if manifest.is_file() else {}
      packages = sorted(lock.pop('packages', []), key=lambda row: row['name'])
+@@ -319,3 +319,3 @@
+-def checkout_targets(root, *, kind='compiler', requested=None, restore_only=False, scope_roots=None):
++def checkout_targets(root, *, kind='compiler', requested=None, restore_only=False, scope_roots=None, report_modules=None, source_identities=None):
+     modules = inventory.workspace_modules(root)
+     roots = inventory.release_roots(modules) | omega_roots(root, modules)
+@@ -335,5 +335,5 @@
+         from lean_cache_release import report_selection
+         from lean_generation_facets import module_report_targets, utility_inputs
+-        reported = report_selection.Selection(root).modules()
++        reported = report_selection.Selection(root).modules() if report_modules is None else report_modules
+         if not reported.keys() <= scope:
+             raise ValueError('reported module is outside the compiler release')
 @@ -372,10 +372,9 @@
      for package in {modules[n].package for n in graph}:
          directory = directories[package]
@@ -76,6 +88,14 @@
 +        source = file_digest(inventory.workspace_input(root, module.source))
          settings = module_settings(configs[module.package], name)
          # Overlay construction and plugin targets have additional dependencies
+@@ -392,5 +391,6 @@
+         pin = module_dependency_key(settings, external[name], pins[module.package],
+                                     native=module.plugin_input or name in omega_inputs)
+-        inputs = [environment, module.package, pin, str(module.source), str(module.build),
++        identity = source_identities.get(module.source, module.source) if source_identities else module.source
++        inputs = [environment, module.package, pin, str(identity), str(module.build),
+                   digest(settings), source, [(d, targets[d]['key']) for d in dependencies]]
+         if module.plugin_input:
 --- a/tools/scripts/worktree/lean_generation_facets.py
 +++ b/tools/scripts/worktree/lean_generation_facets.py
 @@ -50,9 +50,7 @@

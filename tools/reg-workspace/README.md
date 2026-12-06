@@ -39,3 +39,8 @@ Unrelated contributor files remain at their active paths. The writing operation 
 materialization lock and coordinates with the historical install lock when that installer is present.
 Run `admit-materialized HOST_ROOT RUNTIME_ROOT` to examine a repairable layout without writing. The host supplies the runtime
 installation and verifies its selected version.
+
+Before selecting a materialized repair, run `check-materialized-pins HOST_ROOT RUNTIME_ROOT`.
+It requires each runtime workspace to inherit the ordinary root Git pin multiset and use the
+shared Lake package directory. The separately configured Omega dependency is supplied by
+the registered workspace overrides.

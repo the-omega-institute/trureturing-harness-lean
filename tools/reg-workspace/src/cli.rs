@@ -350,6 +350,7 @@ pub fn run() -> ExitCode {
         if mode == "check-materialized"
             || mode == "restore-materialized"
             || mode == "admit-materialized"
+            || mode == "check-materialized-pins"
         {
             return match crate::materialized::restore(
                 Path::new(root),

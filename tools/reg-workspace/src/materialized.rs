@@ -68,6 +68,20 @@ pub(super) fn restore(root: &Path, distribution: &Path, mode: &str) -> Result<()
     physical_dir(&active)?;
     let distribution = distribution.canonicalize()?.join("tools");
     physical_dir(&distribution)?;
+    if mode == "check-materialized-pins" {
+        let source = crate::reg_manifest::parse(&fs::read(root.join("lake-manifest.json"))?)?;
+        for relative in MEMBERS
+            .iter()
+            .filter(|name| name.ends_with("/lake-manifest.json"))
+        {
+            let path = distribution.join(relative);
+            physical_dir(path.parent().unwrap())?;
+            let bytes =
+                observed(&path)?.ok_or_else(|| format!("missing Inspector input {relative}"))?;
+            crate::reg_manifest::inspector_inputs(&source, &crate::reg_manifest::parse(&bytes)?)?;
+        }
+        return Ok(());
+    }
     let writer = mode == "restore-materialized";
     let mut locks = Vec::new();
     if writer {

@@ -49,5 +49,7 @@ required_check: check
 roadmap_actions_lock: false
 strict_host_adapters: {}
 tool_install_channels: preview
-tool_versions: {}
+tool_versions:
+    chrono-harness: v0.1.41-alpha.1
+    chrono-judge-ci: v0.1.24-alpha.1
 

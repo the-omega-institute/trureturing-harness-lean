@@ -47,3 +47,18 @@ pub fn retired_lock(
 pub fn project_protected_admission(candidate_has_pin: bool, binding_registered: bool) -> bool {
     !candidate_has_pin && binding_registered
 }
+
+/// Reviewed benchmarks require the candidate lock. Ordinary benchmarks also accept a retired tree.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_none() == (reviewed && !tracked),
+        result == Some(true) <==> tracked,
+        result == Some(false) <==> !reviewed && !tracked
+))]
+pub fn retain_candidate_lock(reviewed: bool, tracked: bool) -> Option<bool> {
+    if reviewed && !tracked {
+        None
+    } else {
+        Some(tracked)
+    }
+}

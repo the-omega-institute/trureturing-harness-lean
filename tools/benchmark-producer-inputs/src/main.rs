@@ -5,6 +5,7 @@ mod filemap;
 mod plan;
 mod policy;
 mod reference;
+mod retain;
 
 #[cfg(not(verus_keep_ghost))]
 fn main() {

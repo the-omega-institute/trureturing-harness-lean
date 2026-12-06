@@ -1,6 +1,8 @@
 #![cfg(not(verus_keep_ghost))]
 
-use crate::policy::{complete_scope, exact_oid, retire_after_prepare, workspace_pins, Workspace};
+use crate::policy::{
+    complete_scope, exact_oid, interface_override, retire_after_prepare, workspace_pins, Workspace,
+};
 use crate::reg_manifest::{
     encode, indexed, parse, registered_interface, Manifest, Package, Result, Source, INTERFACE,
 };
@@ -130,7 +132,10 @@ fn select(root: &Path, mode: Mode) -> Result<Option<Pins>> {
     }
     Ok(Some(Pins {
         omega: omega.map(inherited),
-        interface: interface.map(inherited),
+        interface: interface.and_then(|package| {
+            let is_git = matches!(package.source, Source::Git { .. });
+            interface_override(package, is_git).map(inherited)
+        }),
     }))
 }
 

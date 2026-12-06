@@ -32,6 +32,20 @@ jobs:
           cargo +1.95.0 fmt --manifest-path tools/reg-workspace/Cargo.toml --check
           cargo +1.95.0 test --release --locked --manifest-path tools/reg-workspace/Cargo.toml --target-dir .chrono-harness/state/reg-workspace/cargo --test workspace
           cp .chrono-harness/state/reg-workspace/cargo/release/trureturing-reg-workspace "$RUNNER_TEMP/trureturing-reg-workspace-$PLATFORM"
+      - if: matrix.platform != 'linux-aarch64'
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Verify the production workspace policy
+        if: matrix.platform != 'linux-aarch64'
+        run: |
+          mise trust
+          mise install http:verus
+          verifier=$(mise which verus)
+          "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 \
+            tools/reg-workspace/src/main.rs -o "$RUNNER_TEMP/reg-workspace-policy.rlib"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-reg-workspace-${{ matrix.platform }}

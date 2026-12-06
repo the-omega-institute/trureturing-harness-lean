@@ -19,7 +19,7 @@ pub(super) const BOUND: &[&str] = &[
     "Meta/FILEMAP.toml",
     "lean-report-inputs.json",
 ];
-const MANIFEST: &str = "lean-report-inputs.json";
+pub(super) const MANIFEST: &str = "lean-report-inputs.json";
 
 pub(super) fn git(repo: &str, args: &[&str], data: Option<&[u8]>) -> Result<Vec<u8>> {
     git_with_index(repo, args, data, None)
@@ -324,6 +324,20 @@ fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Res
     let current = tree(candidate, revision)?;
     let old = tree(historical, base)?;
     let selected = supplemental_paths(candidate, revision, &current, &old)?;
+    apply_selection(
+        candidate, revision, historical, base, &current, &old, selected,
+    )
+}
+
+pub(super) fn apply_selection(
+    candidate: &str,
+    revision: &str,
+    historical: &str,
+    base: &str,
+    current: &BTreeMap<String, String>,
+    old: &BTreeMap<String, String>,
+    selected: BTreeSet<String>,
+) -> Result<Vec<String>> {
     if selected.is_empty() {
         return Ok(Vec::new());
     }
@@ -397,6 +411,24 @@ pub(super) fn entry() {
         println!("usage: trureturing-benchmark-producer-inputs [paired-filemap] CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
         println!("       trureturing-benchmark-producer-inputs plan SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
         println!("       trureturing-benchmark-producer-inputs bind-comparison CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA AREA CHRONO_CI CONTROLLER_SHA MODE");
+        println!("       trureturing-benchmark-producer-inputs pair-reference-inputs CANDIDATE SHA HISTORICAL HEAD AREA");
+        println!("       trureturing-benchmark-producer-inputs verify-reference-inputs CANDIDATE_AREA HISTORICAL_AREA PAIRED_AREA");
+        return;
+    }
+    let reference = match a.as_slice() {
+        [op, candidate, revision, historical, head, area] if op == "pair-reference-inputs" => Some(
+            crate::reference::pair(candidate, revision, historical, head, area),
+        ),
+        [op, candidate, historical, paired] if op == "verify-reference-inputs" => {
+            Some(crate::reference::verify(candidate, historical, paired))
+        }
+        _ => None,
+    };
+    if let Some(result) = reference {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
         return;
     }
     if let [operation, candidate, revision, historical, head, area, chrono, controller, mode] =

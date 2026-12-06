@@ -11,11 +11,11 @@ use std::process::Command;
 const LOCK: &str = "Meta/tools-release.json";
 const FILEMAP: &str = "Meta/FILEMAP.toml";
 
-fn hash(bytes: &[u8]) -> String {
+pub(super) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn regular(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn regular(path: &Path) -> Result<Vec<u8>> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(format!("expected a regular file: {}", path.display()).into());
     }
@@ -30,7 +30,7 @@ fn absent(path: &Path) -> Result<()> {
     }
 }
 
-fn blob(repo: &str, revision: &str, path: &str, mode: &str) -> Result<Vec<u8>> {
+pub(super) fn blob(repo: &str, revision: &str, path: &str, mode: &str) -> Result<Vec<u8>> {
     if !mode.starts_with("100644 blob ") && !mode.starts_with("100755 blob ") {
         return Err(format!("selected input is not a regular Git blob: {path}").into());
     }
@@ -41,7 +41,7 @@ fn oid(data: Vec<u8>) -> Result<String> {
     Ok(String::from_utf8(data)?.trim_end().to_string())
 }
 
-fn write_json(path: &Path, value: &Value) -> Result<()> {
+pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     serde_json::to_writer(file.as_file_mut(), value)?;
     use std::io::Write;

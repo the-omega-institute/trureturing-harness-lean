@@ -1072,6 +1072,16 @@
             "tools/lean-inspector/DependencyReadoutMain.lean",
             "tools/lean-inspector/tests/RegisteredReadoutCommand.lean"
           ]
+        },
+        "check_metadata_readout": {
+          "operation": "verify.inspector-metadata-readout",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-check",
+            "tools/lean-inspector/InformationSourceFixture.lean",
+            "tools/lean-inspector/tests/RegisteredMetadataReadout.lean"
+          ]
         }
       }
     }

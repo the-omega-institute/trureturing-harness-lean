@@ -75,6 +75,9 @@ jobs:
           "$harness" native-source-v1 python-unittest \
             tools/lean-inspector/scoped.py \
             tools/lean-inspector/tests/test_streaming.py > "$receipts/python.json"
+          "$harness" native-source-v1 lean-check \
+            tools/lean-inspector/InformationSourceFixture.lean \
+            tools/lean-inspector/tests/RegisteredMetadataReadout.lean > "$receipts/metadata.json"
       - name: Preserve compiler and unittest receipts
         if: matrix.platform != 'linux-aarch64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

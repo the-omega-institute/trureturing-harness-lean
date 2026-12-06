@@ -70,7 +70,10 @@
       "GITHUB_EVENT_NAME",
       "GITHUB_EVENT_PATH",
       "CHRONO_WORKFLOW_REVISION",
-      "GITHUB_REPOSITORY"
+      "GITHUB_REPOSITORY",
+      "LEAN_PATH",
+      "STRATALINT_NATIVE_SOURCE_ROOT",
+      "STRATALINT_NATIVE_DOTNET_CLI"
     ],
     "values": {},
     "inputs": [],

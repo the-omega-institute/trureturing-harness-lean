@@ -2751,6 +2751,27 @@
       }
     },
     {
+      "path": "scoped-report/examples/package.rs",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "scoped-report/examples/package.rs",
+            "operation": "verify.scoped-report-package"
+          }
+        ]
+      }
+    },
+    {
       "path": "scoped-report/src/main.rs",
       "owner": "scoped-report",
       "surface": "product",
@@ -2896,7 +2917,8 @@
         "verify.scoped-report-entry",
         "verify.scoped-report-assembly-tests",
         "verify.inspector-build-work",
-        "verify.inspector-selection"
+        "verify.inspector-selection",
+        "verify.scoped-report-package"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300

@@ -836,6 +836,36 @@
             "tools/lean-inspector/scoped.py",
             "tools/lean-inspector/tests/test_streaming.py"
           ]
+        },
+        "inspect_materials": {
+          "operation": "verify.inspector-materials",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/lean-inspector/materials.py",
+            "tools/lean-inspector/tests/test_streaming.py"
+          ]
+        },
+        "inspect_publication": {
+          "operation": "verify.inspector-publication",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/lean-inspector/publication.py",
+            "tools/lean-inspector/tests/test_streaming.py"
+          ]
+        },
+        "inspect_native": {
+          "operation": "verify.inspector-native",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/lean-inspector/native.py",
+            "tools/lean-inspector/tests/test_streaming.py"
+          ]
         }
       }
     }

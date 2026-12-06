@@ -2644,6 +2644,69 @@
         "role": "data",
         "roots": []
       }
+    },
+    {
+      "path": "tools/lean-inspector/materials.py",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_streaming.py",
+            "operation": "verify.inspector-materials"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/publication.py",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_streaming.py",
+            "operation": "verify.inspector-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/native.py",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_streaming.py",
+            "operation": "verify.inspector-native"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -2742,7 +2805,10 @@
         "verify.scoped-report-policy",
         "test.scoped-report-assembly",
         "verify.inspector-lean",
-        "verify.inspector-python"
+        "verify.inspector-python",
+        "verify.inspector-materials",
+        "verify.inspector-publication",
+        "verify.inspector-native"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300

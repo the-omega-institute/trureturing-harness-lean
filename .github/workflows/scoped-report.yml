@@ -144,7 +144,7 @@ jobs:
           cd "$host/tools/lean-inspector-reg"
           mapfile -t reg_consumers < <(jq -r '.scripts[] | select(.id == "scoped-report-policy") |
             .actions[] | if (.operation | startswith("verify.inspector-reg-import-") or startswith("verify.inspector-catalog-consumer-")) then .argv[5]
-              elif (.operation | startswith("verify.inspector-wire-") or startswith("verify.inspector-compiler-control-")) then .argv[4] else empty end |
+              elif (.operation | startswith("verify.inspector-wire-") or startswith("verify.inspector-compiler-control-") or startswith("verify.inspector-reg-fixture-")) then .argv[4] else empty end |
             "+" + . + ":olean"' "$GITHUB_WORKSPACE/.chrono-harness/projects.json" | sort -u)
           lake build +LeanInformationAuditRegTests.DependencyReadoutTests:olean "${reg_consumers[@]}"
           reg_lean_path=$(lake env printenv LEAN_PATH)
@@ -172,7 +172,7 @@ jobs:
             while IFS=$'\t' read -r operation mode kind source consumer source_module consumer_module; do
               search="$lean_path"
               case "$operation" in
-                verify.inspector-reg-import-*|verify.inspector-wire-*|verify.inspector-compiler-control-*|verify.inspector-catalog-consumer-*) search="$reg_lean_path" ;;
+                verify.inspector-reg-import-*|verify.inspector-wire-*|verify.inspector-compiler-control-*|verify.inspector-reg-fixture-*|verify.inspector-catalog-consumer-*) search="$reg_lean_path" ;;
               esac
               LEAN_PATH="$search" "$harness" "$mode" "$kind" "$source" "$consumer" "$source_module" "$consumer_module" \
                 > "$archive/imports/$operation.json"

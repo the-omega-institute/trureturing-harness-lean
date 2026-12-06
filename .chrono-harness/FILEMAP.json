@@ -6283,6 +6283,140 @@
           }
         ]
       }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Fixtures/TemplateBodies.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredTemplateArenas.lean",
+            "operation": "verify.inspector-reg-fixture-template-bodies"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/RegisteredTemplateArenas.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Fixtures/TemplateBodies.lean",
+            "operation": "verify.inspector-reg-fixture-template-bodies"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/CohortArena.lean",
+            "operation": "verify.inspector-reg-fixture-cohort-arena"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/StatementAliasMemo/SharedArenaFiniteTemplates.lean",
+            "operation": "verify.inspector-reg-fixture-shared-arena-finite-templates"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/CohortArena.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredTemplateArenas.lean",
+            "operation": "verify.inspector-reg-fixture-cohort-arena"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/StatementAliasMemo/SharedArenaFiniteTemplates.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredTemplateArenas.lean",
+            "operation": "verify.inspector-reg-fixture-shared-arena-finite-templates"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Fixtures/CompiledInputs.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredCompiledInputs.lean",
+            "operation": "verify.inspector-reg-fixture-compiled-inputs"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/RegisteredCompiledInputs.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Fixtures/CompiledInputs.lean",
+            "operation": "verify.inspector-reg-fixture-compiled-inputs"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -6519,7 +6653,11 @@
         "verify.inspector-reg-import-research-registration-gates-native-coherence-modern-dependency-into-research-registration-gates-native-coherence-modern",
         "verify.inspector-compiler-control-output-syntax",
         "verify.inspector-compiler-control-contract-control",
-        "verify.inspector-compiler-control-plain"
+        "verify.inspector-compiler-control-plain",
+        "verify.inspector-reg-fixture-template-bodies",
+        "verify.inspector-reg-fixture-cohort-arena",
+        "verify.inspector-reg-fixture-shared-arena-finite-templates",
+        "verify.inspector-reg-fixture-compiled-inputs"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300,

@@ -2484,6 +2484,54 @@
             "LeanInformationAuditRegTests.Research.RegistrationGates.NativeCoherence.Plain",
             "RegisteredNativeCoherence"
           ]
+        },
+        "check_reg_fixture_template_bodies": {
+          "operation": "verify.inspector-reg-fixture-template-bodies",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Fixtures/TemplateBodies.lean",
+            "tools/lean-inspector/tests/RegisteredTemplateArenas.lean",
+            "LeanInformationAuditRegTests.Fixtures.TemplateBodies",
+            "RegisteredTemplateArenas"
+          ]
+        },
+        "check_reg_fixture_cohort_arena": {
+          "operation": "verify.inspector-reg-fixture-cohort-arena",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/CohortArena.lean",
+            "tools/lean-inspector/tests/RegisteredTemplateArenas.lean",
+            "LeanInformationAuditRegTests.Research.CohortArena",
+            "RegisteredTemplateArenas"
+          ]
+        },
+        "check_reg_fixture_shared_arena_finite_templates": {
+          "operation": "verify.inspector-reg-fixture-shared-arena-finite-templates",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/StatementAliasMemo/SharedArenaFiniteTemplates.lean",
+            "tools/lean-inspector/tests/RegisteredTemplateArenas.lean",
+            "LeanInformationAuditRegTests.Research.RegistrationGates.StatementAliasMemo.SharedArenaFiniteTemplates",
+            "RegisteredTemplateArenas"
+          ]
+        },
+        "check_reg_fixture_compiled_inputs": {
+          "operation": "verify.inspector-reg-fixture-compiled-inputs",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Fixtures/CompiledInputs.lean",
+            "tools/lean-inspector/tests/RegisteredCompiledInputs.lean",
+            "LeanInformationAuditRegTests.Fixtures.CompiledInputs",
+            "RegisteredCompiledInputs"
+          ]
         }
       }
     }

@@ -142,8 +142,12 @@ jobs:
             sha256sum "$rel.lean" "$fixture" "$archive/${unit##*.}.olean" >> "$archive/SHA256SUMS"
           done
           cd "$host/tools/lean-inspector-reg"
-          lake build +LeanInformationAuditRegTests.DependencyReadoutTests:olean
-          lean_path=$(lake env printenv LEAN_PATH)
+          mapfile -t reg_consumers < <(jq -r '.scripts[] | select(.id == "scoped-report-policy") |
+            .actions[] | select(.operation | startswith("verify.inspector-reg-import-")) |
+            "+" + .argv[5] + ":olean"' "$GITHUB_WORKSPACE/.chrono-harness/projects.json" | sort -u)
+          lake build +LeanInformationAuditRegTests.DependencyReadoutTests:olean "${reg_consumers[@]}"
+          reg_lean_path=$(lake env printenv LEAN_PATH)
+          lean_path="$reg_lean_path"
           (
             cd "$GITHUB_WORKSPACE"
             export LEAN_PATH="$lean_path"
@@ -165,7 +169,9 @@ jobs:
               select(.tool == "chrono-harness" and .argv[1] == "lean-import") |
               [.operation] + .argv | @tsv' .chrono-harness/projects.json |
             while IFS=$'\t' read -r operation mode kind source consumer source_module consumer_module; do
-              "$harness" "$mode" "$kind" "$source" "$consumer" "$source_module" "$consumer_module" \
+              search="$lean_path"
+              if [[ "$operation" == verify.inspector-reg-import-* ]]; then search="$reg_lean_path"; fi
+              LEAN_PATH="$search" "$harness" "$mode" "$kind" "$source" "$consumer" "$source_module" "$consumer_module" \
                 > "$archive/imports/$operation.json"
             done
             "$harness" native-source-v1 lean-check \

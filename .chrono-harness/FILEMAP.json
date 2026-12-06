@@ -3404,6 +3404,10 @@
           {
             "path": "tools/lean-inspector/LeanInformationAudit/ArtifactAssessment.lean",
             "operation": "verify.inspector-import-artifact-registration"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledDiscovery.lean",
+            "operation": "verify.inspector-reg-import-artifact-registration-into-compiled-discovery"
           }
         ]
       }
@@ -4223,6 +4227,10 @@
           {
             "path": "tools/lean-inspector/LeanInformationAudit/TemplateEnrollment.lean",
             "operation": "verify.inspector-import-template-wire"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/NamedReferenceIdentity.lean",
+            "operation": "verify.inspector-reg-import-template-wire-into-named-reference-identity"
           }
         ]
       }
@@ -4265,6 +4273,413 @@
           {
             "path": "tools/lean-inspector/LeanInformationAudit/Contract/InputDiscovery.lean",
             "operation": "verify.inspector-input-discovery"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledDiscovery.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAudit/ArtifactRegistration.lean",
+            "operation": "verify.inspector-reg-import-artifact-registration-into-compiled-discovery"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/NamedReferenceIdentity.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAudit/TemplateWire.lean",
+            "operation": "verify.inspector-reg-import-template-wire-into-named-reference-identity"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/AsciiHierarchy.lean",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/RendererContract.lean",
+            "operation": "verify.inspector-reg-import-projection-ascii-hierarchy-into-research-projection-renderer-contract"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/RendererContract.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/AsciiHierarchy.lean",
+            "operation": "verify.inspector-reg-import-projection-ascii-hierarchy-into-research-projection-renderer-contract"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionSchema.lean",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/AsciiHierarchy.lean",
+            "operation": "verify.inspector-reg-import-projection-projection-schema-into-projection-ascii-hierarchy"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/FixtureState.lean",
+            "operation": "verify.inspector-reg-import-projection-projection-schema-into-research-projection-fixture-state"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/SchemaContract.lean",
+            "operation": "verify.inspector-reg-import-projection-projection-schema-into-research-projection-schema-contract"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/FixtureState.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionSchema.lean",
+            "operation": "verify.inspector-reg-import-projection-projection-schema-into-research-projection-fixture-state"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/SchemaContract.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionSchema.lean",
+            "operation": "verify.inspector-reg-import-projection-projection-schema-into-research-projection-schema-contract"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionValidation.lean",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/Mutations.lean",
+            "operation": "verify.inspector-reg-import-projection-projection-validation-into-research-projection-mutations"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/Mutations.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionValidation.lean",
+            "operation": "verify.inspector-reg-import-projection-projection-validation-into-research-projection-mutations"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledCalculations.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledDiscovery.lean",
+            "operation": "verify.inspector-reg-import-compiled-calculations-into-compiled-discovery"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledFixtureReader.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPaths.lean",
+            "operation": "verify.inspector-reg-import-compiled-fixture-reader-into-contract-paths"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledSeal.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledDiscovery.lean",
+            "operation": "verify.inspector-reg-import-compiled-seal-into-compiled-discovery"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractPaths.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledDiscovery.lean",
+            "operation": "verify.inspector-reg-import-contract-paths-into-compiled-discovery"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractRoots.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledDiscovery.lean",
+            "operation": "verify.inspector-reg-import-contract-roots-into-compiled-discovery"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractTypeCarrier.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledDiscovery.lean",
+            "operation": "verify.inspector-reg-import-contract-type-carrier-into-compiled-discovery"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/DependencyFixtures/Base.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/DependencyFixtures/Users.lean",
+            "operation": "verify.inspector-reg-import-dependency-fixtures-base-into-dependency-fixtures-users"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/DependencyFixtures/Users.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/DependencyReadoutTests.lean",
+            "operation": "verify.inspector-reg-import-dependency-fixtures-users-into-dependency-readout-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/InlineProofHelper.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/InlineRealizationSource.lean",
+            "operation": "verify.inspector-reg-import-research-registration-gates-inline-proof-helper-into-research-registration-gates-inline-realization-source"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/InlineRealizationSource.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/InlineProofHelper.lean",
+            "operation": "verify.inspector-reg-import-research-registration-gates-inline-proof-helper-into-research-registration-gates-inline-realization-source"
           }
         ]
       }
@@ -4429,7 +4844,23 @@
         "verify.inspector-import-template-data",
         "verify.inspector-import-template-enrollment",
         "verify.inspector-import-template-wire",
-        "verify.inspector-input-discovery"
+        "verify.inspector-input-discovery",
+        "verify.inspector-reg-import-artifact-registration-into-compiled-discovery",
+        "verify.inspector-reg-import-template-wire-into-named-reference-identity",
+        "verify.inspector-reg-import-projection-ascii-hierarchy-into-research-projection-renderer-contract",
+        "verify.inspector-reg-import-projection-projection-schema-into-projection-ascii-hierarchy",
+        "verify.inspector-reg-import-projection-projection-schema-into-research-projection-fixture-state",
+        "verify.inspector-reg-import-projection-projection-schema-into-research-projection-schema-contract",
+        "verify.inspector-reg-import-projection-projection-validation-into-research-projection-mutations",
+        "verify.inspector-reg-import-compiled-calculations-into-compiled-discovery",
+        "verify.inspector-reg-import-compiled-fixture-reader-into-contract-paths",
+        "verify.inspector-reg-import-compiled-seal-into-compiled-discovery",
+        "verify.inspector-reg-import-contract-paths-into-compiled-discovery",
+        "verify.inspector-reg-import-contract-roots-into-compiled-discovery",
+        "verify.inspector-reg-import-contract-type-carrier-into-compiled-discovery",
+        "verify.inspector-reg-import-dependency-fixtures-base-into-dependency-fixtures-users",
+        "verify.inspector-reg-import-dependency-fixtures-users-into-dependency-readout-tests",
+        "verify.inspector-reg-import-research-registration-gates-inline-proof-helper-into-research-registration-gates-inline-realization-source"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300,
@@ -4473,6 +4904,22 @@
         "verify.inspector-import-template-enrollment": {
           "timeout_seconds": 300,
           "output_limit_bytes": 8388608
+        },
+        "verify.inspector-reg-import-projection-projection-schema-into-projection-ascii-hierarchy": {
+          "timeout_seconds": 300,
+          "output_limit_bytes": 4194304
+        },
+        "verify.inspector-reg-import-projection-projection-schema-into-research-projection-fixture-state": {
+          "timeout_seconds": 300,
+          "output_limit_bytes": 4194304
+        },
+        "verify.inspector-reg-import-projection-projection-schema-into-research-projection-schema-contract": {
+          "timeout_seconds": 300,
+          "output_limit_bytes": 4194304
+        },
+        "verify.inspector-reg-import-compiled-calculations-into-compiled-discovery": {
+          "timeout_seconds": 300,
+          "output_limit_bytes": 4194304
         }
       }
     }

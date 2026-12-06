@@ -62,3 +62,11 @@ pub fn retain_candidate_lock(reviewed: bool, tracked: bool) -> Option<bool> {
         Some(tracked)
     }
 }
+
+/// A paired Git comparison must retain a nonempty, byte-identical raw delta.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result == (original_length > 0 && identical)
+))]
+pub fn exact_content_delta(original_length: usize, identical: bool) -> bool {
+    original_length > 0 && identical
+}

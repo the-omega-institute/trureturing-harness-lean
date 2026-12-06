@@ -37,8 +37,41 @@ pub(super) fn blob(repo: &str, revision: &str, path: &str, mode: &str) -> Result
     git(repo, &["show", &format!("{revision}:{path}")], None)
 }
 
-fn oid(data: Vec<u8>) -> Result<String> {
+pub(super) fn oid(data: Vec<u8>) -> Result<String> {
     Ok(String::from_utf8(data)?.trim_end().to_string())
+}
+
+pub(super) fn matched_delta(
+    repo: &str,
+    base: &str,
+    head: &str,
+    paired_base: &str,
+    paired_head: &str,
+) -> Result<Vec<u8>> {
+    let raw = [
+        "diff-tree",
+        "--no-commit-id",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "-r",
+        "-z",
+    ];
+    let delta = |left: &str, right: &str| {
+        let mut args = raw.to_vec();
+        args.extend([left, right]);
+        git(repo, &args, None)
+    };
+    let original = delta(base, head)?;
+    if !crate::policy::exact_content_delta(
+        original.len(),
+        delta(paired_base, paired_head)? == original,
+    ) {
+        return Err(
+            "historical paths, modes or blob identities differ after applying the overlay".into(),
+        );
+    }
+    Ok(original)
 }
 
 pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
@@ -222,26 +255,7 @@ pub(super) fn run(
     {
         return Err("untracked candidate contents in the historical checkout".into());
     }
-    let raw = [
-        "diff-tree",
-        "--no-commit-id",
-        "--raw",
-        "--no-abbrev",
-        "--no-renames",
-        "-r",
-        "-z",
-    ];
-    let delta = |left: &str, right: &str| {
-        let mut args = raw.to_vec();
-        args.extend([left, right]);
-        git(historical, &args, None)
-    };
-    let original = delta(&base, head)?;
-    if original.is_empty() || delta(&base_tree, &candidate_tree)? != original {
-        return Err(
-            "historical paths, modes or blob identities differ after applying the overlay".into(),
-        );
-    }
+    let original = matched_delta(historical, &base, head, &base_tree, &candidate_tree)?;
     let comparison = oid(git(
         historical,
         &[

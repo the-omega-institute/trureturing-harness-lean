@@ -94,6 +94,12 @@
           "test:report-prepare-policy"
         ],
         "report_path": ".chrono-harness/state/report-prepare-policy/check.json"
+      },
+      "scoped-report-policy": {
+        "tests": [
+          "test:scoped-report-policy"
+        ],
+        "report_path": ".chrono-harness/state/scoped-report-policy/check.json"
       }
     },
     "shared_operations": {},

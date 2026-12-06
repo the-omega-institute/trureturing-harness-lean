@@ -2351,6 +2351,91 @@
           }
         ]
       }
+    },
+    {
+      "path": ".github/workflows/scoped-report.yml",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "scoped-report/Cargo.toml",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/scoped-report.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "scoped-report/Cargo.lock",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/scoped-report.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "scoped-report/src/policy.rs",
+      "owner": "scoped-report-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:scoped-report/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/scoped-report.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "scoped-report/src/policy.rs",
+            "operation": "verify.scoped-report-policy"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -2443,6 +2528,14 @@
       ],
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152
+    },
+    "test:scoped-report-policy": {
+      "operations": [
+        "verify.scoped-report-policy",
+        "test.scoped-report-assembly"
+      ],
+      "output_limit_bytes": 2097152,
+      "timeout_seconds": 300
     }
   },
   "cost_models": {
@@ -2497,6 +2590,10 @@
     },
     {
       "test": "report-prepare-policy",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "scoped-report-policy",
       "cost": "unmeasured"
     }
   ]

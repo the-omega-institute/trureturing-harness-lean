@@ -24,7 +24,9 @@
     "benchmark-producer-inputs",
     "benchmark-producer-inputs-policy",
     "report-prepare",
-    "report-prepare-policy"
+    "report-prepare-policy",
+    "scoped-report",
+    "scoped-report-policy"
   ],
   "projects": [],
   "scripts": [
@@ -748,6 +750,71 @@
             "--",
             "admission_tests::process_results_match_command_cases",
             "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "scoped-report",
+      "language": "rust",
+      "path": "scoped-report/src/main.rs",
+      "test_script": "scoped-report-policy",
+      "actions": {
+        "build": {
+          "operation": "build.scoped-report",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--locked",
+            "--release",
+            "--manifest-path",
+            "scoped-report/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/scoped-report/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "scoped-report-policy",
+      "language": "rust",
+      "path": "scoped-report/src/policy.rs",
+      "tests_for": "scoped-report",
+      "actions": {
+        "execute": {
+          "operation": "verify.scoped-report-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.scoped-report-policy.rlib,dep-info={operation_state}/verify.scoped-report-policy.rlib.d",
+            "scoped-report/src/policy.rs",
+            "-o",
+            "{operation_state}/verify.scoped-report-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.scoped-report-assembly",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "scoped-report/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/scoped-report/cargo",
+            "--test",
+            "assembly"
           ]
         }
       }

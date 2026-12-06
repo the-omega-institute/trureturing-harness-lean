@@ -340,6 +340,31 @@ sys.exit(23 if mode == 'failure' else 0)
         self.assertEqual((self.tools / 'tracked').read_text(), 'keep')
         self.assertFalse(self.metrics.exists())
 
+    def test_prepared_config_for_retained_readers(self):
+        self.tools.mkdir()
+        self.call('ok', 0)
+        active = self.tools / 'lean-inspector-reg/.lake/config'
+        run = [PROGRAM, 'with-prepared-config', '--area', self.area, '--', sys.executable, '-c']
+        check = (
+            "from pathlib import Path; import sys; "
+            "assert Path(sys.argv[1], 'result').read_text() == 'compiled'; "
+            "sys.exit(int(sys.argv[2]))"
+        )
+        for code in (0, 23):
+            result = subprocess.run([*run, check, active, str(code)], cwd=self.root, capture_output=True)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertFalse(active.exists())
+        active.mkdir()
+        (active / 'prior').write_text('original')
+        crash = 'import os, signal; os.kill(os.getppid(), signal.SIGKILL)'
+        self.assertEqual(subprocess.run([*run, crash], cwd=self.root).returncode, -9)
+        self.assertEqual((active / 'result').read_text(), 'compiled')
+        result = subprocess.run([*run, check, active, '19'], cwd=self.root, capture_output=True)
+        self.assertEqual(result.returncode, 19, result.stderr)
+        self.assertEqual((active / 'prior').read_text(), 'original')
+        self.assertFalse((active.parent / '.report-prepare-reader').exists())
+        self.assertEqual((self.config / 'result').read_text(), 'compiled')
+
     def test_recover_interrupted_output_renames(self):
         work = self.area / '.report-prepare-work'
         work.mkdir()

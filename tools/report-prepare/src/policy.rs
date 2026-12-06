@@ -80,3 +80,14 @@ pub fn reader_rebuilt(present: bool, changed: bool) -> Option<bool> {
         None
     }
 }
+
+/// Recover the two atomic moves of the temporary Lake configuration. If the
+/// prepared slot is empty, installation has happened. A saved original can
+/// then be restored even if the reader removed the active directory.
+#[cfg_attr(verus_keep_ghost, verus_spec(moves => ensures
+    moves.0 == (!prepared && active),
+    moves.1 == previous,
+))]
+pub fn recover_config(prepared: bool, active: bool, previous: bool) -> (bool, bool) {
+    (!prepared && active, previous)
+}

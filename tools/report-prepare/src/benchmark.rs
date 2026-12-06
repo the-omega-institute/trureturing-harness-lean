@@ -1,5 +1,6 @@
 #![cfg(not(verus_keep_ghost))]
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -145,17 +146,7 @@ pub fn run(root: &Path, area: &Path, workspace: &Path, controller: &Path) -> io:
                 generated.push(part);
                 directory(&generated)?;
             }
-            // The benchmark area may be on a different filesystem than the checkout.
-            let status = Command::new("cp")
-                .args(["-R", "-P", "-p"])
-                .arg(generated)
-                .arg(work.join(CONFIG))
-                .status()?;
-            if !status.success() {
-                return Err(io::Error::other(
-                    "could not export prepared Lake configuration",
-                ));
-            }
+            copy_config(&generated, &work.join(CONFIG))?;
             fs::File::create_new(work.join("ready"))?;
             Ok(0)
         })();
@@ -166,4 +157,87 @@ pub fn run(root: &Path, area: &Path, workspace: &Path, controller: &Path) -> io:
         }
         result
     })
+}
+
+fn copy_config(source: &Path, destination: &Path) -> io::Result<()> {
+    // Lake compares timestamps, and the benchmark area can be on another filesystem.
+    let status = Command::new("cp")
+        .args(["-R", "-P", "-p"])
+        .arg(source)
+        .arg(destination)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "could not copy prepared Lake configuration",
+        ))
+    }
+}
+
+fn restore_reader(state: &Path, active: &Path) -> io::Result<()> {
+    if metadata(state)?.is_none() {
+        return Ok(());
+    }
+    directory(state)?;
+    regular(&state.join("ready"))?;
+    let prepared = state.join("prepared");
+    let previous = state.join("previous");
+    let (remove_installed, restore_previous) = crate::policy::recover_config(
+        metadata(&prepared)?.is_some(),
+        metadata(active)?.is_some(),
+        metadata(&previous)?.is_some(),
+    );
+    if remove_installed {
+        fs::rename(active, prepared)?;
+    }
+    if restore_previous {
+        fs::rename(previous, active)?;
+    }
+    retire(state)
+}
+
+/// Run a retained reader with the generated cache at Lake's historical location.
+pub fn with_prepared_config(
+    root: &Path,
+    area: &Path,
+    program: &OsStr,
+    args: &[OsString],
+) -> io::Result<i32> {
+    let lock = fs::File::open(root)?;
+    lock.lock()?;
+    rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::empty())?;
+    let tools = root.join("tools");
+    directory(&tools)?;
+    let workspace = tools.join("lean-inspector-reg");
+    let lake = workspace.join(".lake");
+    for path in [&workspace, &lake] {
+        if metadata(path)?.is_none() {
+            fs::create_dir(path)?;
+        }
+        directory(path)?;
+    }
+    let state = lake.join(".report-prepare-reader");
+    let active = lake.join("config");
+    restore_reader(&state, &active)?;
+    let source = area.canonicalize()?.join(CONFIG);
+    directory(&source)?;
+    if source.starts_with(&lake) || lake.starts_with(&source) {
+        return Err(io::Error::other(
+            "prepared configuration overlaps the reader",
+        ));
+    }
+    let pending = tempfile::tempdir_in(&lake)?;
+    copy_config(&source, &pending.path().join("prepared"))?;
+    fs::File::create_new(pending.path().join("ready"))?;
+    fs::rename(pending.path(), &state)?;
+    let result = (|| {
+        if metadata(&active)?.is_some() {
+            fs::rename(&active, state.join("previous"))?;
+        }
+        fs::rename(state.join("prepared"), &active)?;
+        Command::new(program).args(args).current_dir(root).status()
+    })();
+    restore_reader(&state, &active)?;
+    result.map(crate::prepare::code)
 }

@@ -256,6 +256,13 @@ fn main() {
                 )
             })
         }
+        [command, area_flag, area, separator, program, arguments @ ..]
+            if command == "with-prepared-config" && area_flag == "--area" && separator == "--" =>
+        {
+            std::env::current_dir().and_then(|root| {
+                benchmark::with_prepared_config(&root, area.as_ref(), program, arguments)
+            })
+        }
         [flag, roots] if flag == "--targets" && !roots.is_empty() => {
             std::env::current_dir().and_then(|root| prepare::run(&root, Some(roots)))
         }
@@ -263,7 +270,7 @@ fn main() {
             std::env::current_dir().and_then(|root| prepare::run(&root, None))
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare --targets ROOTS | --full | benchmark --area AREA --workspace EXE --controller DIR");
+            eprintln!("usage: trureturing-report-prepare --targets ROOTS | --full | benchmark --area AREA --workspace EXE --controller DIR | with-prepared-config --area AREA -- COMMAND [ARGS...]");
             std::process::exit(64);
         }
     };

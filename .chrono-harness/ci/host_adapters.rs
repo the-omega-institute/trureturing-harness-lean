@@ -69,6 +69,10 @@ pub fn deployed_ci_bootstrap() -> (source: &'static str) {
     include_str!("bootstrap.sh")
 }
 
+pub fn inspector_check_environment() -> (source: &'static str) {
+    include_str!("../../tools/lean-inspector/check-environment.sh")
+}
+
 pub fn deployed_installation_check() -> (source: &'static str) {
     include_str!("../check-installation.sh")
 }

@@ -170,7 +170,7 @@ macos-arm64 = { url = "https://github.com/verus-lang/verus/releases/download/rel
 
 [tasks.harness-check]
 description = "Run the registered business check"
-run = ".chrono-harness/bin/chrono-harness check"
+run = "bash tools/lean-inspector/check-environment.sh local"
 
 
 

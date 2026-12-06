@@ -6174,6 +6174,115 @@
           }
         ]
       }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/OutputSyntax.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredCompilerControls.lean",
+            "operation": "verify.inspector-compiler-control-output-syntax"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/RegisteredCompilerControls.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegAnalysis/OutputSyntax.lean",
+            "operation": "verify.inspector-compiler-control-output-syntax"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractControl.lean",
+            "operation": "verify.inspector-compiler-control-contract-control"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/ContractControl.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredCompilerControls.lean",
+            "operation": "verify.inspector-compiler-control-contract-control"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/NativeCoherence/Plain.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredNativeCoherence.lean",
+            "operation": "verify.inspector-compiler-control-plain"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/tests/RegisteredNativeCoherence.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/NativeCoherence/Plain.lean",
+            "operation": "verify.inspector-compiler-control-plain"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -6407,7 +6516,10 @@
         "verify.inspector-reg-import-native-capacity-source-into-native-capacity-shared-right",
         "verify.inspector-reg-import-research-occurrence-imported-arena-alignment-source-into-research-occurrence-imported-arena-contract-source",
         "verify.inspector-reg-import-research-occurrence-imported-arena-source-into-research-occurrence-imported-arena-alignment-source",
-        "verify.inspector-reg-import-research-registration-gates-native-coherence-modern-dependency-into-research-registration-gates-native-coherence-modern"
+        "verify.inspector-reg-import-research-registration-gates-native-coherence-modern-dependency-into-research-registration-gates-native-coherence-modern",
+        "verify.inspector-compiler-control-output-syntax",
+        "verify.inspector-compiler-control-contract-control",
+        "verify.inspector-compiler-control-plain"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300,

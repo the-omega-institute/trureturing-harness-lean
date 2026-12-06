@@ -2448,6 +2448,42 @@
             "LeanInformationAuditRegTests.Research.RegistrationGates.NativeCoherence.ModernDependency",
             "LeanInformationAuditRegTests.Research.RegistrationGates.NativeCoherence.Modern"
           ]
+        },
+        "check_compiler_control_output_syntax": {
+          "operation": "verify.inspector-compiler-control-output-syntax",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegAnalysis/OutputSyntax.lean",
+            "tools/lean-inspector/tests/RegisteredCompilerControls.lean",
+            "LeanInformationAuditRegAnalysis.OutputSyntax",
+            "RegisteredCompilerControls"
+          ]
+        },
+        "check_compiler_control_contract_control": {
+          "operation": "verify.inspector-compiler-control-contract-control",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractControl.lean",
+            "tools/lean-inspector/tests/RegisteredCompilerControls.lean",
+            "LeanInformationAuditRegTests.ContractControl",
+            "RegisteredCompilerControls"
+          ]
+        },
+        "check_compiler_control_plain": {
+          "operation": "verify.inspector-compiler-control-plain",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/NativeCoherence/Plain.lean",
+            "tools/lean-inspector/tests/RegisteredNativeCoherence.lean",
+            "LeanInformationAuditRegTests.Research.RegistrationGates.NativeCoherence.Plain",
+            "RegisteredNativeCoherence"
+          ]
         }
       }
     }

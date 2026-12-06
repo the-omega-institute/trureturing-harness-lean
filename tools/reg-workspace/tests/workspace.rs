@@ -215,6 +215,69 @@ fn historical_and_sparse_sources_keep_their_install_behavior() {
 }
 
 #[test]
+fn pinned_workspace_switches_between_git_and_the_archived_interface() {
+    for omega in [true, false] {
+        let fixture = Fixture::new(omega, true);
+        let historical = Fixture::new(omega, false);
+        let mut path_pins = json!({});
+        if omega {
+            path_pins["omegamath"] = json!(OMEGA);
+        }
+        let mut git_pins = path_pins.clone();
+        git_pins["leanInspectorInterface"] = json!(SOURCE);
+        fixture.succeeds("prepare", &git_pins);
+        let reg_inputs = ["Reg/lakefile.toml", "Reg/lake-manifest.json"];
+        let git_inputs = reg_inputs.map(|name| fs::read(fixture.root().join(name)).unwrap());
+        for input in reg_inputs {
+            fs::copy(historical.root().join(input), fixture.root().join(input)).unwrap();
+        }
+        let stale = fixture.override_path(WORKSPACES[0]);
+        let original = fs::read(&stale).unwrap();
+        fixture.fails("check", "package-overrides.json");
+
+        let staged = fixture.root().canonicalize().unwrap().join("staged");
+        fs::rename(historical.root().join("tools"), &staged).unwrap();
+        let result = fixture.command("prepare").arg(&staged).output().unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            path_pins
+        );
+        assert_eq!(fs::read(&stale).unwrap(), original);
+
+        fixture.succeeds("prepare", &path_pins);
+        fixture.succeeds("check", &path_pins);
+        for workspace in WORKSPACES {
+            let active = fixture.override_path(workspace);
+            let staged = staged.join(workspace).join(".lake/package-overrides.json");
+            if omega {
+                let bytes = fs::read(active).unwrap();
+                assert_eq!(bytes, fs::read(staged).unwrap());
+                let overrides: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    overrides["packages"],
+                    json!([inherited(fixture.omega.clone())])
+                );
+            } else {
+                assert!(!active.exists() && !staged.exists());
+            }
+        }
+
+        let manifest = fixture.root().join(reg_inputs[1]);
+        let mut bad: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        bad["packages"][1]["copy"] = json!(true);
+        write(&manifest, bad.to_string());
+        fixture.fails("prepare", "REG-MANIFEST-PATH-AGREEMENT");
+        fixture.fails("check", "REG-MANIFEST-PATH-AGREEMENT");
+        for (name, bytes) in reg_inputs.into_iter().zip(git_inputs) {
+            write(&fixture.root().join(name), bytes);
+        }
+        fixture.succeeds("prepare", &git_pins);
+        fixture.succeeds("check", &git_pins);
+    }
+}
+
+#[test]
 fn invalid_lock_inputs_fail_before_writing_an_override() {
     let fixture = Fixture::new(true, true);
     let root_path = fixture.root().join("lake-manifest.json");

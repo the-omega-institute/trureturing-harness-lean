@@ -217,11 +217,7 @@ pub fn registered_interface(
         expected.insert(name.clone(), package);
     }
     if policy::complete_scope(&encode(expected.values())?, &encode(observed.values())?) {
-        let interface = expected.remove(INTERFACE).expect("required interface");
-        if matches!(interface.source, Source::Git { .. }) {
-            return Ok(interface);
-        }
-        return Err("REG-MANIFEST-DECLARATION: the component pin requires a Git interface".into());
+        return Ok(expected.remove(INTERFACE).expect("required interface"));
     }
 
     // Keep the existing caller diagnostics for the first disagreed package.

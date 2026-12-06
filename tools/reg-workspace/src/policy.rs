@@ -76,6 +76,18 @@ pub fn retire_after_prepare(staged: bool, has_omega: bool) -> bool {
     !staged && has_omega
 }
 
+/// A validated historical path is resolved by the installed Lake workspace.
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    selected == if is_git { Some(registered) } else { None },
+))]
+pub fn interface_override<P>(registered: P, is_git: bool) -> Option<P> {
+    if is_git {
+        Some(registered)
+    } else {
+        None
+    }
+}
+
 pub enum Workspace {
     Inspector,
     RegInspector,

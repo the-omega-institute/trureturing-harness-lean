@@ -1,5 +1,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+#[path = "../../../tools/benchmark-checkout/checkout.rs"]
+mod checkout;
+
 #[path = "../reference_seed.rs"]
 mod reference_seed;
 

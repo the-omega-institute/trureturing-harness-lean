@@ -98,7 +98,7 @@ mod runtime {
         "remote.sha256",
         "partial.sha256",
     ];
-    const COMMAND: &str = "usage: trureturing-reference-seed seed REPOSITORY AREA SCOPE WORKSPACE INSPECTOR | audit-pair SCOPE FULL PARTIAL FULL_SHA PARTIAL_SHA | audit-history SCOPE COLD_SAMPLE PARTIAL_SAMPLE";
+    const COMMAND: &str = "usage: trureturing-reference-seed seed REPOSITORY AREA SCOPE WORKSPACE INSPECTOR | seed-workspace REPOSITORY AREA SCOPE WORKSPACE INSPECTOR CONTROLLER | audit-pair SCOPE FULL PARTIAL FULL_SHA PARTIAL_SHA | audit-history SCOPE COLD_SAMPLE PARTIAL_SAMPLE";
 
     #[derive(Deserialize)]
     struct Selection {
@@ -980,6 +980,106 @@ mod runtime {
         result
     }
 
+    fn in_seed_workspace<T>(
+        root: &Path,
+        area: &Path,
+        controller: &Path,
+        run: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let root = root.canonicalize()?;
+        let config = area.canonicalize()?.join("prepared-lake-config");
+        require(
+            fs::symlink_metadata(&config)?.is_dir(),
+            "expected a directory of prepared Lake configuration",
+        )?;
+        let controller = controller.canonicalize()?;
+        let profile = safe_file(&controller, Path::new("Meta/lean-report-slot/mise.toml"))?;
+        let reg_config = controller.join(".config/mise/conf.d");
+        require(reg_config.is_dir(), "missing controller Reg profiles")?;
+        crate::checkout::with_clean_tools(&root, "lean-report-slot", &profile, || {
+            let lake = root.join("tools/lean-inspector-reg/.lake");
+            fs::create_dir_all(&lake)?;
+            // Lake uses timestamps when checking its compiled configuration.
+            let copied = Command::new("cp")
+                .args(["-R", "-p"])
+                .arg(&config)
+                .arg(lake.join("config"))
+                .status()?;
+            require(
+                copied.success(),
+                "copying prepared Lake configuration failed",
+            )?;
+            run(&reg_config)
+        })
+    }
+
+    #[test]
+    fn seed_workspace_restores_local_tools_and_uses_the_prepared_lake_config() -> Result<()> {
+        let paths = tempfile::tempdir()?;
+        let root = paths.path().canonicalize()?.join("host");
+        let control = paths.path().join("controller");
+        let area = paths.path().join("bench");
+        fs::create_dir_all(root.join("tools"))?;
+        fs::create_dir(root.join("Meta"))?;
+        require(
+            Command::new("git")
+                .current_dir(&root)
+                .args(["init", "-q"])
+                .status()?
+                .success(),
+            "git init failed",
+        )?;
+        fs::write(root.join("tools/original"), "tools")?;
+        fs::write(root.join("Meta/tools-release.json"), "lock")?;
+        fs::create_dir_all(control.join("Meta/lean-report-slot"))?;
+        fs::write(control.join("Meta/lean-report-slot/mise.toml"), "slot")?;
+        fs::create_dir_all(control.join(".config/mise/conf.d"))?;
+        let config = area.join("prepared-lake-config");
+        fs::create_dir_all(&config)?;
+        let source = config.join("roots.olean");
+        fs::write(&source, b"prepared")?;
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        File::options()
+            .write(true)
+            .open(&source)?
+            .set_modified(stamp)?;
+        for fail in [true, false] {
+            let result = in_seed_workspace(&root, &area, &control, |reg| {
+                assert_eq!(reg, control.canonicalize()?.join(".config/mise/conf.d"));
+                assert!(missing(&root.join("tools/original"))?);
+                assert!(missing(&root.join("Meta/tools-release.json"))?);
+                assert_eq!(
+                    fs::read(root.join("Meta/lean-report-slot/mise.toml"))?,
+                    b"slot"
+                );
+                let copied = root.join("tools/lean-inspector-reg/.lake/config/roots.olean");
+                assert_eq!(fs::read(&copied)?, b"prepared");
+                assert_eq!(fs::metadata(copied)?.modified()?, stamp);
+                require(!fail, "simulated report error")
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(fs::read(root.join("tools/original"))?, b"tools");
+            assert_eq!(fs::read(root.join("Meta/tools-release.json"))?, b"lock");
+            assert!(missing(&root.join("Meta/lean-report-slot"))?);
+            assert!(missing(&root.join("tools/lean-inspector-reg"))?);
+        }
+        require(
+            Command::new("git")
+                .current_dir(&root)
+                .args(["add", "tools/original"])
+                .status()?
+                .success(),
+            "git add failed",
+        )?;
+        assert!(
+            in_seed_workspace(&root, &area, &control, |_| -> Result<()> {
+                panic!("tracked tools must be preserved")
+            })
+            .is_err()
+        );
+        Ok(())
+    }
+
     pub fn run(args: Vec<OsString>) -> Result<()> {
         match args.as_slice() {
             [op, root, area, scope, workspace, inspector] if op == "seed" => seed(
@@ -989,6 +1089,22 @@ mod runtime {
                 Path::new(workspace),
                 Path::new(inspector),
             ),
+            [op, root, area, scope, workspace, inspector, controller] if op == "seed-workspace" => {
+                case(scope)?;
+                in_seed_workspace(
+                    Path::new(root),
+                    Path::new(area),
+                    Path::new(controller),
+                    |config| {
+                        let status = Command::new(env::current_exe()?)
+                            .arg("seed")
+                            .args([root, area, scope, workspace, inspector])
+                            .env("TRURETURING_REG_CONFIG_DIR", config)
+                            .status()?;
+                        require(status.success(), format!("reference seed exited {status}"))
+                    },
+                )
+            }
             [op, scope, full, partial, full_sha, partial_sha] if op == "audit-pair" => {
                 let (scope, _, digest) = case(scope)?;
                 let omitted = audit_pair(

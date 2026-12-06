@@ -223,7 +223,7 @@ chrono-host-bootstrap chrono-harness/chrono-harness-host-bootstrap preview
 chrono-host-release chrono-harness/chrono-harness-host-release preview
 chrono-inputs chrono-harness/chrono-harness-inputs preview
 chrono-instructions chrono-harness/chrono-harness-instructions preview
-chrono-judge-ci chrono-harness/chrono-harness-judge-ci v0.1.24-alpha.2
+chrono-judge-ci chrono-harness/chrono-harness-judge-ci v0.1.24-alpha.4
 chrono-judge-cost chrono-harness/chrono-harness-judge-cost preview
 chrono-judge-filemap chrono-harness/chrono-harness-judge-filemap preview
 chrono-judge-mixed chrono-harness/chrono-harness-judge-mixed preview

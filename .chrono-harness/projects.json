@@ -866,6 +866,50 @@
             "tools/lean-inspector/native.py",
             "tools/lean-inspector/tests/test_streaming.py"
           ]
+        },
+        "verify_entry": {
+          "operation": "verify.scoped-report-entry",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.scoped-report-entry.rlib,dep-info={operation_state}/verify.scoped-report-entry.rlib.d",
+            "scoped-report/src/main.rs",
+            "-o",
+            "{operation_state}/verify.scoped-report-entry.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "verify_assembly_tests": {
+          "operation": "verify.scoped-report-assembly-tests",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.scoped-report-assembly-tests.rlib,dep-info={operation_state}/verify.scoped-report-assembly-tests.rlib.d",
+            "scoped-report/tests/assembly.rs",
+            "-o",
+            "{operation_state}/verify.scoped-report-assembly-tests.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
         }
       }
     }

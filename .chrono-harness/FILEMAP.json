@@ -2707,6 +2707,48 @@
           }
         ]
       }
+    },
+    {
+      "path": "scoped-report/src/main.rs",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "scoped-report/src/main.rs",
+            "operation": "verify.scoped-report-entry"
+          }
+        ]
+      }
+    },
+    {
+      "path": "scoped-report/tests/assembly.rs",
+      "owner": "scoped-report-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "scoped-report/tests/assembly.rs",
+            "operation": "verify.scoped-report-assembly-tests"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -2808,7 +2850,9 @@
         "verify.inspector-python",
         "verify.inspector-materials",
         "verify.inspector-publication",
-        "verify.inspector-native"
+        "verify.inspector-native",
+        "verify.scoped-report-entry",
+        "verify.scoped-report-assembly-tests"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300

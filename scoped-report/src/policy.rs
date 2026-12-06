@@ -23,10 +23,14 @@ fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     true
 }
 
+pub open spec fn exact_scope(request: Seq<Vec<u8>>, observed: Seq<Vec<u8>>) -> bool {
+    request.len() > 0 && request.len() == observed.len()
+        && forall|i: int| 0 <= i < request.len() ==> (#[trigger] request[i])@ == observed[i]@
+}
+
 /// Lake supplies the ordered, independently requested set. Accept exactly one matching row per entry.
 pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: bool)
-    ensures accepted == (request.len() > 0 && request.len() == observed.len()
-        && forall|i: int| 0 <= i < request.len() ==> (#[trigger] request@[i])@ == observed@[i]@),
+    ensures accepted == exact_scope(request@, observed@),
 {
     if request.is_empty() || request.len() != observed.len() { return false; }
     let mut i = 0;

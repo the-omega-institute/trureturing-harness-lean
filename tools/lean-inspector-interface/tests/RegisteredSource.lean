@@ -1,4 +1,5 @@
 import LeanInformationAuditInterface.Contract.Analysis.Source
+#check LeanInformationAudit.Analysis.Source.ofRegistration
 
 open LeanInformationAudit.Analysis
 open D5.S3.ConceptDynamics.InformationEscape

@@ -2,15 +2,19 @@
 import copy
 import importlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[1]
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tools/scripts/report"))
+import build_inputs
 selection = importlib.import_module("lean-report-selection")
 
 EXECUTION = dict(toolchain='lean-toolchain', tools=['lake', 'lean'], platform=['system', 'machine'],
@@ -46,6 +50,16 @@ class ReuseTests(unittest.TestCase):
 
     def write_policy(self):
         self.write('lean-report-inputs.json', json.dumps(self.policy))
+
+    def test_build_preparation_preserves_registered_program_targets(self):
+        selected = ["regInspector/compiledJudgeTests", "leanInspector/reportInspector"]
+        key = "STRATALINT_LEAN_BUILD_TARGETS"
+        with patch.dict(os.environ, {key: json.dumps(selected)}):
+            self.assertEqual(build_inputs.selected_programs(), selected)
+        for invalid in ("regInspector", ["../Reg"], ["regInspector/compiledJudgeTests/extra"]):
+            with self.subTest(targets=invalid), patch.dict(os.environ, {key: json.dumps(invalid)}):
+                with self.assertRaisesRegex(ValueError, "invalid preparation targets"):
+                    build_inputs.selected_programs()
 
     def test_execution_registration_is_explicit_and_strict(self):
         try:

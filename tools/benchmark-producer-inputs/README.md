@@ -19,3 +19,33 @@ trureturing-benchmark-producer-inputs plan "$scope" "$changed" "$scribe" "$plan_
 ```
 
 The command requires the original commit for the selected benchmark scope. It passes that commit’s parent to Scribe, retains the complete Scribe selection in `plan.json`, and writes `changed`, `roots`, `documents` and `targets` together.
+
+After the scope has been planned, bind its candidate overlay and historical
+comparison base. The controller provides the selected checkout, its commit,
+the historical checkout and commit, the benchmark area, the installed
+chrono-ci executable, the controller commit and selection mode.
+
+```sh
+trureturing-benchmark-producer-inputs bind-comparison \
+  "$candidate" "$candidate_sha" "$historical" "$historical_sha" \
+  "$area" "$chrono_ci" "$controller_sha" ordinary
+```
+
+Use `reviewed` for an explicitly selected candidate, which requires the
+original aggregate pin and does not import supplemental producer paths.
+Ordinary mode supports a committed absence of the candidate lock. Its historical
+working lock must already have been removed, and a candidate with a committed
+lock must have that lock restored after the ordinary planner returns.
+
+The comparison verifies the retained source blobs, the effective paired
+FILEMAP, the selected producer paths and modes, the historical content delta,
+and the original changed-path manifest. It records the paired tree and base,
+candidate selection, present candidate file digests, lock disposition and all
+four manifest digests in `comparison.json`. It changes only the plan's base
+and writes `paired-paths`. The real Git index is preserved. The historical arm
+restores the original overlay files and supplemental paths before running its
+published tools.
+
+After the untouched historical report and request finish, `pair-reference-inputs CANDIDATE SHA HISTORICAL HEAD AREA` installs the report configuration additions authenticated by the candidate comparison. It records both original registrations, their published tools locks and the added profiles in `AREA/reference-input-pair.json`. The receipt includes the historical publisher’s selected source digests and both canonical Lean report registration projections. The verifier reconstructs each historical issuer from those bytes and checks the executable and source digests in every module origin.
+
+Run its report generation again in a separate directory, then invoke `verify-reference-inputs CANDIDATE_AREA HISTORICAL_AREA PAIRED_AREA`. It validates all five members of the three actual reports, the original and effective source-input maps, each issuer, and the common report and input attestation. The result is `PAIRED_AREA/reference-input-verdict.json`.

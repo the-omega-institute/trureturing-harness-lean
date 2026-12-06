@@ -1776,6 +1776,78 @@
             "LeanInformationAuditRegTests.Research.RegistrationGates.InlineProofHelper",
             "LeanInformationAuditRegTests.Research.RegistrationGates.InlineRealizationSource"
           ]
+        },
+        "check_wire_compiled_cyclic_wire": {
+          "operation": "verify.inspector-wire-compiled-cyclic-wire",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/CompiledCyclicWire.lean",
+            "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "LeanInformationAuditRegTests.CompiledCyclicWire",
+            "RegisteredSourceWire"
+          ]
+        },
+        "check_wire_compiled_named_claim_wire": {
+          "operation": "verify.inspector-wire-compiled-named-claim-wire",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/CompiledNamedClaimWire.lean",
+            "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "LeanInformationAuditRegTests.CompiledNamedClaimWire",
+            "RegisteredSourceWire"
+          ]
+        },
+        "check_wire_compiled_quantum_wire": {
+          "operation": "verify.inspector-wire-compiled-quantum-wire",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/CompiledQuantumWire.lean",
+            "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "LeanInformationAuditRegTests.CompiledQuantumWire",
+            "RegisteredSourceWire"
+          ]
+        },
+        "check_wire_compiled_source_wire": {
+          "operation": "verify.inspector-wire-compiled-source-wire",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/CompiledSourceWire.lean",
+            "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "LeanInformationAuditRegTests.CompiledSourceWire",
+            "RegisteredSourceWire"
+          ]
+        },
+        "check_wire_compiled_torus_wire": {
+          "operation": "verify.inspector-wire-compiled-torus-wire",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/CompiledTorusWire.lean",
+            "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "LeanInformationAuditRegTests.CompiledTorusWire",
+            "RegisteredSourceWire"
+          ]
+        },
+        "check_wire_cyclic_source_inventory": {
+          "operation": "verify.inspector-wire-cyclic-source-inventory",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/CyclicSourceInventory.lean",
+            "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "LeanInformationAuditRegTests.CyclicSourceInventory",
+            "RegisteredSourceWire"
+          ]
         }
       }
     }

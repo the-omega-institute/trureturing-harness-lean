@@ -4683,6 +4683,173 @@
           }
         ]
       }
+    },
+    {
+      "path": "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledCyclicWire.lean",
+            "operation": "verify.inspector-wire-compiled-cyclic-wire"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledNamedClaimWire.lean",
+            "operation": "verify.inspector-wire-compiled-named-claim-wire"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledQuantumWire.lean",
+            "operation": "verify.inspector-wire-compiled-quantum-wire"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledSourceWire.lean",
+            "operation": "verify.inspector-wire-compiled-source-wire"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledTorusWire.lean",
+            "operation": "verify.inspector-wire-compiled-torus-wire"
+          },
+          {
+            "path": "tools/lean-inspector/LeanInformationAuditRegTests/CyclicSourceInventory.lean",
+            "operation": "verify.inspector-wire-cyclic-source-inventory"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledCyclicWire.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "operation": "verify.inspector-wire-compiled-cyclic-wire"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledNamedClaimWire.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "operation": "verify.inspector-wire-compiled-named-claim-wire"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledQuantumWire.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "operation": "verify.inspector-wire-compiled-quantum-wire"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledSourceWire.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "operation": "verify.inspector-wire-compiled-source-wire"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CompiledTorusWire.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "operation": "verify.inspector-wire-compiled-torus-wire"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/LeanInformationAuditRegTests/CyclicSourceInventory.lean",
+      "owner": "scoped-report",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/RegisteredSourceWire.lean",
+            "operation": "verify.inspector-wire-cyclic-source-inventory"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -4860,7 +5027,13 @@
         "verify.inspector-reg-import-contract-type-carrier-into-compiled-discovery",
         "verify.inspector-reg-import-dependency-fixtures-base-into-dependency-fixtures-users",
         "verify.inspector-reg-import-dependency-fixtures-users-into-dependency-readout-tests",
-        "verify.inspector-reg-import-research-registration-gates-inline-proof-helper-into-research-registration-gates-inline-realization-source"
+        "verify.inspector-reg-import-research-registration-gates-inline-proof-helper-into-research-registration-gates-inline-realization-source",
+        "verify.inspector-wire-compiled-cyclic-wire",
+        "verify.inspector-wire-compiled-named-claim-wire",
+        "verify.inspector-wire-compiled-quantum-wire",
+        "verify.inspector-wire-compiled-source-wire",
+        "verify.inspector-wire-compiled-torus-wire",
+        "verify.inspector-wire-cyclic-source-inventory"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300,

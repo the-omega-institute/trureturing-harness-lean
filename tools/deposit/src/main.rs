@@ -1,0 +1,267 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+mod policy;
+
+#[cfg(not(verus_keep_ghost))]
+mod deposit {
+    use crate::policy::{membership, Membership};
+    use std::env;
+    use std::io::{self, Read, Seek, Write};
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitStatus, Stdio};
+
+    const PROJECT: &str = "tools/StrataLint.Cli/StrataLint.Cli.csproj";
+    const REPORT: &str = ".lake/build/stratalint/delivery-lean-report.json";
+
+    pub struct Failure(pub i32);
+
+    impl From<io::Error> for Failure {
+        fn from(error: io::Error) -> Self {
+            eprintln!("PLAYBOOK_FAILED {error}");
+            Self(if error.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                1
+            })
+        }
+    }
+
+    fn code(status: ExitStatus) -> i32 {
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+    }
+
+    fn check(command: &mut Command) -> Result<(), Failure> {
+        let status = code(command.status()?);
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Failure(status))
+        }
+    }
+
+    fn cli(verb: &str) -> Command {
+        let mut command = Command::new("dotnet");
+        command.args([
+            "run",
+            "--project",
+            PROJECT,
+            "--configuration",
+            "Release",
+            "--",
+            verb,
+        ]);
+        command
+    }
+
+    struct Deposit<'a> {
+        command: &'a str,
+        module: String,
+        report: PathBuf,
+    }
+
+    impl Deposit<'_> {
+        fn step(&self, label: &str, child: &mut Command) -> Result<(), Failure> {
+            eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
+            check(child.env("STRATALINT_LEAN_REPORT", &self.report))
+        }
+
+        fn frozen(&self) -> Result<Membership, Failure> {
+            // The ledger returns a silent status 1 only for absent membership.
+            // Capture both streams in their write order, including launcher diagnostics.
+            let mut output = tempfile::tempfile()?;
+            let status = cli("ledger-frozen")
+                .args(["--target", &self.module])
+                .env("STRATALINT_LEAN_REPORT", &self.report)
+                .stdout(output.try_clone()?)
+                .stderr(output.try_clone()?)
+                .status()?;
+            output.rewind()?;
+            let mut bytes = Vec::new();
+            output.read_to_end(&mut bytes)?;
+            while bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            }
+            if !bytes.is_empty() {
+                let mut stderr = io::stderr().lock();
+                stderr.write_all(&bytes)?;
+                stderr.write_all(b"\n")?;
+            }
+            Ok(membership(code(status), !bytes.is_empty()))
+        }
+
+        fn run(&self, base: &str, target: &str) -> Result<(), Failure> {
+            let resolved = Command::new("git")
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{base}^{{commit}}"),
+                ])
+                .output()?;
+            if !resolved.status.success() {
+                eprintln!("PLAYBOOK_INVALID base does not resolve to a commit: {base}");
+                return Err(Failure(2));
+            }
+            let sha = std::str::from_utf8(&resolved.stdout)
+                .map_err(|_| io::Error::other("invalid commit ID from git"))?
+                .trim_end();
+            let tracked = Command::new("git")
+                .args(["cat-file", "-e", &format!("{sha}:{}", self.module)])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?
+                .success();
+            if !tracked {
+                let mirror = format!("Blueprint/{target}.md");
+                if !Path::new(&mirror).is_file() {
+                    eprintln!("PLAYBOOK_INVALID missing Blueprint mirror: {mirror}; run make emit");
+                    return Err(Failure(1));
+                }
+            }
+            let targets = format!("LEAN_TARGETS={}", target.replace('/', "."));
+            self.step(
+                "lean-report-prepare",
+                Command::new("make").args(["lean-report-prepare", &targets]),
+            )?;
+            self.step(
+                "lean-report-scoped",
+                Command::new("make")
+                    .args(["lean-report-scoped", &targets])
+                    .arg(format!("LEAN_REPORT={}", self.report.display())),
+            )?;
+            if Path::new("Meta/tools-release.json").is_file() {
+                check(
+                    Command::new("python3")
+                        .args([".github/scripts/install-tools.py", "--cache-revision", sha])
+                        .env("STRATALINT_LEAN_REPORT", &self.report),
+                )?;
+            }
+            self.step(
+                "deposit-header-check",
+                cli("deposit-header-check").args([
+                    "--target",
+                    &self.module,
+                    "--protected-base",
+                    sha,
+                ]),
+            )?;
+            {
+                let mut manifest = tempfile::Builder::new()
+                    .prefix("deposit-scribe-paths.")
+                    .tempfile()?;
+                manifest.write_all(self.module.as_bytes())?;
+                manifest.write_all(&[0])?;
+                self.step(
+                    "emit",
+                    Command::new("make")
+                        .arg("emit")
+                        .arg(format!("PATHS={}", manifest.path().display())),
+                )?;
+            }
+            match self.frozen()? {
+                Membership::Failed(status) => return Err(Failure(status)),
+                Membership::Present => {
+                    // Preserve the membership-precheck and skipped-writer notifications.
+                    for _ in 0..2 {
+                        eprintln!(
+                            "PLAYBOOK_SKIP command=deposit detail=module-already-frozen path={}",
+                            self.module
+                        );
+                    }
+                }
+                Membership::Absent => {
+                    self.step(
+                        &format!("ledger-align --add {}", self.module),
+                        cli("ledger-align").args([
+                            "--add",
+                            &self.module,
+                            "--candidate-lean-report",
+                            REPORT,
+                        ]),
+                    )?;
+                    if self.frozen()? != Membership::Present {
+                        eprintln!(
+                            "PLAYBOOK_INVALID ledger align did not freeze target module: {}",
+                            self.module
+                        );
+                        return Err(Failure(1));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub fn execute() -> Result<(), Failure> {
+        let args: Vec<_> = env::args_os().skip(1).collect();
+        let [Some(action @ ("deposit" | "deposit-uncovered")), Some(base), Some(gid)] =
+            args.iter().map(|v| v.to_str()).collect::<Vec<_>>()[..]
+        else {
+            eprintln!("usage: trureturing-lean-deposit deposit|deposit-uncovered BASE GID");
+            return Err(Failure(2));
+        };
+        if env::var_os("ATOM_ID").is_some() {
+            eprintln!("usage: trureturing-lean-deposit {action} BASE GID");
+            return Err(Failure(2));
+        }
+        let target = gid.rsplit_once('.').map(|(module, _)| module);
+        let module = target.map(|value| format!("{value}.lean"));
+        let Some((target, module)) = target.zip(module).filter(|(_, source)| {
+            gid.starts_with("D5/")
+                && !gid.chars().any(char::is_whitespace)
+                && Path::new(source).is_file()
+        }) else {
+            eprintln!("PLAYBOOK_INVALID GID does not resolve to a Lean module: {gid}");
+            return Err(Failure(2));
+        };
+        let job = Deposit {
+            command: action,
+            module,
+            report: env::current_dir()?.join(REPORT),
+        };
+        job.run(if base.is_empty() { "origin/dev" } else { base }, target)?;
+        eprintln!("PLAYBOOK_DEPOSIT_FROZEN gid={gid}");
+        Ok(())
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn main() {
+    if let Err(error) = deposit::execute() {
+        std::process::exit(error.0);
+    }
+}
+
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn command_cases() -> &'static str {
+    include_str!("../../../tests/deposit.py")
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::policy::{membership, Membership};
+
+    #[test]
+    fn ledger_query_matches_command_cases() {
+        let cases = super::command_cases()
+            .lines()
+            .find_map(|line| line.strip_prefix("QUERY_CASES = \""))
+            .unwrap()
+            .strip_suffix('"')
+            .unwrap();
+        for case in cases.split_whitespace() {
+            let mut fields = case.split(':');
+            let status = fields.next().unwrap().parse().unwrap();
+            let diagnostic = fields.next().unwrap() == "1";
+            let expected = match fields.next().unwrap() {
+                "absent" => Membership::Absent,
+                "present" => Membership::Present,
+                code => Membership::Failed(code.parse().unwrap()),
+            };
+            assert_eq!(membership(status, diagnostic), expected, "{case}");
+        }
+    }
+}

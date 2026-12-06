@@ -9,7 +9,13 @@ mise run harness-setup
 
 安装选项在 `.chrono-harness/template-answers.yml`，当前工具版本用 `mise current` 查看。下方是本仓已接纳的基础规则全文，选择文件为 `.chrono-harness/rules.json`。工具选装和 PR 查询命令见[使用说明](.chrono-harness/USAGE.md)。
 
-接入业务项目时，在本文件末尾的「本仓追加指令」填写项目职责、源码位置和验证命令。[组件与开发入口](https://github.com/chrono-harness/chrono-harness-main) · [规则来源与许可](.chrono-harness/licenses/methodology-attribution.md) · [Apache-2.0](.chrono-harness/licenses/trureturing-Apache-2.0.txt)
+
+修改后执行 `mise run harness-check`。本仓登记的实际命令为 `chrono-harness check`。GitHub Actions 在 `ubuntu-24.04` 运行同一入口。
+
+
+## 基础指令
+
+规则选择在 `.chrono-harness/rules.json`。可在下方生成块外追加本仓说明。规则来源和许可见 [来源说明](.chrono-harness/licenses/methodology-attribution.md) 和 [Apache-2.0](.chrono-harness/licenses/trureturing-Apache-2.0.txt)。
 
 <!-- chrono-instructions:begin -->
 本文件由登记规则生成。请修改登记源后重新生成，不要单独编辑本文件。生成成功不代表规则已被遵守或检查已执行。
@@ -164,7 +170,7 @@ chrono-instructions event-format 写出 v6。省略 model 时写 unknown。event
 
 ## collaboration.github-contribution
 
-Issue 分类、工作分支命名、PR 标题、关联与关闭时机遵循本规则的完整说明。先读取负责仓登记的目标分支、标签、检查和交付要求。宿主可按本规则 ID 独立选择；工作事件另由 collaboration.github-agent-identity 定义。
+Issue 正文说清问题或期望结果，PR 正文说清改动及其影响。正文不记操作流水账，禁止粘贴代码、大段日志或大量数据。需要佐证时链接到对应的文件、差异、检查或附件。每个 agent 开始处理某个 Issue 时，立即在该 Issue 下用一两句话留言，说明自己接手的具体工作。多个 agent 参与时各自写明分工。新功能、路线图、工程任务和缺陷修复等研发 Issue 正文必须将每个验收结果写成单独的 `- [ ]` 任务项，至少一项，验证后逐项勾选。Issue 分类、工作分支命名、PR 标题、关联与关闭时机遵循本规则的完整说明。先读取负责仓登记的目标分支、标签、检查和交付要求。宿主可按本规则 ID 独立选择；工作事件另由 collaboration.github-agent-identity 定义。
 
 [GitHub 贡献约定](https://github.com/chrono-harness/chrono-harness-instructions/blob/dev/docs/contributing.md)
 

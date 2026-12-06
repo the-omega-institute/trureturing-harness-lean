@@ -46,12 +46,19 @@ fn restore_member(listed: bool, partial: bool, omitted: bool) -> bool {
     listed && !(partial && omitted)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(use_alias => ensures
+    use_alias == (!current_matches && published_alias_matches),
+))]
+fn use_published_alias(current_matches: bool, published_alias_matches: bool) -> bool {
+    !current_matches && published_alias_matches
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::run;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{cold, omission_count, omit, restore_member};
+    use super::{cold, omission_count, omit, restore_member, use_published_alias};
     use serde::Deserialize;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -775,6 +782,27 @@ mod runtime {
             "requested module is outside the workspace declaration",
         )?;
         let package = installed_issuer()?;
+        // The occurrence of an authenticated interface under a different checkout path
+        // can change the compiler key inherited by a historical Reg report.
+        let wanted: BTreeMap<_, _> = index.targets.iter().map(|(n, row)| (n, &row.key)).collect();
+        let options: BTreeMap<String, (Option<String>, Option<String>)> = reader(
+            &package,
+            &root,
+            &utility,
+            &workspace,
+            &json!({"members": names, "report_modules": report_modules, "key_options": wanted}),
+            false,
+        )?;
+        let mut aliases = Names::new();
+        for (name, target) in &index.targets {
+            let (current, alternate) = options.get(name).ok_or("missing report key options")?;
+            let matches = current.as_ref() == Some(&target.key);
+            if use_published_alias(matches, alternate.as_ref() == Some(&target.key)) {
+                aliases.insert(name.clone());
+            } else if !candidates {
+                require(matches, format!("no matching report key for {name}"))?;
+            }
+        }
         let hits: Names = reader(
             &package,
             &root,
@@ -782,7 +810,8 @@ mod runtime {
             &workspace,
             &json!({
                 "members": names, "report_modules": report_modules, "restore": {
-                    "index": index, "archive": directory.join("report.tar.gz"), "candidates": candidates
+                    "index": index, "archive": directory.join("report.tar.gz"),
+                    "candidates": candidates, "published_aliases": aliases
                 }
             }),
             false,

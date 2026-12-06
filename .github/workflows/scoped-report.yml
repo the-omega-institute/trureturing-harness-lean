@@ -42,6 +42,8 @@ jobs:
           verifier=$(mise which verus)
           "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 \
             scoped-report/src/policy.rs -o "$RUNNER_TEMP/scoped-policy.rlib"
+          "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 \
+            scoped-report/examples/package.rs -o "$RUNNER_TEMP/scoped-package.rlib"
       - name: Install the Python used by Inspector checks
         if: matrix.platform != 'linux-aarch64'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
@@ -83,7 +85,8 @@ jobs:
           retention-days: 3
       - name: Package the host-facing scoped report command
         run: |
-          bash scoped-report/package.sh scoped-report/target/release/trureturing-scoped-report \
+          cargo run --locked --release --example package --manifest-path scoped-report/Cargo.toml -- \
+            scoped-report/target/release/trureturing-scoped-report \
             "$RUNNER_TEMP/trureturing-lean-report-${{ matrix.platform }}.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

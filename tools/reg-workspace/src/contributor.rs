@@ -80,7 +80,7 @@ pub(super) fn run(phase: &str, source: &Path, target: &Path) -> ExitCode {
                 .join(".config/mise/conf.d/reg-interface.toml")
                 .is_file())
     {
-        return ExitCode::from(78);
+        return ExitCode::from(crate::policy::contributor_exit(true, false));
     }
     let distribution = match selected(&source.join("Meta/local-gate"), RUNTIME, None) {
         Ok(path) => path,
@@ -100,18 +100,10 @@ pub(super) fn run(phase: &str, source: &Path, target: &Path) -> ExitCode {
             .and_then(|_| crate::cli::prepare_and_check(target))
             .and_then(|_| crate::materialized::restore(target, &distribution, "check-materialized"))
     };
+    let accepted = outcome.is_ok();
     match outcome {
-        Ok(()) => {
-            println!("{{}}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("Reg workspace: {error}");
-            if phase == "check" {
-                ExitCode::from(78)
-            } else {
-                ExitCode::FAILURE
-            }
-        }
+        Ok(()) => println!("{{}}"),
+        Err(error) => eprintln!("Reg workspace: {error}"),
     }
+    ExitCode::from(crate::policy::contributor_exit(phase == "check", accepted))
 }

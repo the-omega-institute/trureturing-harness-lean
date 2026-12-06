@@ -910,6 +910,16 @@
             "version": "0.2026.04.24.f8e1704",
             "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
           }
+        },
+        "inspect_build_work": {
+          "operation": "verify.inspector-build-work",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/lean-inspector/build_work.py",
+            "tools/lean-inspector/tests/test_streaming.py"
+          ]
         }
       }
     }

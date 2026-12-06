@@ -782,6 +782,20 @@ raise SystemExit(37)
         self.assertFalse(latest[-1]['success'])
 
 class EntryPointTests(unittest.TestCase):
+    def test_compiled_modules_require_an_output_and_successful_lean_caption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            objects = root / '.lake/build/lib/lean/Project'
+            objects.mkdir(parents=True)
+            for name in ('Selected', 'OtherFacet', 'NoCaption'):
+                (objects / (name + '.olean')).touch()
+            (root / 'report.stdout.log').write_text(
+                '✔ [1/4] Built repo/Project.Selected:lean (1s)\n'
+                '✔ [2/4] Built repo/Project.Missing:lean\n'
+                '✔ [3/4] Built repo/Project.OtherFacet:c\n')
+            (root / 'report.stderr.log').write_text('✔ [4/4] Built repo/Project.Selected\n')
+            self.assertEqual(scoped.compiled_modules(root, root), ['Project.Selected'])
+
     def test_prebuilt_utility_producer_is_required_and_its_failure_stops_preparation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

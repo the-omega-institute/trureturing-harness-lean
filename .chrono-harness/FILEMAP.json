@@ -2646,6 +2646,27 @@
       }
     },
     {
+      "path": "tools/scripts/report/lean-report-selection.py",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_streaming.py",
+            "operation": "verify.inspector-selection"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/lean-inspector/build_work.py",
       "owner": "scoped-report",
       "surface": "product",
@@ -2874,7 +2895,8 @@
         "verify.inspector-native",
         "verify.scoped-report-entry",
         "verify.scoped-report-assembly-tests",
-        "verify.inspector-build-work"
+        "verify.inspector-build-work",
+        "verify.inspector-selection"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300

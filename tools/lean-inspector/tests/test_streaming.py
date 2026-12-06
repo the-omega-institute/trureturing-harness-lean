@@ -1,4 +1,5 @@
 """Byte and failure regressions for the statement-v1 stream contract."""
+import importlib
 import io
 import json
 import os
@@ -782,6 +783,23 @@ raise SystemExit(37)
         self.assertFalse(latest[-1]['success'])
 
 class EntryPointTests(unittest.TestCase):
+    def test_report_selection_requires_unique_lean_module_names(self):
+        report_scripts = Path(__file__).resolve().parents[2] / 'scripts/report'
+        with patch.object(sys, 'path', [str(report_scripts), *sys.path]):
+            selection = importlib.import_module('lean-report-selection')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = manifest_fixture(root)
+            policy = json.loads(manifest.read_text())
+            policy['report_modules']['include'] = [dict(pattern='**/*.lean', optional=False)]
+            manifest.write_text(json.dumps(policy))
+            (root / 'Project').mkdir()
+            (root / 'Project/Root.lean').touch()
+            self.assertEqual(selection.Selection(root).modules(), {'Project.Root': 'Project/Root.lean'})
+            (root / 'Project.Root.lean').touch()
+            with self.assertRaisesRegex(ValueError, 'conflicting module name Project[.]Root'):
+                selection.Selection(root)
+
     def test_compiled_modules_require_an_output_and_successful_lean_caption(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

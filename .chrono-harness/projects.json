@@ -920,6 +920,16 @@
             "tools/lean-inspector/build_work.py",
             "tools/lean-inspector/tests/test_streaming.py"
           ]
+        },
+        "inspect_selection": {
+          "operation": "verify.inspector-selection",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-unittest",
+            "tools/scripts/report/lean-report-selection.py",
+            "tools/lean-inspector/tests/test_streaming.py"
+          ]
         }
       }
     }

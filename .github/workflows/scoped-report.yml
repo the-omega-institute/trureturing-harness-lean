@@ -157,6 +157,14 @@ jobs:
           (
             cd "$GITHUB_WORKSPACE"
             export LEAN_PATH="$lean_path"
+            mkdir -p "$archive/imports"
+            jq -r '.scripts[] | select(.id == "scoped-report-policy") | .actions[] |
+              select(.tool == "chrono-harness" and .argv[1] == "lean-import") |
+              [.operation] + .argv | @tsv' .chrono-harness/projects.json |
+            while IFS=$'\t' read -r operation mode kind source consumer source_module consumer_module; do
+              "$harness" "$mode" "$kind" "$source" "$consumer" "$source_module" "$consumer_module" \
+                > "$archive/imports/$operation.json"
+            done
             "$harness" native-source-v1 lean-check \
               tools/lean-inspector/Inspector.lean \
               tools/lean-inspector/tests/RegisteredInspector.lean > "$archive/producer-receipt.json"

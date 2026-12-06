@@ -1,10 +1,10 @@
 #![cfg(not(verus_keep_ghost))]
 
 use crate::command::{git, matches, pattern, tree, Result, CONTENT};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use toml_edit::{Array, DocumentMut, Item, Value};
 
-const ROOT: &str = "Meta/FILEMAP.toml";
+pub(super) const ROOT: &str = "Meta/FILEMAP.toml";
 
 fn document(repo: &str, commit: &str, path: &str) -> Result<DocumentMut> {
     let raw = git(repo, &["show", &format!("{commit}:{path}")], None)?;
@@ -152,8 +152,13 @@ pub(super) fn paired(
         let row = historical_row(original_row, name)?;
         additions.insert(name.as_str(), row);
     }
+    insert_rows(&mut root, additions)?;
+    Ok(root.to_string())
+}
+
+fn insert_rows(root: &mut DocumentMut, additions: BTreeMap<&str, Value>) -> Result<()> {
     if !additions.is_empty() {
-        let mut files = rows(&root)?;
+        let mut files = rows(root)?;
         for (name, row) in additions {
             let mut location = files.len();
             for (index, existing) in files.iter().enumerate() {
@@ -166,12 +171,102 @@ pub(super) fn paired(
         }
         root["files"] = Item::Value(Value::Array(files));
     }
+    Ok(())
+}
+
+/// Keep the historical owners and give each newly projected input its selected owner.
+pub(super) fn reference_profiles(
+    candidate: &str,
+    revision: &str,
+    historical: &str,
+    head: &str,
+    paths: &BTreeSet<String>,
+) -> Result<String> {
+    let mut root = document(historical, head, ROOT)?;
+    let original = registered(&root, historical, head)?;
+    let current = registered(&document(candidate, revision, ROOT)?, candidate, revision)?;
+    let mut additions = BTreeMap::new();
+    for path in paths {
+        let selected = owner(&current, path)?
+            .ok_or_else(|| format!("missing candidate FILEMAP registration for {path}"))?;
+        if crate::policy::add_profile_owner(owner(&original, path)?.is_some()) {
+            if original
+                .iter()
+                .any(|entry| rule(&entry.row).ok() == Some(path.as_str()))
+            {
+                return Err(format!("historical FILEMAP explicitly excludes {path}").into());
+            }
+            additions.insert(path.as_str(), historical_row(selected, path)?);
+        }
+    }
+    insert_rows(&mut root, additions)?;
     Ok(root.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_profiles_fill_only_missing_historical_owners() {
+        use std::fs;
+        let repo = tempfile::tempdir().unwrap();
+        let cwd = repo.path().to_str().unwrap();
+        let run = |args: &[&str]| git(cwd, args, None).unwrap();
+        run(&["init", "-q"]);
+        fs::create_dir(repo.path().join("Meta")).unwrap();
+        let commit = |document: &str| {
+            fs::write(repo.path().join(ROOT), document).unwrap();
+            run(&["add", "Meta"]);
+            run(&[
+                "-c",
+                "user.name=Benchmark",
+                "-c",
+                "user.email=benchmark@invalid",
+                "commit",
+                "-qm",
+                "register",
+            ]);
+            crate::comparison::oid(run(&["rev-parse", "HEAD"])).unwrap()
+        };
+        let prefix = ".config/mise/conf.d";
+        let literal =
+            |file: &str| format!(r#"{{ pattern = "{prefix}/{file}.toml", kind = "program" }}"#);
+        let row = |file: &str| format!("  {},\n", literal(file));
+        let root = |entries: &str| {
+            format!(
+                "# historical owners\ninclude = [\"FILEMAP.tools.toml\"]\nfiles = [\n{entries}]\n"
+            )
+        };
+        fs::write(
+            repo.path().join("Meta/FILEMAP.tools.toml"),
+            format!("files = [{}]\n", literal("existing")),
+        )
+        .unwrap();
+        let historical = root(&row("legacy"));
+        let prior = commit(&historical);
+        let expected = root(&(row("inspector") + &row("legacy") + &row("scoped")));
+        let candidate = commit(&root(&(row("inspector") + &row("scoped"))));
+        let profiles: BTreeSet<_> = ["existing", "inspector", "scoped"]
+            .map(|p| format!("{prefix}/{p}.toml"))
+            .into();
+        let project =
+            |current: &str, old: &str| reference_profiles(cwd, current, cwd, old, &profiles);
+        assert_eq!(project(&candidate, &prior).unwrap(), expected);
+        let paired = commit(&expected);
+        assert_eq!(project(&candidate, &paired).unwrap(), expected);
+        assert!(project(&prior, &prior)
+            .unwrap_err()
+            .to_string()
+            .contains("missing candidate"));
+        let ambiguous = commit(&root(&(row("inspector") + &row("scoped") + &row("*"))));
+        for result in [project(&ambiguous, &prior), project(&candidate, &ambiguous)] {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("multiple FILEMAP registrations"));
+        }
+    }
 
     #[test]
     fn a_retired_wildcard_registers_only_the_single_observed_path() {

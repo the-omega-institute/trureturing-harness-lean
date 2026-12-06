@@ -55,3 +55,9 @@ pub fn project_protected_admission(candidate_has_pin: bool, binding_registered: 
 pub fn exact_content_delta(original_length: usize, identical: bool) -> bool {
     original_length > 0 && identical
 }
+
+/// An additional report profile needs an owner only if the historical registry has none.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == !historical_owner))]
+pub fn add_profile_owner(historical_owner: bool) -> bool {
+    !historical_owner
+}

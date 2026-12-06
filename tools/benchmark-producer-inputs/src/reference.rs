@@ -224,13 +224,30 @@ pub(super) fn pair(
         data.push(b'\n');
         data
     };
-    let id = String::from_utf8(git(
-        candidate,
-        &["hash-object", "-w", "--stdin"],
-        Some(&effective),
-    )?)?;
-    selected.insert(MANIFEST.into(), format!("100644 blob {}", id.trim()));
-    paths.insert(MANIFEST.into());
+    let filemap = crate::filemap::ROOT;
+    let prior_filemap = get(historical, head, &old, filemap)?;
+    if !old[filemap].starts_with("100644 blob ") {
+        return Err("the historical FILEMAP must have mode 100644".into());
+    }
+    if comparison["candidate_files_sha256"][filemap]
+        != hash(&get(candidate, revision, &current, filemap)?)
+    {
+        return Err("candidate FILEMAP differs from the comparison".into());
+    }
+    let paired_filemap =
+        crate::filemap::reference_profiles(candidate, revision, historical, head, &paths)?;
+    for (name, data) in [
+        (MANIFEST, effective.as_slice()),
+        (filemap, paired_filemap.as_bytes()),
+    ] {
+        let id = String::from_utf8(git(
+            candidate,
+            &["hash-object", "-w", "--stdin"],
+            Some(data),
+        )?)?;
+        selected.insert(name.into(), format!("100644 blob {}", id.trim()));
+        paths.insert(name.into());
+    }
     let temporary = tempfile::tempdir()?;
     let index = temporary.path().join("selected");
     let mut entries = Vec::new();
@@ -261,6 +278,7 @@ pub(super) fn pair(
     )?;
     let receipt = json!({"candidate":revision,"historical":head,"candidate_registration":hash(&latest),
         "historical_registration":hash(&prior),"paired_registration":hash(&effective),"profiles":profiles,
+        "filemap":{"historical":hash(&prior_filemap),"paired":hash(paired_filemap.as_bytes())},
         "candidate_lock":candidate_lock.as_deref().map(frame).transpose()?,"historical_lock":frame(&historical_lock)?,
         "issuer_sources":sources(historical,&prior)?});
     issuer_digests(&receipt)?;
@@ -308,6 +326,16 @@ pub(super) fn bind_base(historical: &str, head: &str, candidate: &str, paired: &
         paths.push((name, &identity["sha256"], Some(blob)));
     }
     paths.push((MANIFEST, &proof["paired_registration"], None));
+    if let Some(registry) = proof.get("filemap") {
+        let name = crate::filemap::ROOT;
+        let historical_map = git(historical, &["show", &format!("{head}:{name}")], None)?;
+        if registry["historical"] != hash(&historical_map) {
+            return Err("historical FILEMAP differs from the paired registration".into());
+        }
+        if registry["paired"] != registry["historical"] {
+            paths.push((name, &registry["paired"], None));
+        }
+    }
     let temporary = tempfile::tempdir()?;
     let index = temporary.path().join("index");
     let indexed =
@@ -566,6 +594,9 @@ mod tests {
         run(&["config", "user.email", "benchmark@invalid"]);
         fs::write(repo.join("content"), "first").unwrap();
         fs::write(repo.join(MANIFEST), "old").unwrap();
+        let filemap = crate::filemap::ROOT;
+        fs::create_dir(repo.join("Meta")).unwrap();
+        fs::write(repo.join(filemap), "historical owners").unwrap();
         run(&["add", "."]);
         run(&["commit", "-qm", "parent"]);
         let base = rev("HEAD");
@@ -587,12 +618,14 @@ mod tests {
         fs::create_dir_all(repo.join(".config/mise/conf.d")).unwrap();
         fs::write(repo.join(profile), "profile").unwrap();
         fs::write(repo.join(MANIFEST), "new").unwrap();
+        fs::write(repo.join(filemap), "paired owners").unwrap();
         run(&["add", "."]);
         let changed = b"content\0";
         fs::write(area.join("changed"), changed).unwrap();
         write_json(
             &area.join(PAIR),
             &json!({"candidate":head,"historical":head,
+            "filemap":{"historical":hash(b"historical owners"), "paired":hash(b"paired owners")},
             "profiles":{(profile):{"sha256":hash(b"profile"),"blob":format!("100644 blob {}",rev(&format!(":{profile}")))}},"paired_registration":hash(b"new")}),
         )
         .unwrap();
@@ -612,6 +645,9 @@ mod tests {
         assert_eq!(bound["other"], true);
         bind().unwrap();
         assert_eq!(read(&plan).unwrap(), bound);
+        fs::write(repo.join(filemap), "unexpected owner").unwrap();
+        assert!(bind().is_err());
+        fs::write(repo.join(filemap), "paired owners").unwrap();
         fs::write(repo.join(profile), "different").unwrap();
         assert!(bind().is_err());
         fs::write(repo.join(profile), "profile").unwrap();

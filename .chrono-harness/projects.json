@@ -2184,6 +2184,270 @@
             "LeanInformationAuditInterface.Contract.Catalog",
             "LeanInformationAuditRegTests.ContractTypeCarrierFixture"
           ]
+        },
+        "check_reg_import_lean_information_audit_interface_contract_catalog_into_contract_seal_fixtures_reg_catalogs_pointwise_disequality_sealed_catalog": {
+          "operation": "verify.inspector-reg-import-lean-information-audit-interface-contract-catalog-into-contract-seal-fixtures-reg-catalogs-pointwise-disequality-sealed-catalog",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractSealFixtures/Reg/Catalogs/PointwiseDisequality/SealedCatalog.lean",
+            "LeanInformationAuditInterface.Contract.Catalog",
+            "LeanInformationAuditRegTests.ContractSealFixtures.Reg.Catalogs.PointwiseDisequality.SealedCatalog"
+          ]
+        },
+        "check_reg_import_lean_information_audit_interface_contract_registration_into_contract_exact_policy": {
+          "operation": "verify.inspector-reg-import-lean-information-audit-interface-contract-registration-into-contract-exact-policy",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Registration.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractExactPolicy.lean",
+            "LeanInformationAuditInterface.Contract.Registration",
+            "LeanInformationAuditRegTests.ContractExactPolicy"
+          ]
+        },
+        "check_reg_import_lean_information_audit_interface_contract_registration_into_contract_inference": {
+          "operation": "verify.inspector-reg-import-lean-information-audit-interface-contract-registration-into-contract-inference",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Registration.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractInference.lean",
+            "LeanInformationAuditInterface.Contract.Registration",
+            "LeanInformationAuditRegTests.ContractInference"
+          ]
+        },
+        "check_reg_import_lean_information_audit_interface_contract_registration_into_contract_path_fixtures_reg_d5_mirror_sealed_catalog": {
+          "operation": "verify.inspector-reg-import-lean-information-audit-interface-contract-registration-into-contract-path-fixtures-reg-d5-mirror-sealed-catalog",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Registration.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/D5/Mirror/SealedCatalog.lean",
+            "LeanInformationAuditInterface.Contract.Registration",
+            "LeanInformationAuditRegTests.ContractPathFixtures.Reg.D5.Mirror.SealedCatalog"
+          ]
+        },
+        "check_reg_import_projection_projection_counts_into_research_projection_reflected_bridge": {
+          "operation": "verify.inspector-reg-import-projection-projection-counts-into-research-projection-reflected-bridge",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionCounts.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/ReflectedBridge.lean",
+            "LeanInformationAuditRegAnalysis.Projection.ProjectionCounts",
+            "LeanInformationAuditRegTests.Research.Projection.ReflectedBridge"
+          ]
+        },
+        "check_reg_import_projection_projection_kernel_into_research_projection_kernel_laws": {
+          "operation": "verify.inspector-reg-import-projection-projection-kernel-into-research-projection-kernel-laws",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionKernel.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/Projection/KernelLaws.lean",
+            "LeanInformationAuditRegAnalysis.Projection.ProjectionKernel",
+            "LeanInformationAuditRegTests.Research.Projection.KernelLaws"
+          ]
+        },
+        "check_reg_import_projection_projection_refinement_into_projection_projection_kernel": {
+          "operation": "verify.inspector-reg-import-projection-projection-refinement-into-projection-projection-kernel",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionRefinement.lean",
+            "tools/lean-inspector/LeanInformationAuditRegAnalysis/Projection/ProjectionKernel.lean",
+            "LeanInformationAuditRegAnalysis.Projection.ProjectionRefinement",
+            "LeanInformationAuditRegAnalysis.Projection.ProjectionKernel"
+          ]
+        },
+        "check_reg_import_contract_assertions_into_contract_exact_policy": {
+          "operation": "verify.inspector-reg-import-contract-assertions-into-contract-exact-policy",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractAssertions.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractExactPolicy.lean",
+            "LeanInformationAuditRegTests.ContractAssertions",
+            "LeanInformationAuditRegTests.ContractExactPolicy"
+          ]
+        },
+        "check_reg_import_contract_fixtures_into_contract_target_head": {
+          "operation": "verify.inspector-reg-import-contract-fixtures-into-contract-target-head",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractFixtures.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractTargetHead.lean",
+            "LeanInformationAuditRegTests.ContractFixtures",
+            "LeanInformationAuditRegTests.ContractTargetHead"
+          ]
+        },
+        "check_reg_import_contract_guards_into_contract_literals": {
+          "operation": "verify.inspector-reg-import-contract-guards-into-contract-literals",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractGuards.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractLiterals.lean",
+            "LeanInformationAuditRegTests.ContractGuards",
+            "LeanInformationAuditRegTests.ContractLiterals"
+          ]
+        },
+        "check_reg_import_contract_guards_into_contract_reference_heads": {
+          "operation": "verify.inspector-reg-import-contract-guards-into-contract-reference-heads",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractGuards.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractReferenceHeads.lean",
+            "LeanInformationAuditRegTests.ContractGuards",
+            "LeanInformationAuditRegTests.ContractReferenceHeads"
+          ]
+        },
+        "check_reg_import_contract_guards_into_contract_target_head": {
+          "operation": "verify.inspector-reg-import-contract-guards-into-contract-target-head",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractGuards.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractTargetHead.lean",
+            "LeanInformationAuditRegTests.ContractGuards",
+            "LeanInformationAuditRegTests.ContractTargetHead"
+          ]
+        },
+        "check_reg_import_contract_path_fixtures_reg_d5_mirror_root_catalog_into_contract_path_fixtures_reg_catalogs_membership_root_catalog": {
+          "operation": "verify.inspector-reg-import-contract-path-fixtures-reg-d5-mirror-root-catalog-into-contract-path-fixtures-reg-catalogs-membership-root-catalog",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/D5/Mirror/RootCatalog.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/ContractPathFixtures/Reg/Catalogs/Membership/RootCatalog.lean",
+            "LeanInformationAuditRegTests.ContractPathFixtures.Reg.D5.Mirror.RootCatalog",
+            "LeanInformationAuditRegTests.ContractPathFixtures.Reg.Catalogs.Membership.RootCatalog"
+          ]
+        },
+        "check_reg_import_fixtures_provenance_into_compiled_provenance": {
+          "operation": "verify.inspector-reg-import-fixtures-provenance-into-compiled-provenance",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Fixtures/Provenance.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/CompiledProvenance.lean",
+            "LeanInformationAuditRegTests.Fixtures.Provenance",
+            "LeanInformationAuditRegTests.CompiledProvenance"
+          ]
+        },
+        "check_reg_import_native_capacity_left_into_native_capacity_shared_right": {
+          "operation": "verify.inspector-reg-import-native-capacity-left-into-native-capacity-shared-right",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/Left.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/SharedRight.lean",
+            "LeanInformationAuditRegTests.NativeCapacity.Left",
+            "LeanInformationAuditRegTests.NativeCapacity.SharedRight"
+          ]
+        },
+        "check_reg_import_native_capacity_source_into_native_capacity_conflict_right": {
+          "operation": "verify.inspector-reg-import-native-capacity-source-into-native-capacity-conflict-right",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/Source.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/ConflictRight.lean",
+            "LeanInformationAuditRegTests.NativeCapacity.Source",
+            "LeanInformationAuditRegTests.NativeCapacity.ConflictRight"
+          ]
+        },
+        "check_reg_import_native_capacity_source_into_native_capacity_left": {
+          "operation": "verify.inspector-reg-import-native-capacity-source-into-native-capacity-left",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/Source.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/Left.lean",
+            "LeanInformationAuditRegTests.NativeCapacity.Source",
+            "LeanInformationAuditRegTests.NativeCapacity.Left"
+          ]
+        },
+        "check_reg_import_native_capacity_source_into_native_capacity_right": {
+          "operation": "verify.inspector-reg-import-native-capacity-source-into-native-capacity-right",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/Source.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/Right.lean",
+            "LeanInformationAuditRegTests.NativeCapacity.Source",
+            "LeanInformationAuditRegTests.NativeCapacity.Right"
+          ]
+        },
+        "check_reg_import_native_capacity_source_into_native_capacity_shared_right": {
+          "operation": "verify.inspector-reg-import-native-capacity-source-into-native-capacity-shared-right",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/Source.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/NativeCapacity/SharedRight.lean",
+            "LeanInformationAuditRegTests.NativeCapacity.Source",
+            "LeanInformationAuditRegTests.NativeCapacity.SharedRight"
+          ]
+        },
+        "check_reg_import_research_occurrence_imported_arena_alignment_source_into_research_occurrence_imported_arena_contract_source": {
+          "operation": "verify.inspector-reg-import-research-occurrence-imported-arena-alignment-source-into-research-occurrence-imported-arena-contract-source",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/Occurrence/ImportedArenaAlignmentSource.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/Occurrence/ImportedArenaContractSource.lean",
+            "LeanInformationAuditRegTests.Research.Occurrence.ImportedArenaAlignmentSource",
+            "LeanInformationAuditRegTests.Research.Occurrence.ImportedArenaContractSource"
+          ]
+        },
+        "check_reg_import_research_occurrence_imported_arena_source_into_research_occurrence_imported_arena_alignment_source": {
+          "operation": "verify.inspector-reg-import-research-occurrence-imported-arena-source-into-research-occurrence-imported-arena-alignment-source",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/Occurrence/ImportedArenaSource.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/Occurrence/ImportedArenaAlignmentSource.lean",
+            "LeanInformationAuditRegTests.Research.Occurrence.ImportedArenaSource",
+            "LeanInformationAuditRegTests.Research.Occurrence.ImportedArenaAlignmentSource"
+          ]
+        },
+        "check_reg_import_research_registration_gates_native_coherence_modern_dependency_into_research_registration_gates_native_coherence_modern": {
+          "operation": "verify.inspector-reg-import-research-registration-gates-native-coherence-modern-dependency-into-research-registration-gates-native-coherence-modern",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "lean-import",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/NativeCoherence/ModernDependency.lean",
+            "tools/lean-inspector/LeanInformationAuditRegTests/Research/RegistrationGates/NativeCoherence/Modern.lean",
+            "LeanInformationAuditRegTests.Research.RegistrationGates.NativeCoherence.ModernDependency",
+            "LeanInformationAuditRegTests.Research.RegistrationGates.NativeCoherence.Modern"
+          ]
         }
       }
     }

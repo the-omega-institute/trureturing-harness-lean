@@ -15,8 +15,8 @@ Lake 将每个模块的原生报告及 trace 保存在 `.lake/build/lean-inspect
 
 ## 主仓调用方式
 
-`lean-report-prepare` 先准备选中模块的编译产物和读取器。普通宿主的 `lean-report-scoped` 调用固定发行的 `trureturing-lean-report produce`。去掉整包 pin 的宿主由独立工作区运行这两个入口。上面的 Make 命令和目标模块适用于这两种配置。[主仓 Make 入口](https://github.com/the-omega-institute/trureturing/blob/f625a55ee678d8aca3a2faf857b59494ae75132f/Makefile#L260)
+在主仓运行上面的两条 Make 命令。`lean-report-prepare` 准备所选模块的编译产物与读取器。`lean-report-scoped` 默认调用固定发行的 `trureturing-lean-report produce`。设置 `STRATALINT_REPORT_FACT_SELECTION` 并传入非空值时，主仓选择受保护的 Inspector。[主仓 Make 入口](https://github.com/the-omega-institute/trureturing/blob/f518c7256f1ae5dc80d5de7bef9fc0db9cc59ed3/Makefile#L305)
 
-显式设置 `STRATALINT_REPORT_FACT_SELECTION` 时，主仓调用历史 `tools/scripts/report/lean-report-scoped.sh`。它启动的 Python 读取器默认使用 `direct`，从已编译工作区读取模块导出、报告输入和 Lake trace。`STRATALINT_SCOPED_REPORT_DRIVER=lake` 切换到 Lake。缺少或失效的已编译输入会提示重新执行 `lean-report-prepare`。这个开关属于该脚本入口。[整包入口及读取器](https://github.com/the-omega-institute/trureturing-tools/blob/942798795e9ea8f24cbeef6d08e037976981ce09/tools/lean-inspector/scoped.py)
+调试受保护报告时，可同时设置 `STRATALINT_SCOPED_REPORT_DRIVER=direct` 或 `lake`。在带整包的检出中，这一组合进入 `tools/scripts/report/lean-report-scoped.sh`。`direct` 读取已编译的模块、报告输入和 Lake trace，`lake` 调用 Lake。输入过期时按诊断重跑 `make lean-report-prepare`。[历史脚本](https://github.com/the-omega-institute/trureturing-tools/blob/474c7ba542553cc012cc8f4e3f412f38f967d45d/tools/scripts/report/lean-report-scoped.sh)
 
-[主仓缓存与检查契约](https://github.com/the-omega-institute/trureturing/blob/f625a55ee678d8aca3a2faf857b59494ae75132f/docs/develop/spec/golden-ledger-repo-spec.md#a22-ci-cache-flow)
+移除整包后，主仓从固定工作区运行准备和报告入口。报告工作区在 `STRATALINT_SCOPED_REPORT_DRIVER` 未设置时调用已安装的 Inspector。显式设置时，它启动随工作区发行的 Python 读取器，支持 `direct` 和 `lake`。空值或其他值会报错。[工作区的命令选择](https://github.com/the-omega-institute/trureturing-harness-lean/blob/0eb8254a847258005b14dc7e157df60bfc94ecbc/tools/compiled-judge-runtime/src/runtime.rs#L440) · [主仓缓存与检查契约](https://github.com/the-omega-institute/trureturing/blob/f518c7256f1ae5dc80d5de7bef9fc0db9cc59ed3/docs/develop/spec/golden-ledger-repo-spec.md#a22-ci-cache-flow)

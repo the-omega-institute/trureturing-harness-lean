@@ -318,3 +318,45 @@ impl<'de> Deserialize<'de> for Unique {
         decoder.deserialize_any(JsonVisitor)
     }
 }
+
+/// Compare the selected Inspector distribution with the checkout's direct Git inputs.
+/// The host owns Omega separately. The published Inspector workspaces inherit the remaining pins.
+pub fn inspector_inputs(root: &Manifest, workspace: &Manifest) -> Result<()> {
+    if workspace.packages_dir.as_deref() != Some("../../.lake/packages") {
+        return Err("unexpected Inspector package directory".into());
+    }
+    let rows = |manifest: &Manifest, inspector: bool| -> Result<Vec<Vec<u8>>> {
+        let mut rows = Vec::new();
+        for p in &manifest.packages {
+            if let Source::Git {
+                url,
+                rev,
+                input_rev,
+                sub_dir,
+            } = &p.source
+            {
+                if !inspector && p.name == "omegamath" {
+                    continue;
+                }
+                if inspector && !p.inherited {
+                    return Err("Inspector Git dependency is not inherited".into());
+                }
+                rows.push(serde_json::to_vec(&(
+                    &p.name,
+                    url,
+                    rev,
+                    input_rev,
+                    sub_dir,
+                    &p.config_file,
+                    &p.manifest_file,
+                ))?);
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    };
+    if !policy::complete_scope(&rows(root, false)?, &rows(workspace, true)?) {
+        return Err(GIT_ERROR.into());
+    }
+    Ok(())
+}

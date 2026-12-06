@@ -673,3 +673,158 @@ fn no_omega_or_sparse_prepare_preserves_host_imports() {
     fixture.succeeds("prepare", &json!({}));
     assert_eq!(fs::read(&stale).unwrap(), b"keep");
 }
+
+#[test]
+fn restores_only_published_materialized_members_and_preserves_the_previous_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("host");
+    let runtime = temp.path().join("selected-runtime");
+    for workspace in WORKSPACES {
+        let config = if workspace == "lean-inspector" {
+            "lakefile.lean"
+        } else {
+            "lakefile.toml"
+        };
+        for name in ["lake-manifest.json", config] {
+            for root in [&host, &runtime] {
+                write(
+                    &root.join("tools").join(workspace).join(name),
+                    format!("{workspace}/{name}"),
+                );
+            }
+        }
+    }
+    let apply = |mode: &str| {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-reg-workspace"))
+            .arg(mode)
+            .arg(&host)
+            .arg(&runtime)
+            .output()
+            .unwrap()
+    };
+    assert!(apply("check-materialized").status.success());
+    let tools = host.join("tools");
+    let broken = tools.join("lean-inspector-reg/lake-manifest.json");
+    let missing = tools.join("lean-inspector-interface/lake-manifest.json");
+    write(&broken, "contributor bytes");
+    fs::remove_file(&missing).unwrap();
+    write(&tools.join("retained-file"), "unrelated contributor file");
+    assert!(apply("admit-materialized").status.success());
+    assert!(!apply("check-materialized").status.success());
+    assert!(!host.join("build").exists());
+    assert!(apply("restore-materialized").status.success());
+    assert!(apply("check-materialized").status.success());
+    assert_eq!(
+        fs::read(&broken).unwrap(),
+        b"lean-inspector-reg/lake-manifest.json"
+    );
+    assert_eq!(
+        fs::read(&missing).unwrap(),
+        b"lean-inspector-interface/lake-manifest.json"
+    );
+    let recovery = host.join("build/retained-inspectors");
+    let saved = fs::read_dir(&recovery)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|entry| entry.is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        fs::read(saved[0].join("tools/lean-inspector-reg/lake-manifest.json")).unwrap(),
+        b"contributor bytes"
+    );
+    assert_eq!(
+        fs::read(saved[0].join("tools/retained-file")).unwrap(),
+        b"unrelated contributor file"
+    );
+    assert_eq!(
+        fs::read(tools.join("retained-file")).unwrap(),
+        b"unrelated contributor file"
+    );
+    assert!(!saved[0]
+        .join("tools/lean-inspector-interface/lake-manifest.json")
+        .exists());
+    assert!(apply("restore-materialized").status.success());
+    assert_eq!(fs::read_dir(&recovery).unwrap().count(), 2);
+}
+
+#[test]
+fn contributor_checkout_uses_the_selected_runtime_and_preserves_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new(false, true);
+    let host = fixture.root();
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path().join("runtime");
+    let mut mathlib = fixture.omega.clone();
+    mathlib["name"] = json!("mathlib");
+    fixture.manifest("lake-manifest.json", ".lake/packages", &[mathlib.clone()]);
+    let mut reg: Value =
+        serde_json::from_slice(&fs::read(host.join("Reg/lake-manifest.json")).unwrap()).unwrap();
+    reg["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(inherited(mathlib.clone()));
+    write(&host.join("Reg/lake-manifest.json"), reg.to_string());
+    let inspector = json!({"version":"1.3.0","packagesDir":"../../.lake/packages","packages":[inherited(mathlib)]});
+    for workspace in WORKSPACES {
+        let file = if workspace == "lean-inspector" {
+            "lakefile.lean"
+        } else {
+            "lakefile.toml"
+        };
+        write(&runtime.join("tools").join(workspace).join(file), "project");
+        write(
+            &runtime
+                .join("tools")
+                .join(workspace)
+                .join("lake-manifest.json"),
+            inspector.to_string(),
+        );
+    }
+    let shim = tmp.path().join("mise");
+    write(&shim, "#!/bin/sh\ncase \"$3\" in install) exit 0;; where) printf '%s\\n' \"$SELECTED_RUNTIME\";; *) exit 2;; esac\n");
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let verifier = tmp.path().join("read-manifest");
+    write(&verifier, "#!/bin/sh\n/bin/cat > \"$CAPTURE\"\n");
+    fs::set_permissions(&verifier, fs::Permissions::from_mode(0o755)).unwrap();
+    let invoke = |phase: &str| {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-reg-workspace"))
+            .args(["prepare-contributor", phase])
+            .arg(host)
+            .arg(host)
+            .args(["HEAD", "refs/heads/dev"])
+            .env("PATH", tmp.path())
+            .env("SELECTED_RUNTIME", &runtime)
+            .env("TRURETURING_REG_MANIFEST", &verifier)
+            .env("CAPTURE", tmp.path().join("snapshot"))
+            .output()
+            .unwrap()
+    };
+    let check = invoke("check");
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(check.stdout, b"{}\n");
+    let snapshot: Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("snapshot")).unwrap()).unwrap();
+    assert_eq!(
+        snapshot["reg_manifest"],
+        fs::read_to_string(host.join("Reg/lake-manifest.json")).unwrap()
+    );
+    write(&host.join("tools/retained"), "contributor");
+    let prepare = invoke("prepare");
+    assert!(
+        prepare.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepare.stderr)
+    );
+    assert_eq!(prepare.stdout, b"{}\n");
+    assert_eq!(
+        fs::read(host.join("tools/retained")).unwrap(),
+        b"contributor"
+    );
+    fs::remove_file(host.join(MARKER)).unwrap();
+    assert_eq!(invoke("check").status.code(), Some(78));
+}

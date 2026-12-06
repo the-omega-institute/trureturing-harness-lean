@@ -29,3 +29,18 @@ The component pin file's presence selects Git-based Reg admission. Its package r
 The Rust adapter reads JSON objects for the host root, Reg locks and package overrides. With the Lake source shipped in Lean 4.35.0, omitted, `null` and `false` path `copy` values all select in-place use. The direct host dependency must be in-place. For inherited paths, `PackageEntry.inDirectory` prefixes relative in-place directories with `../` and preserves the directory string for copied paths and absolute in-place paths. Verus checks the exact Git OID predicate, the ordered package-row comparison and the selection for all three workspaces. The proof assumes that the paths supplied by the adapter identify the installed workspaces and that Lake interprets the serialized entries as typed. The host guards the workspace and supplies the authenticated archive. Git checkout and active Lake source and output identities come from the existing checkout checks and inventory.
 
 Run the repository's `mise run harness-check` for the registered proof and binary tests. The Reg workspace workflow stages the tested `trureturing-reg-workspace-PLATFORM` executable for Linux x86-64, Linux ARM64 and macOS ARM64. Select the artifacts from the workflow run for the release commit and pin the platform digest in the downstream installer. The component release series uses `reg-workspace-v0.1.0-alpha.N`; the alpha.4 interface archive and its source revision have their own pins.
+
+An already materialized set of Inspector workspaces can be checked against a host-pinned,
+installed Lean runtime. Use `check-materialized HOST_ROOT RUNTIME_ROOT` to compare its
+six manifests and lakefiles. Use `restore-materialized HOST_ROOT RUNTIME_ROOT` to repair
+a missing or modified member. The command first copies the entire previous tools tree into
+`build/retained-inspectors/previous-*/tools`, then replaces each changed regular member.
+Unrelated contributor files remain at their active paths. The writing operation holds the local
+materialization lock and coordinates with the historical install lock when that installer is present.
+Run `admit-materialized HOST_ROOT RUNTIME_ROOT` to examine a repairable layout without writing. The host supplies the runtime
+installation and verifies its selected version.
+
+Before selecting a materialized repair, run `check-materialized-pins HOST_ROOT RUNTIME_ROOT`.
+It requires each runtime workspace to inherit the ordinary root Git pin multiset and use the
+shared Lake package directory. The separately configured Omega dependency is supplied by
+the registered workspace overrides.

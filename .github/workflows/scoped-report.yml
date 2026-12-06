@@ -75,12 +75,132 @@ jobs:
           "$harness" native-source-v1 python-unittest \
             tools/lean-inspector/scoped.py \
             tools/lean-inspector/tests/test_streaming.py > "$receipts/python.json"
+          "$harness" native-source-v1 lean-check \
+            tools/lean-inspector/InformationSourceFixture.lean \
+            tools/lean-inspector/tests/RegisteredMetadataReadout.lean > "$receipts/metadata.json"
       - name: Preserve compiler and unittest receipts
         if: matrix.platform != 'linux-aarch64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: inspector-native-${{ matrix.platform }}
           path: ${{ runner.temp }}/inspector-native/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Check out the consumer of the typed source interface
+        if: matrix.platform == 'linux-x86_64'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing
+          ref: faf861bcd817f4a6fbfc03fd11c5b072f019a395
+          path: .chrono-harness/state/lean-interface-host
+          persist-credentials: false
+          sparse-checkout: |
+            D5
+            Reg
+            lakefile.toml
+            lake-manifest.json
+            lean-toolchain
+          sparse-checkout-cone-mode: false
+      - name: Compile the typed source interface with its registered D5 consumer
+        if: matrix.platform == 'linux-x86_64'
+        env:
+          MATHLIB_NO_CACHE_ON_UPDATE: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="$GITHUB_WORKSPACE/.chrono-harness/state/lean-interface-host"
+          git archive HEAD -- tools/lean-inspector-interface tools/lean-inspector tools/lean-inspector-reg | tar -x -C "$host"
+          cd "$host"
+          lake exe cache get Mathlib.Algebra.BigOperators.Field Mathlib.Algebra.BigOperators.Fin \
+            Mathlib.Algebra.BigOperators.Group.Finset.Basic Mathlib.Algebra.BigOperators.Ring.Finset \
+            Mathlib.Algebra.Order.Ring.Rat Mathlib.Data.Finset.Card Mathlib.Data.Finset.Fold \
+            Mathlib.Data.Finset.SDiff Mathlib.Data.Fintype.Basic Mathlib.Data.Fintype.EquivFin \
+            Mathlib.Data.Fintype.Lattice Mathlib.Data.Fintype.Pi Mathlib.Data.Fintype.Prod \
+            Mathlib.Data.Fintype.Sum Mathlib.Data.Quot Mathlib.Data.Rat.Cast.Order \
+            Mathlib.Data.Set.Basic Mathlib.Data.Set.Card Mathlib.Data.Set.Image Mathlib.Data.Set.Lattice \
+            Mathlib.Data.Setoid.Basic Mathlib.Logic.Equiv.Sum Mathlib.Logic.Function.Basic \
+            Mathlib.Order.Fin.Basic Mathlib.Tactic.FinCases Mathlib.Tactic.TFAE
+          cd tools/lean-inspector-interface
+          archive="$RUNNER_TEMP/registered-source"
+          mkdir "$archive"
+          harness=$(cd "$GITHUB_WORKSPACE" && mise which chrono-harness)
+          lean_path=$(lake env printenv LEAN_PATH)
+          for unit in Core Analysis.Source Implementation Registration Catalog; do
+            module="LeanInformationAuditInterface.Contract.$unit"
+            fixture="tests/Registered${unit##*.}.lean"
+            lake build "+$module:olean"
+            rel="${module//./\/}"
+            (
+              cd "$GITHUB_WORKSPACE"
+              export LEAN_PATH="$lean_path"
+              "$harness" native-source-v1 lean-check \
+                "tools/lean-inspector-interface/$rel.lean" "tools/lean-inspector-interface/$fixture" \
+                > "$archive/${unit##*.}-receipt.json"
+            )
+            object="$host/.lake/build/lean-inspector/interface/lib/lean/$rel.olean"
+            cp "$object" "$archive/${unit##*.}.olean"
+            sha256sum "$rel.lean" "$fixture" "$archive/${unit##*.}.olean" >> "$archive/SHA256SUMS"
+          done
+          cd "$host/tools/lean-inspector-reg"
+          mapfile -t reg_consumers < <(jq -r '.scripts[] | select(.id == "scoped-report-policy") |
+            .actions[] | if (.operation | startswith("verify.inspector-reg-import-") or startswith("verify.inspector-catalog-consumer-")) then .argv[5]
+              elif (.operation | startswith("verify.inspector-wire-") or startswith("verify.inspector-compiler-control-") or startswith("verify.inspector-reg-fixture-")) then .argv[4] else empty end |
+            "+" + . + ":olean"' "$GITHUB_WORKSPACE/.chrono-harness/projects.json" | sort -u)
+          lake build +LeanInformationAuditRegTests.DependencyReadoutTests:olean "${reg_consumers[@]}"
+          reg_lean_path=$(lake env printenv LEAN_PATH)
+          lean_path="$reg_lean_path"
+          (
+            cd "$GITHUB_WORKSPACE"
+            export LEAN_PATH="$lean_path"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/LeanInformationAuditRegTests/DependencyReadoutTests.lean \
+              tools/lean-inspector/tests/RegisteredReadoutParts.lean > "$archive/readout-parts-receipt.json"
+          )
+          cd "$host/tools/lean-inspector"
+          lake build +DependencyReadoutMain:olean +Inspector:olean
+          lean_path=$(lake env printenv LEAN_PATH)
+          (
+            cd "$GITHUB_WORKSPACE"
+            export LEAN_PATH="$lean_path"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/LeanInformationAudit/Contract/InputDiscovery.lean \
+              tools/lean-inspector/tests/RegisteredInputDiscovery.lean > "$archive/input-discovery-receipt.json"
+            mkdir -p "$archive/imports"
+            jq -r '.scripts[] | select(.id == "scoped-report-policy") | .actions[] |
+              select(.tool == "chrono-harness" and .argv[1] == "lean-import") |
+              [.operation] + .argv | @tsv' .chrono-harness/projects.json |
+            while IFS=$'\t' read -r operation mode kind source consumer source_module consumer_module; do
+              search="$lean_path"
+              case "$operation" in
+                verify.inspector-reg-import-*|verify.inspector-wire-*|verify.inspector-compiler-control-*|verify.inspector-reg-fixture-*|verify.inspector-catalog-consumer-*) search="$reg_lean_path" ;;
+              esac
+              LEAN_PATH="$search" "$harness" "$mode" "$kind" "$source" "$consumer" "$source_module" "$consumer_module" \
+                > "$archive/imports/$operation.json"
+            done
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/Inspector.lean \
+              tools/lean-inspector/tests/RegisteredInspector.lean > "$archive/producer-receipt.json"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/LeanInformationAudit/DependencyReadout.lean \
+              tools/lean-inspector/tests/RegisteredDependencyReadout.lean > "$archive/dependency-reader-receipt.json"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/DependencyReadoutMain.lean \
+              tools/lean-inspector/tests/RegisteredReadoutCommand.lean > "$archive/readout-command-receipt.json"
+          )
+          printf '%s\n' '{"modules":["LeanInformationAuditInterface.Contract.Core","MissingRegisteredInspectorModule"]}' > "$archive/readout-request.json"
+          lake env lean --run DependencyReadoutMain.lean "$archive/readout-request.json" "$archive/readout-result.json"
+          jq -e '.modules | length == 2 and .[0].status == "ok" and
+            any(.[0].declarations[]; .name == "LeanInformationAudit.Contract.Ref") and
+            .[1].status == "read_failed" and (.[1].detail | contains("raw.missing_olean"))' "$archive/readout-result.json"
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD > "$archive/inspector-revision"
+          git -C "$host" rev-parse HEAD > "$archive/host-revision"
+          lean --version > "$archive/lean-version"
+      - name: Preserve the typed source compiler output
+        if: matrix.platform == 'linux-x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: inspector-registered-source-linux-x86_64
+          path: ${{ runner.temp }}/registered-source/
           if-no-files-found: error
           retention-days: 3
       - name: Package the host-facing scoped report command

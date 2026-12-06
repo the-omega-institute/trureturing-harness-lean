@@ -146,6 +146,23 @@ else:
 
 
 class NativePackagingTests(NativeReleaseSupport):
+    def test_native_workload_requires_four_modules_before_creating_output(self):
+        import io
+        import native_workload
+        from contextlib import redirect_stderr
+
+        output = self.root / 'undersized-workload'
+        args = ['native_workload.py', '--source-root', str(ROOT), '--output', str(output),
+                '--observer-program', 'unused.py', '--observer-library', 'unused',
+                '--lake-bin', self.lake, '--dotnet-cli', str(self.cli),
+                '--tool-path', os.environ['PATH'], '--modules', '3']
+        diagnostic = io.StringIO()
+        with patch.object(sys, 'argv', args), redirect_stderr(diagnostic), self.assertRaises(SystemExit) as error:
+            native_workload.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn('--modules must be at least 4', diagnostic.getvalue())
+        self.assertFalse(output.exists())
+
     def test_native_workload_rejects_nonfixture_before_writes(self):
         config = (self.root / 'lakefile.toml').read_text()
         cases = {

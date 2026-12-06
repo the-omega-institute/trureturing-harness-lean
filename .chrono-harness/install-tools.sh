@@ -218,12 +218,12 @@ chrono-cache chrono-harness/chrono-harness-cache preview
 chrono-ci chrono-harness/chrono-harness-ci preview
 chrono-diagnostics chrono-harness/chrono-harness-diagnostics preview
 chrono-distribution chrono-harness/chrono-harness-distribution preview
-chrono-harness chrono-harness/chrono-harness-runner preview
+chrono-harness chrono-harness/chrono-harness-runner v0.1.41-alpha.5
 chrono-host-bootstrap chrono-harness/chrono-harness-host-bootstrap preview
 chrono-host-release chrono-harness/chrono-harness-host-release preview
 chrono-inputs chrono-harness/chrono-harness-inputs preview
 chrono-instructions chrono-harness/chrono-harness-instructions preview
-chrono-judge-ci chrono-harness/chrono-harness-judge-ci preview
+chrono-judge-ci chrono-harness/chrono-harness-judge-ci v0.1.24-alpha.1
 chrono-judge-cost chrono-harness/chrono-harness-judge-cost preview
 chrono-judge-filemap chrono-harness/chrono-harness-judge-filemap preview
 chrono-judge-mixed chrono-harness/chrono-harness-judge-mixed preview

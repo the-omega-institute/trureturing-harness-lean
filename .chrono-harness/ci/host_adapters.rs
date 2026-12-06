@@ -69,6 +69,10 @@ pub fn deployed_ci_bootstrap() -> (source: &'static str) {
     include_str!("bootstrap.sh")
 }
 
+pub fn inspector_check_environment() -> (source: &'static str) {
+    include_str!("../../tools/lean-inspector/check-environment.sh")
+}
+
 pub fn deployed_installation_check() -> (source: &'static str) {
     include_str!("../check-installation.sh")
 }
@@ -78,9 +82,9 @@ pub fn deployed_tool_installer() -> (source: &'static str) {
 }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "95f749088f0f2ef85df2270c13bf87c8ab0737e760b63c0a4aee2786ad8da5ff"@),
+    ensures accepted == (digest@ == "bbe4d8f5f3c9836d81b85c1a84f7b69a0f0f808ee957803ece004b07cf9e3ed6"@),
 {
-    *digest == "95f749088f0f2ef85df2270c13bf87c8ab0737e760b63c0a4aee2786ad8da5ff".to_string()
+    *digest == "bbe4d8f5f3c9836d81b85c1a84f7b69a0f0f808ee957803ece004b07cf9e3ed6".to_string()
 }
 
 /// Both deployed files are inputs to this proof compilation and its native test.

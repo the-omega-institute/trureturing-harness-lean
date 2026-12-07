@@ -74,7 +74,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...] | report-worker prepare | report-worker run SCRIPT [ARGS...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -668,6 +668,7 @@ mod native {
         interfaces: &[(&'static str, PathBuf)],
         cache: &Path,
         guard: &File,
+        report: bool,
     ) -> Result<()> {
         let selected = Entry::RecoverCompileLayer;
         let pin = "reg-workspace.toml";
@@ -693,6 +694,27 @@ mod native {
                 .stdout(Stdio::null()),
             "prepare Reg workspace",
         )?;
+        if report {
+            let interface_sources = RUNTIME_FILES.lines().filter(|name| {
+                name.starts_with("tools/lean-inspector-interface/") && name.ends_with(".lean")
+            });
+            for name in [
+                CACHE_LAUNCHER,
+                GIT_ADAPTER,
+                "tools/lean-inspector/cached_roots.py",
+            ]
+            .into_iter()
+            .chain(interface_sources)
+            {
+                let relative = Path::new(name);
+                let parent = relative.parent().unwrap();
+                directories(package, parent, false)?;
+                require_file(&package.join(relative))?;
+                directories(stage.path(), parent, true)?;
+                fs::copy(package.join(relative), stage.path().join(relative))?;
+                paths.push(relative.to_owned());
+            }
+        }
         paths.extend(OVERRIDES.map(PathBuf::from));
         install_snapshot(root, stage.path(), &paths, guard, &selected)?;
         Ok(())
@@ -714,7 +736,15 @@ mod native {
                 "aggregate"
             }
             HostRoute::Snapshot => {
-                prepare_recovery_workspace(&root, package, &config, &interfaces, &cache, &guard)?;
+                prepare_recovery_workspace(
+                    &root,
+                    package,
+                    &config,
+                    &interfaces,
+                    &cache,
+                    &guard,
+                    false,
+                )?;
                 "managed"
             }
             HostRoute::Refuse => return Err("compiler recovery refused this host".into()),
@@ -908,14 +938,14 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
-                if suffix
-                    .first()
-                    .is_some_and(|arg| arg == "module-shard-recovery")
-                {
-                    return module_shard::run(root, &suffix[1..]).unwrap_or_else(|error| {
-                        eprintln!("module-shard-recovery: {error}");
-                        1
-                    });
+                if let Some(entry) = suffix.first().and_then(|arg| arg.to_str()) {
+                    if matches!(entry, "module-shard-recovery" | "report-worker") {
+                        return module_shard::run(root, entry == "report-worker", &suffix[1..])
+                            .unwrap_or_else(|error| {
+                                eprintln!("{entry}: {error}");
+                                1
+                            });
+                    }
                 }
                 if suffix
                     .first()

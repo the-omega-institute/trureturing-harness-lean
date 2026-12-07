@@ -31,8 +31,8 @@ jobs:
           ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
           path: pinned-tools-source
           persist-credentials: false
-      - name: Fetch the public build and cache regeneration revisions
-        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 50ebb299a24d9f9b46ba2c280def6783ae619cb4
+      - name: Fetch the public build and cache regeneration and Report reader revisions
+        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 50ebb299a24d9f9b46ba2c280def6783ae619cb4 e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
@@ -64,6 +64,13 @@ jobs:
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
+      - name: Execute the packaged report worker routing controls
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
+          COMPILED_JUDGE_TEST_PAYLOAD: ${{ runner.temp }}/compiled-judge-runtime
+        run: |
+          cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml \
+            --test activation -- --report-worker
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         with:
           version: 2026.11.12

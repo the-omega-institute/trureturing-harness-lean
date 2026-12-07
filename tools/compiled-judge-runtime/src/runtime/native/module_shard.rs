@@ -72,6 +72,7 @@ mod commands {
         module_shard_forward, module_shard_restore_accepted, module_shard_route,
         module_shard_valid, ModuleShardRoute, ShardTargets,
     };
+    use crate::policy::{report_managed_call, report_route, ReportRequest, ReportRoute};
     use std::collections::BTreeSet;
     use std::io::Write;
 
@@ -84,6 +85,7 @@ mod commands {
     const READER_GIT: &str = "TRURETURING_SHARD_READER_GIT";
     const READER_DOTNET: &str = "TRURETURING_SHARD_READER_DOTNET";
     const READER_DLL: &str = "TRURETURING_SHARD_READER_DLL";
+    const PRODUCER_DLL: &str = "STRATALINT_LEAN_PRODUCER_DLL";
     const UTILITY_PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const UTILITY_DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 
@@ -95,7 +97,13 @@ mod commands {
         Ok(true)
     }
 
-    fn prepare(root: &Path, workflow: &Path, exact: bool, package: &Path) -> Result<u8> {
+    fn prepare(
+        root: &Path,
+        workflow: &Path,
+        exact: bool,
+        package: &Path,
+        report: bool,
+    ) -> Result<u8> {
         match module_shard_route(source_pin(root)?, exact) {
             ModuleShardRoute::SourceArchive => {
                 require_file(&root.join(INSTALL_TOOLS))?;
@@ -119,8 +127,18 @@ mod commands {
                 let interfaces = interface_tools(&config)?;
                 let (cache, guard) = shared_guard(root)?;
                 read_guard(&guard, &selected)?;
-                prepare_recovery_workspace(root, package, &config, &interfaces, &cache, &guard)?;
-                println!("Prepared independent module shard workspace");
+                prepare_recovery_workspace(
+                    root,
+                    package,
+                    &config,
+                    &interfaces,
+                    &cache,
+                    &guard,
+                    report,
+                )?;
+                if !report {
+                    println!("Prepared independent module shard workspace");
+                }
             }
         }
         let (_, guard) = shared_guard(root)?;
@@ -407,6 +425,21 @@ mod commands {
         }
         let mut child = command(dotnet);
         child.arg0("dotnet");
+        let utility = args.get(1).is_some_and(|arg| arg == "lean-utility-input");
+        let producer = env::var_os(PRODUCER_DLL);
+        let selected = producer
+            .as_ref()
+            .is_some_and(|dll| args.first() == Some(dll));
+        if report_managed_call(in_checkout, utility, selected) {
+            let status = child.args(args).status()?;
+            if status.success() {
+                eprintln!(
+                    "Report utility input read by StrataLint.Lean at {}",
+                    Path::new(&args[0]).display()
+                );
+            }
+            return Ok(exit_status(status));
+        }
         if in_checkout
             && args.first().is_some_and(|arg| arg == UTILITY_DLL)
             && args.get(1).is_some_and(|arg| arg == "lean-utility-input")
@@ -435,6 +468,57 @@ mod commands {
         }))
     }
 
+    fn report_worker(root: &Path, package: &Path, arguments: &[OsString]) -> Result<u8> {
+        let tools = package.join("tools/scripts/worktree");
+        require_file(&tools.join("lean_generation_facets.py"))?;
+        let selected = Entry::RecoverCompileLayer;
+        let (request, script) = match arguments {
+            [entry] if entry == "prepare" => (ReportRequest::Prepare, None),
+            [entry, script, args @ ..] if entry == "run" => {
+                (ReportRequest::Run, Some((script, args)))
+            }
+            _ => (ReportRequest::Invalid, None),
+        };
+        let archived = matches!(request, ReportRequest::Prepare) && source_pin(root)?;
+        match report_route(request, archived) {
+            ReportRoute::HistoricalSource => {
+                Err("historical Report sources use their pinned workspace".into())
+            }
+            ReportRoute::PrepareWorkspace => {
+                prepare(root, root, false, package, true)?;
+                let tools = tools.to_str().ok_or("Report reader path must be UTF-8")?;
+                if tools.contains(['\r', '\n']) {
+                    return Err("Report reader path contains a newline".into());
+                }
+                println!("{tools}");
+                Ok(0)
+            }
+            ReportRoute::RunManaged => {
+                let (script, args) = script.ok_or("missing report worker script")?;
+                let script = Path::new(script).canonicalize()?;
+                require_file(&script)?;
+                let dll = managed_reader(package)?;
+                let (cache, guard) = shared_guard(root)?;
+                read_guard(&guard, &selected)?;
+                let stage = tempfile::Builder::new()
+                    .prefix(".report-worker-")
+                    .tempdir_in(cache)?;
+                let mut worker = command("python3");
+                worker
+                    .current_dir(root)
+                    .arg("-B")
+                    .arg(script)
+                    .args(args)
+                    .env(PRODUCER_DLL, dll);
+                bind_commands(&mut worker, root, package, stage.path())?;
+                Ok(run_driver(&mut worker, "Report worker", &guard))
+            }
+            ReportRoute::Refuse => {
+                Err("expected report-worker prepare or report-worker run SCRIPT [ARGS...]".into())
+            }
+        }
+    }
+
     fn boolean(value: &OsStr) -> Result<bool> {
         match value.to_str() {
             Some("true") => Ok(true),
@@ -443,13 +527,20 @@ mod commands {
         }
     }
 
-    pub(in crate::runtime::native) fn run(host: &OsStr, arguments: &[OsString]) -> Result<u8> {
+    pub(in crate::runtime::native) fn run(
+        host: &OsStr,
+        report: bool,
+        arguments: &[OsString],
+    ) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().ok_or("missing release directory")?;
+        if report {
+            return report_worker(&root, package, arguments);
+        }
         match arguments {
             [entry, workflow, exact] if entry == "prepare" => {
-                prepare(&root, &root.join(workflow), boolean(exact)?, package)
+                prepare(&root, &root.join(workflow), boolean(exact)?, package, false)
             }
 
             [entry, target] if entry == "utility-inputs" => utility_inputs(&root, package, target),

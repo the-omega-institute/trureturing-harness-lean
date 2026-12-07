@@ -1231,6 +1231,81 @@ exit 41
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
+    fn report_worker() {
+        let f = Fixture::new();
+        let reader = f
+            .package
+            .join("tools/scripts/worktree/lean_generation_facets.py");
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            assert!(reader.is_file(), "archive omitted the report reader");
+        } else {
+            fs::write(reader, "# Report reader fixture").unwrap();
+        }
+        for (name, program) in [
+            (
+                "dotnet",
+                r#"#!/bin/sh
+printf '%s\n' "$1"
+[ "${3:-}" != fail ] || exit 39
+"#,
+            ),
+            (
+                "python3",
+                r#"#!/bin/sh
+[ "$1" = -B ] && [ -f "$2" ] || exit 80
+[ "$3" = report-probe ] || exit 81
+"${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input "${4:-}" || exit $?
+"${PATH%%:*}/dotnet" original.dll lean-utility-input
+"#,
+            ),
+        ] {
+            let path = f.bin.join(name);
+            fs::write(&path, program).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let probe = f.host.join("report probe.py");
+        fs::write(&probe, "# Report entry").unwrap();
+        let call = |args: &[&str]| {
+            f.runtime()
+                .arg("report-worker")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        Fixture::assert_run(call(&["run"]), 1, "expected report-worker prepare");
+        let dll = f.package.join("managed/StrataLint.Lean.dll");
+        for archived in [false, true] {
+            if archived {
+                fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
+                Fixture::assert_run(call(&["prepare"]), 1, "historical Report sources");
+            }
+            let result = call(&["run", probe.to_str().unwrap(), "report-probe"]);
+            assert_eq!(result.status.code(), Some(0), "{result:?}");
+            assert_eq!(
+                String::from_utf8(result.stdout).unwrap(),
+                format!("{}\noriginal.dll\n", dll.display())
+            );
+            assert_eq!(
+                String::from_utf8(result.stderr).unwrap().trim(),
+                format!(
+                    "Report utility input read by StrataLint.Lean at {}",
+                    dll.display()
+                )
+            );
+        }
+        let result = call(&["run", probe.to_str().unwrap(), "report-probe", "fail"]);
+        assert_eq!(result.status.code(), Some(39), "{result:?}");
+        assert!(!String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("Report utility input read"));
+        fs::remove_file(&dll).unwrap();
+        Fixture::assert_run(
+            call(&["run", probe.to_str().unwrap(), "report-probe"]),
+            1,
+            "StrataLint.Lean.dll",
+        );
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -1239,7 +1314,13 @@ exit 41
             return;
         }
         let mut args = env::args_os().skip(1);
-        if args.next().as_deref() == Some(OsStr::new("--recovery-fixture")) {
+        let mode = args.next();
+        if mode.as_deref() == Some(OsStr::new("--report-worker")) {
+            report_worker();
+            println!("protected report worker activation controls passed");
+            return;
+        }
+        if mode.as_deref() == Some(OsStr::new("--recovery-fixture")) {
             use std::os::unix::process::CommandExt;
             let err = Command::new("python3")
                 .args(["-I", "-B", "-c", super::recovery_fixture()])
@@ -1260,6 +1341,7 @@ exit 41
             cache_roots_with_issuer,
             module_shard_workspace_sources,
             module_shard_dispatch,
+            report_worker,
         ] {
             test();
         }

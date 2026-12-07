@@ -22,11 +22,11 @@ pub(super) fn regular(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
-fn absent(path: &Path) -> Result<()> {
+pub(super) fn absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
-        Ok(_) => Err(format!("unexpected retired lock: {}", path.display()).into()),
+        Ok(_) => Err(format!("expected path to be absent: {}", path.display()).into()),
     }
 }
 

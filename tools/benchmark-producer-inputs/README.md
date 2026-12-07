@@ -20,6 +20,8 @@ trureturing-benchmark-producer-inputs plan "$scope" "$changed" "$scribe" "$plan_
 
 The command requires the original commit for the selected benchmark scope. It passes that commit’s parent to Scribe, retains the complete Scribe selection in `plan.json`, and writes `changed`, `roots`, `documents` and `targets` together.
 
+Before switching benchmark worktrees, run `retain-inputs CANDIDATE SHA REQUESTED_SHA AREA DEFAULT_PROTOCOL`. Use an empty requested SHA for the invoking branch. The command checks the selected Git blobs, writes the candidate manifests and `overlay.sha256` together under a new `AREA`, and prints the workflow outputs. A reviewed candidate requires its aggregate lock. An ordinary candidate that has retired the lock uses the host's default historical protocol.
+
 For an explicitly selected historical release, use `reviewed-plan` with the same four arguments. It checks the installed archive marker against the SHA-256 in the selected tools pin before invoking Scribe. A rejected historical input exits with status 1.
 
 After the scope has been planned, bind its candidate overlay and historical

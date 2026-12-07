@@ -420,7 +420,20 @@ pub(super) fn entry() {
         println!("       trureturing-benchmark-producer-inputs pair-reference-inputs CANDIDATE SHA HISTORICAL HEAD AREA");
         println!("       trureturing-benchmark-producer-inputs bind-reference-base HISTORICAL HEAD CANDIDATE_AREA PAIRED_AREA");
         println!("       trureturing-benchmark-producer-inputs verify-reference-inputs CANDIDATE_AREA HISTORICAL_AREA PAIRED_AREA");
+        println!("       trureturing-benchmark-producer-inputs retain-inputs CANDIDATE SHA REQUESTED_SHA AREA DEFAULT_PROTOCOL");
         return;
+    }
+    if let [operation, candidate, revision, requested, area, default] = a.as_slice() {
+        if operation == "retain-inputs" {
+            match crate::retain::run(candidate, revision, requested, area, default) {
+                Ok(output) => print!("{output}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(crate::retain::status(error.as_ref()));
+                }
+            }
+            return;
+        }
     }
     let reference = match a.as_slice() {
         [op, candidate, revision, historical, head, area] if op == "pair-reference-inputs" => Some(

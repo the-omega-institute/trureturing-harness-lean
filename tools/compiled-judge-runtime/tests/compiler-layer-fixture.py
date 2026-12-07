@@ -100,7 +100,7 @@ def verify_installed(root, source, executable, archive, build_fixture=None, acti
         workspace.write_bytes(workspace_bytes + b"\n")
         try:
             verify(root, executable, ["--stage", "common"], 1,
-                   "runtime file collision at " + str(workspace))
+                   "runtime file collision at " + str(workspace.resolve()))
         finally:
             workspace.write_bytes(workspace_bytes)
         return

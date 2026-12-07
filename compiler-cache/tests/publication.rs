@@ -464,3 +464,215 @@ fn selects_the_compiler_reader_only_for_its_own_parent() {
     assert_eq!(fs::read_to_string(calls).unwrap(), "invoked\n");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn worker_selection_checks_profiles_and_preserves_the_child_contract() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("worker-selection-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let parent = root.join("parent profile");
+    let runtime = root.join("runtime profile");
+    let selector = root.join("selector profile");
+    let dll = root.join("StrataLint.Lean.dll");
+    fs::write(&dll, []).unwrap();
+    let calls = root.join("mise-calls");
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("macos", "aarch64") => "macos-arm64",
+        _ => panic!("unsupported test platform"),
+    };
+    let producer_tool = "http:trureturing-compiler-producer";
+    let runtime_tool = "http:trureturing-compiled-judge-runtime";
+    let pin = |tool: &str, checksum: &str| {
+        format!(
+            "[tools.\"{tool}\"]\nversion = \"1.2.3\"\n[tools.\"{tool}\".platforms.{platform}]\nchecksum = \"{checksum}\"\n"
+        )
+    };
+    let checksum = format!("sha256:{INPUT}");
+    for (directory, tool) in [
+        (&parent, producer_tool),
+        (&runtime, runtime_tool),
+        (&selector, runtime_tool),
+    ] {
+        fs::create_dir(directory).unwrap();
+        fs::write(directory.join("mise.toml"), pin(tool, &checksum)).unwrap();
+    }
+    // The Mise fixture checks each profile invocation and resolves separate
+    // payload fixtures that exercise the child output and failure contracts.
+    let script = |path: &Path, contents: &str| {
+        fs::write(path, contents).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(
+        &root.join("mise"),
+        r#"#!/bin/sh
+set -eu
+[ "$1" = -C ]
+profile="$2"
+[ "$MISE_OVERRIDE_CONFIG_FILENAMES" = mise.toml ]
+[ "$MISE_CEILING_PATHS" = "${profile%/*}" ]
+[ "$MISE_TRUSTED_CONFIG_PATHS" = "$profile" ]
+printf '%s %s\n' "${profile##*/}" "$3" >> "$CALLS"
+case "$profile" in
+    "$PARENT") tool=http:trureturing-compiler-producer; binary=trureturing-compiler-publication ;;
+    "$RUNTIME"|"$SELECTOR") tool=http:trureturing-compiled-judge-runtime; binary=trureturing-compiled-judge-runtime ;;
+    *) exit 9 ;;
+esac
+case "$3" in
+    install)
+        [ "$#" = 4 ] && [ "$4" = "$tool" ]
+        echo install-progress
+        if [ "$INSTALL_FAIL" = yes ]; then echo bad-checksum >&2; exit 1; fi
+        ;;
+    which)
+        [ "$#" = 6 ] && [ "$4" = "$binary" ] && [ "$5" = --tool ] && [ "$6" = "$tool" ]
+        printf '%s\n' "$profile/payload"
+        ;;
+    *) exit 9 ;;
+esac
+"#,
+    );
+    script(
+        &parent.join("payload"),
+        r#"#!/bin/sh
+set -eu
+[ "$#" = 5 ] && [ "$1" = admit-parent-producer ]
+[ "$2" = "$BUNDLE" ] && [ "$3" = "$REPOSITORY" ] && [ "$4" = 491 ] && [ "$5" = 2 ]
+case "$CHILD_MODE" in
+    hit) printf '%s\n' "$DLL" ;;
+    miss) ;;
+    unknown) echo unknown-command >&2; exit 2 ;;
+    broken) echo child-failed >&2; exit 1 ;;
+    multiline) printf '%s\n%s\n' "$DLL" unexpected ;;
+    blank) printf '\n' ;;
+esac
+"#,
+    );
+    script(&runtime.join("payload"), "#!/bin/sh\nexit 9\n");
+    script(
+        &selector.join("payload"),
+        r#"#!/bin/sh
+set -eu
+[ "$#" = 3 ] && [ "$1" = managed-lean-path ] && [ "$2" = --runtime ] && [ "$3" = "$RUNTIME/payload" ]
+case "$CHILD_MODE" in
+    hit) printf '%s\n' "$DLL" ;;
+    miss) ;;
+    unknown) echo unknown-command >&2; exit 2 ;;
+    broken) echo child-failed >&2; exit 1 ;;
+    multiline) printf '%s\n%s\n' "$DLL" unexpected ;;
+esac
+"#,
+    );
+    let path = std::env::join_paths(
+        std::iter::once(root.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |managed: bool, mode: &str, fail: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        if managed {
+            command
+                .arg("select-worker-managed")
+                .arg(&runtime)
+                .arg(&selector);
+        } else {
+            command
+                .arg("select-worker-parent")
+                .arg(&parent)
+                .arg(root.join("bundle"))
+                .arg(&root)
+                .args(["491", "2"]);
+        }
+        command
+            .env("PATH", &path)
+            .env("CALLS", &calls)
+            .env("PARENT", &parent)
+            .env("RUNTIME", &runtime)
+            .env("SELECTOR", &selector)
+            .env("DLL", &dll)
+            .env("BUNDLE", root.join("bundle"))
+            .env("REPOSITORY", &root)
+            .env("CHILD_MODE", mode)
+            .env("INSTALL_FAIL", if fail { "yes" } else { "no" })
+            .output()
+            .unwrap()
+    };
+    for managed in [false, true] {
+        let result = run(managed, "hit", false);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, format!("{}\n", dll.display()).as_bytes());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("install-progress"));
+        for mode in ["unknown", "broken", "multiline"] {
+            let result = run(managed, mode, false);
+            assert!(!result.status.success(), "{mode}: {result:?}");
+            assert!(result.stdout.is_empty(), "{mode}: {result:?}");
+            if mode == "unknown" {
+                assert!(String::from_utf8_lossy(&result.stderr).contains("unknown-command"));
+            }
+        }
+        let result = run(managed, "miss", false);
+        assert_eq!(result.status.success(), !managed, "{result:?}");
+        assert!(result.stdout.is_empty());
+        let result = run(managed, "hit", true);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("bad-checksum"));
+    }
+    assert!(!run(false, "blank", false).status.success());
+    for (directory, tool, managed) in [
+        (&parent, producer_tool, false),
+        (&runtime, runtime_tool, true),
+        (&selector, runtime_tool, true),
+    ] {
+        let file = directory.join("mise.toml");
+        for contents in [
+            None,
+            Some("not TOML [".to_owned()),
+            Some("[tools]\n".to_owned()),
+            Some(pin(tool, "")),
+            Some(pin(tool, &format!("sha256:{}", "A".repeat(64)))),
+            Some(pin(tool, &format!("sha256:{}", "a".repeat(63)))),
+            Some(pin(tool, &format!("sha256:{}", "g".repeat(64)))),
+            Some(pin(tool, &checksum).replace(platform, "unrelated-platform")),
+        ] {
+            if let Some(contents) = contents {
+                fs::write(&file, contents).unwrap();
+            } else {
+                fs::remove_file(&file).unwrap();
+            }
+            fs::write(&calls, []).unwrap();
+            let result = run(managed, "hit", false);
+            assert!(!result.status.success(), "{directory:?}: {result:?}");
+            assert!(result.stdout.is_empty());
+            assert!(
+                fs::read(&calls).unwrap().is_empty(),
+                "invalid profile must fail before any install"
+            );
+        }
+        fs::write(file, pin(tool, &checksum)).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_managed_worker_requires_a_declared_platform_checksum() {
+    let dir = std::env::temp_dir().join(format!("managed-profile-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("mise.toml"), b"[tools]\n").unwrap();
+    let selection = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .arg("select-worker-managed")
+        .arg(&dir)
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(!selection.status.success());
+    assert!(selection.stdout.is_empty());
+    assert!(
+        String::from_utf8(selection.stderr)
+            .unwrap()
+            .contains("pin a SHA-256")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

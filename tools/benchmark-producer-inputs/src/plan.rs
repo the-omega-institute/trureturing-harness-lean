@@ -17,7 +17,7 @@ struct Selection {
     additional: BTreeMap<String, serde_json::Value>,
 }
 
-fn historical_head(scope: u32) -> Result<&'static str> {
+pub(super) fn historical_head(scope: u32) -> Result<&'static str> {
     match scope {
         218 => Ok("854c1eac3911ec9a2e0a4dfd5da2082a1a50b90a"),
         219 => Ok("9ecf1146bd2c24d35006b7901810539f5bb0e84e"),
@@ -93,11 +93,34 @@ fn publish(directory: &Path, files: BTreeMap<&str, Vec<u8>>) -> Result<()> {
     result
 }
 
-pub(super) fn run(scope: &str, changed: &str, scribe: &str, directory: &str) -> Result<()> {
+fn check_archive(root: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct ArchivePin {
+        sha256: String,
+    }
+
+    let pin: ArchivePin = serde_json::from_slice(&fs::read(root.join("Meta/tools-release.json"))?)?;
+    let marker = fs::read_to_string(root.join("tools/.release-sha256"))?;
+    if !crate::policy::matching_archive(pin.sha256.as_bytes(), marker.trim().as_bytes()) {
+        return Err("installed tools differ from pin".into());
+    }
+    Ok(())
+}
+
+pub(super) fn run(
+    scope: &str,
+    changed: &str,
+    scribe: &str,
+    directory: &str,
+    reviewed: bool,
+) -> Result<()> {
     let scope = scope.parse()?;
     let expected = historical_head(scope)?;
     if git(".", &["rev-parse", "HEAD"], None)? != format!("{expected}\n").as_bytes() {
         return Err("incorrect historical benchmark checkout".into());
+    }
+    if reviewed {
+        check_archive(Path::new("."))?;
     }
     let base = String::from_utf8(git(".", &["rev-parse", "HEAD^1"], None)?)?;
     let base = base.trim_end();
@@ -123,6 +146,26 @@ pub(super) fn run(scope: &str, changed: &str, scribe: &str, directory: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_archive_requires_its_installed_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("Meta")).unwrap();
+        fs::create_dir(root.join("tools")).unwrap();
+        let pin = root.join("Meta/tools-release.json");
+        let marker = root.join("tools/.release-sha256");
+        let digest = "ab".repeat(32);
+        fs::write(&pin, serde_json::json!({"sha256": &digest}).to_string()).unwrap();
+        assert!(check_archive(root).is_err());
+        fs::write(&marker, format!("{digest}\n")).unwrap();
+        check_archive(root).unwrap();
+        fs::write(&marker, "ba".repeat(32)).unwrap();
+        assert!(check_archive(root).is_err());
+        fs::write(&marker, &digest).unwrap();
+        fs::remove_file(pin).unwrap();
+        assert!(check_archive(root).is_err());
+    }
 
     fn selection(count: usize) -> Selection {
         Selection {

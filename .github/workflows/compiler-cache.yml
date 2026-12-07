@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/benchmark-lake-seed, feature/benchmark-lake-seed-packaged-source, feature/benchmark-reference-shards]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/benchmark-lake-seed, feature/benchmark-lake-seed-packaged-source, feature/benchmark-reference-shards, feature/benchmark-reference-restore]
   push:
     branches: [dev]
 permissions:

@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   package:
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       matrix:
         include:
@@ -82,6 +82,7 @@ jobs:
           python3 -I -B "$project/tests/managed-lean-path.py" \
             "$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiled-judge-runtime" \
             "$RUNNER_TEMP/compiled-judge-previous/trureturing-compiled-judge-runtime"
+          cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         with:
@@ -122,7 +123,7 @@ jobs:
             /src/D5Checks/CompareLocalDecls.lean
             /.config/mise/conf.d/reg-interface.toml
             /.config/mise/conf.d/reg-workspace.toml
-      - name: Verify compiler layers using the packaged command and real Lake
+      - name: Verify and recover compiler layers using the packaged commands and real Lake
         if: matrix.platform == 'linux-aarch64'
         shell: bash
         env:
@@ -145,6 +146,11 @@ jobs:
           python3 -I -B tools/compiled-judge-runtime/tests/compiler-layer-fixture.py \
             "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
             --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz"
+          export RECOVERY_FIXTURE_PLANNER="$GITHUB_WORKSPACE/tools/compiled-judge-runtime/recovery-plan.py"
+          python3 -I -B tools/compiled-judge-runtime/tests/recovery-fixture.py \
+            "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
+            --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz" --managed \
+            --report "$RUNNER_TEMP/compiler-layer-recovery.json"
       - name: Record archive and workflow identities
         shell: bash
         env:
@@ -164,3 +170,10 @@ jobs:
             ${{ runner.temp }}/trureturing-compiled-judge-runtime-${{ matrix.platform }}.tar.gz.json
           if-no-files-found: error
           retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.platform == 'linux-aarch64'
+        with:
+          name: compiler-layer-recovery
+          path: ${{ runner.temp }}/compiler-layer-recovery.json
+          if-no-files-found: error
+          retention-days: 7

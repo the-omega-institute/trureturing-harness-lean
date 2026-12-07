@@ -467,6 +467,30 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 println!("consumed protected report selection");
                 process::exit(17);
             }
+            "python3" if args.get(2).map(String::as_str) == Some("compiler-units") => {
+                assert_eq!(
+                    args,
+                    [
+                        "-B",
+                        "tools/scripts/worktree/lean_module_cache.py",
+                        "compiler-units",
+                        "--plan",
+                        "module plan",
+                        "--assignment",
+                        "assignment",
+                        "--receipts",
+                        "receipts",
+                        "--output",
+                        "output"
+                    ]
+                );
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap(),
+                    env::var_os("EXPECTED_DLL").unwrap()
+                );
+                process::exit(17);
+            }
             "python3" => {
                 let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
                     panic!("cache preparation argv")
@@ -1117,6 +1141,61 @@ sys.exit(17)
         }
     }
 
+    fn assigned_compiler_units() {
+        for historical in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if historical {
+                fs::write(f.host.join("Meta/tools-release.json"), "pinned").unwrap();
+            }
+            let args = [
+                "compiler-units",
+                "module plan",
+                "assignment",
+                "receipts",
+                "output",
+            ];
+            let parent = f.host.join("selected parent.dll");
+            Fixture::assert_run(
+                f.runtime()
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", &parent)
+                    .env("EXPECTED_DLL", &parent)
+                    .args(args)
+                    .output()
+                    .unwrap(),
+                17,
+                "",
+            );
+            if !historical {
+                Fixture::assert_run(
+                    f.runtime()
+                        .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                        .env(
+                            "EXPECTED_DLL",
+                            f.package.join("managed/StrataLint.Lean.dll"),
+                        )
+                        .args(args)
+                        .output()
+                        .unwrap(),
+                    17,
+                    "",
+                );
+            }
+            for count in 1..args.len() {
+                Fixture::assert_run(
+                    f.runtime().args(&args[..count]).output().unwrap(),
+                    2,
+                    "Usage:",
+                );
+            }
+            Fixture::assert_run(
+                f.runtime().args(args).arg("extra").output().unwrap(),
+                2,
+                "Usage:",
+            );
+        }
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -1136,6 +1215,7 @@ sys.exit(17)
             isolated_report_reader,
             pr_report_selection,
             hosted_compiler_restore,
+            assigned_compiler_units,
         ] {
             test();
         }

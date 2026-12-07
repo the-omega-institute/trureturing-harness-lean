@@ -61,3 +61,15 @@ pub(crate) fn matching_archive(left: &[u8], right: &[u8]) -> bool {
     proof! { assert(left@ =~= right@); }
     true
 }
+
+/// Preserve only Git regular-file permissions for historical Inspector inputs.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result == (if git_mode == 0o100644 { 0o644u32 } else if git_mode == 0o100755 { 0o755u32 } else { 0u32 })
+))]
+pub fn inspector_permissions(git_mode: u32) -> u32 {
+    match git_mode {
+        0o100644 => 0o644,
+        0o100755 => 0o755,
+        _ => 0,
+    }
+}

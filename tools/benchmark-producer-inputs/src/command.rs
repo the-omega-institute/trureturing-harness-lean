@@ -210,7 +210,12 @@ pub(super) fn supplemental_paths(
     Ok(selected)
 }
 
-fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Result<Vec<String>> {
+pub(super) fn project(
+    candidate: &str,
+    revision: &str,
+    historical: &str,
+    base: &str,
+) -> Result<Vec<String>> {
     let current = tree(candidate, revision)?;
     let old = tree(historical, base)?;
     let selected = supplemental_paths(candidate, revision, &current, &old)?;
@@ -266,8 +271,22 @@ pub(super) fn entry() {
     if a == ["--help"] {
         println!("usage: trureturing-benchmark-producer-inputs [paired-filemap] CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
         println!("       trureturing-benchmark-producer-inputs [plan|reviewed-plan] SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
+        println!("       trureturing-benchmark-producer-inputs reviewed-inputs-plan SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY CONTROLLER CONTROLLER_SHA REVIEWED REVIEWED_SHA INSPECTOR_SOURCE");
         println!("       trureturing-benchmark-producer-inputs bind-comparison CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA AREA CHRONO_CI CONTROLLER_SHA MODE");
         return;
+    }
+    if let [operation, scope, changed, scribe, output, controller, host, reviewed, revision, source] =
+        a.as_slice()
+    {
+        if operation == "reviewed-inputs-plan" {
+            if let Err(error) = crate::reviewed::run(
+                scope, changed, scribe, output, controller, host, reviewed, revision, source,
+            ) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
     }
     if let [operation, candidate, revision, historical, head, area, chrono, controller, mode] =
         a.as_slice()

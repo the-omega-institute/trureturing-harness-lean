@@ -86,41 +86,16 @@ jobs:
           path: ${{ runner.temp }}/inspector-native/
           if-no-files-found: error
           retention-days: 3
-      - name: Check out the consumer of the typed source interface
+      - name: Prepare the registered Lake host
         if: matrix.platform == 'linux-x86_64'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing
-          ref: faf861bcd817f4a6fbfc03fd11c5b072f019a395
-          path: .chrono-harness/state/lean-interface-host
-          persist-credentials: false
-          sparse-checkout: |
-            D5
-            Reg
-            lakefile.toml
-            lake-manifest.json
-            lean-toolchain
-          sparse-checkout-cone-mode: false
+        run: mise exec http:chrono-harness -- bash tools/lean-inspector/check-environment.sh github
       - name: Compile the typed source interface with its registered D5 consumer
         if: matrix.platform == 'linux-x86_64'
-        env:
-          MATHLIB_NO_CACHE_ON_UPDATE: '1'
         shell: bash
         run: |
           set -euo pipefail
-          host="$GITHUB_WORKSPACE/.chrono-harness/state/lean-interface-host"
-          git archive HEAD -- tools/lean-inspector-interface tools/lean-inspector tools/lean-inspector-reg | tar -x -C "$host"
-          cd "$host"
-          lake exe cache get Mathlib.Algebra.BigOperators.Field Mathlib.Algebra.BigOperators.Fin \
-            Mathlib.Algebra.BigOperators.Group.Finset.Basic Mathlib.Algebra.BigOperators.Ring.Finset \
-            Mathlib.Algebra.Order.Ring.Rat Mathlib.Data.Finset.Card Mathlib.Data.Finset.Fold \
-            Mathlib.Data.Finset.SDiff Mathlib.Data.Fintype.Basic Mathlib.Data.Fintype.EquivFin \
-            Mathlib.Data.Fintype.Lattice Mathlib.Data.Fintype.Pi Mathlib.Data.Fintype.Prod \
-            Mathlib.Data.Fintype.Sum Mathlib.Data.Quot Mathlib.Data.Rat.Cast.Order \
-            Mathlib.Data.Set.Basic Mathlib.Data.Set.Card Mathlib.Data.Set.Image Mathlib.Data.Set.Lattice \
-            Mathlib.Data.Setoid.Basic Mathlib.Logic.Equiv.Sum Mathlib.Logic.Function.Basic \
-            Mathlib.Order.Fin.Basic Mathlib.Tactic.FinCases Mathlib.Tactic.TFAE
-          cd tools/lean-inspector-interface
+          host="${STRATALINT_NATIVE_SOURCE_ROOT:?missing registered Lake host}"
+          cd "$host/tools/lean-inspector-interface"
           archive="$RUNNER_TEMP/registered-source"
           mkdir "$archive"
           harness=$(cd "$GITHUB_WORKSPACE" && mise which chrono-harness)
@@ -142,11 +117,6 @@ jobs:
             sha256sum "$rel.lean" "$fixture" "$archive/${unit##*.}.olean" >> "$archive/SHA256SUMS"
           done
           cd "$host/tools/lean-inspector-reg"
-          mapfile -t reg_consumers < <(jq -r '.scripts[] | select(.id == "scoped-report-policy") |
-            .actions[] | if (.operation | startswith("verify.inspector-reg-import-") or startswith("verify.inspector-catalog-consumer-")) then .argv[5]
-              elif (.operation | startswith("verify.inspector-wire-") or startswith("verify.inspector-compiler-control-") or startswith("verify.inspector-reg-fixture-")) then .argv[4] else empty end |
-            "+" + . + ":olean"' "$GITHUB_WORKSPACE/.chrono-harness/projects.json" | sort -u)
-          lake build +LeanInformationAuditRegTests.DependencyReadoutTests:olean "${reg_consumers[@]}"
           reg_lean_path=$(lake env printenv LEAN_PATH)
           lean_path="$reg_lean_path"
           (
@@ -157,7 +127,6 @@ jobs:
               tools/lean-inspector/tests/RegisteredReadoutParts.lean > "$archive/readout-parts-receipt.json"
           )
           cd "$host/tools/lean-inspector"
-          lake build +DependencyReadoutMain:olean +Inspector:olean
           lean_path=$(lake env printenv LEAN_PATH)
           (
             cd "$GITHUB_WORKSPACE"

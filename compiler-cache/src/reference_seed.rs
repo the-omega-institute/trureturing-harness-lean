@@ -39,6 +39,28 @@ fn omission_count(scope: usize) -> usize {
     if scope == 373 { 19 } else { 11 }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == (left@ == right@)))]
+fn same_archive(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= left.len(), left.len() == right.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] left@[j] == right@[j],
+        decreases left.len() - i,
+    ))]
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(left@ =~= right@); }
+    true
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::run;
 
@@ -98,7 +120,7 @@ mod runtime {
         "remote.sha256",
         "partial.sha256",
     ];
-    const COMMAND: &str = "usage: trureturing-reference-seed seed REPOSITORY AREA SCOPE WORKSPACE INSPECTOR | seed-workspace REPOSITORY AREA SCOPE WORKSPACE INSPECTOR CONTROLLER | audit-pair SCOPE FULL PARTIAL FULL_SHA PARTIAL_SHA | audit-history SCOPE COLD_SAMPLE PARTIAL_SAMPLE";
+    const COMMAND: &str = "usage: trureturing-reference-seed seed REPOSITORY AREA SCOPE WORKSPACE INSPECTOR | reviewed-seed REPOSITORY AREA SCOPE | seed-workspace REPOSITORY AREA SCOPE WORKSPACE INSPECTOR CONTROLLER | audit-pair SCOPE FULL PARTIAL FULL_SHA PARTIAL_SHA | audit-history SCOPE COLD_SAMPLE PARTIAL_SAMPLE";
 
     #[derive(Deserialize)]
     struct Selection {
@@ -418,10 +440,11 @@ mod runtime {
         Ok(omitted)
     }
 
-    fn origin_readout(executable: &Path, root: &Path, inspector: &Path) -> Result<Value> {
+    fn origin_readout(executable: &Path, root: &Path, directory: &Path) -> Result<Value> {
         let output = Command::new("python3")
             .args(["-I", "-B", "-c", super::inspector_origin_reader()])
-            .arg(inspector.parent().ok_or("missing Inspector directory")?)
+            .current_dir(root)
+            .arg(directory)
             .arg(root)
             .arg(executable)
             .stderr(Stdio::inherit())
@@ -596,19 +619,23 @@ mod runtime {
     fn reader<T: serde::de::DeserializeOwned>(
         package: &Path,
         root: &Path,
-        utility: &Path,
-        workspace: &Path,
+        workspace: Option<&Workspace>,
         request: &Value,
     ) -> Result<T> {
-        let mut child = Command::new("python3")
+        let mut command = Command::new("python3");
+        if let Some(workspace) = workspace {
+            command
+                .env("COMPILER_CACHE_UTILITY_READER", workspace.utility()?)
+                .env(
+                    "COMPILER_CACHE_INSPECTOR_INPUTS",
+                    serde_json::to_string(&workspace_inputs(root, &workspace.reporter)?)?,
+                );
+        }
+        let mut child = command
+            .current_dir(root)
             .args(["-I", "-B", "-c", super::cache_shard_reader()])
             .arg(package)
             .arg(root)
-            .env("COMPILER_CACHE_UTILITY_READER", utility)
-            .env(
-                "COMPILER_CACHE_INSPECTOR_INPUTS",
-                serde_json::to_string(&workspace_inputs(root, workspace)?)?,
-            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -732,11 +759,40 @@ mod runtime {
         )
     }
 
+    struct Workspace {
+        reporter: PathBuf,
+        inspector: PathBuf,
+    }
+
+    impl Workspace {
+        fn utility(&self) -> Result<PathBuf> {
+            Ok(self
+                .reporter
+                .parent()
+                .ok_or("missing workspace directory")?
+                .join("managed/StrataLint.Lean.dll"))
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct ArchivePin {
+        sha256: String,
+    }
+
+    fn reviewed_archive(root: &Path) -> Result<()> {
+        let pin: ArchivePin = read(&safe_file(root, Path::new("Meta/tools-release.json"))?)?;
+        let installed = fs::read_to_string(safe_file(root, Path::new("tools/.release-sha256"))?)?;
+        require(
+            hex(&pin.sha256)
+                && super::same_archive(pin.sha256.as_bytes(), installed.trim().as_bytes()),
+            "installed tools differ from pin",
+        )
+    }
+
     fn assemble(
         root: &Path,
         stage: &Path,
-        workspace: &Path,
-        inspector: &Path,
+        workspace: Option<&Workspace>,
         package: &Path,
         scope: usize,
         digest: &str,
@@ -744,33 +800,38 @@ mod runtime {
     ) -> Result<()> {
         let report = stage.join("reference");
         fs::create_dir(&report)?;
-        let path = env::join_paths(
-            std::iter::once(
-                inspector
-                    .parent()
-                    .ok_or("missing Inspector directory")?
-                    .to_path_buf(),
-            )
-            .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
-        )?;
-        let utility = workspace
-            .parent()
-            .ok_or("missing workspace directory")?
-            .join("managed/StrataLint.Lean.dll");
-        let status = Command::new(workspace)
+        let (mut command, inspector) = match workspace {
+            Some(ws) => {
+                let inspector = ws.inspector.parent().ok_or("missing Inspector directory")?;
+                let path = env::join_paths(
+                    std::iter::once(inspector.to_owned())
+                        .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+                )?;
+                let mut reporter = Command::new(&ws.reporter);
+                reporter
+                    .arg("--host-root")
+                    .arg(root)
+                    .args(["report", roots])
+                    .env("PATH", path)
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", ws.utility()?);
+                (reporter, inspector.to_owned())
+            }
+            None => {
+                let mut make = Command::new("make");
+                make.arg("lean-report-scoped")
+                    .arg(format!("LEAN_TARGETS={roots}"));
+                (make, root.join("tools/lean-inspector"))
+            }
+        };
+        let status = command
             .current_dir(root)
-            .args(["--host-root"])
-            .arg(root)
-            .args(["report", roots])
-            .env("PATH", path)
-            .env("STRATALINT_LEAN_PRODUCER_DLL", &utility)
             .env("STRATALINT_SCOPED_REPORT_DRIVER", "lake")
             .env("LEAN_REPORT", report.join(REPORT))
             .env("STRATALINT_LEAN_REPORT_LOG_DIR", report.join("logs"))
             .status()?;
         require(
             status.success(),
-            format!("published scoped Lake reporter exited {status}"),
+            format!("scoped Lake reporter exited {status}"),
         )?;
         let (names, dependencies) = selection(&report, scope, digest, roots)?;
         let build = root.join(BUILD);
@@ -779,7 +840,7 @@ mod runtime {
             &build,
             Path::new("lean-inspector/producer/bin/reportInspector"),
         )?;
-        let expected_origin = origin_readout(&executable, root, inspector)?;
+        let expected_origin = origin_readout(&executable, root, &inspector)?;
         require(
             expected_origin["inspector_executable_sha256"].as_str()
                 == Some(&file_sha(&executable)?),
@@ -797,7 +858,6 @@ mod runtime {
         let (inputs, full_descriptor, partial_descriptor): (PackInputs, Value, Value) = reader(
             package,
             root,
-            &utility,
             workspace,
             &json!({
                 "members": names, "dependencies": dependencies,
@@ -879,17 +939,33 @@ mod runtime {
         root: &Path,
         area: &Path,
         (scope, head, digest): (usize, &str, &str),
-        workspace: &Path,
-        inspector: &Path,
+        workspace: Option<(&Path, &Path)>,
     ) -> Result<()> {
         let root = root.canonicalize()?;
         let area = area.canonicalize()?;
-        let workspace = workspace.canonicalize()?;
-        let inspector = inspector.canonicalize()?;
-        require(
-            missing(&root.join("Meta/tools-release.json"))?,
-            "ordinary seed requires the independent workspace",
-        )?;
+        let (workspace, package) = match workspace {
+            Some((reporter, inspector)) => {
+                require(
+                    missing(&root.join("Meta/tools-release.json"))?,
+                    "ordinary seed requires the independent workspace",
+                )?;
+                let workspace = Workspace {
+                    reporter: reporter.canonicalize()?,
+                    inspector: inspector.canonicalize()?,
+                };
+                let package = env::current_exe()?
+                    .parent()
+                    .ok_or("missing package directory")?
+                    .join("../lib/lake-seed")
+                    .join(ISSUER)
+                    .canonicalize()?;
+                (Some(workspace), package)
+            }
+            None => {
+                reviewed_archive(&root)?;
+                (None, root.clone())
+            }
+        };
         let commit = Command::new("git")
             .arg("-C")
             .arg(&root)
@@ -900,12 +976,6 @@ mod runtime {
             "incorrect historical checkout",
         )?;
         let roots = fs::read_to_string(area.join("targets"))?;
-        let package = env::current_exe()?
-            .parent()
-            .ok_or("missing package directory")?
-            .join("../lib/lake-seed")
-            .join(ISSUER)
-            .canonicalize()?;
         let state = root.join(BUILD).join(STATE);
         require(
             state.canonicalize()? == state && state.is_dir(),
@@ -940,8 +1010,7 @@ mod runtime {
             assemble(
                 &root,
                 &stage,
-                &workspace,
-                &inspector,
+                workspace.as_ref(),
                 &package,
                 scope,
                 digest,
@@ -978,6 +1047,80 @@ mod runtime {
         fs::remove_dir_all(backup)?;
         fs::remove_dir_all(stage)?;
         result
+    }
+
+    #[test]
+    fn reviewed_seed_checks_archive_then_rolls_back_failed_make() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let state = root.join(BUILD).join(STATE);
+        let area = root.join("bench");
+        fs::create_dir_all(state.join("modules"))?;
+        fs::write(state.join("modules/original"), b"prepared")?;
+        fs::create_dir(&area)?;
+        fs::write(area.join("targets"), "Example.A Example.B\n")?;
+        fs::create_dir(root.join("Meta"))?;
+        fs::create_dir(root.join("tools"))?;
+        let digest = "a".repeat(64);
+        save(
+            &root.join("Meta/tools-release.json"),
+            &json!({"sha256": digest}),
+        )?;
+        fs::write(root.join("tools/.release-sha256"), "b".repeat(64))?;
+        fs::write(
+            root.join("Makefile"),
+            concat!(
+                "lean-report-scoped:\n",
+                "\t@test \"$(LEAN_TARGETS)\" = \"Example.A Example.B\"\n",
+                "\t@test \"$(STRATALINT_SCOPED_REPORT_DRIVER)\" = lake\n",
+                "\t@test ! -e .lake/build/lean-inspector/modules/original\n",
+                "\t@mkdir -p .lake/build/lean-inspector/modules\n",
+                "\t@touch .lake/build/lean-inspector/modules/incomplete entered-make\n",
+                "\t@false\n",
+            ),
+        )?;
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "benchmark checkout",
+            ],
+        ] {
+            require(
+                Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .status()?
+                    .success(),
+                "creating historical checkout failed",
+            )?;
+        }
+        let commit = Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        let case = (218, std::str::from_utf8(&commit.stdout)?.trim(), CASES[0].2);
+        let error = seed(&root, &area, case, None).unwrap_err();
+        assert_eq!(error.to_string(), "installed tools differ from pin");
+        assert!(missing(&root.join("entered-make"))?);
+        fs::write(root.join("tools/.release-sha256"), format!("{digest}\n"))?;
+        let error = seed(&root, &area, case, None).unwrap_err();
+        assert!(error.to_string().contains("scoped Lake reporter exited"));
+        assert!(root.join("entered-make").is_file());
+        assert_eq!(fs::read(state.join("modules/original"))?, b"prepared");
+        assert!(missing(&state.join("modules/incomplete"))?);
+        assert!(missing(&state.join(".reference-seed-backup"))?);
+        assert!(missing(&area.join(".reference-seed"))?);
+        for name in OUTPUTS.into_iter().chain(["reference.json"]) {
+            assert!(missing(&area.join(name))?);
+        }
+        Ok(())
     }
 
     fn in_seed_workspace<T>(
@@ -1086,9 +1229,11 @@ mod runtime {
                 Path::new(root),
                 Path::new(area),
                 case(scope)?,
-                Path::new(workspace),
-                Path::new(inspector),
+                Some((Path::new(workspace), Path::new(inspector))),
             ),
+            [op, root, area, scope] if op == "reviewed-seed" => {
+                seed(Path::new(root), Path::new(area), case(scope)?, None)
+            }
             [op, root, area, scope, workspace, inspector, controller] if op == "seed-workspace" => {
                 case(scope)?;
                 in_seed_workspace(

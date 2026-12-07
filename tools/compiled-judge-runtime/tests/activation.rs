@@ -24,6 +24,11 @@ fn packager() -> &'static str {
     include_str!("../package.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn document_checker() -> &'static str {
+    include_str!("verify-lean-documents.cs")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -542,6 +547,29 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
+    fn check_published_documents() {
+        let Some(source) = env::var_os("COMPILED_JUDGE_TEST_SOURCE") else {
+            return;
+        };
+        let managed =
+            PathBuf::from(env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").unwrap()).join("managed");
+        let scratch = tempfile::tempdir().unwrap();
+        let check = scratch.path().join("verify-lean-documents.cs");
+        fs::write(&check, super::document_checker()).unwrap();
+        for component in ["StrataLint.Lean", "StrataLint.Engine", "Trureturing.Truth"] {
+            let status = Command::new("dotnet")
+                .args(["run", "--file"])
+                .arg(&check)
+                .arg("--")
+                .arg(&source)
+                .arg(&managed)
+                .arg(component)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{component} compiler documents: {status}");
+        }
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -549,6 +577,7 @@ with tarfile.open(first) as archive:
             mock(name);
             return;
         }
+        check_published_documents();
         for test in [
             packed_layout,
             cold_warm_clean,

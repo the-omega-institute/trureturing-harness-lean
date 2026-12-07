@@ -30,6 +30,37 @@ pub fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+/// Require a SHA-256 checksum with exactly 64 lowercase hexadecimal digits.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    checksum@.len() == 71
+    && checksum@.subrange(0, 7) == "sha256:".spec_bytes()
+    && forall|j: int| 7 <= j < checksum@.len() ==>
+        (('0' as u8) <= (#[trigger] checksum@[j]) <= ('9' as u8) || ('a' as u8) <= checksum@[j] <= ('f' as u8))
+)))]
+pub fn platform_checksum(checksum: &[u8]) -> bool {
+    if checksum.len() != 71 || !equal_bytes(&checksum[0..7], "sha256:".as_bytes()) {
+        return false;
+    }
+    let mut i = 7;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant checksum.len() == 71, 7 <= i <= checksum.len(),
+            checksum@.subrange(0, 7) == "sha256:".spec_bytes(),
+            forall|j: int| 7 <= j < i ==>
+                (('0' as u8) <= (#[trigger] checksum@[j]) <= ('9' as u8) || ('a' as u8) <= checksum@[j] <= ('f' as u8)),
+        decreases checksum.len() - i,
+    ))]
+    while i < checksum.len() {
+        let byte = checksum[i];
+        if !(('0' as u8) <= byte && byte <= ('9' as u8)
+            || ('a' as u8) <= byte && byte <= ('f' as u8))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Nonempty checkout and dispatch observations must match their parent records.
 /// The bundle manifest and the .NET process are checked by the CLI in order.
 pub struct ParentProducer<'a> {

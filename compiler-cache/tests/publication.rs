@@ -464,3 +464,24 @@ fn selects_the_compiler_reader_only_for_its_own_parent() {
     assert_eq!(fs::read_to_string(calls).unwrap(), "invoked\n");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn the_managed_worker_requires_a_declared_platform_checksum() {
+    let dir = std::env::temp_dir().join(format!("managed-profile-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("mise.toml"), b"[tools]\n").unwrap();
+    let selection = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .arg("select-worker-managed")
+        .arg(&dir)
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(!selection.status.success());
+    assert!(selection.stdout.is_empty());
+    assert!(
+        String::from_utf8(selection.stderr)
+            .unwrap()
+            .contains("pin a SHA-256")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

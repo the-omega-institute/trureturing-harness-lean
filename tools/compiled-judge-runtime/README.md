@@ -86,6 +86,30 @@ The packaged planner assigns terminal closures to four workers and extracts shar
 
 The package includes `layer-workspace-files.txt` for the three additional Inspector sources required by the compiler inventory and `verify-compile-layer.py` for the verification-only entry. Recovery, checkpoint builds and worker support retain their own entry points.
 
+### Select the packaged managed Lean assembly
+
+`trureturing-compiled-judge-runtime managed-lean-path` prints the absolute path
+to its packaged `StrataLint.Lean.dll` as one UTF-8 line. The runtime checks for
+the DLL, dependency manifest and runtime configuration as regular files.
+The command needs no host checkout and does not run .NET.
+
+The CLI uses the Verus-checked `missing_managed_file` decision to accept exactly
+three regular files and report the first failed check. The verified
+`single_line_path` predicate excludes CR and LF from every byte of the output
+path. Filesystem metadata and canonicalization, UTF-8 decoding, file stability
+during invocation, and writing stdout are trusted runtime inputs and operations.
+
+Use `managed-lean-path --runtime ABSOLUTE_EXECUTABLE` to select the managed
+payload adjacent to another installed runtime executable. This lets a pinned
+selector serve an older payload during a rollback. Success exits 0 and writes
+one path followed by a newline. Invalid arguments exit 2. Package or path
+errors exit 1. Diagnostics go to stderr.
+
+```bash
+dll="$("$selector" managed-lean-path --runtime "$runtime")"
+printf 'STRATALINT_LEAN_PRODUCER_DLL=%s\n' "$dll" >> "$GITHUB_ENV"
+```
+
 ## Recover a downloaded compiler layer
 
 ```sh

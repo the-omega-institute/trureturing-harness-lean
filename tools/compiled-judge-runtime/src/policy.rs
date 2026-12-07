@@ -141,6 +141,44 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
     }
 }
 
+/// The package reports the first missing or non-regular managed file in declaration order.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == None::<usize>) <==> (regular[0] && regular[1] && regular[2]),
+    (result == Some(0usize)) <==> !regular[0],
+    (result == Some(1usize)) <==> (regular[0] && !regular[1]),
+    (result == Some(2usize)) <==> (regular[0] && regular[1] && !regular[2]),
+    result.is_some() ==> result.unwrap() < 3,
+))]
+pub fn missing_managed_file(regular: [bool; 3]) -> Option<usize> {
+    if !regular[0] {
+        Some(0)
+    } else if !regular[1] {
+        Some(1)
+    } else if !regular[2] {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (forall|i: int| 0 <= i < bytes.len() ==>
+        #[trigger] bytes@[i] != 10 && bytes@[i] != 13)))]
+pub fn single_line_path(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), forall|j: int| 0 <= j < i ==>
+            #[trigger] bytes@[j] != 10 && bytes@[j] != 13,
+        decreases bytes.len() - i))]
+    while i < bytes.len() {
+        if bytes[i] == 10 || bytes[i] == 13 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub enum RecoveryMember {
     Manifest,
     Output,

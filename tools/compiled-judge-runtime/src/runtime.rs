@@ -24,8 +24,9 @@ pub use native::main;
 mod native {
     use super::compatible_executable_mode;
     use crate::policy::{
-        accepts_installed_archive, entry, host_route, needs_report_inputs, permits_workspace,
-        scoped_mathlib, select, verifies_layer, Action, Entry, HostRoute, Observed,
+        accepts_installed_archive, entry, host_route, missing_managed_file, needs_report_inputs,
+        permits_workspace, scoped_mathlib, select, single_line_path, verifies_layer, Action, Entry,
+        HostRoute, Observed,
     };
     use crate::recovery;
     use std::env;
@@ -77,7 +78,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]\n       trureturing-compiled-judge-runtime managed-lean-path [--runtime ABSOLUTE_EXECUTABLE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -94,6 +95,50 @@ mod native {
         if !kind(path)?.is_some_and(|kind| kind.is_file()) {
             return Err(format!("expected a regular file at {}", path.display()).into());
         }
+        Ok(())
+    }
+
+    fn packaged_managed_dll(package: &Path, check_directory: bool) -> Result<PathBuf> {
+        let managed = package.join("managed");
+        if check_directory {
+            directories(package, Path::new("managed"), false)?;
+        }
+        let files = [
+            managed.join("StrataLint.Lean.dll"),
+            managed.join("StrataLint.Lean.deps.json"),
+            managed.join("StrataLint.Lean.runtimeconfig.json"),
+        ];
+        let mut checks = files.each_ref().map(|file| require_file(file));
+        if let Some(index) = missing_managed_file(checks.each_ref().map(Result::is_ok)) {
+            std::mem::replace(&mut checks[index], Ok(()))?;
+        }
+        let [dll, _, _] = files;
+        Ok(dll)
+    }
+
+    fn print_managed_lean_path(runtime: Option<&OsStr>) -> Result<()> {
+        use std::io::Write;
+
+        let executable = match runtime {
+            Some(runtime) => {
+                let runtime = Path::new(runtime);
+                require_file(runtime)?;
+                if fs::metadata(runtime)?.permissions().mode() & 0o111 == 0 {
+                    return Err(format!("expected an executable at {}", runtime.display()).into());
+                }
+                runtime.canonicalize()?
+            }
+            None => env::current_exe()?.canonicalize()?,
+        };
+        let package = executable
+            .parent()
+            .ok_or("runtime executable has no parent")?;
+        let dll = packaged_managed_dll(package, true)?;
+        let line = dll
+            .to_str()
+            .filter(|path| single_line_path(path.as_bytes()))
+            .ok_or("managed Lean path must be UTF-8 without line breaks")?;
+        writeln!(io::stdout().lock(), "{line}")?;
         Ok(())
     }
 
@@ -658,17 +703,7 @@ mod native {
                 }
                 dll
             }
-            None => {
-                let managed = package.join("managed");
-                for file in [
-                    "StrataLint.Lean.dll",
-                    "StrataLint.Lean.deps.json",
-                    "StrataLint.Lean.runtimeconfig.json",
-                ] {
-                    require_file(&managed.join(file))?;
-                }
-                managed.join("StrataLint.Lean.dll")
-            }
+            None => packaged_managed_dll(package, false)?,
         };
 
         let mut reader = command("dotnet");
@@ -858,24 +893,8 @@ mod native {
 
         let (mut driver, name) = match entry {
             Entry::Judge => {
-                directories(package, Path::new("managed"), false)?;
-                let managed = package.join("managed");
-                for file in [
-                    "StrataLint.Lean.dll",
-                    "StrataLint.Lean.deps.json",
-                    "StrataLint.Lean.runtimeconfig.json",
-                ] {
-                    require_file(&managed.join(file))?;
-                }
-                (
-                    judge_command(
-                        &root,
-                        &exe,
-                        stage.path(),
-                        &managed.join("StrataLint.Lean.dll"),
-                    )?,
-                    DRIVER,
-                )
+                let dll = packaged_managed_dll(package, true)?;
+                (judge_command(&root, &exe, stage.path(), &dll)?, DRIVER)
             }
             Entry::Build => {
                 let profile = root.join("Meta/lake-build-plan");
@@ -970,6 +989,27 @@ mod native {
         let args: Vec<_> = args.collect();
         if Path::new(&name).file_name() == Some(OsStr::new("make")) {
             return make_proxy(&args);
+        }
+        if let [verb, suffix @ ..] = args.as_slice() {
+            if verb == "managed-lean-path" {
+                let runtime = match suffix {
+                    [] => None,
+                    [flag, path] if flag == "--runtime" && Path::new(path).is_absolute() => {
+                        Some(path.as_os_str())
+                    }
+                    _ => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                };
+                return match print_managed_lean_path(runtime) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("trureturing-compiled-judge-runtime: {error}");
+                        1
+                    }
+                };
+            }
         }
         match args.as_slice() {
             [flag] if flag == "--help" => println!("{USAGE}"),

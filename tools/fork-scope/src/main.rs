@@ -1,4 +1,5 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+mod contribution;
 mod policy;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -163,6 +164,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let base = args
         .next()
         .ok_or("usage: trureturing-fork-scope BASE [MODULE ...]")?;
+    if base == "check" {
+        return contribution::run(args).map_err(|e| format!("FORK_CHECK_FAILED: {e}").into());
+    }
     if base.len() != 40
         || !base
             .bytes()

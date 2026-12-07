@@ -40,6 +40,7 @@ pub enum Entry {
     FetchMathlib,
     FetchMathlibRoots,
     VerifyCompileLayer,
+    RecoverCompileLayer,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::FetchMathlibRoots)))]
@@ -47,11 +48,15 @@ pub fn scoped_mathlib(selected: &Entry) -> bool {
     matches!(selected, Entry::FetchMathlibRoots)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
-    (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer)
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (*selected == Entry::FetchMathlibRoots || *selected == Entry::RecoverCompileLayer || *selected == Entry::VerifyCompileLayer),
 ))]
-pub fn supports_issuer(selected: &Entry) -> bool {
-    scoped_mathlib(selected) || matches!(selected, Entry::VerifyCompileLayer)
+pub fn accepts_installed_archive(selected: &Entry) -> bool {
+    scoped_mathlib(selected)
+        || matches!(
+            selected,
+            Entry::RecoverCompileLayer | Entry::VerifyCompileLayer
+        )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::VerifyCompileLayer)))]
@@ -66,14 +71,14 @@ pub enum HostRoute {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == HostRoute::Refuse) <==> (issuer && !(*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer)),
-    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer)),
-    (result == HostRoute::Snapshot) <==> (!issuer || (!archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer))),
+    (result == HostRoute::Refuse) <==> (issuer && !(*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer)),
+    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer)),
+    (result == HostRoute::Snapshot) <==> (!issuer || (!archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer))),
 ))]
 pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
     if !issuer {
         HostRoute::Snapshot
-    } else if !supports_issuer(selected) {
+    } else if !accepts_installed_archive(selected) {
         HostRoute::Refuse
     } else if archive {
         HostRoute::InstalledArchive
@@ -134,4 +139,46 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,
     }
+}
+
+pub enum RecoveryMember {
+    Manifest,
+    Output,
+    Refuse,
+}
+
+/// An archive has one terminal manifest. Each output has one authorized name.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == RecoveryMember::Manifest) <==> (regular && !finished && manifest),
+    (result == RecoveryMember::Output) <==> (regular && !finished && !manifest && allowed && !seen),
+    (result == RecoveryMember::Refuse) <==> (!regular || finished || (!manifest && (!allowed || seen))),
+))]
+pub fn recovery_member(
+    regular: bool,
+    finished: bool,
+    manifest: bool,
+    allowed: bool,
+    seen: bool,
+) -> RecoveryMember {
+    if !regular || finished {
+        RecoveryMember::Refuse
+    } else if manifest {
+        RecoveryMember::Manifest
+    } else if allowed && !seen {
+        RecoveryMember::Output
+    } else {
+        RecoveryMember::Refuse
+    }
+}
+
+/// Staging may proceed to publication only after all archive checks pass.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (stream_complete && matches_manifest && compiler_complete),
+))]
+pub fn recovery_ready(
+    stream_complete: bool,
+    matches_manifest: bool,
+    compiler_complete: bool,
+) -> bool {
+    stream_complete && matches_manifest && compiler_complete
 }

@@ -27,6 +27,7 @@ FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
 ARCHIVE_INPUTS = Path(__file__).with_name("archive-inputs.txt")
 LAYER_FILES = Path(__file__).with_name("layer-workspace-files.txt")
 LAYER_VERIFY = Path(__file__).with_name("verify-compile-layer.py")
+RECOVERY_SOURCES = Path(__file__).with_name("recovery-sources.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 BASE_ARCHIVES = {
     "trureturing-compiled-judge-runtime-linux-aarch64.tar.gz": "897eebbd08fd7aa822b539e7b954f8ef756e098b670fad88106f892b5af3938d",
@@ -213,6 +214,12 @@ def main():
                 or not all(name.startswith("tools/lean-inspector/") and name.endswith(".lean")
                            for name in layer_files)):
             raise ValueError("invalid compiler workspace source manifest")
+        recovery_sources = RECOVERY_SOURCES.read_text().splitlines()
+        if (not recovery_sources or recovery_sources != sorted(set(recovery_sources))
+                or set(recovery_sources).intersection(runtime_files + frozen_files + archive_files)
+                or not all(name.startswith("tools/lean-inspector/") and name.endswith(".lean")
+                           for name in recovery_sources)):
+            raise ValueError("invalid compiler recovery source manifest")
         executable = args.runtime_binary.resolve(strict=True)
         if not executable.is_file() or not executable.stat().st_mode & 0o111:
             raise ValueError(f"expected a native executable at {executable}")
@@ -228,8 +235,8 @@ def main():
             else:
                 provenance = populate_from_source(args.tools_git.resolve(), stage, payload,
                                                   runtime_files + frozen_files + archive_files)
-            extract(args.tools_git.resolve(), payload, layer_files)
-            for source in (RUNTIME_FILES, LAYER_FILES, LAYER_VERIFY):
+            extract(args.tools_git.resolve(), payload, sorted(set(layer_files + recovery_sources)))
+            for source in (RUNTIME_FILES, LAYER_FILES, LAYER_VERIFY, RECOVERY_SOURCES):
                 shutil.copyfile(source, payload / source.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")

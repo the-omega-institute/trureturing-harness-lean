@@ -3,6 +3,7 @@
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,17 +18,20 @@ SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
-MANAGED_COUNT = 39
+MANAGED_COUNT = 42
 SOURCE_COUNT = 181
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
+ANALYZER_INPUTS = (
+    "tools/Architecture/BannedSymbols.txt",
+    "tools/Architecture/BannedSymbols.Determinism.txt",
+    "tools/Architecture/BannedSymbols.Guid.txt",
+)
 MANAGED_INPUTS = (
     ".editorconfig",
     "Directory.Build.props",
     "Directory.Packages.props",
     "global.json",
-    "tools/Architecture/BannedSymbols.txt",
-    "tools/Architecture/BannedSymbols.Determinism.txt",
-    "tools/Architecture/BannedSymbols.Guid.txt",
+    *ANALYZER_INPUTS,
     "tools/StrataLint.Engine",
     "tools/StrataLint.Engineering",
     "tools/StrataLint.Lean",
@@ -36,11 +40,16 @@ MANAGED_INPUTS = (
 )
 
 
-def extract(source, destination, paths):
-    git = ["git", "-C", source]
+def pinned_git_environment():
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
     for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         env.pop(variable, None)
+    return env
+
+
+def extract(source, destination, paths):
+    git = ["git", "-C", source]
+    env = pinned_git_environment()
     tree = subprocess.check_output(
         [*git, "--literal-pathspecs", "ls-tree", "-rz", "--full-tree", REVISION, "--", *paths],
         env=env,
@@ -84,6 +93,40 @@ def extract(source, destination, paths):
             raise ValueError(f"missing source input at {REVISION}: {path}")
 
 
+def retain_planning_sources(source, scratch, payload):
+    roots = ("tools/lean-inspector", "tools/lean-inspector-interface")
+    extract(source, scratch, roots)
+    paths = sorted(
+        file.relative_to(scratch).as_posix() for file in scratch.rglob("*.lean")
+        if ".lake" not in file.relative_to(scratch).parts
+    )
+    for path in paths:
+        target = payload / path
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(scratch / path, target)
+    (payload / "inspector-planning-files.txt").write_text(
+        "".join(path + "\n" for path in paths), encoding="utf-8"
+    )
+
+
+def record_engineering_projects(source, scratch, payload):
+    listing = subprocess.check_output(
+        ["git", "-C", source, "ls-tree", "-rz", "--name-only", "--full-tree", REVISION, "--", "tools"],
+        env=pinned_git_environment(),
+    )
+    paths = sorted(os.fsdecode(path) for path in listing.split(b"\0") if path.endswith(b".csproj"))
+    if not paths:
+        raise ValueError(f"no engineering projects at {REVISION}")
+    extract(source, scratch, paths)
+    with (payload / "engineering-project-files.txt").open("w", encoding="utf-8", newline="\n") as record:
+        for path in paths:
+            original = scratch / path
+            mode = "100755" if original.stat().st_mode & 0o111 else "100644"
+            digest = hashlib.sha256(original.read_bytes()).hexdigest()
+            record.write(f"{mode}\t{digest}\t{path}\n")
+
+
 def publish(root, payload):
     global_json = root / "global.json"
     config = json.loads(global_json.read_text())
@@ -104,14 +147,30 @@ def publish(root, payload):
         env=dict(os.environ, MSBUILDDISABLENODEREUSE="1"),
         check=True,
     )
+    symbols = {payload / "managed" / name for name in ("StrataLint.Lean.pdb", "StrataLint.Engine.pdb", "Trureturing.Truth.pdb")}
     for debug_info in (payload / "managed").rglob("*.pdb"):
-        debug_info.unlink()
-    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
+        if debug_info not in symbols:
+            debug_info.unlink()
+    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.pdb", "StrataLint.Engine.pdb", "Trureturing.Truth.pdb", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
         if not (payload / "managed" / name).is_file():
             raise ValueError(f"dotnet publish is missing {name}")
     files = [path for path in (payload / "managed").rglob("*") if path.is_file()]
     if len(files) != MANAGED_COUNT:
         raise ValueError(f"expected {MANAGED_COUNT} published managed files, found {len(files)}")
+    for project, names in (
+        ("StrataLint.Lean", ("packages.lock.json",)),
+        ("StrataLint.Engine", ("StrataLint.Engine.csproj", "packages.lock.json")),
+        ("Trureturing.Truth", ("Trureturing.Truth.csproj", "packages.lock.json")),
+    ):
+        root_path = Path("tools") / project
+        inputs = payload / "build-inputs" / root_path
+        inputs.mkdir(parents=True)
+        for name in names:
+            shutil.copy2(root / root_path / name, inputs / name)
+    for name in ANALYZER_INPUTS:
+        destination = payload / "build-inputs" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, destination)
     return version
 
 
@@ -154,6 +213,8 @@ def main():
             payload = stage / "payload"
             managed_source = stage / "source"
             extract(args.tools_git.resolve(), payload, runtime_files)
+            retain_planning_sources(args.tools_git.resolve(), stage / "planning", payload)
+            record_engineering_projects(args.tools_git.resolve(), stage / "projects", payload)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}

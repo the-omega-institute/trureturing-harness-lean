@@ -60,6 +60,42 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          git -C pinned-tools-source ls-tree -r --name-only HEAD -- tools/lean-inspector tools/lean-inspector-interface \
+            | awk '/[.]lean$/ && !/\/[.]lake\//' | LC_ALL=C sort > "$RUNNER_TEMP/planning-files.txt"
+          cmp "$RUNNER_TEMP/planning-files.txt" "$COMPILED_JUDGE_TEST_PAYLOAD/inspector-planning-files.txt"
+          while IFS= read -r source; do
+            git diff --no-index --exit-code -- "pinned-tools-source/$source" "$COMPILED_JUDGE_TEST_PAYLOAD/$source"
+          done < "$RUNNER_TEMP/planning-files.txt"
+          python3 - "$COMPILED_JUDGE_TEST_PAYLOAD/engineering-project-files.txt" <<'PYTHON'
+          import hashlib, pathlib, subprocess, sys
+          source = pathlib.Path("pinned-tools-source")
+          tree = subprocess.check_output(["git", "-C", source, "ls-tree", "-rz", "HEAD", "--", "tools"])
+          records = {}
+          for row in tree.split(b"\0"):
+              if not row:
+                  continue
+              metadata, path = row.split(b"\t", 1)
+              if path.endswith(b".csproj"):
+                  mode, kind, _ = metadata.split()
+                  assert kind == b"blob" and mode in (b"100644", b"100755")
+                  digest = hashlib.sha256((source / path.decode()).read_bytes()).hexdigest().encode()
+                  records[path] = b"\t".join((mode, digest, path)) + b"\n"
+          expected = b"".join(records[name] for name in sorted(records))
+          assert expected and expected == pathlib.Path(sys.argv[1]).read_bytes()
+          PYTHON
+          for name in BannedSymbols.txt BannedSymbols.Determinism.txt BannedSymbols.Guid.txt; do
+            input="tools/Architecture/$name"
+            git diff --no-index --exit-code -- "pinned-tools-source/$input" "$COMPILED_JUDGE_TEST_PAYLOAD/build-inputs/$input"
+          done
+          lean_lock=tools/StrataLint.Lean/packages.lock.json
+          git diff --no-index --exit-code -- "pinned-tools-source/$lean_lock" "$COMPILED_JUDGE_TEST_PAYLOAD/build-inputs/$lean_lock"
+          for project_name in StrataLint.Engine Trureturing.Truth; do
+            for input in "$project_name.csproj" packages.lock.json; do
+              path="tools/$project_name/$input"
+              git diff --no-index --exit-code -- "pinned-tools-source/$path" "$COMPILED_JUDGE_TEST_PAYLOAD/build-inputs/$path"
+            done
+          done
+          export COMPILED_JUDGE_TEST_SOURCE="$GITHUB_WORKSPACE/pinned-tools-source"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         if: matrix.platform != 'linux-aarch64'

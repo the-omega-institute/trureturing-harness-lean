@@ -55,7 +55,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-compilers TARGETS_FILE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -208,7 +208,10 @@ mod native {
         } else {
             ""
         };
-        let archive_inputs = if matches!(entry, Entry::EnsureCache | Entry::RestorePrReports) {
+        let archive_inputs = if matches!(
+            entry,
+            Entry::EnsureCache | Entry::RestorePrReports | Entry::RestoreCompilers
+        ) {
             ARCHIVE_INPUTS
         } else {
             ""
@@ -471,47 +474,66 @@ mod native {
         Ok(snapshot)
     }
 
-    fn report_restore_command(
-        root: &Path,
-        selection: &Path,
-        package: Option<&Path>,
-    ) -> Result<Command> {
-        let mut restore = command("python3");
-        let script = match package {
-            Some(package) => {
-                let reader = package.join(PR_RESTORE);
-                let dll = package.join("managed/StrataLint.Lean.dll");
-                require_file(&reader)?;
-                require_file(&package.join(PR_FACETS))?;
-                require_file(&dll)?;
-                restore.arg("-I").env("STRATALINT_LEAN_PRODUCER_DLL", dll);
-                reader
+    enum RestoreInput {
+        Reports(tempfile::NamedTempFile),
+        Compilers(PathBuf),
+    }
+
+    impl RestoreInput {
+        fn command(&self, root: &Path, package: Option<&Path>) -> Result<Command> {
+            let mut restore = command("python3");
+            let script = match package {
+                Some(package) => {
+                    let reader = package.join(PR_RESTORE);
+                    let dll = package.join("managed/StrataLint.Lean.dll");
+                    require_file(&reader)?;
+                    require_file(&package.join(PR_FACETS))?;
+                    require_file(&dll)?;
+                    restore.arg("-I").env("STRATALINT_LEAN_PRODUCER_DLL", dll);
+                    reader
+                }
+                None => root.join(".github/scripts/restore_report_progress.py"),
+            };
+            restore.current_dir(root).arg("-B").arg(script);
+            match self {
+                Self::Reports(selection) => {
+                    restore
+                        .args(["--actions-only", "--report-selection"])
+                        .arg(selection.path());
+                }
+                Self::Compilers(targets) => {
+                    restore
+                        .arg("--targets-file")
+                        .arg(targets)
+                        .arg("--compilers-only");
+                    let pull_request =
+                        env::var("GITHUB_EVENT_NAME").as_deref() == Ok("pull_request");
+                    let current_job = env::var("GITHUB_JOB").as_deref() == Ok("current");
+                    if crate::policy::restore_lake_seeds(pull_request, current_job) {
+                        restore.arg("--lake-seed");
+                    }
+                    restore.env("LEAN_MODULE_ACTIONS_CACHE", "1");
+                }
             }
-            None => root.join(".github/scripts/restore_report_progress.py"),
-        };
-        restore
-            .current_dir(root)
-            .arg("-B")
-            .arg(script)
-            .args(["--actions-only", "--report-selection"])
-            .arg(selection);
-        Ok(restore)
+            Ok(restore)
+        }
     }
 
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        let selection = if matches!(entry, Entry::RestorePrReports) {
-            let snapshot = snapshot_report_selection(&targets[0])?;
+        let restore = match entry {
+            Entry::RestorePrReports => Some(RestoreInput::Reports(snapshot_report_selection(
+                &targets[0],
+            )?)),
+            Entry::RestoreCompilers => Some(RestoreInput::Compilers(root.join(&targets[0]))),
+            _ => None,
+        };
+        if let Some(input) = &restore {
             if kind(&root.join("Meta/tools-release.json"))?.is_some() {
                 require_file(&root.join("Meta/tools-release.json"))?;
-                return Ok(exit_status(
-                    report_restore_command(&root, snapshot.path(), None)?.status()?,
-                ));
+                return Ok(exit_status(input.command(&root, None)?.status()?));
             }
-            Some(snapshot)
-        } else {
-            None
-        };
+        }
         check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
@@ -542,12 +564,9 @@ mod native {
         paths.extend(OVERRIDES.map(PathBuf::from));
 
         let (mut driver, name) = match entry {
-            Entry::RestorePrReports => {
-                let selection = selection.as_ref().ok_or("missing PR report selection")?;
-                (
-                    report_restore_command(&root, selection.path(), Some(package))?,
-                    "python3",
-                )
+            Entry::RestorePrReports | Entry::RestoreCompilers => {
+                let input = restore.as_ref().ok_or("missing archive restore input")?;
+                (input.command(&root, Some(package))?, "python3")
             }
             Entry::Judge => {
                 directories(package, Path::new("managed"), false)?;
@@ -673,6 +692,7 @@ mod native {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
                     Some("restore-pr-reports") => Entry::RestorePrReports,
+                    Some("restore-compilers") => Entry::RestoreCompilers,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,

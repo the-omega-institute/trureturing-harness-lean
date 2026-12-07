@@ -31,6 +31,12 @@ jobs:
           ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
           path: pinned-tools-source
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: 62c4f467972186c7d5b60180ba14fcbda95fd32d
+          path: project-tools-source
+          persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
@@ -54,8 +60,11 @@ jobs:
           cargo +1.95.0 build --manifest-path "$manifest" --release --locked
           binary="$CARGO_TARGET_DIR/release/trureturing-compiled-judge-runtime"
           asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
-          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$asset"
-          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz"
+          producer="$RUNNER_TEMP/published-producer.tar.gz"
+          curl -fsSL "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiled-judge-runtime-v0.1.0-alpha.10.pr.168/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz" -o "$producer"
+          inputs=(--project-tools-git project-tools-source --published-producer "$producer" --platform "$PLATFORM")
+          python3 -I -B "$project/package.py" "${inputs[@]}" pinned-tools-source "$binary" "$asset"
+          python3 -I -B "$project/package.py" "${inputs[@]}" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz"
           cmp "$asset" "$RUNNER_TEMP/repeat.tar.gz"
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
@@ -66,22 +75,25 @@ jobs:
           while IFS= read -r source; do
             git diff --no-index --exit-code -- "pinned-tools-source/$source" "$COMPILED_JUDGE_TEST_PAYLOAD/$source"
           done < "$RUNNER_TEMP/planning-files.txt"
-          python3 - "$COMPILED_JUDGE_TEST_PAYLOAD/engineering-project-files.txt" <<'PYTHON'
+          python3 - "$COMPILED_JUDGE_TEST_PAYLOAD" <<'PYTHON'
           import hashlib, pathlib, subprocess, sys
-          source = pathlib.Path("pinned-tools-source")
-          tree = subprocess.check_output(["git", "-C", source, "ls-tree", "-rz", "HEAD", "--", "tools"])
-          records = {}
-          for row in tree.split(b"\0"):
-              if not row:
-                  continue
-              metadata, path = row.split(b"\t", 1)
-              if path.endswith(b".csproj"):
-                  mode, kind, _ = metadata.split()
-                  assert kind == b"blob" and mode in (b"100644", b"100755")
-                  digest = hashlib.sha256((source / path.decode()).read_bytes()).hexdigest().encode()
-                  records[path] = b"\t".join((mode, digest, path)) + b"\n"
-          expected = b"".join(records[name] for name in sorted(records))
-          assert expected and expected == pathlib.Path(sys.argv[1]).read_bytes()
+          payload = pathlib.Path(sys.argv[1])
+          for checkout, filename in (("pinned-tools-source", "historical-engineering-project-files.txt"),
+                                     ("project-tools-source", "engineering-project-files.txt")):
+              source = pathlib.Path(checkout)
+              tree = subprocess.check_output(["git", "-C", source, "ls-tree", "-rz", "HEAD", "--", "tools"])
+              records = {}
+              for row in tree.split(b"\0"):
+                  if not row:
+                      continue
+                  metadata, path = row.split(b"\t", 1)
+                  if path.endswith(b".csproj"):
+                      mode, kind, _ = metadata.split()
+                      assert kind == b"blob" and mode in (b"100644", b"100755")
+                      digest = hashlib.sha256((source / path.decode()).read_bytes()).hexdigest().encode()
+                      records[path] = b"\t".join((mode, digest, path)) + b"\n"
+              expected = b"".join(records[name] for name in sorted(records))
+              assert expected and expected == (payload / filename).read_bytes()
           PYTHON
           for name in BannedSymbols.txt BannedSymbols.Determinism.txt BannedSymbols.Guid.txt; do
             input="tools/Architecture/$name"

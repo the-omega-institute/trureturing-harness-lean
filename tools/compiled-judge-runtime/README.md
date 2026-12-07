@@ -4,7 +4,7 @@ The runtime supplies the compiler cache launcher, Inspector workspaces, compiled
 
 The archive also carries the original Lean modules under the Inspector and Inspector interface directories. The change planner reads their paths from `inspector-planning-files.txt`. The runtime uses `runtime-files.txt` to select files for host activation.
 
-The historical engineering project inventory is available in `engineering-project-files.txt`. Each row records the Git mode, SHA-256 of the original project file and its repository path in ordinal path order.
+The current engineering project inventory is available in `engineering-project-files.txt`. Release archives also carry the preceding inventory in `historical-engineering-project-files.txt` for hosts comparing snapshots across the retirement of the PR script. Each row records the Git mode, SHA-256 of the original project file and its repository path in ordinal path order.
 
 ## Run
 
@@ -32,9 +32,14 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Build with Rust 1.95.0 and Python 3.12 or newer.
 
+Release builds record the current engineering projects from Tools commit `62c4f467972186c7d5b60180ba14fcbda95fd32d` and the historical projects from the managed producer's commit `46ede580147cee8cf0cf0f717e274ee7b7e017a7`. Omitting `--project-tools-git` reproduces the original single-inventory layout.
+
+The host authenticates the managed assemblies, compiler symbols and build inputs separately for each platform. The catalog release obtains these exact files and their provenance from the SHA-256-pinned platform archive of `.10.pr.168`. Set `PLATFORM` to `linux-aarch64`, `linux-x86_64` or `macos-aarch64` and supply its downloaded archive when reproducing the release.
+
 ```sh
 cargo +1.95.0 build --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --target-dir /absolute/build
-python3 -I -B tools/compiled-judge-runtime/package.py /absolute/tools-git \
+python3 -I -B tools/compiled-judge-runtime/package.py --project-tools-git /absolute/project-source /absolute/tools-git \
+  --published-producer /absolute/published-producer.tar.gz --platform "$PLATFORM" \
   /absolute/build/release/trureturing-compiled-judge-runtime \
   /absolute/stage/trureturing-compiled-judge-runtime-PLATFORM.tar.gz
 ```

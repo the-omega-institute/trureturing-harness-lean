@@ -12,6 +12,8 @@ use std::process::Command;
 
 const MANIFEST: &str = "lean-report-inputs.json";
 const BINDING: &str = "Meta/ReportProducers/inspector-report-inputs.json";
+const SCRIBE_BINDING: &str = "Meta/ReportProducers/scribe-published-inputs.json";
+const PROFILE: &str = "Meta/benchmark-producer-inputs/mise.toml";
 const LOCK: &str = "Meta/tools-release.json";
 const INSPECTOR: &str = "tools/lean-inspector/";
 
@@ -89,6 +91,30 @@ fn materialize(
         digest.update(format!("{path}\0{mode}\0{:x}\n", Sha256::digest(bytes)));
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+fn bind_published_scribe(profile: &str, declaration: &[u8]) -> Result<Vec<u8>> {
+    let profile = profile.parse::<toml_edit::DocumentMut>()?;
+    let digest = profile
+        .get("vars")
+        .and_then(|vars| vars.get("scribe_compiled_project_sources_sha256"))
+        .and_then(toml_edit::Item::as_str)
+        .ok_or("missing reviewed Scribe source digest")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("invalid reviewed Scribe source digest".into());
+    }
+    let mut binding: Value = serde_json::from_slice(declaration)?;
+    if binding["schema"] != "scribe-published-inputs-v1"
+        || !binding["compiled_project_sources_sha256"].is_string()
+    {
+        return Err("unsupported published Scribe source binding".into());
+    }
+    binding["compiled_project_sources_sha256"] = digest.into();
+    Ok(serde_json::to_vec(&binding)?)
 }
 
 pub(super) fn run(
@@ -181,7 +207,17 @@ pub(super) fn run(
     binding["files_sha256"] = digest.into();
     fs::write(checkout.join(BINDING), serde_json::to_vec(&binding)?)?;
     fs::write(checkout.join(MANIFEST), serde_json::to_vec(&native)?)?;
-    git(private, &["add", "--", BINDING, MANIFEST], None)?;
+    let source_binding = checkout.join(SCRIBE_BINDING);
+    let profile = String::from_utf8(blob(controller, host, PROFILE)?)?;
+    fs::write(
+        &source_binding,
+        bind_published_scribe(&profile, &fs::read(&source_binding)?)?,
+    )?;
+    git(
+        private,
+        &["add", "--", BINDING, MANIFEST, SCRIBE_BINDING],
+        None,
+    )?;
     let status = Command::new(std::env::current_exe()?)
         .arg("plan")
         .arg(scope)
@@ -201,6 +237,21 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn uses_the_reviewed_scribe_digest_and_preserves_its_resource_registration() {
+        let binding = json!({"schema":"scribe-published-inputs-v1","sources":[{"path":"parser.js","sha256":"old-resource"}],
+            "compiled_project_sources_sha256":"old-compiler"});
+        let digest = "ac".repeat(32);
+        let profile = format!("[vars]\nscribe_compiled_project_sources_sha256 = '{digest}'\n");
+        let raw = serde_json::to_vec(&binding).unwrap();
+        let actual: Value =
+            serde_json::from_slice(&bind_published_scribe(&profile, &raw).unwrap()).unwrap();
+        assert_eq!(actual["sources"], binding["sources"]);
+        assert_eq!(actual["compiled_project_sources_sha256"], digest);
+        assert!(bind_published_scribe("", &raw).is_err());
+        assert!(bind_published_scribe(&profile.replace(&digest, "invalid"), &raw).is_err());
+    }
 
     #[test]
     fn uses_committed_inspector_bytes_and_mode() {

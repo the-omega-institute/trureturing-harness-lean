@@ -60,7 +60,10 @@ trureturing-benchmark-producer-inputs reviewed-inputs-plan \
 ```
 
 The planner reads the required Inspector files and their modes from Git blobs.
-It supplies the recorded bytes to the v2 Scribe reader and runs the existing
+The benchmark profile records its paired Scribe release’s compiled project source
+digest in `vars.scribe_compiled_project_sources_sha256`. The temporary checkout
+uses this digest alongside the registered parser and project resources. The planner
+supplies the recorded Inspector bytes to the v2 Scribe reader and runs the existing
 plan command in a temporary clone under the output's parent directory. The
 historical candidate's plan and the changed, roots, documents and targets
 manifests use the same output format as the archived invocation. When the

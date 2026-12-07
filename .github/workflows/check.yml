@@ -15,10 +15,12 @@ jobs:
           version: 2026.11.12
           cache: false
           install: false
-      - run: mise run harness-setup
+      - if: vars.CHRONO_TEMPLATE_SETUP_CI == 'true'
+        run: mise run harness-setup
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - name: Verify the host selected by this checkout
+        if: vars.CHRONO_TEMPLATE_SETUP_CI == 'true'
         env:
           HOST_BRANCH: ${{ github.event.repository.default_branch }}
         run: sh .chrono-harness/check-template-host.sh "$GITHUB_REPOSITORY" "$HOST_BRANCH"

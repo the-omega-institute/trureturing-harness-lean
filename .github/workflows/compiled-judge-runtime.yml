@@ -152,6 +152,8 @@ jobs:
       - name: Recover compiler layers using the packaged command and real Lake
         if: matrix.platform == 'linux-aarch64'
         env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
+          GH_TOKEN: ${{ github.token }}
           RECOVERY_FIXTURE_PLANNER: ${{ github.workspace }}/tools/compiled-judge-runtime/recovery-plan.py
           MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}/compiler-layer-host
         shell: bash
@@ -159,7 +161,7 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.elan/bin:$PATH"
           source_root="$GITHUB_WORKSPACE/compiler-layer-host"
-          python3 -I -B tools/compiled-judge-runtime/tests/recovery-fixture.py \
+          cargo +1.95.0 test --manifest-path tools/compiled-judge-runtime/Cargo.toml --release --locked --test activation -- --recovery-fixture \
             "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
             --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz" --managed \
             --report "$RUNNER_TEMP/compiler-layer-recovery.json"

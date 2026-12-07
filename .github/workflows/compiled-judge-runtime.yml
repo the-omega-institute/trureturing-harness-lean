@@ -107,9 +107,7 @@ jobs:
               git diff --no-index --exit-code -- "pinned-tools-source/$path" "$COMPILED_JUDGE_TEST_PAYLOAD/build-inputs/$path"
             done
           done
-          for component in StrataLint.Lean StrataLint.Engine Trureturing.Truth; do
-            dotnet run --file "$project/tests/verify-lean-documents.cs" -- pinned-tools-source "$COMPILED_JUDGE_TEST_PAYLOAD/managed" "$component"
-          done
+          export COMPILED_JUDGE_TEST_SOURCE="$GITHUB_WORKSPACE/pinned-tools-source"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         if: matrix.platform != 'linux-aarch64'

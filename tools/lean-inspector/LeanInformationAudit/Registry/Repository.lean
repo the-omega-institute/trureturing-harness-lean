@@ -19,18 +19,26 @@ opaque. This classifies a supplied owner, without enumerating loaded modules. -/
 def isModule (name : Lean.Name) : Bool :=
   isInspectorModule name || (`D5).isPrefixOf name || (`Reg).isPrefixOf name || name == `Trureturing
 
-/-- Resolve the current checkout at runtime, including from a nested Lake package.
-Only logical relative source names are stored in evidence; no build-host path is
-captured in an olean. The root Lake configuration and toolchain identify the root. -/
+private def isRoot (directory : System.FilePath) : IO Bool := do
+  return (← (directory / "lakefile.toml").pathExists) && (← (directory / "lean-toolchain").pathExists)
+
+/-- Resolve the current checkout at runtime, including from a nested Lake package. -/
 partial def rootFrom (directory : System.FilePath) : IO System.FilePath := do
-  if (← (directory / "lakefile.toml").pathExists) &&
-      (← (directory / "lean-toolchain").pathExists) then
+  if ← isRoot directory then
     return ← IO.FS.realPath directory
   if let some parent := directory.parent then
     if parent != directory then return ← rootFrom parent
   throw <| IO.userError "repository root not found (lakefile.toml, lean-toolchain)"
 
-def root : IO System.FilePath := do rootFrom (← IO.currentDir)
+/-- Standalone checks run from the component checkout and read sources and artifacts
+from the Lake host prepared for that invocation. -/
+def root : IO System.FilePath := do
+  if let some host ← IO.getEnv "STRATALINT_NATIVE_SOURCE_ROOT" then
+    let directory : System.FilePath := host
+    unless directory.isAbsolute && (← isRoot directory) do
+      throw <| IO.userError s!"invalid STRATALINT_NATIVE_SOURCE_ROOT: {host}"
+    return ← IO.FS.realPath directory
+  rootFrom (← IO.currentDir)
 
 def source (path : String) : IO System.FilePath := do
   return (← root) / path

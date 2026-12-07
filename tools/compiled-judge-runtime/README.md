@@ -71,8 +71,7 @@ For explicit Mathlib module roots, run
 `trureturing-compiled-judge-runtime --host-root HOST fetch-mathlib-roots ROOT ...`.
 At least one `Mathlib` or dotted `Mathlib.*` module name is required. The runtime passes each root unchanged to guarded `lake exe cache get`. Options, file paths and glob expressions are outside this named-root command. The compile-layer `fetch-mathlib` entry accepts no suffix arguments.
 
-This named-root entry also accepts hosts with `Meta/tools-release.json`. If the aggregate archive is installed, the runtime checks its pin and installation stamp under the shared install lock, uses the host's prepared Reg workspace and launches the packaged managed reader and Git adapter. It honors a supplied managed reader override. If the archive is absent, the runtime adds the files its workspace needs through the regular snapshot admission. Occupied paths with different contents cause a refusal. Compiler-layer verification also accepts installed aggregate hosts.
-
+This named-root entry also accepts hosts with `Meta/tools-release.json`. If the aggregate archive is installed, the runtime checks its pin and installation stamp under the shared install lock, uses the host's prepared Reg workspace and launches the packaged managed reader and Git adapter. It honors a supplied managed reader override. If the archive is absent, the runtime adds the files its workspace needs through the regular snapshot admission. Occupied paths with different contents cause a refusal. Compiler-layer verification and recovery both accept installed aggregate hosts.
 
 ## Verify recovered compiler layers
 
@@ -103,3 +102,69 @@ The guarded child publishes `DIR/STAGE.tar.gz` after validating the Lake trace
 and hash companions. Python's gzip and tar writer preserve the historical
 encoding and record SHA-256 for the admitted members in `compile-layer.json`.
 The output replaces the previous stage archive atomically.
+
+### Select the packaged managed Lean assembly
+
+`trureturing-compiled-judge-runtime managed-lean-path` prints the absolute path
+to its packaged `StrataLint.Lean.dll` as one UTF-8 line. The runtime checks for
+the DLL, dependency manifest and runtime configuration as regular files.
+The command needs no host checkout and does not run .NET.
+
+The CLI uses the Verus-checked `missing_managed_file` decision to accept exactly
+three regular files and report the first failed check. The verified
+`single_line_path` predicate excludes CR and LF from every byte of the output
+path. Filesystem metadata and canonicalization, UTF-8 decoding, file stability
+during invocation, and writing stdout are trusted runtime inputs and operations.
+
+Use `managed-lean-path --runtime ABSOLUTE_EXECUTABLE` to select the managed
+payload adjacent to another installed runtime executable. This lets a pinned
+selector serve an older payload during a rollback. Success exits 0 and writes
+one path followed by a newline. Invalid arguments exit 2. Package or path
+errors exit 1. Diagnostics go to stderr.
+
+```bash
+dll="$("$selector" managed-lean-path --runtime "$runtime")"
+printf 'STRATALINT_LEAN_PRODUCER_DLL=%s\n' "$dll" >> "$GITHUB_ENV"
+```
+
+## Recover a downloaded compiler layer
+
+```sh
+trureturing-compiled-judge-runtime --host-root HOST recover-compile-layer \
+  --stage common --artifacts DIR [--target MODULE ...]
+```
+
+Stages are `common`, `0`, `1`, `2` and `3`. The command reads the producer's
+`DIR/STAGE.tar.gz` and emits the existing `LEAN_COMPILE_LAYER` receipt.
+The caller owns archive cleanup after a successful command. Invalid arguments
+return 2. Inventory, admission and installation failures return 1.
+
+On an aggregate checkout the archive pin, installation stamp and original
+inventory bind the installed Lean sources. The shared
+`build/tools-releases/install.lock` is held through recovery. On a checkout
+with the Reg components, the runtime first stages its inventoried Inspector
+sources and the Reg owner's current Lake projections. The interface inventory
+authenticates the independently pinned package and its sources. The command
+takes the existing exclusive, nonblocking cache writer lock keyed by the
+canonical `.lake` directory before opening the archive.
+
+The bundled Python observer uses Git and Lean headers to determine the
+checked-out source, module ownership, import closure and stage partition. It
+also computes the existing Lake configuration fingerprint and describes the
+allowed and required paths for each Lake compiler variant. Porting that
+observation to Rust requires preserving the installed aggregate inventory, Reg
+interface binding, JSON fingerprint encodings and the four-worker partition's
+ordering and tie breaks.
+
+Rust validates gzip and tar, SHA-256, terminal manifest, identity, permitted
+members, and required compiler outputs and hash companions. It stages the
+files privately under `.lake`, checks for destination conflicts across the
+whole stage, and creates non-replacing links. On an installation error it
+rolls back its links and empty directories. Same-source Verus checks the
+member and publication decisions. Filesystem and decoder behavior are
+exercised by the packaged replay fixture. During publication,
+`.lake/.compile-layer-recovery-pending-v1` holds the validated outputs and
+their relative paths. If publication is interrupted, the next recovery
+acquires the writer lock, removes links that still match those staged
+inodes, and retries from the archive. Replaced files retain their ownership
+and the normal destination-conflict checks apply.

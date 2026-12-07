@@ -41,6 +41,7 @@ pub enum Entry {
     FetchMathlibRoots,
     VerifyCompileLayer,
     BuildCompileLayer,
+    RecoverCompileLayer,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::FetchMathlibRoots)))]
@@ -48,14 +49,14 @@ pub fn scoped_mathlib(selected: &Entry) -> bool {
     matches!(selected, Entry::FetchMathlibRoots)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
-    (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::BuildCompileLayer)
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (*selected == Entry::FetchMathlibRoots || *selected == Entry::RecoverCompileLayer || *selected == Entry::VerifyCompileLayer || *selected == Entry::BuildCompileLayer),
 ))]
-pub fn supports_issuer(selected: &Entry) -> bool {
+pub fn accepts_installed_archive(selected: &Entry) -> bool {
     scoped_mathlib(selected)
         || matches!(
             selected,
-            Entry::VerifyCompileLayer | Entry::BuildCompileLayer
+            Entry::RecoverCompileLayer | Entry::VerifyCompileLayer | Entry::BuildCompileLayer
         )
 }
 
@@ -74,14 +75,14 @@ pub enum HostRoute {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == HostRoute::Refuse) <==> (issuer && !(*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::BuildCompileLayer)),
-    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::BuildCompileLayer)),
-    (result == HostRoute::Snapshot) <==> (!issuer || (!archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::BuildCompileLayer))),
+    (result == HostRoute::Refuse) <==> (issuer && !(*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer || *selected == Entry::BuildCompileLayer)),
+    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer || *selected == Entry::BuildCompileLayer)),
+    (result == HostRoute::Snapshot) <==> (!issuer || (!archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer || *selected == Entry::BuildCompileLayer))),
 ))]
 pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
     if !issuer {
         HostRoute::Snapshot
-    } else if !supports_issuer(selected) {
+    } else if !accepts_installed_archive(selected) {
         HostRoute::Refuse
     } else if archive {
         HostRoute::InstalledArchive
@@ -145,4 +146,84 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,
     }
+}
+
+/// The package reports the first missing or non-regular managed file in declaration order.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == None::<usize>) <==> (regular[0] && regular[1] && regular[2]),
+    (result == Some(0usize)) <==> !regular[0],
+    (result == Some(1usize)) <==> (regular[0] && !regular[1]),
+    (result == Some(2usize)) <==> (regular[0] && regular[1] && !regular[2]),
+    result.is_some() ==> result.unwrap() < 3,
+))]
+pub fn missing_managed_file(regular: [bool; 3]) -> Option<usize> {
+    if !regular[0] {
+        Some(0)
+    } else if !regular[1] {
+        Some(1)
+    } else if !regular[2] {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (forall|i: int| 0 <= i < bytes.len() ==>
+        #[trigger] bytes@[i] != 10 && bytes@[i] != 13)))]
+pub fn single_line_path(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), forall|j: int| 0 <= j < i ==>
+            #[trigger] bytes@[j] != 10 && bytes@[j] != 13,
+        decreases bytes.len() - i))]
+    while i < bytes.len() {
+        if bytes[i] == 10 || bytes[i] == 13 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub enum RecoveryMember {
+    Manifest,
+    Output,
+    Refuse,
+}
+
+/// An archive has one terminal manifest. Each output has one authorized name.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == RecoveryMember::Manifest) <==> (regular && !finished && manifest),
+    (result == RecoveryMember::Output) <==> (regular && !finished && !manifest && allowed && !seen),
+    (result == RecoveryMember::Refuse) <==> (!regular || finished || (!manifest && (!allowed || seen))),
+))]
+pub fn recovery_member(
+    regular: bool,
+    finished: bool,
+    manifest: bool,
+    allowed: bool,
+    seen: bool,
+) -> RecoveryMember {
+    if !regular || finished {
+        RecoveryMember::Refuse
+    } else if manifest {
+        RecoveryMember::Manifest
+    } else if allowed && !seen {
+        RecoveryMember::Output
+    } else {
+        RecoveryMember::Refuse
+    }
+}
+
+/// Staging may proceed to publication only after all archive checks pass.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (stream_complete && matches_manifest && compiler_complete),
+))]
+pub fn recovery_ready(
+    stream_complete: bool,
+    matches_manifest: bool,
+    compiler_complete: bool,
+) -> bool {
+    stream_complete && matches_manifest && compiler_complete
 }

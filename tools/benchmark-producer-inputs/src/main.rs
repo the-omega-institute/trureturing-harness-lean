@@ -1,0 +1,8 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+mod command;
+mod policy;
+
+#[cfg(not(verus_keep_ghost))]
+fn main() {
+    command::entry()
+}

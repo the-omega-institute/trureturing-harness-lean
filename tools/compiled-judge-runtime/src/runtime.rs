@@ -25,9 +25,11 @@ mod native {
     use super::compatible_executable_mode;
     use crate::build_layer;
     use crate::policy::{
-        entry, host_route, needs_report_inputs, permits_workspace, scoped_mathlib, select,
-        supports_issuer, verifies_layer, Action, Entry, HostRoute, Observed,
+        accepts_installed_archive, entry, host_route, missing_managed_file, needs_report_inputs,
+        permits_workspace, scoped_mathlib, select, single_line_path, verifies_layer, Action, Entry,
+        HostRoute, Observed,
     };
+    use crate::recovery;
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -40,6 +42,8 @@ mod native {
     use std::process::{Command, ExitStatus, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const RECOVERY_PLAN: &str = include_str!("../recovery-plan.py");
+    const RECOVERY_SOURCES: &str = include_str!("../recovery-sources.txt");
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
@@ -76,7 +80,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | build-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | build-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]\n       trureturing-compiled-judge-runtime managed-lean-path [--runtime ABSOLUTE_EXECUTABLE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -93,6 +97,50 @@ mod native {
         if !kind(path)?.is_some_and(|kind| kind.is_file()) {
             return Err(format!("expected a regular file at {}", path.display()).into());
         }
+        Ok(())
+    }
+
+    fn packaged_managed_dll(package: &Path, check_directory: bool) -> Result<PathBuf> {
+        let managed = package.join("managed");
+        if check_directory {
+            directories(package, Path::new("managed"), false)?;
+        }
+        let files = [
+            managed.join("StrataLint.Lean.dll"),
+            managed.join("StrataLint.Lean.deps.json"),
+            managed.join("StrataLint.Lean.runtimeconfig.json"),
+        ];
+        let mut checks = files.each_ref().map(|file| require_file(file));
+        if let Some(index) = missing_managed_file(checks.each_ref().map(Result::is_ok)) {
+            std::mem::replace(&mut checks[index], Ok(()))?;
+        }
+        let [dll, _, _] = files;
+        Ok(dll)
+    }
+
+    fn print_managed_lean_path(runtime: Option<&OsStr>) -> Result<()> {
+        use std::io::Write;
+
+        let executable = match runtime {
+            Some(runtime) => {
+                let runtime = Path::new(runtime);
+                require_file(runtime)?;
+                if fs::metadata(runtime)?.permissions().mode() & 0o111 == 0 {
+                    return Err(format!("expected an executable at {}", runtime.display()).into());
+                }
+                runtime.canonicalize()?
+            }
+            None => env::current_exe()?.canonicalize()?,
+        };
+        let package = executable
+            .parent()
+            .ok_or("runtime executable has no parent")?;
+        let dll = packaged_managed_dll(package, true)?;
+        let line = dll
+            .to_str()
+            .filter(|path| single_line_path(path.as_bytes()))
+            .ok_or("managed Lean path must be UTF-8 without line breaks")?;
+        writeln!(io::stdout().lock(), "{line}")?;
         Ok(())
     }
 
@@ -123,13 +171,18 @@ mod native {
     fn check_host(root: &Path, entry: &Entry) -> Result<HostRoute> {
         let issuer =
             directories(root, Path::new("Meta"), false)? && kind(&root.join(ISSUER))?.is_some();
-        let archive = if issuer && supports_issuer(entry) {
+        let archive = if issuer && accepts_installed_archive(entry) {
             require_file(&root.join(ISSUER))?;
             directories(root, Path::new("tools"), false)?
                 && kind(&root.join(ARCHIVE_STAMP))?.is_some()
         } else {
             false
         };
+        if issuer && !archive && matches!(entry, Entry::RecoverCompileLayer) {
+            return Err(
+                "compiler recovery requires the installed tools archive for this issuer".into(),
+            );
+        }
         let route = host_route(entry, issuer, archive);
         if matches!(route, HostRoute::Refuse) {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
@@ -269,6 +322,19 @@ mod native {
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
             .chain(archive_inputs.lines())
+            .chain(
+                matches!(entry, Entry::RecoverCompileLayer)
+                    .then_some(RECOVERY_SOURCES)
+                    .into_iter()
+                    .flat_map(str::lines),
+            )
+            .filter(|name| {
+                !matches!(entry, Entry::RecoverCompileLayer)
+                    || name.starts_with("tools/lean-inspector/")
+                        && (name.ends_with(".lean") || name.ends_with("lake-manifest.json"))
+                    || name.starts_with("tools/lean-inspector-reg/")
+                    || name.starts_with("tools/lean-inspector-interface/lake")
+            })
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
@@ -395,7 +461,7 @@ mod native {
     }
 
     fn read_guard(guard: &File, entry: &Entry) -> Result<()> {
-        if supports_issuer(entry) {
+        if accepts_installed_archive(entry) {
             guard.try_lock_shared().map_err(|error| {
                 format!("tools installation guard is busy or unavailable: {error}")
             })?;
@@ -418,7 +484,7 @@ mod native {
         }
 
         guard.unlock()?;
-        if supports_issuer(entry) {
+        if accepts_installed_archive(entry) {
             guard.try_lock().map_err(|error| {
                 format!("tools installation guard is busy or unavailable: {error}")
             })?;
@@ -640,17 +706,7 @@ mod native {
                 }
                 dll
             }
-            None => {
-                let managed = package.join("managed");
-                for file in [
-                    "StrataLint.Lean.dll",
-                    "StrataLint.Lean.deps.json",
-                    "StrataLint.Lean.runtimeconfig.json",
-                ] {
-                    require_file(&managed.join(file))?;
-                }
-                managed.join("StrataLint.Lean.dll")
-            }
+            None => packaged_managed_dll(package, false)?,
         };
 
         let mut reader = command("dotnet");
@@ -731,9 +787,75 @@ mod native {
         Ok(reader)
     }
 
+    fn recover_layer(host: &OsStr, args: &recovery::Arguments) -> Result<()> {
+        let root = Path::new(host).canonicalize()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let package = exe.parent().unwrap();
+        let selected = Entry::RecoverCompileLayer;
+        let (cache, guard) = shared_guard(&root)?;
+        read_guard(&guard, &selected)?;
+        let route = check_host(&root, &selected)?;
+        let config = reg_config(&root)?;
+        let interfaces = interface_tools(&config)?;
+        let mode = match route {
+            HostRoute::InstalledArchive => {
+                installed_archive(&root)?;
+                "aggregate"
+            }
+            HostRoute::Snapshot => {
+                let pin = "reg-workspace.toml";
+                let tool = "http:trureturing-reg-workspace";
+                install_tool(&config, pin, tool)?;
+                let workspace = which(&config, pin, tool, "trureturing-reg-workspace")?;
+                if fs::read(package.join("recovery-sources.txt"))? != RECOVERY_SOURCES.as_bytes() {
+                    return Err(
+                        "package recovery source manifest differs from the runtime executable"
+                            .into(),
+                    );
+                }
+                let stage = tempfile::Builder::new()
+                    .prefix(".compile-layer-workspace-")
+                    .tempdir_in(cache)?;
+                let mut paths = stage_package(package, stage.path(), &selected)?;
+                checked_status(
+                    command(workspace)
+                        .arg("prepare")
+                        .arg(&root)
+                        .arg(stage.path().join("tools"))
+                        .env(REG_CONFIG, &config)
+                        .envs(interfaces.iter().cloned())
+                        .stdout(Stdio::null()),
+                    "prepare Reg workspace",
+                )?;
+                paths.extend(OVERRIDES.map(PathBuf::from));
+                install_snapshot(&root, stage.path(), &paths, &guard, &selected)?;
+                "managed"
+            }
+            HostRoute::Refuse => return Err("compiler recovery refused this host".into()),
+        };
+        if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
+            return Err("package source manifest differs from the runtime executable".into());
+        }
+        let mut planner = command("python3");
+        planner
+            .current_dir(&root)
+            .env(REG_CONFIG, &config)
+            .envs(interfaces)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args(["-I", "-B", "-c", RECOVERY_PLAN])
+            .arg(package)
+            .args([mode, &args.stage])
+            .args(&args.targets);
+        let plan = checked_output(&mut planner, "observe compiler layer workspace")?;
+        recovery::recover(&root, args, serde_json::from_slice(&plan)?)
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        if !supports_issuer(&entry) {
+        if !accepts_installed_archive(&entry) {
             check_host(&root, &entry)?;
         }
         let exe = env::current_exe()?.canonicalize()?;
@@ -774,24 +896,8 @@ mod native {
 
         let (mut driver, name) = match entry {
             Entry::Judge => {
-                directories(package, Path::new("managed"), false)?;
-                let managed = package.join("managed");
-                for file in [
-                    "StrataLint.Lean.dll",
-                    "StrataLint.Lean.deps.json",
-                    "StrataLint.Lean.runtimeconfig.json",
-                ] {
-                    require_file(&managed.join(file))?;
-                }
-                (
-                    judge_command(
-                        &root,
-                        &exe,
-                        stage.path(),
-                        &managed.join("StrataLint.Lean.dll"),
-                    )?,
-                    DRIVER,
-                )
+                let dll = packaged_managed_dll(package, true)?;
+                (judge_command(&root, &exe, stage.path(), &dll)?, DRIVER)
             }
             Entry::Build => {
                 let profile = root.join("Meta/lake-build-plan");
@@ -860,6 +966,7 @@ mod native {
             Entry::VerifyCompileLayer => {
                 (layer_command(&root, package, &config, targets)?, "dotnet")
             }
+            Entry::RecoverCompileLayer => unreachable!("recovery has its own arguments"),
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");
                 let tool = "http:trureturing-frozen-refresh";
@@ -918,6 +1025,27 @@ mod native {
                 };
             }
         }
+        if let [verb, suffix @ ..] = args.as_slice() {
+            if verb == "managed-lean-path" {
+                let runtime = match suffix {
+                    [] => None,
+                    [flag, path] if flag == "--runtime" && Path::new(path).is_absolute() => {
+                        Some(path.as_os_str())
+                    }
+                    _ => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                };
+                return match print_managed_lean_path(runtime) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("trureturing-compiled-judge-runtime: {error}");
+                        1
+                    }
+                };
+            }
+        }
         match args.as_slice() {
             [flag] if flag == "--help" => println!("{USAGE}"),
             [flag] if flag == "--version" => {
@@ -931,6 +1059,25 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
+                if suffix
+                    .first()
+                    .is_some_and(|arg| arg == "recover-compile-layer")
+                {
+                    let args = match recovery::Arguments::parse(&suffix[1..]) {
+                        Ok(args) => args,
+                        Err(error) => {
+                            eprintln!("recover-compile-layer: {error}");
+                            return 2;
+                        }
+                    };
+                    return match recover_layer(root, &args) {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            eprintln!("recover-compile-layer: {error}");
+                            1
+                        }
+                    };
+                }
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
                     Some("frozen-refresh") => Entry::Frozen,

@@ -203,3 +203,44 @@ fn preparation_selects_explicit_roots_external_utilities_and_runtime_modules() {
         assert!(output.stdout.is_empty());
     }
 }
+
+#[test]
+fn plans_report_batches_without_separating_documents_from_their_roots() {
+    let plan = |limit: &str, scope: serde_json::Value| {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_trureturing-scoped-report"))
+            .args(["--report-batches", limit])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(process.stdin.take().unwrap(), &scope).unwrap();
+        let output = process.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(plan("0", json!({"targets":[]})), json!([]));
+    let scope = json!({
+        "targets":["Z","B","A","Z"],
+        "paths":["second","first"],
+        "definitions":{"second":["B","Z"],"first":["A","B","B"]}
+    });
+    assert_eq!(
+        plan("8", scope.clone()),
+        json!([[["Z", "B", "A", "Z"], ["second", "first"]]])
+    );
+    assert_eq!(
+        plan("6", scope.clone()),
+        json!([[["A", "B", "Z"], ["first", "second"]]])
+    );
+    assert_eq!(
+        plan("1", scope),
+        json!([[["A", "B"], ["first"]], [["B", "Z"], ["second"]]])
+    );
+    let standalone = json!({
+        "targets":["Z","B","é"],"paths":["doc"],"definitions":{"doc":["é","B"]}
+    });
+    assert_eq!(
+        plan("4", standalone),
+        json!([[["B", "é"], ["doc"]], [["Z"], []]])
+    );
+}

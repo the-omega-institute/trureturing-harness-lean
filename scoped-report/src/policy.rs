@@ -6,6 +6,14 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+/// A group moves as a whole when appending its new roots would exceed a nonempty batch's budget.
+#[allow(dead_code)]
+pub fn split_before_group(has_targets: bool, used: usize, extra: usize, limit: usize) -> (split: bool)
+    ensures split == (has_targets && used as int + extra as int > limit as int),
+{
+    has_targets && (used > limit || extra > limit - used)
+}
+
 pub fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     ensures same == (left@ == right@),
 {

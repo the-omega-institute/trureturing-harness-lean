@@ -1,3 +1,4 @@
+mod batches;
 mod policy;
 mod preparation;
 
@@ -160,6 +161,12 @@ fn verify_native_captions() -> Result<(), Box<dyn Error>> {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
+        [flag] if flag == "--report-batches" => batches::print(60_000),
+        [flag, limit] if flag == "--report-batches" => limit
+            .to_str()
+            .and_then(|limit| limit.parse::<usize>().ok())
+            .ok_or_else(|| "invalid report batch limit".into())
+            .and_then(batches::print),
         [flag] if flag == "--preparation-targets" => preparation::print_targets(),
         [flag] if flag == "--verify-native-captions" => verify_native_captions(),
         [flag] if flag == "--verify-identities" => verify_rows(false),

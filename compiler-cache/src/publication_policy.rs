@@ -30,6 +30,17 @@ pub fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+/// Only the raw SHA-256 of the immutable pre-admission profile permits withdrawal.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    digest@ == "07baedb6b29a3466d04feaa30d7346cd8121aeaeea03ef1431792a79d46d3e4d".spec_bytes()
+)))]
+pub fn predecessor_profile(digest: &[u8]) -> bool {
+    equal_bytes(
+        digest,
+        "07baedb6b29a3466d04feaa30d7346cd8121aeaeea03ef1431792a79d46d3e4d".as_bytes(),
+    )
+}
+
 /// Require a SHA-256 checksum with exactly 64 lowercase hexadecimal digits.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
     checksum@.len() == 71

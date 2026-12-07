@@ -4,6 +4,8 @@
 //! reader, and exit 1 refuses the publication or reports an observation error.
 //! The compiler operation reads the authenticated index and plan from private
 //! files, retaining the fields needed by the staged compiler admission.
+//! Worker selection installs the digest-pinned components from separate Mise
+//! profiles and delegates to their native parent-admission or managed-path CLI.
 
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
@@ -21,6 +23,8 @@ use publication_policy as policy;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
+use sha2::{Digest, Sha256};
 #[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeMap;
 #[cfg(not(verus_keep_ghost))]
@@ -714,6 +718,8 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+const PRODUCER_TOOL: &str = "http:trureturing-compiler-producer";
+#[cfg(not(verus_keep_ghost))]
 const RUNTIME_TOOL: &str = "http:trureturing-compiled-judge-runtime";
 
 #[cfg(not(verus_keep_ghost))]
@@ -730,6 +736,7 @@ fn current_platform() -> Result<&'static str> {
 struct WorkerProfile<'a> {
     directory: &'a Path,
     tool: &'static str,
+    digest: String,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -758,7 +765,11 @@ impl<'a> WorkerProfile<'a> {
             )
             .into());
         }
-        Ok(Self { directory, tool })
+        Ok(Self {
+            directory,
+            tool,
+            digest: format!("{:x}", Sha256::digest(&raw)),
+        })
     }
 
     fn mise(&self) -> Command {
@@ -792,6 +803,7 @@ impl<'a> WorkerProfile<'a> {
 fn checked_output(command: &mut Command, operation: &str) -> Result<Vec<u8>> {
     let output = command.stderr(Stdio::inherit()).output()?;
     if !output.status.success() {
+        io::stderr().write_all(&output.stdout)?;
         return Err(format!("{operation}: {}", output.status).into());
     }
     Ok(output.stdout)
@@ -813,22 +825,35 @@ fn observed_path(output: &[u8], dll: bool) -> Result<PathBuf> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn emit_selection(output: &[u8]) -> Result<()> {
-    observed_path(output, true)?;
-    io::stdout().write_all(output)?;
+fn emit_selection(output: &[u8], allow_empty: bool) -> Result<()> {
+    if !(allow_empty && output.is_empty()) {
+        observed_path(output, true)?;
+        io::stdout().write_all(output)?;
+    }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn select_worker_parent(args: &[OsString]) -> Result<()> {
-    if args.len() != 5 {
+    let [profile, bundle, repository, run, attempt] = args else {
         return Err(
             "usage: select-worker-parent PROFILE BUNDLE REPOSITORY PARENT_RUN PARENT_ATTEMPT"
                 .into(),
         );
+    };
+    let profile = WorkerProfile::read(Path::new(profile), PRODUCER_TOOL)?;
+    let cli = profile.install("trureturing-compiler-publication")?;
+    if policy::predecessor_profile(profile.digest.as_bytes()) {
+        return Ok(());
     }
-    // This compatibility release leaves the worker on its historical build or managed reader.
-    Ok(())
+    let output = checked_output(
+        Command::new(cli)
+            .arg("admit-parent-producer")
+            .args([bundle, repository, run, attempt])
+            .current_dir(repository),
+        "admit-parent-producer",
+    )?;
+    emit_selection(&output, true)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -848,7 +873,7 @@ fn select_worker_managed(args: &[OsString]) -> Result<()> {
             .arg(runtime),
         "managed-lean-path",
     )?;
-    emit_selection(&output)
+    emit_selection(&output, false)
 }
 
 #[cfg(not(verus_keep_ghost))]

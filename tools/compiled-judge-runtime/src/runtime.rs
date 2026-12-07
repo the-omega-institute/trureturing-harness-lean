@@ -55,7 +55,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-compilers TARGETS_FILE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-compilers TARGETS_FILE | restore-published-reports TARGETS_FILE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -210,7 +210,10 @@ mod native {
         };
         let archive_inputs = if matches!(
             entry,
-            Entry::EnsureCache | Entry::RestorePrReports | Entry::RestoreCompilers
+            Entry::EnsureCache
+                | Entry::RestorePrReports
+                | Entry::RestoreCompilers
+                | Entry::RestorePublishedReports
         ) {
             ARCHIVE_INPUTS
         } else {
@@ -477,6 +480,7 @@ mod native {
     enum RestoreInput {
         Reports(tempfile::NamedTempFile),
         Compilers(PathBuf),
+        PublishedReports(PathBuf),
     }
 
     impl RestoreInput {
@@ -500,6 +504,13 @@ mod native {
                     restore
                         .args(["--actions-only", "--report-selection"])
                         .arg(selection.path());
+                }
+                Self::PublishedReports(targets) => {
+                    restore
+                        .arg("--targets-file")
+                        .arg(targets)
+                        .arg("--with-published")
+                        .env("LEAN_MODULE_ACTIONS_CACHE", "0");
                 }
                 Self::Compilers(targets) => {
                     restore
@@ -525,6 +536,9 @@ mod native {
             Entry::RestorePrReports => Some(RestoreInput::Reports(snapshot_report_selection(
                 &targets[0],
             )?)),
+            Entry::RestorePublishedReports => {
+                Some(RestoreInput::PublishedReports(root.join(&targets[0])))
+            }
             Entry::RestoreCompilers => Some(RestoreInput::Compilers(root.join(&targets[0]))),
             _ => None,
         };
@@ -564,7 +578,7 @@ mod native {
         paths.extend(OVERRIDES.map(PathBuf::from));
 
         let (mut driver, name) = match entry {
-            Entry::RestorePrReports | Entry::RestoreCompilers => {
+            Entry::RestorePrReports | Entry::RestoreCompilers | Entry::RestorePublishedReports => {
                 let input = restore.as_ref().ok_or("missing archive restore input")?;
                 (input.command(&root, Some(package))?, "python3")
             }
@@ -692,6 +706,7 @@ mod native {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
                     Some("restore-pr-reports") => Entry::RestorePrReports,
+                    Some("restore-published-reports") => Entry::RestorePublishedReports,
                     Some("restore-compilers") => Entry::RestoreCompilers,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,

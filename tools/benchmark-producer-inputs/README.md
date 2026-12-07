@@ -20,6 +20,8 @@ trureturing-benchmark-producer-inputs plan "$scope" "$changed" "$scribe" "$plan_
 
 The command requires the original commit for the selected benchmark scope. It passes that commit’s parent to Scribe, retains the complete Scribe selection in `plan.json`, and writes `changed`, `roots`, `documents` and `targets` together.
 
+For an explicitly selected historical release, use `reviewed-plan` with the same four arguments. It checks the installed archive marker against the SHA-256 in the selected tools pin before invoking Scribe. A rejected historical input exits with status 1.
+
 After the scope has been planned, bind its candidate overlay and historical
 comparison base. The controller provides the selected checkout, its commit,
 the historical checkout and commit, the benchmark area, the installed

@@ -265,7 +265,7 @@ pub(super) fn entry() {
     let a: Vec<_> = std::env::args().skip(1).collect();
     if a == ["--help"] {
         println!("usage: trureturing-benchmark-producer-inputs [paired-filemap] CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
-        println!("       trureturing-benchmark-producer-inputs plan SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
+        println!("       trureturing-benchmark-producer-inputs [plan|reviewed-plan] SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
         println!("       trureturing-benchmark-producer-inputs bind-comparison CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA AREA CHRONO_CI CONTROLLER_SHA MODE");
         return;
     }
@@ -283,10 +283,11 @@ pub(super) fn entry() {
         }
     }
     if let [operation, scope, changed, scribe, directory] = a.as_slice() {
-        if operation == "plan" {
-            if let Err(error) = crate::plan::run(scope, changed, scribe, directory) {
+        let reviewed = operation == "reviewed-plan";
+        if reviewed || operation == "plan" {
+            if let Err(error) = crate::plan::run(scope, changed, scribe, directory, reviewed) {
                 eprintln!("{error}");
-                std::process::exit(2);
+                std::process::exit(if reviewed { 1 } else { 2 });
             }
             return;
         }

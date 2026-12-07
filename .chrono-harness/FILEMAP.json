@@ -2821,6 +2821,14 @@
         {
           "kind": "test-execution",
           "to": "test:scoped-report-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:scoped-report/src/facts.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:scoped-report/src/json_input.rs"
         }
       ],
       "verification": {
@@ -2933,6 +2941,10 @@
           {
             "path": "tools/lean-inspector/native.py",
             "operation": "verify.inspector-native"
+          },
+          {
+            "path": "tools/lean-inspector/protected.py",
+            "operation": "verify.inspector-protected-rows"
           }
         ]
       }
@@ -6759,6 +6771,94 @@
           }
         ]
       }
+    },
+    {
+      "path": "scoped-report/src/facts.rs",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "scoped-report/src/main.rs",
+            "operation": "verify.scoped-report-entry"
+          }
+        ]
+      }
+    },
+    {
+      "path": "scoped-report/src/json_input.rs",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:scoped-report/src/facts.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "scoped-report/src/main.rs",
+            "operation": "verify.scoped-report-entry"
+          }
+        ]
+      }
+    },
+    {
+      "path": "scoped-report/tests/protected.rs",
+      "owner": "scoped-report-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "scoped-report/tests/protected.rs",
+            "operation": "verify.scoped-report-protected-tests"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-inspector/protected.py",
+      "owner": "scoped-report",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:scoped-report-policy"
+        }
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": "tools/lean-inspector/tests/test_streaming.py",
+            "operation": "verify.inspector-protected-rows"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],
@@ -7010,7 +7110,10 @@
         "verify.inspector-native-recovery",
         "verify.inspector-native-records",
         "verify.inspector-native-reuse",
-        "verify.inspector-native-typed-capacity"
+        "verify.inspector-native-typed-capacity",
+        "verify.scoped-report-protected-tests",
+        "test.scoped-report-protected",
+        "verify.inspector-protected-rows"
       ],
       "output_limit_bytes": 2097152,
       "timeout_seconds": 300,

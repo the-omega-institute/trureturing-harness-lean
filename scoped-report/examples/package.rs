@@ -58,6 +58,7 @@ mod package {
             "materials.py",
             "native.py",
             "publication.py",
+            "protected.py",
         ] {
             install(&source.join(module), &inspector.join(module), false)?;
         }

@@ -23,6 +23,7 @@ import zipfile
 import build_work
 import materials
 import native
+import protected
 import publication as public
 
 SCHEMA = 'stratalint-scoped-lean-report-v2'
@@ -139,13 +140,14 @@ def input_sha(inputs):
     return hashlib.sha256(materials.canonical_json(inputs)).hexdigest()
 
 
-def write_sidecars(report, inputs, origins):
+def write_sidecars(report, inputs, origins, *, protected_facts=False):
     sha = public.digest(report)
     public.member(report, '.sha256').write_text(f'{sha}  {Path(report).name}\n', encoding='ascii')
     public.member(report, '.input.attestation').write_text(
         f'schema={ATTESTATION_SCHEMA}\ninput_sha256={input_sha(inputs)}\nreport_sha256={sha}\n', encoding='ascii')
     public.member(report, '.provenance.json').write_bytes(materials.canonical_json(dict(
-        schema=PROVENANCE_SCHEMA, inputs=inputs, report_sha256=sha, module_origins=origins)))
+        schema=PROVENANCE_SCHEMA, inputs=inputs, report_sha256=sha, module_origins=origins,
+        **({'protected_facts': True} if protected_facts else {}))))
 
 
 def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
@@ -156,7 +158,9 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     if public.member(report, '.sha256').read_text(encoding='ascii') != f'{sha}  {report.name}\n':
         raise ValueError('scoped report SHA mismatch')
     provenance = public.read_json(public.member(report, '.provenance.json').read_bytes())
-    materials.require_keys(provenance, {'schema', 'inputs', 'report_sha256', 'module_origins'}, 'scoped provenance')
+    protected_facts = isinstance(provenance, dict) and provenance.get('protected_facts') is True
+    fields = {'schema', 'inputs', 'report_sha256', 'module_origins'}
+    materials.require_keys(provenance, fields | ({'protected_facts'} if protected_facts else set()), 'scoped provenance')
     current = capture(repository, scope, utilities)
     if (provenance['schema'] != PROVENANCE_SCHEMA or provenance['report_sha256'] != sha
             or provenance['inputs'] != current or expected is not None and expected != current):
@@ -170,7 +174,9 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     obligations = {entry['modulePath']: entry for entry in current['utilities']}
     seen = set()
     template_inputs = public.selection.Selection(repository)
-    for row in public.validated_rows(report, public.member(report, '.materials.zip'), schema=SCHEMA):
+    for row in public.validated_rows(report, public.member(report, '.materials.zip'),
+            schema=protected.SCHEMA if protected_facts else SCHEMA,
+            trusted=protected.trusted_rows() if protected_facts else None, required=scope['roots']):
         name = row['module']
         source = wanted.get(name)
         if (source is None or row['source_path'] != source['source_path']
@@ -198,10 +204,13 @@ class Entry:
         self.root = Path(repository).resolve()
         self.temporary, self.logs = Path(temporary), Path(logs)
         self.environment = dict(os.environ, FULL_BUILD='0')
+        self.report_phases = []
         self.lake = self.environment.get('LAKE_BIN') or shutil.which('lake')
         self.producer = self.environment.get('STRATALINT_LEAN_PRODUCER_DLL')
 
     def phase(self, name, command, *, environment=None):
+        if name in ('report', 'named-archives'):
+            self.report_phases.append(name)
         out, err = self.logs / (name + '.stdout.log'), self.logs / (name + '.stderr.log')
         print('LEAN_INSPECTOR_PHASE phase=' + name + ' status=started', file=sys.stderr, flush=True)
         with out.open('wb') as stdout, err.open('wb') as stderr:
@@ -274,14 +283,15 @@ class Entry:
         return scope, utilities
 
 
-def compiled_modules(root, logs):
+def compiled_modules(root, logs, phases):
     """Actual successful Lean build captions, separate from report extraction."""
     names = build_work.output_names(root / '.lake/build')
     result = set()
     # Match a complete target caption, not the first word of a compound job.
     expression = re.compile(r'^[^\s]+ \[[0-9]+/[0-9]+\](?: \(Optional\))? Built ([^\s()]+)(?: \([^()]*\))?$')
-    for stream in ('stdout', 'stderr'):
-        for line in (logs / ('report.' + stream + '.log')).read_text().splitlines():
+    streams = [logs / (phase + '.' + stream + '.log') for phase in phases for stream in ('stdout', 'stderr')]
+    for path in streams:
+        for line in path.read_text().splitlines():
             if match := expression.match(line):
                 target, _, facet = match[1].partition(':')
                 name = target.rsplit('/', 1)[-1]
@@ -298,21 +308,27 @@ def produce(entry, output, scope, utilities):
     entry.environment.update(STRATALINT_INSPECTOR_MODULE_WORK=str(entry.logs / 'module-work.jsonl'),
         STRATALINT_INSPECTOR_ACTIVITY=str(entry.logs / 'native-work.jsonl'),
         STRATALINT_INSPECTOR_PHASES=str(entry.logs / 'native-phases.jsonl'))
-    entry.phase('report', entry.guarded('build', ':moduleReports'))
+    selected = protected.plan(entry)
+    if selected is not None:
+        print(f"Protected Report facts: {len(selected['hits'])} selected hits cover {len(selected['modules'])} modules.", flush=True)
+    if selected and selected['modules']:
+        report = protected.assemble(entry, selected, before, write_sidecars)
+    else:
+        entry.phase('report', entry.guarded('build', ':moduleReports'))
+        aggregate = entry.temporary / 'scoped-report.zip'
+        artifacts = [str(native.state(entry.root) / 'modules' / (row['module'] + '.zip')) for row in scope['modules']]
+        native.aggregate(entry.root, aggregate, *artifacts, config=dict(
+            modules=[row['module'] for row in scope['modules']], coordinates=before),
+            schema=SCHEMA, write_sidecars=write_sidecars)
+        report = public.unpack(aggregate, entry.temporary)
     if capture(entry.root, scope, utilities) != before:
         raise ValueError('scoped inputs changed during report production')
-    aggregate = entry.temporary / 'scoped-report.zip'
-    artifacts = [str(native.state(entry.root) / 'modules' / (row['module'] + '.zip')) for row in scope['modules']]
-    native.aggregate(entry.root, aggregate, *artifacts, config=dict(
-        modules=[row['module'] for row in scope['modules']], coordinates=before),
-        schema=SCHEMA, write_sidecars=write_sidecars)
-    report = public.unpack(aggregate, entry.temporary)
     def validator(staged):
         validate_bundle(staged, entry.root, scope, utilities=utilities, expected=before)
     public.publish(report, output, validator=validator)
     work = [public.read_json(line) for line in (entry.logs / 'module-work.jsonl').read_text().splitlines()]
     extracted = sorted({row['module'] for row in work if row['operation'] == 'extract'})
-    compiled = compiled_modules(entry.root, entry.logs)
+    compiled = compiled_modules(entry.root, entry.logs, entry.report_phases)
     observation = dict(selected_modules=len(scope['modules']), extracted_modules=len(extracted),
         compiled_modules=len(compiled), extracted_module_names=extracted, compiled_module_names=compiled)
     (entry.logs / 'work.json').write_bytes(materials.canonical_json(observation))

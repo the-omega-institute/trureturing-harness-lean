@@ -2653,6 +2653,53 @@
             "tools/lean-inspector/tests/test_typed_capacity.py",
             "TypedCapacityTests.test_typed_generated_identity_and_publication"
           ]
+        },
+        "verify_protected_tests": {
+          "operation": "verify.scoped-report-protected-tests",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.scoped-report-protected-tests.rlib,dep-info={operation_state}/verify.scoped-report-protected-tests.rlib.d",
+            "scoped-report/tests/protected.rs",
+            "-o",
+            "{operation_state}/verify.scoped-report-protected-tests.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "protected_admission": {
+          "operation": "test.scoped-report-protected",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "scoped-report/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/scoped-report/cargo",
+            "--test",
+            "protected"
+          ]
+        },
+        "inspect_protected_rows": {
+          "operation": "verify.inspector-protected-rows",
+          "tool": "chrono-harness",
+          "argv": [
+            "native-source-v1",
+            "python-case",
+            "tools/lean-inspector/protected.py",
+            "tools/lean-inspector/tests/test_streaming.py",
+            "ProtectedRowTests.test_trusted_row_digests_and_module_archive_recovery"
+          ]
         }
       }
     }

@@ -28,6 +28,14 @@ pub open spec fn exact_scope(request: Seq<Vec<u8>>, observed: Seq<Vec<u8>>) -> b
         && forall|i: int| 0 <= i < request.len() ==> (#[trigger] request[i])@ == observed[i]@
 }
 
+/// A published fact may stop traversal only at its own version, module and input address.
+pub fn use_addressed_facts(schema_matches: bool, stored_module: &[u8], requested_module: &[u8],
+        stored_input: &[u8], requested_input: &[u8]) -> (hit: bool)
+    ensures hit == (schema_matches && stored_module@ == requested_module@ && stored_input@ == requested_input@),
+{
+    schema_matches && same_bytes(stored_module, requested_module) && same_bytes(stored_input, requested_input)
+}
+
 /// Lake supplies the ordered, independently requested set. Accept exactly one matching row per entry.
 pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: bool)
     ensures accepted == exact_scope(request@, observed@),

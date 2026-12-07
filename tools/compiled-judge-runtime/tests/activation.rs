@@ -395,7 +395,11 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 ));
                 process::exit(17);
             }
-            "python3" if args.iter().any(|arg| arg == "--compilers-only") => {
+            "python3"
+                if args
+                    .iter()
+                    .any(|arg| arg == "--compilers-only" || arg == "--with-published") =>
+            {
                 let retired = !host().join("Meta/tools-release.json").exists();
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                 let expected_script = if retired {
@@ -412,6 +416,24 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 assert_eq!(args[0], "-B");
                 assert_eq!(Path::new(&args[1]), expected_script);
                 assert_eq!(args[2], "--targets-file");
+                if args[4] == "--with-published" {
+                    assert_eq!(args.len(), 5);
+                    assert_eq!(Path::new(&args[3]), host().join("report targets"));
+                    assert_eq!(env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap(), "0");
+                    assert_eq!(
+                        env::var("LEAN_REPORT_CACHE_BRIDGE").unwrap(),
+                        "original bridge"
+                    );
+                    assert_eq!(env::current_dir().unwrap(), host());
+                    assert_eq!(
+                        host()
+                            .join("tools/scripts/worktree/lean_module_cache.py")
+                            .is_file(),
+                        retired
+                    );
+                    println!("published report restore");
+                    process::exit(17);
+                }
                 assert_eq!(Path::new(&args[3]), host().join("compiler targets"));
                 assert_eq!(args[4], "--compilers-only");
                 assert_eq!(env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap(), "1");
@@ -1081,6 +1103,38 @@ sys.exit(17)
         }
     }
 
+    fn published_report_restore() {
+        for aggregate in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if aggregate {
+                fs::write(f.host.join("Meta/tools-release.json"), "pinned tools").unwrap();
+            }
+            fs::write(f.host.join("report targets"), "D5.Example\n").unwrap();
+            let result = f
+                .runtime()
+                .env("GITHUB_EVENT_NAME", "push")
+                .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+                .env("LEAN_REPORT_CACHE_BRIDGE", "original bridge")
+                .args(["restore-published-reports", "report targets"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&result.stdout).trim(),
+                "published report restore"
+            );
+            Fixture::assert_run(result, 17, "");
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("restore-published-reports")
+                    .output()
+                    .unwrap(),
+                2,
+                "Usage:",
+            );
+        }
+    }
+
     fn hosted_compiler_restore() {
         for aggregate in [true, false] {
             let f = Fixture::new();
@@ -1136,6 +1190,7 @@ sys.exit(17)
             isolated_report_reader,
             pr_report_selection,
             hosted_compiler_restore,
+            published_report_restore,
         ] {
             test();
         }

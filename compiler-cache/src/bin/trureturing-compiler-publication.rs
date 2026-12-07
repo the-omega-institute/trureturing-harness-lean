@@ -593,6 +593,71 @@ fn run(args: &[OsString]) -> Result<Value> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn matches_parent(bundle: &Path, root: &Path, run: &OsStr, attempt: &OsStr) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct ToolsLock {
+        sha256: String,
+    }
+    let source = git(root, &["rev-parse", "--verify", "HEAD"], &[])?;
+    let lock: ToolsLock = read(&root.join("Meta/tools-release.json"))?;
+    let expected = policy::ParentProducer {
+        source: source.as_bytes(),
+        pin: lock.sha256.as_bytes(),
+        run: run.as_encoded_bytes(),
+        attempt: attempt.as_encoded_bytes(),
+    };
+    let field = |name: &str| fs::read_to_string(bundle.join(name));
+    let source = field("source")?;
+    let pin = field("tools-pin")?;
+    let run = field("parent-run")?;
+    let attempt = field("parent-attempt")?;
+    let received = policy::ParentProducer {
+        source: source.trim_end_matches('\n').as_bytes(),
+        pin: pin.trim_end_matches('\n').as_bytes(),
+        run: run.trim_end_matches('\n').as_bytes(),
+        attempt: attempt.trim_end_matches('\n').as_bytes(),
+    };
+    Ok(policy::matching_parent(&expected, &received))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn verify_parent_manifest(bundle: &Path) -> bool {
+    // Use the same checksum-list semantics as the builder's sha256sum. macOS
+    // also supplies the compatible Perl checker in its base installation.
+    let check = |program: &str, options: &[&str]| {
+        Command::new(program)
+            .args(options)
+            .args(["--check", "--status", "SHA256SUMS"])
+            .current_dir(bundle)
+            .status()
+    };
+    let status = check("sha256sum", &[]).or_else(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            check("shasum", &["-a", "256"])
+        } else {
+            Err(error)
+        }
+    });
+    status.is_ok_and(|status| status.success())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn admit_parent_producer(args: &[OsString]) -> io::Result<ExitCode> {
+    let [directory, repository, run, attempt] = args else {
+        eprintln!("usage: admit-parent-producer BUNDLE REPOSITORY PARENT_RUN PARENT_ATTEMPT");
+        return Ok(ExitCode::from(2));
+    };
+    let bundle = Path::new(directory);
+    if bundle.is_dir()
+        && matches_parent(bundle, Path::new(repository), run, attempt).unwrap_or(false)
+        && verify_parent_manifest(bundle)
+    {
+        return probe_producer(&args[..1]);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
     let [directory] = args else {
         eprintln!("judge-lean-producer: BUNDLE_DIRECTORY is required");
@@ -651,8 +716,15 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|arg| arg == "probe-producer") {
-        return probe_producer(&args[1..]).unwrap_or_else(|error| {
+    let producer = match args.split_first() {
+        Some((command, rest)) if command == "probe-producer" => Some(probe_producer(rest)),
+        Some((command, rest)) if command == "admit-parent-producer" => {
+            Some(admit_parent_producer(rest))
+        }
+        _ => None,
+    };
+    if let Some(result) = producer {
+        return result.unwrap_or_else(|error| {
             eprintln!("{error}");
             ExitCode::FAILURE
         });

@@ -30,6 +30,32 @@ pub fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+/// Nonempty checkout and dispatch observations must match their parent records.
+/// The bundle manifest and the .NET process are checked by the CLI in order.
+pub struct ParentProducer<'a> {
+    pub source: &'a [u8],
+    pub pin: &'a [u8],
+    pub run: &'a [u8],
+    pub attempt: &'a [u8],
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    expected.source@.len() > 0 && expected.pin@.len() > 0
+    && expected.run@.len() > 0 && expected.attempt@.len() > 0
+    && received.source@ == expected.source@ && received.pin@ == expected.pin@
+    && received.run@ == expected.run@ && received.attempt@ == expected.attempt@
+)))]
+pub fn matching_parent(expected: &ParentProducer<'_>, received: &ParentProducer<'_>) -> bool {
+    !expected.source.is_empty()
+        && !expected.pin.is_empty()
+        && !expected.run.is_empty()
+        && !expected.attempt.is_empty()
+        && equal_bytes(expected.source, received.source)
+        && equal_bytes(expected.pin, received.pin)
+        && equal_bytes(expected.run, received.run)
+        && equal_bytes(expected.attempt, received.attempt)
+}
+
 /// The caller observes the three .NET bundle files and the combined probe output.
 /// A successful no-argument invocation is not the versioned producer contract.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (

@@ -829,14 +829,18 @@ class EntryPointTests(unittest.TestCase):
             root = Path(directory)
             objects = root / '.lake/build/lib/lean/Project'
             objects.mkdir(parents=True)
-            for name in ('Selected', 'OtherFacet', 'NoCaption'):
+            for name in ('Selected', 'OtherFacet', 'NoCaption', 'Archived'):
                 (objects / (name + '.olean')).touch()
             (root / 'report.stdout.log').write_text(
                 '✔ [1/4] Built repo/Project.Selected:lean (1s)\n'
                 '✔ [2/4] Built repo/Project.Missing:lean\n'
                 '✔ [3/4] Built repo/Project.OtherFacet:c\n')
             (root / 'report.stderr.log').write_text('✔ [4/4] Built repo/Project.Selected\n')
-            self.assertEqual(scoped.compiled_modules(root, root), ['Project.Selected'])
+            (root / 'named-archives.stdout.log').write_text('✔ [1/1] Built repo/Project.Archived:lean\n')
+            (root / 'named-archives.stderr.log').touch()
+            self.assertEqual(scoped.compiled_modules(root, root, ['report']), ['Project.Selected'])
+            self.assertEqual(scoped.compiled_modules(root, root, ['report', 'named-archives']),
+                             ['Project.Archived', 'Project.Selected'])
 
     def test_prebuilt_utility_producer_is_required_and_its_failure_stops_preparation(self):
         with tempfile.TemporaryDirectory() as directory:

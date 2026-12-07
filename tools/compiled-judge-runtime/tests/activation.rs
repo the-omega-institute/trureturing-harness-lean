@@ -395,6 +395,44 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 ));
                 process::exit(17);
             }
+            "python3" if args.iter().any(|arg| arg == "--compilers-only") => {
+                let retired = !host().join("Meta/tools-release.json").exists();
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                let expected_script = if retired {
+                    assert_eq!(args[0], "-I");
+                    assert_eq!(
+                        env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap(),
+                        package.join("managed/StrataLint.Lean.dll")
+                    );
+                    package.join(PR_RESTORE)
+                } else {
+                    host().join(".github/scripts/restore_report_progress.py")
+                };
+                let args = &args[usize::from(retired)..];
+                assert_eq!(args[0], "-B");
+                assert_eq!(Path::new(&args[1]), expected_script);
+                assert_eq!(args[2], "--targets-file");
+                assert_eq!(Path::new(&args[3]), host().join("compiler targets"));
+                assert_eq!(args[4], "--compilers-only");
+                assert_eq!(env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap(), "1");
+                assert_eq!(
+                    env::var("LEAN_REPORT_CACHE_BRIDGE").unwrap(),
+                    "original bridge"
+                );
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    host()
+                        .join("tools/scripts/worktree/lean_module_cache.py")
+                        .is_file(),
+                    retired
+                );
+                match &args[5..] {
+                    [] => println!("compiler restore"),
+                    [flag] if flag == "--lake-seed" => println!("compiler restore with Lake seeds"),
+                    rest => panic!("unexpected compiler restore switches: {rest:?}"),
+                }
+                process::exit(17);
+            }
             "python3" if args.iter().any(|arg| arg == "--report-selection") => {
                 let retired = !host().join("Meta/tools-release.json").exists();
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
@@ -1043,6 +1081,42 @@ sys.exit(17)
         }
     }
 
+    fn hosted_compiler_restore() {
+        for aggregate in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if aggregate {
+                fs::write(f.host.join("Meta/tools-release.json"), "pinned tools").unwrap();
+            }
+            fs::write(f.host.join("compiler targets"), "D5.Example\n").unwrap();
+            for (event, job, expected) in [
+                (
+                    "pull_request",
+                    "current",
+                    "compiler restore with Lake seeds",
+                ),
+                ("push", "current", "compiler restore"),
+                ("pull_request", "worker", "compiler restore"),
+            ] {
+                let result = f
+                    .runtime()
+                    .env("GITHUB_EVENT_NAME", event)
+                    .env("GITHUB_JOB", job)
+                    .env("LEAN_REPORT_CACHE_BRIDGE", "original bridge")
+                    .args(["restore-compilers", "compiler targets"])
+                    .output()
+                    .unwrap();
+                assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+                Fixture::assert_run(result, 17, "");
+            }
+            Fixture::assert_run(
+                f.runtime().arg("restore-compilers").output().unwrap(),
+                2,
+                "Usage:",
+            );
+        }
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -1061,6 +1135,7 @@ sys.exit(17)
             cache_ensure_entries,
             isolated_report_reader,
             pr_report_selection,
+            hosted_compiler_restore,
         ] {
             test();
         }

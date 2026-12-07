@@ -19,6 +19,7 @@ ROOT_FILES = (
 )
 AGGREGATE_FILES = ("Meta/tools-release.json", ".github/scripts/install-tools.py")
 MODULE = "D5Checks.CompareLocalDecls"
+REPORT_INPUTS = "tools/lean-inspector/build_inputs.py"
 
 def record(root, message):
     run(root, "git", "add", ".")
@@ -87,9 +88,21 @@ def verify_installed(root, source, executable, archive, build_fixture=None, acti
     if action_case:
         action_case(root, False)
     if build_fixture:
+        dispatcher = root / REPORT_INPUTS
+        original = dispatcher.read_bytes()
         build_fixture(root, executable, historical=True)
         verify(root, executable, ["--stage", "common"], 0, "roots=1")
         verify(root, executable, [], 0, "roots=4")
+        if dispatcher.read_bytes() != original:
+            raise ValueError("compiler stage replaced the installed report dispatcher")
+        workspace = root / "tools/lean-inspector/lakefile.lean"
+        workspace_bytes = workspace.read_bytes()
+        workspace.write_bytes(workspace_bytes + b"\n")
+        try:
+            verify(root, executable, ["--stage", "common"], 1,
+                   "runtime file collision at " + str(workspace))
+        finally:
+            workspace.write_bytes(workspace_bytes)
         return
     host_verifier = root / "tools/scripts/worktree/lean_compile_layers.py"
     host_verifier.write_text("raise SystemExit('POISONED_HOST_VERIFIER')\n")
@@ -155,6 +168,8 @@ def main():
             build_fixture = runpy.run_path(str(Path(__file__).with_name("compiler-layer-build.py")))
             build_replay = build_fixture["replay"]
             build_replay(root, executable, historical=False, retired=True)
+            if (root / REPORT_INPUTS).exists():
+                raise ValueError("compiler stage installed the report dispatcher")
         if args.action_data:
             if args.aggregate:
                 # Provide the checkpoint transport's existing read-only imports

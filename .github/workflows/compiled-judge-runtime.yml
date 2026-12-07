@@ -99,7 +99,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing
-          ref: f82159b485fd905324bb42e91baa6db65565c7ad
+          ref: 7abf124ebdcbfa2267dcb7abffc85545e27f3b43
           persist-credentials: false
           path: compiler-layer-host
           sparse-checkout-cone-mode: false

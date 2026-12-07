@@ -66,6 +66,7 @@ mod native {
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const ISSUER: &str = "Meta/tools-release.json";
     const ARCHIVE_STAMP: &str = "tools/.release-sha256";
+    const REPORT_INPUTS: &str = "tools/lean-inspector/build_inputs.py";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
@@ -250,7 +251,8 @@ mod native {
             .chain(frozen_inputs.lines())
             .filter(|name| {
                 if layer {
-                    name.starts_with("tools/lean-inspector/")
+                    // The report dispatcher belongs to report preparation, independent of Lake.
+                    (name.starts_with("tools/lean-inspector/") && *name != REPORT_INPUTS)
                         || name.starts_with("tools/lean-inspector-reg/")
                         || name.starts_with("tools/lean-inspector-interface/")
                         // The pinned Reg interface reader runs native.py in the live workspace.

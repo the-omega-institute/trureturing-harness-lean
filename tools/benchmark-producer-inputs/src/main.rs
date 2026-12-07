@@ -4,6 +4,8 @@ mod comparison;
 mod filemap;
 mod plan;
 mod policy;
+mod reference;
+mod reviewed;
 
 #[cfg(not(verus_keep_ghost))]
 fn main() {

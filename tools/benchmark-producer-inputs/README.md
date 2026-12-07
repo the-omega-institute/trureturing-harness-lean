@@ -20,6 +20,8 @@ trureturing-benchmark-producer-inputs plan "$scope" "$changed" "$scribe" "$plan_
 
 The command requires the original commit for the selected benchmark scope. It passes that commit’s parent to Scribe, retains the complete Scribe selection in `plan.json`, and writes `changed`, `roots`, `documents` and `targets` together.
 
+For an explicitly selected historical release, use `reviewed-plan` with the same four arguments. It checks the installed archive marker against the SHA-256 in the selected tools pin before invoking Scribe. A rejected historical input exits with status 1.
+
 After the scope has been planned, bind its candidate overlay and historical
 comparison base. The controller provides the selected checkout, its commit,
 the historical checkout and commit, the benchmark area, the installed
@@ -45,3 +47,29 @@ four manifest digests in `comparison.json`. It changes only the plan's base
 and writes `paired-paths`. The real Git index is preserved. The historical arm
 restores the original overlay files and supplemental paths before running its
 published tools.
+
+After the untouched historical report and request finish, `pair-reference-inputs CANDIDATE SHA HISTORICAL HEAD AREA` installs the report configuration additions authenticated by the candidate comparison. It records both original registrations, their published tools locks and the added profiles in `AREA/reference-input-pair.json`. The receipt includes the historical publisher’s selected source digests and both canonical Lean report registration projections. The verifier reconstructs each historical issuer from those bytes and checks the executable and source digests in every module origin.
+
+Run its report generation again in a separate directory, then invoke `verify-reference-inputs CANDIDATE_AREA HISTORICAL_AREA PAIRED_AREA`. It validates all five members of the three actual reports, the original and effective source-input maps, each issuer, and the common report and input attestation. The result is `PAIRED_AREA/reference-input-verdict.json`.
+
+For an explicitly reviewed commit, the independent input planner accepts the
+controller checkout and SHA, the reviewed checkout and SHA, and a checkout of
+the Inspector source at the reviewed lock's `source_sha`. Run it from the
+historical scope checkout with the changed-path manifest already captured.
+
+```sh
+trureturing-benchmark-producer-inputs reviewed-inputs-plan \
+  "$scope" "$changed" "$scribe" "$output" "$controller" "$controller_sha" \
+  "$reviewed" "$reviewed_sha" "$inspector_source"
+```
+
+The planner reads the required Inspector files and their modes from Git blobs.
+The benchmark profile records its paired Scribe release’s compiled project source
+digest in `vars.scribe_compiled_project_sources_sha256`. The temporary checkout
+uses this digest alongside the registered parser and project resources. The planner
+supplies the recorded Inspector bytes to the v2 Scribe reader and runs the existing
+plan command in a temporary clone under the output's parent directory. The
+historical candidate's plan and the changed, roots, documents and targets
+manifests use the same output format as the archived invocation. When the
+caller has an installed tools directory, its marker must match the reviewed
+Git lock. The temporary planning checkout uses component inputs.

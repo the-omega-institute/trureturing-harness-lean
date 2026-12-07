@@ -19,7 +19,7 @@ pub(super) const BOUND: &[&str] = &[
     "Meta/FILEMAP.toml",
     "lean-report-inputs.json",
 ];
-const MANIFEST: &str = "lean-report-inputs.json";
+pub(super) const MANIFEST: &str = "lean-report-inputs.json";
 
 pub(super) fn git(repo: &str, args: &[&str], data: Option<&[u8]>) -> Result<Vec<u8>> {
     git_with_index(repo, args, data, None)
@@ -320,10 +320,29 @@ pub(super) fn supplemental_paths(
     Ok(selected)
 }
 
-fn project(candidate: &str, revision: &str, historical: &str, base: &str) -> Result<Vec<String>> {
+pub(super) fn project(
+    candidate: &str,
+    revision: &str,
+    historical: &str,
+    base: &str,
+) -> Result<Vec<String>> {
     let current = tree(candidate, revision)?;
     let old = tree(historical, base)?;
     let selected = supplemental_paths(candidate, revision, &current, &old)?;
+    apply_selection(
+        candidate, revision, historical, base, &current, &old, selected,
+    )
+}
+
+pub(super) fn apply_selection(
+    candidate: &str,
+    revision: &str,
+    historical: &str,
+    base: &str,
+    current: &BTreeMap<String, String>,
+    old: &BTreeMap<String, String>,
+    selected: BTreeSet<String>,
+) -> Result<Vec<String>> {
     if selected.is_empty() {
         return Ok(Vec::new());
     }
@@ -395,9 +414,45 @@ pub(super) fn entry() {
     let a: Vec<_> = std::env::args().skip(1).collect();
     if a == ["--help"] {
         println!("usage: trureturing-benchmark-producer-inputs [paired-filemap] CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA");
-        println!("       trureturing-benchmark-producer-inputs plan SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
+        println!("       trureturing-benchmark-producer-inputs [plan|reviewed-plan] SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY");
+        println!("       trureturing-benchmark-producer-inputs reviewed-inputs-plan SCOPE CHANGED SCRIBE OUTPUT_DIRECTORY CONTROLLER CONTROLLER_SHA REVIEWED REVIEWED_SHA INSPECTOR_SOURCE");
         println!("       trureturing-benchmark-producer-inputs bind-comparison CANDIDATE CANDIDATE_SHA HISTORICAL HISTORICAL_SHA AREA CHRONO_CI CONTROLLER_SHA MODE");
+        println!("       trureturing-benchmark-producer-inputs pair-reference-inputs CANDIDATE SHA HISTORICAL HEAD AREA");
+        println!("       trureturing-benchmark-producer-inputs bind-reference-base HISTORICAL HEAD CANDIDATE_AREA PAIRED_AREA");
+        println!("       trureturing-benchmark-producer-inputs verify-reference-inputs CANDIDATE_AREA HISTORICAL_AREA PAIRED_AREA");
         return;
+    }
+    let reference = match a.as_slice() {
+        [op, candidate, revision, historical, head, area] if op == "pair-reference-inputs" => Some(
+            crate::reference::pair(candidate, revision, historical, head, area),
+        ),
+        [op, historical, head, candidate, paired] if op == "bind-reference-base" => Some(
+            crate::reference::bind_base(historical, head, candidate, paired),
+        ),
+        [op, candidate, historical, paired] if op == "verify-reference-inputs" => {
+            Some(crate::reference::verify(candidate, historical, paired))
+        }
+        _ => None,
+    };
+    if let Some(result) = reference {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+        return;
+    }
+    if let [operation, scope, changed, scribe, output, controller, host, reviewed, revision, source] =
+        a.as_slice()
+    {
+        if operation == "reviewed-inputs-plan" {
+            if let Err(error) = crate::reviewed::run(
+                scope, changed, scribe, output, controller, host, reviewed, revision, source,
+            ) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
     }
     if let [operation, candidate, revision, historical, head, area, chrono, controller, mode] =
         a.as_slice()
@@ -413,10 +468,11 @@ pub(super) fn entry() {
         }
     }
     if let [operation, scope, changed, scribe, directory] = a.as_slice() {
-        if operation == "plan" {
-            if let Err(error) = crate::plan::run(scope, changed, scribe, directory) {
+        let reviewed = operation == "reviewed-plan";
+        if reviewed || operation == "plan" {
+            if let Err(error) = crate::plan::run(scope, changed, scribe, directory, reviewed) {
                 eprintln!("{error}");
-                std::process::exit(2);
+                std::process::exit(if reviewed { 1 } else { 2 });
             }
             return;
         }

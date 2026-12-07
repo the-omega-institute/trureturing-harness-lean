@@ -288,8 +288,25 @@
         {
           "kind": "test-execution",
           "to": "test:host-installation"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.chrono-harness/ci/host_adapters.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.chrono-harness/check-installation.sh"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host-adapters"
+          }
+        ]
+      }
     },
     {
       "path": ".chrono-harness/template-answers.yml",
@@ -416,8 +433,25 @@
         {
           "kind": "test-execution",
           "to": "test:host-installation"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.chrono-harness/ci/host_adapters.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.chrono-harness/check-installation.sh"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host-adapters"
+          }
+        ]
+      }
     },
     {
       "path": ".github/ISSUE_TEMPLATE/bug.yml",

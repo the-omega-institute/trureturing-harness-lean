@@ -73,6 +73,11 @@ pub fn deployed_installation_check() -> (source: &'static str) {
     include_str!("../check-installation.sh")
 }
 
+/// Production adapters from the pinned green template, also read by the host check.
+pub fn deployed_bootstrap_adapters() -> (sources: (&'static str, &'static str)) {
+    (include_str!("../setup.sh"), include_str!("../../.config/mise/conf.d/template-bootstrap.toml"))
+}
+
 pub fn deployed_tool_installer() -> (source: &'static str) {
     include_str!("../install-tools.sh")
 }

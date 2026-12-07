@@ -63,35 +63,6 @@
       }
     },
     {
-      "path": ".chrono-harness/check-template-host.sh",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.chrono-harness/verification/check.sh"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:host-installation"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": ".chrono-harness/verification/template_setup.rs",
-            "operation": "verify.template-setup"
-          }
-        ]
-      }
-    },
-    {
       "path": ".chrono-harness/ci/bootstrap.sh",
       "owner": "host",
       "surface": "product",
@@ -315,23 +286,10 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "runtime-input",
-          "to": "file:.chrono-harness/verification/check.sh"
-        },
-        {
           "kind": "test-execution",
           "to": "test:host-installation"
         }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": ".chrono-harness/verification/template_setup.rs",
-            "operation": "verify.template-setup"
-          }
-        ]
-      }
+      ]
     },
     {
       "path": ".chrono-harness/template-answers.yml",
@@ -362,56 +320,6 @@
       "verification": {
         "role": "data",
         "roots": []
-      }
-    },
-    {
-      "path": ".chrono-harness/verification/check.sh",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:host-installation"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": ".chrono-harness/verification/template_setup.rs",
-            "operation": "verify.template-setup"
-          }
-        ]
-      }
-    },
-    {
-      "path": ".chrono-harness/verification/template_setup.rs",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.chrono-harness/verification/check.sh"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:host-installation"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": ".chrono-harness/verification/template_setup.rs",
-            "operation": "verify.template-setup"
-          }
-        ]
       }
     },
     {
@@ -506,27 +414,10 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "runtime-input",
-          "to": "file:.chrono-harness/verification/check.sh"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        },
-        {
           "kind": "test-execution",
           "to": "test:host-installation"
         }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": ".chrono-harness/verification/template_setup.rs",
-            "operation": "verify.template-setup"
-          }
-        ]
-      }
+      ]
     },
     {
       "path": ".github/ISSUE_TEMPLATE/bug.yml",
@@ -2373,9 +2264,7 @@
     "test:host-installation": {
       "operations": [
         "verify.host-installation",
-        "verify.host-adapters",
-        "verify.template-setup",
-        "check.template-projections"
+        "verify.host-adapters"
       ],
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152

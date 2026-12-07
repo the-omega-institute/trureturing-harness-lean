@@ -17,7 +17,7 @@ struct Selection {
     additional: BTreeMap<String, serde_json::Value>,
 }
 
-fn historical_head(scope: u32) -> Result<&'static str> {
+pub(super) fn historical_head(scope: u32) -> Result<&'static str> {
     match scope {
         218 => Ok("854c1eac3911ec9a2e0a4dfd5da2082a1a50b90a"),
         219 => Ok("9ecf1146bd2c24d35006b7901810539f5bb0e84e"),

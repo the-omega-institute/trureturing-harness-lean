@@ -47,3 +47,25 @@ four manifest digests in `comparison.json`. It changes only the plan's base
 and writes `paired-paths`. The real Git index is preserved. The historical arm
 restores the original overlay files and supplemental paths before running its
 published tools.
+
+For an explicitly reviewed commit, the independent input planner accepts the
+controller checkout and SHA, the reviewed checkout and SHA, and a checkout of
+the Inspector source at the reviewed lock's `source_sha`. Run it from the
+historical scope checkout with the changed-path manifest already captured.
+
+```sh
+trureturing-benchmark-producer-inputs reviewed-inputs-plan \
+  "$scope" "$changed" "$scribe" "$output" "$controller" "$controller_sha" \
+  "$reviewed" "$reviewed_sha" "$inspector_source"
+```
+
+The planner reads the required Inspector files and their modes from Git blobs.
+The benchmark profile records its paired Scribe release’s compiled project source
+digest in `vars.scribe_compiled_project_sources_sha256`. The temporary checkout
+uses this digest alongside the registered parser and project resources. The planner
+supplies the recorded Inspector bytes to the v2 Scribe reader and runs the existing
+plan command in a temporary clone under the output's parent directory. The
+historical candidate's plan and the changed, roots, documents and targets
+manifests use the same output format as the archived invocation. When the
+caller has an installed tools directory, its marker must match the reviewed
+Git lock. The temporary planning checkout uses component inputs.

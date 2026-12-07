@@ -7,15 +7,25 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
     (expected & 0o111) == (actual & 0o111)
 }
 
+/// Byte-identical owner executables can be extracted under different umasks.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
+    (((expected & 0o111u32) == (actual & 0o111u32))
+        || (verify_layer && (expected & 0o100u32) != 0 && (actual & 0o100u32) != 0))
+))]
+fn compatible_executable_mode(expected: u32, actual: u32, verify_layer: bool) -> bool {
+    same_executable_mode(expected, actual)
+        || (verify_layer && expected & 0o100 != 0 && actual & 0o100 != 0)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::same_executable_mode;
+    use super::compatible_executable_mode;
     use crate::policy::{
-        accepts_installed_archive, entry, host_route, needs_report_inputs, scoped_mathlib, select,
-        Action, Entry, HostRoute, Observed,
+        accepts_installed_archive, entry, host_route, needs_report_inputs, permits_workspace,
+        scoped_mathlib, select, verifies_layer, Action, Entry, HostRoute, Observed,
     };
     use crate::recovery;
     use std::env;
@@ -61,9 +71,13 @@ mod native {
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
+    const LAYER_FILES: &str = include_str!("../layer-workspace-files.txt");
+    const LAYER_VERIFY: &str = "verify-compile-layer.py";
+    const INTERFACE_SELECTION: &str = "tools/scripts/report/lean-report-selection.py";
+    const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -224,6 +238,10 @@ mod native {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
+        let layer = verifies_layer(entry);
+        if layer && fs::read(package.join("layer-workspace-files.txt"))? != LAYER_FILES.as_bytes() {
+            return Err("compiler workspace manifest differs from the runtime executable".into());
+        }
         let frozen_inputs = if needs_report_inputs(entry) {
             FROZEN_INPUTS
         } else {
@@ -237,7 +255,22 @@ mod native {
         for name in RUNTIME_FILES
             .lines()
             .chain(frozen_inputs.lines())
-            .filter(|name| name.starts_with("tools/"))
+            .filter(|name| {
+                if layer {
+                    name.starts_with("tools/lean-inspector/")
+                        || name.starts_with("tools/lean-inspector-reg/")
+                        || name.starts_with("tools/lean-inspector-interface/")
+                        // The pinned Reg interface reader runs native.py in the live workspace.
+                        || matches!(*name, INTERFACE_SELECTION | GIT_ADAPTER)
+                } else {
+                    name.starts_with("tools/")
+                }
+            })
+            .chain(if layer {
+                LAYER_FILES.lines()
+            } else {
+                "".lines()
+            })
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
             .chain(archive_inputs.lines())
@@ -296,7 +329,12 @@ mod native {
             .collect())
     }
 
-    fn observation(root: &Path, path: &Path, expected: Option<&Path>) -> Result<Observed> {
+    fn observation(
+        root: &Path,
+        path: &Path,
+        expected: Option<&Path>,
+        verify_layer: bool,
+    ) -> Result<Observed> {
         if !directories(root, path.parent().unwrap(), false)? {
             return Ok(Observed::Absent);
         }
@@ -307,7 +345,7 @@ mod native {
         if let Some(expected) = expected.filter(|_| kind.is_file()) {
             let expected_mode = fs::metadata(expected)?.permissions().mode();
             let actual_mode = fs::metadata(&destination)?.permissions().mode();
-            if same_executable_mode(expected_mode, actual_mode)
+            if compatible_executable_mode(expected_mode, actual_mode, verify_layer)
                 && fs::metadata(expected)?.len() == fs::metadata(&destination)?.len()
                 && fs::read(expected)? == fs::read(&destination)?
             {
@@ -323,7 +361,12 @@ mod native {
         paths: &[PathBuf],
         entry: &Entry,
     ) -> Result<Vec<PathBuf>> {
-        if !matches!(check_host(root, entry)?, HostRoute::Snapshot) {
+        let route = check_host(root, entry)?;
+        if matches!(route, HostRoute::InstalledArchive) {
+            installed_archive(root)?;
+        }
+        let installed = matches!(route, HostRoute::InstalledArchive);
+        if !permits_workspace(entry, route) {
             return Err(
                 "the host tools archive became active during cache activation; retry".into(),
             );
@@ -337,14 +380,21 @@ mod native {
                 None if OVERRIDES.contains(&path.to_str().unwrap_or_default()) => None,
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
-            let observed = observation(root, path, expected)?;
+            let observed = observation(root, path, expected, verifies_layer(entry))?;
             let indexed = matches!(observed, Observed::Absent)
                 && tracked
                     .iter()
                     .any(|entry| path.starts_with(entry) || entry.starts_with(path));
             match select(expected.is_some(), observed, indexed) {
                 Action::Keep => {}
-                Action::Add => additions.push(path.clone()),
+                Action::Add if !installed => additions.push(path.clone()),
+                Action::Add => {
+                    return Err(format!(
+                        "installed Inspector workspace input is missing: {}",
+                        path.display()
+                    )
+                    .into());
+                }
                 Action::Refuse if indexed => {
                     return Err(format!(
                         "restore the indexed host path {} before activation",
@@ -555,13 +605,12 @@ mod native {
         Ok(())
     }
 
-    fn installed_mathlib(
+    fn managed_reader(
         root: &Path,
         package: &Path,
-        targets: &[OsString],
-        guard: &File,
-    ) -> Result<u8> {
-        installed_archive(root)?;
+        config: &Path,
+        entry: &Entry,
+    ) -> Result<Command> {
         let adapter = package.join(GIT_ADAPTER);
         require_file(&adapter)?;
         if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
@@ -595,9 +644,13 @@ mod native {
             .filter(|_| count.bytes().all(|byte| byte.is_ascii_digit()))
             .filter(|count| *count < i32::MAX)
             .ok_or("invalid GIT_CONFIG_COUNT")?;
-        let dll = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
-            .filter(|dll| !dll.is_empty())
-            .map(PathBuf::from);
+        let dll = if verifies_layer(entry) {
+            None
+        } else {
+            env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
+                .filter(|dll| !dll.is_empty())
+                .map(PathBuf::from)
+        };
         let dll = match dll {
             Some(dll) => {
                 if !dll.is_absolute() || !dll.is_file() {
@@ -618,18 +671,10 @@ mod native {
             }
         };
 
-        let config = reg_config(root)?;
-        let interfaces = interface_tools(&config)?;
-        install_tool(
-            &config,
-            "reg-workspace.toml",
-            "http:trureturing-reg-workspace",
-        )?;
         let mut reader = command("dotnet");
         reader
             .current_dir(root)
             .env(REG_CONFIG, config)
-            .envs(interfaces)
             .env("FULL_BUILD", "0")
             .env("PATH", reader_path)
             .env(READER_GIT, native_git)
@@ -639,6 +684,25 @@ mod native {
             .env("GIT_CONFIG_COUNT", (index + 1).to_string())
             .arg(&dll)
             .arg("with-cache-reader");
+        Ok(reader)
+    }
+
+    fn installed_mathlib(
+        root: &Path,
+        package: &Path,
+        targets: &[OsString],
+        guard: &File,
+    ) -> Result<u8> {
+        installed_archive(root)?;
+        let config = reg_config(root)?;
+        let interfaces = interface_tools(&config)?;
+        install_tool(
+            &config,
+            "reg-workspace.toml",
+            "http:trureturing-reg-workspace",
+        )?;
+        let mut reader = managed_reader(root, package, &config, &Entry::FetchMathlibRoots)?;
+        reader.envs(interfaces);
         if let Some(donor) =
             env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|path| !path.is_empty())
         {
@@ -648,6 +712,41 @@ mod native {
             .args(["--", "lake", "exe", "cache", "get"])
             .args(targets);
         Ok(run_driver(&mut reader, "dotnet", guard))
+    }
+
+    fn layer_command(
+        root: &Path,
+        package: &Path,
+        config: &Path,
+        args: &[OsString],
+    ) -> Result<Command> {
+        let verifier = package.join(LAYER_VERIFY);
+        require_file(&verifier)?;
+        let mut reader = managed_reader(root, package, config, &Entry::VerifyCompileLayer)?;
+        reader.args(["--prebuilt", "--"]);
+        if env::var_os("STRATALINT_CI_COMPUTE_BUDGET").is_some_and(|path| !path.is_empty())
+            && env::var_os("STRATALINT_CI_COMPUTE_ACTIVE").as_deref() != Some(OsStr::new("1"))
+        {
+            let compute = package.join(COMPUTE);
+            require_file(&compute)?;
+            reader
+                .env("STRATALINT_CI_COMPUTE_ACTIVE", "1")
+                .args([
+                    "env",
+                    "-u",
+                    "STRATALINT_CI_COMPUTE_ACTIVE",
+                    "python3",
+                    "-I",
+                    "-B",
+                ])
+                .arg(compute)
+                .args(["run", "--"]);
+        }
+        reader
+            .args(["python3", "-I", "-B"])
+            .arg(verifier)
+            .args(args);
+        Ok(reader)
     }
 
     fn recover_layer(host: &OsStr, args: &recovery::Arguments) -> Result<()> {
@@ -718,7 +817,7 @@ mod native {
 
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        if !scoped_mathlib(&entry) {
+        if !accepts_installed_archive(&entry) {
             check_host(&root, &entry)?;
         }
         let exe = env::current_exe()?.canonicalize()?;
@@ -828,6 +927,9 @@ mod native {
                 cache_reader(&mut prepare, package)?;
                 (prepare, "python3")
             }
+            Entry::VerifyCompileLayer => {
+                (layer_command(&root, package, &config, targets)?, "dotnet")
+            }
             Entry::RecoverCompileLayer => unreachable!("recovery has its own arguments"),
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");
@@ -907,6 +1009,7 @@ mod native {
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,
                     Some("fetch-mathlib-roots") => Entry::FetchMathlibRoots,
+                    Some("verify-compile-layer") => Entry::VerifyCompileLayer,
                     Some("prepare-cache") => Entry::PrepareCache,
                     _ => Entry::Judge,
                 };

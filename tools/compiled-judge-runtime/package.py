@@ -3,6 +3,7 @@
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,8 +25,15 @@ BUILD_LAUNCHER = LAUNCHER.with_name("lean-cache-public-build.sh")
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
 ARCHIVE_INPUTS = Path(__file__).with_name("archive-inputs.txt")
+LAYER_FILES = Path(__file__).with_name("layer-workspace-files.txt")
+LAYER_VERIFY = Path(__file__).with_name("verify-compile-layer.py")
 RECOVERY_SOURCES = Path(__file__).with_name("recovery-sources.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
+BASE_ARCHIVES = {
+    "trureturing-compiled-judge-runtime-linux-aarch64.tar.gz": "897eebbd08fd7aa822b539e7b954f8ef756e098b670fad88106f892b5af3938d",
+    "trureturing-compiled-judge-runtime-linux-x86_64.tar.gz": "09ee7faa929f1ee574ae06f891a693490fea2484506546f26bf00be7c8e9e846",
+    "trureturing-compiled-judge-runtime-macos-aarch64.tar.gz": "bc2a3db3666c6f70941d395f0a387d71ba608208e9d6909da91714136652bb91",
+}
 MANAGED_COUNT = 39
 SOURCE_COUNT = 181
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
@@ -140,11 +148,48 @@ def package(payload, output):
                     archive.addfile(entry, contents)
 
 
+def populate_base(archive, payload):
+    with archive.open("rb") as contents:
+        digest = hashlib.file_digest(contents, "sha256").hexdigest()
+        if BASE_ARCHIVES.get(archive.name) != digest:
+            raise ValueError(f"base archive differs from the published beta.1.pr.205 asset: {archive}")
+        contents.seek(0)
+        with tarfile.open(fileobj=contents, mode="r:gz") as source:
+            if any(not member.isfile() for member in source.getmembers()):
+                raise ValueError("expected only regular files in the base runtime archive")
+            payload.mkdir()
+            source.extractall(payload, filter="data")
+    return json.loads((payload / "provenance.json").read_bytes())
+
+
+def populate_from_source(tools_git, stage, payload, files):
+    managed_source = stage / "source"
+    extract(tools_git, payload, files)
+    extract(tools_git, managed_source, MANAGED_INPUTS)
+    launcher_source = stage / "launcher"
+    extract(tools_git, launcher_source, [LAUNCHER], revision=BUILD_REVISION)
+    (launcher_source / LAUNCHER).rename(payload / BUILD_LAUNCHER)
+    prepare_source = stage / "prepare"
+    extract(tools_git, prepare_source, [PREPARE_ROOT / name for name in PREPARE_DRIVERS],
+            revision=PREPARE_REVISION)
+    for source, name in PREPARE_DRIVERS.items():
+        (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
+    return {
+        "source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT,
+        "dotnet_sdk": publish(managed_source, payload),
+        "build_launcher": {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
+                           "installed_path": str(BUILD_LAUNCHER)},
+        "cache_regeneration": {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),
+                               "drivers": PREPARE_DRIVERS},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools_git", type=Path, help="local Git repository containing the pinned tools commit")
     parser.add_argument("runtime_binary", type=Path, help="built native runtime executable for this platform")
     parser.add_argument("output", type=Path, help="new .tar.gz path with an existing parent directory")
+    parser.add_argument("--base-archive", type=Path, help="reuse the pinned beta.1.pr.205 payload for this platform")
     args = parser.parse_args()
     output = args.output.absolute()
     try:
@@ -163,6 +208,12 @@ def main():
                 or set(archive_files).intersection(runtime_files + frozen_files)
                 or not all(name.startswith("tools/scripts/") for name in archive_files)):
             raise ValueError("invalid archive reader source manifest")
+        layer_files = LAYER_FILES.read_text().splitlines()
+        if (not layer_files or layer_files != sorted(set(layer_files))
+                or set(layer_files).intersection(runtime_files + frozen_files + archive_files)
+                or not all(name.startswith("tools/lean-inspector/") and name.endswith(".lean")
+                           for name in layer_files)):
+            raise ValueError("invalid compiler workspace source manifest")
         recovery_sources = RECOVERY_SOURCES.read_text().splitlines()
         if (not recovery_sources or recovery_sources != sorted(set(recovery_sources))
                 or set(recovery_sources).intersection(runtime_files + frozen_files + archive_files)
@@ -177,25 +228,16 @@ def main():
         with tempfile.TemporaryDirectory(prefix=".compiled-judge-", dir=output.parent) as temporary:
             stage = Path(temporary).resolve()
             payload = stage / "payload"
-            managed_source = stage / "source"
-            extract(args.tools_git.resolve(), payload, runtime_files + frozen_files + archive_files + recovery_sources)
-            extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
-            launcher_source = stage / "launcher"
-            extract(args.tools_git.resolve(), launcher_source, [LAUNCHER], revision=BUILD_REVISION)
-            (launcher_source / LAUNCHER).rename(payload / BUILD_LAUNCHER)
-            prepare_source = stage / "prepare"
-            extract(args.tools_git.resolve(), prepare_source, [PREPARE_ROOT / name for name in PREPARE_DRIVERS],
-                    revision=PREPARE_REVISION)
-            for source, name in PREPARE_DRIVERS.items():
-                (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
-            sdk = publish(managed_source, payload)
-            provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
-            provenance["build_launcher"] = {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
-                                            "installed_path": str(BUILD_LAUNCHER)}
-            provenance["cache_regeneration"] = {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),
-                                                "drivers": PREPARE_DRIVERS}
-            shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
-            shutil.copyfile(RECOVERY_SOURCES, payload / RECOVERY_SOURCES.name)
+            if args.base_archive:
+                provenance = populate_base(args.base_archive, payload)
+                if (payload / RUNTIME_FILES.name).read_bytes() != RUNTIME_FILES.read_bytes():
+                    raise ValueError("base runtime source manifest differs from the requested source manifest")
+            else:
+                provenance = populate_from_source(args.tools_git.resolve(), stage, payload,
+                                                  runtime_files + frozen_files + archive_files)
+            extract(args.tools_git.resolve(), payload, sorted(set(layer_files + recovery_sources)))
+            for source in (RUNTIME_FILES, LAYER_FILES, LAYER_VERIFY, RECOVERY_SOURCES):
+                shutil.copyfile(source, payload / source.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
             archive = stage / "runtime.tar.gz"

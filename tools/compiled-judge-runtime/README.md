@@ -71,7 +71,20 @@ For explicit Mathlib module roots, run
 `trureturing-compiled-judge-runtime --host-root HOST fetch-mathlib-roots ROOT ...`.
 At least one `Mathlib` or dotted `Mathlib.*` module name is required. The runtime passes each root unchanged to guarded `lake exe cache get`. Options, file paths and glob expressions are outside this named-root command. The compile-layer `fetch-mathlib` entry accepts no suffix arguments.
 
-This named-root entry also accepts hosts with `Meta/tools-release.json`. If the aggregate archive is installed, the runtime checks its pin and installation stamp under the shared install lock, uses the host's prepared Reg workspace and launches the packaged managed reader and Git adapter. It honors a supplied managed reader override. If the archive is absent, the runtime adds the files its workspace needs through the regular snapshot admission. Occupied paths with different contents cause a refusal. Compiler-layer recovery also supports the installed aggregate route.
+This named-root entry also accepts hosts with `Meta/tools-release.json`. If the aggregate archive is installed, the runtime checks its pin and installation stamp under the shared install lock, uses the host's prepared Reg workspace and launches the packaged managed reader and Git adapter. It honors a supplied managed reader override. If the archive is absent, the runtime adds the files its workspace needs through the regular snapshot admission. Occupied paths with different contents cause a refusal. Compiler-layer verification and recovery both accept installed aggregate hosts.
+
+## Verify recovered compiler layers
+
+```sh
+trureturing-compiled-judge-runtime --host-root HOST verify-compile-layer --stage common --artifacts DIR
+trureturing-compiled-judge-runtime --host-root HOST verify-compile-layer --artifacts DIR
+```
+
+Both commands check recovered Lake traces and oleans with `lake --no-build`. The directory argument matches the recovery handoff. Verify reads the recovered workspace after recovery has consumed its archives. An explicit `--target MODULE ...` selects one or more project modules and their local import closure. With no target list the checkout must contain the tracked D5 and Reg sources and `Trureturing.lean`.
+
+The packaged planner assigns terminal closures to four workers and extracts shared imports. The pinned Reg owner prepares the Inspector Lake workspace and its overrides from the live host pins. With an installed aggregate, the runtime checks the stamp and compares the workspace inputs with the same package files used by the standalone installation. A host without the aggregate can activate missing unindexed workspace inputs. Both routes hold the shared install lock through verification and use the packaged Git adapter, managed prebuilt reader and verifier. The managed reader holds the canonical workspace writer lock while checking the prepared Git dependencies and calling Lake. It disables the remote Lake cache. Lake may load or elaborate package configuration.
+
+The package includes `layer-workspace-files.txt` for the three additional Inspector sources required by the compiler inventory and `verify-compile-layer.py` for the verification-only entry. Recovery, checkpoint builds and worker support retain their own entry points.
 
 ## Recover a downloaded compiler layer
 

@@ -31,8 +31,22 @@ jobs:
           ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
           path: pinned-tools-source
           persist-credentials: false
-      - name: Fetch the public build and cache regeneration revisions
-        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 50ebb299a24d9f9b46ba2c280def6783ae619cb4
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/lean-inspector/DependencyReadoutMain.lean
+            /tools/lean-inspector/InformationSourceFixture.lean
+            /tools/lean-inspector/LeanInformationAuditRegAnalysis/OutputSyntax.lean
+      - name: Download the pinned predecessor asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/compiled-judge-base"
+          gh release download compiled-judge-runtime-v0.1.0-beta.1.pr.205 \
+            --repo the-omega-institute/trureturing-harness-lean \
+            --pattern "trureturing-compiled-judge-runtime-$PLATFORM.tar.gz" \
+            --dir "$RUNNER_TEMP/compiled-judge-base"
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
@@ -56,8 +70,9 @@ jobs:
           cargo +1.95.0 build --manifest-path "$manifest" --release --locked
           binary="$CARGO_TARGET_DIR/release/trureturing-compiled-judge-runtime"
           asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
-          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$asset"
-          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz"
+          base="$RUNNER_TEMP/compiled-judge-base/${asset##*/}"
+          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$asset" --base-archive "$base"
+          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz" --base-archive "$base"
           cmp "$asset" "$RUNNER_TEMP/repeat.tar.gz"
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
@@ -103,7 +118,7 @@ jobs:
             /src/D5Checks/CompareLocalDecls.lean
             /.config/mise/conf.d/reg-interface.toml
             /.config/mise/conf.d/reg-workspace.toml
-      - name: Recover all five historical compiler layers using the packaged command
+      - name: Verify and recover compiler layers using the packaged commands and real Lake
         if: matrix.platform == 'linux-aarch64'
         shell: bash
         env:
@@ -123,6 +138,9 @@ jobs:
           tag="$(jq -er '.version' "$source_root/Meta/tools-release.json")"
           gh release download "$tag" --repo the-omega-institute/trureturing-tools \
             --pattern trureturing-tools.tar.gz --dir "$RUNNER_TEMP"
+          python3 -I -B tools/compiled-judge-runtime/tests/compiler-layer-fixture.py \
+            "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
+            --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz"
           export RECOVERY_FIXTURE_PLANNER="$GITHUB_WORKSPACE/tools/compiled-judge-runtime/recovery-plan.py"
           python3 -I -B tools/compiled-judge-runtime/tests/recovery-fixture.py \
             "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \

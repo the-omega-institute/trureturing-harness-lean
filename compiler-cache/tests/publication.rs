@@ -348,3 +348,119 @@ fn probes_the_runnable_bundle_before_returning_its_path() {
     );
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn selects_the_compiler_reader_only_for_its_own_parent() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("compiler-parent-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "parent",
+    ]);
+    let source = git(&["rev-parse", "HEAD"]);
+    let bundle = root.join("compiler producer");
+    fs::create_dir(&bundle).unwrap();
+    fs::create_dir(root.join("Meta")).unwrap();
+    let lock = root.join("Meta/tools-release.json");
+    let write_lock = |sha: &str| fs::write(&lock, json!({"sha256":sha}).to_string()).unwrap();
+    write_lock(INPUT);
+    let fields = [
+        ("source", source.as_str()),
+        ("tools-pin", INPUT),
+        ("parent-run", "491"),
+        ("parent-attempt", "2"),
+    ];
+    for (name, value) in fields {
+        fs::write(bundle.join(name), format!("{value}\n")).unwrap();
+    }
+    let dll = bundle.join("StrataLint.Lean.dll");
+    for file in [
+        "StrataLint.Lean.dll",
+        "StrataLint.Lean.deps.json",
+        "StrataLint.Lean.runtimeconfig.json",
+    ] {
+        fs::write(bundle.join(file), b"reader").unwrap();
+    }
+
+    // The coordinator adds parent-attempt after the builder writes its manifest.
+    let sums: String = fs::read_dir(&bundle)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            if path.ends_with("parent-attempt") {
+                return String::new();
+            }
+            let name = path.file_name().unwrap().to_str().unwrap();
+            format!("{:x}  ./{name}\n", Sha256::digest(fs::read(&path).unwrap()))
+        })
+        .collect();
+    let manifest = bundle.join("SHA256SUMS");
+    fs::write(&manifest, &sums).unwrap();
+    let dotnet = root.join("dotnet");
+    fs::write(&dotnet, "#!/bin/sh\necho invoked >> \"$PROBE_CALLS\"\necho 'LEAN_PRODUCER_FAILED expected lean-utility-input, ensure-cache, with-cache-reader or with-cache-writer' >&2\nexit 2\n").unwrap();
+    fs::set_permissions(dotnet, fs::Permissions::from_mode(0o755)).unwrap();
+    let prior = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(root.clone()).chain(std::env::split_paths(&prior)))
+            .unwrap();
+    let calls = root.join("calls");
+    let select = |run: &str, attempt: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("admit-parent-producer")
+            .arg(&bundle)
+            .arg(&root)
+            .args([run, attempt])
+            .env("PATH", &path)
+            .env("PROBE_CALLS", &calls)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        result.stdout
+    };
+    let expected = format!("{}\n", dll.canonicalize().unwrap().display());
+    assert_eq!(select("491", "2"), expected.as_bytes());
+    for (name, original) in fields {
+        fs::write(bundle.join(name), "mismatch\n").unwrap();
+        assert!(select("491", "2").is_empty(), "{name}");
+        fs::write(bundle.join(name), format!("{original}\n")).unwrap();
+    }
+    fs::write(&dll, b"changed").unwrap();
+    assert!(select("491", "2").is_empty());
+    fs::write(&dll, b"reader").unwrap();
+    fs::remove_file(&manifest).unwrap();
+    assert!(select("491", "2").is_empty());
+    fs::write(&manifest, &sums).unwrap();
+    // An independently dispatched attempt cannot inherit a different attempt's reader.
+    fs::write(bundle.join("parent-attempt"), "").unwrap();
+    assert!(select("491", "").is_empty());
+    fs::write(bundle.join("parent-attempt"), "2\n").unwrap();
+    fs::remove_file(&lock).unwrap();
+    fs::remove_file(bundle.join("tools-pin")).unwrap();
+    assert!(select("491", "2").is_empty());
+    write_lock("");
+    fs::write(bundle.join("tools-pin"), "").unwrap();
+    assert!(select("491", "2").is_empty());
+    assert_eq!(fs::read_to_string(calls).unwrap(), "invoked\n");
+    fs::remove_dir_all(root).unwrap();
+}

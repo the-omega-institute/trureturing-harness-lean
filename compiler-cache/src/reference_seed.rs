@@ -112,7 +112,7 @@ mod runtime {
         "remote.sha256",
         "partial.sha256",
     ];
-    const COMMAND: &str = "usage: trureturing-reference-seed seed REPOSITORY AREA SCOPE WORKSPACE INSPECTOR | restore REPOSITORY WORKSPACE REFERENCE_JSON DIRECTORY ANCHOR_FILE SCENARIO DRIVER | audit-pair SCOPE FULL PARTIAL FULL_SHA PARTIAL_SHA | audit-history SCOPE COLD_SAMPLE PARTIAL_SAMPLE";
+    const COMMAND: &str = "usage: trureturing-reference-seed seed REPOSITORY AREA SCOPE WORKSPACE INSPECTOR | restore REPOSITORY WORKSPACE REFERENCE_JSON DIRECTORY ANCHOR_FILE SCENARIO DRIVER | reviewed-restore REPOSITORY REFERENCE_JSON DIRECTORY ANCHOR_FILE SCENARIO DRIVER | audit-pair SCOPE FULL PARTIAL FULL_SHA PARTIAL_SHA | audit-history SCOPE COLD_SAMPLE PARTIAL_SAMPLE";
 
     #[derive(Deserialize)]
     struct Selection {
@@ -647,7 +647,8 @@ mod runtime {
         request: &Value,
         require_active: bool,
     ) -> Result<T> {
-        let mut child = Command::new("python3")
+        let mut command = Command::new("python3");
+        command
             .args(["-I", "-B", "-c", super::cache_shard_reader()])
             .arg(package)
             .arg(root)
@@ -655,7 +656,15 @@ mod runtime {
             .env(
                 "COMPILER_CACHE_INSPECTOR_INPUTS",
                 serde_json::to_string(&workspace_inputs(root, workspace, require_active)?)?,
-            )
+            );
+        run_reader(command, request)
+    }
+
+    fn run_reader<T: serde::de::DeserializeOwned>(
+        mut command: Command,
+        request: &Value,
+    ) -> Result<T> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -710,9 +719,47 @@ mod runtime {
         Ok(index)
     }
 
+    fn installed_archive(root: &Path) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Pin {
+            sha256: String,
+        }
+        let pin: Pin = read(&safe_file(root, Path::new("Meta/tools-release.json"))?)?;
+        let marker = fs::read_to_string(safe_file(root, Path::new("tools/.release-sha256"))?)?;
+        require(
+            hex(&pin.sha256) && pin.sha256 == marker.trim(),
+            "installed tools differ from reviewed pin",
+        )
+    }
+
+    #[test]
+    fn reviewed_restore_requires_the_selected_archive() -> Result<()> {
+        let root = env::temp_dir().join(format!("reviewed-restore-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            fs::create_dir(root.join("Meta"))?;
+            fs::create_dir(root.join("tools"))?;
+            let expected = "a".repeat(64);
+            fs::write(
+                root.join("Meta/tools-release.json"),
+                serde_json::to_vec(&json!({"sha256": expected}))?,
+            )?;
+            let marker = root.join("tools/.release-sha256");
+            fs::write(&marker, "b".repeat(64))?;
+            require(
+                installed_archive(&root).is_err(),
+                "accepted a mismatched archive",
+            )?;
+            fs::write(&marker, format!("{expected}\n"))?;
+            installed_archive(&root)
+        })();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
     fn restore(
         root: &Path,
-        workspace: &Path,
+        workspace: Option<&Path>,
         reference: &Path,
         directory: &Path,
         anchor: &Path,
@@ -720,10 +767,14 @@ mod runtime {
         driver: &OsStr,
     ) -> Result<()> {
         let root = root.canonicalize()?;
-        require(
-            missing(&root.join("Meta/tools-release.json"))?,
-            "ordinary restore requires the independent workspace",
-        )?;
+        if workspace.is_some() {
+            require(
+                missing(&root.join("Meta/tools-release.json"))?,
+                "ordinary restore requires the independent workspace",
+            )?;
+        } else {
+            installed_archive(&root)?;
+        }
         let partial = match scenario.to_str() {
             Some("remote") => false,
             Some("partial") => true,
@@ -761,6 +812,28 @@ mod runtime {
             }),
             "downloaded shard membership differs from the requested scenario",
         )?;
+        let Some(workspace) = workspace else {
+            let mut command = Command::new("python3");
+            command
+                .args(["-I", "-B", "-c", super::cache_shard_reader()])
+                .arg(&root)
+                .arg(&root);
+            let hits: Names = run_reader(
+                command,
+                &json!({
+                    "members": names, "reviewed": true, "restore": {
+                        "index": index, "archive": directory.join("report.tar.gz"),
+                        "candidates": candidates, "published_aliases": []
+                    }
+                }),
+            )?;
+            require(
+                hits == supplied,
+                "reviewed issuer did not restore the requested report members",
+            )?;
+            println!("{}", serde_json::to_string(&hits)?);
+            return Ok(());
+        };
         let workspace = workspace.canonicalize()?;
         let utility = safe_file(
             workspace.parent().ok_or("missing workspace directory")?,
@@ -1160,13 +1233,26 @@ mod runtime {
                 driver,
             ] if op == "restore" => restore(
                 Path::new(root),
-                Path::new(workspace),
+                Some(Path::new(workspace)),
                 Path::new(reference),
                 Path::new(directory),
                 Path::new(anchor),
                 scenario,
                 driver,
             ),
+            [op, root, reference, directory, anchor, scenario, driver]
+                if op == "reviewed-restore" =>
+            {
+                restore(
+                    Path::new(root),
+                    None,
+                    Path::new(reference),
+                    Path::new(directory),
+                    Path::new(anchor),
+                    scenario,
+                    driver,
+                )
+            }
             [op, root, area, scope, workspace, inspector] if op == "seed" => seed(
                 Path::new(root),
                 Path::new(area),

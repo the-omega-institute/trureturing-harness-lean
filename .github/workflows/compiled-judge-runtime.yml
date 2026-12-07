@@ -31,12 +31,12 @@ jobs:
           ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
           path: pinned-tools-source
           persist-credentials: false
-      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
         with:
           dotnet-version: '10.0.103'
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12.10'
       - name: Build and exercise the archived runtime
@@ -61,7 +61,7 @@ jobs:
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
-      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92
         if: matrix.platform != 'linux-aarch64'
         with:
           version: 2026.11.12

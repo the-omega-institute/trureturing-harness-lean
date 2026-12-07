@@ -16,9 +16,15 @@ import tempfile
 
 SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
+PROJECT_REVISION = "62c4f467972186c7d5b60180ba14fcbda95fd32d"
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 42
+PUBLISHED_PRODUCER = {
+    "linux-aarch64": "8218dcad319c10098f3a51401afb15fdfecc0b4d0da0f7086d136621528e7a90",
+    "linux-x86_64": "5211a3d2669c1c73ed3ab8363ab11aa83c19b1b12975ec9c72bcd91e31079165",
+    "macos-aarch64": "5a3471d4c98c4ec5a65e806030784f7b093a7b7096fd308d6164b7e427b6cc9f",
+}
 SOURCE_COUNT = 181
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
 ANALYZER_INPUTS = (
@@ -47,11 +53,11 @@ def pinned_git_environment():
     return env
 
 
-def extract(source, destination, paths):
+def extract(source, destination, paths, revision=REVISION):
     git = ["git", "-C", source]
     env = pinned_git_environment()
     tree = subprocess.check_output(
-        [*git, "--literal-pathspecs", "ls-tree", "-rz", "--full-tree", REVISION, "--", *paths],
+        [*git, "--literal-pathspecs", "ls-tree", "-rz", "--full-tree", revision, "--", *paths],
         env=env,
     )
     entries = []
@@ -62,10 +68,10 @@ def extract(source, destination, paths):
         if (kind != b"blob" or mode not in {b"100644", b"100755"} or path.is_absolute()
                 or ".." in path.parts or ".git" in path.parts
                 or not any(path == Path(selected) or Path(selected) in path.parents for selected in paths)):
-            raise ValueError(f"invalid source entry at {REVISION}: {path}")
+            raise ValueError(f"invalid source entry at {revision}: {path}")
         entries.append((path, mode, oid))
     if len({path for path, _, _ in entries}) != len(entries):
-        raise ValueError(f"duplicate source entry at {REVISION}")
+        raise ValueError(f"duplicate source entry at {revision}")
     blobs = subprocess.check_output(
         [*git, "cat-file", "--batch"], env=env,
         input=b"".join(oid + b"\n" for _, _, oid in entries),
@@ -75,11 +81,11 @@ def extract(source, destination, paths):
         end = blobs.index(b"\n", offset)
         header = blobs[offset:end].split()
         if len(header) != 3 or header[:2] != [oid, b"blob"]:
-            raise ValueError(f"missing Git blob for {path} at {REVISION}")
+            raise ValueError(f"missing Git blob for {path} at {revision}")
         offset = end + 1
         end = offset + int(header[2])
         if blobs[end:end + 1] != b"\n":
-            raise ValueError(f"truncated Git blob for {path} at {REVISION}")
+            raise ValueError(f"truncated Git blob for {path} at {revision}")
         target = destination / path
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:
@@ -90,7 +96,7 @@ def extract(source, destination, paths):
         raise ValueError("unexpected data after the last Git blob")
     for path in paths:
         if not (destination / path).exists():
-            raise ValueError(f"missing source input at {REVISION}: {path}")
+            raise ValueError(f"missing source input at {revision}: {path}")
 
 
 def retain_planning_sources(source, scratch, payload):
@@ -110,16 +116,16 @@ def retain_planning_sources(source, scratch, payload):
     )
 
 
-def record_engineering_projects(source, scratch, payload):
+def record_engineering_projects(source, revision, scratch, output):
     listing = subprocess.check_output(
-        ["git", "-C", source, "ls-tree", "-rz", "--name-only", "--full-tree", REVISION, "--", "tools"],
+        ["git", "-C", source, "ls-tree", "-rz", "--name-only", "--full-tree", revision, "--", "tools"],
         env=pinned_git_environment(),
     )
     paths = sorted(os.fsdecode(path) for path in listing.split(b"\0") if path.endswith(b".csproj"))
     if not paths:
-        raise ValueError(f"no engineering projects at {REVISION}")
-    extract(source, scratch, paths)
-    with (payload / "engineering-project-files.txt").open("w", encoding="utf-8", newline="\n") as record:
+        raise ValueError(f"no engineering projects at {revision}")
+    extract(source, scratch, paths, revision)
+    with output.open("w", encoding="utf-8", newline="\n") as record:
         for path in paths:
             original = scratch / path
             mode = "100755" if original.stat().st_mode & 0o111 else "100644"
@@ -190,12 +196,28 @@ def package(payload, output):
                     archive.addfile(entry, contents)
 
 
+def retain_published_producer(archive, platform, payload):
+    with archive.open("rb") as contents:
+        if hashlib.file_digest(contents, "sha256").hexdigest() != PUBLISHED_PRODUCER[platform]:
+            raise ValueError(f"unexpected published {platform} producer archive")
+        contents.seek(0)
+        with tarfile.open(fileobj=contents, mode="r:gz") as source:
+            for entry in source:
+                if entry.name == "provenance.json" or entry.name.startswith(("managed/", "build-inputs/")):
+                    source.extract(entry, payload, filter="data")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools_git", type=Path, help="local Git repository containing the pinned tools commit")
     parser.add_argument("runtime_binary", type=Path, help="built native runtime executable for this platform")
     parser.add_argument("output", type=Path, help="new .tar.gz path with an existing parent directory")
+    parser.add_argument("--project-tools-git", type=Path, help="repository containing the separately pinned engineering projects")
+    parser.add_argument("--published-producer", type=Path, help="compiled runtime archive from release .10.pr.168")
+    parser.add_argument("--platform", choices=PUBLISHED_PRODUCER, help="platform of the published producer")
     args = parser.parse_args()
+    if (args.published_producer is None) != (args.platform is None):
+        parser.error("--published-producer and --platform must be used together")
     output = args.output.absolute()
     try:
         runtime_files = RUNTIME_FILES.read_text().splitlines()
@@ -214,13 +236,21 @@ def main():
             managed_source = stage / "source"
             extract(args.tools_git.resolve(), payload, runtime_files)
             retain_planning_sources(args.tools_git.resolve(), stage / "planning", payload)
-            record_engineering_projects(args.tools_git.resolve(), stage / "projects", payload)
-            extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
-            sdk = publish(managed_source, payload)
-            provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
+            catalog = payload / "engineering-project-files.txt"
+            record_engineering_projects(args.tools_git.resolve(), REVISION, stage / "projects", catalog)
+            if args.project_tools_git is not None:
+                catalog.rename(payload / "historical-engineering-project-files.txt")
+                record_engineering_projects(args.project_tools_git.resolve(), PROJECT_REVISION,
+                                            stage / "current-projects", catalog)
+            if args.published_producer is None:
+                extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
+                sdk = publish(managed_source, payload)
+                provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
+                (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+            else:
+                retain_published_producer(args.published_producer, args.platform, payload)
             shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
-            (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
             archive = stage / "runtime.tar.gz"
             package(payload, archive)
             os.link(archive, output)

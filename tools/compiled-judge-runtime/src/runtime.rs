@@ -55,7 +55,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-compilers TARGETS_FILE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-compilers TARGETS_FILE | compiler-units PLAN ASSIGNMENT RECEIPTS OUTPUT]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -210,7 +210,10 @@ mod native {
         };
         let archive_inputs = if matches!(
             entry,
-            Entry::EnsureCache | Entry::RestorePrReports | Entry::RestoreCompilers
+            Entry::EnsureCache
+                | Entry::RestorePrReports
+                | Entry::RestoreCompilers
+                | Entry::CompilerUnits
         ) {
             ARCHIVE_INPUTS
         } else {
@@ -519,8 +522,30 @@ mod native {
         }
     }
 
+    fn compiler_units(root: &Path, inputs: &[OsString]) -> Command {
+        let mut worker = command("python3");
+        worker.current_dir(root).args([
+            "-B",
+            "tools/scripts/worktree/lean_module_cache.py",
+            "compiler-units",
+        ]);
+        for (flag, path) in ["--plan", "--assignment", "--receipts", "--output"]
+            .into_iter()
+            .zip(inputs)
+        {
+            worker.arg(flag).arg(path);
+        }
+        worker
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
+        if matches!(entry, Entry::CompilerUnits)
+            && kind(&root.join("Meta/tools-release.json"))?.is_some()
+        {
+            require_file(&root.join("Meta/tools-release.json"))?;
+            return Ok(exit_status(compiler_units(&root, targets).status()?));
+        }
         let restore = match entry {
             Entry::RestorePrReports => Some(RestoreInput::Reports(snapshot_report_selection(
                 &targets[0],
@@ -620,6 +645,11 @@ mod native {
                 cache_reader(&mut cache, package)?;
                 (cache, "/bin/bash")
             }
+            Entry::CompilerUnits => {
+                let mut worker = compiler_units(&root, targets);
+                cache_reader(&mut worker, package)?;
+                (worker, "python3")
+            }
             Entry::PrepareCache => {
                 let mut prepare = command("python3");
                 let inputs = if targets.is_empty() {
@@ -690,6 +720,7 @@ mod native {
                     && !root.as_bytes().starts_with(b"--") =>
             {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
+                    Some("compiler-units") => Entry::CompilerUnits,
                     Some("build") => Entry::Build,
                     Some("restore-pr-reports") => Entry::RestorePrReports,
                     Some("restore-compilers") => Entry::RestoreCompilers,

@@ -1,5 +1,6 @@
 """Bind the installed cache issuer's inventory and checked report packer."""
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -39,7 +40,12 @@ def interface_identities():
     return {Path(path): alternate / Path(path).relative_to(source) for path in binding["sources"]}
 
 
-modules, targets = checkout()
+reviewed = request.get("reviewed", False)
+if reviewed:
+    # The selected release predates report_modules and source_identities.
+    modules, targets = cache.checkout_targets(repository, kind="report", requested=members)
+else:
+    modules, targets = checkout()
 if "key_options" in request:
     wanted = request["key_options"]
     alternate = {}
@@ -64,7 +70,12 @@ if "restore" in request:
 
     class DownloadedShard:
         def download(self, row, destination):
-            shutil.copyfile(restore["archive"], destination)
+            if reviewed and row != restore["index"]["shards"]["scope"]:
+                raise ValueError("unregistered shard request")
+            if reviewed:
+                os.link(restore["archive"], destination)
+            else:
+                shutil.copyfile(restore["archive"], destination)
 
     hits = cache.restore_artifacts(
         repository, modules, targets, restore["index"], set(members), DownloadedShard(),

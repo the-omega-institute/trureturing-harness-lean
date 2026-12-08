@@ -16,7 +16,7 @@ import tempfile
 SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 BUILD_REVISION = "beac0d256a8e748a1ec0ea8e37c4840190463162"
-PREPARE_REVISION = "00d8a0df94827592801731b1f129f7f6aed78ebb"
+PREPARE_REVISION = "6f7af47f4609603cef67da06072bef7147a53fd5"
 PREPARE_ROOT = Path("tools/lean-inspector")
 PREPARE_DRIVERS = {"build_inputs.py": "cache_build_work_inputs.py", "native.py": "cache_prepare_native.py"}
 LAUNCHER = Path("tools/scripts/worktree/lean-cache-run.sh")

@@ -32,7 +32,7 @@ jobs:
           path: pinned-tools-source
           persist-credentials: false
       - name: Fetch the public build and cache regeneration revisions
-        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 00d8a0df94827592801731b1f129f7f6aed78ebb
+        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 6f7af47f4609603cef67da06072bef7147a53fd5
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet

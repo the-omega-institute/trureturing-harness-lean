@@ -395,6 +395,29 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                     "TRURETURING_BUILD_WORK_RECORDER",
                     package.join(RUNTIME).canonicalize().unwrap(),
                 );
+                if env::var_os("TRURETURING_CACHE_PREPARE_INSTALLED").is_some() {
+                    env_assert("TRURETURING_CACHE_PREPARE_INSTALLED_ROOT", host());
+                    assert_eq!(Path::new(script), package.join(CACHE_INPUTS));
+                    assert_eq!(no_bytecode, "-B");
+                    assert_eq!(action, "prepare-cache");
+                    env_assert("STRATALINT_LEAN_PRODUCER_DLL", "old");
+                    if !options.is_empty() {
+                        assert_eq!(options, ["--regenerate"]);
+                        env_assert(
+                            "STRATALINT_LEAN_REGENERATION_DRIVER",
+                            package.join(CACHE_NATIVE),
+                        );
+                    }
+                    let writer = File::options()
+                        .append(true)
+                        .open(host().join(CACHE).join("install.lock"))
+                        .unwrap();
+                    assert!(matches!(
+                        writer.try_lock(),
+                        Err(fs::TryLockError::WouldBlock)
+                    ));
+                    process::exit(42);
+                }
                 if !options.is_empty() {
                     env_assert(
                         "STRATALINT_LEAN_REGENERATION_DRIVER",
@@ -787,6 +810,37 @@ with tarfile.open(first) as archive:
                 );
             }
         }
+        fs::create_dir_all(f.host.join("Meta")).unwrap();
+        let digest = "a".repeat(64);
+        fs::write(
+            f.host.join("Meta/tools-release.json"),
+            format!("{{\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        fs::write(f.host.join("tools/.release-sha256"), &digest).unwrap();
+        for args in [vec![], vec!["--regenerate"]] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("prepare-cache")
+                    .args(args)
+                    .env("TRURETURING_CACHE_PREPARE_INSTALLED", "1")
+                    .output()
+                    .unwrap(),
+                42,
+                "",
+            );
+        }
+        fs::write(f.host.join("tools/.release-sha256"), "stale").unwrap();
+        Fixture::assert_run(
+            f.runtime()
+                .arg("prepare-cache")
+                .env("TRURETURING_CACHE_PREPARE_INSTALLED", "1")
+                .output()
+                .unwrap(),
+            1,
+            "differ from the selected aggregate",
+        );
+        fs::remove_file(f.host.join("Meta/tools-release.json")).unwrap();
         let material = f.host.join(FROZEN_INPUTS.lines().next().unwrap());
         fs::write(&material, "edited input").unwrap();
         Fixture::assert_run(

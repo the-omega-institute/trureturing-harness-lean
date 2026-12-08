@@ -37,6 +37,7 @@ pub enum Entry {
     Build,
     PrepareCache,
     EnsureCache,
+    SerialBuild,
     FetchMathlib,
     FetchMathlibRoots,
     VerifyCompileLayer,
@@ -49,13 +50,13 @@ pub fn scoped_mathlib(selected: &Entry) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (*selected == Entry::FetchMathlibRoots || *selected == Entry::RecoverCompileLayer || *selected == Entry::VerifyCompileLayer),
+    result <==> (*selected == Entry::FetchMathlibRoots || *selected == Entry::RecoverCompileLayer || *selected == Entry::VerifyCompileLayer || *selected == Entry::SerialBuild),
 ))]
 pub fn accepts_installed_archive(selected: &Entry) -> bool {
     scoped_mathlib(selected)
         || matches!(
             selected,
-            Entry::RecoverCompileLayer | Entry::VerifyCompileLayer
+            Entry::RecoverCompileLayer | Entry::VerifyCompileLayer | Entry::SerialBuild
         )
 }
 
@@ -71,9 +72,9 @@ pub enum HostRoute {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == HostRoute::Refuse) <==> (issuer && !(*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer)),
-    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer)),
-    (result == HostRoute::Snapshot) <==> (!issuer || (!archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer))),
+    (result == HostRoute::Refuse) <==> (issuer && !(*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer || *selected == Entry::SerialBuild)),
+    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer || *selected == Entry::SerialBuild)),
+    (result == HostRoute::Snapshot) <==> (!issuer || (!archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::VerifyCompileLayer || *selected == Entry::RecoverCompileLayer || *selected == Entry::SerialBuild))),
 ))]
 pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
     if !issuer {
@@ -89,12 +90,14 @@ pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
 
 /// An installed layer workspace may be read after checking its stamp and bytes.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
-    (route == HostRoute::Snapshot || (route == HostRoute::InstalledArchive && *selected == Entry::VerifyCompileLayer))
+    (route == HostRoute::Snapshot || (route == HostRoute::InstalledArchive && (*selected == Entry::VerifyCompileLayer || *selected == Entry::SerialBuild)))
 ))]
 pub fn permits_workspace(selected: &Entry, route: HostRoute) -> bool {
     match route {
         HostRoute::Snapshot => true,
-        HostRoute::InstalledArchive => verifies_layer(selected),
+        HostRoute::InstalledArchive => {
+            verifies_layer(selected) || matches!(selected, Entry::SerialBuild)
+        }
         HostRoute::Refuse => false,
     }
 }
@@ -112,6 +115,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
     (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
     (result == Some(Entry::EnsureCache)) <==> (suffix_count == 1 && requested == Entry::EnsureCache),
+    (result == Some(Entry::SerialBuild)) <==> ((suffix_count == 1 || suffix_count == 2) && requested == Entry::SerialBuild),
     (result == Some(Entry::FetchMathlib)) <==> (suffix_count == 1 && requested == Entry::FetchMathlib),
     (result == Some(Entry::FetchMathlibRoots)) <==> (suffix_count >= 2 && requested == Entry::FetchMathlibRoots),
     (result == Some(Entry::VerifyCompileLayer)) <==> (suffix_count >= 2 && requested == Entry::VerifyCompileLayer),
@@ -123,6 +127,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
         && requested != Entry::Build
         && !(suffix_count >= 2 && requested == Entry::FetchMathlibRoots)
         && !(suffix_count >= 2 && requested == Entry::VerifyCompileLayer)
+        && !((suffix_count == 1 || suffix_count == 2) && requested == Entry::SerialBuild)
         && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen))
         && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
 ))]
@@ -131,6 +136,7 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (0, _) => Some(Entry::Judge),
         (_, Entry::Build) => Some(Entry::Build),
         (1, Entry::EnsureCache) => Some(Entry::EnsureCache),
+        (1 | 2, Entry::SerialBuild) => Some(Entry::SerialBuild),
         (1, Entry::FetchMathlib) => Some(Entry::FetchMathlib),
         (count, Entry::FetchMathlibRoots) if count >= 2 => Some(Entry::FetchMathlibRoots),
         (count, Entry::VerifyCompileLayer) if count >= 2 => Some(Entry::VerifyCompileLayer),
@@ -139,46 +145,4 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,
     }
-}
-
-pub enum RecoveryMember {
-    Manifest,
-    Output,
-    Refuse,
-}
-
-/// An archive has one terminal manifest. Each output has one authorized name.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == RecoveryMember::Manifest) <==> (regular && !finished && manifest),
-    (result == RecoveryMember::Output) <==> (regular && !finished && !manifest && allowed && !seen),
-    (result == RecoveryMember::Refuse) <==> (!regular || finished || (!manifest && (!allowed || seen))),
-))]
-pub fn recovery_member(
-    regular: bool,
-    finished: bool,
-    manifest: bool,
-    allowed: bool,
-    seen: bool,
-) -> RecoveryMember {
-    if !regular || finished {
-        RecoveryMember::Refuse
-    } else if manifest {
-        RecoveryMember::Manifest
-    } else if allowed && !seen {
-        RecoveryMember::Output
-    } else {
-        RecoveryMember::Refuse
-    }
-}
-
-/// Staging may proceed to publication only after all archive checks pass.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (stream_complete && matches_manifest && compiler_complete),
-))]
-pub fn recovery_ready(
-    stream_complete: bool,
-    matches_manifest: bool,
-    compiler_complete: bool,
-) -> bool {
-    stream_complete && matches_manifest && compiler_complete
 }

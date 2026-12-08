@@ -1,9 +1,9 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 mod policy;
-#[cfg(not(verus_keep_ghost))]
 mod recovery;
 mod runtime;
+mod serial;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

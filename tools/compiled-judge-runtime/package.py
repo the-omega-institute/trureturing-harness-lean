@@ -17,7 +17,9 @@ import tempfile
 SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 PROJECT_REVISION = "62c4f467972186c7d5b60180ba14fcbda95fd32d"
+AGGREGATE_SHA256 = "56754f49fb8c2fcb202b91fa117fa3444d62dcdc3ebca00458f442b512c4930d"
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
+AGGREGATE_FILES = Path(__file__).with_name("aggregate-files.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 42
 PUBLISHED_PRODUCER = {
@@ -207,12 +209,26 @@ def retain_published_producer(archive, platform, payload):
                     source.extract(entry, payload, filter="data")
 
 
+def retain_aggregate_sources(archive, paths, payload):
+    with archive.open("rb") as contents:
+        if hashlib.file_digest(contents, "sha256").hexdigest() != AGGREGATE_SHA256:
+            raise ValueError("unexpected Tools #155 aggregate archive")
+        contents.seek(0)
+        with tarfile.open(fileobj=contents, mode="r:gz") as source:
+            for path in paths:
+                entry = source.getmember(path)
+                if not entry.isfile():
+                    raise ValueError(f"expected a regular Tools #155 member at {path}")
+                source.extract(entry, payload, filter="data")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools_git", type=Path, help="local Git repository containing the pinned tools commit")
     parser.add_argument("runtime_binary", type=Path, help="built native runtime executable for this platform")
     parser.add_argument("output", type=Path, help="new .tar.gz path with an existing parent directory")
     parser.add_argument("--project-tools-git", type=Path, help="repository containing the separately pinned engineering projects")
+    parser.add_argument("--aggregate-tools", type=Path, help="pinned Tools #155 archive for standalone coexistence")
     parser.add_argument("--published-producer", type=Path, help="compiled runtime archive from release .10.pr.168")
     parser.add_argument("--platform", choices=PUBLISHED_PRODUCER, help="platform of the published producer")
     args = parser.parse_args()
@@ -235,6 +251,12 @@ def main():
             payload = stage / "payload"
             managed_source = stage / "source"
             extract(args.tools_git.resolve(), payload, runtime_files)
+            if args.aggregate_tools is not None:
+                aggregate_files = AGGREGATE_FILES.read_text().splitlines()
+                if not aggregate_files or any(name not in runtime_files or not name.startswith("tools/")
+                                              for name in aggregate_files):
+                    raise ValueError("aggregate variants must be runtime source files")
+                retain_aggregate_sources(args.aggregate_tools, aggregate_files, payload / "aggregate-tools")
             retain_planning_sources(args.tools_git.resolve(), stage / "planning", payload)
             catalog = payload / "engineering-project-files.txt"
             record_engineering_projects(args.tools_git.resolve(), REVISION, stage / "projects", catalog)

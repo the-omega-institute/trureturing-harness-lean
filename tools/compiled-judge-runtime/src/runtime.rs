@@ -13,7 +13,7 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{select, Action, Observed};
+    use crate::policy::{host_lock_allowed, select, Action, Observed};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -27,6 +27,9 @@ mod native {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
+    const AGGREGATE_FILES: &str = include_str!("../aggregate-files.txt");
+    const AGGREGATE_DIR: &str = "aggregate-tools";
+    const RELEASE_STAMP: &str = "tools/.release-sha256";
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const REG_TOOLS: [(&str, &str); 2] = [
         (
@@ -44,7 +47,7 @@ mod native {
         "tools/lean-inspector-interface/.lake/package-overrides.json",
     ];
     const DRIVER: &str = "trureturing-compiled-judge";
-    const USAGE: &str = "Usage: trureturing-compiled-judge-runtime --host-root HOST";
+    const USAGE: &str = "Usage: trureturing-compiled-judge-runtime --host-root HOST [--standalone]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -88,11 +91,22 @@ mod native {
         Ok(true)
     }
 
-    fn check_host(root: &Path) -> Result<()> {
-        if directories(root, Path::new("Meta"), false)?
-            && kind(&root.join("Meta/tools-release.json"))?.is_some()
-        {
-            return Err("Meta/tools-release.json is present, use the aggregate host route".into());
+    fn check_host(root: &Path, standalone: bool) -> Result<()> {
+        let pin = root.join("Meta/tools-release.json");
+        if directories(root, Path::new("Meta"), false)? {
+            let lock = kind(&pin)?;
+            if !host_lock_allowed(
+                standalone,
+                lock.is_some(),
+                lock.is_some_and(|kind| kind.is_file()),
+            ) {
+                if standalone {
+                    return Err(format!("expected a regular file at {}", pin.display()).into());
+                }
+                return Err(
+                    "Meta/tools-release.json is present, use the aggregate host route".into(),
+                );
+            }
         }
         for input in [
             "Makefile",
@@ -187,7 +201,7 @@ mod native {
             .collect()
     }
 
-    fn stage_package(package: &Path, stage: &Path) -> Result<Vec<PathBuf>> {
+    fn stage_package(package: &Path, stage: &Path, standalone: bool) -> Result<Vec<PathBuf>> {
         if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
             return Err("package source manifest differs from the runtime executable".into());
         }
@@ -204,6 +218,15 @@ mod native {
             directories(stage, parent, true)?;
             fs::copy(&source, stage.join(relative))?;
             paths.push(relative.to_owned());
+        }
+        if standalone {
+            for name in AGGREGATE_FILES.lines() {
+                let relative = Path::new(AGGREGATE_DIR).join(name);
+                directories(package, relative.parent().unwrap(), false)?;
+                require_file(&package.join(&relative))?;
+                directories(stage, relative.parent().unwrap(), true)?;
+                fs::copy(package.join(&relative), stage.join(relative))?;
+            }
         }
         Ok(paths)
     }
@@ -237,7 +260,12 @@ mod native {
             .collect())
     }
 
-    fn observation(root: &Path, path: &Path, expected: Option<&Path>) -> Result<Observed> {
+    fn observation(
+        root: &Path,
+        path: &Path,
+        expected: Option<&Path>,
+        aggregate: Option<&Path>,
+    ) -> Result<Observed> {
         if !directories(root, path.parent().unwrap(), false)? {
             return Ok(Observed::Absent);
         }
@@ -245,37 +273,65 @@ mod native {
         let Some(kind) = kind(&destination)? else {
             return Ok(Observed::Absent);
         };
-        if let Some(expected) = expected.filter(|_| kind.is_file()) {
-            let expected_mode = fs::metadata(expected)?.permissions().mode();
-            let actual_mode = fs::metadata(&destination)?.permissions().mode();
-            if same_executable_mode(expected_mode, actual_mode)
-                && fs::metadata(expected)?.len() == fs::metadata(&destination)?.len()
-                && fs::read(expected)? == fs::read(&destination)?
-            {
-                return Ok(Observed::Matching);
+        if kind.is_file() {
+            let actual = fs::metadata(&destination)?;
+            for candidate in expected.into_iter().chain(aggregate) {
+                let metadata = fs::metadata(candidate)?;
+                if same_executable_mode(metadata.permissions().mode(), actual.permissions().mode())
+                    && metadata.len() == actual.len()
+                    && fs::read(candidate)? == fs::read(&destination)?
+                {
+                    return Ok(Observed::Matching);
+                }
             }
         }
         Ok(Observed::Occupied)
     }
 
-    fn activation_plan(root: &Path, stage: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        check_host(root)?;
+    fn activation_plan(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        standalone: bool,
+    ) -> Result<Vec<PathBuf>> {
+        check_host(root, standalone)?;
         let tracked = tracked_paths(root)?;
+        let aggregate_installed = if standalone && directories(root, Path::new("tools"), false)? {
+            let stamp = root.join(RELEASE_STAMP);
+            let exists = kind(&stamp)?.is_some();
+            if exists {
+                require_file(&stamp)?;
+            }
+            exists
+        } else {
+            false
+        };
         let mut additions = Vec::new();
         for path in paths {
             let candidate = stage.join(path);
+            let generated_override = OVERRIDES.contains(&path.to_str().unwrap_or_default());
             let expected = match kind(&candidate)? {
                 Some(kind) if kind.is_file() => Some(candidate.as_path()),
-                None if OVERRIDES.contains(&path.to_str().unwrap_or_default()) => None,
+                None if generated_override => None,
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
-            let observed = observation(root, path, expected)?;
+            let aggregate = (standalone
+                && AGGREGATE_FILES.lines().any(|name| path == Path::new(name)))
+            .then(|| stage.join(AGGREGATE_DIR).join(path));
+            let observed = observation(root, path, expected, aggregate.as_deref())?;
             let indexed = matches!(observed, Observed::Absent)
                 && tracked
                     .iter()
                     .any(|entry| path.starts_with(entry) || entry.starts_with(path));
             match select(expected.is_some(), observed, indexed) {
                 Action::Keep => {}
+                Action::Add if aggregate_installed && !generated_override => {
+                    return Err(format!(
+                        "restore the installed tools release path {} before activation",
+                        path.display()
+                    )
+                    .into());
+                }
                 Action::Add => additions.push(path.clone()),
                 Action::Refuse if indexed => {
                     return Err(format!(
@@ -294,15 +350,21 @@ mod native {
         Ok(additions)
     }
 
-    fn install_snapshot(root: &Path, stage: &Path, paths: &[PathBuf], guard: &File) -> Result<()> {
+    fn install_snapshot(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        guard: &File,
+        standalone: bool,
+    ) -> Result<()> {
         guard.lock_shared()?;
-        if activation_plan(root, stage, paths)?.is_empty() {
+        if activation_plan(root, stage, paths, standalone)?.is_empty() {
             return Ok(());
         }
 
         guard.unlock()?;
         guard.lock()?;
-        for path in activation_plan(root, stage, paths)? {
+        for path in activation_plan(root, stage, paths, standalone)? {
             directories(root, path.parent().unwrap(), true)?;
             let destination = root.join(&path);
             // Linking a complete staged file is atomic and cannot replace a destination.
@@ -313,7 +375,7 @@ mod native {
         // flock mode conversion need not be atomic. Revalidate under the read lock.
         guard.unlock()?;
         guard.lock_shared()?;
-        if !activation_plan(root, stage, paths)?.is_empty() {
+        if !activation_plan(root, stage, paths, standalone)?.is_empty() {
             return Err("runtime files changed while acquiring the shared install lock".into());
         }
         Ok(())
@@ -381,9 +443,9 @@ mod native {
         exec_error("make", error)
     }
 
-    fn run(host: &OsStr) -> Result<u8> {
+    fn run(host: &OsStr, standalone: bool) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        check_host(&root)?;
+        check_host(&root, standalone)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
         directories(package, Path::new("managed"), false)?;
@@ -409,7 +471,7 @@ mod native {
         let stage = tempfile::Builder::new()
             .prefix(".compiled-judge-runtime-")
             .tempdir_in(cache)?;
-        let mut paths = stage_package(package, stage.path())?;
+        let mut paths = stage_package(package, stage.path(), standalone)?;
         // The workspace owner reads the caller's live locks and writes only to the staged tools tree.
         checked_status(
             command(workspace)
@@ -432,7 +494,7 @@ mod native {
             .unwrap_or_else(|| "/usr/bin:/bin".into());
         let paths_for_driver =
             env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
-        install_snapshot(&root, stage.path(), &paths, &guard)?;
+        install_snapshot(&root, stage.path(), &paths, &guard, standalone)?;
 
         let mut driver = command(DRIVER);
         driver
@@ -481,12 +543,13 @@ mod native {
                     env!("CARGO_PKG_VERSION")
                 );
             }
-            [flag, root]
+            [flag, root, options @ ..]
                 if flag == "--host-root"
                     && !root.is_empty()
-                    && !root.as_bytes().starts_with(b"--") =>
+                    && !root.as_bytes().starts_with(b"--")
+                    && (options.is_empty() || options == ["--standalone"]) =>
             {
-                return match run(root) {
+                return match run(root, !options.is_empty()) {
                     Ok(code) => code,
                     Err(error) => {
                         eprintln!("trureturing-compiled-judge-runtime: {error}");

@@ -62,13 +62,15 @@ jobs:
           asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
           producer="$RUNNER_TEMP/published-producer.tar.gz"
           curl -fsSL "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiled-judge-runtime-v0.1.0-alpha.10.pr.168/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz" -o "$producer"
-          inputs=(--project-tools-git project-tools-source --published-producer "$producer" --platform "$PLATFORM")
+          aggregate="$RUNNER_TEMP/aggregate-tools.tar.gz"
+          curl -fsSL "https://github.com/the-omega-institute/trureturing-tools/releases/download/v0.1.1-pr.155.349.g2135d2cca4cc/trureturing-tools.tar.gz" -o "$aggregate"
+          inputs=(--project-tools-git project-tools-source --published-producer "$producer" --platform "$PLATFORM" --aggregate-tools "$aggregate")
           python3 -I -B "$project/package.py" "${inputs[@]}" pinned-tools-source "$binary" "$asset"
           python3 -I -B "$project/package.py" "${inputs[@]}" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz"
           cmp "$asset" "$RUNNER_TEMP/repeat.tar.gz"
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
-          tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          tar -xpzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           git -C pinned-tools-source ls-tree -r --name-only HEAD -- tools/lean-inspector tools/lean-inspector-interface \
             | awk '/[.]lean$/ && !/\/[.]lake\//' | LC_ALL=C sort > "$RUNNER_TEMP/planning-files.txt"
           cmp "$RUNNER_TEMP/planning-files.txt" "$COMPILED_JUDGE_TEST_PAYLOAD/inspector-planning-files.txt"
@@ -108,6 +110,10 @@ jobs:
             done
           done
           export COMPILED_JUDGE_TEST_SOURCE="$GITHUB_WORKSPACE/pinned-tools-source"
+          # The packager has verified this archive against the release digest.
+          export COMPILED_JUDGE_TEST_AGGREGATE="$RUNNER_TEMP/compiled-judge-aggregate"
+          mkdir "$COMPILED_JUDGE_TEST_AGGREGATE"
+          tar -xpzf "$aggregate" -C "$COMPILED_JUDGE_TEST_AGGREGATE"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         if: matrix.platform != 'linux-aarch64'

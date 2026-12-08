@@ -24,8 +24,21 @@ fn packager() -> &'static str {
     include_str!("../package.py")
 }
 
+fn recovery_fixture() -> &'static str {
+    include_str!("recovery-fixture.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--recovery-fixture")) {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new("python3")
+            .args(["-I", "-B", "-c", recovery_fixture()])
+            .args(args)
+            .exec();
+        panic!("failed to launch the compiler recovery fixture: {error}");
+    }
     controls::run();
 }
 

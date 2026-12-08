@@ -148,8 +148,10 @@ jobs:
           python3 -I -B tools/compiled-judge-runtime/tests/compiler-layer-fixture.py \
             "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
             --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz"
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/trureturing-harness-lean"$'\x1f'"--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$RUNNER_TEMP=/build"
           export RECOVERY_FIXTURE_PLANNER="$GITHUB_WORKSPACE/tools/compiled-judge-runtime/recovery-plan.py"
-          python3 -I -B tools/compiled-judge-runtime/tests/recovery-fixture.py \
+          cargo +1.95.0 test --manifest-path tools/compiled-judge-runtime/Cargo.toml \
+            --release --locked --test activation -- --recovery-fixture \
             "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
             --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz" --managed \
             --report "$RUNNER_TEMP/compiler-layer-recovery.json"
@@ -161,7 +163,6 @@ jobs:
           jq -n --arg version "$serial_tools_tag" \
             --arg sha256 56754f49fb8c2fcb202b91fa117fa3444d62dcdc3ebca00458f442b512c4930d \
             '{version:$version,sha256:$sha256}' > "$serial_fixture/tools-release.json"
-          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/trureturing-harness-lean"$'\x1f'"--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$RUNNER_TEMP=/build"
           COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime" \
             COMPILED_JUDGE_SERIAL_REG_CONFIG="$source_root/.config/mise/conf.d" \
             COMPILED_JUDGE_SERIAL_TOOLS_PIN="$serial_fixture/tools-release.json" \

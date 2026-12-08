@@ -17,12 +17,16 @@ fn compatible_executable_mode(expected: u32, actual: u32, owner_exec_compatible:
         || (owner_exec_compatible && expected & 0o100 != 0 && actual & 0o100 != 0)
 }
 
+fn recovery_plan() -> &'static str {
+    include_str!("../recovery-plan.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::compatible_executable_mode;
+    use super::{compatible_executable_mode, recovery_plan};
     use crate::policy::{
         accepts_installed_archive, entry, host_route, needs_report_inputs, permits_workspace,
         scoped_mathlib, select, verifies_layer, Action, Entry, HostRoute, Observed,
@@ -42,7 +46,6 @@ mod native {
     use std::process::{Command, ExitStatus, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    const RECOVERY_PLAN: &str = include_str!("../recovery-plan.py");
     const RECOVERY_SOURCES: &str = include_str!("../recovery-sources.txt");
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
@@ -849,7 +852,7 @@ mod native {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .args(["-I", "-B", "-c", RECOVERY_PLAN])
+            .args(["-I", "-B", "-c", recovery_plan()])
             .arg(package)
             .args([mode, &args.stage])
             .args(&args.targets);

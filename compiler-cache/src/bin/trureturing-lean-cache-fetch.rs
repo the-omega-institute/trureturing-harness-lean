@@ -281,7 +281,7 @@ fn run() -> io::Result<ExitCode> {
         );
         let candidate = route_policy::candidate_seed(
             req.mode == "candidate",
-            req.tag.starts_with("lean-cache-verify-v1-"),
+            req.tag.starts_with("lean-cache-verify-v1-") || req.tag.starts_with("lean-cache-v2-"),
             !req.source_commit.is_empty(),
             !indexed && !req.approved && req.targets.is_empty() && req.source_ref.is_empty(),
         );

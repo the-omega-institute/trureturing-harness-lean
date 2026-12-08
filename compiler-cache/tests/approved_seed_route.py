@@ -59,7 +59,8 @@ def main():
                                         STRATALINT_CACHE_PR_SOURCE_VALIDATED="true")
             for invalid in (manual | {"STRATALINT_CACHE_CHECKED_OUT_SHA": source},
                             preparation | {"STRATALINT_CACHE_PR_SOURCE_VALIDATED": "false"}):
-                receipt(candidate, 1, "miss", "validated long producer source", **invalid, **files)
+                for tag in ("lean-cache-verify-v1-fixture", "lean-cache-v2-fixture"):
+                    receipt([*candidate, "--tag", tag], 1, "miss", "validated long producer source", **invalid, **files)
                 assert all(not Path(path).exists() for path in files.values())
             receipt([*candidate[:-1], "0" * 40], 1, "miss", "immutable producer commit")
 
@@ -75,7 +76,7 @@ def main():
         for arguments in ([*candidate, "--indexed"], [*candidate, "--target", "D5.A"],
                           [*candidate, "--source-ref", "refs/heads/dev"],
                           [*candidate, "--tag", "lean-cache-verify-v2-fixture"],
-                          [*candidate, "--tag", "lean-cache-v2-fixture"],
+                          [*candidate, "--tag", "lean-cache-v3-fixture"],
                           ["--compatibility-reader", *candidate]):
             assert invoke(arguments).returncode == 24, arguments
         assert invoke(candidate, LEAN_CACHE_INDEXED="1").returncode == 24

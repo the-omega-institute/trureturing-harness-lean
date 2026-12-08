@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use crate::policy::{select, Action, Observed};
+use crate::policy::{host_lock_allowed, select, Action, Observed};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -16,6 +16,17 @@ fn activation_expectations() {
     assert(deleted is Refuse);
     let modified = select(true, Observed::Occupied, true);
     assert(modified is Refuse);
+}
+
+fn host_lock_expectations() {
+    let historical_without_lock = host_lock_allowed(false, false, false);
+    let historical_with_lock = host_lock_allowed(false, true, true);
+    let standalone_with_lock = host_lock_allowed(true, true, true);
+    let standalone_with_link = host_lock_allowed(true, true, false);
+    assert(historical_without_lock);
+    assert(!historical_with_lock);
+    assert(standalone_with_lock);
+    assert(!standalone_with_link);
 }
 }
 
@@ -51,6 +62,10 @@ mod controls {
     const FILES: &str = include_str!("../runtime-files.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const REPORT_ENTRIES: [&str; 2] = [
+        "tools/lean-inspector/build_inputs.py",
+        "tools/scripts/report/lean-report-input.sh",
+    ];
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
         "tools/lean-inspector-reg",
@@ -116,6 +131,16 @@ mod controls {
                     fs::write(&path, name).unwrap();
                 }
             }
+            for name in REPORT_ENTRIES {
+                let relative = Path::new("aggregate-tools").join(name);
+                let path = package.join(&relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if let Some(measured) = &measured {
+                    fs::copy(measured.join(relative), path).unwrap();
+                } else {
+                    fs::write(path, "aggregate report").unwrap();
+                }
+            }
             let archive_binary = measured
                 .as_ref()
                 .map(|dir| dir.join(RUNTIME))
@@ -176,6 +201,12 @@ mod controls {
             self.runtime().output().unwrap()
         }
 
+        fn standalone(&self) -> Command {
+            let mut command = self.runtime();
+            command.arg("--standalone");
+            command
+        }
+
         fn assert_run(output: Output, code: i32, diagnostic: &str) {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -210,8 +241,15 @@ mod controls {
         };
         env_assert("MISE_OVERRIDE_CONFIG_FILENAMES", pin);
         match &args[2..] {
-            [install, _] if install == "install" => {}
+            [install, _] if install == "install" => {
+                if env::var_os("INSTALL_FAIL").is_some() {
+                    process::exit(53);
+                }
+            }
             [which, name, flag, _] if which == "which" && flag == "--tool" => {
+                if env::var_os("WHICH_FAIL").is_some() {
+                    process::exit(54);
+                }
                 if let Some(executable) = executable {
                     assert_eq!(name, executable);
                 } else {
@@ -433,6 +471,126 @@ with tarfile.open(first) as archive:
         assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
     }
 
+    fn standalone_with_and_without_lock() {
+        let f = Fixture::new();
+        let pin = f.host.join("Meta/tools-release.json");
+        symlink("missing", &pin).unwrap();
+        Fixture::assert_run(
+            f.standalone().output().unwrap(),
+            1,
+            "expected a regular file",
+        );
+        fs::remove_file(&pin).unwrap();
+        fs::write(&pin, "aggregate lock").unwrap();
+        Fixture::assert_run(f.invoke(), 1, "use the aggregate host route");
+        Fixture::assert_run(f.standalone().output().unwrap(), 0, "");
+        assert_eq!(fs::read(&pin).unwrap(), b"aggregate lock");
+        for name in REPORT_ENTRIES {
+            assert_eq!(
+                fs::read(f.host.join(name)).unwrap(),
+                fs::read(f.package.join(name)).unwrap()
+            );
+        }
+        fs::remove_file(&pin).unwrap();
+        Fixture::assert_run(f.standalone().output().unwrap(), 0, "");
+        Fixture::assert_run(f.invoke(), 0, "");
+    }
+
+    fn standalone_installed_archive() {
+        let f = Fixture::new();
+        let pin = f.host.join("Meta/tools-release.json");
+        fs::write(&pin, "aggregate lock").unwrap();
+        let real_archive = env::var_os("COMPILED_JUDGE_TEST_AGGREGATE").map(PathBuf::from);
+        let archive = real_archive.as_ref().unwrap_or(&f.package);
+        for name in FILES.lines().filter(|name| name.starts_with("tools/")) {
+            let destination = f.host.join(name);
+            fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            fs::copy(archive.join(name), &destination).unwrap();
+        }
+        let stamp = f.host.join("tools/.release-sha256");
+        fs::write(&stamp, "installed aggregate").unwrap();
+        let archive_entries = REPORT_ENTRIES.map(|name| {
+            let path = f.host.join(name);
+            if real_archive.is_none() {
+                fs::write(&path, b"aggregate report").unwrap();
+            }
+            let bytes = fs::read(&path).unwrap();
+            assert_ne!(bytes, fs::read(f.package.join(name)).unwrap());
+            let inode = fs::metadata(&path).unwrap().ino();
+            (path, bytes, inode)
+        });
+        let source = f.host.join(PROBE);
+        let inode = fs::metadata(&source).unwrap().ino();
+        Fixture::assert_run(f.standalone().output().unwrap(), 0, "");
+        assert_eq!(fs::metadata(&source).unwrap().ino(), inode);
+
+        let (path, bytes, _) = &archive_entries[0];
+        fs::write(path, "modified alternate").unwrap();
+        Fixture::assert_run(
+            f.standalone().output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        assert_eq!(fs::read(path).unwrap(), b"modified alternate");
+        fs::write(path, bytes).unwrap();
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+        Fixture::assert_run(
+            f.standalone().output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+
+        fs::remove_file(&source).unwrap();
+        Fixture::assert_run(
+            f.standalone().output().unwrap(),
+            1,
+            "restore the installed tools release path",
+        );
+        assert!(!source.exists());
+        fs::write(&source, "local change").unwrap();
+        Fixture::assert_run(
+            f.standalone().output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"local change");
+        fs::copy(archive.join(PROBE), &source).unwrap();
+        Fixture::assert_run(f.standalone().output().unwrap(), 0, "");
+
+        fs::remove_file(&pin).unwrap();
+        Fixture::assert_run(f.standalone().output().unwrap(), 0, "");
+        Fixture::assert_run(f.invoke(), 1, "runtime file collision");
+        for (path, bytes, inode) in archive_entries {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        }
+    }
+
+    fn standalone_dependency_exits() {
+        let f = Fixture::new();
+        fs::write(f.host.join("Meta/tools-release.json"), "aggregate lock").unwrap();
+        for (flag, status) in [
+            ("INSTALL_FAIL", 53),
+            ("WHICH_FAIL", 54),
+            ("PREPARE_FAIL", 56),
+        ] {
+            Fixture::assert_run(
+                f.standalone().env(flag, "1").output().unwrap(),
+                1,
+                &format!("exit status: {status}"),
+            );
+            assert!(!f.host.join("tools").exists());
+        }
+        Fixture::assert_run(
+            f.standalone().env("DRIVER_STATUS", "41").output().unwrap(),
+            41,
+            "driver diagnostic",
+        );
+        Fixture::assert_run(f.standalone().output().unwrap(), 0, "");
+    }
+
     fn refusals_and_recovery() {
         let f = Fixture::new();
         let pin = f.host.join("Meta/tools-release.json");
@@ -506,8 +664,9 @@ with tarfile.open(first) as archive:
         );
         Fixture::assert_run(f.runtime().env("TERMINATE", "1").output().unwrap(), 143, "");
 
+        fs::write(f.host.join("Meta/tools-release.json"), "aggregate lock").unwrap();
         let mut runtime = f
-            .runtime()
+            .standalone()
             .env("HOLD", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -526,7 +685,7 @@ with tarfile.open(first) as archive:
             Err(fs::TryLockError::WouldBlock)
         ));
         // A second warm activation and both of its mock commands can take a reader lock.
-        Fixture::assert_run(f.invoke(), 0, "");
+        Fixture::assert_run(f.standalone().output().unwrap(), 0, "");
         let mut release = runtime.stdin.take().unwrap();
         runtime.kill().unwrap();
         assert!(!runtime.wait().unwrap().success());
@@ -539,12 +698,12 @@ with tarfile.open(first) as archive:
         assert_eq!(output.read_line(&mut String::new()).unwrap(), 0);
         writer.lock().unwrap();
         writer.unlock().unwrap();
-        Fixture::assert_run(f.invoke(), 0, "");
+        Fixture::assert_run(f.standalone().output().unwrap(), 0, "");
 
         fs::remove_file(f.bin.join(DRIVER)).unwrap();
-        Fixture::assert_run(f.invoke(), 127, DRIVER);
+        Fixture::assert_run(f.standalone().output().unwrap(), 127, DRIVER);
         fs::write(f.bin.join(DRIVER), "unexecutable").unwrap();
-        Fixture::assert_run(f.invoke(), 126, DRIVER);
+        Fixture::assert_run(f.standalone().output().unwrap(), 126, DRIVER);
     }
 
     fn check_published_documents() {
@@ -581,6 +740,9 @@ with tarfile.open(first) as archive:
         for test in [
             packed_layout,
             cold_warm_clean,
+            standalone_with_and_without_lock,
+            standalone_installed_archive,
+            standalone_dependency_exits,
             refusals_and_recovery,
             exits_and_shared_snapshot,
         ] {

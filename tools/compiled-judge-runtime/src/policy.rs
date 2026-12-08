@@ -13,6 +13,13 @@ pub enum Action {
     Refuse,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == (!present || (standalone && regular)),
+))]
+pub fn host_lock_allowed(standalone: bool, present: bool, regular: bool) -> bool {
+    !present || (standalone && regular)
+}
+
 /// An indexed path can be used as-is. Missing indexed paths are left to Git.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Action::Add) <==> (wanted && observed == Observed::Absent && !indexed),

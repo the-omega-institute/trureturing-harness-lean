@@ -4,7 +4,6 @@ mod policy;
 #[cfg(not(verus_keep_ghost))]
 mod recovery;
 mod runtime;
-#[cfg(not(verus_keep_ghost))]
 mod serial;
 
 #[cfg(verus_keep_ghost)]

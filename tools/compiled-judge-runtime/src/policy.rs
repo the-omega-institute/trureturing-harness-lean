@@ -188,31 +188,3 @@ pub fn recovery_ready(
 ) -> bool {
     stream_complete && matches_manifest && compiler_complete
 }
-
-/// A failed Lake preview can still report work to do.
-pub enum SerialPreview {
-    Done,
-    QueryFailed,
-    Retry,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == SerialPreview::Retry) <==> has_targets,
-    (result == SerialPreview::QueryFailed) <==> (!has_targets && !success),
-    (result == SerialPreview::Done) <==> (!has_targets && success),
-))]
-pub fn serial_preview(success: bool, has_targets: bool) -> SerialPreview {
-    if has_targets {
-        SerialPreview::Retry
-    } else if success {
-        SerialPreview::Done
-    } else {
-        SerialPreview::QueryFailed
-    }
-}
-
-/// The next preview is permitted only after progress and within the original limit.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (pass <= 200 && made_progress)))]
-pub fn serial_continue(pass: u32, made_progress: bool) -> bool {
-    pass <= 200 && made_progress
-}

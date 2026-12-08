@@ -24,6 +24,12 @@ fn packager() -> &'static str {
     include_str!("../package.py")
 }
 
+// The installed archive runs this exact historical comparison suite.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn archive_replay() -> &'static str {
+    include_str!("build_work.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -982,6 +988,13 @@ with tarfile.open(first) as archive:
             cache_ensure_entries,
         ] {
             test();
+        }
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            assert!(Command::new("python3")
+                .args(["-I", "-B", "-c", super::archive_replay(), "-v"])
+                .status()
+                .unwrap()
+                .success());
         }
         io::stdout()
             .write_all(b"compiled judge runtime activation controls passed\n")

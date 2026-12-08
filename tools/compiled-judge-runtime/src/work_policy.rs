@@ -22,18 +22,6 @@ pub fn caption(count: u64, unknown: bool, project: bool, dependency: bool) -> Op
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    (r == Some(count)) <==> (success && completed && (count > 0 || !unknown)),
-    (r == None::<u64>) <==> (!success || !completed || (count == 0 && unknown)),
-))]
-pub fn phase(success: bool, completed: bool, count: u64, unknown: bool) -> Option<u64> {
-    if success && completed && (count > 0 || !unknown) {
-        Some(count)
-    } else {
-        None
-    }
-}
-
 pub enum Activity {
     Reject,
     Unchanged,

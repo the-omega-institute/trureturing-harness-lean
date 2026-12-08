@@ -26,6 +26,11 @@ const TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
 fn package_scripts(destination: &std::path::Path) -> std::io::Result<()> {
     let scripts: &[(&str, &[u8])] = &[
         ("fetch.py", include_bytes!("../../fetch.py")),
+        ("approved_seed.py", include_bytes!("../../approved_seed.py")),
+        (
+            "approved_seed_inputs.py",
+            include_bytes!("../../approved_seed_inputs.py"),
+        ),
         ("exact.py", include_bytes!("../../exact.py")),
         ("restore.py", include_bytes!("../../restore.py")),
         ("report.py", include_bytes!("../../report.py")),
@@ -118,6 +123,7 @@ struct Request {
     source_ref: OsString,
     source_commit: OsString,
     indexed: bool,
+    approved: bool,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -137,6 +143,15 @@ impl Request {
                 "--target" => request.targets.push(args.next()?.clone()),
                 "--source-ref" => request.source_ref = args.next()?.clone(),
                 "--source-commit" => request.source_commit = args.next()?.clone(),
+                "--approved-tag" | "--approved-producer" => {
+                    args.next()?;
+                    request.approved = true;
+                }
+                "--local-assets" => {
+                    args.next()?;
+                    // Local assets are valid only with an approved publication.
+                    request.approved = true;
+                }
                 "--indexed" => request.indexed = true,
                 "--refresh-stale" => (),
                 _ => return None,
@@ -256,6 +271,21 @@ fn run() -> io::Result<ExitCode> {
         return compatibility(component, &args, true);
     }
     let request = Request::parse(&args);
+    if let Some(req) = request.as_ref().filter(|req| req.approved) {
+        let indexed = req.indexed
+            || std::env::var_os("LEAN_CACHE_INDEXED")
+                .as_deref()
+                .is_none_or(|value| value == OsStr::new("1"));
+        if route_policy::approved_seed(req.approved, req.mode == "production", indexed) {
+            return Err(Command::new("python3")
+                .args(["-I", "-B"])
+                .arg(component.join("approved_seed.py"))
+                .arg(&req.root)
+                .args(&args)
+                .exec());
+        }
+        return compatibility(component, &args, false);
+    }
     match route(request.as_ref())? {
         Route::Compatibility => return compatibility(component, &args, false),
         Route::SkipCi => {

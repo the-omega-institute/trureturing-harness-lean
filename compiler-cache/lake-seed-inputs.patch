@@ -91,3 +91,34 @@
 +        raise FileNotFoundError('the installed cache launcher requires an explicit utility reader')
      command = ['dotnet', dll, 'lean-utility-input']
      args = [] if requested is None else ['--targets', ' '.join(sorted(requested))]
+--- a/tools/scripts/worktree/lean_cache_release.py
++++ b/tools/scripts/worktree/lean_cache_release.py
+@@ -252,7 +252,10 @@
+ def release_key(root):
+     selection = report_selection.Selection(root)
+     selection.validate('lean-report')
+-    registered = selection.data.get('report_execution')
++    return registered_release_key(root, selection.data.get('report_execution'))
++
++
++def registered_release_key(root, registered):
+     if registered is None:
+         raise ValueError("Release key requires registered execution")
+     environment = {name: os.environ.get(name, '') for name in registered['environment']}
+@@ -870,5 +873,5 @@
+ def snapshot_manifest(partition, tag, stage, deadline, expected=None, verification=False, metadata=None, *,
+-                      cache_key, expect_draft=False):
++                      cache_key, expect_draft=False, matches_expected=None):
+     """Validate the small manifest and inventory before confirming or restoring a snapshot."""
+     if metadata is None:
+         metadata = json.loads(gh(deadline, "api", f"repos/{REPO}/releases/tags/{tag}"))
+@@ -907,7 +910,8 @@
+         if publication_id.split("-")[1] != commit[:12]:
+             raise ValueError("snapshot partition or source attribution mismatch")
+         datetime.datetime.strptime(publication_id.split("-")[2], "%Y%m%dT%H%M%S%fZ")
+-    if expected is not None and any(manifest.get(key) != value for key, value in expected.items()):
++    if expected is not None and not (matches_expected(manifest, expected) if matches_expected else
++                                     all(manifest.get(key) == value for key, value in expected.items())):
+         raise ValueError("snapshot does not match this exact publication")
+     if physical:
+         import lean_release_volume_remote as remote

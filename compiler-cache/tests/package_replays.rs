@@ -35,6 +35,20 @@ fn lake_seed_driver() -> &'static [u8] {
     include_bytes!("lake_seed.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn approved_seed_drivers() -> [(&'static str, &'static [u8]); 2] {
+    [
+        (
+            "approved_seed_route.py",
+            include_bytes!("approved_seed_route.py"),
+        ),
+        (
+            "tests/approved_seed_inputs.py",
+            include_bytes!("approved_seed_inputs.py"),
+        ),
+    ]
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod installed {
     use super::*;
@@ -87,6 +101,19 @@ mod installed {
         package()
             .join("bin/trureturing-compiler-publication")
             .into()
+    }
+
+    #[test]
+    #[ignore = "requires the assembled compiler package"]
+    fn approved_seed() {
+        let drivers = Drivers::stage("approved-seed", &approved_seed_drivers());
+        fs::copy(
+            package().join("bin/approved_seed_inputs.py"),
+            drivers.0.join("approved_seed_inputs.py"),
+        )
+        .unwrap();
+        drivers.run("tests/approved_seed_inputs.py", &[]);
+        drivers.run("approved_seed_route.py", &[package().into()]);
     }
 
     #[test]

@@ -67,6 +67,33 @@ Explicit report regeneration uses the two original tools #174 drivers from `50eb
 
 Use `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST ensure-cache` for the public cache ensure command. The runtime activates the original launcher and maintenance observer, selects the managed cache reader and forwards the native receipt. A caller may supply a donor or a reader and set `LEAN_CACHE_RESTORE_DEPENDENCIES=1` for a linked checkout. The compile layer uses `fetch-mathlib` to run the original guarded `lake exe cache get` when the receipt identifies missing dependency oleans.
 
+## Serial Lean build
+
+```sh
+FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root /absolute/worktree serial-build [SECONDS]
+```
+
+The runtime prepares the compiler cache, then builds the committed D5 sources
+whose oleans are missing, one at a time in C locale order. It previews with
+`lake build --no-build` and retries the reported stale targets in output
+order. Set an integer number of seconds per build attempt, with a default of
+1200 and zero for no timeout. The host supplies GNU `timeout` (`gtimeout` on
+macOS). A timed-out attempt receives TERM and has one second to exit before
+GNU timeout sends KILL to its process group.
+
+The command uses the packaged cache launcher and reader with the live worktree
+and the pinned Reg workspace. It accepts the aggregate pin with or without
+an installed archive, and also runs after the pin has been retired. Existing
+runtime files must match the packaged or supported historical bytes. A
+conflicting file or busy installation guard produces an error, and a ready
+workspace can run under another shared installation lock.
+
+The terminal `SERIAL_LEAN` line reports the physical worktree, status and
+counts. Exit 0 means complete, 1 means partial, and 2 means an admission,
+preparation or preview error.
+
+## Mathlib cache roots
+
 For explicit Mathlib module roots, run
 `trureturing-compiled-judge-runtime --host-root HOST fetch-mathlib-roots ROOT ...`.
 At least one `Mathlib` or dotted `Mathlib.*` module name is required. The runtime passes each root unchanged to guarded `lake exe cache get`. Options, file paths and glob expressions are outside this named-root command. The compile-layer `fetch-mathlib` entry accepts no suffix arguments.

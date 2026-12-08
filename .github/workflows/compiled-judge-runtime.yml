@@ -77,6 +77,12 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          if [[ "$PLATFORM" == macos-aarch64 ]]; then
+            command -v gtimeout >/dev/null || brew install coreutils
+            export COMPILED_JUDGE_SERIAL_TEST_TIMEOUT="$(command -v gtimeout)"
+          else
+            export COMPILED_JUDGE_SERIAL_TEST_TIMEOUT="$(command -v timeout)"
+          fi
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
@@ -123,6 +129,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
         run: |
           set -euo pipefail
           source_root="$GITHUB_WORKSPACE/compiler-layer-host"
@@ -146,6 +153,21 @@ jobs:
             "$source_root" "$RUNNER_TEMP/compiled-judge-runtime/trureturing-compiled-judge-runtime" \
             --aggregate "$RUNNER_TEMP/trureturing-tools.tar.gz" --managed \
             --report "$RUNNER_TEMP/compiler-layer-recovery.json"
+          serial_fixture="$RUNNER_TEMP/serial-lean-fixture"
+          mkdir "$serial_fixture"
+          serial_tools_tag=v0.1.1-pr.155.349.g2135d2cca4cc
+          gh release download "$serial_tools_tag" --repo the-omega-institute/trureturing-tools \
+            --pattern trureturing-tools.tar.gz --dir "$serial_fixture"
+          jq -n --arg version "$serial_tools_tag" \
+            --arg sha256 56754f49fb8c2fcb202b91fa117fa3444d62dcdc3ebca00458f442b512c4930d \
+            '{version:$version,sha256:$sha256}' > "$serial_fixture/tools-release.json"
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/trureturing-harness-lean"$'\x1f'"--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$RUNNER_TEMP=/build"
+          COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime" \
+            COMPILED_JUDGE_SERIAL_REG_CONFIG="$source_root/.config/mise/conf.d" \
+            COMPILED_JUDGE_SERIAL_TOOLS_PIN="$serial_fixture/tools-release.json" \
+            COMPILED_JUDGE_SERIAL_AGGREGATE="$serial_fixture/trureturing-tools.tar.gz" \
+            cargo +1.95.0 test --manifest-path tools/compiled-judge-runtime/Cargo.toml \
+              --release --locked --test serial-real -- --ignored --nocapture
       - name: Record archive and workflow identities
         shell: bash
         env:

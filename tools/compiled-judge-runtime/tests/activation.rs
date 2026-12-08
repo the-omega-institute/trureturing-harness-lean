@@ -35,6 +35,7 @@ mod controls {
     use std::fs::{self, File};
     use std::io::{self, BufRead, BufReader, Write};
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
     use std::{env, process};
@@ -48,11 +49,13 @@ mod controls {
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const ENSURE: &str = "tools/scripts/worktree/lean-cache-ensure.sh";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
+    const SERIAL: &str = "SERIAL_CASE";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
         "tools/lean-inspector-reg",
@@ -336,6 +339,144 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         }
     }
 
+    fn mock_serial_dotnet(args: &[String]) {
+        let host = host();
+        let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+        let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+        let dll = package.join("managed/StrataLint.Lean.dll");
+        assert_eq!(Path::new(&args[0]), dll);
+        assert_eq!(env::current_dir().unwrap(), host);
+        env_assert("FULL_BUILD", "1");
+        env_assert(CONFIG, host.join("custom mise/config"));
+        env_assert("STRATALINT_LEAN_PRODUCER_DLL", dll);
+
+        let guard = File::options()
+            .append(true)
+            .open(host.join(CACHE).join("install.lock"))
+            .unwrap();
+        assert!(matches!(
+            guard.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        guard.try_lock_shared().unwrap();
+
+        let trace_path = host.join("serial.trace");
+        let trace = fs::read_to_string(&trace_path).unwrap_or_default();
+        let mut record = File::options()
+            .create(true)
+            .append(true)
+            .open(trace_path)
+            .unwrap();
+        let mode = env::var(SERIAL).unwrap();
+        if args[1] == "ensure-cache" {
+            assert_eq!(&args[2..], ["--donor-repository", "/example donor"]);
+            env_assert("LEAN_CACHE_RESTORE_DEPENDENCIES", "0");
+            writeln!(record, "ensure").unwrap();
+            if mode == "ensure-failed" {
+                eprintln!("ensure diagnostic");
+                process::exit(63);
+            }
+            if mode == "ensure-creates-olean" {
+                fs::write(host.join(".lake/build/lib/lean/D5/A.olean"), "restored").unwrap();
+            }
+            println!("ensure output");
+            return;
+        }
+
+        let adapter = host.join(GIT_ADAPTER);
+        let path = env::var_os("PATH").unwrap();
+        assert_eq!(
+            env::split_paths(&path).next(),
+            adapter.parent().map(Path::to_owned)
+        );
+        env_assert("STRATALINT_LEAN_READER_GIT", bin.join("git"));
+        env_assert("GIT_CONFIG_COUNT", "2");
+        env_assert("GIT_CONFIG_KEY_0", "core.ignoreCase");
+        env_assert("GIT_CONFIG_VALUE_0", "true");
+        env_assert("GIT_CONFIG_KEY_1", "diff.autoRefreshIndex");
+        env_assert("GIT_CONFIG_VALUE_1", "false");
+        assert_eq!(args.len(), 8, "{args:?}");
+        assert_eq!(
+            &args[1..7],
+            [
+                "with-cache-reader",
+                "--donor-repository",
+                "/example donor",
+                "--",
+                "lake",
+                "build"
+            ],
+        );
+        let target = args[7].as_str();
+        writeln!(record, "{target}").unwrap();
+        if target != "--no-build" {
+            println!("suppressed build output");
+            eprintln!("suppressed build diagnostic");
+            match (mode.as_str(), target) {
+                ("partial", "D5/A.lean") | ("no-progress", "stuck") => process::exit(3),
+                ("real-timeout", "D5/A.lean") => {
+                    unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+                    let mut worker = Command::new(env::current_exe().unwrap())
+                        .arg0("serial-timeout-worker")
+                        .spawn()
+                        .unwrap();
+                    worker.wait().unwrap();
+                }
+                _ => {}
+            }
+            return;
+        }
+        let previews = trace.lines().filter(|line| *line == "--no-build").count();
+        match (mode.as_str(), previews) {
+            ("stale", 0) => {
+                eprintln!("- first target:facet");
+                println!("- @mathlib/second");
+                eprintln!("- first target:facet");
+                process::exit(1);
+            }
+            ("stale", 1) => println!("- third"),
+            ("query-failed", _) => {
+                eprintln!("query diagnostic\n");
+                process::exit(11);
+            }
+            ("no-progress", _) => println!("- stuck"),
+            ("pass-bound", _) => println!("- again"),
+            _ => {}
+        }
+    }
+
+    fn mock_timeout_worker() {
+        let host = host();
+        let guard = File::options()
+            .append(true)
+            .open(host.join("serial.timeout-lock"))
+            .unwrap();
+        guard.lock_shared().unwrap();
+        fs::write(host.join("serial.timeout-ready"), "ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(12));
+        fs::write(host.join("serial.timeout-survived"), "unexpected").unwrap();
+    }
+
+    fn mock_serial_timeout(args: &[String]) {
+        let budget = env::var("SERIAL_EXPECT_BUDGET").unwrap();
+        assert_eq!(args[..2], ["--kill-after=1s", budget.as_str()]);
+        let program = &args[2];
+        assert_eq!(Path::new(program), host().join(PROBE));
+        if env::var(SERIAL).unwrap() == "mock-timeout" {
+            let mut record = File::options()
+                .append(true)
+                .open(host().join("serial.trace"))
+                .unwrap();
+            assert_eq!(args.last().unwrap(), "D5/A.lean");
+            writeln!(record, "D5/A.lean").unwrap();
+            process::exit(124);
+        }
+        panic!(
+            "failed to launch reader: {}",
+            Command::new(program).args(&args[3..]).exec()
+        );
+    }
+
     fn mock(name: &str) {
         let args: Vec<_> = env::args().skip(1).collect();
         if name != "make" {
@@ -354,10 +495,20 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                             print!("{indexed}\0");
                         }
                     }
+                    [tree, recursive, names, head, path]
+                        if [tree, recursive, names, head, path]
+                            == ["ls-tree", "-r", "--name-only", "HEAD", "D5"] =>
+                    {
+                        assert!(env::var_os(SERIAL).is_some());
+                        println!("D5/Z.lean\nD5/A.lean\nD5/B.lean\nD5/nested/C.lean\nD5/README.md\nD50/Z.lean");
+                    }
                     _ => panic!("unexpected git arguments {args:?}"),
                 }
             }
             "mise" => mock_mise(&args),
+            "dotnet" => mock_serial_dotnet(&args),
+            "timeout" | "gtimeout" => mock_serial_timeout(&args),
+            "serial-timeout-worker" => mock_timeout_worker(),
             "trureturing-reg-workspace" => mock_workspace(&args),
             "trureturing-frozen-refresh" => {
                 assert!(args.is_empty());
@@ -1070,6 +1221,342 @@ exit 72
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
+    fn serial_fixture() -> Fixture {
+        let fixture = Fixture::new();
+        let test = env::current_exe().unwrap();
+        for name in ["dotnet", "timeout", "gtimeout"] {
+            symlink(&test, fixture.bin.join(name)).unwrap();
+        }
+
+        let product = fixture.host.join(".lake/build/lib/lean/D5");
+        fs::create_dir_all(product.join("nested")).unwrap();
+        fs::create_dir(product.join("Z.olean")).unwrap();
+        symlink("absent", product.join("nested/C.olean")).unwrap();
+        fs::write(product.join("B.olean"), "cached").unwrap();
+
+        // The registered harness can exercise argv with a synthetic payload.
+        // Native archive jobs run these same controls through the shipped helpers.
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_none() {
+            fs::write(
+                fixture.package.join(ENSURE),
+                "#!/bin/bash\nexec dotnet \"$STRATALINT_LEAN_PRODUCER_DLL\" ensure-cache --donor-repository \"$STRATALINT_LEAN_CACHE_DONOR_REPOSITORY\"\n",
+            )
+            .unwrap();
+            fs::write(
+                fixture.package.join(PROBE),
+                r#"#!/bin/bash
+set -eu
+export STRATALINT_LEAN_READER_GIT="$FAKE_BIN/git"
+export PATH="$FAKE_HOST/tools/scripts/worktree/lean-git:$PATH"
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=diff.autoRefreshIndex GIT_CONFIG_VALUE_1=false
+exec dotnet "$STRATALINT_LEAN_PRODUCER_DLL" with-cache-reader --donor-repository "$STRATALINT_LEAN_CACHE_DONOR_REPOSITORY" -- "$@"
+"#,
+            )
+            .unwrap();
+            for path in [ENSURE, PROBE, GIT_ADAPTER] {
+                fs::set_permissions(
+                    fixture.package.join(path),
+                    fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+        }
+        fixture
+    }
+
+    fn serial_command(fixture: &Fixture, case: &str, budget: Option<&str>) -> Command {
+        let path = env::join_paths(
+            std::iter::once(fixture.bin.clone())
+                .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut command = fixture.runtime();
+        command
+            .arg("serial-build")
+            .env("PATH", path)
+            .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+            .env("FULL_BUILD", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.ignoreCase")
+            .env("GIT_CONFIG_VALUE_0", "true")
+            .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "/example donor")
+            .env("LEAN_CACHE_RESTORE_DEPENDENCIES", "invalid inherited value")
+            .env(SERIAL, case)
+            .env(
+                "SERIAL_EXPECT_BUDGET",
+                budget.filter(|value| !value.is_empty()).unwrap_or("1200"),
+            );
+        command.args(budget);
+        command
+    }
+
+    fn serial_trace(fixture: &Fixture) -> Vec<String> {
+        let path = fixture.host.join("serial.trace");
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                fs::remove_file(path).unwrap();
+                content.lines().map(str::to_owned).collect()
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    fn assert_serial_output(
+        output: Output,
+        code: i32,
+        lines: &str,
+        summary: &str,
+        tree: &Path,
+        suffix: &str,
+        diagnostic: &str,
+    ) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(code), "{stdout}\n{stderr}");
+        assert!(
+            stderr.contains(diagnostic),
+            "missing {diagnostic:?} in {stderr}"
+        );
+        assert_eq!(
+            stdout,
+            format!(
+                "{lines}SERIAL_LEAN {summary} tree={}{suffix}\n",
+                tree.display()
+            )
+        );
+    }
+
+    const SERIAL_ERROR: &str = "status=error built=0 failed=0 missing=0";
+
+    fn assert_serial_error(output: Output, tree: &Path, reason: &str, diagnostic: &str) {
+        assert_serial_output(
+            output,
+            2,
+            "",
+            SERIAL_ERROR,
+            tree,
+            &format!(" reason={reason}"),
+            diagnostic,
+        );
+    }
+
+    fn serial_inputs_and_progress() {
+        let f = serial_fixture();
+        let output = Command::new(f.package.join(RUNTIME))
+            .current_dir(f.host.parent().unwrap())
+            .args(["--host-root", "absent", "serial-build", "invalid"])
+            .output()
+            .unwrap();
+        assert_serial_error(output, Path::new("absent"), "no-such-tree", "");
+        Fixture::assert_run(
+            serial_command(&f, "clean", Some("1"))
+                .arg("extra")
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
+        for (budget, reason) in [
+            (None, "full-build-requires-FULL_BUILD=1"),
+            (Some("2s"), "timeout-not-a-number"),
+            (Some("-1"), "timeout-not-a-number"),
+        ] {
+            let output = serial_command(&f, "clean", budget)
+                .env_remove("FULL_BUILD")
+                .output()
+                .unwrap();
+            assert!(output.stderr.is_empty());
+            assert_serial_error(output, &f.host, reason, "");
+        }
+        assert!(serial_trace(&f).is_empty());
+        assert!(!f.host.join(CACHE).exists());
+
+        let output = serial_command(&f, "ensure-failed", None).output().unwrap();
+        assert_serial_error(output, &f.host, "ensure-failed", "ensure diagnostic");
+        assert_eq!(serial_trace(&f), ["ensure"]);
+
+        let output = serial_command(&f, "ensure-creates-olean", None)
+            .output()
+            .unwrap();
+        assert_serial_output(
+            output,
+            0,
+            "ensure output\n",
+            "status=complete built=0 failed=0 missing=0 stale_built=0",
+            &f.host,
+            "",
+            "",
+        );
+        assert_eq!(serial_trace(&f), ["ensure", "--no-build"]);
+        let products = f.host.join(".lake/build/lib/lean/D5");
+        fs::remove_file(products.join("A.olean")).unwrap();
+        fs::remove_file(products.join("B.olean")).unwrap();
+        for (case, code, lines, summary, budget, trace) in [
+            (
+                "stale", 0, "ensure output\n",
+                "status=complete built=2 failed=0 missing=2 stale_built=4",
+                None,
+                vec!["ensure", "D5/A.lean", "D5/B.lean", "--no-build", "first target:facet", "@mathlib/second", "first target:facet", "--no-build", "third", "--no-build"],
+            ),
+            (
+                "partial", 1, "ensure output\nSERIAL_LEAN_FAILED module=D5/A.lean\n",
+                "status=partial built=1 failed=1 missing=2 stale_built=0",
+                Some("0002"),
+                vec!["ensure", "D5/A.lean", "D5/B.lean", "--no-build"],
+            ),
+            (
+                "query-failed", 2, "ensure output\n",
+                SERIAL_ERROR,
+                Some(""),
+                vec!["ensure", "D5/A.lean", "D5/B.lean", "--no-build"],
+            ),
+            (
+                "no-progress", 1,
+                "ensure output\nSERIAL_LEAN_FAILED target=stuck\nSERIAL_LEAN_FAILED stale-targets-made-no-progress pass=1\n",
+                "status=partial built=2 failed=2 missing=2 stale_built=0",
+                Some("0"),
+                vec!["ensure", "D5/A.lean", "D5/B.lean", "--no-build", "stuck"],
+            ),
+        ] {
+            let output = serial_command(&f, case, budget).output().unwrap();
+            let (suffix, stderr) = if case == "query-failed" {
+                (" reason=stale-query-failed", "query diagnostic\n")
+            } else {
+                ("", "")
+            };
+            assert_eq!(String::from_utf8_lossy(&output.stderr), stderr);
+            assert_serial_output(output, code, lines, summary, &f.host, suffix, stderr);
+            assert_eq!(serial_trace(&f), trace, "{case}");
+        }
+
+        for name in ["A", "B"] {
+            fs::write(products.join(format!("{name}.olean")), "cached").unwrap();
+        }
+        let output = serial_command(&f, "pass-bound", None).output().unwrap();
+        assert_serial_output(
+            output,
+            1,
+            "ensure output\nSERIAL_LEAN_FAILED stale-targets-did-not-converge passes=201\n",
+            "status=partial built=0 failed=1 missing=0 stale_built=200",
+            &f.host,
+            "",
+            "",
+        );
+        let mut expected = vec!["ensure"];
+        expected.extend(["--no-build", "again"].repeat(200));
+        assert_eq!(serial_trace(&f), expected);
+    }
+
+    fn serial_host_admission() {
+        let f = serial_fixture();
+        let lock_path = f.host.join(CACHE).join("install.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock = File::options()
+            .append(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        let lock_inode = lock.metadata().unwrap().ino();
+        let pin = f.host.join("Meta/tools-release.json");
+        let digest = "a".repeat(64);
+        let source = f.host.join("D5/untracked.lean");
+        let run = || serial_command(&f, "clean", None).output().unwrap();
+        let refuse = |diagnostic| {
+            assert_serial_error(run(), &f.host, "ensure-failed", diagnostic);
+            assert!(serial_trace(&f).is_empty());
+        };
+
+        fs::write(&pin, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+        lock.lock_shared().unwrap();
+        refuse("tools installation guard is busy or unavailable");
+        assert!(!f.host.join("tools").exists());
+        lock.unlock().unwrap();
+
+        let launcher = f.host.join(PROBE);
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        let replacement = "#!/bin/bash\necho should not execute\n";
+        fs::write(&launcher, replacement).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        refuse("runtime file collision");
+        assert_eq!(fs::read_to_string(&launcher).unwrap(), replacement);
+        fs::remove_file(&launcher).unwrap();
+
+        Fixture::assert_run(run(), 0, "");
+        assert_eq!(serial_trace(&f), ["ensure", "D5/A.lean", "--no-build"]);
+        let stamp = f.host.join("tools/.release-sha256");
+        fs::write(&stamp, "mismatched stamp").unwrap();
+        refuse("does not match Meta/tools-release.json");
+        fs::write(&stamp, format!("{digest}\n")).unwrap();
+
+        lock.lock().unwrap();
+        refuse("tools installation guard is busy or unavailable");
+        lock.unlock().unwrap();
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(run(), 0, "");
+        lock.unlock().unwrap();
+        assert_eq!(serial_trace(&f), ["ensure", "D5/A.lean", "--no-build"]);
+
+        let manifest = f.host.join(SPACES[0]).join("lake-manifest.json");
+        let original = fs::read(&manifest).unwrap();
+        fs::write(&manifest, "local Reg input change").unwrap();
+        refuse("runtime file collision");
+        assert_eq!(fs::read(&manifest).unwrap(), b"local Reg input change");
+        fs::write(&manifest, original).unwrap();
+
+        let executable = fs::metadata(&launcher).unwrap().permissions();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_serial_output(
+            run(),
+            2,
+            "ensure output\n",
+            SERIAL_ERROR,
+            &f.host,
+            " reason=no-cache-runner",
+            "",
+        );
+        assert_eq!(serial_trace(&f), ["ensure"]);
+        fs::set_permissions(launcher, executable).unwrap();
+        fs::remove_file(pin).unwrap();
+        Fixture::assert_run(run(), 0, "");
+        assert_eq!(serial_trace(&f), ["ensure", "D5/A.lean", "--no-build"]);
+        assert_eq!(fs::read(&source).unwrap(), b"live untracked input");
+        assert_eq!(fs::read_to_string(&stamp).unwrap(), format!("{digest}\n"));
+        assert_eq!(fs::metadata(lock_path).unwrap().ino(), lock_inode);
+    }
+
+    fn serial_target_timeout() {
+        let f = serial_fixture();
+        let (case, budget) =
+            if let Some(timeout) = env::var_os("COMPILED_JUDGE_SERIAL_TEST_TIMEOUT") {
+                for name in ["timeout", "gtimeout"] {
+                    let path = f.bin.join(name);
+                    fs::remove_file(&path).unwrap();
+                    symlink(&timeout, path).unwrap();
+                }
+                ("real-timeout", "2")
+            } else {
+                ("mock-timeout", "1")
+            };
+        let worker_lock = File::create(f.host.join("serial.timeout-lock")).unwrap();
+        let output = serial_command(&f, case, Some(budget)).output().unwrap();
+        if case == "real-timeout" {
+            assert!(f.host.join("serial.timeout-ready").exists());
+            worker_lock.lock().unwrap();
+        }
+        assert_serial_output(
+            output,
+            1,
+            "ensure output\nSERIAL_LEAN_FAILED module=D5/A.lean\n",
+            "status=partial built=0 failed=1 missing=1 stale_built=0",
+            &f.host,
+            "",
+            "",
+        );
+        assert!(!f.host.join("serial.timeout-survived").exists());
+        assert_eq!(serial_trace(&f), ["ensure", "D5/A.lean", "--no-build"]);
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -1088,11 +1575,13 @@ exit 72
             cache_ensure_entries,
             cache_root_entries,
             cache_roots_with_issuer,
+            serial_inputs_and_progress,
+            serial_host_admission,
+            serial_target_timeout,
         ] {
             test();
         }
-        io::stdout()
-            .write_all(b"compiled judge runtime activation controls passed\n")
-            .unwrap();
+        println!("compiled judge runtime serial build controls passed");
+        println!("compiled judge runtime activation controls passed");
     }
 }

@@ -10,11 +10,11 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
 /// Byte-identical owner executables can be extracted under different umasks.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
     (((expected & 0o111u32) == (actual & 0o111u32))
-        || (verify_layer && (expected & 0o100u32) != 0 && (actual & 0o100u32) != 0))
+        || (owner_exec_compatible && (expected & 0o100u32) != 0 && (actual & 0o100u32) != 0))
 ))]
-fn compatible_executable_mode(expected: u32, actual: u32, verify_layer: bool) -> bool {
+fn compatible_executable_mode(expected: u32, actual: u32, owner_exec_compatible: bool) -> bool {
     same_executable_mode(expected, actual)
-        || (verify_layer && expected & 0o100 != 0 && actual & 0o100 != 0)
+        || (owner_exec_compatible && expected & 0o100 != 0 && actual & 0o100 != 0)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -28,10 +28,12 @@ mod native {
         scoped_mathlib, select, verifies_layer, Action, Entry, HostRoute, Observed,
     };
     use crate::recovery;
+    use crate::serial;
+    use sha2::{Digest, Sha256};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
-    use std::io;
+    use std::io::{self, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
@@ -64,6 +66,7 @@ mod native {
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const CACHE_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const CACHE_ENSURE: &str = "tools/scripts/worktree/lean-cache-ensure.sh";
     const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const ISSUER: &str = "Meta/tools-release.json";
@@ -77,7 +80,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | serial-build [SECONDS] | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -247,7 +250,7 @@ mod native {
         } else {
             ""
         };
-        let archive_inputs = if matches!(entry, Entry::EnsureCache) {
+        let archive_inputs = if matches!(entry, Entry::EnsureCache | Entry::SerialBuild) {
             ARCHIVE_INPUTS
         } else {
             ""
@@ -333,7 +336,8 @@ mod native {
         root: &Path,
         path: &Path,
         expected: Option<&Path>,
-        verify_layer: bool,
+        owner_exec_compatible: bool,
+        serial_build: bool,
     ) -> Result<Observed> {
         if !directories(root, path.parent().unwrap(), false)? {
             return Ok(Observed::Absent);
@@ -344,15 +348,42 @@ mod native {
         };
         if let Some(expected) = expected.filter(|_| kind.is_file()) {
             let expected_mode = fs::metadata(expected)?.permissions().mode();
-            let actual_mode = fs::metadata(&destination)?.permissions().mode();
-            if compatible_executable_mode(expected_mode, actual_mode, verify_layer)
-                && fs::metadata(expected)?.len() == fs::metadata(&destination)?.len()
-                && fs::read(expected)? == fs::read(&destination)?
-            {
-                return Ok(Observed::Matching);
+            let actual = fs::metadata(&destination)?;
+            let actual_mode = actual.permissions().mode();
+            if compatible_executable_mode(expected_mode, actual_mode, owner_exec_compatible) {
+                if fs::metadata(expected)?.len() == actual.len()
+                    && fs::read(expected)? == fs::read(&destination)?
+                {
+                    return Ok(Observed::Matching);
+                }
+                if serial_build && serial_archive_input(path, &destination, actual.len())? {
+                    return Ok(Observed::Matching);
+                }
             }
         }
         Ok(Observed::Occupied)
+    }
+
+    // These three shipped support files differ between the #205 runtime and
+    // each of the original #155, #226 and #229 caller archives.
+    fn serial_archive_input(path: &Path, candidate: &Path, length: u64) -> io::Result<bool> {
+        let expected = match (path.to_str(), length) {
+            (Some("tools/lean-inspector/build_inputs.py"), 12396) => {
+                "2986240c9c3f5341473db968e64466e9602c3cf7844bb970a08e1479e21e6e4a"
+            }
+            (Some("tools/scripts/report/lean-report-input.sh"), 2563) => {
+                "ed209a44193eaf52c0a2ebad341a35e63c298924a15b3e922e4cdaddf08b1cfd"
+            }
+            (Some("tools/scripts/worktree/lean_module_remote.py"), 61029) => {
+                "68371d2c43ddcbd74a0a33716154ab85e18a1532eee07959565a51a23be23884"
+            }
+            _ => return Ok(false),
+        };
+        let mut bytes = Vec::new();
+        File::open(candidate)?
+            .take(length + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(format!("{:x}", Sha256::digest(bytes)) == expected)
     }
 
     fn activation_plan(
@@ -366,6 +397,7 @@ mod native {
             installed_archive(root)?;
         }
         let installed = matches!(route, HostRoute::InstalledArchive);
+        let serial_build = matches!(entry, Entry::SerialBuild);
         if !permits_workspace(entry, route) {
             return Err(
                 "the host tools archive became active during cache activation; retry".into(),
@@ -374,13 +406,23 @@ mod native {
         let tracked = tracked_paths(root)?;
         let mut additions = Vec::new();
         for path in paths {
+            // The original serial entry checks this launcher after cache ensure.
+            if installed && serial_build && path == Path::new(CACHE_LAUNCHER) {
+                continue;
+            }
             let candidate = stage.join(path);
             let expected = match kind(&candidate)? {
                 Some(kind) if kind.is_file() => Some(candidate.as_path()),
                 None if OVERRIDES.contains(&path.to_str().unwrap_or_default()) => None,
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
-            let observed = observation(root, path, expected, verifies_layer(entry))?;
+            let observed = observation(
+                root,
+                path,
+                expected,
+                verifies_layer(entry) || serial_build,
+                serial_build,
+            )?;
             let indexed = matches!(observed, Observed::Absent)
                 && tracked
                     .iter()
@@ -815,6 +857,106 @@ mod native {
         recovery::recover(&root, args, serde_json::from_slice(&plan)?)
     }
 
+    fn serial_build(
+        root: &Path,
+        package: &Path,
+        guard: &File,
+        budget: &OsStr,
+        config: &Path,
+        interfaces: &[(&str, PathBuf)],
+    ) -> Result<u8> {
+        let mut ensure = command("/bin/bash");
+        ensure
+            .current_dir(root)
+            .arg(root.join(CACHE_ENSURE))
+            .env("LC_ALL", "C")
+            .env("LEAN_CACHE_RESTORE_DEPENDENCIES", "0")
+            .env(REG_CONFIG, config)
+            .envs(interfaces.iter().cloned());
+        cache_reader(&mut ensure, package)?;
+        if run_driver(&mut ensure, "/bin/bash", guard) != 0 {
+            return Ok(serial::error(root, "ensure-failed"));
+        }
+
+        let launcher = Path::new(CACHE_LAUNCHER);
+        if !matches!(
+            observation(root, launcher, Some(&package.join(launcher)), true, false)?,
+            Observed::Matching
+        ) {
+            return Ok(serial::error(root, "no-cache-runner"));
+        }
+
+        let mut git = command("git");
+        git.arg("-C")
+            .arg(root)
+            .args(["ls-tree", "-r", "--name-only", "HEAD", "D5"])
+            .env("LC_ALL", "C")
+            .stderr(Stdio::inherit());
+        // As in the shell's process substitution, a failed listing contributes
+        // any rows it emitted and leaves its diagnostic on stderr.
+        let git_output = match git.output() {
+            Ok(output) => output.stdout,
+            Err(error) => {
+                eprintln!("git: {error}");
+                Vec::new()
+            }
+        };
+
+        let launcher = root.join(launcher);
+        let lake = |mut child: Command| -> Result<Command> {
+            child
+                .current_dir(root)
+                .args(["lake", "build"])
+                .env("LC_ALL", "C")
+                .env(REG_CONFIG, config)
+                .envs(interfaces.iter().cloned());
+            cache_reader(&mut child, package)?;
+            inherit_guard(&mut child, guard);
+            Ok(child)
+        };
+        Ok(serial::build(
+            root,
+            &git_output,
+            |target| {
+                let timeout = if cfg!(target_os = "macos") {
+                    "gtimeout"
+                } else {
+                    "timeout"
+                };
+                let mut timed = command(timeout);
+                timed.args([OsStr::new("--kill-after=1s"), budget, launcher.as_os_str()]);
+                lake(timed).is_ok_and(|mut child| {
+                    child
+                        .arg(target)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|status| status.success())
+                })
+            },
+            || {
+                let mut child = lake(command(&launcher))
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                child.arg("--no-build");
+                combined_output(child)
+            },
+        ))
+    }
+
+    fn combined_output(mut command: Command) -> io::Result<(bool, Vec<u8>)> {
+        let (mut reader, writer) = io::pipe()?;
+        command
+            .stdout(Stdio::from(writer.try_clone()?))
+            .stderr(Stdio::from(writer));
+        let mut child = command.spawn()?;
+        drop(command);
+        let mut output = Vec::new();
+        let read = reader.read_to_end(&mut output);
+        let status = child.wait();
+        read?;
+        Ok((status?.success(), output))
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         if !accepts_installed_archive(&entry) {
@@ -856,6 +998,11 @@ mod native {
         )?;
         paths.extend(OVERRIDES.map(PathBuf::from));
 
+        if matches!(entry, Entry::SerialBuild) {
+            install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
+            return serial_build(&root, package, &guard, &targets[0], &config, &interfaces);
+        }
+
         let (mut driver, name) = match entry {
             Entry::Judge => {
                 directories(package, Path::new("managed"), false)?;
@@ -895,9 +1042,7 @@ mod native {
             Entry::EnsureCache | Entry::FetchMathlib | Entry::FetchMathlibRoots => {
                 let mut cache = if matches!(entry, Entry::EnsureCache) {
                     let mut ensure = command("/bin/bash");
-                    ensure
-                        .current_dir(&root)
-                        .arg("tools/scripts/worktree/lean-cache-ensure.sh");
+                    ensure.current_dir(&root).arg(CACHE_ENSURE);
                     ensure
                 } else {
                     mathlib_command(&root, targets)
@@ -931,6 +1076,7 @@ mod native {
                 (layer_command(&root, package, &config, targets)?, "dotnet")
             }
             Entry::RecoverCompileLayer => unreachable!("recovery has its own arguments"),
+            Entry::SerialBuild => unreachable!("serial build launches multiple guarded commands"),
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");
                 let tool = "http:trureturing-frozen-refresh";
@@ -945,7 +1091,7 @@ mod native {
         Ok(run_driver(&mut driver, name, &guard))
     }
 
-    fn run_driver(driver: &mut Command, name: &str, guard: &File) -> u8 {
+    fn inherit_guard(driver: &mut Command, guard: &File) {
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking
         // this open file description after it has been inherited.
@@ -958,6 +1104,10 @@ mod native {
                 Ok(())
             });
         }
+    }
+
+    fn run_driver(driver: &mut Command, name: &str, guard: &File) -> u8 {
+        inherit_guard(driver, guard);
         match driver.status() {
             Ok(status) => exit_status(status),
             Err(error) => exec_error(name, error),
@@ -1007,6 +1157,7 @@ mod native {
                     Some("build") => Entry::Build,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
+                    Some("serial-build") => Entry::SerialBuild,
                     Some("fetch-mathlib") => Entry::FetchMathlib,
                     Some("fetch-mathlib-roots") => Entry::FetchMathlibRoots,
                     Some("verify-compile-layer") => Entry::VerifyCompileLayer,
@@ -1019,6 +1170,29 @@ mod native {
                     return 2;
                 };
                 let targets = suffix.get(1..).unwrap_or_default();
+                if matches!(selected, Entry::SerialBuild) {
+                    let requested = Path::new(root);
+                    let Ok(tree) = requested.canonicalize() else {
+                        return serial::error(requested, "no-such-tree");
+                    };
+                    if !tree.is_dir() {
+                        return serial::error(requested, "no-such-tree");
+                    }
+                    let Some(budget) = serial::budget(targets.first().map(OsString::as_os_str))
+                    else {
+                        return serial::error(&tree, "timeout-not-a-number");
+                    };
+                    if env::var_os("FULL_BUILD").as_deref() != Some(OsStr::new("1")) {
+                        return serial::error(&tree, "full-build-requires-FULL_BUILD=1");
+                    }
+                    return match run(tree.as_os_str(), selected, &[budget.to_owned()]) {
+                        Ok(code) => code,
+                        Err(error) => {
+                            eprintln!("serial-build: {error}");
+                            serial::error(&tree, "ensure-failed")
+                        }
+                    };
+                }
                 if matches!(selected, Entry::FetchMathlibRoots)
                     && !targets.iter().all(|target| explicit_mathlib_root(target))
                 {

@@ -24,6 +24,12 @@ fn packager() -> &'static str {
     include_str!("../package.py")
 }
 
+// The installed archive runs this exact historical comparison suite.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn archive_replay() -> &'static str {
+    include_str!("build_work.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -48,7 +54,7 @@ mod controls {
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_build_work_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const SPACES: [&str; 3] = [
@@ -390,18 +396,43 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
                     panic!("cache preparation argv")
                 };
-                let expected = if options.is_empty() {
-                    "tools/lean-inspector/build_inputs.py"
-                } else {
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                env_assert(
+                    "TRURETURING_BUILD_WORK_RECORDER",
+                    package.join(RUNTIME).canonicalize().unwrap(),
+                );
+                if env::var_os("TRURETURING_CACHE_PREPARE_INSTALLED").is_some() {
+                    env_assert("TRURETURING_CACHE_PREPARE_INSTALLED_ROOT", host());
+                    assert_eq!(Path::new(script), package.join(CACHE_INPUTS));
+                    assert_eq!(no_bytecode, "-B");
+                    assert_eq!(action, "prepare-cache");
+                    env_assert("STRATALINT_LEAN_PRODUCER_DLL", "old");
+                    if !options.is_empty() {
+                        assert_eq!(options, ["--regenerate"]);
+                        env_assert(
+                            "STRATALINT_LEAN_REGENERATION_DRIVER",
+                            package.join(CACHE_NATIVE),
+                        );
+                    }
+                    let writer = File::options()
+                        .append(true)
+                        .open(host().join(CACHE).join("install.lock"))
+                        .unwrap();
+                    assert!(matches!(
+                        writer.try_lock(),
+                        Err(fs::TryLockError::WouldBlock)
+                    ));
+                    process::exit(42);
+                }
+                if !options.is_empty() {
                     env_assert(
                         "STRATALINT_LEAN_REGENERATION_DRIVER",
-                        PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(CACHE_NATIVE),
+                        package.join(CACHE_NATIVE),
                     );
-                    CACHE_INPUTS
-                };
+                }
                 assert_eq!(
                     (no_bytecode.as_str(), script.as_str(), action.as_str()),
-                    ("-B", expected, "prepare-cache")
+                    ("-B", CACHE_INPUTS, "prepare-cache")
                 );
                 assert_eq!(env::current_dir().unwrap(), host());
                 assert_eq!(
@@ -785,6 +816,37 @@ with tarfile.open(first) as archive:
                 );
             }
         }
+        fs::create_dir_all(f.host.join("Meta")).unwrap();
+        let digest = "a".repeat(64);
+        fs::write(
+            f.host.join("Meta/tools-release.json"),
+            format!("{{\"sha256\":\"{digest}\"}}"),
+        )
+        .unwrap();
+        fs::write(f.host.join("tools/.release-sha256"), &digest).unwrap();
+        for args in [vec![], vec!["--regenerate"]] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("prepare-cache")
+                    .args(args)
+                    .env("TRURETURING_CACHE_PREPARE_INSTALLED", "1")
+                    .output()
+                    .unwrap(),
+                42,
+                "",
+            );
+        }
+        fs::write(f.host.join("tools/.release-sha256"), "stale").unwrap();
+        Fixture::assert_run(
+            f.runtime()
+                .arg("prepare-cache")
+                .env("TRURETURING_CACHE_PREPARE_INSTALLED", "1")
+                .output()
+                .unwrap(),
+            1,
+            "differ from the selected aggregate",
+        );
+        fs::remove_file(f.host.join("Meta/tools-release.json")).unwrap();
         let material = f.host.join(FROZEN_INPUTS.lines().next().unwrap());
         fs::write(&material, "edited input").unwrap();
         Fixture::assert_run(
@@ -926,6 +988,13 @@ with tarfile.open(first) as archive:
             cache_ensure_entries,
         ] {
             test();
+        }
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            assert!(Command::new("python3")
+                .args(["-I", "-B", "-c", super::archive_replay(), "-v"])
+                .status()
+                .unwrap()
+                .success());
         }
         io::stdout()
             .write_all(b"compiled judge runtime activation controls passed\n")

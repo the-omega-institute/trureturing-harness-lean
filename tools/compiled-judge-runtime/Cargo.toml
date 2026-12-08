@@ -1,12 +1,15 @@
 [package]
 name = "trureturing-compiled-judge-runtime"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.10"
 edition = "2021"
 rust-version = "1.95"
 publish = false
 
 [dependencies]
 libc = "0.2"
+num-bigint = "0.4"
+regex = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 tempfile = "3"
 
 [lints.rust]

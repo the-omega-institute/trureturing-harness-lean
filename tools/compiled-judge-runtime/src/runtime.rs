@@ -47,7 +47,7 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_build_work_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const MAINTENANCE_LOG: &str = "tools/scripts/maintenance_log.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
@@ -96,8 +96,9 @@ mod native {
         Ok(true)
     }
 
-    fn check_host(root: &Path) -> Result<()> {
-        if directories(root, Path::new("Meta"), false)?
+    fn check_host(root: &Path, installed: bool) -> Result<()> {
+        if !installed
+            && directories(root, Path::new("Meta"), false)?
             && kind(&root.join("Meta/tools-release.json"))?.is_some()
         {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
@@ -276,7 +277,7 @@ mod native {
     }
 
     fn activation_plan(root: &Path, stage: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        check_host(root)?;
+        check_host(root, false)?;
         let tracked = tracked_paths(root)?;
         let mut additions = Vec::new();
         for path in paths {
@@ -435,9 +436,47 @@ mod native {
 
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        check_host(&root)?;
+        let installed = matches!(entry, Entry::PrepareCache)
+            && env::var_os("TRURETURING_CACHE_PREPARE_INSTALLED").as_deref()
+                == Some(OsStr::new("1"));
+        check_host(&root, installed)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
+        if installed {
+            // The host's existing install-tools prerequisite verifies the aggregate.
+            // Hold its reader lock while using that exact materialized source tree.
+            let (_, guard) = shared_guard(&root)?;
+            guard.lock_shared()?;
+            directories(&root, Path::new("Meta"), false)?;
+            directories(&root, Path::new("tools"), false)?;
+            require_file(&root.join("Meta/tools-release.json"))?;
+            require_file(&root.join("tools/.release-sha256"))?;
+            let pin: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("Meta/tools-release.json"))?)?;
+            let stamp = fs::read_to_string(root.join("tools/.release-sha256"))?;
+            if pin.get("sha256").and_then(serde_json::Value::as_str) != Some(stamp.trim()) {
+                return Err(
+                    "installed cache preparation sources differ from the selected aggregate".into(),
+                );
+            }
+            let mut prepare = command("python3");
+            prepare
+                .current_dir(&root)
+                .env("TRURETURING_CACHE_PREPARE_INSTALLED_ROOT", &root)
+                .env("TRURETURING_BUILD_WORK_RECORDER", &exe)
+                .arg("-B")
+                .arg(package.join(CACHE_INPUTS))
+                .arg("prepare-cache")
+                .args(targets);
+            if !targets.is_empty() {
+                let native = package.join(CACHE_NATIVE);
+                require_file(&native)?;
+                prepare.env("STRATALINT_LEAN_REGENERATION_DRIVER", native);
+            }
+            // Without an explicit DLL the installed driver builds the caller's
+            // selected producer, as the original aggregate preparation does.
+            return Ok(exit_status(prepare.status()?));
+        }
         let config = reg_config(&root)?;
         let interfaces = interface_tools(&config)?;
         let pin = "reg-workspace.toml";
@@ -519,14 +558,11 @@ mod native {
             }
             Entry::PrepareCache => {
                 let mut prepare = command("python3");
-                let inputs = if targets.is_empty() {
-                    "tools/lean-inspector/build_inputs.py"
-                } else {
-                    CACHE_INPUTS
-                };
                 prepare
+                    .env_remove("TRURETURING_CACHE_PREPARE_INSTALLED_ROOT")
+                    .env("TRURETURING_BUILD_WORK_RECORDER", &exe)
                     .current_dir(&root)
-                    .args(["-B", inputs, "prepare-cache"])
+                    .args(["-B", CACHE_INPUTS, "prepare-cache"])
                     .args(targets);
                 if !targets.is_empty() {
                     let native = package.join(CACHE_NATIVE);

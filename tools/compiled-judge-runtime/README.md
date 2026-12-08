@@ -59,9 +59,10 @@ Named targets and empty target lists follow the original Make admission rules. A
 
 ## Prepare the project cache
 
-The Actions cache producer calls `make lean-cache-prepare FULL_BUILD=1`. With the workspace release installed, the corresponding command is `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST prepare-cache`. Pass `--regenerate` to rebuild module reports. The runtime activates the shared workspace and the 162 registered report inputs, then runs its original `build_inputs.py prepare-cache` from the host root under the installation lock. It honors a supplied managed reader and otherwise selects the bundled reader. The host's input selection, sparse plan, report workspace and invocation-local build-work record govern the result.
+The host Make entry is `make lean-cache-prepare FULL_BUILD=1`. Both `prepare-cache` and `prepare-cache --regenerate` pass the original Lake logs and native activity to the issued Rust recorder. When the host explicitly selects its installed aggregate, the runtime takes its reader lock and checks the installation stamp against the pin. The supplied Python driver then uses those existing source files. On a checkout without the aggregate, the runtime activates the shared workspace and registered report inputs and supplies the packaged managed reader. Both modes preserve an explicitly selected producer DLL.
 
-Explicit report regeneration uses the two original tools #174 drivers from `50ebb299a24d9f9b46ba2c280def6783ae619cb4`. Prepare this Git revision in the local tools repository before packaging. The runtime installs the cache-specific preparation script alongside the historical scripts and resolves the new native regenerator from the verified release. Regeneration retains the compiled Reg interface required by the read-only Lake report workspace.
+The preparation and regeneration drivers come from tools revision `6f7af47f4609603cef67da06072bef7147a53fd5`. Fetch that revision before packaging. The recorder checks the Lake completion and caption counts, preserves known lower bounds and adds validated activity. Verus verifies those executable decisions. Parsing logs, reading filesystem state and atomically replacing the destination use the Rust standard library and the package dependencies. The archived executable is compared with the released historical recorder on equal inputs, including interrupted writes.
+
 
 ## Ensure the compiler cache
 

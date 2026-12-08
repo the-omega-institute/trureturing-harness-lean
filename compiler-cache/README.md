@@ -144,7 +144,8 @@ trureturing-compiler-publication restore-lake-seed --repository "$checkout" \
 
 Omit `--issuer` to use the current reader shipped in this release. This
 also selects the packaged reader when the measurement worktree contains a
-historical tools pin. Supply `--issuer` to replay the selected tools commit.
+historical tools pin. It uses the release manifest for Inspector inputs outside
+the Git inventory, including paths with an ignored copy from another installation. Supply `--issuer` to replay the selected tools commit.
 
 The package includes readers for current tools source `3965a19507e1736dfd1a6239cd9b0d0b4c12df32`
 and the reviewed historical candidate `2357651bf339ec2e691a62f4a8dc8445a09276d4`.

@@ -39,9 +39,18 @@ fn use_packaged_input(installed: bool, inspector_member: bool) -> bool {
     !installed && inspector_member
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> explicit_issuer && host_file,
+))]
+fn use_ignored_host_copy(explicit_issuer: bool, host_file: bool) -> bool {
+    explicit_issuer && host_file
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{CURRENT, HISTORICAL, Issuer, select_issuer, use_packaged_input};
+    use super::{
+        CURRENT, HISTORICAL, Issuer, select_issuer, use_ignored_host_copy, use_packaged_input,
+    };
     use serde::Deserialize;
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +101,7 @@ pub mod runtime {
         package: &Path,
         issuer: &str,
         installed: bool,
+        explicit_issuer: bool,
     ) -> Result<BTreeMap<String, PathBuf>, Box<dyn std::error::Error>> {
         let mut inputs = BTreeMap::new();
         if installed {
@@ -142,13 +152,9 @@ pub mod runtime {
                     // The original Git query already lists this workspace input.
                     continue;
                 }
-                let file = if host.is_file() {
-                    if format!("{:x}", Sha256::digest(fs::read(&host)?)) != digest {
-                        return Err(format!(
-                            "installed Inspector file differs from reader manifest: {name}"
-                        )
-                        .into());
-                    }
+                // The default reader owns extra inputs outside the Git inventory.
+                // An explicit issuer can also use its matching installed copy.
+                let file = if use_ignored_host_copy(explicit_issuer, host.is_file()) {
                     host
                 } else {
                     package.join(path)
@@ -156,6 +162,11 @@ pub mod runtime {
                 if !fs::symlink_metadata(&file)?.is_file() {
                     return Err(
                         format!("reader input must be a regular file: {}", file.display()).into(),
+                    );
+                }
+                if format!("{:x}", Sha256::digest(fs::read(&file)?)) != digest {
+                    return Err(
+                        format!("Inspector file differs from reader manifest: {name}").into(),
                     );
                 }
                 inputs.insert(name.to_owned(), file);
@@ -296,7 +307,13 @@ pub mod runtime {
                     .join("../lib/lake-seed")
                     .join(issuer)
                     .canonicalize()?;
-                let inputs = inputs(&repository, &package, issuer, installed)?;
+                let inputs = inputs(
+                    &repository,
+                    &package,
+                    issuer,
+                    installed,
+                    requested_issuer.is_some(),
+                )?;
                 (package.join(entry), inputs)
             }
         };

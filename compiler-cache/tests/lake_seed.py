@@ -154,10 +154,24 @@ def test(directory, real_sources=None):
         pin = host / "Meta/tools-release.json"
         assert not pin.exists()
         shutil.rmtree(build)
+        ignored_inspector = host / "tools/lean-inspector/build_inputs.py"
+        with (host / ".gitignore").open("a") as ignore:
+            ignore.write("/tools/\n")
+        put(ignored_inspector, "# Input from a newer installed tools archive\n")
+        rejected = restore(BINARY, host, requested, env)
+        assert rejected.returncode == 1 and b"differs from reader manifest" in rejected.stderr
+        assert not build.exists()
+        damaged_package = directory / "damaged-package"
+        shutil.copytree(BINARY.parent.parent, damaged_package)
+        put(damaged_package / "lib/lake-seed" / ISSUER / "tools/lean-inspector/build_inputs.py", "# altered payload\n")
+        damaged = run([damaged_package / "bin" / BINARY.name, *default_command[1:]], cwd=host, env=env)
+        assert damaged.returncode == 1 and b"differs from reader manifest" in damaged.stderr
+        assert not build.exists()
         packaged = run(default_command, cwd=host, env=env)
         assert packaged.returncode == 0, packaged.stderr.decode()
         assert json.loads(packaged.stdout) == json.loads(historical.stdout)
         assert inventory(build) == legacy
+        shutil.rmtree(host / "tools")
         put(pin, json.dumps({"source_sha": "a" * 40, "sha256": "b" * 64}))
         explicit = restore(BINARY, host, requested, env)
         assert explicit.returncode == 1 and b"differs from requested" in explicit.stderr

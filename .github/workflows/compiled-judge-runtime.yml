@@ -32,7 +32,7 @@ jobs:
           path: pinned-tools-source
           persist-credentials: false
       - name: Fetch the public build and cache regeneration revisions
-        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 50ebb299a24d9f9b46ba2c280def6783ae619cb4
+        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 00d8a0df94827592801731b1f129f7f6aed78ebb
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
@@ -63,13 +63,14 @@ jobs:
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
+          python3 -I -B "$project/tests/build_work.py" -v
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         if: matrix.platform != 'linux-aarch64'
         with:
           version: 2026.11.12
           install: false
           cache: false
-      - name: Verify the production admission decision
+      - name: Verify production admission and build-work decisions
         if: matrix.platform != 'linux-aarch64'
         shell: bash
         run: |

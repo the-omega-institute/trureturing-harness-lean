@@ -48,7 +48,7 @@ mod controls {
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_build_work_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const SPACES: [&str; 3] = [
@@ -390,18 +390,20 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
                     panic!("cache preparation argv")
                 };
-                let expected = if options.is_empty() {
-                    "tools/lean-inspector/build_inputs.py"
-                } else {
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                env_assert(
+                    "TRURETURING_BUILD_WORK_RECORDER",
+                    package.join(RUNTIME).canonicalize().unwrap(),
+                );
+                if !options.is_empty() {
                     env_assert(
                         "STRATALINT_LEAN_REGENERATION_DRIVER",
-                        PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(CACHE_NATIVE),
+                        package.join(CACHE_NATIVE),
                     );
-                    CACHE_INPUTS
-                };
+                }
                 assert_eq!(
                     (no_bytecode.as_str(), script.as_str(), action.as_str()),
-                    ("-B", expected, "prepare-cache")
+                    ("-B", CACHE_INPUTS, "prepare-cache")
                 );
                 assert_eq!(env::current_dir().unwrap(), host());
                 assert_eq!(

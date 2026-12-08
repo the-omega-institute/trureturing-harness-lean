@@ -47,7 +47,7 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_build_work_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const MAINTENANCE_LOG: &str = "tools/scripts/maintenance_log.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
@@ -519,14 +519,10 @@ mod native {
             }
             Entry::PrepareCache => {
                 let mut prepare = command("python3");
-                let inputs = if targets.is_empty() {
-                    "tools/lean-inspector/build_inputs.py"
-                } else {
-                    CACHE_INPUTS
-                };
                 prepare
+                    .env("TRURETURING_BUILD_WORK_RECORDER", env::current_exe()?)
                     .current_dir(&root)
-                    .args(["-B", inputs, "prepare-cache"])
+                    .args(["-B", CACHE_INPUTS, "prepare-cache"])
                     .args(targets);
                 if !targets.is_empty() {
                     let native = package.join(CACHE_NATIVE);

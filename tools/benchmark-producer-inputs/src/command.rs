@@ -181,6 +181,7 @@ fn protected_rule_inputs(
     Ok(())
 }
 
+const ENGINEERING_PROJECTS: &str = "Meta/engineering-projects.json";
 const CHECKS: &str = "Meta/ci-checks.json";
 const INSPECTOR_PROFILE: &str = "Meta/inspector-manifests/mise.toml";
 
@@ -203,9 +204,6 @@ fn released_material_inputs(
     old: &BTreeMap<String, String>,
     selected: &mut BTreeSet<String>,
 ) -> Result<()> {
-    if current.contains_key("Meta/tools-release.json") {
-        return Ok(());
-    }
     let mut project = |path: &str| -> Result<()> {
         let regular = |entry: &String| entry.starts_with("100644 blob ");
         let source = current
@@ -220,6 +218,14 @@ fn released_material_inputs(
         }
         Ok(())
     };
+    if current.contains_key("Meta/tools-release.json") {
+        // The historical checkout installs the selected Tools archive. Scribe reads
+        // its registered project paths before calculating the affected Lean inputs.
+        if current.contains_key(ENGINEERING_PROJECTS) {
+            project(ENGINEERING_PROJECTS)?;
+        }
+        return Ok(());
+    }
     if current.contains_key(INSPECTOR_PROFILE) {
         project(INSPECTOR_PROFILE)?;
     }
@@ -578,6 +584,32 @@ mod material_tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn pinned_tools_select_the_matching_engineering_registry() {
+        let blob = |ch: char| format!("100644 blob {}", ch.to_string().repeat(40));
+        let current = BTreeMap::from([
+            (BOUND[0].to_owned(), blob('a')),
+            (ENGINEERING_PROJECTS.to_owned(), blob('b')),
+        ]);
+        let old = BTreeMap::from([(ENGINEERING_PROJECTS.to_owned(), blob('c'))]);
+        let select = |candidate: &BTreeMap<String, String>,
+                      historical: &BTreeMap<String, String>| {
+            let mut paths = BTreeSet::new();
+            released_material_inputs("", "", candidate, historical, &mut paths).map(|_| paths)
+        };
+        let expected = BTreeSet::from([ENGINEERING_PROJECTS.to_owned()]);
+        assert_eq!(select(&current, &old).unwrap(), expected);
+        assert_eq!(select(&current, &BTreeMap::new()).unwrap(), expected);
+        assert!(select(&current, &current).unwrap().is_empty());
+        let early = BTreeMap::from([(BOUND[0].to_owned(), blob('a'))]);
+        assert!(select(&early, &old).unwrap().is_empty());
+        let bad = BTreeMap::from([(
+            ENGINEERING_PROJECTS.to_owned(),
+            "120000 blob invalid".into(),
+        )]);
+        assert!(select(&current, &bad).is_err());
+    }
 
     #[test]
     fn retired_materials_replace_an_authentic_historical_registration_atomically() {

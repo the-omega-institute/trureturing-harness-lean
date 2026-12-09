@@ -25,6 +25,27 @@ def path_output(runtime):
     return os.fsencode(runtime.parent / "managed" / DLL) + b"\n"
 
 
+def exercise_utility_reader(root, candidate, previous):
+    subprocess.run(["git", "init", "-q", root], check=True)
+    (root / "D5").mkdir()
+    (root / "D5/Fixture.lean").write_text("def fixture : Nat := 1\n")
+    digest = "a" * 64
+    pin = root / "Meta/tools-release.json"
+    pin.write_text('{"sha256":"' + digest + '"}\n')
+    args = ["lean-utility-input", "--with-scope", "--targets", "D5.Fixture"]
+    dotnet = Path(shutil.which("dotnet"))
+    selected = candidate.parent / "managed" / DLL
+    run(dotnet, [selected, *args], root, 0, stdout=b"[]\n[]\n")
+    run(dotnet, [previous.parent / "managed" / DLL, *args], root, 2, error=digest + ".tar.gz")
+    run(dotnet, [selected, *args], root, 0, stdout=b"[]\n[]\n")
+    run(dotnet, [selected, *args[:-1], "D5.Absent"], root, 2, error="target does not exist")
+    (root / "D5/from-tools").symlink_to("../tools/referent")
+    run(dotnet, [selected, *args], root, 2, error=digest + ".tar.gz")
+    (root / "D5/from-tools").unlink()
+    pin.unlink()
+    run(dotnet, [selected, *args], root, 0, stdout=b"[]\n[]\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
@@ -45,6 +66,8 @@ def main():
             run(previous, ["managed-lean-path"], paired, 2, error="Usage:")
             run(candidate, ["managed-lean-path", "--runtime", previous], paired, 0,
                 stdout=path_output(previous))
+
+        exercise_utility_reader(paired, candidate, args.previous[0].resolve(strict=True))
 
         for malformed in (
             ["--runtime"], ["--runtime", ""], ["--runtime", "relative"],

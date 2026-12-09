@@ -33,6 +33,9 @@ BASE_ARCHIVES = {
     "trureturing-compiled-judge-runtime-linux-x86_64.tar.gz": "09ee7faa929f1ee574ae06f891a693490fea2484506546f26bf00be7c8e9e846",
     "trureturing-compiled-judge-runtime-macos-aarch64.tar.gz": "bc2a3db3666c6f70941d395f0a387d71ba608208e9d6909da91714136652bb91",
 }
+SNAPSHOT_READER = Path("tools/StrataLint.Engine/Runtime/GitRepositorySnapshotReader.cs")
+SNAPSHOT_REVISION = "514938980c256ae0c0fb55f46736f8b506033c50"
+SNAPSHOT_SHA256 = "babfccff10f5d611f41c45d49b709368df849cbd5130875425797acc6416cb63"
 MANAGED_COUNT = 39
 SOURCE_COUNT = 181
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
@@ -162,9 +165,7 @@ def populate_base(archive, payload):
 
 
 def populate_from_source(tools_git, stage, payload, files):
-    managed_source = stage / "source"
     extract(tools_git, payload, files)
-    extract(tools_git, managed_source, MANAGED_INPUTS)
     launcher_source = stage / "launcher"
     extract(tools_git, launcher_source, [LAUNCHER], revision=BUILD_REVISION)
     (launcher_source / LAUNCHER).rename(payload / BUILD_LAUNCHER)
@@ -175,7 +176,6 @@ def populate_from_source(tools_git, stage, payload, files):
         (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
     return {
         "source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT,
-        "dotnet_sdk": publish(managed_source, payload),
         "build_launcher": {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
                            "installed_path": str(BUILD_LAUNCHER)},
         "cache_regeneration": {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),
@@ -189,6 +189,8 @@ def main():
     parser.add_argument("runtime_binary", type=Path, help="built native runtime executable for this platform")
     parser.add_argument("output", type=Path, help="new .tar.gz path with an existing parent directory")
     parser.add_argument("--base-archive", type=Path, help="reuse the pinned beta.1.pr.205 payload for this platform")
+    parser.add_argument("--snapshot-reader", required=True, type=Path,
+                        help="published Scribe source for the managed Git snapshot reader")
     args = parser.parse_args()
     output = args.output.absolute()
     try:
@@ -228,6 +230,18 @@ def main():
             else:
                 provenance = populate_from_source(args.tools_git.resolve(), stage, payload,
                                                   runtime_files + frozen_files + archive_files)
+            snapshot = args.snapshot_reader.read_bytes()
+            if hashlib.sha256(snapshot).hexdigest() != SNAPSHOT_SHA256:
+                raise ValueError("Scribe snapshot reader does not match the pinned source digest")
+            managed_source = stage / "source"
+            extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
+            for directory in (managed_source, payload):
+                (directory / SNAPSHOT_READER).write_bytes(snapshot)
+            provenance["dotnet_sdk"] = publish(managed_source, payload)
+            provenance["snapshot_reader"] = {
+                "repository": "https://github.com/the-omega-institute/trureturing-harness-scribe",
+                "revision": SNAPSHOT_REVISION, "path": str(SNAPSHOT_READER), "sha256": SNAPSHOT_SHA256,
+            }
             extract(args.tools_git.resolve(), payload, layer_files)
             for source in (RUNTIME_FILES, LAYER_FILES, LAYER_VERIFY):
                 shutil.copyfile(source, payload / source.name)

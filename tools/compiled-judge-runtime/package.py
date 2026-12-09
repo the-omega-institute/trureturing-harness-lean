@@ -21,6 +21,9 @@ PREPARE_ROOT = Path("tools/lean-inspector")
 PREPARE_DRIVERS = {"build_inputs.py": "cache_prepare_inputs.py", "native.py": "cache_prepare_native.py"}
 LAUNCHER = Path("tools/scripts/worktree/lean-cache-run.sh")
 BUILD_LAUNCHER = LAUNCHER.with_name("lean-cache-public-build.sh")
+REPORT_REVISION = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d"
+REPORT_SOURCES = ["tools/scripts/worktree/lean_artifact_inventory.py", "tools/scripts/worktree/lean_generation_facets.py"]
+MANAGED_FETCH = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs"
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
 ARCHIVE_INPUTS = Path(__file__).with_name("archive-inputs.txt")
@@ -173,6 +176,15 @@ def main():
             managed_source = stage / "source"
             extract(args.tools_git.resolve(), payload, runtime_files + frozen_files + archive_files)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
+            # Keep earlier runtimes' exact inputs at the shared host paths.
+            # The selected archive reader imports its own private package files.
+            for path in REPORT_SOURCES:
+                shared = payload / "workspace" / path
+                shared.parent.mkdir(parents=True, exist_ok=True)
+                (payload / path).rename(shared)
+            extract(args.tools_git.resolve(), payload, REPORT_SOURCES, revision=REPORT_REVISION)
+            (managed_source / MANAGED_FETCH).unlink()
+            extract(args.tools_git.resolve(), managed_source, [MANAGED_FETCH], revision=REPORT_REVISION)
             launcher_source = stage / "launcher"
             extract(args.tools_git.resolve(), launcher_source, [LAUNCHER], revision=BUILD_REVISION)
             (launcher_source / LAUNCHER).rename(payload / BUILD_LAUNCHER)
@@ -183,6 +195,8 @@ def main():
                 (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
+            provenance["archive_report_reader"] = {"revision": REPORT_REVISION, "sources": [MANAGED_FETCH, *REPORT_SOURCES],
+                                                    "shared_workspace_revision": REVISION}
             provenance["build_launcher"] = {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
                                             "installed_path": str(BUILD_LAUNCHER)}
             provenance["cache_regeneration"] = {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),

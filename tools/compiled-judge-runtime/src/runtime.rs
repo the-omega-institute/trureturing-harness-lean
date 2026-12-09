@@ -132,6 +132,9 @@ mod native {
     fn command(program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         command
+            .env_remove("TRURETURING_CACHE_RUNTIME_HOST")
+            .env_remove("TRURETURING_CACHE_RUNTIME_FILES")
+            .env_remove("TRURETURING_CACHE_RUNTIME_PACKAGE")
             .env_remove(MARKER)
             .env_remove(MAKE_ROOT)
             .env_remove(MAKE_PATH);
@@ -236,8 +239,19 @@ mod native {
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
-            let source = package.join(relative);
-            directories(package, parent, false)?;
+            // Other selected runtimes still share this host installation. Keep
+            // their registered copies while the managed fetch reads its package.
+            let input = if matches!(
+                name,
+                "tools/scripts/worktree/lean_generation_facets.py"
+                    | "tools/scripts/worktree/lean_artifact_inventory.py"
+            ) {
+                Path::new("workspace").join(relative)
+            } else {
+                relative.to_owned()
+            };
+            let source = package.join(&input);
+            directories(package, input.parent().unwrap(), false)?;
             require_file(&source)?;
             directories(stage, parent, true)?;
             fs::copy(&source, stage.join(relative))?;
@@ -711,7 +725,10 @@ mod native {
                     let mut ensure = command("/bin/bash");
                     ensure
                         .current_dir(&root)
-                        .arg("tools/scripts/worktree/lean-cache-ensure.sh");
+                        .arg("tools/scripts/worktree/lean-cache-ensure.sh")
+                        .env("TRURETURING_CACHE_RUNTIME_HOST", &root)
+                        .env("TRURETURING_CACHE_RUNTIME_PACKAGE", package)
+                        .env("TRURETURING_CACHE_RUNTIME_FILES", RUNTIME_FILES);
                     ensure
                 } else {
                     mathlib_command(&root, targets)

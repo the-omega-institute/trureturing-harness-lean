@@ -123,6 +123,19 @@ mod controls {
                     fs::write(&path, name).unwrap();
                 }
             }
+            for name in [
+                "tools/scripts/worktree/lean_generation_facets.py",
+                "tools/scripts/worktree/lean_artifact_inventory.py",
+            ] {
+                let relative = Path::new("workspace").join(name);
+                let path = package.join(&relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if let Some(measured) = &measured {
+                    fs::copy(measured.join(relative), path).unwrap();
+                } else {
+                    fs::write(path, format!("shared {name}")).unwrap();
+                }
+            }
             if let Some(measured) = &measured {
                 fs::copy(measured.join(BUILD), package.join(BUILD)).unwrap();
             } else {
@@ -725,7 +738,7 @@ with tarfile.open(first) as archive:
             (
                 "ensure-cache",
                 ensure,
-                "[[ $# == 0 && -f tools/scripts/maintenance_log.py && -f tools/scripts/worktree/lean-cache-publish.sh && -f tools/scripts/worktree/lean_module_cache.py ]] || exit 25",
+                "[[ $# == 0 && -f tools/scripts/maintenance_log.py && -f tools/scripts/worktree/lean-cache-publish.sh && -f tools/scripts/worktree/lean_module_cache.py ]] || exit 25\n[[ $TRURETURING_CACHE_RUNTIME_HOST == \"$FAKE_HOST\" && $TRURETURING_CACHE_RUNTIME_PACKAGE == \"$FAKE_PACKAGE\" && $TRURETURING_CACHE_RUNTIME_FILES == \"$(<\"$FAKE_PACKAGE/runtime-files.txt\")\"$'\\n' ]] || exit 27",
             ),
             (
                 "fetch-mathlib",

@@ -271,12 +271,21 @@ fn run() -> io::Result<ExitCode> {
         return compatibility(component, &args, true);
     }
     let request = Request::parse(&args);
-    if let Some(req) = request.as_ref().filter(|req| req.approved) {
-        let indexed = req.indexed
-            || std::env::var_os("LEAN_CACHE_INDEXED")
-                .as_deref()
-                .is_none_or(|value| value == OsStr::new("1"));
-        if route_policy::approved_seed(req.approved, req.mode == "production", indexed) {
+    if let Some(req) = request.as_ref() {
+        let configured_index = std::env::var_os("LEAN_CACHE_INDEXED");
+        let indexed = req.indexed || configured_index.as_deref() == Some(OsStr::new("1"));
+        let approved = route_policy::approved_seed(
+            req.approved,
+            req.mode == "production",
+            indexed || configured_index.is_none(),
+        );
+        let candidate = route_policy::candidate_seed(
+            req.mode == "candidate",
+            req.tag.starts_with("lean-cache-verify-v1-"),
+            !req.source_commit.is_empty(),
+            !indexed && !req.approved && req.targets.is_empty() && req.source_ref.is_empty(),
+        );
+        if approved || candidate {
             return Err(Command::new("python3")
                 .args(["-I", "-B"])
                 .arg(component.join("approved_seed.py"))
@@ -284,7 +293,9 @@ fn run() -> io::Result<ExitCode> {
                 .args(&args)
                 .exec());
         }
-        return compatibility(component, &args, false);
+        if req.approved {
+            return compatibility(component, &args, false);
+        }
     }
     match route(request.as_ref())? {
         Route::Compatibility => return compatibility(component, &args, false),

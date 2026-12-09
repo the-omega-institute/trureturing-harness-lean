@@ -126,7 +126,10 @@ def exercise_route(fetch):
         for digits, settings in [(4300, {}), (4301, {'PYTHONINTMAXSTRDIGITS': '0'}),
                                  (640, {'PYTHONINTMAXSTRDIGITS': '640'}),
                                  (4301, {'PYTHONINTMAXSTRDIGITS': '4500'})]:
-            assert_compatibility(run(arguments, **{TIMEOUT: '21600'.zfill(digits)}, **settings))
+            result = run(arguments, **{TIMEOUT: '21600'.zfill(digits)}, **settings)
+            if result.returncode or result.stdout.strip() != 'compatibility':
+                observed_requests = requests.read_text().splitlines() if requests.exists() else []
+                raise AssertionError((digits, settings, observed_requests, result))
             assert 'releases/tags/' + VERSION in requests.read_text().splitlines()
             requests.unlink()
 

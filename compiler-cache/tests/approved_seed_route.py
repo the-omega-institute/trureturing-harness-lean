@@ -45,6 +45,24 @@ def main():
         receipt(approved, 0, "skipped", "Actions supplied", STRATALINT_ACTIONS_CACHE_SEEDED="1")
         receipt(["--local-assets", str(root)], 1, "miss", "approved production refresh")
 
+        candidate = ["--mode", "candidate", "--tag", "lean-cache-verify-v1-fixture", "--source-commit", source]
+        with tempfile.TemporaryDirectory() as handoff:
+            files = {key: str(Path(handoff) / key) for key in ("GITHUB_ENV", "GITHUB_OUTPUT")}
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            manual = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch",
+                          GITHUB_REF="refs/heads/dev", STRATALINT_CACHE_SOURCE_REF="refs/heads/dev",
+                          STRATALINT_CACHE_SOURCE_VALIDATED="true", STRATALINT_CACHE_SOURCE_COMMIT=head,
+                          STRATALINT_CACHE_CHECKED_OUT_SHA=head)
+            preparation = manual | dict(STRATALINT_CACHE_SOURCE_REF="refs/pull/1/merge",
+                                        STRATALINT_CACHE_SOURCE_VALIDATED="false",
+                                        STRATALINT_CACHE_TARGET_REF="refs/heads/dev", GITHUB_REF_PROTECTED="true",
+                                        STRATALINT_CACHE_PR_SOURCE_VALIDATED="true")
+            for invalid in (manual | {"STRATALINT_CACHE_CHECKED_OUT_SHA": source},
+                            preparation | {"STRATALINT_CACHE_PR_SOURCE_VALIDATED": "false"}):
+                receipt(candidate, 1, "miss", "validated long producer source", **invalid, **files)
+                assert all(not Path(path).exists() for path in files.values())
+            receipt([*candidate[:-1], "0" * 40], 1, "miss", "immutable producer commit")
+
         # The original host reader is still the entry point for indexed or explicit rollback requests.
         host = root / "tools/scripts/worktree/lean-cache-publish.sh"
         host.parent.mkdir(parents=True)
@@ -54,6 +72,14 @@ def main():
                                     (["--compatibility-reader", *approved], {}),
                                     (approved, {"LEAN_COMPILER_CACHE": "bundle"})):
             assert invoke(arguments, **settings).returncode == 24
+        for arguments in ([*candidate, "--indexed"], [*candidate, "--target", "D5.A"],
+                          [*candidate, "--source-ref", "refs/heads/dev"],
+                          [*candidate, "--tag", "lean-cache-verify-v2-fixture"],
+                          [*candidate, "--tag", "lean-cache-v2-fixture"],
+                          ["--compatibility-reader", *candidate]):
+            assert invoke(arguments).returncode == 24, arguments
+        assert invoke(candidate, LEAN_CACHE_INDEXED="1").returncode == 24
+        assert invoke(candidate, LEAN_COMPILER_CACHE="bundle").returncode == 24
 
 
 if __name__ == "__main__":

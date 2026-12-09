@@ -54,6 +54,11 @@ fn actions_shard_index_fixture() -> &'static [u8] {
     include_bytes!("fixtures/actions_shard_index.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn actions_shard_install_fixture() -> &'static [u8] {
+    include_bytes!("fixtures/actions_shard_install.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod installed {
     use super::*;
@@ -304,7 +309,7 @@ mod installed {
     fn actions_shard_install() {
         let fixture = shard_checkout("shard-install");
         let script = fixture.0.join("install.py");
-        fs::write(&script, include_bytes!("fixtures/actions_shard_install.py")).unwrap();
+        fs::write(&script, actions_shard_install_fixture()).unwrap();
         let result = Command::new("python3")
             .current_dir(&fixture.0)
             .env("GITHUB_RUN_ID", "17")

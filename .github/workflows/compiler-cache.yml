@@ -137,7 +137,7 @@ jobs:
           (
             cd compiler-cache
             STAGED_PUBLICATION_BINARY="$package/bin/trureturing-compiler-publication" \
-              cargo test --locked --test staged_compiler -- --ignored
+              cargo test --locked --test staged_compiler protected_check_runs_through_publication_cli -- --ignored --exact
           )
           tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
       - name: Replay the packaged checkpoint commands with pinned Lean
@@ -154,7 +154,8 @@ jobs:
           "$RUNNER_TEMP/checkpoint-elan/elan-init" -y --default-toolchain none --no-modify-path
           export PATH="$ELAN_HOME/bin:$PATH"
           elan toolchain install leanprover/lean4:v4.35.0
-          python3 -B compiler-cache/tests/checkpoint.py "$RUNNER_TEMP/trureturing-compiler-cache/bin/trureturing-compiler-publication"
+          STAGED_PUBLICATION_BINARY="$RUNNER_TEMP/trureturing-compiler-cache/bin/trureturing-compiler-publication" \
+            cargo test --manifest-path compiler-cache/Cargo.toml --locked --test staged_compiler installed_checkpoint_replay -- --ignored --exact
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
@@ -166,8 +167,8 @@ jobs:
           install_root="$RUNNER_TEMP/catalog-install"
           mkdir -p "$install_root"
           tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
-          python3 -B compiler-cache/tests/catalog/replay.py \
-            "$install_root/trureturing-compiler-cache/bin/trureturing-compiler-publication"
+          STAGED_PUBLICATION_BINARY="$install_root/trureturing-compiler-cache/bin/trureturing-compiler-publication" \
+            cargo test --manifest-path compiler-cache/Cargo.toml --locked --test staged_compiler installed_catalog_replay -- --ignored --exact
       - name: Record the packaged source commit
         run: git rev-parse HEAD > "$RUNNER_TEMP/compiler-cache-source.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

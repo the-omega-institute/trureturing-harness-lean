@@ -3,6 +3,22 @@ fn http_fixture() -> &'static [u8] {
     include_bytes!("fixtures/staged_http.py")
 }
 
+// The packaged replays execute these exact source bytes on each native runner.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn checkpoint_fixture() -> &'static [u8] {
+    include_bytes!("checkpoint.py")
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn catalog_fixture() -> &'static [u8] {
+    include_bytes!("catalog/replay.py")
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn transport_fixture() -> &'static [u8] {
+    include_bytes!("catalog/transport/sitecustomize.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -153,4 +169,35 @@ fn protected_check_runs_through_publication_cli() {
         }
         assert_eq!(fs::read_to_string(trace).unwrap(), requests, "{case}");
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn run_installed_replay(script: PathBuf) {
+    let binary = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap();
+    let status = Command::new("python3")
+        .arg("-B")
+        .arg(script)
+        .arg(binary)
+        .status()
+        .unwrap();
+    assert!(status.success(), "packaged replay failed with {status}");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+#[ignore = "requires the pinned Lean compiler and assembled Release"]
+fn installed_checkpoint_replay() {
+    let fixture = Fixture::new("checkpoint-replay");
+    run_installed_replay(fixture.file("checkpoint.py", checkpoint_fixture()));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+#[ignore = "requires the installed Release and original catalog observations"]
+fn installed_catalog_replay() {
+    let fixture = Fixture::new("catalog-replay");
+    fs::create_dir(fixture.0.join("transport")).unwrap();
+    fixture.file("transport/sitecustomize.py", transport_fixture());
+    fixture.file("original.json", include_bytes!("catalog/original.json"));
+    run_installed_replay(fixture.file("replay.py", catalog_fixture()));
 }

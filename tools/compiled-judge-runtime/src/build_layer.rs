@@ -203,7 +203,12 @@ mod native {
         let mut bytes = 0;
         let build = |batch: &[String]| -> Result<()> {
             let status = Command::new("lake")
-                .args(["-d", "tools/lean-inspector-reg", "build"])
+                .args([
+                    "--log-level=error",
+                    "-d",
+                    "tools/lean-inspector-reg",
+                    "build",
+                ])
                 .args(batch)
                 .status()?;
             if !status.success() {

@@ -1,4 +1,4 @@
-"""Decode historical Python JSON and expose the exact canonical bytes used for cache addresses."""
+"""Encode the historical Python JSON used for compiler-cache addresses."""
 import json
 import sys
 
@@ -110,12 +110,11 @@ def observe_plan(binary, directory, state, args, installer=None):
         return plan_inputs(workspace, record, requested)
 
 
-if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[1] in {"restore-plan", "install"}:
-        installer = install if sys.argv[1] == "install" else None
-        result = observe_plan(*sys.argv[2:5], sys.argv[5:], installer)
-    elif len(sys.argv) == 2:
-        result = decode(sys.argv[1])
-    else:
-        result = observe_checkout(*sys.argv[1:])
-    print(json.dumps(result, separators=(",", ":")))
+def write_seed_wire(filename):
+    json.dump(decode(filename), sys.stdout, separators=(",", ":"))
+
+
+def write_report_wire(filename):
+    # Match the staged workflow's text decoder and last-wins object semantics.
+    with open(filename) as stream:
+        sys.stdout.buffer.write(canonical(json.load(stream)).encode("ascii"))

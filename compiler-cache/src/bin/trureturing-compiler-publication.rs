@@ -690,6 +690,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "report-index-digest") {
+        return staged_compiler::runtime::report_index_digest(&args[1..]);
+    }
     if let [op, requested, observed] = args.as_slice() {
         if op == "--match-approved-producer" {
             return if publication_policy::approved_producer(

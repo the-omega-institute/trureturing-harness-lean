@@ -56,6 +56,14 @@ checkout supplies its registered Lake workspace and build launcher.
 
 For a prebuilt protected verification source, `trureturing-compiler-publication publish-verified-indexed REPOSITORY SOURCE_REF SOURCE_SHA` writes a v5 indexed snapshot or v6 physical volumes. The consuming checkout supplies its pinned Lake packer, authenticated GitHub transport, locks, scoped restore and full restore. The Rust writer admits the draft locator, checks the scoped byte count and file comparisons and requires successful full installation before promotion. It accepts predecessor retirement for a read-back physical publication, then the host verifies the predecessor's namespace and ownership. Build-and-publish and unindexed operations retain their existing entry.
 
+`trureturing-compiler-cache actions-shard-identity ROOT STATE` reads the
+complete or resume binding and owner for the Actions shard restore. The
+checkpoint wire observer reads Lake configuration, the Git checkout, the
+runner environment and the independently registered Inspector workspace. Rust
+selects the runtime and historical fields and hashes their canonical wire
+encoding. The result contains the material prefix, snapshot prefix, legacy
+prefix and producer owner consumed by the cache action.
+
 `trureturing-compiler-cache legacy-seed-key INDEX` reads a complete historical Actions shard index and prints its snapshot key. It validates the owner, group hashes, module membership, and required artifact inventory. The action uses the key to match a cache entry before checking its publisher and fetching payloads. The original v1 and runtime-bound v2 addresses use Python’s canonical JSON encoding. A rejected index exits 1.
 
 The protected plan and writer retry use

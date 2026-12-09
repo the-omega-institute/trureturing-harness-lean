@@ -117,6 +117,92 @@ mod installed {
     }
 
     #[test]
+    #[ignore = "requires the assembled compiler package"]
+    fn actions_shard_identity() {
+        let fixture = Drivers::stage("shard-identity", &[
+            ("lean-toolchain", b"leanprover/lean4:v4.35.0"),
+            ("lakefile.toml", b"name = 'fixture'"),
+            ("Meta/FILEMAP.toml", br#"files = [{pattern = "Meta/ci-cache-paths.json"}]"#),
+            ("Meta/ci-cache-paths.json", br#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build/lib"]}}"#),
+            ("lake-manifest.json", br#"{"packages":[{"name":"mathlib","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#),
+            ("lean-report-inputs.json", br#"{"report_execution":{"environment":["LEAN_OPTS"]}}"#),
+        ]);
+        let root = &fixture.0;
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let package = package();
+        let executable = package.join("bin/trureturing-compiler-cache");
+        let wire = package.join("lib/checkpoint/tools/scripts/worktree/lean_actions_shards.py");
+        let compare = |state: &str, run: &str, attempt: &str, expected: i32| {
+            let mut old = Command::new("python3");
+            old.arg("-B")
+                .arg(&wire)
+                .args(["identity", "--state", state]);
+            let mut new = Command::new(&executable);
+            new.arg("actions-shard-identity").arg(root).arg(state);
+            let results = [old, new].map(|mut command| {
+                command
+                    .current_dir(root)
+                    .envs([
+                        ("GITHUB_EVENT_NAME", "push"),
+                        ("GITHUB_REF_PROTECTED", "true"),
+                        (
+                            "GITHUB_REF",
+                            "refs/heads/integration-ci-shard-identity-tests",
+                        ),
+                        ("GITHUB_REPOSITORY", "the-omega-institute/trureturing"),
+                        ("STRATALINT_CACHE_WRITES", "true"),
+                        ("GITHUB_RUN_ID", run),
+                        ("GITHUB_RUN_ATTEMPT", attempt),
+                    ])
+                    .env_remove("STRATALINT_SHARD_VERIFICATION");
+                let output = command.output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(expected),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if expected == 0 {
+                    Some(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap())
+                } else {
+                    None
+                }
+            });
+            assert_eq!(results[0], results[1]);
+        };
+        for state in ["complete", "resume"] {
+            compare(state, "17", "1", 0);
+            compare(state, "invalid", "1", 1);
+            compare(state, "17", "", 1);
+        }
+        compare("invalid", "17", "1", 2);
+    }
+
+    #[test]
     #[ignore = "requires the assembled compiler package and pinned Lake"]
     fn checkpoint() {
         Drivers::stage("checkpoint", &[("checkpoint.py", checkpoint_driver())])

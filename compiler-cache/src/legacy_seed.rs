@@ -10,6 +10,23 @@ fn wire_reader() -> &'static str {
     )
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn identity_wire_reader() -> &'static str {
+    concat!(
+        include_str!("python_json_wire.py"),
+        "\njson.dump(observe_checkout(*sys.argv[1:]), sys.stdout, separators=(',', ':'))\n"
+    )
+}
+
+/// The complete runtime domain binds the platform, toolchain and schema.
+/// The historical address includes every observed field except the added runtime.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.0 == (runtime || common), result.1 == !runtime,
+))]
+pub fn address_membership(runtime: bool, common: bool) -> (bool, bool) {
+    (runtime || common, !runtime)
+}
+
 /// A seed index may name its immutable snapshot only after all required inventories agree.
 #[cfg_attr(verus_keep_ghost, verus_spec(admitted => ensures admitted == (
     complete && owner && entries && fingerprints && sources && coverage
@@ -60,9 +77,12 @@ fn command_layout_sizes_match_seed_policy() {
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
-    use super::{complete_seed, seed_group, seed_shard, wire_reader};
+    use super::{
+        address_membership, complete_seed, identity_wire_reader, seed_group, seed_shard,
+        wire_reader,
+    };
     use crate::digest;
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::error::Error;
@@ -71,7 +91,7 @@ pub(super) mod runtime {
 
     type Fields<T> = BTreeMap<String, T>;
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Owner {
         commit: String,
@@ -105,39 +125,81 @@ pub(super) mod runtime {
         format!("{:x}", Sha256::digest(text.as_bytes()))
     }
 
+    #[derive(Serialize)]
+    struct Addresses {
+        prefix: String,
+        snapshot_prefix: String,
+        legacy_prefix: Option<String>,
+    }
+
     impl Binding {
-        fn prefix(&self) -> Result<String, Box<dyn Error>> {
+        fn addresses(&self) -> Result<Addresses, Box<dyn Error>> {
             if !self.has_runtime {
-                return Ok(format!(
-                    "lean-shard-index-v1-{}-snapshot-",
-                    sha(&self.canonical)
-                ));
+                let prefix = format!("lean-shard-index-v1-{}-", sha(&self.canonical));
+                return Ok(Addresses {
+                    snapshot_prefix: format!("{prefix}snapshot-"),
+                    prefix,
+                    legacy_prefix: None,
+                });
             }
             let fields = self
                 .fields
                 .as_ref()
                 .ok_or("runtime binding must be an object")?;
             let mut domain = Vec::new();
-            for key in ["arch", "mathlib", "os", "runtime", "schema"] {
-                domain.push(
-                    fields
-                        .get(key)
-                        .ok_or("missing runtime binding field")?
-                        .as_str(),
+            let mut legacy = Vec::new();
+            for (key, wire) in fields {
+                let (in_domain, in_legacy) = address_membership(
+                    key == "runtime",
+                    matches!(key.as_str(), "arch" | "mathlib" | "os" | "schema"),
                 );
+                if in_domain {
+                    domain.push(wire.as_str());
+                }
+                if in_legacy {
+                    legacy.push(wire.as_str());
+                }
             }
-            let legacy: Vec<_> = fields
-                .iter()
-                .filter(|(key, _)| key.as_str() != "runtime")
-                .map(|(_, value)| value.as_str())
-                .collect();
+            if domain.len() != 5 {
+                return Err("missing runtime binding field".into());
+            }
             let hash_fields = |values: &[&str]| sha(&format!("{{{}}}", values.join(",")));
-            Ok(format!(
-                "lean-shard-index-v2-{}-snapshot-{}-",
-                hash_fields(&domain),
-                hash_fields(&legacy)
-            ))
+            let prefix = format!("lean-shard-index-v2-{}-", hash_fields(&domain));
+            let historical = hash_fields(&legacy);
+            Ok(Addresses {
+                snapshot_prefix: format!("{prefix}snapshot-{historical}-"),
+                legacy_prefix: Some(format!("lean-shard-index-v1-{historical}-")),
+                prefix,
+            })
         }
+    }
+
+    pub(crate) fn checkout_identity(root: &Path, state: &Path) -> Result<String, Box<dyn Error>> {
+        #[derive(Deserialize)]
+        struct Observation {
+            binding: Binding,
+            owner: Owner,
+        }
+        #[derive(Serialize)]
+        struct Identity {
+            #[serde(flatten)]
+            address: Addresses,
+            owner: Owner,
+        }
+        let output = Command::new("python3")
+            .args(["-I", "-B", "-c", identity_wire_reader()])
+            .arg(std::env::current_exe()?)
+            .arg(root)
+            .arg(state)
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        let observed: Observation = serde_json::from_slice(&output.stdout)?;
+        Ok(serde_json::to_string(&Identity {
+            address: observed.binding.addresses()?,
+            owner: observed.owner,
+        })?)
     }
 
     fn decimal(value: &str) -> bool {
@@ -228,7 +290,7 @@ pub(super) mod runtime {
             ) {
                 return Err("invalid complete Actions shard index".into());
             }
-            let prefix = self.binding.prefix()?;
+            let prefix = self.binding.addresses()?.snapshot_prefix;
             Ok(format!("{prefix}{}-{}", self.owner.run, self.owner.attempt))
         }
     }

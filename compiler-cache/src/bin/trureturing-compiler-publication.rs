@@ -43,6 +43,11 @@ mod publication_fixtures;
 #[path = "../../tests/staged_compiler.rs"]
 mod staged_compiler_fixtures;
 
+// The installed-package regressions execute these external inputs in Cargo.
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/package_replays.rs"]
+mod package_replays;
+
 #[cfg(not(verus_keep_ghost))]
 use publication_policy as policy;
 #[cfg(not(verus_keep_ghost))]
@@ -727,6 +732,9 @@ fn main() -> ExitCode {
     {
         return write_snapshot::runtime::run(&args[1..], true);
     }
+    if args.first().is_some_and(|arg| arg == "select-release-base") {
+        return sparse_base::select_packaged(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "select-sparse-verification")
@@ -738,6 +746,24 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "select-verification-base")
     {
         return sparse_base::main(&args[1..], false);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "install-release-base" || arg == "install-sparse-base")
+    {
+        return sparse_base::install_sparse(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "check-sparse-marker") {
+        return sparse_base::check_marker(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "prepare-release-compiler")
+    {
+        return sparse_base::prepare_release(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "prepare-sparse-base") {
+        return sparse_base::prepare_sparse(&args[1..]);
     }
     if args
         .first()

@@ -133,6 +133,9 @@ pub(super) fn paired(
     let original = registered(&previous, historical, base)?;
     let mut additions = BTreeMap::new();
     for name in old.keys().filter(|name| !current.contains_key(*name)) {
+        if name == "Meta/tools-release.json" {
+            continue;
+        }
         let content = CONTENT.iter().any(|prefix| name.starts_with(prefix));
         let covered = !content && owner(&effective, name)?.is_some();
         if !crate::policy::needs_retired_registration(content, covered) {

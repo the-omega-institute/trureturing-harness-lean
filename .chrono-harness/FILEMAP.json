@@ -2276,6 +2276,35 @@
           }
         ]
       }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/src/comparison.rs",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:benchmark-producer-inputs-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/benchmark-producer-inputs/src/main.rs",
+            "operation": "verify.benchmark-producer-inputs-policy"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [],

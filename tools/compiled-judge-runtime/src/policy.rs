@@ -38,6 +38,22 @@ pub enum Entry {
     PrepareFull,
 }
 
+/// A declared archive may coexist with scoped preparation on an ordinary host.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (!present || (regular && *selected == Entry::Prepare)),
+))]
+pub fn permitted_issuer(selected: &Entry, present: bool, regular: bool) -> bool {
+    !present || (regular && matches!(selected, Entry::Prepare))
+}
+
+/// Only a verified installed tree may use a registered historical input.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (*selected == Entry::Prepare && verified && registered),
+))]
+pub fn accepts_installed_input(selected: &Entry, verified: bool, registered: bool) -> bool {
+    matches!(selected, Entry::Prepare) && verified && registered
+}
+
 /// Preparation and frozen refresh fingerprint the host sources registered by its producer.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected != Entry::Judge)))]
 pub fn needs_registered_inputs(selected: &Entry) -> bool {

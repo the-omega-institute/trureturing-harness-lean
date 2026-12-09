@@ -10,17 +10,17 @@ pub fn approved_seed(approved: bool, production: bool, indexed: bool) -> bool {
     approved && production && !indexed
 }
 
-/// Select the non-indexed verification archive supported by the pinned v4 issuer.
+/// Select the non-indexed verification and production archives supported by the pinned v4 issuer.
 #[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
-    selected == (candidate && verification_archive && producer && plain_request)
+    selected == (candidate && supported_archive && producer && plain_request)
 ))]
 pub fn candidate_seed(
     candidate: bool,
-    verification_archive: bool,
+    supported_archive: bool,
     producer: bool,
     plain_request: bool,
 ) -> bool {
-    candidate && verification_archive && producer && plain_request
+    candidate && supported_archive && producer && plain_request
 }
 
 pub enum Route {

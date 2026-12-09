@@ -1,4 +1,4 @@
-"""Run the pinned v4 transport for approved production and exact candidate verification archives."""
+"""Run the pinned v4 transport for approved production and exact non-indexed candidate fetches."""
 from functools import partial
 from pathlib import Path
 import os

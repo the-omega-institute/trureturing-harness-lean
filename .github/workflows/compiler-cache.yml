@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff]
   push:
     branches: [dev]
 permissions:
@@ -113,6 +113,36 @@ jobs:
             /tools/scripts/worktree/lean_cache_shards.py
             /tools/scripts/worktree/lean_cache_topology.py
             /tools/scripts/worktree/lean_release_index.py
+      - name: Read the pinned scoped Lake seed inputs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: 3965a19507e1736dfd1a6239cd9b0d0b4c12df32
+          path: lake-seed-observations
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/scripts/maintenance_log.py
+            /tools/scripts/report/lean-report-selection.py
+            /tools/scripts/worktree/
+            /tools/lean-inspector/
+            /tools/lean-inspector-reg/
+            /tools/lean-inspector-interface/
+      - name: Read the pinned historical benchmark issuer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: 2357651bf339ec2e691a62f4a8dc8445a09276d4
+          path: lake-seed-historical
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/scripts/maintenance_log.py
+            /tools/scripts/report/lean-report-selection.py
+            /tools/scripts/worktree/
+            /tools/lean-inspector/
+            /tools/lean-inspector-reg/
+            /tools/lean-inspector-interface/
       - name: Package the installed fetch command and admission inputs
         env:
           PLANNER_ASSET: ${{ matrix.asset }}
@@ -135,6 +165,7 @@ jobs:
             mkdir -p "$package/lib/checkpoint/$(dirname "$path")"
             cp "checkpoint-observations/$path" "$package/lib/checkpoint/$path"
           done < "$checkpoint_inputs"
+          compiler-cache/target/release/trureturing-compiler-publication --package-lake-seed lake-seed-observations lake-seed-historical "$package/lib/lake-seed"
           install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-compiler-publication,trureturing-report-admission,trureturing-lean-cache-fetch} "$package/bin/"
           "$package/bin/trureturing-lean-cache-fetch" --package-scripts "$package/bin"
           install -m 644 compiler-cache/{cache.json,registry.json} "$package/bin/"
@@ -164,6 +195,29 @@ jobs:
               --ignored --exact installed::checkpoint --nocapture
           echo "ELAN_HOME=$ELAN_HOME" >> "$GITHUB_ENV"
           echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: Replay scoped Lake seed restore with actual Lake products
+        env:
+          PLANNER_ASSET: ${{ matrix.asset }}
+        run: |
+          case "${PLANNER_ASSET#chrono-cache-}" in
+            linux-x86_64) digest=e25e7eefed8eca69f3bed4db055993b1acfd6771371871c6db8a6a2a18032687 ;;
+            linux-aarch64) digest=cca536a6dda5630c6493ed0815b9cd735dd961f598f4e0933c31573508947864 ;;
+            macos-aarch64) digest=453cba0a682582ed238f680d8bc4de56725bdff0986fe4b20f9c65ce4c4a932f ;;
+            *) exit 2 ;;
+          esac
+          asset="trureturing-compiler-cache-${PLANNER_ASSET#chrono-cache-}.tar.gz"
+          old="$RUNNER_TEMP/previous-compiler-cache"
+          mkdir "$old"
+          curl --fail --silent --show-error --location \
+            "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiler-cache-v0.1.0-alpha.22.pr.218/$asset" \
+            --output "$old/$asset"
+          echo "$digest  $old/$asset" | shasum -a 256 --check
+          tar -xzf "$old/$asset" -C "$old"
+          COMPILER_CACHE_PACKAGE="$RUNNER_TEMP/trureturing-compiler-cache" \
+          PREVIOUS_COMPILER_PUBLICATION="$old/trureturing-compiler-cache/bin/trureturing-compiler-publication" \
+          LAKE_SEED_CURRENT="$PWD/lake-seed-observations" LAKE_SEED_HISTORICAL="$PWD/lake-seed-historical" \
+            cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
+              --ignored --exact installed::lake_seed --nocapture
       - name: Produce and consume a sparse plan from the packaged compiler
         env:
           PLANNER_ASSET: ${{ matrix.asset }}

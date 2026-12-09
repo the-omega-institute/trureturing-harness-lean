@@ -71,7 +71,17 @@ def observe_checkout(binary, directory, state):
         return {"binding": encode_binding(binding(workspace, state)), "owner": current_owner(workspace)}
 
 
-def observe_plan(binary, directory, state, args):
+def plan_inputs(workspace, record, requested):
+    from lean_artifact_inventory import import_closure, project_imports, workspace_modules
+
+    scope = requested
+    if requested:
+        modules = workspace_modules(workspace)
+        scope = sorted(import_closure(project_imports(workspace, modules), requested))
+    return {"entries": record["entries"], "layout": record["layout"], "scope": scope}
+
+
+def observe_plan(binary, directory, state, args, installer=None):
     import argparse
     from pathlib import Path
 
@@ -80,29 +90,32 @@ def observe_plan(binary, directory, state, args):
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--target", action="append")
     targets.add_argument("--targets-file", type=Path)
+    if installer:
+        parser.add_argument("--preparation", type=Path)
+        parser.add_argument("--require-complete", action="store_true")
     options = parser.parse_args(args)
     requested = options.targets_file.read_text(encoding="utf-8").split() if options.targets_file else options.target
+    if installer and options.preparation and (requested is not None or state != "complete"):
+        parser.error("preparation requires a complete, unscoped install")
     workspace = open_workspace(binary, directory)
+    if installer:
+        return installer(workspace, state, options, requested, plan_inputs)
     from lean_actions_shards import binding, read_index
-    from lean_artifact_inventory import import_closure, project_imports, workspace_modules
     from lean_cache_release import tools_install_guard
 
     with tools_install_guard(workspace):
         record = read_index(options.index, binding(workspace, state), state)
         if record is None:
             raise ValueError("Actions shard index missing")
-        scope = requested
-        if requested:
-            modules = workspace_modules(workspace)
-            scope = sorted(import_closure(project_imports(workspace, modules), requested))
-        return {"entries": record["entries"], "layout": record["layout"], "scope": scope}
+        return plan_inputs(workspace, record, requested)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[1] == "restore-plan":
-        result = observe_plan(*sys.argv[2:5], sys.argv[5:])
+    if len(sys.argv) > 2 and sys.argv[1] in {"restore-plan", "install"}:
+        installer = install if sys.argv[1] == "install" else None
+        result = observe_plan(*sys.argv[2:5], sys.argv[5:], installer)
     elif len(sys.argv) == 2:
         result = decode(sys.argv[1])
     else:
         result = observe_checkout(*sys.argv[1:])
-    json.dump(result, sys.stdout, separators=(",", ":"))
+    print(json.dumps(result, separators=(",", ":")))

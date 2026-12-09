@@ -299,6 +299,38 @@ mod installed {
     }
 
     #[test]
+    #[ignore = "requires the assembled compiler package"]
+    fn actions_shard_install() {
+        let fixture = shard_checkout("shard-install");
+        let script = fixture.0.join("install.py");
+        fs::write(&script, include_bytes!("fixtures/actions_shard_install.py")).unwrap();
+        let result = Command::new("python3")
+            .current_dir(&fixture.0)
+            .env("GITHUB_RUN_ID", "17")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env(
+                "GITHUB_REF",
+                "refs/heads/integration-ci-shard-install-tests",
+            )
+            .env("GITHUB_EVENT_NAME", "push")
+            .env("GITHUB_REF_PROTECTED", "true")
+            .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .env_remove("STRATALINT_SHARD_VERIFICATION")
+            .arg("-B")
+            .arg(script)
+            .arg(package())
+            .arg(&fixture.0)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
     #[ignore = "requires the assembled compiler package and pinned Lake"]
     fn checkpoint() {
         Drivers::stage("checkpoint", &[("checkpoint.py", checkpoint_driver())])

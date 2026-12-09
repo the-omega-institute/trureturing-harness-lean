@@ -33,9 +33,27 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /.editorconfig
+            /Directory.Build.props
+            /Directory.Packages.props
+            /global.json
+            /tools/Architecture/
+            /tools/StrataLint.Engine/
+            /tools/StrataLint.Engineering/
+            /tools/StrataLint.Lean/
+            /tools/StrataLint.Runtime/
+            /tools/Trureturing.Truth/
             /tools/lean-inspector/DependencyReadoutMain.lean
             /tools/lean-inspector/InformationSourceFixture.lean
             /tools/lean-inspector/LeanInformationAuditRegAnalysis/OutputSyntax.lean
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-harness-scribe
+          ref: 514938980c256ae0c0fb55f46736f8b506033c50
+          path: pinned-scribe-source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /tools/StrataLint.Engine/Runtime/GitRepositorySnapshotReader.cs
       - name: Download the pinned predecessor asset
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,8 +89,9 @@ jobs:
           binary="$CARGO_TARGET_DIR/release/trureturing-compiled-judge-runtime"
           asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
           base="$RUNNER_TEMP/compiled-judge-base/${asset##*/}"
-          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$asset" --base-archive "$base"
-          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz" --base-archive "$base"
+          reader="pinned-scribe-source/tools/StrataLint.Engine/Runtime/GitRepositorySnapshotReader.cs"
+          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$asset" --base-archive "$base" --snapshot-reader "$reader"
+          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz" --base-archive "$base" --snapshot-reader "$reader"
           cmp "$asset" "$RUNNER_TEMP/repeat.tar.gz"
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"

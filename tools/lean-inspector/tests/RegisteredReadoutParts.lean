@@ -1,0 +1,4 @@
+import LeanInformationAuditRegTests.DependencyReadoutTests
+#check LeanInformationAuditRegTests.DependencyReadoutTests.check
+
+#eval LeanInformationAuditRegTests.DependencyReadoutTests.check

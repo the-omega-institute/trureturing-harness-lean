@@ -1,4 +1,22 @@
-# Chrono Harness 仓库起点
+# trureturing Lean Inspector
+
+The scoped report producer consumes Lean module artifacts from trureturing. The host supplies its Lake workspace, registered module list, source files and toolchain. The Inspector, interface and Reg package sources here come from the trureturing-tools version linked below. Their paths under `tools/` are part of the Lake package contract. [Original sources and license](https://github.com/the-omega-institute/trureturing-tools/tree/5a17078b4607192c1d45da7fd22163f6f5ab818f/tools/lean-inspector)
+
+Build the scoped assembler using the repository Rust toolchain.
+
+```sh
+cargo build --manifest-path scoped-report/Cargo.toml --locked --release
+install -d tools/lean-inspector/bin
+install -m 755 scoped-report/target/release/trureturing-scoped-report tools/lean-inspector/bin/
+```
+
+The platform archive contains the tested assembler and its scoped report command. After stripping one directory, use `tools/lean-inspector` as the mise bin path. The entry accepts `trureturing-lean-report produce --repository PATH --report OUTPUT --targets MODULES`.
+
+In the consuming workspace, `make lean-report-scoped LEAN_TARGETS='<module>'` runs Lake scope discovery and extraction. The Inspector streams each canonical module row to the Rust assembler. The independently captured request fixes its module name, source path, SHA-256 and ordered imports. The assembler requires exactly one matching row per requested module before replacing the output. It preserves declaration bytes. The Inspector validates provenance, material archives, templates and the input attestation before publication.
+
+`scoped-report/src/policy.rs` implements the scope decision for the CLI and Verus. The proof covers ordered byte identities and nonempty completeness. Input capture, JSON encoding and parsing, Lean extraction, SHA-256 and filesystem operations supply the external facts. The native tests check partial, changed, reordered and extra rows and preservation of the existing report after rejection.
+
+## Chrono Harness 仓库起点
 
 点击 GitHub 的 **Use this template → Create a new repository**，创建并克隆你的仓库。安装 mise 后，在仓库根目录执行以下命令。
 

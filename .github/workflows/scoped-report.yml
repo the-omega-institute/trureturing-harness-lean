@@ -1,0 +1,185 @@
+name: Scoped report
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  scoped-report:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - if: matrix.platform != 'linux-aarch64'
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Build and test the report assembler
+        run: |
+          cargo fmt --manifest-path scoped-report/Cargo.toml --check
+          cargo test --manifest-path scoped-report/Cargo.toml --locked
+          cargo build --release --locked --manifest-path scoped-report/Cargo.toml
+      - name: Verify the production scope policy
+        if: matrix.platform != 'linux-aarch64'
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          mise trust
+          mise install http:verus
+          verifier=$(mise which verus)
+          "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 \
+            scoped-report/src/policy.rs -o "$RUNNER_TEMP/scoped-policy.rlib"
+          "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 \
+            scoped-report/examples/package.rs -o "$RUNNER_TEMP/scoped-package.rlib"
+      - name: Install the Python used by Inspector checks
+        if: matrix.platform != 'linux-aarch64'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
+      - name: Install the repository's Lean compiler
+        if: matrix.platform != 'linux-aarch64'
+        env:
+          MISE_CEILING_PATHS: ${{ github.workspace }}/tools
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lean-toolchain-target
+        working-directory: tools/lean-toolchain
+        run: |
+          mise trust
+          mise install http:elan-init
+          mise exec http:elan-init -- cargo run --locked --release -- \
+            "$GITHUB_WORKSPACE/lean-toolchain" --github-path "$GITHUB_PATH"
+      - name: Exercise the installed runner on the registered Inspector sources
+        if: matrix.platform != 'linux-aarch64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mise install http:chrono-harness
+          harness=$(mise which chrono-harness)
+          receipts="$RUNNER_TEMP/inspector-native"
+          mkdir "$receipts"
+          "$harness" native-source-v1 lean-check \
+            tools/lean-inspector/LeanInformationAudit/Sha256.lean \
+            tools/lean-inspector/tests/sha256-known-answer.json > "$receipts/lean.json"
+          "$harness" native-source-v1 python-unittest \
+            tools/lean-inspector/scoped.py \
+            tools/lean-inspector/tests/test_streaming.py > "$receipts/python.json"
+          "$harness" native-source-v1 lean-check \
+            tools/lean-inspector/InformationSourceFixture.lean \
+            tools/lean-inspector/tests/RegisteredMetadataReadout.lean > "$receipts/metadata.json"
+      - name: Preserve compiler and unittest receipts
+        if: matrix.platform != 'linux-aarch64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: inspector-native-${{ matrix.platform }}
+          path: ${{ runner.temp }}/inspector-native/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Prepare the registered Lake host
+        if: matrix.platform == 'linux-x86_64'
+        run: mise exec http:chrono-harness -- bash tools/lean-inspector/check-environment.sh github
+      - name: Compile the typed source interface with its registered D5 consumer
+        if: matrix.platform == 'linux-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="${STRATALINT_NATIVE_SOURCE_ROOT:?missing registered Lake host}"
+          cd "$host/tools/lean-inspector-interface"
+          archive="$RUNNER_TEMP/registered-source"
+          mkdir "$archive"
+          harness=$(cd "$GITHUB_WORKSPACE" && mise which chrono-harness)
+          lean_path=$(lake env printenv LEAN_PATH)
+          for unit in Core Analysis.Source Implementation Registration Catalog; do
+            module="LeanInformationAuditInterface.Contract.$unit"
+            fixture="tests/Registered${unit##*.}.lean"
+            lake build "+$module:olean"
+            rel="${module//./\/}"
+            (
+              cd "$GITHUB_WORKSPACE"
+              export LEAN_PATH="$lean_path"
+              "$harness" native-source-v1 lean-check \
+                "tools/lean-inspector-interface/$rel.lean" "tools/lean-inspector-interface/$fixture" \
+                > "$archive/${unit##*.}-receipt.json"
+            )
+            object="$host/.lake/build/lean-inspector/interface/lib/lean/$rel.olean"
+            cp "$object" "$archive/${unit##*.}.olean"
+            sha256sum "$rel.lean" "$fixture" "$archive/${unit##*.}.olean" >> "$archive/SHA256SUMS"
+          done
+          cd "$host/tools/lean-inspector-reg"
+          reg_lean_path=$(lake env printenv LEAN_PATH)
+          lean_path="$reg_lean_path"
+          (
+            cd "$GITHUB_WORKSPACE"
+            export LEAN_PATH="$lean_path"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/LeanInformationAuditRegTests/DependencyReadoutTests.lean \
+              tools/lean-inspector/tests/RegisteredReadoutParts.lean > "$archive/readout-parts-receipt.json"
+          )
+          cd "$host/tools/lean-inspector"
+          lean_path=$(lake env printenv LEAN_PATH)
+          (
+            cd "$GITHUB_WORKSPACE"
+            export LEAN_PATH="$lean_path"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/LeanInformationAudit/Contract/InputDiscovery.lean \
+              tools/lean-inspector/tests/RegisteredInputDiscovery.lean > "$archive/input-discovery-receipt.json"
+            mkdir -p "$archive/imports"
+            jq -r '.scripts[] | select(.id == "scoped-report-policy") | .actions[] |
+              select(.tool == "chrono-harness" and .argv[1] == "lean-import") |
+              [.operation] + .argv | @tsv' .chrono-harness/projects.json |
+            while IFS=$'\t' read -r operation mode kind source consumer source_module consumer_module; do
+              search="$lean_path"
+              case "$operation" in
+                verify.inspector-reg-import-*|verify.inspector-wire-*|verify.inspector-compiler-control-*|verify.inspector-reg-fixture-*|verify.inspector-catalog-consumer-*) search="$reg_lean_path" ;;
+              esac
+              LEAN_PATH="$search" "$harness" "$mode" "$kind" "$source" "$consumer" "$source_module" "$consumer_module" \
+                > "$archive/imports/$operation.json"
+            done
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/Inspector.lean \
+              tools/lean-inspector/tests/RegisteredInspector.lean > "$archive/producer-receipt.json"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/LeanInformationAudit/DependencyReadout.lean \
+              tools/lean-inspector/tests/RegisteredDependencyReadout.lean > "$archive/dependency-reader-receipt.json"
+            "$harness" native-source-v1 lean-check \
+              tools/lean-inspector/DependencyReadoutMain.lean \
+              tools/lean-inspector/tests/RegisteredReadoutCommand.lean > "$archive/readout-command-receipt.json"
+          )
+          printf '%s\n' '{"modules":["LeanInformationAuditInterface.Contract.Core","MissingRegisteredInspectorModule"]}' > "$archive/readout-request.json"
+          lake env lean --run DependencyReadoutMain.lean "$archive/readout-request.json" "$archive/readout-result.json"
+          jq -e '.modules | length == 2 and .[0].status == "ok" and
+            any(.[0].declarations[]; .name == "LeanInformationAudit.Contract.Ref") and
+            .[1].status == "read_failed" and (.[1].detail | contains("raw.missing_olean"))' "$archive/readout-result.json"
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD > "$archive/inspector-revision"
+          git -C "$host" rev-parse HEAD > "$archive/host-revision"
+          lean --version > "$archive/lean-version"
+      - name: Preserve the typed source compiler output
+        if: matrix.platform == 'linux-x86_64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: inspector-registered-source-linux-x86_64
+          path: ${{ runner.temp }}/registered-source/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Package the host-facing scoped report command
+        run: |
+          cargo run --locked --release --example package --manifest-path scoped-report/Cargo.toml -- \
+            scoped-report/target/release/trureturing-scoped-report \
+            "$RUNNER_TEMP/trureturing-lean-report-${{ matrix.platform }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-lean-report-${{ matrix.platform }}
+          path: ${{ runner.temp }}/trureturing-lean-report-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3

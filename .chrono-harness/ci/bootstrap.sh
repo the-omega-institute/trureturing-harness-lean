@@ -17,3 +17,4 @@ sh .chrono-harness/install-tools.sh
 printf '%s\n' "$stage" >> "$GITHUB_PATH"
 mise bin-paths >> "$GITHUB_PATH"
 
+bash tools/lean-inspector/check-environment.sh github

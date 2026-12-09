@@ -94,6 +94,12 @@
           "test:report-prepare-policy"
         ],
         "report_path": ".chrono-harness/state/report-prepare-policy/check.json"
+      },
+      "compiler-cache-tests": {
+        "tests": [
+          "test:compiler-cache-tests"
+        ],
+        "report_path": ".chrono-harness/state/compiler-cache-tests/check.json"
       }
     },
     "shared_operations": {},

@@ -1,0 +1,124 @@
+--- a/tools/scripts/worktree/lean_artifact_inventory.py
++++ b/tools/scripts/worktree/lean_artifact_inventory.py
+@@ -88,4 +88,12 @@
+     binding = interface_binding(root)
+     return Path(binding["config_dir"]) if binding else INTERFACE
++
++
++# The installed launcher supplies paths selected from the issuer input manifest.
++compiler_cache_inputs = json.loads(os.environ.get("COMPILER_CACHE_INSPECTOR_INPUTS", "{}"))
++
++
++def workspace_input(root, relative):
++    return Path(compiler_cache_inputs.get(relative.as_posix(), root / relative))
+
+
+@@ -132,5 +140,5 @@
+ def workspace_modules(root: Path) -> dict[str, Module]:
+     """Read the current project source set without building any Lean target."""
+-    reg_inspector_config = tomllib.loads((root / REG_INSPECTOR / "lakefile.toml").read_text())
++    reg_inspector_config = tomllib.loads(workspace_input(root, REG_INSPECTOR / "lakefile.toml").read_text())
+     reg_inspector_globs = {
+         pattern
+@@ -147,5 +155,5 @@
+         directories.append(INTERFACE)
+     for directory in directories:
+-        config = tomllib.loads((root / directory / "lakefile.toml").read_text())
++        config = tomllib.loads(workspace_input(root, directory / "lakefile.toml").read_text())
+         build = Path(os.path.normpath(directory / config.get("buildDir", ".lake/build")))
+         packages[directory] = (config["name"], build.relative_to(PROJECT_BUILD))
+@@ -163,4 +171,5 @@
+     ).stdout
+     names = set(os.fsdecode(sources).split("\0"))
++    names.update(compiler_cache_inputs)
+     if packaged:
+         names.update(inspector_release_sources(root, pin, bundled_interface=not binding))
+@@ -170,5 +179,5 @@
+     for name in sorted(names):
+         source = Path(name)
+-        if source.suffix != ".lean" or source.name == "lakefile.lean" or not (root / source).is_file():
++        if source.suffix != ".lean" or source.name == "lakefile.lean" or not workspace_input(root, source).is_file():
+             continue
+         relative = source.relative_to("src") if source.parts[0] == "src" else source
+@@ -211,5 +220,5 @@
+     headers = subprocess.run(
+         ["lean", "--deps-json", "--stdin"], cwd=root, check=True,
+-        input="".join(f"{modules[name].source.as_posix()}\n" for name in names),
++        input="".join(f"{workspace_input(root, modules[name].source)}\n" for name in names),
+         text=True, stdout=subprocess.PIPE,
+     )
+--- a/tools/scripts/worktree/lean_module_cache.py
++++ b/tools/scripts/worktree/lean_module_cache.py
+@@ -265,5 +265,5 @@
+
+ def dependency_inputs(root, directory, config):
+-    manifest = root / directory / 'lake-manifest.json'
++    manifest = inventory.workspace_input(root, directory / 'lake-manifest.json')
+     lock = json.loads(manifest.read_bytes()) if manifest.is_file() else {}
+     packages = sorted(lock.pop('packages', []), key=lambda row: row['name'])
+@@ -372,10 +372,9 @@
+     for package in {modules[n].package for n in graph}:
+         directory = directories[package]
+-        path = root / directory
+-        dsl = path / 'lakefile.lean'
++        dsl = inventory.workspace_input(root, directory / 'lakefile.lean')
+         if dsl.is_file():
+             config = {'lakefile.lean': file_digest(dsl)}
+         else:
+-            config = tomllib.loads((path / 'lakefile.toml').read_text())
++            config = tomllib.loads(inventory.workspace_input(root, directory / 'lakefile.toml').read_text())
+         pins[package] = dependency_inputs(root, directory, config)
+         configs[package] = {k: v for k, v in config.items() if k != 'require'}
+@@ -386,5 +385,5 @@
+         module = modules[name]
+         dependencies = sorted(graph[name])
+-        source = file_digest(root / module.source)
++        source = file_digest(inventory.workspace_input(root, module.source))
+         settings = module_settings(configs[module.package], name)
+         # Overlay construction and plugin targets have additional dependencies
+--- a/tools/scripts/worktree/lean_generation_facets.py
++++ b/tools/scripts/worktree/lean_generation_facets.py
+@@ -50,9 +50,7 @@
+
+ def utility_inputs(root, requested=None, *, scope_inputs=None):
+-    project = 'tools/StrataLint.Lean/StrataLint.Lean.csproj'
+-    # Run the snapshot's own utility parser to bind claims outside Lean imports.
+-    subprocess.run(['dotnet', 'build', project, '-c', 'Release', '--nologo',
+-                    '--verbosity', 'quiet'], cwd=root, check=True, stdout=subprocess.DEVNULL)
+-    dll = 'tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll'
++    dll = os.environ.get('COMPILER_CACHE_UTILITY_READER')
++    if dll is None:
++        raise FileNotFoundError('the installed cache launcher requires an explicit utility reader')
+     command = ['dotnet', dll, 'lean-utility-input']
+     args = [] if requested is None else ['--targets', ' '.join(sorted(requested))]
+--- a/tools/scripts/worktree/lean_cache_release.py
++++ b/tools/scripts/worktree/lean_cache_release.py
+@@ -252,7 +252,10 @@
+ def release_key(root):
+     selection = report_selection.Selection(root)
+     selection.validate('lean-report')
+-    registered = selection.data.get('report_execution')
++    return registered_release_key(root, selection.data.get('report_execution'))
++
++
++def registered_release_key(root, registered):
+     if registered is None:
+         raise ValueError("Release key requires registered execution")
+     environment = {name: os.environ.get(name, '') for name in registered['environment']}
+@@ -870,5 +873,5 @@
+ def snapshot_manifest(partition, tag, stage, deadline, expected=None, verification=False, metadata=None, *,
+-                      cache_key, expect_draft=False):
++                      cache_key, expect_draft=False, matches_expected=None):
+     """Validate the small manifest and inventory before confirming or restoring a snapshot."""
+     if metadata is None:
+         metadata = json.loads(gh(deadline, "api", f"repos/{REPO}/releases/tags/{tag}"))
+@@ -907,7 +910,8 @@
+         if publication_id.split("-")[1] != commit[:12]:
+             raise ValueError("snapshot partition or source attribution mismatch")
+         datetime.datetime.strptime(publication_id.split("-")[2], "%Y%m%dT%H%M%S%fZ")
+-    if expected is not None and any(manifest.get(key) != value for key, value in expected.items()):
++    if expected is not None and not (matches_expected(manifest, expected) if matches_expected else
++                                     all(manifest.get(key) == value for key, value in expected.items())):
+         raise ValueError("snapshot does not match this exact publication")
+     if physical:
+         import lean_release_volume_remote as remote

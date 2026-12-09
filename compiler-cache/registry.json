@@ -1,0 +1,13 @@
+{
+  "artifacts": [
+    {
+      "owner": "lean",
+      "path": "restored",
+      "kind": "lean-compiler",
+      "tracked": false
+    }
+  ],
+  "operations": [
+    "lake.build"
+  ]
+}

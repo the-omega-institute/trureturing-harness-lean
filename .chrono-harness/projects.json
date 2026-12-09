@@ -24,9 +24,159 @@
     "benchmark-producer-inputs",
     "benchmark-producer-inputs-policy",
     "report-prepare",
-    "report-prepare-policy"
+    "report-prepare-policy",
+    "compiler-cache",
+    "compiler-cache-tests",
+    "compiler-cache-policy",
+    "compiler-cache-publication",
+    "compiler-cache-report",
+    "compiler-cache-route",
+    "compiler-cache-fixtures"
   ],
-  "projects": [],
+  "projects": [
+    {
+      "id": "compiler-cache",
+      "kind": "production",
+      "language": "rust",
+      "root": "compiler-cache/src",
+      "manifest": "compiler-cache/Cargo.toml",
+      "lockfile": "compiler-cache/Cargo.lock",
+      "test_project": "compiler-cache-tests",
+      "actions": {
+        "build": {
+          "operation": "build.compiler-cache",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "compiler-cache-tests",
+      "kind": "test",
+      "language": "rust",
+      "root": "compiler-cache/tests",
+      "tests_for": "compiler-cache",
+      "actions": {
+        "execute": {
+          "operation": "test.compiler-cache-cargo",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--all-targets",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo"
+          ]
+        },
+        "admission": {
+          "operation": "test.compiler-cache-fixtures",
+          "tool": "sh",
+          "argv": [
+            "-c",
+            "export MISE_TRUSTED_CONFIG_PATHS=\"$PWD/.chrono-harness/compiler-cache/mise.toml\"\nexec mise -C .chrono-harness/compiler-cache exec http:chrono-cache -c 'planner=$(mise which chrono-cache) && exec python3 -B ../../compiler-cache/tests/admission.py \"$planner\" ../state/compiler-cache/cargo/release/trureturing-compiler-cache'"
+          ]
+        },
+        "prove-policy": {
+          "operation": "verify.compiler-cache-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-policy.rlib,dep-info={operation_state}/verify.compiler-cache-policy.rlib.d",
+            "compiler-cache/src/main.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "prove-route": {
+          "operation": "verify.compiler-cache-route",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-route.rlib,dep-info={operation_state}/verify.compiler-cache-route.rlib.d",
+            "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-route.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "prove-publication": {
+          "operation": "verify.compiler-cache-publication",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-publication.rlib,dep-info={operation_state}/verify.compiler-cache-publication.rlib.d",
+            "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-publication.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "prove-report": {
+          "operation": "verify.compiler-cache-report",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-report.rlib,dep-info={operation_state}/verify.compiler-cache-report.rlib.d",
+            "compiler-cache/src/bin/trureturing-report-admission.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-report.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        }
+      }
+    }
+  ],
   "scripts": [
     {
       "id": "compiled-judge",

@@ -17,7 +17,7 @@ SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
-MANAGED_COUNT = 39
+MANAGED_COUNT = 40
 SOURCE_COUNT = 181
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
 MANAGED_INPUTS = (
@@ -104,9 +104,11 @@ def publish(root, payload):
         env=dict(os.environ, MSBUILDDISABLENODEREUSE="1"),
         check=True,
     )
+    symbols = payload / "managed" / "StrataLint.Lean.pdb"
     for debug_info in (payload / "managed").rglob("*.pdb"):
-        debug_info.unlink()
-    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
+        if debug_info != symbols:
+            debug_info.unlink()
+    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.pdb", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
         if not (payload / "managed" / name).is_file():
             raise ValueError(f"dotnet publish is missing {name}")
     files = [path for path in (payload / "managed").rglob("*") if path.is_file()]

@@ -49,6 +49,11 @@ fn approved_seed_drivers() -> [(&'static str, &'static [u8]); 2] {
     ]
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn actions_shard_index_fixture() -> &'static [u8] {
+    include_bytes!("fixtures/actions_shard_index.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod installed {
     use super::*;
@@ -116,10 +121,8 @@ mod installed {
         drivers.run("approved_seed_route.py", &[package().into()]);
     }
 
-    #[test]
-    #[ignore = "requires the assembled compiler package"]
-    fn actions_shard_identity() {
-        let fixture = Drivers::stage("shard-identity", &[
+    fn shard_checkout(name: &str) -> Drivers {
+        let fixture = Drivers::stage(name, &[
             ("lean-toolchain", b"leanprover/lean4:v4.35.0"),
             ("lakefile.toml", b"name = 'fixture'"),
             ("Meta/FILEMAP.toml", br#"files = [{pattern = "Meta/ci-cache-paths.json"}]"#),
@@ -153,6 +156,14 @@ mod installed {
                     .success()
             );
         }
+        fixture
+    }
+
+    #[test]
+    #[ignore = "requires the assembled compiler package"]
+    fn actions_shard_identity() {
+        let fixture = shard_checkout("shard-identity");
+        let root = &fixture.0;
         let package = package();
         let executable = package.join("bin/trureturing-compiler-cache");
         let wire = package.join("lib/checkpoint/tools/scripts/worktree/lean_actions_shards.py");
@@ -200,6 +211,92 @@ mod installed {
             compare(state, "17", "", 1);
         }
         compare("invalid", "17", "1", 2);
+    }
+
+    #[test]
+    #[ignore = "requires the assembled compiler package"]
+    fn actions_shard_plan() {
+        let fixture = shard_checkout("shard-plan");
+        let root = &fixture.0;
+        let package = package();
+        let compiler = package.join("bin/trureturing-compiler-cache");
+        let oracle = package.join("lib/checkpoint/tools/scripts/worktree/lean_actions_shards.py");
+        let generator = root.join("actions_shard_index.py");
+        fs::write(&generator, actions_shard_index_fixture()).unwrap();
+        let index = root.join("index.json");
+        let variables = [
+            ("GITHUB_RUN_ID", "17"),
+            ("GITHUB_RUN_ATTEMPT", "1"),
+            ("GITHUB_REF", "refs/heads/dev"),
+        ];
+        assert!(
+            Command::new("python3")
+                .current_dir(root)
+                .envs(variables)
+                .args(["-I", "-B"])
+                .arg(generator)
+                .arg(&package)
+                .arg(root)
+                .arg(&index)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let compare = |extra: &[&str], expected: i32| {
+            let mut historical = Command::new("python3");
+            historical
+                .arg("-B")
+                .arg(&oracle)
+                .args(["restore-plan", "--state", "complete"]);
+            let mut candidate = Command::new(&compiler);
+            candidate
+                .arg("actions-shard-restore-plan")
+                .arg(root)
+                .arg("complete");
+            let results = [historical, candidate].map(|mut command| {
+                let output = command
+                    .current_dir(root)
+                    .envs(variables)
+                    .arg("--index")
+                    .arg(&index)
+                    .args(extra)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(expected),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if expected == 0 {
+                    serde_json::from_slice(&output.stdout).unwrap()
+                } else {
+                    serde_json::Value::Null
+                }
+            });
+            assert_eq!(results[0], results[1]);
+            results.into_iter().next().unwrap()
+        };
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        let mut expected = record["entries"].clone();
+        expected.as_object_mut().unwrap().remove("report");
+        assert_eq!(compare(&[], 0), expected);
+        fs::write(root.join("empty.txt"), "").unwrap();
+        assert_eq!(
+            compare(&["--targets-file", "empty.txt"], 0),
+            serde_json::json!({})
+        );
+        record["binding"].as_object_mut().unwrap().remove("runtime");
+        fs::write(&index, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(compare(&[], 0), expected);
+        record["binding"]["execution"] = serde_json::json!("unexpected");
+        fs::write(&index, serde_json::to_vec(&record).unwrap()).unwrap();
+        compare(&[], 1);
+        compare(
+            &["--target", "D5.Example", "--targets-file", "empty.txt"],
+            2,
+        );
     }
 
     #[test]

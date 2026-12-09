@@ -18,6 +18,14 @@ fn identity_wire_reader() -> &'static str {
     )
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn plan_wire_reader() -> &'static str {
+    concat!(
+        include_str!("python_json_wire.py"),
+        "\njson.dump(observe_plan(*sys.argv[1:4], sys.argv[4:]), sys.stdout, separators=(',', ':'))\n"
+    )
+}
+
 /// The complete runtime domain binds the platform, toolchain and schema.
 /// The historical address includes every observed field except the added runtime.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
@@ -25,6 +33,21 @@ fn identity_wire_reader() -> &'static str {
 ))]
 pub fn address_membership(runtime: bool, common: bool) -> (bool, bool) {
     (runtime || common, !runtime)
+}
+
+/// Complete recovery skips reports. An explicit scope includes only the extras
+/// and groups intersecting the Lake import closure. An empty scope selects nothing.
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures selected ==
+    ((!scoped && !report) || (scoped && nonempty && (extras || intersects))),
+))]
+pub fn restore_entry(
+    scoped: bool,
+    nonempty: bool,
+    report: bool,
+    extras: bool,
+    intersects: bool,
+) -> bool {
+    (!scoped && !report) || (scoped && nonempty && (extras || intersects))
 }
 
 /// A seed index may name its immutable snapshot only after all required inventories agree.
@@ -56,6 +79,26 @@ pub fn seed_shard(modules: usize) -> bool {
     modules >= 1 && modules <= 4
 }
 
+#[cfg(test)]
+#[test]
+fn scoped_and_unscoped_restore_membership() {
+    for (scoped, nonempty, extras, report, intersects, expected) in [
+        (false, false, false, false, false, true),
+        (false, false, false, true, false, false),
+        (false, false, true, false, false, true),
+        (true, false, true, false, false, false),
+        (true, true, true, false, false, true),
+        (true, true, false, false, true, true),
+        (true, true, false, false, false, false),
+        (true, true, false, true, false, false),
+    ] {
+        assert_eq!(
+            restore_entry(scoped, nonempty, report, extras, intersects),
+            expected
+        );
+    }
+}
+
 #[cfg(any(test, verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn seed_fixtures() -> &'static str {
@@ -78,8 +121,8 @@ fn command_layout_sizes_match_seed_policy() {
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        address_membership, complete_seed, identity_wire_reader, seed_group, seed_shard,
-        wire_reader,
+        address_membership, complete_seed, identity_wire_reader, plan_wire_reader, restore_entry,
+        seed_group, seed_shard, wire_reader,
     };
     use crate::digest;
     use serde::{Deserialize, Serialize};
@@ -200,6 +243,64 @@ pub(super) mod runtime {
             address: observed.binding.addresses()?,
             owner: observed.owner,
         })?)
+    }
+
+    pub(crate) fn checkout_plan(
+        root: &Path,
+        state: &Path,
+        args: &[std::path::PathBuf],
+    ) -> Result<std::process::ExitCode, Box<dyn Error>> {
+        let output = Command::new("python3")
+            .args(["-I", "-B", "-c", plan_wire_reader()])
+            .arg(std::env::current_exe()?)
+            .arg(root)
+            .arg(state)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            return Ok(std::process::ExitCode::from(
+                if output.status.code() == Some(2) {
+                    2
+                } else {
+                    1
+                },
+            ));
+        }
+        #[derive(Deserialize)]
+        struct PlanInputs {
+            entries: Fields<String>,
+            layout: Fields<Vec<Vec<String>>>,
+            scope: Option<BTreeSet<String>>,
+        }
+        let observed: PlanInputs = serde_json::from_slice(&output.stdout)?;
+        let selected: Fields<_> = observed
+            .entries
+            .into_iter()
+            .filter(|(key, _)| {
+                let intersects = observed.scope.as_ref().is_some_and(|scope| {
+                    observed
+                        .layout
+                        .get(key)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|module| scope.contains(module))
+                });
+                restore_entry(
+                    observed.scope.is_some(),
+                    observed
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| !scope.is_empty()),
+                    key == "report",
+                    key == "extras",
+                    intersects,
+                )
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&selected)?);
+        Ok(std::process::ExitCode::SUCCESS)
     }
 
     fn decimal(value: &str) -> bool {

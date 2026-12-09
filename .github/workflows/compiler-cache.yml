@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/benchmark-lake-seed, feature/benchmark-lake-seed-packaged-source, feature/282-approved-release-seed, feature/284-candidate-release-restore, feature/protected-production-v4-fetch]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/benchmark-lake-seed, feature/benchmark-lake-seed-packaged-source, feature/282-approved-release-seed, feature/284-candidate-release-restore, feature/protected-production-v4-fetch, feature/actions-shard-restore-identity]
   push:
     branches: [dev]
 permissions:
@@ -179,6 +179,8 @@ jobs:
             --test package_replays -- --ignored --exact installed::approved_seed
           COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
             --test package_replays -- --ignored --exact installed::actions_shard_identity
+          COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
+            --test package_replays -- --ignored --exact installed::actions_shard_plan
           tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
       - name: Replay the packaged checkpoint commands with pinned Lean
         env:

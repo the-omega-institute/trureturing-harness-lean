@@ -41,6 +41,19 @@ pub enum Entry {
     FetchMathlib,
 }
 
+/// Only the Build entry may reuse an installed, byte- and mode-matched alternate.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (*selected == Entry::Build && issuer && stamp && alternate_matches),
+))]
+pub fn accepts_build_input(
+    selected: &Entry,
+    issuer: bool,
+    stamp: bool,
+    alternate_matches: bool,
+) -> bool {
+    matches!(selected, Entry::Build) && issuer && stamp && alternate_matches
+}
+
 /// Report production and archive restoration validate the registered producer sources.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache || *selected == Entry::PrepareVerifiedRelease)))]
 pub fn needs_report_inputs(selected: &Entry) -> bool {

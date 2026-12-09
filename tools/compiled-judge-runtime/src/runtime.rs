@@ -13,7 +13,9 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, needs_report_inputs, select, Action, Entry, Observed};
+    use crate::policy::{
+        accepts_build_input, entry, needs_report_inputs, select, Action, Entry, Observed,
+    };
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -47,8 +49,16 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const REPORT_INPUT: &str = "tools/scripts/report/lean-report-input.sh";
-    const INSTALLED_REPORT_INPUT: &str = "installed-report-input.sh";
+    const INSTALLED_BUILD_INPUTS: [(&str, &str); 2] = [
+        (
+            "tools/scripts/report/lean-report-input.sh",
+            "installed-report-input.sh",
+        ),
+        (
+            "tools/lean-inspector/build_inputs.py",
+            "installed-prepare-input.py",
+        ),
+    ];
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
@@ -204,9 +214,11 @@ mod native {
         }
         let mut paths = Vec::new();
         if matches!(entry, Entry::Build) {
-            let reference = package.join(INSTALLED_REPORT_INPUT);
-            require_file(&reference)?;
-            fs::copy(reference, stage.join(INSTALLED_REPORT_INPUT))?;
+            for (_, name) in INSTALLED_BUILD_INPUTS {
+                let reference = package.join(name);
+                require_file(&reference)?;
+                fs::copy(reference, stage.join(name))?;
+            }
         }
         let frozen_inputs = if needs_report_inputs(entry) {
             FROZEN_INPUTS
@@ -306,19 +318,23 @@ mod native {
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
             let mut observed = observation(root, path, expected)?;
-            if matches!(observed, Observed::Occupied)
-                && matches!(entry, Entry::Build)
-                && path == Path::new(REPORT_INPUT)
-                && root.join("Meta/tools-release.json").is_file()
-                && kind(&root.join("tools/.release-sha256"))?.is_some_and(|kind| kind.is_file())
-            {
-                // The installed aggregate can supply its published emission verifier.
-                // Compare its regular file and executable mode under the same install lock.
-                if matches!(
-                    observation(root, path, Some(&stage.join(INSTALLED_REPORT_INPUT)))?,
-                    Observed::Matching
-                ) {
-                    observed = Observed::Matching;
+            if matches!(observed, Observed::Occupied) && matches!(entry, Entry::Build) {
+                if let Some((_, reference)) = INSTALLED_BUILD_INPUTS
+                    .iter()
+                    .find(|(installed, _)| path == Path::new(installed))
+                {
+                    let issuer = root.join("Meta/tools-release.json").is_file();
+                    let stamp = kind(&root.join("tools/.release-sha256"))?
+                        .is_some_and(|kind| kind.is_file());
+                    let matching = issuer
+                        && stamp
+                        && matches!(
+                            observation(root, path, Some(&stage.join(reference)))?,
+                            Observed::Matching
+                        );
+                    if accepts_build_input(entry, issuer, stamp, matching) {
+                        observed = Observed::Matching;
+                    }
                 }
             }
             let indexed = matches!(observed, Observed::Absent)

@@ -49,6 +49,11 @@ fn approved_seed_drivers() -> [(&'static str, &'static [u8]); 2] {
     ]
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn actions_shard_index_fixture() -> &'static [u8] {
+    include_bytes!("fixtures/actions_shard_index.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod installed {
     use super::*;
@@ -217,11 +222,7 @@ mod installed {
         let compiler = package.join("bin/trureturing-compiler-cache");
         let oracle = package.join("lib/checkpoint/tools/scripts/worktree/lean_actions_shards.py");
         let generator = root.join("actions_shard_index.py");
-        fs::write(
-            &generator,
-            include_bytes!("fixtures/actions_shard_index.py"),
-        )
-        .unwrap();
+        fs::write(&generator, actions_shard_index_fixture()).unwrap();
         let index = root.join("index.json");
         let variables = [
             ("GITHUB_RUN_ID", "17"),

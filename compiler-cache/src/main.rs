@@ -272,13 +272,12 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::from(2);
             }
             match legacy_seed::runtime::checkout_plan(root, state, args) {
-                Ok(plan) => println!("{plan}"),
+                Ok(status) => return status,
                 Err(error) => {
                     eprintln!("Actions shard restore plan: {error}");
                     return std::process::ExitCode::FAILURE;
                 }
             }
-            Ok(())
         }
         [command, root, state] if command.as_os_str() == "actions-shard-identity" => {
             if !matches!(state.to_str(), Some("complete" | "resume")) {

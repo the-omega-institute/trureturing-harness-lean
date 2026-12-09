@@ -229,7 +229,7 @@ pub(super) mod runtime {
         root: &Path,
         state: &Path,
         args: &[std::path::PathBuf],
-    ) -> Result<String, Box<dyn Error>> {
+    ) -> Result<std::process::ExitCode, Box<dyn Error>> {
         let output = Command::new("python3")
             .args(["-I", "-B", "-c", wire_reader(), "restore-plan"])
             .arg(std::env::current_exe()?)
@@ -238,7 +238,14 @@ pub(super) mod runtime {
             .args(args)
             .output()?;
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            return Ok(std::process::ExitCode::from(
+                if output.status.code() == Some(2) {
+                    2
+                } else {
+                    1
+                },
+            ));
         }
         #[derive(Deserialize)]
         struct PlanInputs {
@@ -272,7 +279,8 @@ pub(super) mod runtime {
                 )
             })
             .collect();
-        Ok(serde_json::to_string(&selected)?)
+        println!("{}", serde_json::to_string(&selected)?);
+        Ok(std::process::ExitCode::SUCCESS)
     }
 
     fn decimal(value: &str) -> bool {

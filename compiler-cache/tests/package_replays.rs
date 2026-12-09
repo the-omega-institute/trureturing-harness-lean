@@ -292,6 +292,10 @@ mod installed {
         record["binding"]["execution"] = serde_json::json!("unexpected");
         fs::write(&index, serde_json::to_vec(&record).unwrap()).unwrap();
         compare(&[], 1);
+        compare(
+            &["--target", "D5.Example", "--targets-file", "empty.txt"],
+            2,
+        );
     }
 
     #[test]

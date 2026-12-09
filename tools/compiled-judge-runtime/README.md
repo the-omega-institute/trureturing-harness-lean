@@ -2,6 +2,8 @@
 
 The runtime supplies the compiler cache launcher, Inspector workspaces, compiled judge and typed-capacity test for trureturing. The existing PR #112 driver still runs the three stages and provides the four-target listing. The host pins both components and selects the runtime only when the aggregate `Meta/tools-release.json` entry is absent.
 
+The frozen entry also installs the compiler sources, project and lock files, build policy, and scripts listed in `frozen-inputs.txt`. The frozen report hashes these files through the host’s shared Lean producer registration. The archive takes them from the same pinned Git tree as the cache reader.
+
 ## Run
 
 With the archive extracted or installed by the host's versioned mise binding, put its executable and the pinned `trureturing-compiled-judge` on PATH. The runtime resolves its payload next to the physical executable.
@@ -47,3 +49,7 @@ COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
 ## Frozen refresh
 
 Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an installation with the aggregate pin absent. The runtime prepares the same source files and Reg workspace projections under the install lock. It installs and resolves the frozen driver from `HOST/Meta/frozen-refresh/mise.toml`, runs that driver with no arguments from the host root, and holds the shared lock until the child exits. The frozen driver selects its ledger and managed producer.
+
+With explicit roots, `--host-root HOST prepare "D5.First Reg.Second"` stages the registered sources under the same workspace lock and passes the original roots argument to the host-pinned `Meta/report-prepare` command. The caller selects its scope reader. A nonempty `STRATALINT_LEAN_PRODUCER_DLL` is passed through for validation by the preparer. Otherwise the workspace supplies its published Lean DLL.
+
+For full report preparation, `--host-root HOST prepare-full` stages the same registered workspace and invokes the host-pinned preparer with `--full`. The caller provides `FULL_BUILD=1`. The full preparer reads the module and utility inventories under the workspace lock and determines its program and module arguments.

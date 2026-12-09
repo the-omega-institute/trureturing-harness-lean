@@ -44,6 +44,7 @@ mod controls {
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
+    const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const SPACES: [&str; 3] = [
@@ -102,7 +103,7 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES.lines() {
+            for name in FILES.lines().chain(FROZEN_INPUTS.lines()) {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -135,6 +136,7 @@ mod controls {
                 "mise",
                 "trureturing-reg-workspace",
                 DRIVER,
+                "trureturing-report-prepare",
                 "trureturing-frozen-refresh",
                 "make",
                 "trureturing-interface-inventory",
@@ -196,12 +198,15 @@ mod controls {
         let tool = args.last().unwrap();
         let config = if tool == "http:trureturing-frozen-refresh" {
             host.join("Meta/frozen-refresh")
+        } else if tool == "http:trureturing-report-prepare" {
+            host.join("Meta/report-prepare")
         } else {
             host.join("custom mise/config")
         };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
         env_assert("MISE_CEILING_PATHS", config.parent().unwrap());
         let (pin, executable) = match tool.as_str() {
+            "http:trureturing-report-prepare" => ("mise.toml", Some("trureturing-report-prepare")),
             "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
             "http:trureturing-reg-workspace" => {
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
@@ -332,6 +337,37 @@ mod controls {
             }
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
+            "trureturing-report-prepare" => {
+                if env::var_os("EXPECT_FULL").is_some() {
+                    assert_eq!(args, ["--full"]);
+                    env_assert("FULL_BUILD", "1");
+                    assert!(env::var_os("STRATALINT_LEAN_SCOPE_SELECTOR").is_none());
+                } else {
+                    assert_eq!(args, ["--targets", "D5.First Reg.Second"]);
+                    env_assert(
+                        "STRATALINT_LEAN_SCOPE_SELECTOR",
+                        "trureturing-scoped-report",
+                    );
+                }
+                assert_eq!(env::current_dir().unwrap(), host());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                let expected = env::var_os("EXPECTED_PREPARE_DLL")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| package.join("managed/StrataLint.Lean.dll"));
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
+                for path in FROZEN_INPUTS.lines() {
+                    assert_eq!(
+                        fs::read(host().join(path)).unwrap(),
+                        fs::read(package.join(path)).unwrap()
+                    );
+                }
+                let lock = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                process::exit(23);
+            }
             "trureturing-frozen-refresh" => {
                 assert!(args.is_empty());
                 assert_eq!(env::current_dir().unwrap(), host());
@@ -339,6 +375,13 @@ mod controls {
                 env_assert("STRATALINT_LEAN_PRODUCER_DLL", "old");
                 env_assert("STRATALINT_NATIVE_DOTNET_CLI", "old");
                 assert!(host().join(PROBE).is_file());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                for input in FROZEN_INPUTS.lines() {
+                    assert_eq!(
+                        fs::read(host().join(input)).unwrap(),
+                        fs::read(package.join(input)).unwrap()
+                    );
+                }
                 for workspace in SPACES {
                     assert!(host()
                         .join(workspace)
@@ -521,6 +564,65 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 0, "");
     }
 
+    fn prepare_entry() {
+        let f = Fixture::new();
+        let pin = f.host.join("Meta/report-prepare");
+        fs::create_dir_all(&pin).unwrap();
+        fs::write(pin.join("mise.toml"), "prepare pin").unwrap();
+        for suffix in [
+            vec!["prepare"],
+            vec!["prepare", ""],
+            vec!["prepare", "one", "two"],
+            vec!["prepare-full", "unexpected"],
+        ] {
+            Fixture::assert_run(f.runtime().args(suffix).output().unwrap(), 2, "--host-root");
+        }
+        Fixture::assert_run(
+            f.runtime()
+                .arg("prepare-full")
+                .env("FULL_BUILD", "1")
+                .env("EXPECT_FULL", "1")
+                .env_remove("STRATALINT_LEAN_SCOPE_SELECTOR")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
+        let prepare = || {
+            let mut cmd = f.runtime();
+            cmd.args(["prepare", "D5.First Reg.Second"]).env(
+                "STRATALINT_LEAN_SCOPE_SELECTOR",
+                "trureturing-scoped-report",
+            );
+            cmd
+        };
+        Fixture::assert_run(
+            prepare()
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
+        Fixture::assert_run(
+            prepare()
+                .env("STRATALINT_LEAN_PRODUCER_DLL", "")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
+        Fixture::assert_run(
+            prepare()
+                .env("EXPECTED_PREPARE_DLL", "old")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
+    }
+
     fn frozen_entry() {
         let f = Fixture::new();
         let profile = f.host.join("Meta/frozen-refresh");
@@ -537,9 +639,29 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(call(), 1, "mise.toml");
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "frozen pin").unwrap();
+        Fixture::assert_run(f.invoke(), 0, "");
+        assert!(FROZEN_INPUTS
+            .lines()
+            .all(|input| !f.host.join(input).exists()));
+
+        let project = "tools/StrataLint.Engine/StrataLint.Engine.csproj";
+        let project_path = f.host.join(project);
+        fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+        fs::write(&project_path, "unrelated project edit").unwrap();
+        Fixture::assert_run(call(), 1, "runtime file collision");
+        assert_eq!(fs::read(&project_path).unwrap(), b"unrelated project edit");
+        assert!(!f
+            .host
+            .join("tools/StrataLint.Engine/packages.lock.json")
+            .exists());
+
+        fs::copy(f.package.join(project), &project_path).unwrap();
+        let inode = fs::metadata(&project_path).unwrap().ino();
         for _ in 0..2 {
             Fixture::assert_run(call(), 17, "");
+            assert_eq!(fs::metadata(&project_path).unwrap().ino(), inode);
         }
+        Fixture::assert_run(f.invoke(), 0, "");
         let path = f.host.join(PROBE);
         fs::write(&path, "edited launcher").unwrap();
         Fixture::assert_run(call(), 1, "runtime file collision");
@@ -609,6 +731,7 @@ with tarfile.open(first) as archive:
             refusals_and_recovery,
             exits_and_shared_snapshot,
             frozen_entry,
+            prepare_entry,
         ] {
             test();
         }

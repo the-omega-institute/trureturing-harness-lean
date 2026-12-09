@@ -28,13 +28,14 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 ## Build a platform archive
 
-The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. The same local Git repository must contain public Make launcher revision `beac0d256a8e748a1ec0ea8e37c4840190463162`. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Build with Rust 1.95.0 and Python 3.12 or newer.
+The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. The same local Git repository must contain public Make launcher revision `beac0d256a8e748a1ec0ea8e37c4840190463162`. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Use a trureturing-harness-scribe checkout at `514938980c256ae0c0fb55f46736f8b506033c50` for the Git snapshot reader. Packaging checks its SHA-256, uses it for the managed build and includes its source in the archive. Build with Rust 1.95.0 and Python 3.12 or newer.
 
 ```sh
 cargo +1.95.0 build --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --target-dir /absolute/build
 python3 -I -B tools/compiled-judge-runtime/package.py /absolute/tools-git \
   /absolute/build/release/trureturing-compiled-judge-runtime \
-  /absolute/stage/trureturing-compiled-judge-runtime-PLATFORM.tar.gz
+  /absolute/stage/trureturing-compiled-judge-runtime-PLATFORM.tar.gz \
+  --snapshot-reader /absolute/scribe/tools/StrataLint.Engine/Runtime/GitRepositorySnapshotReader.cs
 ```
 
 The archive has a flat root with `trureturing-compiled-judge-runtime`, `runtime-files.txt`, `provenance.json`, the public Make launcher, and the 181 pinned source files under `tools/` and `LICENSE`. The 39 framework-dependent .NET publish files are under `managed/`. Keep the root layout and install .NET 10 on the host. The host supplies Bash, Git, Make, Python, its pinned Reg and Elan tools, and normal Lake compiler dependencies or caches. The original capacity fixture also requires the packaged `tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs`.

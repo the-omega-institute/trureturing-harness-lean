@@ -31,6 +31,8 @@ jobs:
           ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
           path: pinned-tools-source
           persist-credentials: false
+      - name: Fetch the public build, cache regeneration and installed report input revisions
+        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 50ebb299a24d9f9b46ba2c280def6783ae619cb4 a7985b1df1fda32edec2877343d7bd0494961163
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet

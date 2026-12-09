@@ -34,17 +34,47 @@ pub fn select(wanted: bool, observed: Observed, indexed: bool) -> Action {
 pub enum Entry {
     Judge,
     Frozen,
+    Build,
+    PrepareCache,
+    EnsureCache,
+    PrepareVerifiedRelease,
+    FetchMathlib,
+}
+
+/// Report production and archive restoration validate the registered producer sources.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache || *selected == Entry::PrepareVerifiedRelease)))]
+pub fn needs_report_inputs(selected: &Entry) -> bool {
+    matches!(
+        selected,
+        Entry::Frozen | Entry::PrepareCache | Entry::EnsureCache | Entry::PrepareVerifiedRelease
+    )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
-    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && frozen),
-    (result == None::<Entry>) <==> (suffix_count > 1 || (suffix_count == 1 && !frozen)),
+    (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
+    (result == Some(Entry::PrepareVerifiedRelease)) <==> (suffix_count == 1 && requested == Entry::PrepareVerifiedRelease),
+    (result == Some(Entry::EnsureCache)) <==> (suffix_count == 1 && requested == Entry::EnsureCache),
+    (result == Some(Entry::FetchMathlib)) <==> (suffix_count == 1 && requested == Entry::FetchMathlib),
+    (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Entry::Frozen),
+    (result == Some(Entry::PrepareCache)) <==> (
+        requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate))
+    ),
+    (result == None::<Entry>) <==> (suffix_count > 0
+        && requested != Entry::Build
+        && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::PrepareVerifiedRelease || requested == Entry::Frozen))
+        && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
 ))]
-pub fn entry(suffix_count: usize, frozen: bool) -> Option<Entry> {
-    match suffix_count {
-        0 => Some(Entry::Judge),
-        1 if frozen => Some(Entry::Frozen),
+pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<Entry> {
+    match (suffix_count, requested) {
+        (0, _) => Some(Entry::Judge),
+        (_, Entry::Build) => Some(Entry::Build),
+        (1, Entry::PrepareVerifiedRelease) => Some(Entry::PrepareVerifiedRelease),
+        (1, Entry::EnsureCache) => Some(Entry::EnsureCache),
+        (1, Entry::FetchMathlib) => Some(Entry::FetchMathlib),
+        (1, Entry::Frozen) => Some(Entry::Frozen),
+        (1, Entry::PrepareCache) => Some(Entry::PrepareCache),
+        (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,
     }
 }

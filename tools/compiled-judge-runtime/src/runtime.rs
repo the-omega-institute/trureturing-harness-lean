@@ -13,7 +13,7 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, select, Action, Entry, Observed};
+    use crate::policy::{entry, needs_report_inputs, select, Action, Entry, Observed};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -27,6 +27,7 @@ mod native {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
+    const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const REG_TOOLS: [(&str, &str); 2] = [
         (
@@ -45,8 +46,15 @@ mod native {
     ];
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
+    const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const REPORT_INPUT: &str = "tools/scripts/report/lean-report-input.sh";
+    const INSTALLED_REPORT_INPUT: &str = "installed-report-input.sh";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
+    const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
+    const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | prepare-verified-release]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -90,9 +98,10 @@ mod native {
         Ok(true)
     }
 
-    fn check_host(root: &Path) -> Result<()> {
+    fn check_host(root: &Path, entry: &Entry) -> Result<()> {
         if directories(root, Path::new("Meta"), false)?
-            && kind(&root.join("Meta/tools-release.json"))?.is_some()
+            && kind(&root.join("Meta/tools-release.json"))?
+                .is_some_and(|pin| !matches!(entry, Entry::Build) || !pin.is_file())
         {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
@@ -189,14 +198,34 @@ mod native {
             .collect()
     }
 
-    fn stage_package(package: &Path, stage: &Path) -> Result<Vec<PathBuf>> {
+    fn stage_package(package: &Path, stage: &Path, entry: &Entry) -> Result<Vec<PathBuf>> {
         if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
+        if matches!(entry, Entry::Build) {
+            let reference = package.join(INSTALLED_REPORT_INPUT);
+            require_file(&reference)?;
+            fs::copy(reference, stage.join(INSTALLED_REPORT_INPUT))?;
+        }
+        let frozen_inputs = if needs_report_inputs(entry) {
+            FROZEN_INPUTS
+        } else {
+            ""
+        };
+        let archive_inputs = if matches!(entry, Entry::EnsureCache | Entry::PrepareVerifiedRelease)
+        {
+            ARCHIVE_INPUTS
+        } else {
+            ""
+        };
         for name in RUNTIME_FILES
             .lines()
+            .chain(frozen_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
+            .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
+            .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
+            .chain(archive_inputs.lines())
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
@@ -260,8 +289,13 @@ mod native {
         Ok(Observed::Occupied)
     }
 
-    fn activation_plan(root: &Path, stage: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        check_host(root)?;
+    fn activation_plan(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        entry: &Entry,
+    ) -> Result<Vec<PathBuf>> {
+        check_host(root, entry)?;
         let tracked = tracked_paths(root)?;
         let mut additions = Vec::new();
         for path in paths {
@@ -271,7 +305,22 @@ mod native {
                 None if OVERRIDES.contains(&path.to_str().unwrap_or_default()) => None,
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
-            let observed = observation(root, path, expected)?;
+            let mut observed = observation(root, path, expected)?;
+            if matches!(observed, Observed::Occupied)
+                && matches!(entry, Entry::Build)
+                && path == Path::new(REPORT_INPUT)
+                && root.join("Meta/tools-release.json").is_file()
+                && kind(&root.join("tools/.release-sha256"))?.is_some_and(|kind| kind.is_file())
+            {
+                // The installed aggregate can supply its published emission verifier.
+                // Compare its regular file and executable mode under the same install lock.
+                if matches!(
+                    observation(root, path, Some(&stage.join(INSTALLED_REPORT_INPUT)))?,
+                    Observed::Matching
+                ) {
+                    observed = Observed::Matching;
+                }
+            }
             let indexed = matches!(observed, Observed::Absent)
                 && tracked
                     .iter()
@@ -296,15 +345,21 @@ mod native {
         Ok(additions)
     }
 
-    fn install_snapshot(root: &Path, stage: &Path, paths: &[PathBuf], guard: &File) -> Result<()> {
+    fn install_snapshot(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        guard: &File,
+        entry: &Entry,
+    ) -> Result<()> {
         guard.lock_shared()?;
-        if activation_plan(root, stage, paths)?.is_empty() {
+        if activation_plan(root, stage, paths, entry)?.is_empty() {
             return Ok(());
         }
 
         guard.unlock()?;
         guard.lock()?;
-        for path in activation_plan(root, stage, paths)? {
+        for path in activation_plan(root, stage, paths, entry)? {
             directories(root, path.parent().unwrap(), true)?;
             let destination = root.join(&path);
             // Linking a complete staged file is atomic and cannot replace a destination.
@@ -315,7 +370,7 @@ mod native {
         // flock mode conversion need not be atomic. Revalidate under the read lock.
         guard.unlock()?;
         guard.lock_shared()?;
-        if !activation_plan(root, stage, paths)?.is_empty() {
+        if !activation_plan(root, stage, paths, entry)?.is_empty() {
             return Err("runtime files changed while acquiring the shared install lock".into());
         }
         Ok(())
@@ -409,11 +464,63 @@ mod native {
         Ok(driver)
     }
 
-    fn run(host: &OsStr, entry: Entry) -> Result<u8> {
+    fn cache_reader(driver: &mut Command, package: &Path) -> Result<()> {
+        if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty()) {
+            let dll = package.join("managed/StrataLint.Lean.dll");
+            require_file(&dll)?;
+            driver.env("STRATALINT_LEAN_PRODUCER_DLL", dll);
+        }
+        Ok(())
+    }
+
+    // The original reader owns the install and cache locks, verifies the protected
+    // run against GitHub, then invokes its sibling --build-release driver.
+    fn verified_release(root: &Path, package: &Path) -> Result<Command> {
+        let script = package.join("tools/scripts/worktree/lean_cache_release.py");
+        require_file(&script)?;
+        let mut driver = command("python3");
+        driver
+            .current_dir(root)
+            .args(["-B"])
+            .arg(script)
+            .args([
+                "publish",
+                "--repository",
+                ".",
+                "--mode",
+                "verification",
+                "--prepare-only",
+                "--source-ref",
+            ])
+            .arg(env::var_os("GITHUB_REF").unwrap_or_default())
+            .arg("--source-commit")
+            .arg(env::var_os("GITHUB_SHA").unwrap_or_default())
+            .arg("--indexed")
+            .env("TRURETURING_MAINTENANCE_REPOSITORY", root)
+            .env("TRURETURING_MAINTENANCE_SCRIPT", "lean-cache-publish")
+            .env_remove("TRURETURING_MAINTENANCE_RUN_ID");
+        if let Some(parent) =
+            env::var_os("TRURETURING_MAINTENANCE_RUN_ID").filter(|id| !id.is_empty())
+        {
+            driver.env("TRURETURING_MAINTENANCE_PARENT_RUN_ID", parent);
+        }
+        cache_reader(&mut driver, package)?;
+        Ok(driver)
+    }
+
+    fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
+        // The canonical verification job has already prepared an aggregate workspace.
+        // Its physical host inputs stay under the original reader's install guard.
+        if matches!(entry, Entry::PrepareVerifiedRelease)
+            && root.join("Meta/tools-release.json").is_file()
+        {
+            let error = verified_release(&root, package)?.exec();
+            return Ok(exec_error("python3", error));
+        }
+        check_host(&root, &entry)?;
         let config = reg_config(&root)?;
         let interfaces = interface_tools(&config)?;
         let pin = "reg-workspace.toml";
@@ -426,7 +533,7 @@ mod native {
         let stage = tempfile::Builder::new()
             .prefix(".compiled-judge-runtime-")
             .tempdir_in(cache)?;
-        let mut paths = stage_package(package, stage.path())?;
+        let mut paths = stage_package(package, stage.path(), &entry)?;
         // The workspace owner reads the caller's live locks and writes only to the staged tools tree.
         checked_status(
             command(workspace)
@@ -461,6 +568,63 @@ mod native {
                     DRIVER,
                 )
             }
+            Entry::Build => {
+                let dedicated = root.join("Meta/lake-build-plan");
+                let profile = if kind(&dedicated.join("mise.toml"))?.is_some() {
+                    dedicated
+                } else {
+                    root.join("Meta/lean-build-workspace")
+                };
+                let tool = "http:trureturing-lake-build-plan";
+                install_tool(&profile, "mise.toml", tool)?;
+                let planner = which(&profile, "mise.toml", tool, PLANNER)?;
+                let mut build = command("/bin/bash");
+                build
+                    .current_dir(&root)
+                    .arg(root.join(BUILD_LAUNCHER))
+                    .arg("--build")
+                    .args(targets)
+                    .env("TRURETURING_LAKE_BUILD_PLAN", planner);
+                cache_reader(&mut build, package)?;
+                (build, "/bin/bash")
+            }
+            Entry::EnsureCache | Entry::FetchMathlib => {
+                let mut cache = command("/bin/bash");
+                cache.current_dir(&root);
+                if matches!(entry, Entry::EnsureCache) {
+                    cache.arg("tools/scripts/worktree/lean-cache-ensure.sh");
+                } else {
+                    cache.args([
+                        "tools/scripts/worktree/lean-cache-run.sh",
+                        "lake",
+                        "exe",
+                        "cache",
+                        "get",
+                    ]);
+                }
+                cache_reader(&mut cache, package)?;
+                (cache, "/bin/bash")
+            }
+            Entry::PrepareVerifiedRelease => (verified_release(&root, package)?, "python3"),
+            Entry::PrepareCache => {
+                let mut prepare = command("python3");
+                let inputs = if targets.is_empty() {
+                    "tools/lean-inspector/build_inputs.py"
+                } else {
+                    CACHE_INPUTS
+                };
+                prepare
+                    .current_dir(&root)
+                    .args(["-B", inputs, "prepare-cache"])
+                    .args(targets);
+                if !targets.is_empty() {
+                    let native = package.join(CACHE_NATIVE);
+                    require_file(&native)?;
+                    prepare.env("STRATALINT_LEAN_REGENERATION_DRIVER", native);
+                }
+                cache_reader(&mut prepare, package)?;
+                (prepare, "python3")
+            }
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");
                 let tool = "http:trureturing-frozen-refresh";
@@ -471,7 +635,7 @@ mod native {
             }
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
-        install_snapshot(&root, stage.path(), &paths, &guard)?;
+        install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
 
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking
@@ -511,12 +675,21 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
-                let frozen = suffix.first().is_some_and(|arg| arg == "frozen-refresh");
-                let Some(selected) = entry(suffix.len(), frozen) else {
+                let requested = match suffix.first().and_then(|arg| arg.to_str()) {
+                    Some("build") => Entry::Build,
+                    Some("frozen-refresh") => Entry::Frozen,
+                    Some("prepare-verified-release") => Entry::PrepareVerifiedRelease,
+                    Some("ensure-cache") => Entry::EnsureCache,
+                    Some("fetch-mathlib") => Entry::FetchMathlib,
+                    Some("prepare-cache") => Entry::PrepareCache,
+                    _ => Entry::Judge,
+                };
+                let regenerate = suffix.get(1).is_some_and(|arg| arg == "--regenerate");
+                let Some(selected) = entry(suffix.len(), requested, regenerate) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };
-                return match run(root, selected) {
+                return match run(root, selected, suffix.get(1..).unwrap_or_default()) {
                     Ok(code) => code,
                     Err(error) => {
                         eprintln!("trureturing-compiled-judge-runtime: {error}");

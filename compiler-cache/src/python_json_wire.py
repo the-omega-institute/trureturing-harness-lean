@@ -1,4 +1,4 @@
-"""Decode historical Python JSON and expose the exact canonical bytes used for cache addresses."""
+"""Encode the historical Python JSON used for compiler-cache addresses."""
 import json
 import sys
 
@@ -35,5 +35,11 @@ def decode(filename):
     return record
 
 
-if __name__ == "__main__":
-    json.dump(decode(sys.argv[1]), sys.stdout, separators=(",", ":"))
+def write_seed_wire(filename):
+    json.dump(decode(filename), sys.stdout, separators=(",", ":"))
+
+
+def write_report_wire(filename):
+    # Match the staged workflow's text decoder and last-wins object semantics.
+    with open(filename) as stream:
+        sys.stdout.buffer.write(canonical(json.load(stream)).encode("ascii"))

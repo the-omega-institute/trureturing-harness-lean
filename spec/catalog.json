@@ -36,6 +36,11 @@
       "title": "Independent runtime for the compiled Lean judge",
       "behavior": "With a genuinely absent aggregate lock and both components pinned, the host can activate the exact compiled judge tools in the live checkout and run the #112 driver against the original managed cache reader.",
       "acceptance": [
+        "Public make lean-cache-ensure and the compile layer can use the released launcher and native reader, including the maintenance observer and guarded Mathlib cache fallback.",
+        "Compiler-layer verification checks the recovered common stage or release roots through Lake without rebuilding, using the packaged planner and managed reader with the pinned Inspector Reg workspace on both aggregate and retired hosts.",
+        "The publication cache can request the packaged managed Lean assembly with managed-lean-path. An absolute installed runtime selects its own payload during rollback. Verus covers the three-file decision and single-line output, and native archive tests check actual regular files, symlinks and exit codes.",
+        "Public make lean-cache-prepare with FULL_BUILD=1 runs the host's original cache preparation against the released workspace and the 162 registered source files required by the host's report input selector. It preserves the regeneration flag, sparse fallback, managed reader and invocation-specific work record.",
+        "Public make lean and make build can use the same released workspace without aggregate installation. Their named and full builds use the pinned Lake planner and preserve launcher errors, cache-reader overrides and shared installation locking.",
         "The runtime activates missing unindexed files, preserves existing matching and unrelated files, and refuses owned collisions. It uses the real Reg workspace binding and runs the original driver with the shared installer lock held.",
         "Only the scoped make lean command receives the runtime marker. The original driver keeps its statuses and reads live D5 and Reg inputs.",
         "Linux x86-64, Linux ARM64 and macOS ARM64 CI package the pinned tools blobs, the native runtime and the 39 managed files, verify archive repeatability and exercise the archived executable.",
@@ -46,7 +51,10 @@
       ],
       "evidence": [
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109",
-        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/135"
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/135",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/142",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/153",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/162"
       ]
     }
   ],

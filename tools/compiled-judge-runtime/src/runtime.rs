@@ -1,6 +1,12 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// The real recovery command passes this exact observer to its isolated Python process.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn recovery_plan() -> &'static str {
+    include_str!("../recovery-plan.py")
+}
+
 /// Archive and host retain their own permission masks. Only execute bits affect dispatch.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == ((expected & 0o111u32) == (actual & 0o111u32))))]
 fn same_executable_mode(expected: u32, actual: u32) -> bool {
@@ -23,6 +29,7 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::compatible_executable_mode;
+    use crate::build_layer;
     use crate::policy::{
         accepts_installed_archive, entry, host_route, missing_managed_file, needs_report_inputs,
         permits_workspace, scoped_mathlib, select, single_line_path, verifies_layer, Action, Entry,
@@ -41,7 +48,6 @@ mod native {
     use std::process::{Command, ExitStatus, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    const RECOVERY_PLAN: &str = include_str!("../recovery-plan.py");
     const RECOVERY_SOURCES: &str = include_str!("../recovery-sources.txt");
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
@@ -69,6 +75,7 @@ mod native {
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const ISSUER: &str = "Meta/tools-release.json";
     const ARCHIVE_STAMP: &str = "tools/.release-sha256";
+    const REPORT_INPUTS: &str = "tools/lean-inspector/build_inputs.py";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
@@ -78,7 +85,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]\n       trureturing-compiled-judge-runtime managed-lean-path [--runtime ABSOLUTE_EXECUTABLE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | build-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]\n       trureturing-compiled-judge-runtime managed-lean-path [--runtime ABSOLUTE_EXECUTABLE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -302,7 +309,8 @@ mod native {
             .chain(frozen_inputs.lines())
             .filter(|name| {
                 if layer {
-                    name.starts_with("tools/lean-inspector/")
+                    // The report dispatcher belongs to report preparation, independent of Lake.
+                    (name.starts_with("tools/lean-inspector/") && *name != REPORT_INPUTS)
                         || name.starts_with("tools/lean-inspector-reg/")
                         || name.starts_with("tools/lean-inspector-interface/")
                         // The pinned Reg interface reader runs native.py in the live workspace.
@@ -842,7 +850,7 @@ mod native {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .args(["-I", "-B", "-c", RECOVERY_PLAN])
+            .args(["-I", "-B", "-c", super::recovery_plan()])
             .arg(package)
             .args([mode, &args.stage])
             .args(&args.targets);
@@ -946,6 +954,20 @@ mod native {
                 cache_reader(&mut prepare, package)?;
                 (prepare, "python3")
             }
+            Entry::BuildCompileLayer => {
+                let mut reader = managed_reader(&root, package, &config, &entry)?;
+                if let Some(donor) = env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY")
+                    .filter(|path| !path.is_empty())
+                {
+                    reader.arg("--donor-repository").arg(donor);
+                }
+                reader
+                    .arg("--")
+                    .arg(&exe)
+                    .arg("--compile-layer-worker")
+                    .args(targets);
+                (reader, "dotnet")
+            }
             Entry::VerifyCompileLayer => {
                 (layer_command(&root, package, &config, targets)?, "dotnet")
             }
@@ -961,6 +983,9 @@ mod native {
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
+        if matches!(entry, Entry::BuildCompileLayer) {
+            drop(stage);
+        }
         Ok(run_driver(&mut driver, name, &guard))
     }
 
@@ -989,6 +1014,21 @@ mod native {
         let args: Vec<_> = args.collect();
         if Path::new(&name).file_name() == Some(OsStr::new("make")) {
             return make_proxy(&args);
+        }
+        if let [flag, rest @ ..] = args.as_slice() {
+            if flag == "--compile-layer-worker" {
+                let result = env::current_exe()
+                    .and_then(|path| path.canonicalize())
+                    .map_err(Into::into)
+                    .and_then(|exe| build_layer::worker(exe.parent().unwrap(), rest));
+                return match result {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("build-compile-layer: {error}");
+                        1
+                    }
+                };
+            }
         }
         if let [verb, suffix @ ..] = args.as_slice() {
             if verb == "managed-lean-path" {
@@ -1049,6 +1089,7 @@ mod native {
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,
                     Some("fetch-mathlib-roots") => Entry::FetchMathlibRoots,
+                    Some("build-compile-layer") => Entry::BuildCompileLayer,
                     Some("verify-compile-layer") => Entry::VerifyCompileLayer,
                     Some("prepare-cache") => Entry::PrepareCache,
                     _ => Entry::Judge,
@@ -1059,6 +1100,12 @@ mod native {
                     return 2;
                 };
                 let targets = suffix.get(1..).unwrap_or_default();
+                if matches!(selected, Entry::BuildCompileLayer) {
+                    if let Err(error) = build_layer::parse(targets) {
+                        eprintln!("build-compile-layer: {error}");
+                        return 2;
+                    }
+                }
                 if matches!(selected, Entry::FetchMathlibRoots)
                     && !targets.iter().all(|target| explicit_mathlib_root(target))
                 {

@@ -1,0 +1,438 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
+pub const STAGES: [&str; 5] = ["common", "0", "1", "2", "3"];
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (required_present && trace_complete && hashes_present)
+))]
+fn admit_frame(required_present: bool, trace_complete: bool, hashes_present: bool) -> bool {
+    required_present && trace_complete && hashes_present
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (encoded && !interrupted)
+))]
+fn publish_layer(encoded: bool, interrupted: bool) -> bool {
+    encoded && !interrupted
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (nonempty && (count >= 512 || bytes as int + next as int > 49152))
+))]
+fn split_batch(nonempty: bool, count: usize, bytes: usize, next: usize) -> bool {
+    nonempty && (count >= 512 || bytes > 48 * 1024 || next > (48 * 1024usize).saturating_sub(bytes))
+}
+
+// The worker loop visits workers in index order, so exact ties retain the first.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (union < best_union || (union == best_union && added < best_added))
+))]
+fn prefer_worker(union: u32, added: u32, best_union: u32, best_added: u32) -> bool {
+    union < best_union || (union == best_union && added < best_added)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub use native::{parse, worker};
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use super::{admit_frame, prefer_worker, publish_layer, split_batch, STAGES};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::ffi::OsString;
+    use std::fs::{self, File};
+    use std::io::{self, Write};
+    use std::path::{Component, Path};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    pub fn parse(args: &[OsString]) -> Result<(usize, &Path, &[OsString])> {
+        let [stage_flag, stage, artifacts_flag, artifacts, rest @ ..] = args else {
+            return Err("expected --stage STAGE --artifacts DIR [--target MODULE ...]".into());
+        };
+        if stage_flag != "--stage" || artifacts_flag != "--artifacts" || artifacts.is_empty() {
+            return Err("expected --stage STAGE --artifacts DIR [--target MODULE ...]".into());
+        }
+        let stage = STAGES
+            .iter()
+            .position(|s| stage == s)
+            .ok_or("unknown compiler stage")?;
+        let targets = match rest {
+            [] => rest,
+            [flag, targets @ ..]
+                if flag == "--target"
+                    && !targets.is_empty()
+                    && targets
+                        .iter()
+                        .all(|t| t.to_str().is_some_and(|s| !s.starts_with('-'))) =>
+            {
+                targets
+            }
+            _ => return Err("--target requires at least one module name".into()),
+        };
+        Ok((stage, Path::new(artifacts), targets))
+    }
+
+    fn strings(value: &Value) -> Result<Vec<&str>> {
+        value
+            .as_array()
+            .ok_or("expected a list")?
+            .iter()
+            .map(|item| item.as_str().ok_or_else(|| "expected a string".into()))
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct Layer {
+        roots: Vec<usize>,
+        owned: Vec<usize>,
+    }
+
+    fn partition(rows: &BTreeMap<String, Value>) -> Result<[Layer; 5]> {
+        if rows.is_empty() {
+            return Err("compile scope is empty".into());
+        }
+        let indices: BTreeMap<_, _> = rows
+            .keys()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        let mut parents = vec![Vec::new(); rows.len()];
+        let mut dependencies = vec![0; rows.len()];
+        for (child, row) in rows.values().enumerate() {
+            for name in strings(&row["imports"])? {
+                let parent = *indices.get(name).ok_or("incomplete import observation")?;
+                parents[parent].push(child);
+                dependencies[child] += 1;
+            }
+        }
+        let mut ready: VecDeque<_> = (0..rows.len()).filter(|&i| dependencies[i] == 0).collect();
+        let words = rows.len().div_ceil(64);
+        let mut closures = vec![vec![0u64; words]; rows.len()];
+        let mut count = 0;
+        while let Some(index) = ready.pop_front() {
+            closures[index][index / 64] |= 1 << (index % 64);
+            count += 1;
+            for &child in &parents[index] {
+                for word in 0..words {
+                    closures[child][word] |= closures[index][word];
+                }
+                dependencies[child] -= 1;
+                if dependencies[child] == 0 {
+                    ready.push_back(child);
+                }
+            }
+        }
+        if count != rows.len() {
+            return Err("cycle in Lean compiler scope".into());
+        }
+        let mut layers: [Layer; 5] = std::array::from_fn(|_| Layer::default());
+        let mut workers = vec![vec![0u64; words]; 4];
+        let mut terminals: Vec<_> = (0..rows.len()).filter(|&i| parents[i].is_empty()).collect();
+        terminals.sort_by_cached_key(|&i| {
+            let size: u32 = closures[i].iter().map(|w| w.count_ones()).sum();
+            (std::cmp::Reverse(size), i)
+        });
+        for index in terminals {
+            let closure = &closures[index];
+            let mut best = (u32::MAX, u32::MAX);
+            let mut worker = 0;
+            for (i, assignment) in workers.iter().enumerate() {
+                let (mut union, mut added) = (0, 0);
+                for (&assigned, &needed) in assignment.iter().zip(closure) {
+                    union += (assigned | needed).count_ones();
+                    added += (needed & !assigned).count_ones();
+                }
+                if prefer_worker(union, added, best.0, best.1) {
+                    best = (union, added);
+                    worker = i;
+                }
+            }
+            for (assigned, &needed) in workers[worker].iter_mut().zip(closure) {
+                *assigned |= needed;
+            }
+            layers[worker + 1].roots.push(index);
+        }
+
+        let mut common = vec![false; rows.len()];
+        for index in 0..rows.len() {
+            let mut owners = (0..4).filter(|&i| workers[i][index / 64] & (1 << (index % 64)) != 0);
+            let sole = owners.next().ok_or("incomplete compiler partition")?;
+            let layer = if owners.next().is_some() { 0 } else { sole + 1 };
+            common[index] = layer == 0;
+            layers[layer].owned.push(index);
+        }
+        for &index in &layers[0].owned {
+            if !parents[index].iter().any(|&child| common[child]) {
+                layers[0].roots.push(index);
+            }
+        }
+        for layer in &mut layers {
+            layer.roots.sort_unstable();
+        }
+        Ok(layers)
+    }
+
+    // The archive identity hashes Python's historical default JSON encoding.
+    fn identity_name(name: &str) -> String {
+        serde_json::to_string(name)
+            .unwrap()
+            .chars()
+            .map(|character| {
+                if character < '\u{7f}' {
+                    character.to_string()
+                } else {
+                    let mut encoded = [0u16; 2];
+                    character
+                        .encode_utf16(&mut encoded)
+                        .iter()
+                        .map(|unit| format!("\\u{unit:04x}"))
+                        .collect()
+                }
+            })
+            .collect()
+    }
+
+    fn compile(rows: &[(&String, &Value)], layer: &Layer) -> Result<()> {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let build = |batch: &[String]| -> Result<()> {
+            let status = Command::new("lake")
+                .args([
+                    "--log-level=error",
+                    "-d",
+                    "tools/lean-inspector-reg",
+                    "build",
+                ])
+                .args(batch)
+                .status()?;
+            if !status.success() {
+                return Err(format!("Lake stage build exited {status}").into());
+            }
+            Ok(())
+        };
+        for &index in &layer.roots {
+            let (name, row) = rows[index];
+            let package = row["package"].as_str().ok_or("expected a Lake package")?;
+            let target = format!("@{package}/+{name}:olean");
+            let next = target.len() + 1;
+            if split_batch(!batch.is_empty(), batch.len(), bytes, next) {
+                build(&batch)?;
+                batch.clear();
+                bytes = 0;
+            }
+            batch.push(target);
+            bytes += next;
+        }
+        if !batch.is_empty() {
+            build(&batch)?;
+        }
+        Ok(())
+    }
+
+    fn regular(build: &Path, path: &Path) -> Result<bool> {
+        let mut resolved = build.to_owned();
+        let mut parts = path.components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return Err(format!("invalid compiler artifact path: {}", path.display()).into());
+            };
+            resolved.push(name);
+            match fs::symlink_metadata(&resolved) {
+                Ok(meta) if meta.is_dir() && parts.peek().is_some() => {}
+                Ok(meta) if meta.is_file() && parts.peek().is_none() => return Ok(true),
+                Ok(_) => {
+                    return Err(format!("unsupported Lake artifact: {}", resolved.display()).into())
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    fn complete_trace(build: &Path, paths: &BTreeSet<&str>) -> Result<bool> {
+        let mut traces = paths.iter().filter(|path| path.ends_with(".trace"));
+        let Some(trace) = traces.next() else {
+            return Ok(false);
+        };
+        if traces.next().is_some() {
+            return Ok(false);
+        }
+        let trace = Path::new(trace);
+        let frame: Value = serde_json::from_reader(File::open(build.join(trace))?)?;
+        let outputs = &frame["outputs"];
+        let modular = outputs["m"].as_bool() == Some(true);
+        let oleans = strings(&outputs["o"]).unwrap_or_default();
+        let requires = |suffix| {
+            trace
+                .with_extension(suffix)
+                .to_str()
+                .is_some_and(|name| paths.contains(name))
+        };
+        Ok(oleans.len() == if modular { 3 } else { 1 }
+            && oleans.iter().all(|hash| !hash.is_empty())
+            && ["i", "c"]
+                .iter()
+                .all(|key| outputs[key].as_str().is_some_and(|hash| !hash.is_empty()))
+            && (!modular || (requires("olean.server") && requires("olean.private")))
+            && (outputs.get("r").is_none() || requires("ir"))
+            && (outputs.get("rs").is_none() || requires("ir.sig"))
+            && (outputs.get("b").is_none()
+                || paths.iter().any(|name| {
+                    Path::new(name).file_name() == trace.with_extension("bc").file_name()
+                })))
+    }
+
+    fn members<'a>(rows: &[(&String, &'a Value)], layer: &Layer) -> Result<Vec<&'a str>> {
+        let build = Path::new(".lake/build");
+        if !layer.owned.is_empty()
+            && [Path::new(".lake"), build]
+                .iter()
+                .any(|dir| !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
+        {
+            return Err("private Lake build directory is unavailable".into());
+        }
+        let mut members = Vec::new();
+        for &index in &layer.owned {
+            let (name, row) = rows[index];
+            let variants = row["variants"]
+                .as_array()
+                .filter(|rows| !rows.is_empty())
+                .ok_or("expected a compiler output variant")?;
+            let mut owned = BTreeSet::new();
+            for variant in variants {
+                let mut paths = BTreeSet::new();
+                for path in strings(&variant["allowed"])? {
+                    if regular(build, Path::new(path))? {
+                        paths.insert(path);
+                    }
+                }
+                let required = strings(&variant["required"])?
+                    .iter()
+                    .all(|path| paths.contains(path));
+                let trace = required && complete_trace(build, &paths)?;
+                let hashes = paths.iter().all(|path| {
+                    path.ends_with(".trace")
+                        || path.ends_with(".hash")
+                        || paths.contains(format!("{path}.hash").as_str())
+                });
+                if !admit_frame(required, trace, hashes) {
+                    return Err(format!("incomplete compiler artifacts: {name}").into());
+                }
+                owned.extend(paths);
+            }
+            members.extend(owned);
+        }
+        Ok(members)
+    }
+
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn interrupt(_: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+
+    fn archive(encoder: &Path, destination: &Path, plan: &Value) -> Result<()> {
+        let parent = destination.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        // Keep the file on the destination filesystem. While encoding, let TERM
+        // cancel publication and allow this process to unlink its own temporary.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupt as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) == -1 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        let candidate = tempfile::NamedTempFile::new_in(parent)?;
+        let mut child = Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(encoder)
+            .arg("encode")
+            .stdin(Stdio::piped())
+            .stdout(candidate.reopen()?)
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let sent = serde_json::to_writer(&mut input, plan);
+        drop(input);
+        let status = child.wait()?;
+        if !publish_layer(
+            status.success() && sent.is_ok(),
+            INTERRUPTED.load(Ordering::Relaxed),
+        ) {
+            return Err(
+                format!("stage archive was interrupted or the encoder exited {status}").into(),
+            );
+        }
+        // Match the historical regular output file's mode under the caller's umask.
+        use std::os::unix::fs::PermissionsExt;
+        let mask = unsafe { libc::umask(0) };
+        unsafe { libc::umask(mask) };
+        candidate
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o666 & !u32::from(mask)))?;
+        candidate.persist(destination)?;
+        Ok(())
+    }
+
+    pub fn worker(package: &Path, args: &[OsString]) -> Result<()> {
+        let (stage, artifacts, targets) = parse(args)?;
+        let observer = package.join("build-compile-layer.py");
+        let output = Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(&observer)
+            .arg("observe")
+            .args(targets)
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !output.status.success() {
+            return Err(format!("compiler workspace observation exited {}", output.status).into());
+        }
+        let mut observed: Value = serde_json::from_slice(&output.stdout)?;
+        let rows: BTreeMap<String, Value> = serde_json::from_value(observed["modules"].take())?;
+        let layers = partition(&rows)?;
+        let rows: Vec<_> = rows.iter().collect();
+        let layer = &layers[stage];
+        let stage = STAGES[stage];
+        let scope: Vec<_> = STAGES
+            .iter()
+            .zip(&layers)
+            .map(|(key, layer)| {
+                let names: Vec<_> = layer
+                    .owned
+                    .iter()
+                    .map(|&i| identity_name(rows[i].0))
+                    .collect();
+                format!("[\"{key}\", [{}]]", names.join(", "))
+            })
+            .collect();
+        let partition = format!("{:x}", Sha256::digest(format!("[{}]", scope.join(", "))));
+        let source = observed["source"]
+            .as_str()
+            .ok_or("expected a source commit")?;
+        println!(
+            "LEAN_COMPILE_LAYER stage={stage} source={source} modules={} roots={}",
+            layer.owned.len(),
+            layer.roots.len()
+        );
+        io::stdout().flush()?;
+        compile(&rows, layer)?;
+        let paths = members(&rows, layer)?;
+        let identity = json!({
+            "schema": 1, "source": source, "config": observed["config"], "platform": observed["platform"],
+            "stage": stage, "partition": partition,
+        });
+        archive(
+            &observer,
+            &artifacts.join(format!("{stage}.tar.gz")),
+            &json!({"identity": identity, "paths": paths}),
+        )
+    }
+}

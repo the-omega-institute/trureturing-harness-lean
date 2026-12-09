@@ -16,6 +16,21 @@ pub fn address_membership(runtime: bool, common: bool) -> (bool, bool) {
     (runtime || common, !runtime)
 }
 
+/// Complete recovery skips reports. An explicit scope includes only the extras
+/// and groups intersecting the Lake import closure. An empty scope selects nothing.
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures selected ==
+    ((!scoped && !report) || (scoped && nonempty && (extras || intersects))),
+))]
+pub fn restore_entry(
+    scoped: bool,
+    nonempty: bool,
+    report: bool,
+    extras: bool,
+    intersects: bool,
+) -> bool {
+    (!scoped && !report) || (scoped && nonempty && (extras || intersects))
+}
+
 /// A seed index may name its immutable snapshot only after all required inventories agree.
 #[cfg_attr(verus_keep_ghost, verus_spec(admitted => ensures admitted == (
     complete && owner && entries && fingerprints && sources && coverage
@@ -45,6 +60,26 @@ pub fn seed_shard(modules: usize) -> bool {
     modules >= 1 && modules <= 4
 }
 
+#[cfg(test)]
+#[test]
+fn scoped_and_unscoped_restore_membership() {
+    for (scoped, nonempty, extras, report, intersects, expected) in [
+        (false, false, false, false, false, true),
+        (false, false, false, true, false, false),
+        (false, false, true, false, false, true),
+        (true, false, true, false, false, false),
+        (true, true, true, false, false, true),
+        (true, true, false, false, true, true),
+        (true, true, false, false, false, false),
+        (true, true, false, true, false, false),
+    ] {
+        assert_eq!(
+            restore_entry(scoped, nonempty, report, extras, intersects),
+            expected
+        );
+    }
+}
+
 #[cfg(any(test, verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn seed_fixtures() -> &'static str {
@@ -66,7 +101,9 @@ fn command_layout_sizes_match_seed_policy() {
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
-    use super::{address_membership, complete_seed, seed_group, seed_shard, wire_reader};
+    use super::{
+        address_membership, complete_seed, restore_entry, seed_group, seed_shard, wire_reader,
+    };
     use crate::digest;
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
@@ -186,6 +223,56 @@ pub(super) mod runtime {
             address: observed.binding.addresses()?,
             owner: observed.owner,
         })?)
+    }
+
+    pub(crate) fn checkout_plan(
+        root: &Path,
+        state: &Path,
+        args: &[std::path::PathBuf],
+    ) -> Result<String, Box<dyn Error>> {
+        let output = Command::new("python3")
+            .args(["-I", "-B", "-c", wire_reader(), "restore-plan"])
+            .arg(std::env::current_exe()?)
+            .arg(root)
+            .arg(state)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        #[derive(Deserialize)]
+        struct PlanInputs {
+            entries: Fields<String>,
+            layout: Fields<Vec<Vec<String>>>,
+            scope: Option<BTreeSet<String>>,
+        }
+        let observed: PlanInputs = serde_json::from_slice(&output.stdout)?;
+        let selected: Fields<_> = observed
+            .entries
+            .into_iter()
+            .filter(|(key, _)| {
+                let intersects = observed.scope.as_ref().is_some_and(|scope| {
+                    observed
+                        .layout
+                        .get(key)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|module| scope.contains(module))
+                });
+                restore_entry(
+                    observed.scope.is_some(),
+                    observed
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| !scope.is_empty()),
+                    key == "report",
+                    key == "extras",
+                    intersects,
+                )
+            })
+            .collect();
+        Ok(serde_json::to_string(&selected)?)
     }
 
     fn decimal(value: &str) -> bool {

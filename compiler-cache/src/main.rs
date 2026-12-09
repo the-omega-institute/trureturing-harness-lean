@@ -264,6 +264,22 @@ fn main() -> std::process::ExitCode {
         .map(std::path::PathBuf::from)
         .collect();
     let result = match paths.as_slice() {
+        [command, root, state, args @ ..]
+            if command.as_os_str() == "actions-shard-restore-plan" =>
+        {
+            if !matches!(state.to_str(), Some("complete" | "resume")) {
+                eprintln!("expected complete or resume shard state");
+                return std::process::ExitCode::from(2);
+            }
+            match legacy_seed::runtime::checkout_plan(root, state, args) {
+                Ok(plan) => println!("{plan}"),
+                Err(error) => {
+                    eprintln!("Actions shard restore plan: {error}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
+            Ok(())
+        }
         [command, root, state] if command.as_os_str() == "actions-shard-identity" => {
             if !matches!(state.to_str(), Some("complete" | "resume")) {
                 eprintln!("expected complete or resume shard state");

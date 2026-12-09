@@ -56,6 +56,14 @@ checkout supplies its registered Lake workspace and build launcher.
 
 For a prebuilt protected verification source, `trureturing-compiler-publication publish-verified-indexed REPOSITORY SOURCE_REF SOURCE_SHA` writes a v5 indexed snapshot or v6 physical volumes. The consuming checkout supplies its pinned Lake packer, authenticated GitHub transport, locks, scoped restore and full restore. The Rust writer admits the draft locator, checks the scoped byte count and file comparisons and requires successful full installation before promotion. It accepts predecessor retirement for a read-back physical publication, then the host verifies the predecessor's namespace and ownership. Build-and-publish and unindexed operations retain their existing entry.
 
+`trureturing-compiler-cache actions-shard-restore-plan ROOT STATE --index FILE`
+reads the snapshot and selects the entries requested by the actual restore
+action. Omitting targets restores the project entries. Passing an empty
+`--targets-file` selects nothing. A nonempty file or repeated `--target`
+options select matching groups from the observed Lean import closure and the
+registered extras. The command returns the address map consumed by the cache
+transport.
+
 `trureturing-compiler-cache actions-shard-identity ROOT STATE` reads the
 complete or resume binding and owner for the Actions shard restore. The
 checkpoint wire observer reads Lake configuration, the Git checkout, the

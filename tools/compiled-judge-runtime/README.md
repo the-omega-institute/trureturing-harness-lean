@@ -53,3 +53,9 @@ Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an
 With explicit roots, `--host-root HOST prepare "D5.First Reg.Second"` stages the registered sources under the same workspace lock and passes the original roots argument to the host-pinned `Meta/report-prepare` command. The caller selects its scope reader. A nonempty `STRATALINT_LEAN_PRODUCER_DLL` is passed through for validation by the preparer. Otherwise the workspace supplies its published Lean DLL.
 
 For full report preparation, `--host-root HOST prepare-full` stages the same registered workspace and invokes the host-pinned preparer with `--full`. The caller provides `FULL_BUILD=1`. The full preparer reads the module and utility inventories under the workspace lock and determines its program and module arguments.
+
+## Scoped preparation with a declared Tools release
+
+The analysis fixture calls `prepare ROOTS` while the checkout still declares its Tools release. A cold checkout can stage the registered report workspace under the shared install lock. When the installed archive stamp is present, preparation validates the stamp against the declared digest and checks installed paths in place. Five published input revisions from Tools `df78500cb7a3` are accepted by SHA-256 and executable mode. A missing file, unexpected content, changed executable mode or invalid archive stamp fails before the preparer runs.
+
+The executable uses the Verus-checked `permitted_issuer` and `accepts_installed_input` policies. The file kind, executable mode, archive stamp, declared pin and bytes read under the shared install lock provide the external observations. The package and dependency SHA-256 computations are trusted inputs.

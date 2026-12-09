@@ -626,7 +626,7 @@ fn verification_reader_refuses_other_release_families_before_reading() {
             assert_eq!(output.status.code(), Some(2), "{tag}");
             assert!(
                 String::from_utf8_lossy(&output.stderr)
-                    .contains("requires an indexed verification tag")
+                    .contains(&format!("{entry} requires an indexed verification tag"))
             );
         }
     }

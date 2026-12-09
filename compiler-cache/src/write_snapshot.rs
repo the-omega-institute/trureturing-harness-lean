@@ -181,7 +181,12 @@ pub mod runtime {
         }
         let tag = args[1].as_encoded_bytes();
         if !crate::publication_policy::indexed_verification_tag(tag) {
-            eprintln!("verification recovery requires an indexed verification tag");
+            let entry = if hosted {
+                "restore-workflow-indexed"
+            } else {
+                "restore-verified-indexed"
+            };
+            eprintln!("{entry} requires an indexed verification tag");
             return ExitCode::from(2);
         }
         launch(

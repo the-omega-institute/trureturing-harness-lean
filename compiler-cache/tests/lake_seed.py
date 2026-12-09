@@ -149,6 +149,36 @@ def test(directory, real_sources=None):
         raise ValueError(candidate.stderr.decode())
     assert json.loads(candidate.stdout) == json.loads(historical.stdout)
     assert inventory(build) == legacy
+    if ISSUER == "3965a19507e1736dfd1a6239cd9b0d0b4c12df32":
+        default_command = [BINARY, "restore-lake-seed", "--repository", host, "--targets-file", requested]
+        pin = host / "Meta/tools-release.json"
+        assert not pin.exists()
+        shutil.rmtree(build)
+        ignored_inspector = host / "tools/lean-inspector/build_inputs.py"
+        with (host / ".gitignore").open("a") as ignore:
+            ignore.write("/tools/\n")
+        put(ignored_inspector, "# Input from a newer installed tools archive\n")
+        rejected = restore(BINARY, host, requested, env)
+        assert rejected.returncode == 1 and b"differs from reader manifest" in rejected.stderr
+        assert not build.exists()
+        damaged_package = directory / "damaged-package"
+        shutil.copytree(BINARY.parent.parent, damaged_package)
+        put(damaged_package / "lib/lake-seed" / ISSUER / "tools/lean-inspector/build_inputs.py", "# altered payload\n")
+        damaged = run([damaged_package / "bin" / BINARY.name, *default_command[1:]], cwd=host, env=env)
+        assert damaged.returncode == 1 and b"differs from reader manifest" in damaged.stderr
+        assert not build.exists()
+        packaged = run(default_command, cwd=host, env=env)
+        assert packaged.returncode == 0, packaged.stderr.decode()
+        assert json.loads(packaged.stdout) == json.loads(historical.stdout)
+        assert inventory(build) == legacy
+        shutil.rmtree(host / "tools")
+        put(pin, json.dumps({"source_sha": "a" * 40, "sha256": "b" * 64}))
+        explicit = restore(BINARY, host, requested, env)
+        assert explicit.returncode == 1 and b"differs from requested" in explicit.stderr
+        # The historical checkout's inventory still identifies its original archive.
+        unprepared = run(default_command, cwd=host, env=env)
+        assert unprepared.returncode == 1 and (b"b" * 64 + b".tar.gz") in unprepared.stderr
+        pin.unlink()
     print(json.dumps({"result": json.loads(candidate.stdout), "files": legacy,
                       "fixture_sources": [str(name) for name in names]}, sort_keys=True))
 

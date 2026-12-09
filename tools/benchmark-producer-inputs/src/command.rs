@@ -144,6 +144,43 @@ pub(super) fn pattern(s: &str) -> Result<&str> {
     Ok(s)
 }
 
+const RULE_BINDING: &str = "Meta/ReportProducers/source-rule-build-inputs.json";
+const ADMISSION_PROFILE: &str = "Meta/current-admission/mise.toml";
+
+fn protected_rule_inputs(
+    current: &BTreeMap<String, String>,
+    old: &BTreeMap<String, String>,
+    selected: &mut BTreeSet<String>,
+) -> Result<()> {
+    if !crate::policy::project_protected_admission(
+        current.contains_key("Meta/tools-release.json"),
+        current.contains_key(RULE_BINDING),
+    ) {
+        return Ok(());
+    }
+    // The protected-base reader selects its published rule materials using both
+    // registrations in the same Git snapshot. Older hosts retain their own files.
+    for path in [RULE_BINDING, ADMISSION_PROFILE] {
+        let candidate = current
+            .get(path)
+            .ok_or_else(|| format!("missing protected rule input: {path}"))?;
+        if !candidate.starts_with("100644 blob ") {
+            return Err(format!("protected rule input is not a regular file: {path}").into());
+        }
+        if let Some(historical) = old.get(path) {
+            if !historical.starts_with("100644 blob ") {
+                return Err(format!(
+                    "historical protected rule input is not a regular file: {path}"
+                )
+                .into());
+            }
+        } else {
+            selected.insert(path.to_owned());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn supplemental_paths(
     candidate: &str,
     revision: &str,
@@ -207,6 +244,7 @@ pub(super) fn supplemental_paths(
             }
         }
     }
+    protected_rule_inputs(current, old, &mut selected)?;
     Ok(selected)
 }
 
@@ -355,5 +393,34 @@ mod registered_inputs {
         for name in ["/X", "../X", "a/./b", "a//b", "a\\b", "a?b", "a\nb"] {
             assert!(pattern(name).is_err(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod protected_rule_input_tests {
+    use super::*;
+
+    #[test]
+    fn retired_candidate_supplies_the_protected_reader_to_a_legacy_snapshot() {
+        let regular = "100644 blob 0123456789012345678901234567890123456789".to_owned();
+        let mut candidate = BTreeMap::from([
+            (RULE_BINDING.to_owned(), regular.clone()),
+            (ADMISSION_PROFILE.to_owned(), regular.clone()),
+        ]);
+        let mut selected = BTreeSet::new();
+        protected_rule_inputs(&candidate, &BTreeMap::new(), &mut selected).unwrap();
+        assert_eq!(
+            selected,
+            BTreeSet::from([RULE_BINDING.to_owned(), ADMISSION_PROFILE.to_owned()])
+        );
+        selected.clear();
+        protected_rule_inputs(&candidate, &candidate, &mut selected).unwrap();
+        assert!(selected.is_empty());
+        candidate.insert("Meta/tools-release.json".into(), regular);
+        protected_rule_inputs(&candidate, &BTreeMap::new(), &mut selected).unwrap();
+        assert!(selected.is_empty());
+        candidate.remove("Meta/tools-release.json");
+        candidate.remove(ADMISSION_PROFILE);
+        assert!(protected_rule_inputs(&candidate, &BTreeMap::new(), &mut selected).is_err());
     }
 }

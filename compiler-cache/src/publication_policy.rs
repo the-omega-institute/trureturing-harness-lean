@@ -490,6 +490,14 @@ pub fn indexed_verification_tag(tag: &[u8]) -> bool {
             || equal_bytes(&tag[0..21], "lean-cache-verify-v3-".as_bytes()))
 }
 
+/// Workflow recovery can only read its own indexed or physical publication.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    requested@.len() > 0 && (requested@ == indexed@ || requested@ == volumes@)
+)))]
+pub fn same_workflow_tag(requested: &[u8], indexed: &[u8], volumes: &[u8]) -> bool {
+    !requested.is_empty() && (equal_bytes(requested, indexed) || equal_bytes(requested, volumes))
+}
+
 pub enum PublicPreflight {
     WrongDestination,
     ExplicitSource,

@@ -617,15 +617,36 @@ fn verification_reader_refuses_other_release_families_before_reading() {
         "lean-cache-v4-sample",
         "lean-modules-sample",
     ] {
-        let output =
-            std::process::Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
-                .args(["restore-verified-indexed", ".", tag, "source"])
-                .output()
-                .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{tag}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("requires an indexed verification tag")
-        );
+        for entry in ["restore-verified-indexed", "restore-workflow-indexed"] {
+            let output =
+                std::process::Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                    .args([entry, ".", tag, "source"])
+                    .output()
+                    .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{tag}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("requires an indexed verification tag")
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_reader_binds_both_indexed_families_to_one_run_attempt() {
+    let indexed = "lean-cache-verify-v2-p-ci-11-1";
+    let volumes = "lean-cache-verify-v3-p-ci-11-1";
+    for (requested, accepted) in [
+        (indexed, true),
+        (volumes, true),
+        ("", false),
+        ("lean-cache-verify-v3-p-ci-11-2", false),
+        ("lean-cache-verify-v2-p-ci-12-1", false),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .args(["--workflow-verification-tag", requested, indexed, volumes])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), accepted, "{requested}");
     }
 }

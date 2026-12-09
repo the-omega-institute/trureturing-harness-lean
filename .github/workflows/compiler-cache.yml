@@ -123,6 +123,7 @@ jobs:
             mkdir -p "$package/lib/publication/$(dirname "$path")"
             cp "publication-observations/$path" "$package/lib/publication/$path"
           done < "$inputs"
+          patch -s -d "$package/lib/publication" -p1 < compiler-cache/registered-inputs.patch
           checkpoint_inputs="$GITHUB_WORKSPACE/compiler-cache/checkpoint-inputs.sha256"
           (cd checkpoint-observations && shasum -a 256 --check "$checkpoint_inputs")
           while read -r digest path; do

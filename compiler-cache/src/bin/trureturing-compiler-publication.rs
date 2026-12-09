@@ -720,15 +720,21 @@ fn main() -> ExitCode {
     }
     if args
         .first()
-        .is_some_and(|arg| arg == "restore-verified-indexed")
+        .is_some_and(|arg| arg == "restore-verified-indexed" || arg == "restore-workflow-indexed")
     {
-        return write_snapshot::runtime::restore(&args[1..]);
+        return write_snapshot::runtime::restore(&args[1..], args[0] == "restore-workflow-indexed");
     }
     if args
         .first()
         .is_some_and(|arg| arg == "recheck-verification-retirement")
     {
         return write_snapshot::runtime::recheck(&args[1..]);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--workflow-verification-tag")
+    {
+        return write_snapshot::runtime::workflow_tag(&args[1..]);
     }
     if args
         .first()

@@ -146,6 +146,22 @@ pub mod runtime {
         }
     }
 
+    pub fn workflow_tag(args: &[OsString]) -> ExitCode {
+        let [requested, indexed, volumes] = args else {
+            return ExitCode::from(2);
+        };
+        if crate::publication_policy::same_workflow_tag(
+            requested.as_encoded_bytes(),
+            indexed.as_encoded_bytes(),
+            volumes.as_encoded_bytes(),
+        ) {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("indexed verification tag differs from this workflow publication");
+            ExitCode::FAILURE
+        }
+    }
+
     pub fn recheck(args: &[OsString]) -> ExitCode {
         let [_, _, _] = args else {
             eprintln!("recheck-verification-retirement requires CURRENT_TAG PREVIOUS_TAG TEST_ID");
@@ -154,17 +170,28 @@ pub mod runtime {
         launch("recheck", args)
     }
 
-    pub fn restore(args: &[OsString]) -> ExitCode {
-        let [_, tag, _, ..] = args else {
-            eprintln!("restore-verified-indexed requires REPOSITORY TAG SOURCE_SHA [TARGET ...]");
-            return ExitCode::from(2);
-        };
-        let tag = tag.as_encoded_bytes();
-        if !crate::publication_policy::indexed_verification_tag(tag) {
-            eprintln!("restore-verified-indexed requires an indexed verification tag");
+    pub fn restore(args: &[OsString], hosted: bool) -> ExitCode {
+        if hosted && args.len() < 2 {
+            eprintln!("restore-workflow-indexed requires REPOSITORY TAG [TARGET ...]");
             return ExitCode::from(2);
         }
-        launch("restore", args)
+        if !hosted && args.len() < 3 {
+            eprintln!("restore-verified-indexed requires REPOSITORY TAG SOURCE_SHA [TARGET ...]");
+            return ExitCode::from(2);
+        }
+        let tag = args[1].as_encoded_bytes();
+        if !crate::publication_policy::indexed_verification_tag(tag) {
+            eprintln!("verification recovery requires an indexed verification tag");
+            return ExitCode::from(2);
+        }
+        launch(
+            if hosted {
+                "workflow-restore"
+            } else {
+                "restore"
+            },
+            args,
+        )
     }
 
     fn launch(operation: &str, args: &[OsString]) -> ExitCode {

@@ -116,4 +116,6 @@ observations supplied by the native command. Git resolves the selected source,
 GitHub supplies the consumer pin, and the selected source's installer
 authenticates and prepares the archive.
 
+A clean consumer of the protected verification dispatch runs `trureturing-compiler-publication restore-workflow-indexed REPOSITORY TAG [TARGET ...]`. It checks the original checkout, protected branch, workflow run and attempt against GitHub and authenticates the manifest from the same publication. The checkout's `Meta/report-worker-managed-lean/mise.toml` pins the independently published registered sources. The reader verifies the platform archive digest, resolves the original Reg interface and computes the Lake inventory against a temporary source view. Full or scoped recovery installs into the real checkout under its cache lock.
+
 An independent recovery checkout can run `trureturing-compiler-publication restore-verified-indexed REPOSITORY TAG SOURCE_SHA [TARGET ...]`. The bundled reader validates v5 and v6 verification tags and restores the requested compiler artifacts using the authenticated Release transport.

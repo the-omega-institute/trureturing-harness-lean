@@ -623,6 +623,63 @@ with tarfile.open(first) as archive:
         );
     }
 
+    fn scoped_prepare_with_declared_release() {
+        let f = Fixture::new();
+        let profile = f.host.join("Meta/report-prepare");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "prepare pin").unwrap();
+        let permit = || {
+            f.runtime()
+                .args(["prepare", "D5.First Reg.Second"])
+                .env(
+                    "STRATALINT_LEAN_SCOPE_SELECTOR",
+                    "trureturing-scoped-report",
+                )
+                .env("EXPECTED_PREPARE_DLL", "old")
+                .output()
+                .unwrap()
+        };
+        let issuer = f.host.join("Meta/tools-release.json");
+        let stamp = f.host.join("tools/.release-sha256");
+        let digest = "3".repeat(64);
+        fs::write(&issuer, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+
+        // A cold standalone installation can stage its own inputs under the shared lock.
+        Fixture::assert_run(permit(), 23, "");
+        assert!(!stamp.exists());
+        Fixture::assert_run(f.invoke(), 1, "aggregate host route");
+        Fixture::assert_run(
+            f.runtime().arg("prepare-full").output().unwrap(),
+            1,
+            "aggregate host route",
+        );
+        Fixture::assert_run(
+            f.runtime().arg("frozen-refresh").output().unwrap(),
+            1,
+            "aggregate host route",
+        );
+
+        fs::write(&stamp, format!("{digest}\n")).unwrap();
+        Fixture::assert_run(permit(), 23, "");
+        fs::write(&stamp, "0".repeat(64)).unwrap();
+        Fixture::assert_run(permit(), 1, "does not match");
+        fs::write(&stamp, digest).unwrap();
+
+        let path = f.host.join("tools/lean-inspector/build_inputs.py");
+        let content = fs::read(&path).unwrap();
+        fs::write(&path, b"tampered input").unwrap();
+        Fixture::assert_run(permit(), 1, "runtime file collision");
+        assert_eq!(fs::read(&path).unwrap(), b"tampered input");
+        fs::remove_file(&path).unwrap();
+        Fixture::assert_run(permit(), 1, "installed report workspace input is missing");
+        assert!(!path.exists());
+
+        fs::write(&path, content).unwrap();
+        fs::remove_file(&issuer).unwrap();
+        symlink("missing", &issuer).unwrap();
+        Fixture::assert_run(permit(), 1, "aggregate host route");
+    }
+
     fn frozen_entry() {
         let f = Fixture::new();
         let profile = f.host.join("Meta/frozen-refresh");
@@ -732,6 +789,7 @@ with tarfile.open(first) as archive:
             exits_and_shared_snapshot,
             frozen_entry,
             prepare_entry,
+            scoped_prepare_with_declared_release,
         ] {
             test();
         }

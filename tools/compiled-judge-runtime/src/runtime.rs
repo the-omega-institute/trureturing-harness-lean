@@ -13,7 +13,11 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, needs_registered_inputs, select, Action, Entry, Observed};
+    use crate::policy::{
+        accepts_installed_input, entry, needs_registered_inputs, permitted_issuer, select, Action,
+        Entry, Observed,
+    };
+    use sha2::{Digest, Sha256};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -92,10 +96,17 @@ mod native {
         Ok(true)
     }
 
-    fn check_host(root: &Path) -> Result<()> {
-        if directories(root, Path::new("Meta"), false)?
-            && kind(&root.join("Meta/tools-release.json"))?.is_some()
-        {
+    fn check_host(root: &Path, selected: &Entry) -> Result<bool> {
+        let pin = if directories(root, Path::new("Meta"), false)? {
+            kind(&root.join("Meta/tools-release.json"))?
+        } else {
+            None
+        };
+        if !permitted_issuer(
+            selected,
+            pin.is_some(),
+            pin.is_some_and(|kind| kind.is_file()),
+        ) {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
         for input in [
@@ -106,7 +117,78 @@ mod native {
         ] {
             require_file(&root.join(input))?;
         }
-        Ok(())
+        Ok(pin.is_some())
+    }
+
+    fn installed_archive(root: &Path) -> Result<bool> {
+        if !directories(root, Path::new("tools"), false)? {
+            return Ok(false);
+        }
+        let stamp = root.join("tools/.release-sha256");
+        let Some(stamp_kind) = kind(&stamp)? else {
+            return Ok(false);
+        };
+        if !stamp_kind.is_file() {
+            return Err("expected a regular installed archive stamp".into());
+        }
+        let pin: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("Meta/tools-release.json"))?)?;
+        let issued = pin["sha256"].as_str().filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        });
+        if issued != Some(fs::read_to_string(&stamp)?.trim()) {
+            return Err(
+                "the installed tools archive does not match Meta/tools-release.json".into(),
+            );
+        }
+        Ok(true)
+    }
+
+    // The adopted Tools source df78500cb7a3 differs at these five registered
+    // paths. Preparation may reuse these immutable contents under the install lock.
+    fn installed_digest(relative: &Path) -> Option<&'static str> {
+        match relative.to_str()? {
+            "tools/StrataLint.Engine/AssemblyInfo.cs" => {
+                Some("d4785c558a99ecd7f24709619a6fb24710271b56cc60d68157cd2c1b656fe982")
+            }
+            "tools/StrataLint.Engine/Snapshot/RawLeanReportArtifact.cs" => {
+                Some("06a03a542734c8de67b7442a1a31a05cc30653723e3102b03fc42f0099d51423")
+            }
+            "tools/Trureturing.Truth/StructuredCanonicalWriter.cs" => {
+                Some("e6670d241abbbbe8fa9813c1470ec33923bc0927a2ed4c19b38f6f89c8dfaa3e")
+            }
+            "tools/lean-inspector/build_inputs.py" => {
+                Some("2986240c9c3f5341473db968e64466e9602c3cf7844bb970a08e1479e21e6e4a")
+            }
+            "tools/scripts/report/lean-report-input.sh" => {
+                Some("ed209a44193eaf52c0a2ebad341a35e63c298924a15b3e922e4cdaddf08b1cfd")
+            }
+            _ => None,
+        }
+    }
+
+    fn compatible_input(
+        root: &Path,
+        relative: &Path,
+        expected: Option<&Path>,
+        digest: &str,
+    ) -> Result<bool> {
+        let actual = root.join(relative);
+        let Some(expected) = expected else {
+            return Ok(false);
+        };
+        if !kind(&actual)?.is_some_and(|kind| kind.is_file())
+            || !same_executable_mode(
+                fs::metadata(expected)?.permissions().mode(),
+                fs::metadata(&actual)?.permissions().mode(),
+            )
+        {
+            return Ok(false);
+        }
+        Ok(format!("{:x}", Sha256::digest(fs::read(actual)?)) == digest)
     }
 
     fn command(program: impl AsRef<OsStr>) -> Command {
@@ -268,8 +350,14 @@ mod native {
         Ok(Observed::Occupied)
     }
 
-    fn activation_plan(root: &Path, stage: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        check_host(root)?;
+    fn activation_plan(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        entry: &Entry,
+    ) -> Result<Vec<PathBuf>> {
+        let pin = check_host(root, entry)?;
+        let installed = pin && installed_archive(root)?;
         let tracked = tracked_paths(root)?;
         let mut additions = Vec::new();
         for path in paths {
@@ -279,13 +367,29 @@ mod native {
                 None if OVERRIDES.contains(&path.to_str().unwrap_or_default()) => None,
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
-            let observed = observation(root, path, expected)?;
+            let mut observed = observation(root, path, expected)?;
+            if matches!(observed, Observed::Occupied) {
+                if let Some(digest) = installed_digest(path) {
+                    if accepts_installed_input(entry, installed, true)
+                        && compatible_input(root, path, expected, digest)?
+                    {
+                        observed = Observed::Matching;
+                    }
+                }
+            }
             let indexed = matches!(observed, Observed::Absent)
                 && tracked
                     .iter()
                     .any(|entry| path.starts_with(entry) || entry.starts_with(path));
             match select(expected.is_some(), observed, indexed) {
                 Action::Keep => {}
+                Action::Add if installed => {
+                    return Err(format!(
+                        "installed report workspace input is missing: {}",
+                        root.join(path).display()
+                    )
+                    .into());
+                }
                 Action::Add => additions.push(path.clone()),
                 Action::Refuse if indexed => {
                     return Err(format!(
@@ -304,15 +408,21 @@ mod native {
         Ok(additions)
     }
 
-    fn install_snapshot(root: &Path, stage: &Path, paths: &[PathBuf], guard: &File) -> Result<()> {
+    fn install_snapshot(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        guard: &File,
+        entry: &Entry,
+    ) -> Result<()> {
         guard.lock_shared()?;
-        if activation_plan(root, stage, paths)?.is_empty() {
+        if activation_plan(root, stage, paths, entry)?.is_empty() {
             return Ok(());
         }
 
         guard.unlock()?;
         guard.lock()?;
-        for path in activation_plan(root, stage, paths)? {
+        for path in activation_plan(root, stage, paths, entry)? {
             directories(root, path.parent().unwrap(), true)?;
             let destination = root.join(&path);
             // Linking a complete staged file is atomic and cannot replace a destination.
@@ -323,7 +433,7 @@ mod native {
         // flock mode conversion need not be atomic. Revalidate under the read lock.
         guard.unlock()?;
         guard.lock_shared()?;
-        if !activation_plan(root, stage, paths)?.is_empty() {
+        if !activation_plan(root, stage, paths, entry)?.is_empty() {
             return Err("runtime files changed while acquiring the shared install lock".into());
         }
         Ok(())
@@ -432,7 +542,7 @@ mod native {
 
     fn run(host: &OsStr, entry: Entry, roots: Option<&OsString>) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        check_host(&root)?;
+        check_host(&root, &entry)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
         let config = reg_config(&root)?;
@@ -516,7 +626,7 @@ mod native {
             }
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
-        install_snapshot(&root, stage.path(), &paths, &guard)?;
+        install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
 
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking

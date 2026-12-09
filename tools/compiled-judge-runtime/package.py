@@ -19,6 +19,8 @@ BUILD_REVISION = "beac0d256a8e748a1ec0ea8e37c4840190463162"
 PREPARE_REVISION = "50ebb299a24d9f9b46ba2c280def6783ae619cb4"
 REPORT_INPUT_REVISION = "a7985b1df1fda32edec2877343d7bd0494961163"
 REPORT_INPUT = Path("tools/scripts/report/lean-report-input.sh")
+INSTALLED_PREPARE_REVISION = "df78500cb7a36e40b40eae6c09ad25d1a66f8306"
+INSTALLED_PREPARE = Path("tools/lean-inspector/build_inputs.py")
 PREPARE_ROOT = Path("tools/lean-inspector")
 PREPARE_DRIVERS = {"build_inputs.py": "cache_prepare_inputs.py", "native.py": "cache_prepare_native.py"}
 LAUNCHER = Path("tools/scripts/worktree/lean-cache-run.sh")
@@ -180,6 +182,8 @@ def main():
             (launcher_source / LAUNCHER).rename(payload / BUILD_LAUNCHER)
             extract(args.tools_git.resolve(), launcher_source, [REPORT_INPUT], revision=REPORT_INPUT_REVISION)
             (launcher_source / REPORT_INPUT).rename(payload / "installed-report-input.sh")
+            extract(args.tools_git.resolve(), launcher_source, [INSTALLED_PREPARE], revision=INSTALLED_PREPARE_REVISION)
+            (launcher_source / INSTALLED_PREPARE).rename(payload / "installed-prepare-input.py")
             prepare_source = stage / "prepare"
             extract(args.tools_git.resolve(), prepare_source, [PREPARE_ROOT / name for name in PREPARE_DRIVERS],
                     revision=PREPARE_REVISION)
@@ -190,6 +194,8 @@ def main():
             provenance["build_launcher"] = {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
                                             "installed_path": str(BUILD_LAUNCHER)}
             provenance["installed_report_input"] = {"revision": REPORT_INPUT_REVISION, "source_path": str(REPORT_INPUT)}
+            provenance["installed_prepare_input"] = {"revision": INSTALLED_PREPARE_REVISION,
+                                                     "source_path": str(INSTALLED_PREPARE)}
             provenance["cache_regeneration"] = {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),
                                                 "drivers": PREPARE_DRIVERS}
             shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)

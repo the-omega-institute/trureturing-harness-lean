@@ -53,6 +53,7 @@ pub fn commit(
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::{authorize, commit, observer, predecessor};
+    use crate::observer_io::{receive, send};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
@@ -102,29 +103,6 @@ pub mod runtime {
             && hex(&source, 40)
             && source != "0".repeat(40)
             && source == env("STRATALINT_CACHE_CHECKED_OUT_SHA")
-    }
-
-    fn receive(reader: &mut impl BufRead) -> Result<Value> {
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
-                return Err("checkpoint observer closed".into());
-            }
-            let value: Value = serde_json::from_str(&line)?;
-            if let Some(log) = value.get("log").and_then(Value::as_str) {
-                print!("{log}");
-                std::io::stdout().flush()?;
-            } else {
-                return Ok(value);
-            }
-        }
-    }
-
-    fn send(writer: &mut impl Write, value: &Value) -> Result<()> {
-        serde_json::to_writer(&mut *writer, value)?;
-        writeln!(writer)?;
-        writer.flush()?;
-        Ok(())
     }
 
     fn entries(record: &Value, restoring: bool) -> Result<BTreeMap<String, String>> {

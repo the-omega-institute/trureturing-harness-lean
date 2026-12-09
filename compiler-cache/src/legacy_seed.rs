@@ -26,6 +26,16 @@ fn plan_wire_reader() -> &'static str {
     )
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn install_reader() -> &'static str {
+    concat!(
+        include_str!("actions_install.py"),
+        "\n",
+        include_str!("python_json_wire.py"),
+        "\nprint(json.dumps(observe_plan(*sys.argv[1:4], sys.argv[4:], install), separators=(',', ':')))\n"
+    )
+}
+
 /// The complete runtime domain binds the platform, toolchain and schema.
 /// The historical address includes every observed field except the added runtime.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
@@ -48,6 +58,25 @@ pub fn restore_entry(
     intersects: bool,
 ) -> bool {
     (!scoped && !report) || (scoped && nonempty && (extras || intersects))
+}
+
+/// A requested all-or-nothing restore may commit only when every selected payload verified.
+/// The complete output describes a nonempty, unscoped, fully recovered snapshot.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.0 == (requested && (!required || !missing)),
+    result.1 == (requested && complete && !scoped && !missing),
+))]
+pub fn installation(
+    requested: bool,
+    required: bool,
+    missing: bool,
+    complete: bool,
+    scoped: bool,
+) -> (bool, bool) {
+    (
+        requested && (!required || !missing),
+        requested && complete && !scoped && !missing,
+    )
 }
 
 /// A seed index may name its immutable snapshot only after all required inventories agree.
@@ -121,16 +150,19 @@ fn command_layout_sizes_match_seed_policy() {
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        address_membership, complete_seed, identity_wire_reader, plan_wire_reader, restore_entry,
-        seed_group, seed_shard, wire_reader,
+        address_membership, complete_seed, identity_wire_reader, installation, plan_wire_reader,
+        restore_entry, seed_group, seed_shard, wire_reader,
     };
     use crate::digest;
+    use crate::observer_io::{receive, send};
     use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::error::Error;
+    use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, ExitCode, Stdio};
 
     type Fields<T> = BTreeMap<String, T>;
 
@@ -245,6 +277,43 @@ pub(super) mod runtime {
         })?)
     }
 
+    #[derive(Deserialize)]
+    struct PlanInputs {
+        entries: Fields<String>,
+        layout: Fields<Vec<Vec<String>>>,
+        scope: Option<BTreeSet<String>>,
+    }
+    impl PlanInputs {
+        fn select(self) -> Fields<String> {
+            let observed = self;
+            observed
+                .entries
+                .into_iter()
+                .filter(|(key, _)| {
+                    let intersects = observed.scope.as_ref().is_some_and(|scope| {
+                        observed
+                            .layout
+                            .get(key)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|module| scope.contains(module))
+                    });
+                    restore_entry(
+                        observed.scope.is_some(),
+                        observed
+                            .scope
+                            .as_ref()
+                            .is_some_and(|scope| !scope.is_empty()),
+                        key == "report",
+                        key == "extras",
+                        intersects,
+                    )
+                })
+                .collect()
+        }
+    }
+
     pub(crate) fn checkout_plan(
         root: &Path,
         state: &Path,
@@ -267,40 +336,93 @@ pub(super) mod runtime {
                 },
             ));
         }
-        #[derive(Deserialize)]
-        struct PlanInputs {
-            entries: Fields<String>,
-            layout: Fields<Vec<Vec<String>>>,
-            scope: Option<BTreeSet<String>>,
-        }
         let observed: PlanInputs = serde_json::from_slice(&output.stdout)?;
-        let selected: Fields<_> = observed
-            .entries
-            .into_iter()
-            .filter(|(key, _)| {
-                let intersects = observed.scope.as_ref().is_some_and(|scope| {
-                    observed
-                        .layout
-                        .get(key)
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .any(|module| scope.contains(module))
-                });
-                restore_entry(
-                    observed.scope.is_some(),
-                    observed
-                        .scope
-                        .as_ref()
-                        .is_some_and(|scope| !scope.is_empty()),
-                    key == "report",
-                    key == "extras",
-                    intersects,
-                )
-            })
-            .collect();
+        let selected = observed.select();
         println!("{}", serde_json::to_string(&selected)?);
         Ok(std::process::ExitCode::SUCCESS)
+    }
+
+    fn authorize_install(
+        reader: &mut impl BufRead,
+        writer: &mut impl Write,
+        complete: bool,
+    ) -> Result<(Value, Value), Box<dyn Error>> {
+        let request = receive(reader)?;
+        let observed: PlanInputs = serde_json::from_value(request["plan"].clone())?;
+        let scoped = observed.scope.is_some();
+        let selected = observed.select();
+        let required = request["require_complete"]
+            .as_bool()
+            .ok_or("missing installation mode")?;
+        send(writer, &json!({"entries": selected}))?;
+        let staged = receive(reader)?;
+        let verified: Fields<Option<String>> = serde_json::from_value(staged["verified"].clone())?;
+        if !verified.keys().eq(selected.keys()) {
+            return Err("physical shard observations differ from the restore plan".into());
+        }
+        let mut available = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for (key, digest) in &selected {
+            if verified[key].as_ref() == Some(digest) {
+                available.insert(digest);
+            } else {
+                missing.insert(digest);
+            }
+        }
+        let (commit, complete) = installation(
+            !selected.is_empty(),
+            required,
+            !missing.is_empty(),
+            complete,
+            scoped,
+        );
+        let count = if commit { available.len() } else { 0 };
+        let result = json!({"available":count, "missing":missing, "requested":selected.len(), "complete":complete});
+        send(writer, &json!({"install":commit, "result":result}))?;
+        let timing = receive(reader)?;
+        let receipt = json!({"layer":"shards", "status":"restore", "complete":complete,
+                             "restored":count, "missing":missing.len(), "requested":selected.len(),
+                             "extract_seconds":timing["extract_seconds"], "install_seconds":timing["install_seconds"]});
+        Ok((result, receipt))
+    }
+
+    pub(crate) fn checkout_install(
+        root: &Path,
+        state: &Path,
+        args: &[std::path::PathBuf],
+    ) -> Result<ExitCode, Box<dyn Error>> {
+        let mut child = Command::new("python3")
+            .args(["-I", "-B", "-c", super::install_reader()])
+            .arg(std::env::current_exe()?)
+            .arg(root)
+            .arg(state)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let result = {
+            let mut reader = BufReader::new(
+                child
+                    .stdout
+                    .take()
+                    .ok_or("missing shard observation stream")?,
+            );
+            let mut writer = child.stdin.take().ok_or("missing shard command stream")?;
+            authorize_install(&mut reader, &mut writer, state == Path::new("complete"))
+        };
+        let status = child.wait()?;
+        if status.code() == Some(2) {
+            return Ok(ExitCode::from(2));
+        }
+        let (result, receipt) = result?;
+        if !status.success() {
+            return Err("Actions shard installation did not finish".into());
+        }
+        if result["requested"] != 0 {
+            println!("LEAN_ACTIONS_CACHE {receipt}");
+        }
+        println!("{result}");
+        Ok(ExitCode::SUCCESS)
     }
 
     fn decimal(value: &str) -> bool {

@@ -2,6 +2,7 @@
 
 mod leaf;
 mod legacy_seed;
+mod observer_io;
 mod policy;
 mod shard;
 
@@ -265,16 +266,24 @@ fn main() -> std::process::ExitCode {
         .collect();
     let result = match paths.as_slice() {
         [command, root, state, args @ ..]
-            if command.as_os_str() == "actions-shard-restore-plan" =>
+            if matches!(
+                command.to_str(),
+                Some("actions-shard-restore-plan" | "actions-shard-install")
+            ) =>
         {
             if !matches!(state.to_str(), Some("complete" | "resume")) {
                 eprintln!("expected complete or resume shard state");
                 return std::process::ExitCode::from(2);
             }
-            match legacy_seed::runtime::checkout_plan(root, state, args) {
+            let result = if command.as_os_str() == "actions-shard-install" {
+                legacy_seed::runtime::checkout_install(root, state, args)
+            } else {
+                legacy_seed::runtime::checkout_plan(root, state, args)
+            };
+            match result {
                 Ok(status) => return status,
                 Err(error) => {
-                    eprintln!("Actions shard restore plan: {error}");
+                    eprintln!("Actions shard {}: {error}", command.display());
                     return std::process::ExitCode::FAILURE;
                 }
             }

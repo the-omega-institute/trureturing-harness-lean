@@ -19,6 +19,9 @@ mod public_preflight;
 #[path = "../write_snapshot.rs"]
 mod write_snapshot;
 
+#[path = "../observer_io.rs"]
+mod observer_io;
+
 #[path = "../checkpoint.rs"]
 mod checkpoint;
 

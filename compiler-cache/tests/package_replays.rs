@@ -54,6 +54,11 @@ fn actions_shard_index_fixture() -> &'static [u8] {
     include_bytes!("fixtures/actions_shard_index.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn actions_shard_install_fixture() -> &'static [u8] {
+    include_bytes!("fixtures/actions_shard_install.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod installed {
     use super::*;
@@ -296,6 +301,38 @@ mod installed {
         compare(
             &["--target", "D5.Example", "--targets-file", "empty.txt"],
             2,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the assembled compiler package"]
+    fn actions_shard_install() {
+        let fixture = shard_checkout("shard-install");
+        let script = fixture.0.join("install.py");
+        fs::write(&script, actions_shard_install_fixture()).unwrap();
+        let result = Command::new("python3")
+            .current_dir(&fixture.0)
+            .env("GITHUB_RUN_ID", "17")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env(
+                "GITHUB_REF",
+                "refs/heads/integration-ci-shard-install-tests",
+            )
+            .env("GITHUB_EVENT_NAME", "push")
+            .env("GITHUB_REF_PROTECTED", "true")
+            .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .env_remove("STRATALINT_SHARD_VERIFICATION")
+            .arg("-B")
+            .arg(script)
+            .arg(package())
+            .arg(&fixture.0)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
         );
     }
 

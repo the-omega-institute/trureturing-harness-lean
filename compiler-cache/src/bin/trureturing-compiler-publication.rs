@@ -690,6 +690,18 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|arg| arg == "report-index-digest") {
         return staged_compiler::runtime::report_index_digest(&args[1..]);
     }
+    if let [op, requested, observed] = args.as_slice() {
+        if op == "--match-approved-producer" {
+            return if publication_policy::approved_producer(
+                requested.as_encoded_bytes(),
+                observed.as_encoded_bytes(),
+            ) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+    }
     if args.first().is_some_and(|arg| arg == "--package-lake-seed") {
         return match lake_seed::runtime::package(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,

@@ -30,6 +30,17 @@ pub fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+/// The release reader supplies the requested Git identity and the producer field
+/// from the digest-checked manifest before it downloads or installs the payload.
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (requested@ == observed@ && requested@.len() == 40
+        && forall|j: int| 0 <= j < requested@.len() ==>
+            (('0' as u8) <= (#[trigger] requested@[j]) <= ('9' as u8) || ('a' as u8) <= requested@[j] <= ('f' as u8)))
+))]
+pub fn approved_producer(requested: &[u8], observed: &[u8]) -> bool {
+    commit_id(requested) && equal_bytes(requested, observed)
+}
+
 /// The caller observes the three .NET bundle files and the combined probe output.
 /// A successful no-argument invocation is not the versioned producer contract.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (

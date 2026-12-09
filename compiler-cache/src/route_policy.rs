@@ -3,6 +3,13 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    selected == (approved && production && !indexed)
+))]
+pub fn approved_seed(approved: bool, production: bool, indexed: bool) -> bool {
+    approved && production && !indexed
+}
+
 pub enum Route {
     Compatibility,
     SkipCi,

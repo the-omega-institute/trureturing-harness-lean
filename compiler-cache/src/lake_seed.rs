@@ -181,11 +181,14 @@ pub mod runtime {
         };
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
         let cwd = env::current_dir()?;
+        let output = cwd.join(output);
+        fs::create_dir_all(&output)?;
+        fs::write(output.join("current-issuer"), CURRENT)?;
         for (issuer, source, stem) in [
             (CURRENT, current, "lake-seed-inputs"),
             (HISTORICAL, historical, "lake-seed-historical"),
         ] {
-            let target = cwd.join(output).join(issuer);
+            let target = output.join(issuer);
             let manifest = fs::read_to_string(directory.join(format!("{stem}.sha256")))?;
             for row in manifest.lines() {
                 let (digest, name) = row.split_once("  ").ok_or("invalid reader manifest row")?;

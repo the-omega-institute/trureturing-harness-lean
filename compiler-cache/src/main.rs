@@ -2,7 +2,6 @@
 
 mod leaf;
 mod legacy_seed;
-#[cfg(not(verus_keep_ghost))]
 mod observer_io;
 mod policy;
 mod shard;

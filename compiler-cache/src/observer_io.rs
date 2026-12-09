@@ -1,4 +1,6 @@
 //! JSON-line protocol used to authorize a private filesystem stage.
+#![cfg(not(verus_keep_ghost))]
+
 use serde_json::Value;
 use std::io::{BufRead, Write};
 

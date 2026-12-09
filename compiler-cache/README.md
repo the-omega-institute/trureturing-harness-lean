@@ -110,6 +110,13 @@ installed source bytes identify these inputs. The host must prepare those
 workspace inputs before checkpoint recovery. The package reads the same
 historical archive cache under its actual aggregate pin when it coexists.
 
+`trureturing-compiler-publication report-index-digest INDEX` reads a staged
+report index and prints one `sha256=<hex>` line. The embedded Python codec
+supplies the historical compact, sorted JSON bytes, including Python's numeric
+and Unicode escape behavior. Rust hashes those bytes and owns the command's
+exit status and output. Verus checks that the digest input is exactly the
+codec's stdout when the codec exits successfully with nonempty output. The
+Python codec, process observations and SHA-256 implementation are trusted.
 
 `trureturing-compiler-publication open-release-catalog --repository PATH` opens
 the regular compiler Release addressed by the source checkout's Git HEAD. It

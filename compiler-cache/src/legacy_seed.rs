@@ -4,7 +4,18 @@ use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn wire_reader() -> &'static str {
-    include_str!("legacy_seed_wire.py")
+    concat!(
+        include_str!("python_json_wire.py"),
+        "\nwrite_seed_wire(sys.argv[1])\n"
+    )
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn identity_wire_reader() -> &'static str {
+    concat!(
+        include_str!("python_json_wire.py"),
+        "\njson.dump(observe_checkout(*sys.argv[1:]), sys.stdout, separators=(',', ':'))\n"
+    )
 }
 
 /// The complete runtime domain binds the platform, toolchain and schema.
@@ -66,7 +77,10 @@ fn command_layout_sizes_match_seed_policy() {
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
-    use super::{address_membership, complete_seed, seed_group, seed_shard, wire_reader};
+    use super::{
+        address_membership, complete_seed, identity_wire_reader, seed_group, seed_shard,
+        wire_reader,
+    };
     use crate::digest;
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
@@ -173,7 +187,7 @@ pub(super) mod runtime {
             owner: Owner,
         }
         let output = Command::new("python3")
-            .args(["-I", "-B", "-c", wire_reader()])
+            .args(["-I", "-B", "-c", identity_wire_reader()])
             .arg(std::env::current_exe()?)
             .arg(root)
             .arg(state)

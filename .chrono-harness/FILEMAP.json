@@ -423,6 +423,11 @@
       }
     },
     {
+      "path": "compiler-cache/registered-inputs.patch", "owner": "compiler-cache-publication", "surface": "product", "cost": "unmeasured",
+      "edges": [{"kind": "runtime-input", "to": "file:.github/workflows/compiler-cache.yml"}, {"kind": "runtime-input", "to": "file:compiler-cache/write_snapshot.py"}],
+      "verification": {"role": "data", "roots": []}
+    },
+    {
       "path": "compiler-cache/write_snapshot.py",
       "owner": "compiler-cache-publication",
       "surface": "product",

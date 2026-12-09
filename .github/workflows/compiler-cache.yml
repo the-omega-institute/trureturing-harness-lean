@@ -1,9 +1,9 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support]
   push:
-    branches: [dev]
+    branches: [dev, feature/protected-verification-volumes-36447]
 permissions:
   contents: read
 jobs:
@@ -32,6 +32,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          ref: ${{ github.base_ref == 'feature/cold-compile-source-support' && github.event.pull_request.head.sha || github.sha }}
       - if: matrix.runner != 'ubuntu-24.04-arm'
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
         with:
@@ -126,6 +127,7 @@ jobs:
             mkdir -p "$package/lib/publication/$(dirname "$path")"
             cp "publication-observations/$path" "$package/lib/publication/$path"
           done < "$inputs"
+          patch -s -d "$package/lib/publication" -p1 < compiler-cache/registered-inputs.patch
           checkpoint_inputs="$GITHUB_WORKSPACE/compiler-cache/checkpoint-inputs.sha256"
           (cd checkpoint-observations && shasum -a 256 --check "$checkpoint_inputs")
           while read -r digest path; do
@@ -170,9 +172,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
           python3 -B compiler-cache/tests/catalog/replay.py \
             "$install_root/trureturing-compiler-cache/bin/trureturing-compiler-publication"
+      - name: Record the packaged source commit
+        run: git rev-parse HEAD > "$RUNNER_TEMP/compiler-cache-source.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-compiler-cache-${{ matrix.runner }}
-          path: ${{ runner.temp }}/trureturing-compiler-cache-*.tar.gz
+          path: |
+            ${{ runner.temp }}/trureturing-compiler-cache-*.tar.gz
+            ${{ runner.temp }}/compiler-cache-source.txt
           if-no-files-found: error
           retention-days: 3

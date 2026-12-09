@@ -3,6 +3,11 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn observer_script() -> &'static str {
+    include_str!("release_catalog_http.py")
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(delay => ensures
     delay == if status == 500 || status == 502 || status == 503 || status == 504 {
         if attempt == 0 { 1u8 } else if attempt == 1 { 2u8 } else if attempt == 2 { 4u8 } else { 0u8 }
@@ -146,7 +151,7 @@ pub mod runtime {
             let exe = env::current_exe()?;
             let bin = exe.parent().ok_or("missing compiler-cache bin directory")?;
             let mut child = Command::new("python3")
-                .args(["-u", "-B", "-c", include_str!("release_catalog_http.py")])
+                .args(["-u", "-B", "-c", super::observer_script()])
                 .arg(bin.join("../lib/publication/tools/scripts/worktree"))
                 .current_dir(root)
                 .stdin(Stdio::piped())

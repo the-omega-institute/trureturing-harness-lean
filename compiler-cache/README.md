@@ -42,6 +42,8 @@ For verification jobs, `trureturing-compiler-publication install-verification-ba
 
 For a prebuilt protected verification source, `trureturing-compiler-publication publish-verified-indexed REPOSITORY SOURCE_REF SOURCE_SHA` writes a v5 indexed snapshot or v6 physical volumes. The consuming checkout supplies its pinned Lake packer, authenticated GitHub transport, locks, scoped restore and full restore. The Rust writer admits the draft locator, checks the scoped byte count and file comparisons and requires successful full installation before promotion. It accepts predecessor retirement for a read-back physical publication, then the host verifies the predecessor's namespace and ownership. Build-and-publish and unindexed operations retain their existing entry.
 
+The protected verification workflow can run `trureturing-compiler-publication recheck-verification-retirement CURRENT_TAG PREVIOUS_TAG TEST_ID` after publication. It authenticates the dispatch and its published successor, checks the named predecessor binding, and uses the same retirement reader and mutator as the writer.
+
 `trureturing-compiler-cache legacy-seed-key INDEX` reads a complete historical Actions shard index and prints its snapshot key. It validates the owner, group hashes, module membership, and required artifact inventory. The action uses the key to match a cache entry before checking its publisher and fetching payloads. The original v1 and runtime-bound v2 addresses use Python’s canonical JSON encoding. A rejected index exits 1.
 
 The protected plan and writer retry use
@@ -120,3 +122,7 @@ Verus checks the sparse route and its admission condition against the
 observations supplied by the native command. Git resolves the selected source,
 GitHub supplies the consumer pin, and the selected source's installer
 authenticates and prepares the archive.
+
+A clean consumer of the protected verification dispatch runs `trureturing-compiler-publication restore-workflow-indexed REPOSITORY TAG [TARGET ...]`. It checks the original checkout, protected branch, workflow run and attempt against GitHub and authenticates the manifest from the same publication. The checkout's `Meta/report-worker-managed-lean/mise.toml` pins the independently published registered sources. The reader verifies the platform archive digest, resolves the original Reg interface and computes the Lake inventory against a temporary source view. Full or scoped recovery installs into the real checkout under its cache lock.
+
+An independent recovery checkout can run `trureturing-compiler-publication restore-verified-indexed REPOSITORY TAG SOURCE_SHA [TARGET ...]`. The bundled reader validates v5 and v6 verification tags and restores the requested compiler artifacts using the authenticated Release transport.

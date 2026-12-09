@@ -578,3 +578,75 @@ fn cold_support_skips_an_absent_compile_action() {
     assert_eq!(fs::read_to_string(output_path).unwrap(), "existing=1\n");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn retirement_retry_requires_the_exact_named_predecessor() {
+    for (test, observed, current, previous, bound, expected) in [
+        ("pair", "pair", "new", "old", "old", 0),
+        ("", "", "new", "old", "old", 1),
+        ("pair", "other", "new", "old", "old", 1),
+        ("pair", "pair", "new", "", "", 1),
+        ("pair", "pair", "new", "other", "old", 1),
+        ("pair", "pair", "new", "new", "new", 1),
+    ] {
+        let output =
+            std::process::Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                .args([
+                    "--verification-retirement-policy",
+                    test,
+                    observed,
+                    current,
+                    previous,
+                    bound,
+                ])
+                .output()
+                .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{test:?} {observed:?} {current:?} {previous:?} {bound:?}"
+        );
+    }
+}
+
+#[test]
+fn verification_reader_refuses_other_release_families_before_reading() {
+    for tag in [
+        "",
+        "lean-cache-verify-v1-sample",
+        "lean-cache-v4-sample",
+        "lean-modules-sample",
+    ] {
+        for entry in ["restore-verified-indexed", "restore-workflow-indexed"] {
+            let output =
+                std::process::Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                    .args([entry, ".", tag, "source"])
+                    .output()
+                    .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{tag}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("{entry} requires an indexed verification tag"))
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_reader_binds_both_indexed_families_to_one_run_attempt() {
+    let indexed = "lean-cache-verify-v2-p-ci-11-1";
+    let volumes = "lean-cache-verify-v3-p-ci-11-1";
+    for (requested, accepted) in [
+        (indexed, true),
+        (volumes, true),
+        ("", false),
+        ("lean-cache-verify-v3-p-ci-11-2", false),
+        ("lean-cache-verify-v2-p-ci-12-1", false),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .args(["--workflow-verification-tag", requested, indexed, volumes])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), accepted, "{requested}");
+    }
+}

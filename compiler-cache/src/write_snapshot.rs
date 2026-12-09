@@ -128,23 +128,78 @@ pub mod runtime {
         Ok(())
     }
 
-    pub fn run(args: &[OsString], internal: bool) -> ExitCode {
-        if internal && args.is_empty() {
-            return match sequence() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("{error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        let [root, reference, source] = args else {
-            eprintln!("publish-verified-indexed requires REPOSITORY SOURCE_REF SOURCE_SHA");
+    pub fn retirement_policy(args: &[OsString]) -> ExitCode {
+        let [test, observed_test, current, previous, bound_previous] = args else {
             return ExitCode::from(2);
         };
-        if internal {
+        if crate::publication_policy::verification_retirement_retry(
+            test.as_encoded_bytes(),
+            observed_test.as_encoded_bytes(),
+            current.as_encoded_bytes(),
+            previous.as_encoded_bytes(),
+            bound_previous.as_encoded_bytes(),
+        ) {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("successor does not bind the requested named predecessor");
+            ExitCode::FAILURE
+        }
+    }
+
+    pub fn workflow_tag(args: &[OsString]) -> ExitCode {
+        let [requested, indexed, volumes] = args else {
+            return ExitCode::from(2);
+        };
+        if crate::publication_policy::same_workflow_tag(
+            requested.as_encoded_bytes(),
+            indexed.as_encoded_bytes(),
+            volumes.as_encoded_bytes(),
+        ) {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("indexed verification tag differs from this workflow publication");
+            ExitCode::FAILURE
+        }
+    }
+
+    pub fn recheck(args: &[OsString]) -> ExitCode {
+        let [_, _, _] = args else {
+            eprintln!("recheck-verification-retirement requires CURRENT_TAG PREVIOUS_TAG TEST_ID");
+            return ExitCode::from(2);
+        };
+        launch("recheck", args)
+    }
+
+    pub fn restore(args: &[OsString], hosted: bool) -> ExitCode {
+        if hosted && args.len() < 2 {
+            eprintln!("restore-workflow-indexed requires REPOSITORY TAG [TARGET ...]");
             return ExitCode::from(2);
         }
+        if !hosted && args.len() < 3 {
+            eprintln!("restore-verified-indexed requires REPOSITORY TAG SOURCE_SHA [TARGET ...]");
+            return ExitCode::from(2);
+        }
+        let tag = args[1].as_encoded_bytes();
+        if !crate::publication_policy::indexed_verification_tag(tag) {
+            let entry = if hosted {
+                "restore-workflow-indexed"
+            } else {
+                "restore-verified-indexed"
+            };
+            eprintln!("{entry} requires an indexed verification tag");
+            return ExitCode::from(2);
+        }
+        launch(
+            if hosted {
+                "workflow-restore"
+            } else {
+                "restore"
+            },
+            args,
+        )
+    }
+
+    fn launch(operation: &str, args: &[OsString]) -> ExitCode {
         let executable = match std::env::current_exe() {
             Ok(path) => path,
             Err(error) => {
@@ -155,9 +210,27 @@ pub mod runtime {
         let error = Command::new("python3")
             .args(["-I", "-B", "-c", super::observer_script()])
             .arg(executable)
-            .args([root, reference, source])
+            .arg(operation)
+            .args(args)
             .exec();
         eprintln!("could not run verification snapshot observations: {error}");
         ExitCode::from(2)
+    }
+
+    pub fn run(args: &[OsString], internal: bool) -> ExitCode {
+        if internal && args.is_empty() {
+            return match sequence() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        if args.len() != 3 {
+            eprintln!("publish-verified-indexed requires REPOSITORY SOURCE_REF SOURCE_SHA");
+            return ExitCode::from(2);
+        }
+        launch("publish", args)
     }
 }

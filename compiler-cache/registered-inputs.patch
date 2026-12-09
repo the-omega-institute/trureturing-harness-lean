@@ -1,0 +1,66 @@
+--- a/tools/scripts/worktree/lean_artifact_inventory.py
++++ b/tools/scripts/worktree/lean_artifact_inventory.py
+@@ -132 +132 @@
+-def workspace_modules(root: Path) -> dict[str, Module]:
++def workspace_modules(root: Path, registered_inputs=None) -> dict[str, Module]:
+@@ -140 +140 @@
+-    binding = interface_binding(root)
++    binding = interface_binding(root) if registered_inputs is None else registered_inputs.binding
+@@ -155 +155 @@
+-    packaged = pin.is_file()
++    packaged = registered_inputs is not None or pin.is_file()
+@@ -160,6 +160,11 @@
+-    sources = subprocess.run(
+-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+-         "--", *roots], cwd=root, stdout=subprocess.PIPE, check=True,
+-    ).stdout
+-    names = set(os.fsdecode(sources).split("\0"))
+-    if packaged:
++    if registered_inputs is not None:
++        names = set(registered_inputs.project_sources)
++    else:
++        sources = subprocess.run(
++            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
++             "--", *roots], cwd=root, stdout=subprocess.PIPE, check=True,
++        ).stdout
++        names = set(os.fsdecode(sources).split("\0"))
++    if registered_inputs is not None:
++        names.update(registered_inputs.inspector_sources)
++    elif packaged:
+@@ -192 +197 @@
+-def lake_configuration(root: Path) -> str:
++def lake_configuration(root: Path, registered_inputs=None) -> str:
+@@ -193,0 +199 @@
++    interface = interface_config_dir(root) if registered_inputs is None else registered_inputs.interface_config
+@@ -196 +202 @@
+-                 for directory in (Path("."), Path("Reg"), INSPECTOR, REG_INSPECTOR, interface_config_dir(root))
++                 for directory in (Path("."), Path("Reg"), INSPECTOR, REG_INSPECTOR, interface)
+--- a/tools/scripts/worktree/lean_cache_release.py
++++ b/tools/scripts/worktree/lean_cache_release.py
+@@ -1008 +1008 @@
+-                   validated_snapshot=None) -> tuple[int, int] | None:
++                   validated_snapshot=None, registered_inputs=None) -> tuple[int, int] | None:
+@@ -1020 +1020 @@
+-    if lake_configuration(root) != manifest["lake_inputs_sha256"]:
++    if lake_configuration(root, registered_inputs) != manifest["lake_inputs_sha256"]:
+@@ -1038 +1038 @@
+-        targets, lake / "build", require_complete=require_complete)
++        targets, lake / "build", require_complete=require_complete, registered_inputs=registered_inputs)
+--- a/tools/scripts/worktree/lean_release_index.py
++++ b/tools/scripts/worktree/lean_release_index.py
+@@ -381,3 +381,2 @@
+-def scoped_members(root, rows, targets, target_build, *, require_complete=False):
+-    modules = workspace_modules(root)
+-    graph = project_imports(root, modules)
++def scoped_members(root, rows, targets, target_build, *, require_complete=False, registered_inputs=None):
++    modules = workspace_modules(root, registered_inputs)
+@@ -386,0 +386,9 @@
++    if registered_inputs is None:
++        graph = project_imports(root, modules)
++    else:
++        graph = {}
++        pending = set(targets)
++        while pending:
++            wave = project_imports(root, modules, sources=sorted(pending))
++            graph.update(wave)
++            pending = set().union(*wave.values()) - graph.keys()

@@ -1,7 +1,11 @@
 """Lake and authenticated Release observations for the indexed verification writer."""
 import contextlib
+import hashlib
 import json
+import re
+import tomllib
 import os
+from collections import namedtuple
 from pathlib import Path
 import shutil
 import signal
@@ -203,4 +207,222 @@ def main(binary, repository, ref, source):
     return code
 
 
-sys.exit(main(*sys.argv[1:]))
+def recheck_retirement(binary, current_tag, previous_tag, test_id):
+    env = os.environ
+    deadline = host.operation_deadline()
+    root = Path(env["GITHUB_WORKSPACE"]).resolve()
+    if env.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise ValueError("retirement recheck requires the protected verification dispatch")
+    identity = host.verification_identity(root, env["GITHUB_REF"], env["GITHUB_SHA"], deadline)
+    partition = host.partition_path(root)
+    key = host.release_key(root)
+    expected_tag = host.prefix(partition, key, True, indexed="volumes") + (
+        f'ci-{identity["workflow_run_id"]}-{identity["workflow_run_attempt"]}')
+    if current_tag != expected_tag:
+        raise ValueError("successor tag differs from this verification publication")
+    with tempfile.TemporaryDirectory(prefix="lean-volume-recheck-") as temp:
+        _, manifest, _ = host.snapshot_manifest(partition, current_tag, Path(temp), deadline,
+                                                expected=identity, verification=True, cache_key=key)
+    bound = manifest.get("volume_predecessor")
+    observed_test = manifest.get("volume_test_id")
+    if not isinstance(observed_test, str) or not remote.valid_binding(bound, previous_tag):
+        raise ValueError("successor has no valid binding for this predecessor")
+    subprocess.run([binary, "--verification-retirement-policy", test_id, observed_test,
+                    current_tag, previous_tag, bound["tag"]], check=True)
+    remote.retire_verification(host, partition, key, current_tag, manifest, previous_tag, deadline)
+    return 0
+
+
+def issued_inputs(root, source, stage, deadline):
+    from lean_cache import binary_platform
+
+    profile = "Meta/report-worker-managed-lean/mise.toml"
+    config = host.checked_run(["git", "-C", str(root), "show", f"{source}:{profile}"], deadline).stdout
+    tool = tomllib.loads(config)["tools"]["http:trureturing-compiled-judge-runtime"]
+    system, machine = binary_platform()
+    platform = ("macos" if system == "darwin" else system) + "-" + machine
+    pin = tool["platforms"][platform]
+    repo = "the-omega-institute/trureturing-harness-lean"
+    version = tool["version"]
+    if not re.fullmatch(r"[0-9][a-z0-9.-]*", version):
+        raise ValueError("invalid registered input package version")
+    tag = "compiled-judge-runtime-v" + version
+    arch = {"arm64": "aarch64", "x64": "x86_64"}[machine]
+    name = f"trureturing-compiled-judge-runtime-{platform.split('-')[0]}-{arch}.tar.gz"
+    if (pin["url"] != f"https://github.com/{repo}/releases/download/{tag}/{name}"
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", pin["checksum"])):
+        raise ValueError("registered input pin is not an exact component release asset")
+    archive = stage / name
+    host.gh(deadline, "release", "download", tag, "--repo", repo, "--pattern", name, "--dir", str(stage))
+    if "sha256:" + host.archive_sha(archive, deadline) != pin["checksum"]:
+        raise ValueError("registered input archive differs from its protected source pin")
+    return archive
+
+
+def indexed_blob(original, blob, state, blobs):
+    if state != b"S" or os.path.lexists(original):
+        return original.read_bytes()
+    blobs.stdin.write(blob + b"\n")
+    blobs.stdin.flush()
+    header = blobs.stdout.readline().split()
+    if len(header) != 3 or header[:2] != [blob, b"blob"]:
+        raise ValueError(f"missing protected source blob {original}")
+    data = blobs.stdout.read(int(header[2]))
+    if blobs.stdout.read(1) != b"\n":
+        raise ValueError(f"invalid protected source blob {original}")
+    return data
+
+
+def project_inputs(root, source, view, deadline):
+    host.checked_run(["git", "-C", str(root), "diff-index", "--cached", "--quiet", source, "--"], deadline)
+    declaration = json.loads((root / "lean-report-inputs.json").read_bytes(),
+                             object_pairs_hook=host.report_selection.unique_object)
+    groups = [declaration["producer_scopes"]["lean-report"], *(declaration[key] for key in
+              ("report_modules", "config_inputs", "inspector_sources", "dependency_sources") if key in declaration)]
+    registered = [host.report_selection.compile_glob(item["pattern"], "registered input")
+                  for group in groups for item in group["include"]]
+    # Read the clean checkout's index, including the sparse-checkout bit. Bind
+    # each visible input to its indexed blob before using it in the private view.
+    records = subprocess.check_output(["git", "-C", root, "ls-files", "-t", "--stage", "-z"])
+    project_sources = []
+    with subprocess.Popen(["git", "-C", root, "cat-file", "--batch"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as blobs:
+        try:
+            for record in records.split(b"\0"):
+                if not record:
+                    continue
+                meta, raw_name = record.split(b"\t", 1)
+                state, mode, blob, slot = meta.split()
+                name = os.fsdecode(raw_name)
+                path = Path(name)
+                project = path.suffix == ".lean" and (path.parts[0] in ("D5", "Reg", "src") or name == "Trureturing.lean")
+                if not project and name != "lean-report-inputs.json" and not any(p.fullmatch(name) for p in registered):
+                    continue
+                original = root / path
+                if slot != b"0" or mode not in (b"100644", b"100755") or original.resolve() != original:
+                    raise ValueError(f"invalid checked-out registered source {name}")
+                data = indexed_blob(original, blob, state, blobs)
+                if hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest().encode() != blob:
+                    raise ValueError(f"registered source differs from its protected checkout: {name}")
+                target = view / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                if project:
+                    project_sources.append(name)
+        finally:
+            blobs.stdin.close()
+    return project_sources
+
+
+def workflow_inputs(root, source, stage, archive, deadline):
+    view = stage / "inputs"
+    import lean_artifact_inventory as inventory
+
+    view.mkdir()
+    project_sources = project_inputs(root, source, view, deadline)
+    binding = inventory.interface_binding(root)
+    interface_config = Path(binding["config_dir"]) if binding else inventory.INTERFACE
+    if binding:
+        for relative in [*binding["sources"], *(interface_config / name for name in
+                         ("lakefile.lean", "lakefile.toml", "lake-manifest.json") if (root / interface_config / name).is_file())]:
+            name = Path(relative)
+            original, destination = root / name, view / name
+            if (name.is_absolute() or ".." in name.parts or original.resolve() != original
+                    or destination.resolve() != destination or not original.is_file()):
+                raise ValueError(f"invalid registered interface member {name}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, destination)
+    inspector_sources = []
+    with tarfile.open(archive, "r:gz") as released:
+        for member in released:
+            path = Path(member.name)
+            if path.parts[:1] != ("tools",):
+                continue
+            if (not member.isfile() or path.as_posix() != member.name or ".." in path.parts
+                    or any(part in (".git", ".lake") for part in path.parts)):
+                raise ValueError(f"invalid issued source {member.name}")
+            if (path.suffix == ".lean" and path.name != "lakefile.lean" and
+                    (path.is_relative_to(inventory.INSPECTOR) or (not binding and path.is_relative_to(inventory.INTERFACE)))):
+                inspector_sources.append(member.name)
+            target = view / path
+            if target.resolve() != target:
+                raise ValueError(f"issued source traverses a link: {path}")
+            with released.extractfile(member) as data:
+                if target.exists():
+                    if not target.is_file() or target.read_bytes() != data.read():
+                        raise ValueError(f"issued source conflicts with the protected checkout: {path}")
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("xb") as output:
+                        shutil.copyfileobj(data, output)
+    inputs = RegisteredInputs(binding, interface_config, inspector_sources, project_sources)
+    return view, inputs
+
+
+RegisteredInputs = namedtuple("RegisteredInputs", "binding interface_config inspector_sources project_sources")
+
+
+def restore_workflow(binary, repository, tag, *targets):
+    root = Path(repository).resolve(strict=True)
+    env = os.environ
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or env.get("GITHUB_WORKFLOW_SHA") != env.get("GITHUB_SHA")
+            or root != Path(env["GITHUB_WORKSPACE"]).resolve(strict=True)):
+        raise ValueError("workflow recovery requires the protected verification checkout")
+    deadline = host.operation_deadline()
+    identity = host.verification_identity(root, env["GITHUB_REF"], env["GITHUB_SHA"], deadline)
+    host.CURRENT_OPERATION, host.CURRENT_MODE = "fetch", "verification"
+    suffix = f'ci-{identity["workflow_run_id"]}-{identity["workflow_run_attempt"]}'
+    with host.cache_guard(root), tempfile.TemporaryDirectory(prefix="lean-workflow-recovery-") as temporary:
+        if (root / ".lake").is_symlink() or os.path.lexists(root / ".lake/build"):
+            raise ValueError("workflow recovery requires a clean private project build")
+        stage = Path(temporary).resolve()
+        source = identity["producer_commit_sha"]
+        archive = issued_inputs(root, source, stage, deadline)
+        view, inputs = workflow_inputs(root, source, stage, archive, deadline)
+        key = host.release_key(view)
+        partition = host.partition_path(root)
+        expected_tags = [host.prefix(partition, key, True, indexed=kind) + suffix for kind in (True, "volumes")]
+        subprocess.run([binary, "--workflow-verification-tag", tag, *expected_tags], check=True)
+        snapshot = host.snapshot_manifest(partition, tag, stage, deadline, expected=identity,
+                                          verification=True, cache_key=key)
+        if targets:
+            result = host.restore_scoped(view, partition, tag, stage, deadline, cache_key=key,
+                                         producer=identity["producer_commit_sha"], targets=targets,
+                                         verification=True, destination_root=root, require_complete=True,
+                                         validated_snapshot=snapshot, registered_inputs=inputs)
+            if not result or not all(result):
+                raise ValueError("workflow recovery did not install the requested modules")
+        else:
+            from lean_artifact_inventory import lake_configuration
+            if lake_configuration(view, inputs) != snapshot[1]["lake_inputs_sha256"]:
+                raise ValueError("Lake workspace configuration differs from the verification publication")
+            if not host.restore_snapshot(root, partition, tag, stage, deadline, expected=identity,
+                                         cache_key=key, validated_snapshot=snapshot):
+                raise ValueError("workflow recovery did not install the published build")
+    return 0
+
+
+def restore_indexed(repository, tag, producer, *targets):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        raise ValueError("indexed verification recovery requires the independent consumer context")
+    sys.argv = ["trureturing-compiler-publication", "fetch", "--mode=candidate",
+                f"--repository={repository}", f"--tag={tag}", f"--source-commit={producer}",
+                *(f"--target={target}" for target in targets)]
+    return host.main()
+
+
+binary, operation, *args = sys.argv[1:]
+if operation == "publish":
+    sys.exit(main(binary, *args))
+try:
+    if operation == "workflow-restore":
+        sys.exit(restore_workflow(binary, *args))
+    if operation == "restore":
+        sys.exit(restore_indexed(*args))
+    if operation == "recheck":
+        sys.exit(recheck_retirement(binary, *args))
+    raise ValueError("unknown indexed verification operation")
+except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+    print(f"indexed verification {operation}: {error}", file=sys.stderr)
+    sys.exit(1)

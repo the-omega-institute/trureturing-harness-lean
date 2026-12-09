@@ -135,6 +135,7 @@ mod controls {
                 "mise",
                 "trureturing-reg-workspace",
                 DRIVER,
+                "trureturing-frozen-refresh",
                 "make",
                 "trureturing-interface-inventory",
                 "trureturing-reg-manifest",
@@ -192,11 +193,16 @@ mod controls {
 
     fn mock_mise(args: &[String]) {
         let host = host();
-        let config = host.join("custom mise/config");
+        let tool = args.last().unwrap();
+        let config = if tool == "http:trureturing-frozen-refresh" {
+            host.join("Meta/frozen-refresh")
+        } else {
+            host.join("custom mise/config")
+        };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
         env_assert("MISE_CEILING_PATHS", config.parent().unwrap());
-        let tool = args.last().unwrap();
         let (pin, executable) = match tool.as_str() {
+            "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
             "http:trureturing-reg-workspace" => {
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
             }
@@ -326,6 +332,29 @@ mod controls {
             }
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
+            "trureturing-frozen-refresh" => {
+                assert!(args.is_empty());
+                assert_eq!(env::current_dir().unwrap(), host());
+                env_assert("PATH", env::var_os("FAKE_BIN").unwrap());
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", "old");
+                env_assert("STRATALINT_NATIVE_DOTNET_CLI", "old");
+                assert!(host().join(PROBE).is_file());
+                for workspace in SPACES {
+                    assert!(host()
+                        .join(workspace)
+                        .join(".lake/package-overrides.json")
+                        .is_file());
+                }
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(17);
+            }
             DRIVER => mock_driver(&args),
             "make" => {
                 let reader = File::options()
@@ -492,6 +521,31 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 0, "");
     }
 
+    fn frozen_entry() {
+        let f = Fixture::new();
+        let profile = f.host.join("Meta/frozen-refresh");
+        let call = || f.runtime().arg("frozen-refresh").output().unwrap();
+        Fixture::assert_run(f.runtime().arg("other").output().unwrap(), 2, "--host-root");
+        Fixture::assert_run(
+            f.runtime()
+                .args(["frozen-refresh", "extra"])
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
+        Fixture::assert_run(call(), 1, "mise.toml");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "frozen pin").unwrap();
+        for _ in 0..2 {
+            Fixture::assert_run(call(), 17, "");
+        }
+        let path = f.host.join(PROBE);
+        fs::write(&path, "edited launcher").unwrap();
+        Fixture::assert_run(call(), 1, "runtime file collision");
+        assert_eq!(fs::read(path).unwrap(), b"edited launcher");
+    }
+
     fn exits_and_shared_snapshot() {
         let f = Fixture::new();
         Fixture::assert_run(
@@ -554,6 +608,7 @@ with tarfile.open(first) as archive:
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,
+            frozen_entry,
         ] {
             test();
         }

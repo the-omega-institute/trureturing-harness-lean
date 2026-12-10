@@ -141,6 +141,27 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
         header, = [row for row in calls if row[0] == "deposit-header-check"]
         self.assertEqual(header[1][:3], ["run", "--project", "tools/StrataLint.Cli/StrataLint.Cli.csproj"])
 
+    @unittest.skipIf(PROGRAM.suffix == ".sh", "the standalone writer belongs to the issued deposit package")
+    def test_research_first_freeze_uses_issued_ledger_and_explicit_report(self):
+        package = self.root / "installed writer"
+        managed = package / "managed"
+        managed.mkdir(parents=True)
+        self.program = package / PROGRAM.name
+        shutil.copy2(PROGRAM, self.program)
+        (self.root / "Meta").mkdir()
+        (self.root / "Meta/tools-release.json").touch()
+        self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
+        self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
+        self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
+        args = ["ledger-align", "--add", MODULE + ".lean", "--candidate-lean-report", "scoped report.json"]
+        _, calls = self.run_deposit(*args)
+        self.assertEqual(calls, [["ledger-align", [self.env["EXPECTED_LEDGER"], *args], None]])
+        self.env["FAIL_STEP"] = "ledger-align"
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "selected.dll")
+        self.run_deposit(*args, status=17)
+        self.assertEqual(self.run_deposit(*args[:-1], status=2)[1], [])
+        self.assertEqual(self.run_deposit("ledger-align", "--refresh-annotations", status=2)[1], [])
+
     def test_invalid_invocations(self):
         for args in [["deposit","HEAD"], ["other","HEAD",GID], ["deposit","HEAD","D5/Absent.result"],
                      ["deposit","HEAD","D5/S0/Example. "], ["deposit","missing-ref",GID]]:

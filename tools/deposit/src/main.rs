@@ -48,32 +48,45 @@ mod deposit {
         managed: Option<PathBuf>,
     }
 
-    impl Deposit<'_> {
-        fn cli(&self, verb: &str) -> Command {
-            let mut command = Command::new("dotnet");
-            if let Some(managed) = &self.managed {
-                command.arg(managed.join("StrataLint.dll"));
-                if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
-                {
-                    command.env(
-                        "STRATALINT_LEAN_PRODUCER_DLL",
-                        managed.join("StrataLint.Lean.dll"),
-                    );
-                }
-            } else {
-                command.args([
-                    "run",
-                    "--project",
-                    PROJECT,
-                    "--configuration",
-                    "Release",
-                    "--",
-                ]);
+    fn cli(managed: Option<&Path>, verb: &str) -> Command {
+        let mut command = Command::new("dotnet");
+        if let Some(managed) = managed {
+            command.arg(managed.join("StrataLint.dll"));
+            if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty()) {
+                command.env(
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    managed.join("StrataLint.Lean.dll"),
+                );
             }
-            command.arg(verb);
-            command
+        } else {
+            command.args([
+                "run",
+                "--project",
+                PROJECT,
+                "--configuration",
+                "Release",
+                "--",
+            ]);
         }
+        command.arg(verb);
+        command
+    }
 
+    fn add_module(
+        managed: Option<&Path>,
+        module: &std::ffi::OsStr,
+        report: &std::ffi::OsStr,
+    ) -> Command {
+        let mut command = cli(managed, "ledger-align");
+        command
+            .arg("--add")
+            .arg(module)
+            .arg("--candidate-lean-report")
+            .arg(report);
+        command
+    }
+
+    impl Deposit<'_> {
         fn step(&self, label: &str, child: &mut Command) -> Result<(), Failure> {
             eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
             check(child.env("STRATALINT_LEAN_REPORT", &self.report))
@@ -83,8 +96,7 @@ mod deposit {
             // The ledger returns a silent status 1 only for absent membership.
             // Capture both streams in their write order, including launcher diagnostics.
             let mut output = tempfile::tempfile()?;
-            let status = self
-                .cli("ledger-frozen")
+            let status = cli(self.managed.as_deref(), "ledger-frozen")
                 .args(["--target", &self.module])
                 .env("STRATALINT_LEAN_REPORT", &self.report)
                 .stdout(output.try_clone()?)
@@ -153,7 +165,7 @@ mod deposit {
             }
             self.step(
                 "deposit-header-check",
-                self.cli("deposit-header-check").args([
+                cli(self.managed.as_deref(), "deposit-header-check").args([
                     "--target",
                     &self.module,
                     "--protected-base",
@@ -187,12 +199,11 @@ mod deposit {
                 Membership::Absent => {
                     self.step(
                         &format!("ledger-align --add {}", self.module),
-                        self.cli("ledger-align").args([
-                            "--add",
-                            &self.module,
-                            "--candidate-lean-report",
-                            REPORT,
-                        ]),
+                        &mut add_module(
+                            self.managed.as_deref(),
+                            self.module.as_ref(),
+                            REPORT.as_ref(),
+                        ),
                     )?;
                     if self.frozen()? != Membership::Present {
                         eprintln!(
@@ -209,6 +220,20 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if args.first().is_some_and(|verb| verb == "ledger-align") {
+            match args.as_slice() {
+                [_, add, module, candidate, report]
+                    if add == "--add" && candidate == "--candidate-lean-report" =>
+                {
+                    let managed = env::current_exe()?.with_file_name("managed");
+                    return check(&mut add_module(Some(&managed), module, report));
+                }
+                _ => {
+                    eprintln!("usage: trureturing-lean-deposit ledger-align --add MODULE --candidate-lean-report REPORT");
+                    return Err(Failure(2));
+                }
+            }
+        }
         let [Some(action @ ("deposit" | "deposit-uncovered")), Some(base), Some(gid)] =
             args.iter().map(|v| v.to_str()).collect::<Vec<_>>()[..]
         else {

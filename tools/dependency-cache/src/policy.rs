@@ -39,17 +39,24 @@ pub enum ProjectKeys {
     Omit,
     CheckPaths,
     Emit,
+    Only,
 }
 
 // The output mode always validates the registered project layer before emitting it.
 #[cfg_attr(verus_keep_ghost, verus_spec(flags => ensures
     flags.0 == !matches!(mode, ProjectKeys::Omit),
-    flags.1 == matches!(mode, ProjectKeys::Emit),
+    flags.1 == (matches!(mode, ProjectKeys::Emit) || matches!(mode, ProjectKeys::Only)),
     flags.1 ==> flags.0))]
 pub fn project_outputs(mode: ProjectKeys) -> (bool, bool) {
     match mode {
         ProjectKeys::Omit => (false, false),
         ProjectKeys::CheckPaths => (true, false),
-        ProjectKeys::Emit => (true, true),
+        ProjectKeys::Emit | ProjectKeys::Only => (true, true),
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    selected == !matches!(mode, ProjectKeys::Only)))]
+pub fn selects_dependency(mode: ProjectKeys) -> bool {
+    !matches!(mode, ProjectKeys::Only)
 }

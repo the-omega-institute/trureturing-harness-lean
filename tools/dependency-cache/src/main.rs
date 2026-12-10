@@ -38,7 +38,7 @@ struct Registration {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Layers {
-    dependency: Vec<String>,
+    dependency: Option<Box<serde_json::value::RawValue>>,
     project: Option<Box<serde_json::value::RawValue>>,
 }
 
@@ -75,13 +75,12 @@ fn checked_paths(mut paths: Vec<String>, base: &str) -> Result<Vec<String>> {
 
 #[cfg(not(verus_keep_ghost))]
 struct ArchivePaths {
-    dependency: Vec<String>,
+    dependency: Option<Vec<String>>,
     project: Option<Vec<String>>,
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn archive_paths(root: &Path, mode: policy::ProjectKeys) -> Result<ArchivePaths> {
-    let (check_project, emit_project) = policy::project_outputs(mode);
     let map: Filemap = toml::from_str(&fs::read_to_string(root.join("Meta/FILEMAP.toml"))?)?;
     let entries = map
         .files
@@ -90,17 +89,23 @@ fn archive_paths(root: &Path, mode: policy::ProjectKeys) -> Result<ArchivePaths>
     if entries.count() != 1 {
         return Err("cache path manifest must have one literal FILEMAP entry".into());
     }
-    let contents = fs::read(root.join(MANIFEST))?;
+    registered_paths(&fs::read(root.join(MANIFEST))?, mode)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn registered_paths(contents: &[u8], mode: policy::ProjectKeys) -> Result<ArchivePaths> {
+    let (check_project, emit_project) = policy::project_outputs(mode);
     if check_project {
-        let document: serde_json::Value = serde_json::from_slice(&contents)?;
+        let document: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+            serde_json::from_slice(contents)?;
         if !document
             .get("layers")
-            .is_some_and(serde_json::Value::is_object)
+            .is_some_and(|raw| raw.get().starts_with('{'))
         {
             return Err("expected a cache registration object with a layers object".into());
         }
     }
-    let registration: Registration = serde_json::from_slice(&contents)?;
+    let registration: Registration = serde_json::from_slice(contents)?;
     let version = registration.schema_version;
     let schema_one = if check_project {
         // The host's full registration reader compares the decoded JSON value to 1.
@@ -111,7 +116,15 @@ fn archive_paths(root: &Path, mode: policy::ProjectKeys) -> Result<ArchivePaths>
     if !schema_one {
         return Err("expected cache path schema 1".into());
     }
-    let dependency = checked_paths(registration.layers.dependency, DEPENDENCY)?;
+    let dependency = if policy::selects_dependency(mode) {
+        let raw = registration
+            .layers
+            .dependency
+            .ok_or("missing dependency paths")?;
+        Some(checked_paths(serde_json::from_str(raw.get())?, DEPENDENCY)?)
+    } else {
+        None
+    };
     let project = if check_project {
         let raw = registration.layers.project.ok_or("missing project paths")?;
         let paths = checked_paths(serde_json::from_str(raw.get())?, ".lake/build")?;
@@ -244,15 +257,14 @@ impl Snapshot {
 #[cfg(not(verus_keep_ghost))]
 fn keys(root: &Path, mode: policy::ProjectKeys) -> Result<()> {
     let snapshot = Snapshot::read(root)?;
-    let prefix = snapshot.prefix("dependency-v4");
-    let key = snapshot.key(&prefix);
     let Snapshot {
         revision: rev,
         system,
         arch,
         ..
     } = &snapshot;
-    let paths = archive_paths(root, mode)?;
+    let paths = archive_paths(root, mode)
+        .map_err(|error| format!("cache path registration {MANIFEST}: {error}"))?;
     let platform = format!("{system}-{arch}");
     let elan_prefix = format!("elan-pinned-{platform}");
     let elan = Command::new("chrono-cache")
@@ -278,17 +290,24 @@ fn keys(root: &Path, mode: policy::ProjectKeys) -> Result<()> {
     {
         return Err("invalid file-key digest".into());
     }
-    let mut fields = format!("mathlib_revision={rev}\nos={system}\narch={arch}\npartition={rev}/{platform}\nsave_allowed={}\nrelease_prefix=lean-cache-v2-{rev}-{platform}-\nelan_key={elan}\ndependency_restore_prefix={prefix}\ndependency_key={key}\ndependency_path={DEPENDENCY}\n", save_allowed());
-    if paths.project.is_some() {
-        let project_prefix = snapshot.prefix("project-push");
-        let project_key = snapshot.key(&project_prefix);
-        fields.push_str(&format!("project_restore_prefix={project_prefix}\nproject_key={project_key}\nproject_path=.lake/build\n"));
+    let mut fields = format!("mathlib_revision={rev}\nos={system}\narch={arch}\npartition={rev}/{platform}\nsave_allowed={}\nrelease_prefix=lean-cache-v2-{rev}-{platform}-\nelan_key={elan}\n", save_allowed());
+    let layers = [
+        ("dependency", "dependency-v4", DEPENDENCY, paths.dependency),
+        ("project", "project-push", ".lake/build", paths.project),
+    ];
+    for (layer, generation, path, selection) in &layers {
+        if selection.is_some() {
+            let prefix = snapshot.prefix(generation);
+            let key = snapshot.key(&prefix);
+            fields.push_str(&format!(
+                "{layer}_restore_prefix={prefix}\n{layer}_key={key}\n{layer}_path={path}\n"
+            ));
+        }
     }
     let mut actions = fields.clone();
     let mut stdout = fields;
-    for (layer, paths) in std::iter::once(("dependency", paths.dependency))
-        .chain(paths.project.map(|project| ("project", project)))
-    {
+    for (layer, _, _, selection) in layers {
+        let Some(paths) = selection else { continue };
         let joined = paths.join("\n");
         let delimiter = format!("STRATALINT_{:x}", Sha256::digest(joined.as_bytes()));
         actions.push_str(&format!(
@@ -319,8 +338,16 @@ fn main() -> ExitCode {
                 [] => policy::ProjectKeys::Omit,
                 [option] if option == "--check-project-paths" => policy::ProjectKeys::CheckPaths,
                 [option] if option == "--with-project" => policy::ProjectKeys::Emit,
+                [flag, layer] if flag == "--layer" => match layer.to_str() {
+                    Some("project") => policy::ProjectKeys::Only,
+                    Some("dependency") => policy::ProjectKeys::Omit,
+                    _ => {
+                        eprintln!("invalid choice for --layer (expected dependency or project)");
+                        return ExitCode::from(2);
+                    }
+                },
                 _ => {
-                    eprintln!("usage: trureturing-dependency-cache keys --repository DIR [--check-project-paths|--with-project]");
+                    eprintln!("usage: trureturing-dependency-cache keys --repository DIR [--check-project-paths|--with-project|--layer LAYER]");
                     return ExitCode::from(2);
                 }
             };
@@ -334,7 +361,7 @@ fn main() -> ExitCode {
         [command, flag, root] if command == "release-handoff" && flag == "--repository" => {
             restore::release_handoff(Path::new(root))
         }
-        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR [--check-project-paths|--with-project], or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
+        _ => Err("usage: trureturing-dependency-cache release-handoff --repository DIR, keys --repository DIR [--check-project-paths|--with-project|--layer LAYER], or restore --repository DIR --dependency-key KEY --dependency-outcome OUTCOME [--project-key KEY --project-outcome OUTCOME]".into()),
     };
     match res {
         Ok(code) => code,
@@ -356,6 +383,39 @@ fn command_suite() -> &'static str {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn project_reads_only_its_selected_paths() {
+        let project = r#""project":[".lake/build/z",".lake/build/a"]"#;
+        for other in [
+            "",
+            r#","dependency":[".lake/packages"]"#,
+            r#","dependency":1e400"#,
+        ] {
+            let document = format!(r#"{{"schema_version":1,"layers":{{{project}{other}}}}}"#);
+            let selected =
+                registered_paths(document.as_bytes(), policy::ProjectKeys::Only).unwrap();
+            assert!(selected.dependency.is_none());
+            assert_eq!(
+                selected.project.unwrap(),
+                [".lake/build/a", ".lake/build/z"]
+            );
+        }
+    }
+
+    #[test]
+    fn project_rejects_bad_registration_shapes_and_paths() {
+        for document in [
+            r#"[1,{"project":[".lake/build"]}]"#,
+            r#"{"schema_version":1,"layers":[null,[".lake/build"]]}"#,
+            r#"{"schema_version":1,"layers":{"project":[".lake/packages"]}}"#,
+            r#"{"schema_version":1,"layers":{"project":[".lake/build"],"project":[".lake/build"]}}"#,
+            r#"{"schema_version":1,"layers":{"dependency":[".lake/packages"]}}"#,
+            r#"{"schema_version":1,"layers":{"project":[".lake/build"],"judge":[]}}"#,
+        ] {
+            assert!(registered_paths(document.as_bytes(), policy::ProjectKeys::Only).is_err());
+        }
+    }
 
     #[test]
     fn command_suite_exercises_parser_boundaries() {

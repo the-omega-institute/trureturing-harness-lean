@@ -21,3 +21,10 @@ archive path lists, per-run keys and restore prefixes for both cache layers.
 Use `keys --repository DIR --with-project` for those fields. Both registrations
 must pass before the command appends anything to Actions output. The project
 snapshot key uses the same partition, run and attempt as the dependency key.
+
+Use `keys --repository DIR --layer project` to select the host's registered
+project paths under `.lake/build`. The command writes the shared partition
+fields, project path, run key, restore prefix and sorted archive paths.
+The dependency registration may be absent. A bad project registration or an
+unknown layer exits 2 before the command appends to `GITHUB_OUTPUT`.
+Use `--layer dependency` for the default dependency selection.

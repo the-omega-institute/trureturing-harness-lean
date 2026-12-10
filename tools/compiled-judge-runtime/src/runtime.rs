@@ -32,8 +32,8 @@ mod native {
     use crate::build_layer;
     use crate::policy::{
         accepts_installed_archive, entry, host_route, missing_managed_file, needs_report_inputs,
-        permits_workspace, scoped_mathlib, select, single_line_path, verifies_layer, Action, Entry,
-        HostRoute, Observed,
+        permits_workspace, scoped_mathlib, select, single_line_path, stage_builder, verifies_layer,
+        Action, Entry, HostRoute, Observed, StageBuilder,
     };
     use crate::recovery;
     use std::env;
@@ -85,7 +85,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | build-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]\n       trureturing-compiled-judge-runtime managed-lean-path [--runtime ABSOLUTE_EXECUTABLE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | checkpoint-stage-build --stage STAGE --artifacts DIR [--target MODULE ...] | build-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]\n       trureturing-compiled-judge-runtime managed-lean-path [--runtime ABSOLUTE_EXECUTABLE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -103,6 +103,55 @@ mod native {
             return Err(format!("expected a regular file at {}", path.display()).into());
         }
         Ok(())
+    }
+
+    /// Execute the selected child in place so the existing supervisor owns its PID and exit status.
+    fn checkpoint_stage_build(root: &OsStr, args: &[OsString]) -> Result<()> {
+        let root = fs::canonicalize(root)?;
+        let profile_dir = Path::new("Meta/compile-layer-build");
+        let profile = root.join(profile_dir);
+        let pin_exists = directories(&root, profile_dir, false)?
+            && match kind(&profile.join("mise.toml"))? {
+                Some(kind) if kind.is_file() => true,
+                None => false,
+                Some(_) => return Err("invalid compiler layer build profile".into()),
+            };
+        let historical = !pin_exists
+            && directories(&root, Path::new("Meta"), false)?
+            && kind(&root.join(ISSUER))?.is_some_and(|kind| kind.is_file());
+        let mut command = match stage_builder(pin_exists, historical) {
+            StageBuilder::Pinned => {
+                let mut mise = Command::new("mise");
+                mise.env("MISE_OVERRIDE_CONFIG_FILENAMES", "mise.toml")
+                    .env("MISE_CEILING_PATHS", root.join("Meta"))
+                    .env("MISE_TRUSTED_CONFIG_PATHS", &profile)
+                    .arg("-C")
+                    .arg(&profile)
+                    .args([
+                        "exec",
+                        "http:trureturing-compiled-judge-runtime",
+                        "--",
+                        "trureturing-compiled-judge-runtime",
+                        "--host-root",
+                    ])
+                    .arg(&root)
+                    .arg("build-compile-layer");
+                println!(
+                    "LEAN_COMPILE_LAYER_BUILD_RUNTIME stage={}",
+                    args[1].to_string_lossy()
+                );
+                mise
+            }
+            StageBuilder::Historical => {
+                let mut python = Command::new("python3");
+                python.args(["tools/scripts/worktree/lean_compile_layers.py", "build"]);
+                python
+            }
+            StageBuilder::Unavailable => {
+                return Err("Missing the compiler layer build profile at Meta/compile-layer-build/mise.toml".into());
+            }
+        };
+        Err(command.current_dir(&root).args(args).exec().into())
     }
 
     fn packaged_managed_dll(package: &Path, check_directory: bool) -> Result<PathBuf> {
@@ -1064,6 +1113,21 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
+                if let Some((verb, options)) = suffix.split_first() {
+                    if verb == "checkpoint-stage-build" {
+                        if let Err(error) = build_layer::parse(options) {
+                            eprintln!("checkpoint-stage-build: {error}");
+                            return 2;
+                        }
+                        return match checkpoint_stage_build(root, options) {
+                            Ok(()) => 0,
+                            Err(error) => {
+                                eprintln!("checkpoint-stage-build: {error}");
+                                1
+                            }
+                        };
+                    }
+                }
                 if suffix
                     .first()
                     .is_some_and(|arg| arg == "recover-compile-layer")

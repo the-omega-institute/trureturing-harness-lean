@@ -83,6 +83,7 @@ jobs:
           python3 -I -B "$project/tests/managed-lean-path.py" \
             "$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiled-judge-runtime" \
             "$RUNNER_TEMP/compiled-judge-previous/trureturing-compiled-judge-runtime"
+          python3 -I -B "$project/tests/checkpoint-stage-build.py" "$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiled-judge-runtime"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4

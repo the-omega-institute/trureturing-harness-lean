@@ -105,6 +105,14 @@ The output replaces the previous stage archive atomically.
 
 ### Select the packaged managed Lean assembly
 
+The checkpoint supervisor calls `--host-root HOST checkpoint-stage-build` with the
+same stage, artifact directory, and ordered targets as `build-compile-layer`.
+The runtime executes the builder from `Meta/compile-layer-build/mise.toml`.
+With that profile withdrawn, a host containing the historical Tools lock runs
+its original Python build command. A host with neither input exits before a
+compiler starts. The selected process inherits the supervisor's PID and
+returns its own exit status.
+
 `trureturing-compiled-judge-runtime managed-lean-path` prints the absolute path
 to its packaged `StrataLint.Lean.dll` as one UTF-8 line. The runtime checks for
 the DLL, dependency manifest and runtime configuration as regular files.

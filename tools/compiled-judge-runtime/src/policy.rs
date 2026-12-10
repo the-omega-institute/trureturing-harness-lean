@@ -31,6 +31,26 @@ pub fn select(wanted: bool, observed: Observed, indexed: bool) -> Action {
     }
 }
 
+pub enum StageBuilder {
+    Pinned,
+    Historical,
+    Unavailable,
+}
+
+/// The historical Tools lock authorizes the historical child only after withdrawal of the build profile.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == StageBuilder::Pinned) <==> profile,
+    (result == StageBuilder::Historical) <==> (!profile && issuer),
+    (result == StageBuilder::Unavailable) <==> (!profile && !issuer),
+))]
+pub fn stage_builder(profile: bool, issuer: bool) -> StageBuilder {
+    match (profile, issuer) {
+        (true, _) => StageBuilder::Pinned,
+        (false, true) => StageBuilder::Historical,
+        (false, false) => StageBuilder::Unavailable,
+    }
+}
+
 pub enum Entry {
     Judge,
     Frozen,

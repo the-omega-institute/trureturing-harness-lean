@@ -31,6 +31,15 @@ jobs:
           ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
           path: pinned-tools-source
           persist-credentials: false
+      - name: Read the installed selector input from Tools #164
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: 8be98d7c26f034d2b2fc3cf52b021f2b5e6c9d73
+          path: installed-tools-164
+          sparse-checkout: tools/StrataLint.Engine/RepositoryIo/RegisteredCheckMaterials.cs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
@@ -60,6 +69,7 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          export COMPILED_JUDGE_TEST_SELECTOR_SOURCE="$GITHUB_WORKSPACE/installed-tools-164/tools/StrataLint.Engine/RepositoryIo/RegisteredCheckMaterials.cs"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92
         if: matrix.platform != 'linux-aarch64'

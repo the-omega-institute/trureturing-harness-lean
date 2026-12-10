@@ -46,6 +46,7 @@ mod controls {
     const FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
+    const SELECTOR: &str = "tools/StrataLint.Engine/RepositoryIo/RegisteredCheckMaterials.cs";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
@@ -356,9 +357,16 @@ mod controls {
                     .unwrap_or_else(|| package.join("managed/StrataLint.Lean.dll"));
                 env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
                 for path in FROZEN_INPUTS.lines() {
+                    let source = if path == SELECTOR {
+                        env::var_os("EXPECTED_SELECTOR_SOURCE").map(PathBuf::from)
+                    } else {
+                        None
+                    };
+                    let expected = source.unwrap_or_else(|| package.join(path));
                     assert_eq!(
                         fs::read(host().join(path)).unwrap(),
-                        fs::read(package.join(path)).unwrap()
+                        fs::read(expected).unwrap(),
+                        "{path}"
                     );
                 }
                 let lock = File::options()
@@ -628,17 +636,18 @@ with tarfile.open(first) as archive:
         let profile = f.host.join("Meta/report-prepare");
         fs::create_dir_all(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "prepare pin").unwrap();
-        let permit = || {
-            f.runtime()
+        let prepare = || {
+            let mut command = f.runtime();
+            command
                 .args(["prepare", "D5.First Reg.Second"])
                 .env(
                     "STRATALINT_LEAN_SCOPE_SELECTOR",
                     "trureturing-scoped-report",
                 )
-                .env("EXPECTED_PREPARE_DLL", "old")
-                .output()
-                .unwrap()
+                .env("EXPECTED_PREPARE_DLL", "old");
+            command
         };
+        let permit = || prepare().output().unwrap();
         let issuer = f.host.join("Meta/tools-release.json");
         let stamp = f.host.join("tools/.release-sha256");
         let digest = "3".repeat(64);
@@ -664,6 +673,38 @@ with tarfile.open(first) as archive:
         fs::write(&stamp, "0".repeat(64)).unwrap();
         Fixture::assert_run(permit(), 1, "does not match");
         fs::write(&stamp, digest).unwrap();
+
+        if let Some(source) = env::var_os("COMPILED_JUDGE_TEST_SELECTOR_SOURCE") {
+            let path = f.host.join(SELECTOR);
+            let original = fs::read(&path).unwrap();
+            let issued = fs::read(&source).unwrap();
+            fs::write(&path, &issued).unwrap();
+            let ino = fs::metadata(&path).unwrap().ino();
+            Fixture::assert_run(
+                prepare()
+                    .env("EXPECTED_SELECTOR_SOURCE", source)
+                    .output()
+                    .unwrap(),
+                23,
+                "",
+            );
+            assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
+            assert_eq!(fs::read(&path).unwrap(), issued);
+
+            File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b" ")
+                .unwrap();
+            Fixture::assert_run(permit(), 1, "runtime file collision");
+            fs::write(&path, issued).unwrap();
+            let permissions = fs::metadata(&path).unwrap().permissions();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            Fixture::assert_run(permit(), 1, "runtime file collision");
+            fs::set_permissions(&path, permissions).unwrap();
+            fs::write(path, original).unwrap();
+        }
 
         let path = f.host.join("tools/lean-inspector/build_inputs.py");
         let content = fs::read(&path).unwrap();

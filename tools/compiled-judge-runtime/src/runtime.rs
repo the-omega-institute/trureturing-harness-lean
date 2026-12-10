@@ -147,12 +147,14 @@ mod native {
         Ok(true)
     }
 
-    // The adopted Tools source df78500cb7a3 differs at these five registered
-    // paths. Preparation may reuse these immutable contents under the install lock.
+    // Installed Tools releases can carry newer contents at these registered paths.
     fn installed_digest(relative: &Path) -> Option<&'static str> {
         match relative.to_str()? {
             "tools/StrataLint.Engine/AssemblyInfo.cs" => {
                 Some("d4785c558a99ecd7f24709619a6fb24710271b56cc60d68157cd2c1b656fe982")
+            }
+            "tools/StrataLint.Engine/RepositoryIo/RegisteredCheckMaterials.cs" => {
+                Some("45538c79947ea36f37a269e9f98275e8f274df6b01320cde8716591b957ca9cb")
             }
             "tools/StrataLint.Engine/Snapshot/RawLeanReportArtifact.cs" => {
                 Some("06a03a542734c8de67b7442a1a31a05cc30653723e3102b03fc42f0099d51423")

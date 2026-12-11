@@ -186,3 +186,20 @@ nonignored untracked files. The caller supplies the matching managed utility
 reader. The historical benchmark builds it from the selected archive. A
 registered independent runtime can supply its assembly through
 `managed-lean-path` when it provides the selected issuer's utility parser.
+
+## Bind a PR preparation to its producer
+
+`trureturing-compiler-publication preparation-context ROOT prepare` checks the
+producer workflow dispatch, Git checkout, synthetic merge parents, protected
+target history, PR head and label, and the original PR workflow run and
+attempt. It reads the dispatch identity from `PR_SOURCE` and the checkout and
+workflow variables supplied by GitHub Actions. On success it prints a JSON
+object containing the source identity and verified producer runtime. Rejected
+inputs exit 2 with a `PR_CACHE_ERROR` diagnostic.
+
+Use `pack` for the same check after the producer has run. That operation
+accepts a matching merged PR and permits the preparation label to have been
+removed. The component reads GitHub metadata through `gh api`. Python 3
+enforces the existing 60-second deadline on each metadata read. The Verus
+proof covers PR eligibility and source attempt selection. Git, GitHub replies
+and JSON decoding provide the external observations.

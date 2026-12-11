@@ -13,6 +13,9 @@ mod publication_policy;
 #[path = "../custom_v4.rs"]
 mod custom_v4;
 
+#[path = "../pr_preparation.rs"]
+mod pr_preparation;
+
 #[path = "../public_preflight.rs"]
 mod public_preflight;
 
@@ -690,6 +693,20 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, root, mode] = args.as_slice() {
+        if command == "preparation-context" {
+            return match pr_preparation::runtime::context(Path::new(root), mode) {
+                Ok(record) => {
+                    println!("{record}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("PR_CACHE_ERROR {error}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+    }
     if args.first().is_some_and(|arg| arg == "report-index-digest") {
         return staged_compiler::runtime::report_index_digest(&args[1..]);
     }

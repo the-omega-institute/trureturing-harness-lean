@@ -154,3 +154,19 @@ their relative paths. If publication is interrupted, the next recovery
 acquires the writer lock, removes links that still match those staged
 inodes, and retries from the archive. Replaced files retain their ownership
 and the normal destination-conflict checks apply.
+
+## Probe a theorem against pinned Mathlib
+
+Research operators can ask whether a single `exact?` invocation closes a candidate
+before assigning a proof task. Put the bare `theorem` statement in a file and run
+
+```sh
+trureturing-compiled-judge-runtime --host-root "$lane" bindonly-probe "$statement" "$flight" 600
+```
+
+The flight ID and timeout are optional. The command runs `make lean LEAN_TARGETS=Mathlib`
+in the selected lane and checks the generated file through the managed cache reader.
+The timeout applies to Lean after preparation. The `.lean`, `.ensure.log` and `.out`
+files are under `.lake/bindonly-probe/`. The `BINDONLY_PROBE` line reports
+`closed` (exit 3), `open` (exit 0), or `error` (exit 2). An open search, including
+a timeout, leaves the research question undecided. Check the saved output for details.

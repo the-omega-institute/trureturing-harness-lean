@@ -83,7 +83,7 @@ mod native {
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | serial-build [SECONDS] | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | bindonly-probe STATEMENT [FLIGHT [SECONDS]] | serial-build [SECONDS] | fetch-mathlib | fetch-mathlib-roots ROOT ... | verify-compile-layer --artifacts DIR [--stage STAGE] [--target MODULE ...] | recover-compile-layer --stage STAGE --artifacts DIR [--target MODULE ...]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -654,7 +654,7 @@ mod native {
         root: &Path,
         package: &Path,
         config: &Path,
-        entry: &Entry,
+        pinned_dll: bool,
     ) -> Result<Command> {
         let adapter = package.join(GIT_ADAPTER);
         require_file(&adapter)?;
@@ -689,7 +689,7 @@ mod native {
             .filter(|_| count.bytes().all(|byte| byte.is_ascii_digit()))
             .filter(|count| *count < i32::MAX)
             .ok_or("invalid GIT_CONFIG_COUNT")?;
-        let dll = if verifies_layer(entry) {
+        let dll = if pinned_dll {
             None
         } else {
             env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
@@ -732,6 +732,33 @@ mod native {
         Ok(reader)
     }
 
+    fn probe_reader(root: &Path, budget: &OsStr, probe: &Path, log: &File) -> Result<i32> {
+        let exe = env::current_exe()?.canonicalize()?;
+        let (_, guard) = shared_guard(root)?;
+        guard.lock_shared()?;
+        let mut reader = managed_reader(root, exe.parent().unwrap(), &reg_config(root)?, false)?;
+        if let Some(donor) =
+            env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
+        {
+            reader.arg("--donor-repository").arg(donor);
+        }
+        let timeout = if cfg!(target_os = "macos") {
+            "gtimeout"
+        } else {
+            "timeout"
+        };
+        reader
+            .args(["--", "lake", "env", timeout])
+            .arg(budget)
+            .arg("lean")
+            .arg(probe)
+            .env("LC_ALL", "C")
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?);
+        inherit_guard(&mut reader, &guard);
+        Ok(i32::from(exit_status(reader.status()?)))
+    }
+
     fn installed_mathlib(
         root: &Path,
         package: &Path,
@@ -746,7 +773,7 @@ mod native {
             "reg-workspace.toml",
             "http:trureturing-reg-workspace",
         )?;
-        let mut reader = managed_reader(root, package, &config, &Entry::FetchMathlibRoots)?;
+        let mut reader = managed_reader(root, package, &config, false)?;
         reader.envs(interfaces);
         if let Some(donor) =
             env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|path| !path.is_empty())
@@ -767,7 +794,7 @@ mod native {
     ) -> Result<Command> {
         let verifier = package.join(LAYER_VERIFY);
         require_file(&verifier)?;
-        let mut reader = managed_reader(root, package, config, &Entry::VerifyCompileLayer)?;
+        let mut reader = managed_reader(root, package, config, true)?;
         reader.args(["--prebuilt", "--"]);
         if env::var_os("STRATALINT_CI_COMPUTE_BUDGET").is_some_and(|path| !path.is_empty())
             && env::var_os("STRATALINT_CI_COMPUTE_ACTIVE").as_deref() != Some(OsStr::new("1"))
@@ -1137,6 +1164,13 @@ mod native {
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
+                if suffix.first().is_some_and(|arg| arg == "bindonly-probe") {
+                    return crate::bindonly::native::run(
+                        Path::new(root),
+                        &suffix[1..],
+                        probe_reader,
+                    );
+                }
                 if suffix
                     .first()
                     .is_some_and(|arg| arg == "recover-compile-layer")

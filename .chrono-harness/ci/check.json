@@ -100,6 +100,12 @@
           "test:compiler-cache-tests"
         ],
         "report_path": ".chrono-harness/state/compiler-cache-tests/check.json"
+      },
+      "generality-policy": {
+        "tests": [
+          "test:generality-policy"
+        ],
+        "report_path": ".chrono-harness/state/generality-policy/check.json"
       }
     },
     "shared_operations": {},

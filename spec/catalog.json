@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "repository": "chrono-harness/chrono-harness-template",
+  "repository": "the-omega-institute/trureturing-harness-lean",
   "requirements": [
     {
       "id": "template/install-new-template-host",
@@ -15,6 +15,36 @@
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-template/issues/65"
+      ]
+    },
+    {
+      "id": "lean/compiled-judge",
+      "title": "Compiled Lean judge and typed-capacity checks",
+      "behavior": "The trureturing host Make target, tools test suite and compiled-audit cache planner can use an independently released Rust command. It lists the same four Lake targets and runs the host build, guarded compiled judge and cross-process typed-capacity unittest in order.",
+      "acceptance": [
+        "The target listing matches the pinned host script byte for byte, and the command preserves the three stages' arguments, working directories, inherited streams, compute-wrapper selection and failure statuses.",
+        "Verus proves that the production transition preserves failures, advances one stage after each success and completes only after typed capacity succeeds.",
+        "The PR workflow exercises native binaries on Linux x86-64, Linux ARM64 and macOS ARM64. Those tested binaries form the PR prerelease."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109"
+      ]
+    },
+    {
+      "id": "lean/compiled-judge-runtime",
+      "title": "Independent runtime for the compiled Lean judge",
+      "behavior": "With a genuinely absent aggregate lock and both components pinned, the host can activate the exact compiled judge tools in the live checkout and run the #112 driver against the original managed cache reader.",
+      "acceptance": [
+        "The runtime activates missing unindexed files, preserves existing matching and unrelated files, and refuses owned collisions. It uses the real Reg workspace binding and runs the original driver with the shared installer lock held.",
+        "Only the scoped make lean command receives the runtime marker. The original driver keeps its statuses and reads live D5 and Reg inputs.",
+        "Linux x86-64, Linux ARM64 and macOS ARM64 CI package the pinned tools blobs, the native runtime and the 39 managed files, verify archive repeatability and exercise the archived executable."
+      ],
+      "requires": [
+        "lean/compiled-judge"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109"
       ]
     }
   ],

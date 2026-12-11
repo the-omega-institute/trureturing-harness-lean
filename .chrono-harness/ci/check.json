@@ -29,6 +29,18 @@
     "registration_config": ".chrono-harness/config.json",
     "facts_config": ".chrono-harness/config.json",
     "units": {
+      "compiled-judge-runtime-policy": {
+        "tests": [
+          "test:compiled-judge-runtime-policy"
+        ],
+        "report_path": ".chrono-harness/state/compiled-judge-runtime-policy/check.json"
+      },
+      "compiled-judge-policy": {
+        "tests": [
+          "test:compiled-judge-policy"
+        ],
+        "report_path": ".chrono-harness/state/compiled-judge-policy/check.json"
+      },
       "setup": {
         "tests": [
           "test:host-installation"
@@ -70,6 +82,24 @@
           "test:lean-toolchain-policy"
         ],
         "report_path": ".chrono-harness/state/lean-toolchain-policy/check.json"
+      },
+      "benchmark-producer-inputs-policy": {
+        "tests": [
+          "test:benchmark-producer-inputs-policy"
+        ],
+        "report_path": ".chrono-harness/state/benchmark-producer-inputs-policy/check.json"
+      },
+      "report-prepare-policy": {
+        "tests": [
+          "test:report-prepare-policy"
+        ],
+        "report_path": ".chrono-harness/state/report-prepare-policy/check.json"
+      },
+      "compiler-cache-tests": {
+        "tests": [
+          "test:compiler-cache-tests"
+        ],
+        "report_path": ".chrono-harness/state/compiler-cache-tests/check.json"
       },
       "compiled-dependencies-policy": {
         "tests": [

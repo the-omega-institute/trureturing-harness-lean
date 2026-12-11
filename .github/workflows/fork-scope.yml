@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - if: matrix.platform != 'linux-aarch64'
-        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92
         with:
           version: 2026.11.12
           install: false
@@ -41,13 +41,13 @@ jobs:
           binary="$CARGO_TARGET_DIR/release/trureturing-fork-scope"
           python3 -I -B tests/fork_scope.py "$binary"
           cp "$binary" "$RUNNER_TEMP/trureturing-fork-scope-$PLATFORM"
-      - name: Verify root membership and module identifiers
+      - name: Verify contribution admission, root membership and module identifiers
         if: matrix.platform != 'linux-aarch64'
         run: |
           mise trust
           mise install http:verus
           mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 \
-            tools/fork-scope/src/policy.rs -o "$RUNNER_TEMP/fork-policy.rlib"
+            tools/fork-scope/src/main.rs -o "$RUNNER_TEMP/fork-policy.rlib"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-fork-scope-${{ matrix.platform }}

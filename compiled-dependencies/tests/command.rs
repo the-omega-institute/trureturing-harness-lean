@@ -243,3 +243,30 @@ fn malformed_finite_domains_and_an_unavailable_checkout_preserve_the_request_con
         );
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn downstream_suite() -> &'static [u8] {
+    include_bytes!("downstream.py")
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn downstream_protocol_cases_run_against_the_current_binary() {
+    let package = tempfile::tempdir().unwrap();
+    let runner = package
+        .path()
+        .join("trureturing-compiled-dependencies-test");
+    std::fs::write(&runner, downstream_suite()).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"),
+        package.path().join("trureturing-compiled-dependencies"),
+    )
+    .unwrap();
+    let status = Command::new("python3")
+        .args(["-B", "-I"])
+        .arg(runner)
+        .current_dir(package.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

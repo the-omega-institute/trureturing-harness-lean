@@ -51,7 +51,11 @@ jobs:
           "$verifier" --crate-type=lib --no-cheating --no-external-by-default compiled-dependencies/src/main.rs -o "$RUNNER_TEMP/count-admission.rlib"
       - name: Package the tested binary
         working-directory: compiled-dependencies
-        run: tar -czf "$RUNNER_TEMP/trureturing-compiled-dependencies-${{ matrix.platform }}.tar.gz" -C target/release trureturing-compiled-dependencies
+        run: |
+          install -m 755 tests/downstream.py target/release/trureturing-compiled-dependencies-test
+          target/release/trureturing-compiled-dependencies-test -v
+          tar -czf "$RUNNER_TEMP/trureturing-compiled-dependencies-${{ matrix.platform }}.tar.gz" \
+            -C target/release trureturing-compiled-dependencies trureturing-compiled-dependencies-test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-compiled-dependencies-${{ matrix.platform }}

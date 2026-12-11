@@ -4767,6 +4767,31 @@
           }
         ]
       }
+    },
+    {
+      "path": "compiled-dependencies/tests/downstream.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [

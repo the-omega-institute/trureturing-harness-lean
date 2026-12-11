@@ -2951,6 +2951,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/pr_preparation.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/preparation_pack.rs"
         }
       ],
       "verification": {
@@ -3360,6 +3364,80 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/preparation_pack.py",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/checkpoint-inputs.sha256"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/preparation_pack.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_policy.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/preparation_pack.py"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/pr_preparation.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/observer_io.rs"
         }
       ],
       "verification": {

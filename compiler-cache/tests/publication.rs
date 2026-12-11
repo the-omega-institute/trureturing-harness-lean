@@ -706,5 +706,26 @@ print(json.dumps(response))
             );
         }
     }
+    // A failed source check returns before the material observer can replace
+    // the previous preparation, even when its package is unavailable.
+    let previous = root.join("issued-preparation");
+    fs::create_dir(&previous).unwrap();
+    fs::write(previous.join("preparation.json"), b"previous").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .arg("pack-preparation")
+        .arg(&root)
+        .arg(&previous)
+        .env("PR_SOURCE", "{}")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        out.stderr,
+        b"PR_CACHE_ERROR invalid source identity fields\n"
+    );
+    assert_eq!(
+        fs::read(previous.join("preparation.json")).unwrap(),
+        b"previous"
+    );
     fs::remove_dir_all(root).unwrap();
 }

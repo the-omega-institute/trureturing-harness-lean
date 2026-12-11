@@ -203,3 +203,18 @@ removed. The component reads GitHub metadata through `gh api`. Python 3
 enforces the existing 60-second deadline on each metadata read. The Verus
 proof covers PR eligibility and source attempt selection. Git, GitHub replies
 and JSON decoding provide the external observations.
+
+### Pack the native PR preparation
+
+Run `trureturing-compiler-publication pack-preparation ROOT DIRECTORY` for a
+native preparation. Add `--anchor SHA` to prepare registered project shards
+and the native dependency archive. An optional `--previous-index FILE` reuses
+the layout from the same protected target. The component calls the same Rust
+source validator as `preparation-context ROOT pack`.
+
+The Rust decisions check the build-work observation, native directories,
+fixed anchor and prior target. The component's pinned Lake inventory and
+archive codec read the checkout, gather registered files and produce the
+historical index and payload formats. The command writes the artifact name and
+path to the Action output and prints the packed receipt. A rejected source,
+work observation or prior index leaves the previous preparation intact.

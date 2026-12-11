@@ -27,7 +27,7 @@ mod deposit {
     use tempfile::Builder;
 
     static AUTHORED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^(?:@\[[^\]]*\]\s*)*(?:protected\s+)?(?:noncomputable\s+)?(?:theorem|lemma|def|abbrev|instance|structure|inductive|class)\s+([A-Za-z_][\w'.]*)").unwrap()
+        Regex::new(r"(?m)^(?:@\[[^\]]*\]\s*)*(?:protected\s+)?(?:noncomputable\s+)?(?:theorem|lemma|def|abbrev|instance|structure|inductive|class)\s+([A-Za-z_][\p{L}\p{N}_'.]*)").unwrap()
     });
     static GENERATED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\.(eq_def|eq_\d+|match_\d+(_\d+)*|proof_\d+(_\d+)*|sizeOf_spec|_sizeOf_inst|_sizeOf_\d+|_f|_sunfold|_unsafe_rec|_mutual|injEq|inj|noConfusion\w*|noConfusionType|rec|recOn|casesOn|mk\.\w+|below|brecOn|ibelow|binductionOn|ctorIdx|_flat_ctor)$|\._sizeOf").unwrap()
@@ -220,7 +220,7 @@ mod deposit {
         let work = work.canonicalize().map_err(|e| e.to_string())?;
         let scratch = Builder::new()
             .prefix("deposit-table-")
-            .tempdir_in(work)
+            .tempdir_in(&work)
             .map_err(|e| e.to_string())?;
         let proof = scratch.path().join("edges.json");
         let mut extractor = Command::new("trureturing-proof-edges");
@@ -228,6 +228,12 @@ mod deposit {
         if !collect(&mut extractor).unwrap_or(false) {
             return Ok(UNAVAILABLE.into());
         }
+        let opened = fs::File::open(&proof).map_err(|e| e.to_string())?;
+        let basename = format!("edges-{}.json", module.replace('.', "_"));
+        if Path::new(&basename).file_name() != Some(OsStr::new(&basename)) {
+            return Err("invalid module filename".into());
+        }
+        fs::rename(&proof, work.join(basename)).map_err(|e| e.to_string())?;
         let module_path = module.replace('.', "/") + ".lean";
         let relative = format!("Golden/Frozen/state/{module_path}.json");
         let mut git = Command::new("git");
@@ -243,9 +249,7 @@ mod deposit {
         let state = fs::read(tree.join(&relative)).map_err(|e| e.to_string())?;
         let state = serde_json::from_slice(&state)
             .map_err(|_| "shapes.sh: invalid frozen state schema".to_owned())?;
-        let kernel: Kernel =
-            serde_json::from_reader(fs::File::open(proof).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+        let kernel: Kernel = serde_json::from_reader(opened).map_err(|e| e.to_string())?;
         let source = match fs::read_to_string(tree.join(&module_path)) {
             Ok(src) => src,
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -346,6 +350,13 @@ mod deposit {
                     report(tree.path(), &sample.module, scratch.path(), collect, diff).unwrap(),
                     sample.expected
                 );
+                let retained = scratch
+                    .path()
+                    .join(format!("edges-{}.json", sample.module.replace('.', "_")));
+                assert_eq!(
+                    fs::read_to_string(retained).unwrap(),
+                    sample.proof.to_string()
+                );
                 let no_change =
                     report(tree.path(), &sample.module, scratch.path(), collect, |_| {
                         Ok(Vec::new())
@@ -409,6 +420,12 @@ mod deposit {
                     Some("formula_append_zero_zero"),
                 ),
             ];
+            // Python's source-facts pattern accepts Unicode letters and numbers after
+            // the initial ASCII identifier character, and stops before combining marks.
+            assert_eq!(
+                authored("def aβ₃ : Nat := 0\ndef e\u{301} : Nat := 0").collect::<Vec<_>>(),
+                ["aβ₃", "e"]
+            );
             for (source, expected) in cases {
                 assert_eq!(
                     authored(source).collect::<Vec<_>>(),

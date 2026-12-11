@@ -46,6 +46,22 @@
       "evidence": [
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109"
       ]
+    },
+    {
+      "id": "lean/deposit-proof-edges",
+      "title": "Kernel evidence for deposit declarations",
+      "behavior": "A researcher or deposit evidence table can request the ordered direct dependencies, kinds, numeric evidence, per-declaration axioms and external D5 references from the compiled Lean module.",
+      "acceptance": [
+        "The native command reproduces the accepted Knutson and Polettini JSON bytes and both original counts at the direct and table entries.",
+        "An incomplete compiler run preserves its diagnostics and the previously published output. The private marker and publication guard are verified in the production source.",
+        "Three native builds replay both author compiler logs and publish checked executables. Fixed and ordinary hosts exercise the released executable, withdrawal and restoration."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/314",
+        "https://github.com/the-omega-institute/trureturing/pull/19625",
+        "https://github.com/the-omega-institute/trureturing/pull/19348"
+      ]
     }
   ],
   "deliveries": []

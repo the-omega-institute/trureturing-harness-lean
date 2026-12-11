@@ -438,7 +438,7 @@ esac
             for v in vals {
                 assert_eq!(
                     command()
-                        .arg("/bin/true")
+                        .args(["/bin/sh", "-c", "exit 0"])
                         .env(key, v)
                         .output()
                         .unwrap()
@@ -449,7 +449,7 @@ esac
             }
         }
         assert!(command()
-            .arg("/bin/true")
+            .args(["/bin/sh", "-c", "exit 0"])
             .env("FREE", "0")
             .env("MAXIMUM", "")
             .output()
@@ -457,7 +457,7 @@ esac
             .status
             .success());
         let mut vnodes = command()
-            .arg("/bin/true")
+            .args(["/bin/sh", "-c", "exit 0"])
             .env("FREE", "39999")
             .spawn()
             .unwrap();
@@ -483,7 +483,7 @@ esac
             "lean-exclusive: waiting for a free Lean command slot\n"
         );
         assert!(command()
-            .arg("/bin/true")
+            .args(["/bin/sh", "-c", "exit 0"])
             .env("LEAN_EXCLUSIVE_SLOTS", "2")
             .output()
             .unwrap()

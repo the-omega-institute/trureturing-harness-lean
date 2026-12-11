@@ -2891,31 +2891,6 @@
       }
     },
     {
-      "path": "tests/direct_lean_slot.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/direct-lean-slot.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:direct-lean-slot-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/direct-lean-slot/src/main.rs",
-            "operation": "verify.direct-lean-slot-policy"
-          }
-        ]
-      }
-    },
-    {
       "path": "tests/fork_scope.py",
       "owner": "host",
       "surface": "product",

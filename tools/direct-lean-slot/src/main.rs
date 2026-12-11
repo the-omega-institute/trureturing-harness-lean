@@ -291,3 +291,232 @@ mod admission_tests {
         assert_eq!(next(u64::MAX, u64::MAX), None);
     }
 }
+
+#[cfg(test)]
+mod command_tests {
+    use std::fs::{self, File};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::process::{Child, Command, Output, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Background(libc::pid_t);
+    impl Drop for Background {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGTERM);
+            }
+        }
+    }
+
+    fn wait_line(child: &mut Child, stderr: bool) -> String {
+        let source: &mut dyn Read = if stderr {
+            child.stderr.as_mut().unwrap()
+        } else {
+            child.stdout.as_mut().unwrap()
+        };
+        let mut line = String::new();
+        BufReader::new(source).read_line(&mut line).unwrap();
+        line
+    }
+
+    fn program(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn run(mut cmd: Command, args: &[&str]) -> Output {
+        cmd.args(args).output().unwrap()
+    }
+
+    #[test]
+    #[ignore = "supply DIRECT_TEST_BINARY to test the release executable"]
+    fn archived_direct_command() {
+        let binary = std::env::var_os("DIRECT_TEST_BINARY").expect("missing release executable");
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("direct Lean {} {time}", std::process::id()));
+        let tools = root.join("bin");
+        let common = root.join("common git dir");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir(&common).unwrap();
+        program(
+            &tools.join("git"),
+            r#"#!/bin/sh
+case "$*" in
+  'rev-parse --is-inside-work-tree') echo "${INSIDE:-true}" ;;
+  'rev-parse --path-format=absolute --git-common-dir') echo "$COMMON" ;;
+  *) exit 64 ;;
+esac
+"#,
+        );
+        program(
+            &tools.join("sysctl"),
+            r#"#!/bin/sh
+case "$2" in
+  kern.free_vnodes) echo "$FREE" ;;
+  kern.maxvnodes) echo "$MAXIMUM" ;;
+  *) exit 2 ;;
+esac
+"#,
+        );
+        let command = || {
+            let mut cmd = Command::new(&binary);
+            cmd.current_dir(&root)
+                .env("PATH", &tools)
+                .env("COMMON", &common)
+                .env("LEAN_EXCLUSIVE_SYSCTL", tools.join("sysctl"))
+                .env("LEAN_EXCLUSIVE_SLOTS", "1")
+                .env("LEAN_EXCLUSIVE_MIN_FREE_VNODES", "40000")
+                .env("FREE", "40000")
+                .env("MAXIMUM", "50000")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        };
+        assert_eq!(run(command(), &[]).status.code(), Some(2));
+        assert_eq!(
+            command()
+                .arg("/bin/sh")
+                .env("INSIDE", "false")
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(3)
+        );
+        assert_eq!(
+            command()
+                .arg("/bin/sh")
+                .env("PATH", root.join("absent"))
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(69)
+        );
+        assert_eq!(
+            run(command(), &["missing-command"]).status.code(),
+            Some(127)
+        );
+        let values = ["", "two words", "*", "a\nb", "--flag", "参数"];
+        let mut direct = command()
+            .args([
+                "/bin/bash",
+                "-c",
+                r#"printf '%s\0' "$@"; /bin/cat >&2; exit 37"#,
+                "probe",
+            ])
+            .args(values)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        direct
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"raw\0stdin")
+            .unwrap();
+        let result = direct.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(37));
+        assert_eq!(
+            result.stdout,
+            values
+                .iter()
+                .flat_map(|s| s.bytes().chain([0]))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(result.stderr, b"raw\0stdin");
+
+        for (key, vals) in [
+            ("LEAN_EXCLUSIVE_SLOTS", vec!["", "0", "-1", "+2"]),
+            ("LEAN_EXCLUSIVE_MIN_FREE_VNODES", vec!["", "-1", " 0"]),
+        ] {
+            for v in vals {
+                assert_eq!(
+                    command()
+                        .arg("/bin/true")
+                        .env(key, v)
+                        .output()
+                        .unwrap()
+                        .status
+                        .code(),
+                    Some(2)
+                );
+            }
+        }
+        assert!(command()
+            .arg("/bin/true")
+            .env("FREE", "0")
+            .env("MAXIMUM", "")
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let mut vnodes = command()
+            .arg("/bin/true")
+            .env("FREE", "39999")
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            wait_line(&mut vnodes, true),
+            "lean-exclusive: waiting for free vnodes (free=39999 floor=40000)\n"
+        );
+        unsafe {
+            libc::kill(vnodes.id() as libc::pid_t, libc::SIGINT);
+        }
+        assert_eq!(vnodes.wait().unwrap().code(), Some(130));
+
+        let slot = common.join("stratalint-lean-direct-0.lock");
+        let inode = fs::metadata(&slot).unwrap().ino();
+        let lock = File::options().append(true).open(&slot).unwrap();
+        lock.try_lock().unwrap();
+        let mut waiter = command()
+            .args(["/bin/sh", "-c", "exit 37"])
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            wait_line(&mut waiter, true),
+            "lean-exclusive: waiting for a free Lean command slot\n"
+        );
+        assert!(command()
+            .arg("/bin/true")
+            .env("LEAN_EXCLUSIVE_SLOTS", "2")
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(common.join("stratalint-lean-direct-1.lock").is_file());
+        lock.unlock().unwrap();
+        assert_eq!(waiter.wait_with_output().unwrap().status.code(), Some(37));
+
+        // The persistent descendant keeps its inherited descriptors open after
+        // the direct shell exits, as an SDK build server does.
+        let mut holder = command()
+            .args([
+                "/bin/sh",
+                "-c",
+                "/bin/sleep 80 </dev/null >/dev/null 2>&1 & echo $!; read -r release",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let server = Background(wait_line(&mut holder, false).trim().parse().unwrap());
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        holder.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        assert!(holder.wait().unwrap().success());
+        assert_eq!(unsafe { libc::kill(server.0, 0) }, 0);
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+        assert_eq!(fs::metadata(&slot).unwrap().ino(), inode);
+        assert!(!common.join("stratalint-lean-build.lock").exists());
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

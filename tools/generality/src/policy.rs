@@ -12,15 +12,3 @@ pub fn instance_or_extremal(generality: u8) -> bool {
 pub fn show_detail(prior: usize) -> bool {
     prior < 5
 }
-
-#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures allowed ==
-    ((65 <= byte && byte <= 90) || (97 <= byte && byte <= 122)
-     || (48 <= byte && byte <= 57) || byte == 95 || byte == 46)))]
-pub fn module_byte(byte: u8) -> bool {
-    // ASCII letters, digits, underscore and period in a D5 import.
-    (65 <= byte && byte <= 90)
-        || (97 <= byte && byte <= 122)
-        || (48 <= byte && byte <= 57)
-        || byte == 95
-        || byte == 46
-}

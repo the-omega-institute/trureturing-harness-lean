@@ -7,6 +7,10 @@ import subprocess
 import sys
 
 
+CLEAN_HEADER = "-- generality: G"
+ADJACENT_HEADER = "-- generality:G"
+
+
 def run(command, *args):
     process = subprocess.run([*command, *args], capture_output=True, timeout=30)
     return process.returncode, process.stdout, process.stderr
@@ -37,7 +41,7 @@ def compare(binary, original, incidents, fix, instance_tree=None):
         root = Path(directory)
         (root / "D5").mkdir()
         (root / "D5/Root.lean").write_text(
-            "-- generality: G\nimport D5.Shared\nimport D5.Shared\nimport D5.Back\n"
+            CLEAN_HEADER + "\nimport D5.Shared\nimport D5.Shared\nimport D5.Back\n"
             "import D5.NoFile\n import D5.Indented\n"
         )
         (root / "D5/Shared.lean").write_text("-- generality: I\nimport D5.Back\n")
@@ -46,7 +50,7 @@ def compare(binary, original, incidents, fix, instance_tree=None):
         verify(root, "D5/Root.lean", b"SL010_VIOLATION count=4\n", 5)
         prefix = root / "D5/Header.lean"
         for header, expected in [
-            ("-- generality:G", "SL010_OK (not a G artifact)"),
+            (ADJACENT_HEADER, "SL010_OK (not a G artifact)"),
             ("-- Generality: g", "SL010_OK (not a G artifact)"),
             ("\n" * 19 + "-- GENERALITY:\tG", "SL010_VIOLATION count=5"),
             ("\n" * 20 + "-- generality: G", "SL010_OK (not a G artifact)"),

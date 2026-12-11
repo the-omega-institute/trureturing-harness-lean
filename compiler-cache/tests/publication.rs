@@ -578,3 +578,133 @@ fn cold_support_skips_an_absent_compile_action() {
     assert_eq!(fs::read_to_string(output_path).unwrap(), "existing=1\n");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn preparation_distinguishes_open_producers_and_packing_after_merge() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("pr-preparation-{}-{nonce}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@localhost")
+            .env("GIT_COMMITTER_EMAIL", "fixture@localhost")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "--allow-empty", "-qm", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["commit", "--allow-empty", "-qm", "change"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let merge = git(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        &base,
+        "-p",
+        &head,
+        "-m",
+        "synthetic merge",
+    ]);
+    git(&["update-ref", "HEAD", &merge]);
+
+    let gh = root.join("gh");
+    fs::write(&gh, r#"#!/usr/bin/env python3
+import json, os, sys
+path = sys.argv[2].removeprefix("repos/owner/repo/")
+state = os.environ["FIXTURE_STATE"]
+base, head = os.environ["BASE_OID"], os.environ["HEAD_OID"]
+if path == "branches/integration-test":
+    response = {"protected": True, "commit": {"sha": base}}
+elif path == "pulls/12":
+    response = {"number": 12, "state": "closed" if state == "merged" else "open",
+                "merged": state == "merged", "labels": [{"name": "lean-cache-produce"}] if state == "open" else [],
+                "head": {"sha": head}, "base": {"ref": "integration-test", "repo": {"full_name": "owner/repo"}}}
+elif path == "actions/runs/17/attempts/2":
+    response = {"id": 17, "run_attempt": 2, "event": "pull_request", "head_sha": head,
+                "path": ".github/workflows/lean-cache-publish.yml", "pull_requests": [{"number": 99}]}
+else:
+    raise ValueError(path)
+print(json.dumps(response))
+"#).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let reference = "refs/heads/integration-test";
+    let workflow = format!("owner/repo/.github/workflows/lean-cache-publish.yml@{reference}");
+    let source = json!({"repository":"owner/repo","pr":"12","head":head,"merge":merge,"base":base,
+                        "source_run":"17","source_attempt":"2","target_ref":reference});
+    for (mode, state, expected) in [
+        ("prepare", "open", 0),
+        ("prepare", "unlabelled", 2),
+        ("prepare", "merged", 2),
+        ("pack", "unlabelled", 0),
+        ("pack", "merged", 0),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("preparation-context")
+            .arg(&root)
+            .arg(mode)
+            .env(
+                "PATH",
+                format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("PR_SOURCE", source.to_string())
+            .env("SOURCE_REF", reference)
+            .env("SOURCE_SHA", &merge)
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", reference)
+            .env("GITHUB_SHA", &base)
+            .env("GITHUB_WORKFLOW_SHA", &base)
+            .env("GITHUB_WORKFLOW_REF", &workflow)
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("GITHUB_RUN_ID", "28")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("BASE_OID", &base)
+            .env("HEAD_OID", &head)
+            .env("FIXTURE_STATE", state)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{mode}/{state}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if expected == 0 {
+            let actual: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(actual["source"], source);
+            assert_eq!(
+                actual["runtime"],
+                json!({"sha":base,"workflow_sha":base,"ref":reference,
+                "workflow_ref":workflow,"run":"28","attempt":"1"})
+            );
+        } else {
+            let reason = if state == "merged" {
+                "PR head or target changed, or PR is no longer open"
+            } else {
+                "PR is no longer opted-in for preparation"
+            };
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap().trim(),
+                format!("PR_CACHE_ERROR {reason}")
+            );
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}

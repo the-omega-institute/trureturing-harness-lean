@@ -2947,6 +2947,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/tests/staged_compiler.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/pr_preparation.rs"
         }
       ],
       "verification": {
@@ -3335,6 +3339,35 @@
           {
             "path": "compiler-cache/src/main.rs",
             "operation": "verify.compiler-cache-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/pr_preparation.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_policy.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
           }
         ]
       }

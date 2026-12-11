@@ -20,9 +20,16 @@ pub fn accepts_layout(supplied: bool, matching_target: bool) -> bool {
     !supplied || matching_target
 }
 
+// Python performs the archive and filesystem observations. Both compilation
+// modes bind the same source file while the admission predicates stay verified.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn observer() -> &'static str {
+    include_str!("preparation_pack.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{accepts_layout, material_ready};
+    use super::{accepts_layout, material_ready, observer};
     use crate::{observer_io, pr_preparation, publication_policy};
     use serde_json::{Value, json};
     use std::error::Error;
@@ -63,7 +70,7 @@ pub mod runtime {
             .is_some_and(|id| publication_policy::commit_id(id.as_bytes()));
         let mut command = Command::new("python3");
         command
-            .args(["-I", "-B", "-c", include_str!("preparation_pack.py")])
+            .args(["-I", "-B", "-c", observer()])
             .arg(env::current_exe()?)
             .arg(&root)
             .arg(directory);

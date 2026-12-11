@@ -218,3 +218,17 @@ archive codec read the checkout, gather registered files and produce the
 historical index and payload formats. The command writes the artifact name and
 path to the Action output and prints the packed receipt. A rejected source,
 work observation or prior index leaves the previous preparation intact.
+
+### Adopt a PR preparation
+
+Use `trureturing-compiler-publication adopt-preparation ROOT` on the PR head
+or its actual merge. The command reads the Actions event and validates the
+checkout, PR, target branch, source run, producer attempt, artifact identity,
+and registered native inputs. It clears the earlier adoption marker before
+looking up a preparation. A missing or incompatible preparation produces an
+`adopted=false` output. Accepted material restores the cache directories and
+writes the adoption receipt. Invalid input exits 2.
+
+Pass `--cache-action NODE ACTION` to include sharded preparations. Earlier
+sharded artifacts can use this Action to fetch referenced material. The
+`--require-pr-opt-in` option checks the live opt-in label on a PR checkout.

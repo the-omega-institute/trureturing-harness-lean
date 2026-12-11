@@ -76,7 +76,7 @@ pub mod runtime {
         }
     }
 
-    fn check_source(source: &Value) -> Outcome<()> {
+    pub(crate) fn check_source(source: &Value) -> Outcome<()> {
         let fields = source.as_object().ok_or("invalid source identity fields")?;
         require(
             fields.len() == SOURCE_FIELDS.len()
@@ -171,7 +171,7 @@ pub mod runtime {
         require(comparison["merge_base_commit"]["sha"] == ancestor, reason)
     }
 
-    fn same_id(value: &Value, expected: &str) -> bool {
+    pub(crate) fn same_id(value: &Value, expected: &str) -> bool {
         value.as_str() == Some(expected)
             || value.as_u64().is_some_and(|n| n.to_string() == expected)
     }

@@ -46,6 +46,22 @@
       "evidence": [
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109"
       ]
+    },
+    {
+      "id": "lean/deposit-evidence-table",
+      "title": "Evidence table for research deposits",
+      "behavior": "Researchers render a frozen deposit evidence table from an actual module, committed state and the released kernel extractor. The source facts caller uses the same authored-name selection.",
+      "acceptance": [
+        "Compare the two complete author tables byte for byte. Preserve explicit unavailable-kernel output, unchanged-state refusal and blank witness rows for displayed theorems.",
+        "Reproduce the eleven original source-name cases and the attributed BitDeletionGrundy theorem. Verify the exact public evidence and theorem-witness decision with Verus.",
+        "Publish three platform binaries and validate the profile, rollback and independent use at the actual research callers."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/316",
+        "https://github.com/the-omega-institute/trureturing/pull/6402",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/pull/315"
+      ]
     }
   ],
   "deliveries": []

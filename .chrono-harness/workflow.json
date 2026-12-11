@@ -29,7 +29,8 @@
       "lean-toolchain-policy",
       "benchmark-producer-inputs-policy",
       "report-prepare-policy",
-      "compiler-cache-tests"
+      "compiler-cache-tests",
+      "deposit-table-policy"
     ],
     "bind": [
       "base",

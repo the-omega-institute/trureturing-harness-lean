@@ -13,7 +13,30 @@ curl --fail --silent --show-error --location "https://github.com/jdx/mise/releas
 chmod 700 "$stage/mise"
 export PATH="$stage:$PATH"
 mise trust
-sh .chrono-harness/install-tools.sh
+config=.chrono-harness/config.json
+bin=.chrono-harness/bin
+[ ! -L "$bin" ] || { echo "Invalid tool directory: $bin" >&2; exit 1; }
+mkdir -p "$bin"
+programs=$(jq -er '.tools[].program | select(startswith(".chrono-harness/bin/"))' "$config")
+set -- rust http:verus http:chrono-instructions http:chrono-pr http:chrono-diagnostics
+while IFS= read -r program; do
+    name=${program#"$bin"/}
+    case "$name" in */*|""|.|..) echo "Invalid registered tool: $program" >&2; exit 1 ;; esac
+    set -- "$@" "http:$name"
+done <<EOF
+$programs
+EOF
+mise install "$@"
+while IFS= read -r program; do
+    name=${program##*/}
+    installed=$(mise which "$name")
+    if [ -e "$program" ] && [ ! -L "$program" ]; then
+        echo "File occupies registered tool: $program" >&2; exit 1
+    fi
+    ln -sfn "$installed" "$program"
+done <<EOF
+$programs
+EOF
 printf '%s\n' "$stage" >> "$GITHUB_PATH"
 mise bin-paths >> "$GITHUB_PATH"
 

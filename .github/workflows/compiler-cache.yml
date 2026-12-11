@@ -176,6 +176,8 @@ jobs:
               cargo test --locked --test staged_compiler -- --ignored
           )
           COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
+            --test package_replays -- --ignored --exact installed::preparation_adoption_help
+          COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
             --test package_replays -- --ignored --exact installed::approved_seed
           COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
             --test package_replays -- --ignored --exact installed::actions_shard_identity

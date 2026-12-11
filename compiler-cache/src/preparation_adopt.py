@@ -20,10 +20,6 @@ import zipfile
 from datetime import datetime
 from urllib.parse import quote, urlencode
 
-binary = pathlib.Path(sys.argv.pop(1)).resolve()
-sys.path.insert(0, str(binary.parent.parent / "lib/checkpoint/tools/scripts/worktree"))
-import lean_actions as actions
-
 WORKFLOW = "lean-cache-publish.yml"
 
 
@@ -120,10 +116,10 @@ def artifact_name(identity, *, sharded=False):
     return prefix + identity["pr"] + "-" + identity["head"]
 
 
-def native_paths(root, registration_root=None, layers=actions.LAYERS):
+def native_paths(root, registration_root, layers):
     """Expand the same registered paths used by Actions native cache transport."""
     paths = set()
-    for patterns in actions.native_archive_paths(registration_root or root, layers).values():
+    for patterns in actions.native_archive_paths(registration_root, layers).values():
         for pattern in patterns:
             for path in root.glob(pattern):
                 paths.add(path.relative_to(root))
@@ -505,13 +501,7 @@ def adopt(root, cache_action=None, *, require_pr_opt_in=False):
     return receipt("miss", context, reason="no unexpired preparation from a successful producer")
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("root", type=pathlib.Path)
-    parser.add_argument("--cache-action", nargs=2)
-    parser.add_argument("--require-pr-opt-in", action="store_true")
-    args = parser.parse_args()
-    sys.stdout = ActionLog()
+def main(args):
     try:
         root = args.root.resolve()
         guard = os.open(root, os.O_RDONLY)
@@ -529,4 +519,14 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    binary = pathlib.Path(sys.argv.pop(1)).resolve()
+    sys.stdout = ActionLog()
+    parser = argparse.ArgumentParser(prog=binary.name + " adopt-preparation")
+    parser.add_argument("root", type=pathlib.Path)
+    parser.add_argument("--cache-action", nargs=2)
+    parser.add_argument("--require-pr-opt-in", action="store_true")
+    args = parser.parse_args()
+    sys.path.insert(0, str(binary.parent.parent / "lib/checkpoint/tools/scripts/worktree"))
+    import lean_actions as actions
+
+    raise SystemExit(main(args))

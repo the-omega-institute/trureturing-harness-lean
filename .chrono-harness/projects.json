@@ -31,7 +31,9 @@
     "compiler-cache-publication",
     "compiler-cache-report",
     "compiler-cache-route",
-    "compiler-cache-fixtures"
+    "compiler-cache-fixtures",
+    "deposit-table",
+    "deposit-table-policy"
   ],
   "projects": [
     {
@@ -869,6 +871,69 @@
             "--",
             "admission_tests::process_results_match_command_cases",
             "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "deposit-table",
+      "language": "rust",
+      "path": "tools/deposit-table/src/main.rs",
+      "test_script": "deposit-table-policy",
+      "actions": {
+        "build": {
+          "operation": "build.deposit-table",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/deposit-table/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/deposit-table/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "deposit-table-policy",
+      "language": "rust",
+      "path": "tools/deposit-table/src/policy.rs",
+      "tests_for": "deposit-table",
+      "actions": {
+        "execute": {
+          "operation": "verify.deposit-table-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.deposit-table-policy.rlib,dep-info={operation_state}/verify.deposit-table-policy.rlib.d",
+            "tools/deposit-table/src/main.rs",
+            "-o",
+            "{operation_state}/verify.deposit-table-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.deposit-table-render",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "tools/deposit-table/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/deposit-table/cargo"
           ]
         }
       }

@@ -1,0 +1,59 @@
+name: Research deposit evidence table
+on:
+  pull_request:
+    paths: ['.github/workflows/deposit-table.yml', 'tools/deposit-table/**', '.config/mise/conf.d/**']
+  push:
+    branches: [dev]
+    paths: ['.github/workflows/deposit-table.yml', 'tools/deposit-table/**', '.config/mise/conf.d/**']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and exercise the binary
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/deposit-table-target
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
+          cargo +1.95.0 fmt --manifest-path tools/deposit-table/Cargo.toml --check
+          cargo +1.95.0 build --locked --release --manifest-path tools/deposit-table/Cargo.toml
+          cargo +1.95.0 test --locked --release --manifest-path tools/deposit-table/Cargo.toml
+          binary="$CARGO_TARGET_DIR/release/trureturing-deposit-table"
+          printf '%s\n' '@[simp] theorem formula_append_zero_zero : True := trivial' | "$binary" authored-names > "$RUNNER_TEMP/deposit-names.txt"
+          grep -Fx 'formula_append_zero_zero' "$RUNNER_TEMP/deposit-names.txt"
+          cp "$binary" "$RUNNER_TEMP/trureturing-deposit-table-$PLATFORM"
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92
+        if: matrix.platform != 'linux-aarch64'
+        with:
+          env: false
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Verify evidence and witness row selection
+        if: matrix.platform != 'linux-aarch64'
+        run: |
+          mise trust
+          mise install http:verus
+          mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 \
+            tools/deposit-table/src/main.rs -o "$RUNNER_TEMP/deposit-table-policy.rlib"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-deposit-table-${{ matrix.platform }}
+          path: ${{ runner.temp }}/trureturing-deposit-table-${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 3

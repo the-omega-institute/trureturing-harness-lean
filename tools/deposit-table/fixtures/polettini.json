@@ -1,0 +1,494 @@
+{
+ "module": "D5.S3.StatisticalMechanics.PolettiniPinnedTreeSpanRefutation",
+ "source": "/- GID: D5/S3/StatisticalMechanics/PolettiniPinnedTreeSpanRefutation\n   generality: I\n   mirror-B: D5/B/S3/StatisticalMechanics/PolettiniPinnedTreeSpanRefutation\n   mirror-E: none(waiver:kernel-checked-refutation)\n   anchors: []\n   utility: kind=certified-instance; basis=refutes=gid:D5/S3/StatisticalMechanics/PolettiniPinnedTreeSpanRefutation.claim; result=D5/S3/StatisticalMechanics/PolettiniPinnedTreeSpanRefutation.result; claim=D5/S3/StatisticalMechanics/PolettiniPinnedTreeSpanRefutation.claim\n   digest: Triangle pins on unit-rate K4 refute the proposed tree-span dimension. -/\n\n/-\nadmission_basis: open-problem-resolution (#19157; Refuted)\nescape_witness: none\nDirect frozen dependencies: none (only pinned Mathlib is imported).\nfourth_to_third: proof_shape: bind-only; escape_witness: none; consumers: reaches_third.\nreaches_third: proof_shape: bind-only; escape_witness: none; consumers: tree_iff.\ntree_iff: proof_shape: bind-only; escape_witness: none; consumers: tau_eq_count.\ncatalog_cases: proof_shape: bind-only; escape_witness: none; consumers: tree_catalog_iff.\ntree_catalog_iff: proof_shape: bind-only; escape_witness: none; consumers: tau_eq_count.\ntau_eq_count: proof_shape: bind-only; escape_witness: none; consumers: tau_relation.\ncount_relation: proof_shape: bind-only; escape_witness: none; consumers: tau_relation.\ntau_relation: proof_shape: bind-only; escape_witness: none; consumers: tau_dependent.\nrates_nonneg: proof_shape: bind-only; escape_witness: none; consumers: result.\nrates_irreducible: proof_shape: bind-only; escape_witness: none; consumers: result.\npins_valid: proof_shape: bind-only; escape_witness: none; consumers: result.\npins_injective: proof_shape: bind-only; escape_witness: none; consumers: result.\ndeleted_irreducible: proof_shape: bind-only; escape_witness: none; consumers: result.\ntau_dependent: proof_shape: bind-only; escape_witness: none; consumers: span_finrank_le_three.\nspan_finrank_le_three: proof_shape: bind-only; escape_witness: none; consumers: result.\nresult: proof_shape: bind-only; escape_witness: none; consumers: external conjecture settlement.\nThe source declarations follow issue #19157, with the type aliases Status and Rates\nexpanded to Option Bool and Fin N → Fin N → ℝ, and the namespace follows this file.\nThe public result is the designated refutation result (`basis=refutes`) and is exempt\nfrom four-slot escape registration (CLAUDE.md §3.9).\nLiterature completeness: ASSUMED-UNVERIFIED; the full journal text is not checked.\n-/\n\nimport Mathlib.LinearAlgebra.Dimension.OrzechProperty\nimport Mathlib.Basic.Real.Basic\nimport Mathlib.Data.Sym.Sym2\n\nopen scoped BigOperators\n\n/-! Binding conventions for M. Polettini, P. E. Harunari, S. Dal Cengio and V. Lecomte, \"Coplanarity of rooted\nspanning-tree vectors\", arXiv:2407.16093v1 (Lett. Math. Phys. 2025), Section 2.1 (rooted spanning trees, the\nconditioned rooted spanning tree polynomial) and the conjecture of the Introduction and Conclusions. -/\n\nnoncomputable section\nopen scoped Classical\n\nnamespace D5.S3.StatisticalMechanics.PolettiniPinnedTreeSpanRefutation\n\n\n/-- The graph is irreducible: there is a path of nonzero weight between any two vertices. -/\ndef Irreducible {N : ℕ} (r : (Fin N → Fin N → ℝ)) : Prop :=\n  ∀ x y, Relation.ReflTransGen (fun a b => 0 < r a b) x y\n\n/-- A spanning tree rooted at `x`, every edge directed along the unique path to the root: each vertex `v ≠ x` has\none outgoing tree edge `v → p v` (an edge of the graph), and following the tree edges from any vertex reaches `x`. -/\ndef IsRootedTree {N : ℕ} (r : (Fin N → Fin N → ℝ)) (x : Fin N) (p : Fin N → Fin N) : Prop :=\n  p x = x ∧ (∀ v, v ≠ x → 0 < r v (p v)) ∧ ∀ v, ∃ k, p^[k] v = x\n\n/-- The tree `p` rooted at `x` contains the oriented edge `u → v`. -/\ndef Contains {N : ℕ} (x : Fin N) (p : Fin N → Fin N) (u v : Fin N) : Prop :=\n  u ≠ x ∧ p u = v\n\n/-- The tree `p` rooted at `x` has status `s` on the pinned edge `(u, v)`. -/\ndef HasStatus {N : ℕ} (x : Fin N) (p : Fin N → Fin N) (e : Fin N × Fin N) : (Option Bool) → Prop\n  | none => ¬ Contains x p e.1 e.2 ∧ ¬ Contains x p e.2 e.1\n  | some true => Contains x p e.1 e.2 ∧ ¬ Contains x p e.2 e.1\n  | some false => Contains x p e.2 e.1 ∧ ¬ Contains x p e.1 e.2\n\n/-- The spanning-tree vector `τ_x ∈ ℝ^{3^n}` of the deletion-constriction through the pinned edges `e_1, …, e_n`:\nits `s`-coordinate is the conditioned rooted spanning tree polynomial `τ_x^{∖A ∖∖ B}` (Definition 1), the sum of the\nproducts of the rates over the trees rooted at `x` with status `s_i` on each pinned edge `e_i`. -/\ndef tau {N n : ℕ} (r : (Fin N → Fin N → ℝ)) (pins : Fin n → Fin N × Fin N) (x : Fin N) : (Fin n → (Option Bool)) → ℝ :=\n  fun s => ∑ p ∈ Finset.univ.filter (fun p : Fin N → Fin N =>\n      IsRootedTree r x p ∧ ∀ i, HasStatus x p (pins i) (s i)),\n    ∏ v ∈ Finset.univ.erase x, r v (p v)\n\n/-- The rates after deleting every pinned edge in both directions. -/\ndef deletePins {N n : ℕ} (r : (Fin N → Fin N → ℝ)) (pins : Fin n → Fin N × Fin N) : (Fin N → Fin N → ℝ) :=\n  fun a b => if ∃ i, (pins i = (a, b) ∨ pins i = (b, a)) then 0 else r a b\n\n/-- The conjecture: \"the `3^n`-vectors representing the deletion-constriction through `n` reversible edges span a\n`n + 1` dimensional space\". Stated for nonnegative rates, an irreducible graph, `n` distinct pinned reversible edges\n(both directions of positive weight), and an irreducible graph after deleting all of them. -/\ndef claim : Prop :=\n  ∀ (N n : ℕ) (r : (Fin N → Fin N → ℝ)) (pins : Fin n → Fin N × Fin N),\n    (∀ a b, 0 ≤ r a b) → Irreducible r →\n    (∀ i, (pins i).1 ≠ (pins i).2 ∧ 0 < r (pins i).1 (pins i).2 ∧ 0 < r (pins i).2 (pins i).1) →\n    Function.Injective (fun i => Sym2.mk (pins i)) →\n    Irreducible (deletePins r pins) →\n    Module.finrank ℝ (Submodule.span ℝ (Set.range (tau r pins))) = n + 1\n\nend D5.S3.StatisticalMechanics.PolettiniPinnedTreeSpanRefutation\n\nset_option maxRecDepth 10000\nset_option maxHeartbeats 0\nattribute [-instance] Classical.propDecidable\n\nnamespace D5.S3.StatisticalMechanics.PolettiniPinnedTreeSpanRefutation\n\nprivate def unitRates : (Fin 4 → Fin 4 → ℝ) := fun a b => if a = b then 0 else 1\n\nprivate def trianglePins : Fin 3 → Fin 4 × Fin 4 := ![(0, 1), (1, 2), (2, 0)]\n\nprivate theorem fourth_to_third : ∀ (p : Fin 4 → Fin 4) (x : Fin 4),\n    p x = x → ∀ v, p^[4] v = x → p^[3] v = x := by\n  have table : ∀ a b c d x v : Fin 4,\n      (![a,b,c,d] : Fin 4 → Fin 4) x = x →\n      (![a,b,c,d] : Fin 4 → Fin 4)^[4] v = x →\n      (![a,b,c,d] : Fin 4 → Fin 4)^[3] v = x := by\n    decide +kernel\n  intro p x hx v h4\n  have hp : p = ![p 0,p 1,p 2,p 3] := List.ofFn_inj.mp rfl\n  have ht := table (p 0) (p 1) (p 2) (p 3) x v\n  simp only [← hp] at ht\n  exact ht hx h4\n\nprivate theorem reaches_third (p : Fin 4 → Fin 4) (x : Fin 4) (hx : p x = x)\n    (v : Fin 4) (h : ∃ k, p^[k] v = x) : p^[3] v = x := by\n  obtain ⟨k, hk⟩ := h\n  by_contra h3\n  have hclosed : Set.MapsTo p {w | p^[3] w ≠ x} {w | p^[3] w ≠ x} := by\n    intro w hw hpw\n    apply hw\n    apply fourth_to_third p x hx w\n    simpa only [Function.iterate_succ_apply] using hpw\n  have hknot := hclosed.iterate k h3\n  change p^[3] (p^[k] v) ≠ x at hknot\n  rw [hk] at hknot\n  exact hknot (Function.iterate_fixed hx 3)\n\nprivate theorem tree_iff (x : Fin 4) (p : Fin 4 → Fin 4) :\n    IsRootedTree unitRates x p ↔ p x = x ∧ ∀ v, p^[3] v = x := by\n  constructor\n  · intro h\n    exact ⟨h.1, fun v => reaches_third p x h.1 v (h.2.2 v)⟩\n  · rintro ⟨hx, h3⟩\n    refine ⟨hx, ?_, fun v => ⟨3, h3 v⟩⟩\n    intro v hv\n    have hne : v ≠ p v := by\n      intro heq\n      have hfix : p v = v := heq.symm\n      have hh : p^[3] v = v := Function.iterate_fixed hfix 3\n      exact hv (hh.symm.trans (h3 v))\n    simp [unitRates, hne]\n\nprivate instance statusDecidable (x : Fin 4) (p : Fin 4 → Fin 4)\n    (e : Fin 4 × Fin 4) (s : (Option Bool)) : Decidable (HasStatus x p e s) := by\n  cases s with\n  | none => unfold HasStatus Contains; infer_instance\n  | some b => cases b <;> unfold HasStatus Contains <;> infer_instance\n\nprivate def parentTrees : Fin 4 → List (Fin 4 → Fin 4) :=\n  ![\n    [![0,0,0,0],\n     ![0,0,0,1],\n     ![0,0,0,2],\n     ![0,0,1,0],\n     ![0,0,1,1],\n     ![0,0,1,2],\n     ![0,0,3,0],\n     ![0,0,3,1],\n     ![0,2,0,0],\n     ![0,2,0,1],\n     ![0,2,0,2],\n     ![0,2,3,0],\n     ![0,3,0,0],\n     ![0,3,0,2],\n     ![0,3,1,0],\n     ![0,3,3,0]],\n    [![1,1,0,0],\n     ![1,1,0,1],\n     ![1,1,0,2],\n     ![1,1,1,0],\n     ![1,1,1,1],\n     ![1,1,1,2],\n     ![1,1,3,0],\n     ![1,1,3,1],\n     ![2,1,1,0],\n     ![2,1,1,1],\n     ![2,1,1,2],\n     ![2,1,3,1],\n     ![3,1,0,1],\n     ![3,1,1,1],\n     ![3,1,1,2],\n     ![3,1,3,1]],\n    [![1,2,2,0],\n     ![1,2,2,1],\n     ![1,2,2,2],\n     ![1,3,2,2],\n     ![2,0,2,0],\n     ![2,0,2,1],\n     ![2,0,2,2],\n     ![2,2,2,0],\n     ![2,2,2,1],\n     ![2,2,2,2],\n     ![2,3,2,0],\n     ![2,3,2,2],\n     ![3,0,2,2],\n     ![3,2,2,1],\n     ![3,2,2,2],\n     ![3,3,2,2]],\n    [![1,2,3,3],\n     ![1,3,0,3],\n     ![1,3,1,3],\n     ![1,3,3,3],\n     ![2,0,3,3],\n     ![2,2,3,3],\n     ![2,3,1,3],\n     ![2,3,3,3],\n     ![3,0,0,3],\n     ![3,0,1,3],\n     ![3,0,3,3],\n     ![3,2,0,3],\n     ![3,2,3,3],\n     ![3,3,0,3],\n     ![3,3,1,3],\n     ![3,3,3,3]]]\n\nprivate theorem catalog_cases : ∀ a b c d x : Fin 4,\n    ((![a,b,c,d] : Fin 4 → Fin 4) x = x ∧\n      ∀ v, (![a,b,c,d] : Fin 4 → Fin 4)^[3] v = x) ↔\n      (![a,b,c,d] : Fin 4 → Fin 4) ∈ (parentTrees x).toFinset := by\n  decide +kernel\n\nprivate theorem tree_catalog_iff (x : Fin 4) (p : Fin 4 → Fin 4) :\n    p ∈ (parentTrees x).toFinset ↔ p x = x ∧ ∀ v, p^[3] v = x := by\n  have hp : p = ![p 0,p 1,p 2,p 3] := List.ofFn_inj.mp rfl\n  have ht := catalog_cases (p 0) (p 1) (p 2) (p 3) x\n  simp only [← hp] at ht\n  exact ht.symm\n\nprivate def treeCount (x : Fin 4) (s : Fin 3 → (Option Bool)) : ℕ :=\n  ((parentTrees x).toFinset.filter fun p =>\n    ∀ i, HasStatus x p (trianglePins i) (s i)).card\n\nprivate theorem tau_eq_count (x : Fin 4) (s : Fin 3 → (Option Bool)) :\n    tau unitRates trianglePins x s = (treeCount x s : ℝ) := by\n  classical\n  unfold tau treeCount\n  calc\n    _ = ∑ p ∈ (parentTrees x).toFinset.filter (fun p =>\n        ∀ i, HasStatus x p (trianglePins i) (s i)),\n        ∏ v ∈ Finset.univ.erase x, unitRates v (p v) := by\n      apply Finset.sum_congr\n      · ext p\n        simp only [Finset.mem_filter, Finset.mem_univ, true_and, tree_iff,\n          tree_catalog_iff]\n      · intro p hp\n        rfl\n    _ = ∑ p ∈ (parentTrees x).toFinset.filter (fun p =>\n        ∀ i, HasStatus x p (trianglePins i) (s i)), (1 : ℝ) := by\n      apply Finset.sum_congr rfl\n      intro p hp\n      obtain ⟨hx, h3⟩ := (tree_catalog_iff x p).mp (Finset.mem_filter.mp hp).1\n      apply Finset.prod_eq_one\n      intro v hv\n      have hvx : v ≠ x := (Finset.mem_erase.mp hv).1\n      have htree := (tree_iff x p).mpr ⟨hx, h3⟩\n      have hne : v ≠ p v := by\n        intro heq\n        have hpv := htree.2.1 v hvx\n        simp only [unitRates, ite_eq_left heq, lt_self_iff_false] at hpv\n      simp [unitRates, hne]\n    _ = _ := by simp\n\nprivate theorem count_relation : ∀ s : Fin 3 → (Option Bool),\n    treeCount 0 s + treeCount 1 s + treeCount 2 s = 3 * treeCount 3 s := by\n  decide +kernel\nprivate theorem tau_relation :\n    tau unitRates trianglePins 0 + tau unitRates trianglePins 1 +\n      tau unitRates trianglePins 2 = (3 : ℝ) • tau unitRates trianglePins 3 := by\n  funext s\n  change tau unitRates trianglePins 0 s + tau unitRates trianglePins 1 s +\n    tau unitRates trianglePins 2 s = 3 * tau unitRates trianglePins 3 s\n  simp only [tau_eq_count]\n  have hh := congrArg (fun n : ℕ => (n : ℝ)) (count_relation s)\n  simpa only [Nat.cast_add, Nat.cast_mul, Nat.cast_ofNat] using hh\n\nprivate theorem rates_nonneg : ∀ a b, 0 ≤ unitRates a b := by\n  intro a b\n  simp only [unitRates]\n  split <;> norm_num\nprivate theorem rates_irreducible : Irreducible unitRates := by\n  intro x y\n  by_cases h : x = y\n  · subst y\n    exact Relation.ReflTransGen.refl\n  · exact Relation.ReflTransGen.single (by simp [unitRates, h])\nprivate theorem pins_valid : ∀ i, (trianglePins i).1 ≠ (trianglePins i).2 ∧\n    0 < unitRates (trianglePins i).1 (trianglePins i).2 ∧\n    0 < unitRates (trianglePins i).2 (trianglePins i).1 := by\n  intro i\n  fin_cases i <;> norm_num [trianglePins, unitRates]\nprivate theorem pins_injective : Function.Injective (fun i => Sym2.mk (trianglePins i)) := by\n  decide +kernel\nprivate theorem deleted_irreducible : Irreducible (deletePins unitRates trianglePins) := by\n  intro x y\n  have to_center : ∀ a : Fin 4,\n      Relation.ReflTransGen (fun a b => 0 < deletePins unitRates trianglePins a b) a 3 := by\n    intro a\n    fin_cases a\n    · exact Relation.ReflTransGen.single (by norm_num [deletePins, trianglePins, unitRates, Fin.exists_fin_succ])\n    · exact Relation.ReflTransGen.single (by norm_num [deletePins, trianglePins, unitRates, Fin.exists_fin_succ])\n    · exact Relation.ReflTransGen.single (by norm_num [deletePins, trianglePins, unitRates, Fin.exists_fin_succ])\n    · exact Relation.ReflTransGen.refl\n  have from_center : ∀ b : Fin 4,\n      Relation.ReflTransGen (fun a b => 0 < deletePins unitRates trianglePins a b) 3 b := by\n    intro b\n    fin_cases b\n    · exact Relation.ReflTransGen.single (by norm_num [deletePins, trianglePins, unitRates, Fin.exists_fin_succ])\n    · exact Relation.ReflTransGen.single (by norm_num [deletePins, trianglePins, unitRates, Fin.exists_fin_succ])\n    · exact Relation.ReflTransGen.single (by norm_num [deletePins, trianglePins, unitRates, Fin.exists_fin_succ])\n    · exact Relation.ReflTransGen.refl\n  exact (to_center x).trans (from_center y)\nprivate theorem tau_dependent : ¬ LinearIndependent ℝ (tau unitRates trianglePins) := by\n  intro hlin\n  have hz : ∑ i : Fin 4, (![1,1,1,-3] : Fin 4 → ℝ) i • tau unitRates trianglePins i = 0 := by\n    funext s\n    have hs := congrFun tau_relation s\n    simp only [Pi.add_apply, Pi.smul_apply, smul_eq_mul] at hs\n    simp only [Fin.sum_univ_succ, Fin.sum_univ_zero, Matrix.cons_val_zero, Matrix.cons_val_succ,\n      Matrix.cons_val_fin_one, Pi.add_apply, Pi.smul_apply, smul_eq_mul,\n      Pi.zero_apply, add_zero, one_mul]\n    change tau unitRates trianglePins 0 s +\n      (tau unitRates trianglePins 1 s +\n        (tau unitRates trianglePins 2 s + -3 * tau unitRates trianglePins 3 s)) = 0\n    linarith\n  have hh := Fintype.linearIndependent_iff.mp hlin (![1,1,1,-3] : Fin 4 → ℝ) hz 0\n  norm_num at hh\nprivate theorem span_finrank_le_three :\n    Module.finrank ℝ (Submodule.span ℝ (Set.range (tau unitRates trianglePins))) ≤ 3 := by\n  have hb : Module.finrank ℝ (Submodule.span ℝ\n      (Set.range (tau unitRates trianglePins))) ≤ 4 := by\n    simpa only [Set.finrank, Fintype.card_fin] using\n      (finrank_range_le_card (R := ℝ) (tau unitRates trianglePins))\n  have hn : Module.finrank ℝ (Submodule.span ℝ\n      (Set.range (tau unitRates trianglePins))) ≠ 4 := by\n    intro hd\n    apply tau_dependent\n    apply linearIndependent_iff_card_eq_finrank_span.mpr\n    simpa only [Fintype.card_fin, Set.finrank] using hd.symm\n  omega\n/-- The spanning-tree dimension conjecture fails for a unit-weight K4 with the triangle pinned. -/\ntheorem result : ¬ D5.S3.StatisticalMechanics.PolettiniPinnedTreeSpanRefutation.claim := by\n  intro h\n  have hdim := h 4 3 unitRates trianglePins rates_nonneg rates_irreducible\n    pins_valid pins_injective deleted_irreducible\n  have hb := span_finrank_le_three\n  omega\nend D5.S3.StatisticalMechanics.PolettiniPinnedTreeSpanRefutation\n",
+ "state": {
+  "statement_id": "sha256:508455400de96a7276af185ae9d444e0d32adfe3584684535684d5a48ab6b89f",
+  "declarations": [
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),10:deletePins)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),11:Irreducible)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),12:IsRootedTree)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),3:tau)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),5:claim)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),6:result)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),8:Contains)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),9:HasStatus)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),10:pins_valid)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),11:parentTrees)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),12:rates_nonneg)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),12:tau_eq_count)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),12:tau_relation)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),12:trianglePins)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),13:catalog_cases)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),13:reaches_third)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),13:tau_dependent)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),14:count_relation)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),14:pins_injective)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),15:fourth_to_third)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),15:statusDecidable)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),16:tree_catalog_iff)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),17:rates_irreducible)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),19:deleted_irreducible)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),21:span_finrank_le_three)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),8:tree_iff)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),9:treeCount)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),0),2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),9:unitRates)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(n0,2:D5),2:S3),20:StatisticalMechanics),33:PolettiniPinnedTreeSpanRefutation),9:HasStatus),7:match_1)",
+    "kind": "def"
+   }
+  ]
+ },
+ "proof": {
+  "module": "D5.S3.StatisticalMechanics.PolettiniPinnedTreeSpanRefutation",
+  "source": "kernel environment (Expr.getUsedConstants on value+type, aux constants expanded)",
+  "direction": "consumer -> prerequisite",
+  "edges": {
+   "direction": "consumer->prerequisite",
+   "deletePins": [],
+   "parentTrees (private)": [],
+   "tree_iff (private)": [
+    "IsRootedTree",
+    "reaches_third (private)",
+    "unitRates (private)"
+   ],
+   "deleted_irreducible (private)": [
+    "Irreducible",
+    "deletePins",
+    "trianglePins (private)",
+    "unitRates (private)"
+   ],
+   "trianglePins (private)": [],
+   "rates_irreducible (private)": [
+    "Irreducible",
+    "unitRates (private)"
+   ],
+   "tau_eq_count (private)": [
+    "HasStatus",
+    "IsRootedTree",
+    "parentTrees (private)",
+    "statusDecidable (private)",
+    "tau",
+    "treeCount (private)",
+    "tree_catalog_iff (private)",
+    "tree_iff (private)",
+    "trianglePins (private)",
+    "unitRates (private)"
+   ],
+   "tau_dependent (private)": [
+    "tau",
+    "tau_relation (private)",
+    "trianglePins (private)",
+    "unitRates (private)"
+   ],
+   "Irreducible": [],
+   "fourth_to_third (private)": [],
+   "count_relation (private)": [
+    "treeCount (private)"
+   ],
+   "IsRootedTree": [],
+   "pins_injective (private)": [
+    "trianglePins (private)"
+   ],
+   "claim": [
+    "Irreducible",
+    "deletePins",
+    "tau"
+   ],
+   "Contains": [],
+   "statusDecidable (private)": [
+    "Contains",
+    "HasStatus"
+   ],
+   "rates_nonneg (private)": [
+    "unitRates (private)"
+   ],
+   "pins_valid (private)": [
+    "trianglePins (private)",
+    "unitRates (private)"
+   ],
+   "span_finrank_le_three (private)": [
+    "tau",
+    "tau_dependent (private)",
+    "trianglePins (private)",
+    "unitRates (private)"
+   ],
+   "tau": [
+    "HasStatus",
+    "IsRootedTree"
+   ],
+   "tree_catalog_iff (private)": [
+    "catalog_cases (private)",
+    "parentTrees (private)"
+   ],
+   "tau_relation (private)": [
+    "count_relation (private)",
+    "tau",
+    "tau_eq_count (private)",
+    "treeCount (private)",
+    "trianglePins (private)",
+    "unitRates (private)"
+   ],
+   "unitRates (private)": [],
+   "HasStatus": [
+    "Contains"
+   ],
+   "reaches_third (private)": [
+    "fourth_to_third (private)"
+   ],
+   "treeCount (private)": [
+    "HasStatus",
+    "parentTrees (private)",
+    "statusDecidable (private)",
+    "trianglePins (private)"
+   ],
+   "result": [
+    "claim",
+    "deleted_irreducible (private)",
+    "pins_injective (private)",
+    "pins_valid (private)",
+    "rates_irreducible (private)",
+    "rates_nonneg (private)",
+    "span_finrank_le_three (private)",
+    "tau",
+    "trianglePins (private)",
+    "unitRates (private)"
+   ],
+   "catalog_cases (private)": [
+    "parentTrees (private)"
+   ]
+  },
+  "kinds": {
+   "deletePins": "def",
+   "parentTrees (private)": "def",
+   "tree_iff (private)": "theorem",
+   "deleted_irreducible (private)": "theorem",
+   "trianglePins (private)": "def",
+   "rates_irreducible (private)": "theorem",
+   "tau_eq_count (private)": "theorem",
+   "tau_dependent (private)": "theorem",
+   "Irreducible": "def",
+   "fourth_to_third (private)": "theorem",
+   "count_relation (private)": "theorem",
+   "IsRootedTree": "def",
+   "pins_injective (private)": "theorem",
+   "claim": "def",
+   "Contains": "def",
+   "statusDecidable (private)": "def",
+   "rates_nonneg (private)": "theorem",
+   "pins_valid (private)": "theorem",
+   "span_finrank_le_three (private)": "theorem",
+   "tau": "def",
+   "tree_catalog_iff (private)": "theorem",
+   "tau_relation (private)": "theorem",
+   "unitRates (private)": "def",
+   "HasStatus": "def",
+   "reaches_third (private)": "theorem",
+   "treeCount (private)": "def",
+   "result": "theorem",
+   "catalog_cases (private)": "theorem"
+  },
+  "numeric_certificate": {
+   "deletePins": false,
+   "parentTrees (private)": false,
+   "tree_iff (private)": false,
+   "deleted_irreducible (private)": false,
+   "trianglePins (private)": false,
+   "rates_irreducible (private)": false,
+   "tau_eq_count (private)": false,
+   "tau_dependent (private)": true,
+   "Irreducible": false,
+   "fourth_to_third (private)": false,
+   "count_relation (private)": false,
+   "IsRootedTree": false,
+   "pins_injective (private)": false,
+   "claim": false,
+   "Contains": false,
+   "statusDecidable (private)": false,
+   "rates_nonneg (private)": false,
+   "pins_valid (private)": false,
+   "span_finrank_le_three (private)": true,
+   "tau": false,
+   "tree_catalog_iff (private)": false,
+   "tau_relation (private)": false,
+   "unitRates (private)": false,
+   "HasStatus": false,
+   "reaches_third (private)": false,
+   "treeCount (private)": false,
+   "result": false,
+   "catalog_cases (private)": false
+  },
+  "axioms": {
+   "deletePins": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "parentTrees (private)": [
+    "propext"
+   ],
+   "tree_iff (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "deleted_irreducible (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "trianglePins (private)": [
+    "propext"
+   ],
+   "rates_irreducible (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "tau_eq_count (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "tau_dependent (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "Irreducible": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "fourth_to_third (private)": [
+    "Quot.sound",
+    "propext"
+   ],
+   "count_relation (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "IsRootedTree": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "pins_injective (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "claim": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "Contains": [],
+   "statusDecidable (private)": [],
+   "rates_nonneg (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "pins_valid (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "span_finrank_le_three (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "tau": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "tree_catalog_iff (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "tau_relation (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "unitRates (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "HasStatus": [],
+   "reaches_third (private)": [
+    "Quot.sound",
+    "propext"
+   ],
+   "treeCount (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "result": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "catalog_cases (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ]
+  },
+  "external_deps": {
+   "deletePins": [],
+   "parentTrees (private)": [],
+   "tree_iff (private)": [],
+   "deleted_irreducible (private)": [],
+   "trianglePins (private)": [],
+   "rates_irreducible (private)": [],
+   "tau_eq_count (private)": [],
+   "tau_dependent (private)": [],
+   "Irreducible": [],
+   "fourth_to_third (private)": [],
+   "count_relation (private)": [],
+   "IsRootedTree": [],
+   "pins_injective (private)": [],
+   "claim": [],
+   "Contains": [],
+   "statusDecidable (private)": [],
+   "rates_nonneg (private)": [],
+   "pins_valid (private)": [],
+   "span_finrank_le_three (private)": [],
+   "tau": [],
+   "tree_catalog_iff (private)": [],
+   "tau_relation (private)": [],
+   "unitRates (private)": [],
+   "HasStatus": [],
+   "reaches_third (private)": [],
+   "treeCount (private)": [],
+   "result": [],
+   "catalog_cases (private)": []
+  },
+  "public_declarations": [
+   {
+    "name": "deletePins",
+    "kind": "def"
+   },
+   {
+    "name": "Irreducible",
+    "kind": "def"
+   },
+   {
+    "name": "IsRootedTree",
+    "kind": "def"
+   },
+   {
+    "name": "claim",
+    "kind": "def"
+   },
+   {
+    "name": "Contains",
+    "kind": "def"
+   },
+   {
+    "name": "tau",
+    "kind": "def"
+   },
+   {
+    "name": "HasStatus",
+    "kind": "def"
+   },
+   {
+    "name": "result",
+    "kind": "theorem"
+   }
+  ]
+ },
+ "expected": "| 公开声明 | kind | 类型闭合 | 直接依赖含判定程序标记 | 模块内直接依赖(consumer → prerequisite) | 模块外依赖 | axioms |\n|---|---|---|---|---|---|---|\n| `deletePins` | def | 是 | 否 | 无 | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `Irreducible` | def | 是 | 否 | 无 | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `IsRootedTree` | def | 是 | 否 | 无 | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `tau` | def | 是 | 否 | `HasStatus`, `IsRootedTree` | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `claim` | def | 是 | 否 | `Irreducible`, `deletePins`, `tau` | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `result` | theorem | 是 | 否 | `claim`, `deleted_irreducible (private)`, `pins_injective (private)`, `pins_valid (private)`, `rates_irreducible (private)`, `rates_nonneg (private)`, `span_finrank_le_three (private)`, `tau`, `trianglePins (private)`, `unitRates (private)` | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `Contains` | def | 是 | 否 | 无 | 无 | [] |\n| `HasStatus` | def | 是 | 否 | `Contains` | 无 | [] |\n\n**本表不给判形**。机器三次尝试分类都产出了伪造结论(经本模块定理即 content;活路径无本模块定理即 bind-only;类型闭合且出现判定程序即数值证书——第三条在一条两行推导上误触发)。故此表只报事实:kind、类型是否闭合、**直接**依赖里是否出现判定程序标记(`decide` / `norm_num` 一族)、内核直接依赖、模块外依赖、axioms。**注意该列只看直接依赖**:一条自身用 `decide` 但把它藏在私有引理里的定理,这一列会显示「否」;而一条只是引用了它的定理反而可能显示「是」。它是原始事实,不是「谁在做计算」的答案。**`proof_shape` 与 `escape_witness` 由提出方在正文的判词段逐条给出并说明理由,评审席可推翻**(5⁗)。本表共 8 条公开声明(7 条 def、1 条 theorem)待判词段处理。\n\n依赖两列由内核环境导出(`Expr.getUsedConstants` 于证明项与类型,展开辅助常量),不是文本扫描;`axioms` 列由 `Lean.collectAxioms` 得出。\n\n---\n\n## 首冻保真证据(SKILL.md:241-251;缺项即阻断 deposit)\n\n| 项 | 证据 | 状态 |\n|---|---|---|\n| 假设可满足性 | `example : … := …`(须在钉版工具链下真 elaborate) | 待填 |\n| 论域可居 | `example : … := …` | 待填 |\n| 逐子句保真 | atom 子句 ↔ Lean binder/假设/结论 一一对照表 | 待填 |\n| 逐符号发射保真 | Blueprint `.md` 显示式 vs Lean 声明,逐符号 | 待填 |\n\n**散文断言不算证据**:必须是能编译的项;产不出即 `open`,不 deposit。\n\n### 七个 grader trap(逐条给结论或「不适用」)\n\n- **witness-vs-universal**:待填\n- **instance-vs-general**:待填\n- **conditional-vs-unconditional**:待填\n- **pointwise-vs-operator**:待填\n- **proof-internal-vs-addressable-statement**:待填\n- **multi-clause residue names**:待填\n- **mechanism-vs-outcome**:待填\n\n### 逐条 escape_witness\n\n| 公开定理 | proof_shape | escape_witness(content 才有;bind-only 写 `—` 并记一条有向边) |\n|---|---|---|\n| `result` |  |  |\n\n**判形按 5⁗ 判:把私有引理内联后问反事实**。私有引理自身若只是 `rfl` / `simp [该定义]` / `norm_num`,它零贡献,消费者是 bind-only;若它经具名非平凡引理搬运或作归纳,才是 content。上表的依赖列是证据,**不是判据**——它说依赖了谁,不说那个依赖干了多少活。\n"
+}

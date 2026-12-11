@@ -137,6 +137,22 @@
       }
     },
     {
+      "path": ".chrono-harness/compiler-cache/mise.toml",
+      "owner": "compiler-cache-fixtures",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": ".chrono-harness/config.json",
       "owner": "host",
       "surface": "judge-policy",
@@ -595,6 +611,22 @@
       }
     },
     {
+      "path": ".github/workflows/compiler-cache.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": ".github/workflows/dependabot-auto-merge.yml",
       "owner": "host",
       "surface": "product",
@@ -617,6 +649,17 @@
     },
     {
       "path": ".github/workflows/dependency-cache.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".github/workflows/deposit-table.yml",
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
@@ -724,6 +767,17 @@
       }
     },
     {
+      "path": ".github/workflows/report-prepare.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "AGENTS.md",
       "owner": "host",
       "surface": "instruction-policy",
@@ -762,1548 +816,6 @@
       "surface": "documentation",
       "cost": "unmeasured",
       "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "spec/catalog.json",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tests/dependency_cache_keys.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/dependency-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:dependency-cache-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/dependency-cache/src/main.rs",
-            "operation": "verify.dependency-cache-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tests/deposit.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/deposit.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:deposit-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/deposit/src/main.rs",
-            "operation": "verify.deposit-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tests/compiled_judge.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge/src/main.rs",
-            "operation": "verify.compiled-judge-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tests/fork_scope.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/fork-scope.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:fork-scope-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/fork-scope/src/main.rs",
-            "operation": "verify.fork-scope-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tests/frozen_refresh.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/frozen-refresh.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:frozen-refresh-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/frozen-refresh/src/main.rs",
-            "operation": "verify.frozen-refresh-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tests/lean_toolchain.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/lean-toolchain.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:lean-toolchain-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/lean-toolchain/src/main.rs",
-            "operation": "verify.lean-toolchain-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tests/omega_release.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:omega-release-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/omega-release/src/main.rs",
-            "operation": "verify.omega-release-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/.gitignore",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/Cargo.lock",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/Cargo.toml",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/README.md",
-      "owner": "host",
-      "surface": "documentation",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/mise.toml",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/command.rs",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/filemap.rs",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/main.rs",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/plan.rs",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/policy.rs",
-      "owner": "benchmark-producer-inputs-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/Cargo.lock",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/Cargo.toml",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/README.md",
-      "owner": "compiled-judge-runtime",
-      "surface": "documentation",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/package.py",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/runtime-files.txt",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/package.py"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/runtime.rs"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/src/main.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/src/policy.rs",
-      "owner": "compiled-judge-runtime-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/src/runtime.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/tests/activation.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge/Cargo.lock",
-      "owner": "compiled-judge",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/compiled-judge/Cargo.toml",
-      "owner": "compiled-judge",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/compiled-judge/README.md",
-      "owner": "compiled-judge",
-      "surface": "documentation",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/compiled-judge/src/main.rs",
-      "owner": "compiled-judge",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge/src/main.rs",
-            "operation": "verify.compiled-judge-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge/src/policy.rs",
-      "owner": "compiled-judge-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge/src/main.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge/src/main.rs",
-            "operation": "verify.compiled-judge-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/dependency-cache/.gitignore",
-      "owner": "dependency-cache",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/dependency-cache/Cargo.lock",
-      "owner": "dependency-cache",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/dependency-cache.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/dependency-cache/Cargo.toml",
-      "owner": "dependency-cache",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/dependency-cache.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/dependency-cache/README.md",
-      "owner": "host",
-      "surface": "documentation",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/dependency-cache/mise.toml",
-      "owner": "dependency-cache",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/dependency-cache.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/dependency-cache/src/main.rs",
-      "owner": "dependency-cache",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/dependency-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:dependency-cache-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/dependency-cache/src/main.rs",
-            "operation": "verify.dependency-cache-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/dependency-cache/src/policy.rs",
-      "owner": "dependency-cache-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/dependency-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:dependency-cache-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/dependency-cache/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/dependency-cache/src/main.rs",
-            "operation": "verify.dependency-cache-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/dependency-cache/src/restore.rs",
-      "owner": "dependency-cache",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/dependency-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:dependency-cache-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/dependency-cache/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/dependency-cache/src/main.rs",
-            "operation": "verify.dependency-cache-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/deposit/Cargo.lock",
-      "owner": "deposit",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/deposit.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/deposit/Cargo.toml",
-      "owner": "deposit",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/deposit.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/deposit/src/main.rs",
-      "owner": "deposit",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/deposit.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:deposit-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/deposit/src/main.rs",
-            "operation": "verify.deposit-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/deposit/src/policy.rs",
-      "owner": "deposit-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/deposit.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:deposit-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/deposit/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/deposit/src/main.rs",
-            "operation": "verify.deposit-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/fork-scope/Cargo.lock",
-      "owner": "fork-scope",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/fork-scope.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/fork-scope/Cargo.toml",
-      "owner": "fork-scope",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/fork-scope.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/fork-scope/README.md",
-      "owner": "host",
-      "surface": "documentation",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/fork-scope/src/contribution.rs",
-      "owner": "fork-scope",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/fork-scope/src/main.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:fork-scope-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/fork-scope/src/main.rs",
-            "operation": "verify.fork-scope-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/fork-scope/src/main.rs",
-      "owner": "fork-scope",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/fork-scope.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:fork-scope-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/fork-scope/src/main.rs",
-            "operation": "verify.fork-scope-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/fork-scope/src/policy.rs",
-      "owner": "fork-scope-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/fork-scope.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:fork-scope-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/fork-scope/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/fork-scope/src/main.rs",
-            "operation": "verify.fork-scope-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/frozen-refresh/Cargo.lock",
-      "owner": "frozen-refresh",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/frozen-refresh.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/frozen-refresh/Cargo.toml",
-      "owner": "frozen-refresh",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/frozen-refresh.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/frozen-refresh/src/main.rs",
-      "owner": "frozen-refresh",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/frozen-refresh.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:frozen-refresh-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/frozen-refresh/src/main.rs",
-            "operation": "verify.frozen-refresh-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/frozen-refresh/src/policy.rs",
-      "owner": "frozen-refresh-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/frozen-refresh.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:frozen-refresh-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/frozen-refresh/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/frozen-refresh/src/main.rs",
-            "operation": "verify.frozen-refresh-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/lean-toolchain/Cargo.lock",
-      "owner": "lean-toolchain",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/lean-toolchain.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/lean-toolchain/Cargo.toml",
-      "owner": "lean-toolchain",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/lean-toolchain.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/lean-toolchain/mise.toml",
-      "owner": "lean-toolchain",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/lean-toolchain.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/lean-toolchain/src/main.rs",
-      "owner": "lean-toolchain",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/lean-toolchain.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:lean-toolchain-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/lean-toolchain/src/main.rs",
-            "operation": "verify.lean-toolchain-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/lean-toolchain/src/policy.rs",
-      "owner": "lean-toolchain-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/lean-toolchain.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:lean-toolchain-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/lean-toolchain/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/lean-toolchain/src/main.rs",
-            "operation": "verify.lean-toolchain-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/omega-release/Cargo.lock",
-      "owner": "omega-release",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/omega-release/Cargo.toml",
-      "owner": "omega-release",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/omega-release/README.md",
-      "owner": "host",
-      "surface": "documentation",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/omega-release/src/bytes.rs",
-      "owner": "omega-release-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:omega-release-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/omega-release/src/policy.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/omega-release/src/main.rs",
-            "operation": "verify.omega-release-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/omega-release/src/main.rs",
-      "owner": "omega-release",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:omega-release-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/omega-release/src/main.rs",
-            "operation": "verify.omega-release-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/omega-release/src/policy.rs",
-      "owner": "omega-release-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/check.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:omega-release-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/omega-release/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/omega-release/src/main.rs",
-            "operation": "verify.omega-release-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": ".github/workflows/report-prepare.yml",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tests/report_prepare.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-prepare.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:report-prepare-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/report-prepare/src/main.rs",
-            "operation": "verify.report-prepare-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/report-prepare/Cargo.lock",
-      "owner": "report-prepare",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-prepare.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/report-prepare/Cargo.toml",
-      "owner": "report-prepare",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-prepare.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/report-prepare/README.md",
-      "owner": "host",
-      "surface": "documentation",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/report-prepare/src/main.rs",
-      "owner": "report-prepare",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-prepare.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:report-prepare-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/report-prepare/src/main.rs",
-            "operation": "verify.report-prepare-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/report-prepare/src/policy.rs",
-      "owner": "report-prepare-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-prepare.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:report-prepare-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/report-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/report-prepare/src/main.rs",
-            "operation": "verify.report-prepare-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": ".chrono-harness/compiler-cache/mise.toml",
-      "owner": "compiler-cache-fixtures",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": ".github/workflows/compiler-cache.yml",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        }
-      ],
       "verification": {
         "role": "data",
         "roots": []
@@ -4291,6 +2803,1674 @@
           }
         ]
       }
+    },
+    {
+      "path": "spec/catalog.json",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tests/compiled_judge.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge/src/main.rs",
+            "operation": "verify.compiled-judge-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/dependency_cache_keys.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/dependency-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:dependency-cache-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/dependency-cache/src/main.rs",
+            "operation": "verify.dependency-cache-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/deposit.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit/src/main.rs",
+            "operation": "verify.deposit-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/fork_scope.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/fork-scope.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:fork-scope-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/fork-scope/src/main.rs",
+            "operation": "verify.fork-scope-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/frozen_refresh.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/lean_toolchain.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/lean-toolchain.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:lean-toolchain-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/lean-toolchain/src/main.rs",
+            "operation": "verify.lean-toolchain-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/omega_release.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/check.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-release-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/omega-release/src/main.rs",
+            "operation": "verify.omega-release-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/report_prepare.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-prepare.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-prepare-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-prepare/src/main.rs",
+            "operation": "verify.report-prepare-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/.gitignore",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/Cargo.lock",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/Cargo.toml",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/mise.toml",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/src/command.rs",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:benchmark-producer-inputs-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/benchmark-producer-inputs/src/main.rs",
+            "operation": "verify.benchmark-producer-inputs-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/src/filemap.rs",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:benchmark-producer-inputs-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/benchmark-producer-inputs/src/main.rs",
+            "operation": "verify.benchmark-producer-inputs-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/src/main.rs",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:benchmark-producer-inputs-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/benchmark-producer-inputs/src/main.rs",
+            "operation": "verify.benchmark-producer-inputs-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/src/plan.rs",
+      "owner": "benchmark-producer-inputs",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:benchmark-producer-inputs-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/benchmark-producer-inputs/src/main.rs",
+            "operation": "verify.benchmark-producer-inputs-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/benchmark-producer-inputs/src/policy.rs",
+      "owner": "benchmark-producer-inputs-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:benchmark-producer-inputs-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/benchmark-producer-inputs/src/main.rs",
+            "operation": "verify.benchmark-producer-inputs-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/Cargo.lock",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/Cargo.toml",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/README.md",
+      "owner": "compiled-judge-runtime",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/package.py",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/main.rs",
+            "operation": "verify.compiled-judge-runtime-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/runtime-files.txt",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/package.py"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/runtime.rs"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/src/main.rs",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/main.rs",
+            "operation": "verify.compiled-judge-runtime-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/src/policy.rs",
+      "owner": "compiled-judge-runtime-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/main.rs",
+            "operation": "verify.compiled-judge-runtime-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/src/runtime.rs",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/main.rs",
+            "operation": "verify.compiled-judge-runtime-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/tests/activation.rs",
+      "owner": "compiled-judge-runtime",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/main.rs",
+            "operation": "verify.compiled-judge-runtime-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge/Cargo.lock",
+      "owner": "compiled-judge",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/compiled-judge/Cargo.toml",
+      "owner": "compiled-judge",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/compiled-judge/README.md",
+      "owner": "compiled-judge",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/compiled-judge/src/main.rs",
+      "owner": "compiled-judge",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge/src/main.rs",
+            "operation": "verify.compiled-judge-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge/src/policy.rs",
+      "owner": "compiled-judge-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge/src/main.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge/src/main.rs",
+            "operation": "verify.compiled-judge-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/dependency-cache/.gitignore",
+      "owner": "dependency-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/dependency-cache/Cargo.lock",
+      "owner": "dependency-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/dependency-cache.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/dependency-cache/Cargo.toml",
+      "owner": "dependency-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/dependency-cache.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/dependency-cache/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/dependency-cache/mise.toml",
+      "owner": "dependency-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/dependency-cache.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/dependency-cache/src/main.rs",
+      "owner": "dependency-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/dependency-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:dependency-cache-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/dependency-cache/src/main.rs",
+            "operation": "verify.dependency-cache-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/dependency-cache/src/policy.rs",
+      "owner": "dependency-cache-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/dependency-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:dependency-cache-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/dependency-cache/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/dependency-cache/src/main.rs",
+            "operation": "verify.dependency-cache-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/dependency-cache/src/restore.rs",
+      "owner": "dependency-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/dependency-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:dependency-cache-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/dependency-cache/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/dependency-cache/src/main.rs",
+            "operation": "verify.dependency-cache-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/deposit-table/Cargo.lock",
+      "owner": "deposit-table",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit-table.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-table-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/deposit-table/Cargo.toml",
+      "owner": "deposit-table",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit-table.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-table-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/deposit-table/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/deposit-table/fixtures/knutson.json",
+      "owner": "deposit-table-policy",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit-table/src/main.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-table-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/deposit-table/fixtures/polettini.json",
+      "owner": "deposit-table-policy",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit-table/src/main.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-table-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/deposit-table/src/main.rs",
+      "owner": "deposit-table",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit-table.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-table-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit-table/src/main.rs",
+            "operation": "verify.deposit-table-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/deposit-table/src/policy.rs",
+      "owner": "deposit-table-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit-table.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-table-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit-table/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit-table/src/main.rs",
+            "operation": "verify.deposit-table-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/deposit-table/src/table.md",
+      "owner": "deposit-table",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit-table.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-table-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit-table/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/deposit/Cargo.lock",
+      "owner": "deposit",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/deposit/Cargo.toml",
+      "owner": "deposit",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/deposit/src/main.rs",
+      "owner": "deposit",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit/src/main.rs",
+            "operation": "verify.deposit-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/deposit/src/policy.rs",
+      "owner": "deposit-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit/src/main.rs",
+            "operation": "verify.deposit-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/fork-scope/Cargo.lock",
+      "owner": "fork-scope",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/fork-scope.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/fork-scope/Cargo.toml",
+      "owner": "fork-scope",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/fork-scope.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/fork-scope/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/fork-scope/src/contribution.rs",
+      "owner": "fork-scope",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/fork-scope/src/main.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:fork-scope-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/fork-scope/src/main.rs",
+            "operation": "verify.fork-scope-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/fork-scope/src/main.rs",
+      "owner": "fork-scope",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/fork-scope.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:fork-scope-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/fork-scope/src/main.rs",
+            "operation": "verify.fork-scope-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/fork-scope/src/policy.rs",
+      "owner": "fork-scope-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/fork-scope.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:fork-scope-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/fork-scope/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/fork-scope/src/main.rs",
+            "operation": "verify.fork-scope-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/Cargo.lock",
+      "owner": "frozen-refresh",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/Cargo.toml",
+      "owner": "frozen-refresh",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/src/main.rs",
+      "owner": "frozen-refresh",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/src/policy.rs",
+      "owner": "frozen-refresh-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-toolchain/Cargo.lock",
+      "owner": "lean-toolchain",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/lean-toolchain.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/lean-toolchain/Cargo.toml",
+      "owner": "lean-toolchain",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/lean-toolchain.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/lean-toolchain/mise.toml",
+      "owner": "lean-toolchain",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/lean-toolchain.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/lean-toolchain/src/main.rs",
+      "owner": "lean-toolchain",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/lean-toolchain.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:lean-toolchain-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/lean-toolchain/src/main.rs",
+            "operation": "verify.lean-toolchain-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/lean-toolchain/src/policy.rs",
+      "owner": "lean-toolchain-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/lean-toolchain.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:lean-toolchain-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/lean-toolchain/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/lean-toolchain/src/main.rs",
+            "operation": "verify.lean-toolchain-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/omega-release/Cargo.lock",
+      "owner": "omega-release",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/check.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/omega-release/Cargo.toml",
+      "owner": "omega-release",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/check.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/omega-release/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/omega-release/src/bytes.rs",
+      "owner": "omega-release-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/check.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-release-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/omega-release/src/policy.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/omega-release/src/main.rs",
+            "operation": "verify.omega-release-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/omega-release/src/main.rs",
+      "owner": "omega-release",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/check.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-release-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/omega-release/src/main.rs",
+            "operation": "verify.omega-release-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/omega-release/src/policy.rs",
+      "owner": "omega-release-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/check.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:omega-release-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/omega-release/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/omega-release/src/main.rs",
+            "operation": "verify.omega-release-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/report-prepare/Cargo.lock",
+      "owner": "report-prepare",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-prepare.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/report-prepare/Cargo.toml",
+      "owner": "report-prepare",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-prepare.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/report-prepare/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/report-prepare/src/main.rs",
+      "owner": "report-prepare",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-prepare.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-prepare-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-prepare/src/main.rs",
+            "operation": "verify.report-prepare-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/report-prepare/src/policy.rs",
+      "owner": "report-prepare-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-prepare.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-prepare-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-prepare/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-prepare/src/main.rs",
+            "operation": "verify.report-prepare-policy"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [
@@ -4400,6 +4580,14 @@
       ],
       "timeout_seconds": 600,
       "output_limit_bytes": 8388608
+    },
+    "test:deposit-table-policy": {
+      "operations": [
+        "verify.deposit-table-policy",
+        "test.deposit-table-render"
+      ],
+      "timeout_seconds": 300,
+      "output_limit_bytes": 2097152
     }
   },
   "cost_models": {
@@ -4458,6 +4646,10 @@
     },
     {
       "test": "compiler-cache-tests",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "deposit-table-policy",
       "cost": "unmeasured"
     }
   ]

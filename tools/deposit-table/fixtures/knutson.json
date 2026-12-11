@@ -1,0 +1,1416 @@
+{
+ "module": "D5.S3.HomologicalAlgebra.KnutsonFiniteSubindexRefutation",
+ "source": "/- GID: D5/S3/HomologicalAlgebra/KnutsonFiniteSubindexRefutation\n   generality: I\n   mirror-B: D5/B/S3/HomologicalAlgebra/KnutsonFiniteSubindexRefutation\n   mirror-E: none(waiver:external-open-problem-resolution)\n   anchors: []\n   utility: kind=certified-instance; basis=refutes=gid:D5/S3/HomologicalAlgebra/KnutsonFiniteSubindexRefutation.claim; result=D5/S3/HomologicalAlgebra/KnutsonFiniteSubindexRefutation.result; claim=D5/S3/HomologicalAlgebra/KnutsonFiniteSubindexRefutation.claim\n   digest: No finite set computes all Knutson indices in one rank-five ring. -/\n\n/-\nresult: proof_shape: bind-only; escape_witness: none;\nadmission_basis: open-problem-resolution (#19214; Refuted).\nDirect frozen dependencies: none.\nAll proof helpers are bind-only and are used in the derivation of result.\nThe public result is the designated refutation result (`basis=refutes`) and is exempt from\nfour-slot escape registration (CLAUDE.md §3.9).\nThe source definitions use the expressions fixed in #19214.\n-/\nimport Mathlib.RingTheory.FiniteType\n\nset_option autoImplicit false\nnamespace D5.S3.HomologicalAlgebra.KnutsonFiniteSubindexRefutation\n\n/-- `r` is regular for the dimension homomorphism `α`: `α(r) ≠ 0` and `x · r = α(x) r` for all `x`. -/\ndef IsRegularElement {R : Type*} [CommRing R] (α : R →+* ℤ) (r : R) : Prop :=\n  α r ≠ 0 ∧ ∀ x : R, x * r = α x • r\n\n/-- The Knutson Index `𝒦_r(x)`: the non-negative integer `m` with `Rx ∩ ℤr = mℤr`, that is, the least positive `m`\nwith `m r ∈ Rx`, and `0` when there is none. -/\nnoncomputable def knutsonIndex {R : Type*} [CommRing R] (r x : R) : ℕ :=\n  sInf {m : ℕ | 0 < m ∧ ∃ y : R, y * x = (m : ℤ) • r}\n\n/-- `S(x) = {s ∈ S : s · x ∈ ℤr}`. -/\nnoncomputable def eligible {R : Type*} [CommRing R] (r : R) (S : Finset R) (x : R) : Finset R := by\n  classical\n  exact S.filter fun s => ∃ m : ℤ, s * x = m • r\n\n/-- The index `m` with `s · x = m r`, for an eligible `s`. -/\nnoncomputable def eligibleIndex {R : Type*} [CommRing R] (r s x : R) : ℤ := by\n  classical\n  exact if h : ∃ m : ℤ, s * x = m • r then h.choose else 0\n\n/-- The Knutson `S`-subindex `𝒦_r^S(x) = gcd Ind(x)`, with `Ind(x) = {m : s · x = m r, s ∈ S(x)}`, and `∞` when\n`S(x) = ∅`. -/\nnoncomputable def knutsonSubindex {R : Type*} [CommRing R] (r : R) (S : Finset R) (x : R) : ℕ∞ :=\n  if (eligible r S x).Nonempty then\n    ((eligible r S x).gcd fun s => (eligibleIndex r s x).natAbs : ℕ)\n  else ⊤\n\n/-- Question 2.5, for every finitely generated commutative ring `R` with a dimension homomorphism `α` and a regular\nelement `r`: \"Does there exist a finite subset S ⊂ R such that for all x ∈ R we have 𝒦_r(x) = 𝒦_r^S(x)?\" -/\ndef claim : Prop :=\n  ∀ (R : Type) [CommRing R] [Algebra.FiniteType ℤ R] (α : R →+* ℤ) (r : R), IsRegularElement α r →\n    ∃ S : Finset R, ∀ x : R, (knutsonIndex r x : ℕ∞) = knutsonSubindex r S x\n\n@[ext] private structure R where\n  d : ℤ\n  a : ℤ\n  b : ℤ\n  f : ℤ\n  t : ℤ\n\nprivate def c (x : R) : ℤ := x.d + 2*x.a + 2*x.b + 4*x.t\n\nprivate instance zeroR : Zero R := ⟨⟨0,0,0,0,0⟩⟩\nprivate instance oneR : One R := ⟨⟨1,0,0,0,0⟩⟩\nprivate instance addR : Add R := ⟨fun x y => ⟨x.d+y.d,x.a+y.a,x.b+y.b,x.f+y.f,x.t+y.t⟩⟩\nprivate instance negR : Neg R := ⟨fun x => ⟨-x.d,-x.a,-x.b,-x.f,-x.t⟩⟩\nprivate instance mulR : Mul R := ⟨fun x y =>\n  ⟨x.d*y.d,\n   x.d*y.a+x.a*y.d,\n   x.d*y.b+x.b*y.d,\n   x.d*y.f+x.f*y.d+x.a*y.b+x.b*y.a,\n   x.a*y.a+x.b*y.b+x.a*y.b+x.b*y.a+x.d*y.t+x.t*y.d+\n     2*x.a*y.t+2*x.t*y.a+2*x.b*y.t+2*x.t*y.b+4*x.t*y.t⟩⟩\n\n@[simp] private theorem d_zero : (0:R).d=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem a_zero : (0:R).a=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem b_zero : (0:R).b=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem f_zero : (0:R).f=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem t_zero : (0:R).t=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem d_one : (1:R).d=1 := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem a_one : (1:R).a=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem b_one : (1:R).b=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem f_one : (1:R).f=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem t_one : (1:R).t=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem d_add (x y:R) : (x+y).d=x.d+y.d := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem a_add (x y:R) : (x+y).a=x.a+y.a := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem b_add (x y:R) : (x+y).b=x.b+y.b := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem f_add (x y:R) : (x+y).f=x.f+y.f := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem t_add (x y:R) : (x+y).t=x.t+y.t := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem d_neg (x:R) : (-x).d=-x.d := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem a_neg (x:R) : (-x).a=-x.a := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem b_neg (x:R) : (-x).b=-x.b := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem f_neg (x:R) : (-x).f=-x.f := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem t_neg (x:R) : (-x).t=-x.t := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem d_mul (x y:R) : (x*y).d=x.d*y.d := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem a_mul (x y:R) : (x*y).a=x.d*y.a+x.a*y.d := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem b_mul (x y:R) : (x*y).b=x.d*y.b+x.b*y.d := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem f_mul (x y:R) : (x*y).f=x.d*y.f+x.f*y.d+x.a*y.b+x.b*y.a := Eq.symm (Int.neg_inj.mp rfl)\n@[simp] private theorem t_mul (x y:R) : (x*y).t=x.a*y.a+x.b*y.b+x.a*y.b+x.b*y.a+x.d*y.t+x.t*y.d+\n     2*x.a*y.t+2*x.t*y.a+2*x.b*y.t+2*x.t*y.b+4*x.t*y.t := Eq.symm (Int.neg_inj.mp rfl)\n\nprivate instance addCommGroup : AddCommGroup R := by\n  refine\n    { sub := fun x y => x + -y\n      nsmul := @nsmulRec R ⟨0⟩ ⟨(· + ·)⟩\n      zsmul := @zsmulRec R ⟨0⟩ ⟨(· + ·)⟩ ⟨Neg.neg⟩\n        (@nsmulRec R ⟨0⟩ ⟨(· + ·)⟩)\n      add_assoc := ?_\n      zero_add := ?_\n      add_zero := ?_\n      neg_add_cancel := ?_\n      add_comm := ?_ } <;>\n    intros <;> ext <;> simp [add_comm, add_left_comm]\n\nprivate instance addGroupWithOne : AddGroupWithOne R :=\n  { addCommGroup with\n    natCast := fun n => ⟨n,0,0,0,0⟩\n    intCast := fun z => ⟨z,0,0,0,0⟩ }\n\n@[simp] private theorem d_intCast (z:ℤ) : (z:R).d=z := Int.neg_inj.mp rfl\n@[simp] private theorem a_intCast (z:ℤ) : (z:R).a=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem b_intCast (z:ℤ) : (z:R).b=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem f_intCast (z:ℤ) : (z:R).f=0 := Int.neg_eq_zero.mp rfl\n@[simp] private theorem t_intCast (z:ℤ) : (z:R).t=0 := Int.neg_eq_zero.mp rfl\n\nprivate instance commRing : CommRing R := by\n  refine\n    { addGroupWithOne with\n      npow := @npowRec R ⟨1,0,0,0,0⟩ ⟨(· * ·)⟩\n      mul_assoc := ?_\n      one_mul := ?_\n      mul_one := ?_\n      left_distrib := ?_\n      right_distrib := ?_\n      zero_mul := ?_\n      mul_zero := ?_\n      add_comm := ?_\n      mul_comm := ?_ } <;>\n    intros <;> ext <;> simp <;> ring\n\nprivate noncomputable def alpha : R →+* ℤ :=\n  { toFun := c\n    map_one' := by simp [c]\n    map_zero' := by simp [c]\n    map_add' := by intro x y; simp [c]; ring\n    map_mul' := by intro x y; simp [c]; ring }\n\nprivate def r : R := ⟨0,0,0,0,1⟩\n\nprivate def coordMap : (Fin 5 → ℤ) →ₗ[ℤ] R where\n  toFun v := ⟨v 0,v 1,v 2,v 3,v 4⟩\n  map_add' v w := by ext <;> simp\n  map_smul' z v := by ext <;> simp\n\nprivate theorem coordMap_surjective : Function.Surjective coordMap := by\n  intro x\n  refine ⟨fun i => ![x.d,x.a,x.b,x.f,x.t] i, ?_⟩\n  apply R.ext <;> rfl\n\nprivate instance moduleFinite : Module.Finite ℤ R := Module.Finite.of_surjective coordMap coordMap_surjective\n\n\nopen scoped BigOperators\n\nprivate lemma smul_r (m : ℤ) : m • r = ⟨0, 0, 0, 0, m⟩ := by\n  ext <;> simp [r]\n\nprivate def X (k : ℤ) : R := ⟨0, 1, 2*k, 0, -k⟩\nprivate def Y (k : ℤ) : R := ⟨0, 1, -2*k, 0, k⟩\n\nprivate lemma c_X (k : ℤ) : c (X k) = 2 := by simp [X, c]; ring\n\nprivate lemma XY (k : ℤ) : X k * Y k = r := by\n  ext <;> simp [X, Y, r]; ring\n\nprivate lemma regular_r : IsRegularElement alpha r := by\n  constructor\n  · simp [alpha, r, c]\n  · intro s\n    change s * r = c s • r\n    rw [smul_r]\n    ext <;> simp [r, c]\n\nprivate lemma eligible_equations {k m : ℤ} {s : R}\n    (h : s * X k = m • r) :\n    s.d = 0 ∧ s.b + 2*k*s.a = 0 ∧ c s = 2*m := by\n  have ha := congrArg R.a h\n  have hf := congrArg R.f h\n  have hc0 := congrArg c h\n  have hd' : s.d = 0 := by\n    simpa [X, r, smul_eq_mul] using ha\n  have hf' : s.b + 2*k*s.a = 0 := by\n    simpa [X, r, smul_eq_mul, add_comm, add_left_comm, add_assoc, mul_comm, mul_left_comm, mul_assoc] using hf\n  have hcmul : c (s * X k) = c s * c (X k) := by\n    simpa [alpha] using (map_mul alpha s (X k))\n  have hcr : c (m • r) = 4*m := by\n    rw [smul_r]\n    simp [c]\n  have hc' : c s * 2 = 4*m := by\n    calc\n      c s * 2 = c (s * X k) := by rw [hcmul, c_X]\n      _ = c (m • r) := hc0\n      _ = 4*m := hcr\n  have hc'': c s = 2*m := by nlinarith [hc']\n  exact ⟨hd', hf', hc''⟩\n\nprivate lemma even_of_eligible_of_zero {k m : ℤ} {s : R}\n    (hd : s.d = 0) (ha : s.a = 0) (hb : s.b = 0)\n    (h : s * X k = m • r) : Even m := by\n  have hc := (eligible_equations h).2.2\n  rw [c, hd, ha, hb] at hc\n  exact ⟨s.t, by omega⟩\n\nprivate lemma knutsonIndex_X (k : ℤ) : knutsonIndex r (X k) = 1 := by\n  let A : Set ℕ := {m | 0 < m ∧ ∃ y : R, y * X k = (m : ℤ) • r}\n  have hmem : 1 ∈ A := by\n    refine ⟨zero_lt_one, ?_⟩\n    refine ⟨Y k, ?_⟩\n    simpa [mul_comm] using XY k\n  have hne : A.Nonempty := ⟨1, hmem⟩\n  have hinf := Nat.sInf_mem hne\n  have hle := Nat.sInf_le hmem\n  have hpos : 0 < sInf A := hinf.1\n  change sInf A = 1\n  omega\n\nprivate lemma eligibleIndex_even {k : ℤ} {s : R}\n    (hk : ∀ m : ℤ, s * X k = m • r →\n      s.d = 0 ∧ s.a = 0 ∧ s.b = 0) :\n    Even (eligibleIndex r s (X k)) := by\n  classical\n  unfold eligibleIndex\n  split\n  · rename_i h\n    exact even_of_eligible_of_zero (hk _ h.choose_spec).1\n      (hk _ h.choose_spec).2.1 (hk _ h.choose_spec).2.2 h.choose_spec\n  · exact ⟨0, by simp⟩\n\nprivate lemma subindex_ne_one_of_even {S : Finset R} {x : R}\n    (heven : ∀ s ∈ eligible r S x,\n      Even (eligibleIndex r s x)) :\n    knutsonSubindex r S x ≠ 1 := by\n  classical\n  by_cases hne : (eligible r S x).Nonempty\n  · simp only [knutsonSubindex, hne, ↓reduceIte]\n    intro hone\n    let T := eligible r S x\n    let f : R → ℕ := fun s => (eligibleIndex r s x).natAbs\n    have hdvd : 2 ∣ T.gcd f := by\n      apply Finset.dvd_gcd\n      intro s hs\n      have hev : Even (eligibleIndex r s x) := heven s hs\n      have hnat : Even (eligibleIndex r s x).natAbs := hev.natAbs\n      exact hnat.two_dvd\n    have hcast : ((T.gcd f : ℕ) : ℕ∞) = ((1 : ℕ) : ℕ∞) := by\n      exact hone\n    have hg : T.gcd f = 1 := WithTop.coe_eq_coe.mp hcast\n    rw [hg] at hdvd\n    norm_num at hdvd\n  · simp [knutsonSubindex, hne]\n\n/-- The counterexample refutes Question 2.5. -/\ntheorem result : ¬ claim := by\n  classical\n  intro hclaim\n  obtain ⟨S, hS⟩ := hclaim R alpha r regular_r\n  let K : ℕ := 1 + S.sum (fun s => s.b.natAbs)\n  let k : ℤ := K\n  let x : R := X k\n  have heven : ∀ s ∈ eligible r S x,\n      Even (eligibleIndex r s x) := by\n    intro s hs\n    have hsS : s ∈ S := (Finset.mem_filter.mp hs).1\n    apply eligibleIndex_even\n    intro m hm\n    have heq := eligible_equations hm\n    have hdiv : (2 * (K : ℤ)) ∣ s.b := by\n      refine ⟨-s.a, ?_⟩\n      have hb : s.b = -(2 * (K : ℤ) * s.a) :=\n        eq_neg_of_add_eq_zero_left heq.2.1\n      rw [hb]\n      ring\n    have hsum : s.b.natAbs ≤ S.sum (fun t => t.b.natAbs) := by\n      exact Finset.single_le_sum (f := fun t : R => t.b.natAbs) (fun _ _ => Nat.zero_le _) hsS\n    have hltN : s.b.natAbs < 2 * K := by\n      dsimp [K]\n      omega\n    have hltZ : |s.b| < (2 * (K : ℤ)) := by\n      rw [Int.abs_eq_natAbs]\n      exact_mod_cast hltN\n    have hb0 : s.b = 0 := Int.eq_zero_of_abs_lt_dvd hdiv hltZ\n    have hka : (2 * (K : ℤ)) * s.a = 0 :=\n      (eq_zero_iff_eq_zero_of_add_eq_zero heq.2.1).mp hb0\n    have hKz : (2 * (K : ℤ)) ≠ 0 := by\n      have : (0 : ℤ) < 2 * (K : ℤ) := by exact_mod_cast (Nat.pos_of_neZero (2 * K))\n      exact ne_of_gt this\n    have ha0 : s.a = 0 := (mul_eq_zero.mp hka).resolve_left hKz\n    exact ⟨heq.1, ha0, hb0⟩\n  have hsub : knutsonSubindex r S x ≠ 1 :=\n    subindex_ne_one_of_even heven\n  have hidx : knutsonIndex r x = 1 := knutsonIndex_X k\n  have heq := hS x\n  apply hsub\n  rw [hidx] at heq\n  exact heq.symm\n\nend D5.S3.HomologicalAlgebra.KnutsonFiniteSubindexRefutation\n",
+ "state": {
+  "statement_id": "sha256:ba46d24fb3afdb08675689a4151d0caca037dbae51c7d9d1c5908b8fb64b6c27",
+  "declarations": [
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),12:knutsonIndex)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),13:eligibleIndex)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),15:knutsonSubindex)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),16:IsRegularElement)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:claim)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),6:result)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(n0,2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),8:eligible)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),12:addCommGroup)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),12:moduleFinite)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),14:knutsonIndex_X)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),15:addGroupWithOne)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),18:eligibleIndex_even)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),18:eligible_equations)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),19:coordMap_surjective)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R)",
+    "kind": "inductive"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:X)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:Y)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:c)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:r)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),23:subindex_ne_one_of_even)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),24:even_of_eligible_of_zero)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),2:XY)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),3:c_X)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),4:addR)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),4:mulR)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),4:negR)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),4:oneR)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:a_add)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:a_mul)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:a_neg)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:a_one)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:alpha)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:b_add)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:b_mul)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:b_neg)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:b_one)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:d_add)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:d_mul)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:d_neg)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:d_one)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:f_add)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:f_mul)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:f_neg)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:f_one)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:t_add)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:t_mul)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:t_neg)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:t_one)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),5:zeroR)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),6:a_zero)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),6:b_zero)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),6:d_zero)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),6:f_zero)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),6:smul_r)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),6:t_zero)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),8:commRing)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),8:coordMap)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),9:a_intCast)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),9:b_intCast)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),9:d_intCast)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),9:f_intCast)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),9:regular_r)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),9:t_intCast)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),11:noConfusion)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),12:_sizeOf_inst)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),15:noConfusionType)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),1:a)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),1:b)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),1:d)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),1:f)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),1:t)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),2:mk)",
+    "kind": "constructor"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),3:ext)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),3:rec)",
+    "kind": "recursor"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),5:recOn)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),7:casesOn)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),7:ctorIdx)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),7:ext_iff)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),9:_sizeOf_1)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),2:mk),10:_flat_ctor)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),2:mk),11:noConfusion)",
+    "kind": "def"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),2:mk),11:sizeOf_spec)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),2:mk),3:inj)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),2:mk),5:injEq)",
+    "kind": "theorem"
+   },
+   {
+    "declaration_name_key": "ns(ns(ns(ns(ns(ns(ns(nn(ns(ns(ns(ns(ns(n0,8:_private),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),0),2:D5),2:S3),18:HomologicalAlgebra),31:KnutsonFiniteSubindexRefutation),1:R),3:ext),7:match_1)",
+    "kind": "def"
+   }
+  ]
+ },
+ "proof": {
+  "module": "D5.S3.HomologicalAlgebra.KnutsonFiniteSubindexRefutation",
+  "source": "kernel environment (Expr.getUsedConstants on value+type, aux constants expanded)",
+  "direction": "consumer -> prerequisite",
+  "edges": {
+   "direction": "consumer->prerequisite",
+   "t_intCast (private)": [
+    "R (private)",
+    "R.t (private)",
+    "addGroupWithOne (private)"
+   ],
+   "R.mk.sizeOf_spec (private)": [
+    "R (private)",
+    "R.mk (private)",
+    "R.rec (private)"
+   ],
+   "c_X (private)": [
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.t (private)",
+    "X (private)",
+    "c (private)"
+   ],
+   "eligibleIndex": [],
+   "R.b (private)": [
+    "R (private)"
+   ],
+   "even_of_eligible_of_zero (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.t (private)",
+    "X (private)",
+    "addGroupWithOne (private)",
+    "c (private)",
+    "eligible_equations (private)",
+    "mulR (private)",
+    "r (private)"
+   ],
+   "claim": [
+    "IsRegularElement",
+    "knutsonIndex",
+    "knutsonSubindex"
+   ],
+   "R.mk.injEq (private)": [
+    "R (private)",
+    "R.mk (private)",
+    "R.mk.inj (private)"
+   ],
+   "t_one (private)": [
+    "R (private)",
+    "R.t (private)",
+    "oneR (private)"
+   ],
+   "commRing (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.ext (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)",
+    "a_add (private)",
+    "a_mul (private)",
+    "a_one (private)",
+    "a_zero (private)",
+    "addGroupWithOne (private)",
+    "addR (private)",
+    "b_add (private)",
+    "b_mul (private)",
+    "b_one (private)",
+    "b_zero (private)",
+    "d_add (private)",
+    "d_mul (private)",
+    "d_one (private)",
+    "d_zero (private)",
+    "f_add (private)",
+    "f_mul (private)",
+    "f_one (private)",
+    "f_zero (private)",
+    "mulR (private)",
+    "t_add (private)",
+    "t_mul (private)",
+    "t_one (private)",
+    "t_zero (private)"
+   ],
+   "R.d (private)": [
+    "R (private)"
+   ],
+   "f_neg (private)": [
+    "R (private)",
+    "R.f (private)",
+    "negR (private)"
+   ],
+   "b_mul (private)": [
+    "R (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "mulR (private)"
+   ],
+   "moduleFinite (private)": [
+    "R (private)",
+    "addCommGroup (private)",
+    "commRing (private)",
+    "coordMap (private)",
+    "coordMap_surjective (private)"
+   ],
+   "d_intCast (private)": [
+    "R (private)",
+    "R.d (private)",
+    "addGroupWithOne (private)"
+   ],
+   "subindex_ne_one_of_even (private)": [
+    "R (private)",
+    "commRing (private)",
+    "eligible",
+    "eligibleIndex",
+    "knutsonSubindex",
+    "r (private)"
+   ],
+   "knutsonSubindex": [
+    "eligible",
+    "eligibleIndex"
+   ],
+   "d_neg (private)": [
+    "R (private)",
+    "R.d (private)",
+    "negR (private)"
+   ],
+   "eligible_equations (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "X (private)",
+    "a_intCast (private)",
+    "a_mul (private)",
+    "addGroupWithOne (private)",
+    "alpha (private)",
+    "b_intCast (private)",
+    "c (private)",
+    "c_X (private)",
+    "commRing (private)",
+    "d_intCast (private)",
+    "f_intCast (private)",
+    "f_mul (private)",
+    "mulR (private)",
+    "r (private)",
+    "smul_r (private)"
+   ],
+   "XY (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.ext (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)",
+    "X (private)",
+    "Y (private)",
+    "a_mul (private)",
+    "b_mul (private)",
+    "d_mul (private)",
+    "f_mul (private)",
+    "mulR (private)",
+    "r (private)",
+    "t_mul (private)"
+   ],
+   "R.rec (private)": [
+    "R (private)",
+    "R.mk (private)"
+   ],
+   "coordMap (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.ext (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)",
+    "a_add (private)",
+    "a_intCast (private)",
+    "a_mul (private)",
+    "addCommGroup (private)",
+    "b_add (private)",
+    "b_intCast (private)",
+    "b_mul (private)",
+    "commRing (private)",
+    "d_add (private)",
+    "d_intCast (private)",
+    "d_mul (private)",
+    "f_add (private)",
+    "f_intCast (private)",
+    "f_mul (private)",
+    "t_add (private)",
+    "t_intCast (private)",
+    "t_mul (private)"
+   ],
+   "f_mul (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.f (private)",
+    "mulR (private)"
+   ],
+   "R.t (private)": [
+    "R (private)"
+   ],
+   "knutsonIndex_X (private)": [
+    "R (private)",
+    "X (private)",
+    "XY (private)",
+    "Y (private)",
+    "addCommGroup (private)",
+    "addGroupWithOne (private)",
+    "commRing (private)",
+    "knutsonIndex",
+    "mulR (private)",
+    "r (private)"
+   ],
+   "a_one (private)": [
+    "R (private)",
+    "R.a (private)",
+    "oneR (private)"
+   ],
+   "b_one (private)": [
+    "R (private)",
+    "R.b (private)",
+    "oneR (private)"
+   ],
+   "R.noConfusion (private)": [
+    "R (private)",
+    "R.casesOn (private)",
+    "R.noConfusionType (private)"
+   ],
+   "f_one (private)": [
+    "R (private)",
+    "R.f (private)",
+    "oneR (private)"
+   ],
+   "R.casesOn (private)": [
+    "R (private)",
+    "R.mk (private)",
+    "R.rec (private)"
+   ],
+   "b_neg (private)": [
+    "R (private)",
+    "R.b (private)",
+    "negR (private)"
+   ],
+   "d_zero (private)": [
+    "R (private)",
+    "R.d (private)",
+    "zeroR (private)"
+   ],
+   "R.a (private)": [
+    "R (private)"
+   ],
+   "t_add (private)": [
+    "R (private)",
+    "R.t (private)",
+    "addR (private)"
+   ],
+   "f_add (private)": [
+    "R (private)",
+    "R.f (private)",
+    "addR (private)"
+   ],
+   "addR (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)"
+   ],
+   "X (private)": [
+    "R (private)",
+    "R.mk (private)"
+   ],
+   "addCommGroup (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.ext (private)",
+    "R.f (private)",
+    "R.t (private)",
+    "a_add (private)",
+    "a_neg (private)",
+    "a_zero (private)",
+    "addR (private)",
+    "b_add (private)",
+    "b_neg (private)",
+    "b_zero (private)",
+    "d_add (private)",
+    "d_neg (private)",
+    "d_zero (private)",
+    "f_add (private)",
+    "f_neg (private)",
+    "f_zero (private)",
+    "negR (private)",
+    "t_add (private)",
+    "t_neg (private)",
+    "t_zero (private)",
+    "zeroR (private)"
+   ],
+   "eligibleIndex_even (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "X (private)",
+    "addGroupWithOne (private)",
+    "commRing (private)",
+    "eligibleIndex",
+    "even_of_eligible_of_zero (private)",
+    "mulR (private)",
+    "r (private)"
+   ],
+   "R.ctorIdx (private)": [
+    "R (private)"
+   ],
+   "R.noConfusionType (private)": [
+    "R (private)",
+    "R.casesOn (private)"
+   ],
+   "t_neg (private)": [
+    "R (private)",
+    "R.t (private)",
+    "negR (private)"
+   ],
+   "IsRegularElement": [],
+   "a_zero (private)": [
+    "R (private)",
+    "R.a (private)",
+    "zeroR (private)"
+   ],
+   "mulR (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)"
+   ],
+   "b_add (private)": [
+    "R (private)",
+    "R.b (private)",
+    "addR (private)"
+   ],
+   "R.f (private)": [
+    "R (private)"
+   ],
+   "f_zero (private)": [
+    "R (private)",
+    "R.f (private)",
+    "zeroR (private)"
+   ],
+   "a_intCast (private)": [
+    "R (private)",
+    "R.a (private)",
+    "addGroupWithOne (private)"
+   ],
+   "R.mk (private)": [
+    "R (private)"
+   ],
+   "f_intCast (private)": [
+    "R (private)",
+    "R.f (private)",
+    "addGroupWithOne (private)"
+   ],
+   "regular_r (private)": [
+    "IsRegularElement",
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.ext (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)",
+    "a_mul (private)",
+    "addGroupWithOne (private)",
+    "alpha (private)",
+    "b_mul (private)",
+    "c (private)",
+    "commRing (private)",
+    "d_mul (private)",
+    "f_mul (private)",
+    "mulR (private)",
+    "r (private)",
+    "smul_r (private)",
+    "t_mul (private)"
+   ],
+   "r (private)": [
+    "R (private)",
+    "R.mk (private)"
+   ],
+   "coordMap_surjective (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.ext (private)",
+    "R.f (private)",
+    "R.t (private)",
+    "addCommGroup (private)",
+    "commRing (private)",
+    "coordMap (private)"
+   ],
+   "a_neg (private)": [
+    "R (private)",
+    "R.a (private)",
+    "negR (private)"
+   ],
+   "t_mul (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.t (private)",
+    "mulR (private)"
+   ],
+   "a_mul (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.d (private)",
+    "mulR (private)"
+   ],
+   "Y (private)": [
+    "R (private)",
+    "R.mk (private)"
+   ],
+   "b_zero (private)": [
+    "R (private)",
+    "R.b (private)",
+    "zeroR (private)"
+   ],
+   "eligible": [],
+   "zeroR (private)": [
+    "R (private)",
+    "R.mk (private)"
+   ],
+   "R.ext_iff (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.ext (private)",
+    "R.f (private)",
+    "R.t (private)"
+   ],
+   "b_intCast (private)": [
+    "R (private)",
+    "R.b (private)",
+    "addGroupWithOne (private)"
+   ],
+   "d_one (private)": [
+    "R (private)",
+    "R.d (private)",
+    "oneR (private)"
+   ],
+   "smul_r (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.ext (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)",
+    "a_intCast (private)",
+    "a_mul (private)",
+    "addGroupWithOne (private)",
+    "b_intCast (private)",
+    "b_mul (private)",
+    "commRing (private)",
+    "d_intCast (private)",
+    "d_mul (private)",
+    "f_intCast (private)",
+    "f_mul (private)",
+    "r (private)",
+    "t_intCast (private)",
+    "t_mul (private)"
+   ],
+   "result": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "X (private)",
+    "addGroupWithOne (private)",
+    "alpha (private)",
+    "c (private)",
+    "claim",
+    "commRing (private)",
+    "eligible",
+    "eligibleIndex",
+    "eligibleIndex_even (private)",
+    "eligible_equations (private)",
+    "knutsonIndex",
+    "knutsonIndex_X (private)",
+    "knutsonSubindex",
+    "moduleFinite (private)",
+    "mulR (private)",
+    "r (private)",
+    "regular_r (private)",
+    "subindex_ne_one_of_even (private)"
+   ],
+   "c (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.t (private)"
+   ],
+   "d_mul (private)": [
+    "R (private)",
+    "R.d (private)",
+    "mulR (private)"
+   ],
+   "R.ext (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.casesOn (private)",
+    "R.d (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)"
+   ],
+   "knutsonIndex": [],
+   "addGroupWithOne (private)": [
+    "R (private)",
+    "R.mk (private)",
+    "addCommGroup (private)",
+    "oneR (private)"
+   ],
+   "oneR (private)": [
+    "R (private)",
+    "R.mk (private)"
+   ],
+   "R.mk.noConfusion (private)": [
+    "R (private)",
+    "R.mk (private)",
+    "R.noConfusion (private)"
+   ],
+   "R.mk.inj (private)": [
+    "R (private)",
+    "R.mk (private)",
+    "R.mk.noConfusion (private)"
+   ],
+   "negR (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.f (private)",
+    "R.mk (private)",
+    "R.t (private)"
+   ],
+   "a_add (private)": [
+    "R (private)",
+    "R.a (private)",
+    "addR (private)"
+   ],
+   "d_add (private)": [
+    "R (private)",
+    "R.d (private)",
+    "addR (private)"
+   ],
+   "R.recOn (private)": [
+    "R (private)",
+    "R.mk (private)",
+    "R.rec (private)"
+   ],
+   "R (private)": [],
+   "t_zero (private)": [
+    "R (private)",
+    "R.t (private)",
+    "zeroR (private)"
+   ],
+   "alpha (private)": [
+    "R (private)",
+    "R.a (private)",
+    "R.b (private)",
+    "R.d (private)",
+    "R.t (private)",
+    "a_add (private)",
+    "a_mul (private)",
+    "a_one (private)",
+    "a_zero (private)",
+    "b_add (private)",
+    "b_mul (private)",
+    "b_one (private)",
+    "b_zero (private)",
+    "c (private)",
+    "commRing (private)",
+    "d_add (private)",
+    "d_mul (private)",
+    "d_one (private)",
+    "d_zero (private)",
+    "t_add (private)",
+    "t_mul (private)",
+    "t_one (private)",
+    "t_zero (private)"
+   ]
+  },
+  "kinds": {
+   "t_intCast (private)": "theorem",
+   "R.mk.sizeOf_spec (private)": "theorem",
+   "c_X (private)": "theorem",
+   "eligibleIndex": "def",
+   "R.b (private)": "def",
+   "even_of_eligible_of_zero (private)": "theorem",
+   "claim": "def",
+   "R.mk.injEq (private)": "theorem",
+   "t_one (private)": "theorem",
+   "commRing (private)": "def",
+   "R.d (private)": "def",
+   "f_neg (private)": "theorem",
+   "b_mul (private)": "theorem",
+   "moduleFinite (private)": "theorem",
+   "d_intCast (private)": "theorem",
+   "subindex_ne_one_of_even (private)": "theorem",
+   "knutsonSubindex": "def",
+   "d_neg (private)": "theorem",
+   "eligible_equations (private)": "theorem",
+   "XY (private)": "theorem",
+   "R.rec (private)": "other",
+   "coordMap (private)": "def",
+   "f_mul (private)": "theorem",
+   "R.t (private)": "def",
+   "knutsonIndex_X (private)": "theorem",
+   "a_one (private)": "theorem",
+   "b_one (private)": "theorem",
+   "R.noConfusion (private)": "def",
+   "f_one (private)": "theorem",
+   "R.casesOn (private)": "def",
+   "b_neg (private)": "theorem",
+   "d_zero (private)": "theorem",
+   "R.a (private)": "def",
+   "t_add (private)": "theorem",
+   "f_add (private)": "theorem",
+   "addR (private)": "def",
+   "X (private)": "def",
+   "addCommGroup (private)": "def",
+   "eligibleIndex_even (private)": "theorem",
+   "R.ctorIdx (private)": "def",
+   "R.noConfusionType (private)": "def",
+   "t_neg (private)": "theorem",
+   "IsRegularElement": "def",
+   "a_zero (private)": "theorem",
+   "mulR (private)": "def",
+   "b_add (private)": "theorem",
+   "R.f (private)": "def",
+   "f_zero (private)": "theorem",
+   "a_intCast (private)": "theorem",
+   "R.mk (private)": "constructor",
+   "f_intCast (private)": "theorem",
+   "regular_r (private)": "theorem",
+   "r (private)": "def",
+   "coordMap_surjective (private)": "theorem",
+   "a_neg (private)": "theorem",
+   "t_mul (private)": "theorem",
+   "a_mul (private)": "theorem",
+   "Y (private)": "def",
+   "b_zero (private)": "theorem",
+   "eligible": "def",
+   "zeroR (private)": "def",
+   "R.ext_iff (private)": "theorem",
+   "b_intCast (private)": "theorem",
+   "d_one (private)": "theorem",
+   "smul_r (private)": "theorem",
+   "result": "theorem",
+   "c (private)": "def",
+   "d_mul (private)": "theorem",
+   "R.ext (private)": "theorem",
+   "knutsonIndex": "def",
+   "addGroupWithOne (private)": "def",
+   "oneR (private)": "def",
+   "R.mk.noConfusion (private)": "def",
+   "R.mk.inj (private)": "theorem",
+   "negR (private)": "def",
+   "a_add (private)": "theorem",
+   "d_add (private)": "theorem",
+   "R.recOn (private)": "def",
+   "R (private)": "inductive",
+   "t_zero (private)": "theorem",
+   "alpha (private)": "def"
+  },
+  "numeric_certificate": {
+   "t_intCast (private)": false,
+   "R.mk.sizeOf_spec (private)": false,
+   "c_X (private)": false,
+   "eligibleIndex": false,
+   "R.b (private)": false,
+   "even_of_eligible_of_zero (private)": false,
+   "claim": false,
+   "R.mk.injEq (private)": false,
+   "t_one (private)": false,
+   "commRing (private)": false,
+   "R.d (private)": false,
+   "f_neg (private)": false,
+   "b_mul (private)": false,
+   "moduleFinite (private)": false,
+   "d_intCast (private)": false,
+   "subindex_ne_one_of_even (private)": false,
+   "knutsonSubindex": false,
+   "d_neg (private)": false,
+   "eligible_equations (private)": false,
+   "XY (private)": false,
+   "R.rec (private)": false,
+   "coordMap (private)": false,
+   "f_mul (private)": false,
+   "R.t (private)": false,
+   "knutsonIndex_X (private)": false,
+   "a_one (private)": false,
+   "b_one (private)": false,
+   "R.noConfusion (private)": false,
+   "f_one (private)": false,
+   "R.casesOn (private)": false,
+   "b_neg (private)": false,
+   "d_zero (private)": false,
+   "R.a (private)": false,
+   "t_add (private)": false,
+   "f_add (private)": false,
+   "addR (private)": false,
+   "X (private)": false,
+   "addCommGroup (private)": false,
+   "eligibleIndex_even (private)": false,
+   "R.ctorIdx (private)": false,
+   "R.noConfusionType (private)": false,
+   "t_neg (private)": false,
+   "IsRegularElement": false,
+   "a_zero (private)": false,
+   "mulR (private)": false,
+   "b_add (private)": false,
+   "R.f (private)": false,
+   "f_zero (private)": false,
+   "a_intCast (private)": false,
+   "R.mk (private)": false,
+   "f_intCast (private)": false,
+   "regular_r (private)": false,
+   "r (private)": false,
+   "coordMap_surjective (private)": false,
+   "a_neg (private)": false,
+   "t_mul (private)": false,
+   "a_mul (private)": false,
+   "Y (private)": false,
+   "b_zero (private)": false,
+   "eligible": false,
+   "zeroR (private)": false,
+   "R.ext_iff (private)": false,
+   "b_intCast (private)": false,
+   "d_one (private)": false,
+   "smul_r (private)": false,
+   "result": true,
+   "c (private)": false,
+   "d_mul (private)": false,
+   "R.ext (private)": false,
+   "knutsonIndex": false,
+   "addGroupWithOne (private)": false,
+   "oneR (private)": false,
+   "R.mk.noConfusion (private)": false,
+   "R.mk.inj (private)": false,
+   "negR (private)": false,
+   "a_add (private)": false,
+   "d_add (private)": false,
+   "R.recOn (private)": false,
+   "R (private)": false,
+   "t_zero (private)": false,
+   "alpha (private)": false
+  },
+  "axioms": {
+   "t_intCast (private)": [
+    "propext"
+   ],
+   "R.mk.sizeOf_spec (private)": [],
+   "c_X (private)": [
+    "propext"
+   ],
+   "eligibleIndex": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "R.b (private)": [],
+   "even_of_eligible_of_zero (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "claim": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "R.mk.injEq (private)": [
+    "propext"
+   ],
+   "t_one (private)": [],
+   "commRing (private)": [
+    "propext"
+   ],
+   "R.d (private)": [],
+   "f_neg (private)": [],
+   "b_mul (private)": [],
+   "moduleFinite (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "d_intCast (private)": [
+    "propext"
+   ],
+   "subindex_ne_one_of_even (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "knutsonSubindex": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "d_neg (private)": [],
+   "eligible_equations (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "XY (private)": [
+    "propext"
+   ],
+   "R.rec (private)": [],
+   "coordMap (private)": [
+    "Quot.sound",
+    "propext"
+   ],
+   "f_mul (private)": [],
+   "R.t (private)": [],
+   "knutsonIndex_X (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "a_one (private)": [],
+   "b_one (private)": [],
+   "R.noConfusion (private)": [],
+   "f_one (private)": [],
+   "R.casesOn (private)": [],
+   "b_neg (private)": [],
+   "d_zero (private)": [],
+   "R.a (private)": [],
+   "t_add (private)": [],
+   "f_add (private)": [],
+   "addR (private)": [],
+   "X (private)": [],
+   "addCommGroup (private)": [
+    "propext"
+   ],
+   "eligibleIndex_even (private)": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "R.ctorIdx (private)": [],
+   "R.noConfusionType (private)": [],
+   "t_neg (private)": [],
+   "IsRegularElement": [
+    "propext"
+   ],
+   "a_zero (private)": [],
+   "mulR (private)": [],
+   "b_add (private)": [],
+   "R.f (private)": [],
+   "f_zero (private)": [],
+   "a_intCast (private)": [
+    "propext"
+   ],
+   "R.mk (private)": [],
+   "f_intCast (private)": [
+    "propext"
+   ],
+   "regular_r (private)": [
+    "propext"
+   ],
+   "r (private)": [],
+   "coordMap_surjective (private)": [
+    "Quot.sound",
+    "propext"
+   ],
+   "a_neg (private)": [],
+   "t_mul (private)": [],
+   "a_mul (private)": [],
+   "Y (private)": [],
+   "b_zero (private)": [],
+   "eligible": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "zeroR (private)": [],
+   "R.ext_iff (private)": [],
+   "b_intCast (private)": [
+    "propext"
+   ],
+   "d_one (private)": [],
+   "smul_r (private)": [
+    "propext"
+   ],
+   "result": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "c (private)": [],
+   "d_mul (private)": [],
+   "R.ext (private)": [],
+   "knutsonIndex": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+   ],
+   "addGroupWithOne (private)": [
+    "propext"
+   ],
+   "oneR (private)": [],
+   "R.mk.noConfusion (private)": [],
+   "R.mk.inj (private)": [],
+   "negR (private)": [],
+   "a_add (private)": [],
+   "d_add (private)": [],
+   "R.recOn (private)": [],
+   "R (private)": [],
+   "t_zero (private)": [],
+   "alpha (private)": [
+    "propext"
+   ]
+  },
+  "external_deps": {
+   "t_intCast (private)": [],
+   "R.mk.sizeOf_spec (private)": [],
+   "c_X (private)": [],
+   "eligibleIndex": [],
+   "R.b (private)": [],
+   "even_of_eligible_of_zero (private)": [],
+   "claim": [],
+   "R.mk.injEq (private)": [],
+   "t_one (private)": [],
+   "commRing (private)": [],
+   "R.d (private)": [],
+   "f_neg (private)": [],
+   "b_mul (private)": [],
+   "moduleFinite (private)": [],
+   "d_intCast (private)": [],
+   "subindex_ne_one_of_even (private)": [],
+   "knutsonSubindex": [],
+   "d_neg (private)": [],
+   "eligible_equations (private)": [],
+   "XY (private)": [],
+   "R.rec (private)": [],
+   "coordMap (private)": [],
+   "f_mul (private)": [],
+   "R.t (private)": [],
+   "knutsonIndex_X (private)": [],
+   "a_one (private)": [],
+   "b_one (private)": [],
+   "R.noConfusion (private)": [],
+   "f_one (private)": [],
+   "R.casesOn (private)": [],
+   "b_neg (private)": [],
+   "d_zero (private)": [],
+   "R.a (private)": [],
+   "t_add (private)": [],
+   "f_add (private)": [],
+   "addR (private)": [],
+   "X (private)": [],
+   "addCommGroup (private)": [],
+   "eligibleIndex_even (private)": [],
+   "R.ctorIdx (private)": [],
+   "R.noConfusionType (private)": [],
+   "t_neg (private)": [],
+   "IsRegularElement": [],
+   "a_zero (private)": [],
+   "mulR (private)": [],
+   "b_add (private)": [],
+   "R.f (private)": [],
+   "f_zero (private)": [],
+   "a_intCast (private)": [],
+   "R.mk (private)": [],
+   "f_intCast (private)": [],
+   "regular_r (private)": [],
+   "r (private)": [],
+   "coordMap_surjective (private)": [],
+   "a_neg (private)": [],
+   "t_mul (private)": [],
+   "a_mul (private)": [],
+   "Y (private)": [],
+   "b_zero (private)": [],
+   "eligible": [],
+   "zeroR (private)": [],
+   "R.ext_iff (private)": [],
+   "b_intCast (private)": [],
+   "d_one (private)": [],
+   "smul_r (private)": [],
+   "result": [],
+   "c (private)": [],
+   "d_mul (private)": [],
+   "R.ext (private)": [],
+   "knutsonIndex": [],
+   "addGroupWithOne (private)": [],
+   "oneR (private)": [],
+   "R.mk.noConfusion (private)": [],
+   "R.mk.inj (private)": [],
+   "negR (private)": [],
+   "a_add (private)": [],
+   "d_add (private)": [],
+   "R.recOn (private)": [],
+   "R (private)": [],
+   "t_zero (private)": [],
+   "alpha (private)": []
+  },
+  "public_declarations": [
+   {
+    "name": "eligibleIndex",
+    "kind": "def"
+   },
+   {
+    "name": "claim",
+    "kind": "def"
+   },
+   {
+    "name": "knutsonSubindex",
+    "kind": "def"
+   },
+   {
+    "name": "IsRegularElement",
+    "kind": "def"
+   },
+   {
+    "name": "eligible",
+    "kind": "def"
+   },
+   {
+    "name": "result",
+    "kind": "theorem"
+   },
+   {
+    "name": "knutsonIndex",
+    "kind": "def"
+   }
+  ]
+ },
+ "expected": "| 公开声明 | kind | 类型闭合 | 直接依赖含判定程序标记 | 模块内直接依赖(consumer → prerequisite) | 模块外依赖 | axioms |\n|---|---|---|---|---|---|---|\n| `knutsonIndex` | def | 是 | 否 | 无 | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `eligibleIndex` | def | 是 | 否 | 无 | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `knutsonSubindex` | def | 是 | 否 | `eligible`, `eligibleIndex` | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `IsRegularElement` | def | 是 | 否 | 无 | 无 | ['propext'] |\n| `claim` | def | 是 | 否 | `IsRegularElement`, `knutsonIndex`, `knutsonSubindex` | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `result` | theorem | 是 | 是 | `R (private)`, `R.a (private)`, `R.b (private)`, `R.d (private)`, `X (private)`, `addGroupWithOne (private)`, `alpha (private)`, `c (private)`, `claim`, `commRing (private)`, `eligible`, `eligibleIndex`, `eligibleIndex_even (private)`, `eligible_equations (private)`, `knutsonIndex`, `knutsonIndex_X (private)`, `knutsonSubindex`, `moduleFinite (private)`, `mulR (private)`, `r (private)`, `regular_r (private)`, `subindex_ne_one_of_even (private)` | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n| `eligible` | def | 是 | 否 | 无 | 无 | ['Classical.choice', 'Quot.sound', 'propext'] |\n\n**本表不给判形**。机器三次尝试分类都产出了伪造结论(经本模块定理即 content;活路径无本模块定理即 bind-only;类型闭合且出现判定程序即数值证书——第三条在一条两行推导上误触发)。故此表只报事实:kind、类型是否闭合、**直接**依赖里是否出现判定程序标记(`decide` / `norm_num` 一族)、内核直接依赖、模块外依赖、axioms。**注意该列只看直接依赖**:一条自身用 `decide` 但把它藏在私有引理里的定理,这一列会显示「否」;而一条只是引用了它的定理反而可能显示「是」。它是原始事实,不是「谁在做计算」的答案。**`proof_shape` 与 `escape_witness` 由提出方在正文的判词段逐条给出并说明理由,评审席可推翻**(5⁗)。本表共 7 条公开声明(6 条 def、1 条 theorem)待判词段处理。\n\n依赖两列由内核环境导出(`Expr.getUsedConstants` 于证明项与类型,展开辅助常量),不是文本扫描;`axioms` 列由 `Lean.collectAxioms` 得出。\n\n---\n\n## 首冻保真证据(SKILL.md:241-251;缺项即阻断 deposit)\n\n| 项 | 证据 | 状态 |\n|---|---|---|\n| 假设可满足性 | `example : … := …`(须在钉版工具链下真 elaborate) | 待填 |\n| 论域可居 | `example : … := …` | 待填 |\n| 逐子句保真 | atom 子句 ↔ Lean binder/假设/结论 一一对照表 | 待填 |\n| 逐符号发射保真 | Blueprint `.md` 显示式 vs Lean 声明,逐符号 | 待填 |\n\n**散文断言不算证据**:必须是能编译的项;产不出即 `open`,不 deposit。\n\n### 七个 grader trap(逐条给结论或「不适用」)\n\n- **witness-vs-universal**:待填\n- **instance-vs-general**:待填\n- **conditional-vs-unconditional**:待填\n- **pointwise-vs-operator**:待填\n- **proof-internal-vs-addressable-statement**:待填\n- **multi-clause residue names**:待填\n- **mechanism-vs-outcome**:待填\n\n### 逐条 escape_witness\n\n| 公开定理 | proof_shape | escape_witness(content 才有;bind-only 写 `—` 并记一条有向边) |\n|---|---|---|\n| `result` |  |  |\n\n**判形按 5⁗ 判:把私有引理内联后问反事实**。私有引理自身若只是 `rfl` / `simp [该定义]` / `norm_num`,它零贡献,消费者是 bind-only;若它经具名非平凡引理搬运或作归纳,才是 content。上表的依赖列是证据,**不是判据**——它说依赖了谁,不说那个依赖干了多少活。\n"
+}

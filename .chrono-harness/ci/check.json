@@ -100,6 +100,12 @@
           "test:compiler-cache-tests"
         ],
         "report_path": ".chrono-harness/state/compiler-cache-tests/check.json"
+      },
+      "proof-edges-policy": {
+        "tests": [
+          "test:proof-edges-policy"
+        ],
+        "report_path": ".chrono-harness/state/proof-edges-policy/check.json"
       }
     },
     "shared_operations": {},

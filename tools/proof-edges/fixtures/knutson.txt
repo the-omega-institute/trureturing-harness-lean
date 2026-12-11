@@ -1,0 +1,87 @@
+/Users/runner/work/_temp/proof/work/proof-edges-D5_S3_HomologicalAlgebra_KnutsonFiniteSubindexRefutation.lean:36:26: warning: `String.stripPrefix` has been deprecated: Use `String.dropPrefix` instead
+
+Note: The updated constant has a different type:
+  {ρ : Type} → String → (pat : ρ) → [String.Slice.Pattern.ForwardPattern pat] → String.Slice
+instead of
+  String → String → String
+EDGE t_intCast (private) :: theorem :: R (private), R.t (private), addGroupWithOne (private) :: NUM=false :: AX=propext :: EXT=
+EDGE R.mk.sizeOf_spec (private) :: theorem :: R (private), R.mk (private), R.rec (private) :: NUM=false :: AX= :: EXT=
+EDGE c_X (private) :: theorem :: R.a (private), R.b (private), R.d (private), R.t (private), X (private), c (private) :: NUM=false :: AX=propext :: EXT=
+EDGE eligibleIndex :: def ::  :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE R.b (private) :: def :: R (private) :: NUM=false :: AX= :: EXT=
+EDGE even_of_eligible_of_zero (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), R.t (private), X (private), addGroupWithOne (private), c (private), eligible_equations (private), mulR (private), r (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE claim :: def :: IsRegularElement, knutsonIndex, knutsonSubindex :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE R.mk.injEq (private) :: theorem :: R (private), R.mk (private), R.mk.inj (private) :: NUM=false :: AX=propext :: EXT=
+EDGE t_one (private) :: theorem :: R (private), R.t (private), oneR (private) :: NUM=false :: AX= :: EXT=
+EDGE commRing (private) :: def :: R (private), R.a (private), R.b (private), R.d (private), R.ext (private), R.f (private), R.mk (private), R.t (private), a_add (private), a_mul (private), a_one (private), a_zero (private), addGroupWithOne (private), addR (private), b_add (private), b_mul (private), b_one (private), b_zero (private), d_add (private), d_mul (private), d_one (private), d_zero (private), f_add (private), f_mul (private), f_one (private), f_zero (private), mulR (private), t_add (private), t_mul (private), t_one (private), t_zero (private) :: NUM=false :: AX=propext :: EXT=
+EDGE R.d (private) :: def :: R (private) :: NUM=false :: AX= :: EXT=
+EDGE f_neg (private) :: theorem :: R (private), R.f (private), negR (private) :: NUM=false :: AX= :: EXT=
+EDGE b_mul (private) :: theorem :: R (private), R.b (private), R.d (private), mulR (private) :: NUM=false :: AX= :: EXT=
+EDGE moduleFinite (private) :: theorem :: R (private), addCommGroup (private), commRing (private), coordMap (private), coordMap_surjective (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE d_intCast (private) :: theorem :: R (private), R.d (private), addGroupWithOne (private) :: NUM=false :: AX=propext :: EXT=
+EDGE subindex_ne_one_of_even (private) :: theorem :: R (private), commRing (private), eligible, eligibleIndex, knutsonSubindex, r (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE knutsonSubindex :: def :: eligible, eligibleIndex :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE d_neg (private) :: theorem :: R (private), R.d (private), negR (private) :: NUM=false :: AX= :: EXT=
+EDGE eligible_equations (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), R.f (private), R.mk (private), X (private), a_intCast (private), a_mul (private), addGroupWithOne (private), alpha (private), b_intCast (private), c (private), c_X (private), commRing (private), d_intCast (private), f_intCast (private), f_mul (private), mulR (private), r (private), smul_r (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE XY (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), R.ext (private), R.f (private), R.mk (private), R.t (private), X (private), Y (private), a_mul (private), b_mul (private), d_mul (private), f_mul (private), mulR (private), r (private), t_mul (private) :: NUM=false :: AX=propext :: EXT=
+EDGE R.rec (private) :: other :: R (private), R.mk (private) :: NUM=false :: AX= :: EXT=
+EDGE coordMap (private) :: def :: R (private), R.a (private), R.b (private), R.d (private), R.ext (private), R.f (private), R.mk (private), R.t (private), a_add (private), a_intCast (private), a_mul (private), addCommGroup (private), b_add (private), b_intCast (private), b_mul (private), commRing (private), d_add (private), d_intCast (private), d_mul (private), f_add (private), f_intCast (private), f_mul (private), t_add (private), t_intCast (private), t_mul (private) :: NUM=false :: AX=Quot.sound, propext :: EXT=
+EDGE f_mul (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), R.f (private), mulR (private) :: NUM=false :: AX= :: EXT=
+EDGE R.t (private) :: def :: R (private) :: NUM=false :: AX= :: EXT=
+EDGE knutsonIndex_X (private) :: theorem :: R (private), X (private), XY (private), Y (private), addCommGroup (private), addGroupWithOne (private), commRing (private), knutsonIndex, mulR (private), r (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE a_one (private) :: theorem :: R (private), R.a (private), oneR (private) :: NUM=false :: AX= :: EXT=
+EDGE b_one (private) :: theorem :: R (private), R.b (private), oneR (private) :: NUM=false :: AX= :: EXT=
+EDGE R.noConfusion (private) :: def :: R (private), R.casesOn (private), R.noConfusionType (private) :: NUM=false :: AX= :: EXT=
+EDGE f_one (private) :: theorem :: R (private), R.f (private), oneR (private) :: NUM=false :: AX= :: EXT=
+EDGE R.casesOn (private) :: def :: R (private), R.mk (private), R.rec (private) :: NUM=false :: AX= :: EXT=
+EDGE b_neg (private) :: theorem :: R (private), R.b (private), negR (private) :: NUM=false :: AX= :: EXT=
+EDGE d_zero (private) :: theorem :: R (private), R.d (private), zeroR (private) :: NUM=false :: AX= :: EXT=
+EDGE R.a (private) :: def :: R (private) :: NUM=false :: AX= :: EXT=
+EDGE t_add (private) :: theorem :: R (private), R.t (private), addR (private) :: NUM=false :: AX= :: EXT=
+EDGE f_add (private) :: theorem :: R (private), R.f (private), addR (private) :: NUM=false :: AX= :: EXT=
+EDGE addR (private) :: def :: R (private), R.a (private), R.b (private), R.d (private), R.f (private), R.mk (private), R.t (private) :: NUM=false :: AX= :: EXT=
+EDGE X (private) :: def :: R (private), R.mk (private) :: NUM=false :: AX= :: EXT=
+EDGE addCommGroup (private) :: def :: R (private), R.a (private), R.b (private), R.d (private), R.ext (private), R.f (private), R.t (private), a_add (private), a_neg (private), a_zero (private), addR (private), b_add (private), b_neg (private), b_zero (private), d_add (private), d_neg (private), d_zero (private), f_add (private), f_neg (private), f_zero (private), negR (private), t_add (private), t_neg (private), t_zero (private), zeroR (private) :: NUM=false :: AX=propext :: EXT=
+EDGE eligibleIndex_even (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), X (private), addGroupWithOne (private), commRing (private), eligibleIndex, even_of_eligible_of_zero (private), mulR (private), r (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE R.ctorIdx (private) :: def :: R (private) :: NUM=false :: AX= :: EXT=
+EDGE R.noConfusionType (private) :: def :: R (private), R.casesOn (private) :: NUM=false :: AX= :: EXT=
+EDGE t_neg (private) :: theorem :: R (private), R.t (private), negR (private) :: NUM=false :: AX= :: EXT=
+EDGE IsRegularElement :: def ::  :: NUM=false :: AX=propext :: EXT=
+EDGE a_zero (private) :: theorem :: R (private), R.a (private), zeroR (private) :: NUM=false :: AX= :: EXT=
+EDGE mulR (private) :: def :: R (private), R.a (private), R.b (private), R.d (private), R.f (private), R.mk (private), R.t (private) :: NUM=false :: AX= :: EXT=
+EDGE b_add (private) :: theorem :: R (private), R.b (private), addR (private) :: NUM=false :: AX= :: EXT=
+EDGE R.f (private) :: def :: R (private) :: NUM=false :: AX= :: EXT=
+EDGE f_zero (private) :: theorem :: R (private), R.f (private), zeroR (private) :: NUM=false :: AX= :: EXT=
+EDGE a_intCast (private) :: theorem :: R (private), R.a (private), addGroupWithOne (private) :: NUM=false :: AX=propext :: EXT=
+EDGE R.mk (private) :: constructor :: R (private) :: NUM=false :: AX= :: EXT=
+EDGE f_intCast (private) :: theorem :: R (private), R.f (private), addGroupWithOne (private) :: NUM=false :: AX=propext :: EXT=
+EDGE regular_r (private) :: theorem :: IsRegularElement, R (private), R.a (private), R.b (private), R.d (private), R.ext (private), R.f (private), R.mk (private), R.t (private), a_mul (private), addGroupWithOne (private), alpha (private), b_mul (private), c (private), commRing (private), d_mul (private), f_mul (private), mulR (private), r (private), smul_r (private), t_mul (private) :: NUM=false :: AX=propext :: EXT=
+EDGE r (private) :: def :: R (private), R.mk (private) :: NUM=false :: AX= :: EXT=
+EDGE coordMap_surjective (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), R.ext (private), R.f (private), R.t (private), addCommGroup (private), commRing (private), coordMap (private) :: NUM=false :: AX=Quot.sound, propext :: EXT=
+EDGE a_neg (private) :: theorem :: R (private), R.a (private), negR (private) :: NUM=false :: AX= :: EXT=
+EDGE t_mul (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), R.t (private), mulR (private) :: NUM=false :: AX= :: EXT=
+EDGE a_mul (private) :: theorem :: R (private), R.a (private), R.d (private), mulR (private) :: NUM=false :: AX= :: EXT=
+EDGE Y (private) :: def :: R (private), R.mk (private) :: NUM=false :: AX= :: EXT=
+EDGE b_zero (private) :: theorem :: R (private), R.b (private), zeroR (private) :: NUM=false :: AX= :: EXT=
+EDGE eligible :: def ::  :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE zeroR (private) :: def :: R (private), R.mk (private) :: NUM=false :: AX= :: EXT=
+EDGE R.ext_iff (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), R.ext (private), R.f (private), R.t (private) :: NUM=false :: AX= :: EXT=
+EDGE b_intCast (private) :: theorem :: R (private), R.b (private), addGroupWithOne (private) :: NUM=false :: AX=propext :: EXT=
+EDGE d_one (private) :: theorem :: R (private), R.d (private), oneR (private) :: NUM=false :: AX= :: EXT=
+EDGE smul_r (private) :: theorem :: R (private), R.a (private), R.b (private), R.d (private), R.ext (private), R.f (private), R.mk (private), R.t (private), a_intCast (private), a_mul (private), addGroupWithOne (private), b_intCast (private), b_mul (private), commRing (private), d_intCast (private), d_mul (private), f_intCast (private), f_mul (private), r (private), t_intCast (private), t_mul (private) :: NUM=false :: AX=propext :: EXT=
+EDGE result :: theorem :: R (private), R.a (private), R.b (private), R.d (private), X (private), addGroupWithOne (private), alpha (private), c (private), claim, commRing (private), eligible, eligibleIndex, eligibleIndex_even (private), eligible_equations (private), knutsonIndex, knutsonIndex_X (private), knutsonSubindex, moduleFinite (private), mulR (private), r (private), regular_r (private), subindex_ne_one_of_even (private) :: NUM=true :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE c (private) :: def :: R (private), R.a (private), R.b (private), R.d (private), R.t (private) :: NUM=false :: AX= :: EXT=
+EDGE d_mul (private) :: theorem :: R (private), R.d (private), mulR (private) :: NUM=false :: AX= :: EXT=
+EDGE R.ext (private) :: theorem :: R (private), R.a (private), R.b (private), R.casesOn (private), R.d (private), R.f (private), R.mk (private), R.t (private) :: NUM=false :: AX= :: EXT=
+EDGE knutsonIndex :: def ::  :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE addGroupWithOne (private) :: def :: R (private), R.mk (private), addCommGroup (private), oneR (private) :: NUM=false :: AX=propext :: EXT=
+EDGE oneR (private) :: def :: R (private), R.mk (private) :: NUM=false :: AX= :: EXT=
+EDGE R.mk.noConfusion (private) :: def :: R (private), R.mk (private), R.noConfusion (private) :: NUM=false :: AX= :: EXT=
+EDGE R.mk.inj (private) :: theorem :: R (private), R.mk (private), R.mk.noConfusion (private) :: NUM=false :: AX= :: EXT=
+EDGE negR (private) :: def :: R (private), R.a (private), R.b (private), R.d (private), R.f (private), R.mk (private), R.t (private) :: NUM=false :: AX= :: EXT=
+EDGE a_add (private) :: theorem :: R (private), R.a (private), addR (private) :: NUM=false :: AX= :: EXT=
+EDGE d_add (private) :: theorem :: R (private), R.d (private), addR (private) :: NUM=false :: AX= :: EXT=
+EDGE R.recOn (private) :: def :: R (private), R.mk (private), R.rec (private) :: NUM=false :: AX= :: EXT=
+EDGE R (private) :: inductive ::  :: NUM=false :: AX= :: EXT=
+EDGE t_zero (private) :: theorem :: R (private), R.t (private), zeroR (private) :: NUM=false :: AX= :: EXT=
+EDGE alpha (private) :: def :: R (private), R.a (private), R.b (private), R.d (private), R.t (private), a_add (private), a_mul (private), a_one (private), a_zero (private), b_add (private), b_mul (private), b_one (private), b_zero (private), c (private), commRing (private), d_add (private), d_mul (private), d_one (private), d_zero (private), t_add (private), t_mul (private), t_one (private), t_zero (private) :: NUM=false :: AX=propext :: EXT=

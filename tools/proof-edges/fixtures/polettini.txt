@@ -1,0 +1,34 @@
+/Users/runner/work/_temp/proof/work/proof-edges-D5_S3_StatisticalMechanics_PolettiniPinnedTreeSpanRefutation.lean:36:26: warning: `String.stripPrefix` has been deprecated: Use `String.dropPrefix` instead
+
+Note: The updated constant has a different type:
+  {ρ : Type} → String → (pat : ρ) → [String.Slice.Pattern.ForwardPattern pat] → String.Slice
+instead of
+  String → String → String
+EDGE deletePins :: def ::  :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE parentTrees (private) :: def ::  :: NUM=false :: AX=propext :: EXT=
+EDGE tree_iff (private) :: theorem :: IsRootedTree, reaches_third (private), unitRates (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE deleted_irreducible (private) :: theorem :: Irreducible, deletePins, trianglePins (private), unitRates (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE trianglePins (private) :: def ::  :: NUM=false :: AX=propext :: EXT=
+EDGE rates_irreducible (private) :: theorem :: Irreducible, unitRates (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE tau_eq_count (private) :: theorem :: HasStatus, IsRootedTree, parentTrees (private), statusDecidable (private), tau, treeCount (private), tree_catalog_iff (private), tree_iff (private), trianglePins (private), unitRates (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE tau_dependent (private) :: theorem :: tau, tau_relation (private), trianglePins (private), unitRates (private) :: NUM=true :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE Irreducible :: def ::  :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE fourth_to_third (private) :: theorem ::  :: NUM=false :: AX=Quot.sound, propext :: EXT=
+EDGE count_relation (private) :: theorem :: treeCount (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE IsRootedTree :: def ::  :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE pins_injective (private) :: theorem :: trianglePins (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE claim :: def :: Irreducible, deletePins, tau :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE Contains :: def ::  :: NUM=false :: AX= :: EXT=
+EDGE statusDecidable (private) :: def :: Contains, HasStatus :: NUM=false :: AX= :: EXT=
+EDGE rates_nonneg (private) :: theorem :: unitRates (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE pins_valid (private) :: theorem :: trianglePins (private), unitRates (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE span_finrank_le_three (private) :: theorem :: tau, tau_dependent (private), trianglePins (private), unitRates (private) :: NUM=true :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE tau :: def :: HasStatus, IsRootedTree :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE tree_catalog_iff (private) :: theorem :: catalog_cases (private), parentTrees (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE tau_relation (private) :: theorem :: count_relation (private), tau, tau_eq_count (private), treeCount (private), trianglePins (private), unitRates (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE unitRates (private) :: def ::  :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE HasStatus :: def :: Contains :: NUM=false :: AX= :: EXT=
+EDGE reaches_third (private) :: theorem :: fourth_to_third (private) :: NUM=false :: AX=Quot.sound, propext :: EXT=
+EDGE treeCount (private) :: def :: HasStatus, parentTrees (private), statusDecidable (private), trianglePins (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE result :: theorem :: claim, deleted_irreducible (private), pins_injective (private), pins_valid (private), rates_irreducible (private), rates_nonneg (private), span_finrank_le_three (private), tau, trianglePins (private), unitRates (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=
+EDGE catalog_cases (private) :: theorem :: parentTrees (private) :: NUM=false :: AX=Classical.choice, Quot.sound, propext :: EXT=

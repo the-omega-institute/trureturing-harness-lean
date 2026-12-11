@@ -46,6 +46,21 @@
       "evidence": [
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109"
       ]
+    },
+    {
+      "id": "lean/direct-command-slot",
+      "title": "Shared admission for direct Lean commands",
+      "behavior": "Researchers checking a formalization from linked worktrees share the Git common-directory direct slots with the existing shell operator. Direct exit releases a slot even when an SDK descendant inherits the file description.",
+      "acceptance": [
+        "The release preserves direct arguments, streams, process status, the vnode threshold and stable flock names. Mixed old and new commands serialize across linked Git worktrees.",
+        "The production vnode and slot-index decisions pass Verus. Three native builds exercise admission, refusals, lock lifetime and signal handling.",
+        "Fixed and ordinary mirror-check consumers run real Lean inputs and exercise individual rollback with the same Git common directory."
+      ],
+      "requires": [],
+      "evidence": [
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/312",
+        "https://github.com/the-omega-institute/trureturing/pull/18938"
+      ]
     }
   ],
   "deliveries": []

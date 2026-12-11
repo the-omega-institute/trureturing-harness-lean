@@ -4480,6 +4480,318 @@
           }
         ]
       }
+    },
+    {
+      "path": ".github/workflows/compiled-dependencies.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "LICENSE",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "compiled-dependencies/.gitignore",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "compiled-dependencies/Cargo.lock",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "compiled-dependencies/Cargo.toml",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "compiled-dependencies/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "compiled-dependencies/rust-toolchain.toml",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "compiled-dependencies/src/acquire.rs",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiled-dependencies/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiled-dependencies/src/admission.rs",
+      "owner": "compiled-dependencies-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiled-dependencies/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiled-dependencies/src/graph.rs",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiled-dependencies/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiled-dependencies/src/main.rs",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiled-dependencies/src/report.rs",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiled-dependencies/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiled-dependencies/src/request.rs",
+      "owner": "compiled-dependencies",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiled-dependencies/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiled-dependencies/tests/command.rs",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiled-dependencies/tests/downstream.py",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-dependencies.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-dependencies-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiled-dependencies/src/main.rs",
+            "operation": "verify.compiled-dependencies-policy"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [
@@ -4589,6 +4901,14 @@
       ],
       "timeout_seconds": 600,
       "output_limit_bytes": 8388608
+    },
+    "test:compiled-dependencies-policy": {
+      "operations": [
+        "verify.compiled-dependencies-policy",
+        "test.compiled-dependencies-admission"
+      ],
+      "timeout_seconds": 300,
+      "output_limit_bytes": 2097152
     }
   },
   "cost_models": {
@@ -4647,6 +4967,10 @@
     },
     {
       "test": "compiler-cache-tests",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "compiled-dependencies-policy",
       "cost": "unmeasured"
     }
   ]

@@ -114,6 +114,38 @@ mod installed {
     }
 
     #[test]
+    #[ignore = "requires the installed compiler-cache package"]
+    fn preparation_adoption_help() {
+        let command = package().join("bin/trureturing-compiler-publication");
+        for flag in ["-h", "--help"] {
+            let help = Command::new(&command)
+                .args(["adopt-preparation", flag])
+                .output()
+                .unwrap();
+            assert!(
+                help.status.success(),
+                "{}",
+                String::from_utf8_lossy(&help.stderr)
+            );
+            let text = String::from_utf8(help.stdout).unwrap();
+            assert!(text.starts_with("usage: trureturing-compiler-publication adopt-preparation"));
+            assert!(text.contains("--require-pr-opt-in"));
+            assert!(help.stderr.is_empty());
+        }
+        let invalid = Command::new(command)
+            .args(["adopt-preparation", ".", "--unknown"])
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(2));
+        assert!(invalid.stdout.is_empty());
+        assert!(
+            String::from_utf8(invalid.stderr)
+                .unwrap()
+                .contains("unrecognized arguments: --unknown")
+        );
+    }
+
+    #[test]
     #[ignore = "requires the assembled compiler package"]
     fn approved_seed() {
         let drivers = Drivers::stage("approved-seed", &approved_seed_drivers());

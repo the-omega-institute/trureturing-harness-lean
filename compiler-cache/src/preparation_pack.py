@@ -92,33 +92,36 @@ def write_preparation():
     if instruction() != {"pack": True}:
         raise ValueError("preparation packing was not authorized")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    parent = os.open(destination.parent, os.O_RDONLY)
-    try:
-        fcntl.flock(parent, fcntl.LOCK_EX)
-        with TemporaryDirectory(prefix=".pack-preparation-", dir=destination.parent) as tmp:
-            stage = Path(tmp)
-            layers = actions.LAYERS
-            material = {}
-            if options:
-                index = shards.prepare(root, binding, "complete", previous, options[0], preparation=True)
-                payloads = stage / "shards"
-                payloads.mkdir()
-                for digest in sorted(set(index["entries"].values())):
-                    payload = root / shards.transport_payload(digest)
-                    shutil.move(payload, payloads / payload.name)
-                (stage / "project.json").write_text(json.dumps(index, separators=(",", ":")) + "\n")
-                files = list(payloads.iterdir())
-                material = dict(referenced=0, bundled=len(files), bundled_bytes=sum(p.stat().st_size for p in files))
-                layers = ("dependency",)
-            with tarfile.open(stage / "native.tar.gz", "w:gz", compresslevel=1) as archive:
-                for path in native_members(layers):
-                    archive.add(root / path, arcname=str(path), filter=keep_member)
-            actions.write_small_record(stage / "preparation.json", context | {
-                "partition": actions.partition_path(root), "elan_key": actions.elan_key(root)})
+    with TemporaryDirectory(prefix=".pack-preparation-", dir=destination.parent) as tmp:
+        stage = Path(tmp).resolve()
+        layers = actions.LAYERS
+        material = {}
+        if options:
+            # Each invocation owns this process and its content-addressed scratch
+            # directory. Two producers can generate the same digest concurrently.
+            shards.STAGE = stage / "generation"
+            index = shards.prepare(root, binding, "complete", previous, options[0], preparation=True)
+            payloads = stage / "shards"
+            payloads.mkdir()
+            for digest in sorted(set(index["entries"].values())):
+                payload = root / shards.transport_payload(digest)
+                shutil.move(payload, payloads / payload.name)
+            (stage / "project.json").write_text(json.dumps(index, separators=(",", ":")) + "\n")
+            files = list(payloads.iterdir())
+            material = dict(referenced=0, bundled=len(files), bundled_bytes=sum(p.stat().st_size for p in files))
+            layers = ("dependency",)
+        with tarfile.open(stage / "native.tar.gz", "w:gz", compresslevel=1) as archive:
+            for path in native_members(layers):
+                archive.add(root / path, arcname=str(path), filter=keep_member)
+        actions.write_small_record(stage / "preparation.json", context | {
+            "partition": actions.partition_path(root), "elan_key": actions.elan_key(root)})
+        parent = os.open(destination.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(parent, fcntl.LOCK_EX)
             publish(stage)
-            observe(material=material)
-    finally:
-        os.close(parent)
+        finally:
+            os.close(parent)
+        observe(material=material)
 
 
 try:

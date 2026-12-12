@@ -709,7 +709,13 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "reuse-module-index") {
-        return staged_compiler::runtime::reuse(&args[1..]);
+        return staged_compiler::runtime::module_index(&args[1..], true);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "assemble-module-index")
+    {
+        return staged_compiler::runtime::module_index(&args[1..], false);
     }
     if args
         .first()

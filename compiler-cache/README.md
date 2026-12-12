@@ -1,5 +1,11 @@
 # Lean compiler module restore
 
+## Assembling a new module index
+
+Run `trureturing-compiler-publication assemble-module-index PLAN PARTIALS` after resolving the physical shards, splits and compiler assembly identities. PLAN supplies the targets, shards and inherited receipts. PARTIALS is a JSON object keyed by shard name with any replacement receipts. A matching inherited receipt takes precedence. Report receipts must carry the planned key. Both kinds require matching members, fingerprints and any planned assembly identity.
+
+The command writes the compact ASCII JSON index to stdout without a trailing newline. It includes compiler environment data when present and records import verification for a coherent plan. An unavailable historical index, incomplete receipt set or invalid partition fails with exit 1 before output. The caller confirms remote availability and stages the returned bytes.
+
 ## Reusing a staged module index
 
 On a staging retry, run `trureturing-compiler-publication reuse-module-index PLAN INDEX` with the original publication plan and the downloaded immutable index. The command emits the input index unchanged after validation. A mismatched plan or index exits 1 before any output. It accepts another physical partition of the same inputs when the declared members and fingerprints match. Historical compiler indexes use the original fingerprint domain without a publication kind.

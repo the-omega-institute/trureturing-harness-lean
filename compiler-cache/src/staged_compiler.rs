@@ -325,7 +325,7 @@ pub mod runtime {
         }
     }
 
-    fn assemble(plan: &Value, partials: &Value) -> Result<Vec<u8>> {
+    pub(crate) fn assemble(plan: &Value, partials: &Value) -> Result<Vec<u8>> {
         if truthy(&plan["historical_index"]) {
             return Err("historical compiler index unavailable".into());
         }
@@ -439,7 +439,7 @@ pub mod runtime {
         }
     }
 
-    fn check_plan(plan: &Value, index: &Value) -> Result<()> {
+    pub(crate) fn check_plan(plan: &Value, index: &Value) -> Result<()> {
         let expected_kind = if truthy(&plan["historical_index"]) {
             &Value::Null
         } else {

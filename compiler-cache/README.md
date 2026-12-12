@@ -12,6 +12,14 @@ On a staging retry, run `trureturing-compiler-publication reuse-module-index PLA
 
 Verus checks the source tag, supported layouts, plan comparisons, membership and fingerprint gate, and import evidence decisions. File reads, JSON decoding, field observations, grouping and SHA-256 remain trusted. The caller still needs to confirm the availability and content of each physical asset before publishing.
 
+## Staging the candidate index
+
+The protected compiler or report publisher runs `trureturing-compiler-publication stage-module-index PLAN PARTIALS` from the source checkout. Supply a resolved plan and shard receipts in the same format as `assemble-module-index`. A matching staged or final index takes precedence over the receipts. Each shard must match its declared Release asset. The command checks the candidate after upload, returns its bytes on stdout and leaves verification and final publication to the subsequent jobs.
+
+The report writer receives `report_sha256` through `GITHUB_OUTPUT`. A retry that reuses an uploaded index also receives `candidate_sha256`. With `LEAN_MODULE_ACTIONS_CACHE=1` the existing Actions transport stores the verified bytes under the source-specific index key. Cache transport failure is nonfatal.
+
+Verus checks admission against the workflow, source identity and tag, the shard confirmation decisions, and the rules for upload, empty reservation recovery and readback. Git and GitHub responses, filesystem and JSON operations, hashing and cache transport are trusted inputs. The caller still resolves split layouts and compiler assembly receipts.
+
 ## Verified module index transfer
 
 `trureturing-compiler-publication promote-module-index [--check-published] compiler|report VERSION` reads the matching `LEAN_COMPILER_VERIFIED_INDEX_SHA256` or `LEAN_REPORT_VERIFIED_INDEX_SHA256`. The protected publisher supplies that digest from verification or report readback. The addressed release and its source tag must match the digest-checked staged index. Reports must also name the corresponding compiler version and share history with the current report. Every physical shard must be available with the declared length and digest.

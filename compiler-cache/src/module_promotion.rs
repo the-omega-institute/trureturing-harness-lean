@@ -1,4 +1,4 @@
-//! Final transfer of a protected, verified module index.
+//! Protected transfer and promotion of a module index.
 use crate::publication_policy::{equal_bytes, lowercase_hex};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
@@ -58,6 +58,13 @@ enum Transfer {
     Recover,
     ReadBack,
     Conflict,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (protected && addressed && checkout@ == source@ && source@.len() == 40)
+))]
+fn stage_allowed(protected: bool, addressed: bool, checkout: &[u8], source: &[u8]) -> bool {
+    protected && addressed && source.len() == 40 && equal_bytes(checkout, source)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
@@ -597,15 +604,19 @@ pub mod runtime {
     }
 
     fn matches(asset: &Value, data: &[u8], digest: &str) -> bool {
-        asset["name"] == FINAL
+        same_asset(asset, FINAL, data, digest)
+    }
+
+    fn same_asset(asset: &Value, name: &str, data: &[u8], digest: &str) -> bool {
+        asset["name"] == name
             && asset["state"] == "uploaded"
             && asset["size"] == data.len()
             && asset["digest"] == digest
     }
 
-    fn upload(tag: &str, data: &[u8]) -> Result<Value> {
+    fn upload(tag: &str, name: &str, data: &[u8]) -> Result<Value> {
         let dir = Scratch::new()?;
-        let file = dir.0.join(FINAL);
+        let file = dir.0.join(name);
         fs::write(&file, data)?;
         let out = gh()
             .args(["release", "upload", tag, "-R", REPO])
@@ -616,30 +627,36 @@ pub mod runtime {
         if !regular(&refreshed, tag) {
             return Err("module release changed during upload".into());
         }
-        if let Some(item) = assets(&refreshed)?.get(FINAL) {
+        if let Some(item) = assets(&refreshed)?.get(name) {
             return Ok((*item).clone());
         }
         checked(out)?;
         Err("missing uploaded index".into())
     }
 
-    fn finalize(release: &Value, tag: &str, report: bool, data: &[u8], digest: &str) -> Result<()> {
-        let mut stored = assets(release)?.get(FINAL).map(|asset| (*asset).clone());
+    fn store_index(
+        release: &Value,
+        tag: &str,
+        name: &str,
+        data: &[u8],
+        digest: &str,
+    ) -> Result<Value> {
+        let mut stored = assets(release)?.get(name).map(|asset| (*asset).clone());
         let mut recovered = false;
         let mut uploaded = false;
-        let mut final_asset = loop {
+        loop {
             let item = stored.as_ref().unwrap_or(&Value::Null);
             match transfer(
                 stored.is_some(),
-                item["name"] == FINAL,
+                item["name"] == name,
                 item["state"] == "starter",
                 item["size"] == 0,
                 recovered,
                 item["state"] == "uploaded",
-                matches(item, data, digest),
+                same_asset(item, name, data, digest),
             ) {
                 Transfer::Upload if !uploaded => {
-                    stored = Some(upload(tag, data)?);
+                    stored = Some(upload(tag, name, data)?);
                     uploaded = true;
                 }
                 Transfer::Recover => {
@@ -652,10 +669,14 @@ pub mod runtime {
                     uploaded = false;
                     stored = None;
                 }
-                Transfer::ReadBack => break stored.unwrap(),
-                _ => return Err("immutable Release asset conflicts: index.json".into()),
+                Transfer::ReadBack => return Ok(stored.unwrap()),
+                _ => return Err(format!("immutable Release asset conflicts: {name}").into()),
             }
-        };
+        }
+    }
+
+    fn finalize(release: &Value, tag: &str, report: bool, data: &[u8], digest: &str) -> Result<()> {
+        let mut final_asset = store_index(release, tag, FINAL, data, digest)?;
         let readback = read_bytes(&final_asset)?;
         if !equal_bytes(&readback, data) {
             return Err("final index differs from verified input".into());
@@ -686,6 +707,176 @@ pub mod runtime {
             return Err("acceptance label update did not persist".into());
         }
         Ok(())
+    }
+
+    fn create_release(tag: &str, source: &str, report: bool) -> Result<Value> {
+        let (title, purpose) = if report {
+            (
+                "Lean module report",
+                "Tools use this report to read verification results by module.",
+            )
+        } else {
+            (
+                "Lean compilation cache",
+                "CI uses this cache to restore compiled Lean modules.",
+            )
+        };
+        let title = format!("{title} · {}", &source[..8]);
+        let body = format!(
+            "{purpose} Available after index verification. [Download the latest Truth snapshot and DAG](https://github.com/{REPO}/releases/latest)"
+        );
+        let response = api("releases")
+            .args([
+                "-X",
+                "POST",
+                "-f",
+                &format!("tag_name={tag}"),
+                "-f",
+                &format!("target_commitish={source}"),
+                "-f",
+                &format!("name={title}"),
+                "-f",
+                &format!("body={body}"),
+                "-f",
+                "make_latest=false",
+            ])
+            .output()?;
+        if !response.status.success() {
+            // A concurrent planner may have created the same addressed release.
+            if let Some(found) = optional(&format!("releases/tags/{tag}"))? {
+                return Ok(found);
+            }
+        }
+        Ok(serde_json::from_slice(&checked(response)?)?)
+    }
+
+    fn cache_candidate(tag: &str, digest: &str, data: &[u8]) -> Result<()> {
+        if env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() != Ok("1") {
+            return Ok(());
+        }
+        let dir = Scratch::new()?;
+        let file = dir.0.join(FINAL);
+        fs::write(&file, data)?;
+        let key = format!(
+            "lean-module-index-{}",
+            tag.strip_prefix("lean-modules-")
+                .ok_or("invalid module tag")?
+        );
+        let saved = Command::new("node")
+            .args([
+                ".github/actions/lean-cache-shards/run.mjs",
+                "module-put",
+                &key,
+                digest,
+            ])
+            .arg(file)
+            .stdout(std::process::Stdio::null())
+            .status();
+        if !saved.is_ok_and(|s| s.success()) {
+            eprintln!("Actions cache put unavailable for {key}");
+        }
+        Ok(())
+    }
+
+    fn stage_bytes(args: &[OsString]) -> Result<Vec<u8>> {
+        use crate::staged_compiler::runtime::{assemble, check_plan};
+        use std::io::Write;
+        let [plan_path, partials] = args else {
+            return Err("usage: stage-module-index PLAN PARTIALS".into());
+        };
+        let plan: Value = serde_json::from_slice(&fs::read(plan_path)?)?;
+        let report = match field(&plan, "kind")? {
+            "compiler" => false,
+            "report" => true,
+            _ => return Err("invalid publication kind".into()),
+        };
+        let tag = field(&plan, "version")?;
+        let source = field(&plan, "source")?;
+        let protected = writer(
+            env::var("GITHUB_REPOSITORY")?.as_bytes(),
+            check_publisher(report).is_ok(),
+        );
+        let head = String::from_utf8(checked(
+            Command::new("git").args(["rev-parse", "HEAD"]).output()?,
+        )?)?;
+        if plan["schema"] != "lean-module-shards-v1"
+            || !stage_allowed(
+                protected,
+                addressed_tag(tag.as_bytes(), source.as_bytes(), report),
+                head.trim_end().as_bytes(),
+                source.as_bytes(),
+            )
+        {
+            return Err("invalid publisher or checkout for staging".into());
+        }
+        let prior = optional(&format!("releases/tags/{tag}"))?;
+        if let Some(r) = &prior {
+            check_source(r, tag, source)?;
+        }
+        let existing = match &prior {
+            None => None,
+            Some(r) => {
+                let catalog = assets(r)?;
+                [CANDIDATE, FINAL]
+                    .into_iter()
+                    .filter_map(|n| catalog.get(n))
+                    .find(|v| v["state"] == "uploaded")
+                    .copied()
+            }
+        };
+        let bytes = match existing {
+            Some(asset) => read_bytes(asset)?,
+            None => assemble(&plan, &serde_json::from_slice(&fs::read(partials)?)?)?,
+        };
+        if bytes.len() as u64 > LIMIT {
+            return Err("invalid candidate index size".into());
+        }
+        let index: Value = serde_json::from_slice(&bytes)?;
+        if existing.is_some() {
+            check_plan(&plan, &index)?;
+        }
+        let empty = json!({"assets":[]});
+        check_shards(&index, prior.as_ref().unwrap_or(&empty), report, true)?;
+        let created;
+        let release = match prior.as_ref() {
+            Some(r) => r,
+            None => {
+                created = create_release(tag, source, report)?;
+                check_source(&created, tag, source)?;
+                &created
+            }
+        };
+        let digest = sha(&bytes);
+        let stored = store_index(release, tag, CANDIDATE, &bytes, &format!("sha256:{digest}"))?;
+        let body = read_bytes(&stored)?;
+        if !equal_bytes(&bytes, &body) {
+            return Err("staged candidate readback differs".into());
+        }
+        cache_candidate(tag, &digest, &body)?;
+        if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|p| !p.is_empty()) {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            if existing.is_some() {
+                writeln!(file, "candidate_sha256={digest}")?;
+            }
+            if report {
+                writeln!(file, "report_sha256={digest}")?;
+            }
+        }
+        Ok(body)
+    }
+
+    pub fn stage(args: &[OsString]) -> ExitCode {
+        use std::io::Write;
+        match stage_bytes(args).and_then(|data| Ok(std::io::stdout().lock().write_all(&data)?)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn execute(args: &[OsString]) -> Result<Value> {
@@ -723,9 +914,14 @@ pub mod runtime {
             return Err("invalid verified index digest".into());
         }
         let release = get(&format!("releases/tags/{tag}"))?;
+        check_source(&release, tag, source)?;
+        promote(&release, tag, source, kind, report, audit, &expected)
+    }
+
+    fn check_source(release: &Value, tag: &str, source: &str) -> Result<()> {
         let reference = get(&format!("git/ref/tags/{tag}"))?;
         let identity = Release {
-            tag: field(&release, "tag_name")?.as_bytes(),
+            tag: field(release, "tag_name")?.as_bytes(),
             draft: release["draft"].as_bool().ok_or("missing draft flag")?,
             prerelease: release["prerelease"]
                 .as_bool()
@@ -737,7 +933,19 @@ pub mod runtime {
         if !release_matches(tag.as_bytes(), source.as_bytes(), &identity) {
             return Err("module tag differs from its claimed source".into());
         }
-        let catalog = assets(&release)?;
+        Ok(())
+    }
+
+    fn promote(
+        release: &Value,
+        tag: &str,
+        source: &str,
+        kind: &str,
+        report: bool,
+        audit: bool,
+        expected: &str,
+    ) -> Result<Value> {
+        let catalog = assets(release)?;
         let candidate = [CANDIDATE, FINAL]
             .into_iter()
             .filter_map(|name| catalog.get(name))
@@ -763,7 +971,7 @@ pub mod runtime {
         if report {
             report_history(&index, source)?;
         }
-        let pending = check_shards(&index, &release, report, audit)?;
+        let pending = check_shards(&index, release, report, audit)?;
         let digest = format!("sha256:{expected}");
         let status = if audit {
             let asset = catalog.get(FINAL).ok_or("missing final index")?;
@@ -799,9 +1007,9 @@ pub mod runtime {
                 }
             }
             if let Some((title, body)) =
-                crate::module_page::runtime::update(&index, &release, report)?
+                crate::module_page::runtime::update(&index, release, report)?
             {
-                let id = identifier(&release)?;
+                let id = identifier(release)?;
                 let updated: Value = serde_json::from_slice(&checked(
                     api(&format!("releases/{id}"))
                         .args([
@@ -824,7 +1032,7 @@ pub mod runtime {
             }
             clear_labels(pending)?;
             // Replace a temporary index fingerprint directly with the acceptance label after readback.
-            finalize(&release, tag, report, &data, &digest)?;
+            finalize(release, tag, report, &data, &digest)?;
             "published"
         };
         Ok(json!({"version":tag,"status":status}))

@@ -1,5 +1,11 @@
 # Lean compiler module restore
 
+## Recovering physical shard receipts
+
+Run `trureturing-compiler-publication recover-module-receipts PLAN` with a compiler or report plan scoped to the missing physical shards. The command reads release catalogs and emits a JSON object keyed by shard name for `assemble-module-index` or `stage-module-index`. It leaves unavailable shards out of the result. Callers still choose splits and coherent compiler dependencies before recovery.
+
+The lookup scans unfinished publications up to the base version, includes current overflow parts and skips unit catalogs. A source-only plan searches only the current source. Each selected asset must match the planned fingerprint by label or gzip header. Conflicting compiler receipts fail. Report conflicts require a unique current-source digest and a tag pointing to the planned source commit.
+
 ## Assembling a new module index
 
 Run `trureturing-compiler-publication assemble-module-index PLAN PARTIALS` after resolving the physical shards, splits and compiler assembly identities. PLAN supplies the targets, shards and inherited receipts. PARTIALS is a JSON object keyed by shard name with any replacement receipts. A matching inherited receipt takes precedence. Report receipts must carry the planned key. Both kinds require matching members, fingerprints and any planned assembly identity.

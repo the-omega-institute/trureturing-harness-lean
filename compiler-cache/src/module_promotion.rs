@@ -53,6 +53,44 @@ fn all_confirmed(statuses: &[u8]) -> bool {
     true
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok ==> uploaded && size > 0 && digest@.len() == 64,
+    ok ==> forall|i: int| 0 <= i < 64 ==>
+        (('0' as u8) <= (#[trigger] digest@[i]) <= ('9' as u8)
+         || ('a' as u8) <= digest@[i] <= ('f' as u8))
+))]
+fn receipt_metadata(uploaded: bool, size: u64, digest: &[u8]) -> bool {
+    uploaded && size > 0 && lowercase_hex(digest, 64)
+}
+
+enum Resolution {
+    Keep,
+    CheckOwner,
+    Reject,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result is Keep) == (!different && !owner_conflict),
+    (result is CheckOwner) == (different && report && owned && !owner_conflict),
+    (result is Reject) == (owner_conflict || (different && (!report || !owned)))
+))]
+fn resolve_receipt(report: bool, different: bool, owned: bool, owner_conflict: bool) -> Resolution {
+    if owner_conflict || (different && (!report || !owned)) {
+        Resolution::Reject
+    } else if different {
+        Resolution::CheckOwner
+    } else {
+        Resolution::Keep
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (commit && target@ == source@ && source@.len() == 40)
+))]
+fn receipt_source(commit: bool, target: &[u8], source: &[u8]) -> bool {
+    commit && source.len() == 40 && equal_bytes(target, source)
+}
+
 enum Transfer {
     Upload,
     Recover,
@@ -776,6 +814,209 @@ pub mod runtime {
             eprintln!("Actions cache put unavailable for {key}");
         }
         Ok(())
+    }
+
+    fn candidate_tags(plan: &Value, report: bool) -> Result<Vec<String>> {
+        let tag = field(plan, "version")?;
+        let mut tags = vec![tag.to_owned()];
+        let mut seen = BTreeSet::from([tag.to_owned()]);
+        if plan["source_only"] != true {
+            const QUERY: &str = "query($cursor:String){repository(owner:\"the-omega-institute\",name:\"trureturing\"){refs(refPrefix:\"refs/tags/\",query:\"lean-modules-\",first:100,after:$cursor,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name} pageInfo{endCursor hasNextPage}}}}";
+            let mut cursor = None;
+            let mut cursors = BTreeSet::new();
+            'pages: loop {
+                let mut cmd = gh();
+                cmd.args(["api", "graphql", "-f", &format!("query={QUERY}")]);
+                if let Some(value) = cursor {
+                    cmd.args(["-f", &format!("cursor={value}")]);
+                }
+                let page: Value = serde_json::from_slice(&checked(cmd.output()?)?)?;
+                let refs = &page["data"]["repository"]["refs"];
+                for item in refs["nodes"].as_array().ok_or("invalid release tag page")? {
+                    let name = field(item, "name")?;
+                    if plan["base_version"] == name {
+                        break 'pages;
+                    }
+                    if shard_owner(name, report) && seen.insert(name.to_owned()) {
+                        tags.push(name.to_owned());
+                    }
+                }
+                let info = &refs["pageInfo"];
+                if !info["hasNextPage"]
+                    .as_bool()
+                    .ok_or("invalid release tag pagination")?
+                {
+                    break;
+                }
+                let value = field(info, "endCursor")?.to_owned();
+                if value.is_empty() || !cursors.insert(value.clone()) {
+                    return Err("invalid release tag cursor".into());
+                }
+                cursor = Some(value);
+            }
+        }
+        // Sibling jobs may have published overflow parts since the tag scan.
+        let prefix = format!("{tag}-part-");
+        let extra = get(&format!("git/matching-refs/tags/{prefix}"))?;
+        for item in extra.as_array().ok_or("invalid overflow tags")? {
+            let name = field(item, "ref")?
+                .strip_prefix("refs/tags/")
+                .ok_or("invalid tag ref")?;
+            if name.starts_with(&prefix)
+                && shard_owner(name, report)
+                && seen.insert(name.to_owned())
+            {
+                tags.push(name.to_owned());
+            }
+        }
+        // Parts from 10,000,000 onward are compiler unit catalogs.
+        tags.retain(|s| {
+            s.split_once("-part-")
+                .is_none_or(|(_, part)| part.len() < 8)
+        });
+        Ok(tags)
+    }
+
+    fn checkpoint_header(asset: &Value, fp: &str) -> Result<bool> {
+        if !label(asset).is_empty() {
+            return Ok(label(asset) == fp);
+        }
+        if asset["size"].as_u64().unwrap_or(0) < 75 {
+            return Ok(false);
+        }
+        let bytes = checked(
+            api(&format!("releases/assets/{}", identifier(asset)?))
+                .args([
+                    "-H",
+                    "Accept: application/octet-stream",
+                    "-H",
+                    "Range: bytes=0-74",
+                ])
+                .output()?,
+        )?;
+        Ok(bytes.len() == 75
+            && bytes[..4] == [0x1f, 0x8b, 8, 8]
+            && bytes[10..74] == *fp.as_bytes()
+            && bytes[74] == 0)
+    }
+
+    fn recover_bytes(args: &[OsString]) -> Result<Vec<u8>> {
+        let [path] = args else {
+            return Err("usage: recover-module-receipts PLAN".into());
+        };
+        let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let report = match field(&plan, "kind")? {
+            "compiler" => false,
+            "report" => true,
+            _ => return Err("invalid publication kind".into()),
+        };
+        let tag = field(&plan, "version")?;
+        let source = field(&plan, "source")?;
+        if plan["schema"] != "lean-module-shards-v1"
+            || !addressed_tag(tag.as_bytes(), source.as_bytes(), report)
+        {
+            return Err("invalid publication plan".into());
+        }
+        let mut expected = BTreeMap::new();
+        let mathlib = field(&plan, "mathlib")?;
+        for (name, row) in plan["shards"].as_object().ok_or("missing planned shards")? {
+            let fp = field(row, "fingerprint")?;
+            if !lowercase_hex(fp.as_bytes(), 64) {
+                return Err("invalid planned fingerprint".into());
+            }
+            expected.insert(field(row, "asset")?.to_owned(), (name, row.clone()));
+            if !report && row.get("assembly").is_none() {
+                let key = format!("{mathlib}-{name}");
+                let legacy = format!("{key}.tar.gz");
+                let mut alternative = row.clone();
+                alternative["asset"] = json!(legacy);
+                alternative["key"] = json!(key);
+                expected.entry(legacy).or_insert((name, alternative));
+            }
+        }
+        let mut receipts: BTreeMap<&str, Value> = BTreeMap::new();
+        let mut owned: BTreeMap<&str, Value> = BTreeMap::new();
+        let mut different = BTreeSet::new();
+        let mut disputed = BTreeSet::new();
+        let prefix = format!("{tag}-part-");
+        for owner in candidate_tags(&plan, report)? {
+            let Some(release) = optional(&format!("releases/tags/{owner}"))? else {
+                continue;
+            };
+            if release["tag_name"] != owner || release["draft"] != false {
+                return Err("unexpected module release".into());
+            }
+            for (asset_name, asset) in assets(&release)? {
+                let Some((name, row)) = expected.get(asset_name) else {
+                    continue;
+                };
+                let name = name.as_str();
+                let raw = asset["digest"].as_str().unwrap_or_default();
+                let digest = raw.strip_prefix("sha256:").unwrap_or(raw);
+                if !receipt_metadata(
+                    asset["state"] == "uploaded",
+                    asset["size"].as_u64().unwrap_or(0),
+                    digest.as_bytes(),
+                ) || !checkpoint_header(asset, field(row, "fingerprint")?)?
+                {
+                    continue;
+                }
+                let mut candidate = row.clone();
+                candidate["version"] = json!(owner);
+                candidate["bytes"] = asset["size"].clone();
+                candidate["sha256"] = json!(digest);
+                if report
+                    && (owner == tag || owner.starts_with(&prefix))
+                    && owned.entry(name).or_insert_with(|| candidate.clone())["sha256"] != digest
+                {
+                    disputed.insert(name);
+                }
+                if receipts.entry(name).or_insert(candidate)["sha256"] != digest {
+                    different.insert(name);
+                }
+            }
+        }
+        let mut checked_tags = BTreeSet::new();
+        for (name, row) in &mut receipts {
+            match resolve_receipt(
+                report,
+                different.contains(name),
+                owned.contains_key(name),
+                disputed.contains(name),
+            ) {
+                Resolution::Keep => (),
+                Resolution::Reject => {
+                    return Err(format!("conflicting partials for module shard: {name}").into());
+                }
+                Resolution::CheckOwner => {
+                    let candidate = owned.remove(name).ok_or("missing owned receipt")?;
+                    let owner = field(&candidate, "version")?;
+                    if checked_tags.insert(owner.to_owned()) {
+                        let object = &get(&format!("git/ref/tags/{owner}"))?["object"];
+                        if !receipt_source(
+                            object["type"] == "commit",
+                            field(object, "sha")?.as_bytes(),
+                            source.as_bytes(),
+                        ) {
+                            return Err("module tag differs from its claimed source".into());
+                        }
+                    }
+                    *row = candidate;
+                }
+            }
+        }
+        Ok(serde_json::to_vec(&receipts)?)
+    }
+
+    pub fn recover(args: &[OsString]) -> ExitCode {
+        use std::io::Write;
+        match recover_bytes(args).and_then(|data| Ok(std::io::stdout().lock().write_all(&data)?)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn stage_bytes(args: &[OsString]) -> Result<Vec<u8>> {

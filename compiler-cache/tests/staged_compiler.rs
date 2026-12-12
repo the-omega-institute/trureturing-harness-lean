@@ -241,6 +241,206 @@ fn reuse_immutable_index_after_repartition() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn stage_candidate_before_final_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    let source = "a".repeat(40);
+    let repo = "the-omega-institute/trureturing";
+    for (case, writes, ok) in [
+        ("initial", "upload\ncache\n", true),
+        ("concurrent", "upload\ncache\n", true),
+        ("report", "upload\ncache\n", true),
+        ("created", "create\nupload\ncache\n", true),
+        ("resume", "cache\n", true),
+        ("final", "upload\ncache\n", true),
+        ("starter", "delete\nupload\ncache\n", true),
+        ("occupied", "", false),
+        ("conflict", "", false),
+        ("corrupt", "upload\n", false),
+        ("bad-source", "", false),
+        ("bad-tag", "", false),
+        ("unprotected", "", false),
+        ("missing", "", false),
+        ("cache-unavailable", "upload\ncache\n", true),
+    ] {
+        let dir = Fixture::new(&format!("stage-{case}"));
+        let report = case == "report";
+        let suffix = if report { "-report" } else { "" };
+        let kind = if report { "report" } else { "compiler" };
+        let tag = format!("lean-modules-{source}{suffix}");
+        let schema = "lean-module-shards-v1";
+        let fingerprint = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&json!([[schema, kind], "mathlib", [["A", "key"]]])).unwrap()
+            )
+        );
+        let digest = "b".repeat(64);
+        let owner = if case == "created" {
+            format!("lean-modules-{}", "c".repeat(40))
+        } else {
+            tag.clone()
+        };
+        let mut index = json!({"schema":schema,"source":source,"kind":kind,"version":tag,"mathlib":"mathlib",
+            "targets":{"A":{"key":"key","shard":"one"}},"shards":{"one":{"members":["A"],"key":"abc","version":owner,
+            "asset":"a.tar.gz","bytes":31,"sha256":digest,"fingerprint":fingerprint}}});
+        if report {
+            index["compiler_version"] = json!(format!("lean-modules-{source}"));
+        }
+        let mut plan = index.clone();
+        plan["inherited"] = json!({});
+        let data = serde_json::to_vec(&index).unwrap();
+        let hash = format!("{:x}", Sha256::digest(&data));
+        dir.file("plan", plan.to_string());
+        dir.file(
+            "partials",
+            if case == "resume" {
+                String::from("unused")
+            } else {
+                index["shards"].to_string()
+            },
+        );
+        dir.file("data", &data);
+        let shard = json!({"id":7,"name":"a.tar.gz","state":"uploaded","size":31,"digest":format!("sha256:{digest}")});
+        let candidate = json!({"name":"candidate-index.json","id":11,"state":"uploaded","size":data.len(),"digest":format!("sha256:{hash}")});
+        let release = |tag: &str, rows: &[Value]| json!({"tag_name":tag,"id":10,"assets":rows,"draft":false,"prerelease":false});
+        dir.file(
+            "prior",
+            release(&owner, std::slice::from_ref(&shard)).to_string(),
+        );
+        let mut entries = if matches!(case, "created" | "missing") {
+            vec![]
+        } else {
+            vec![shard]
+        };
+        if matches!(case, "starter" | "occupied") {
+            entries.push(json!({"name":"candidate-index.json","id":14,"state":"starter","size":u64::from(case=="occupied")}));
+        }
+        if matches!(case, "resume" | "final" | "conflict") {
+            let mut stored = candidate.clone();
+            if case == "conflict" {
+                plan["targets"]["A"]["key"] = json!("changed");
+                dir.file("plan", plan.to_string());
+            }
+            if case == "final" {
+                stored["name"] = json!("index.json");
+            }
+            entries.push(stored);
+        }
+        dir.file("before", release(&tag, &entries).to_string());
+        dir.file("after", release(&tag, &[candidate]).to_string());
+        dir.file("reference",json!({"ref":format!("refs/tags/{tag}"),"object":{"type":"commit","sha":if case=="bad-tag" {"bad"} else {&source}}}).to_string());
+        let git = dir.file(
+            "git",
+            r#"#!/bin/sh
+set -eu
+[ "$1" = rev-parse ]
+echo "$SOURCE"
+"#,
+        );
+        let gh=dir.file("gh",r#"#!/bin/sh
+set -eu
+if [ "$1" = release ]; then
+    [ "$2" = upload ] && [ "$3" = "$TAG" ] && [ "$4" = -R ] && [ "$5" = the-omega-institute/trureturing ] || exit 25
+    [ "$(basename "$6")" = candidate-index.json ]
+    cmp "$6" data
+    echo upload >> writes
+    if [ "$CASE" = concurrent ]; then exit 1; fi
+    exit 0
+fi
+case "$3" in
+    */git/ref/tags/*) cat reference ;;
+    */releases/tags/lean-modules-c*) cat prior ;;
+    */releases/tags/*)
+        if grep -q upload writes; then cat after
+        elif [ "$CASE" = created ] && ! grep -q create writes; then echo '(HTTP 404)' >&2; exit 1
+        else cat before; fi ;;
+    */releases)
+        [ "$5" = POST ]
+        echo create >> writes
+        cat before ;;
+    */releases/assets/14) [ "$5" = DELETE ]; echo delete >> writes ;;
+    */releases/assets/11)
+        if [ "$CASE" = corrupt ]; then echo different; else cat data; fi ;;
+    *) exit 31 ;;
+esac
+"#);
+        let node = dir.file(
+            "node",
+            r#"#!/bin/sh
+set -eu
+[ "$2" = module-put ]
+[ "$3" = "$KEY" ]
+[ "$4" = "$HASH" ]
+cmp "$5" data
+echo cache >> writes
+[ "$CASE" != cache-unavailable ]
+"#,
+        );
+        for exe in [git, gh, node] {
+            fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = dir.file("output", "");
+        let log = dir.file("writes", "");
+        let workflow = if report { "report" } else { "cache" };
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .args(["stage-module-index", "plan", "partials"])
+            .env("CASE", case)
+            .env(
+                "SOURCE",
+                if case == "bad-source" {
+                    "wrong"
+                } else {
+                    &source
+                },
+            )
+            .env("TAG", &tag)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+            .env("GITHUB_OUTPUT", &output)
+            .env("KEY", format!("lean-module-index-{source}{suffix}"))
+            .env("HASH", &hash)
+            .env("GITHUB_REPOSITORY", repo)
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", "refs/heads/dev")
+            .env(
+                "GITHUB_REF_PROTECTED",
+                if case == "unprotected" {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{repo}/.github/workflows/{workflow}-release-publish.yml@refs/heads/dev"),
+            )
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(if ok { 0 } else { 1 }),
+            "{case} {result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            writes,
+            "{case} {result:?}"
+        );
+        assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
+        let expected = match case {
+            "report" => format!("report_sha256={hash}\n"),
+            "resume" | "final" => format!("candidate_sha256={hash}\n"),
+            _ => String::new(),
+        };
+        assert_eq!(fs::read_to_string(output).unwrap(), expected, "{case}");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn promote_verified_indexes_without_live_writes() {
     use std::os::unix::fs::PermissionsExt;
     let source = "a".repeat(40);

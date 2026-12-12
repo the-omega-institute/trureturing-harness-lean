@@ -43,3 +43,19 @@ CI builds Linux x86-64, Linux ARM64 and macOS ARM64 assets and uses the extracte
 COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
+
+## Probe a theorem against pinned Mathlib
+
+Research operators can ask whether a single `exact?` invocation closes a candidate
+before assigning a proof task. Put the bare `theorem` statement in a file and run
+
+```sh
+trureturing-compiled-judge-runtime --host-root "$lane" bindonly-probe "$statement" "$flight" 600
+```
+
+The flight ID and timeout are optional. The command runs `make lean LEAN_TARGETS=Mathlib`
+in the selected lane and checks the generated file through the managed cache reader.
+The timeout applies to Lean after preparation. The `.lean`, `.ensure.log` and `.out`
+files are under `.lake/bindonly-probe/`. The `BINDONLY_PROBE` line reports
+`closed` (exit 3), `open` (exit 0), or `error` (exit 2). An open search, including
+a timeout, leaves the research question undecided. Check the saved output for details.

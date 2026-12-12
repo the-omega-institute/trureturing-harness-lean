@@ -1269,6 +1269,35 @@
       }
     },
     {
+      "path": "tools/compiled-judge-runtime/src/bindonly.rs",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/main.rs",
+            "operation": "verify.compiled-judge-runtime-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/compiled-judge-runtime/src/main.rs",
       "owner": "compiled-judge-runtime",
       "surface": "product",

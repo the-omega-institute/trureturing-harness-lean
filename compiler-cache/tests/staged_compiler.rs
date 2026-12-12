@@ -439,6 +439,9 @@ fn replay_saved_compiler_plan() {
         ("failed", 1),
         ("bad-release", 1),
         ("bad-capacity", 1),
+        ("dirty", 1),
+        ("moved", 1),
+        ("during-download", 1),
     ] {
         let dir = Fixture::new(&format!("replay-{case}"));
         let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler",
@@ -482,7 +485,17 @@ fn replay_saved_compiler_plan() {
         );
         let git = dir.file(
             "git",
-            "#!/bin/sh\nset -eu\n[ \"$*\" = 'rev-parse HEAD' ]\necho \"$SOURCE\"\n",
+            r#"#!/bin/sh
+set -eu
+case "$*" in
+  'rev-parse HEAD') echo "$SOURCE" ;;
+  '--no-optional-locks -C . status --porcelain=v1 --untracked-files=all -- *.lean lean-toolchain *lake-manifest.json *lakefile.toml Meta/tools-release.json lean-report-inputs.json src/D5Checks/*.py src/OmegaChecks/*.py')
+    if [ "$CASE" = dirty ] || { [ "$CASE" = during-download ] && [ -e calls ]; }; then echo '?? Extra.lean'; fi ;;
+  '--no-optional-locks -C . rev-parse --verify HEAD')
+    if [ "$CASE" = moved ]; then echo other; else echo "$SOURCE"; fi ;;
+  *) exit 23 ;;
+esac
+"#,
         );
         let gh = dir.file(
             "gh",
@@ -547,7 +560,7 @@ esac
             "{case}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        if matches!(case, "unprotected" | "bad-capacity") {
+        if matches!(case, "unprotected" | "bad-capacity" | "dirty" | "moved") {
             assert!(!dir.0.join("calls").exists());
         }
         if code == 0 {

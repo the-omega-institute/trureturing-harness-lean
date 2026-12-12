@@ -1374,6 +1374,22 @@ pub mod runtime {
         assemble(&plan, &rows)
     }
 
+    fn verify_checkout(source: &str) -> Result<()> {
+        let root = std::path::Path::new(".");
+        let status =
+            crate::input_status(root, crate::git).map_err(|_| "cannot inspect compiler inputs")?;
+        let head = crate::git(root, &["rev-parse", "--verify", "HEAD"], &[])
+            .map_err(|_| "cannot resolve compiler checkout")?;
+        if !crate::publication_policy::clean_checkout(
+            source.as_bytes(),
+            head.as_bytes(),
+            status.as_bytes(),
+        ) {
+            return Err("compiler inputs differ from the checked-out commit".into());
+        }
+        Ok(())
+    }
+
     fn replay() -> Result<ExitCode> {
         use std::io::Write;
         crate::module_publication::runtime::admit_compiler_plan()?;
@@ -1387,6 +1403,7 @@ pub mod runtime {
         if !commit_id(source.as_bytes()) {
             return Err("invalid compiler checkout".into());
         }
+        verify_checkout(source)?;
         let tag = format!("lean-modules-{source}");
         let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
             return Ok(ExitCode::from(3));
@@ -1414,6 +1431,7 @@ pub mod runtime {
         }
         let lanes = plan["lanes"].as_array().ok_or("invalid saved lanes")?;
         plan["shards"].as_object().ok_or("invalid saved shards")?;
+        verify_checkout(source)?;
         std::io::stdout().lock().write_all(&data)?;
         if let Some(output) = env::var_os("GITHUB_OUTPUT").filter(|s| !s.is_empty()) {
             let mut file = fs::OpenOptions::new()

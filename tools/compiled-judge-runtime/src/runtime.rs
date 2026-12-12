@@ -159,6 +159,9 @@ mod native {
             "tools/StrataLint.Engine/Snapshot/RawLeanReportArtifact.cs" => {
                 Some("06a03a542734c8de67b7442a1a31a05cc30653723e3102b03fc42f0099d51423")
             }
+            "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs" => {
+                Some("7bedca65bb2185becd107c53d65c0dd1670c67841190696faa1dfb850406b11d")
+            }
             "tools/Trureturing.Truth/StructuredCanonicalWriter.cs" => {
                 Some("e6670d241abbbbe8fa9813c1470ec33923bc0927a2ed4c19b38f6f89c8dfaa3e")
             }
@@ -167,6 +170,9 @@ mod native {
             }
             "tools/scripts/report/lean-report-input.sh" => {
                 Some("ed209a44193eaf52c0a2ebad341a35e63c298924a15b3e922e4cdaddf08b1cfd")
+            }
+            "tools/scripts/worktree/lean_artifact_inventory.py" => {
+                Some("0497154dab41657f56f43e509ee2469b3af05f27351beb70d10f2eea8cff5f5f")
             }
             _ => None,
         }

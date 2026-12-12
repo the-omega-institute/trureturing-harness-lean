@@ -1,0 +1,295 @@
+//! Pure shard planning shared by report and compiler publication.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(split => ensures
+    split == (count > 1 && size > capacity)
+))]
+fn split_required(count: usize, size: u64, capacity: u64) -> bool {
+    count > 1 && size > capacity
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (length <= 512 && !duplicate && !empty)
+))]
+fn valid_group(length: usize, duplicate: bool, empty: bool) -> bool {
+    length <= 512 && !duplicate && !empty
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(best => requires loads@.len() > 0,
+    ensures best < loads@.len(),
+        forall|i: int| 0 <= i < loads@.len() ==> loads@[best as int] <= #[trigger] loads@[i],
+        forall|i: int| 0 <= i < best ==> loads@[best as int] < #[trigger] loads@[i]
+))]
+fn lightest(loads: &[u64]) -> usize {
+    let mut best = 0;
+    let mut i = 1;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant best < i, i <= loads@.len(),
+            forall|j:int| 0 <= j < i ==> loads@[best as int] <= #[trigger] loads@[j],
+            forall|j:int| 0 <= j < best ==> loads@[best as int] < #[trigger] loads@[j],
+        decreases loads@.len() - i
+    ))]
+    while i < loads.len() {
+        if loads[i] < loads[best] {
+            best = i;
+        }
+        i += 1;
+    }
+    best
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub mod runtime {
+    use super::*;
+    use crate::staged_compiler::runtime::fingerprint;
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use std::{
+        cmp::Reverse,
+        collections::{BTreeMap, BTreeSet},
+        error::Error,
+        ffi::OsStr,
+        fs,
+        process::ExitCode,
+    };
+
+    type Result<T> = std::result::Result<T, Box<dyn Error>>;
+    type Groups = BTreeMap<String, Vec<String>>;
+    type Sizes = BTreeMap<String, u64>;
+
+    #[derive(Deserialize)]
+    struct Previous {
+        members: Vec<String>,
+        bytes: u64,
+        #[serde(default)]
+        module_sizes: Sizes,
+    }
+
+    #[derive(Deserialize)]
+    struct Target {
+        key: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Measured {
+        bytes: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct Legacy {
+        targets: BTreeMap<String, Measured>,
+    }
+
+    #[derive(Deserialize)]
+    struct Request {
+        kind: String,
+        capacity: u64,
+        workers: usize,
+        mathlib: String,
+        mathlib_version: String,
+        targets: BTreeMap<String, Target>,
+        #[serde(default)]
+        previous: BTreeMap<String, Previous>,
+        legacy: Option<Legacy>,
+        groups: Option<Groups>,
+        #[serde(default)]
+        compiler_keys: BTreeMap<String, String>,
+        #[serde(default)]
+        confirmed: BTreeSet<String>,
+    }
+
+    fn valid_name(name: &str) -> bool {
+        name.split('.').all(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+    }
+
+    fn estimates(req: &Request) -> Result<Sizes> {
+        let mut sizes = Sizes::new();
+        for name in req.targets.keys() {
+            if !valid_name(name) {
+                return Err("invalid module name".into());
+            }
+            let measurement = req.legacy.as_ref().and_then(|l| l.targets.get(name));
+            sizes.insert(name.clone(), measurement.map_or(712650, |row| row.bytes));
+        }
+        let mut seen = BTreeSet::new();
+        for row in req.previous.values() {
+            let average = row
+                .bytes
+                .checked_div(row.members.len() as u64)
+                .ok_or("empty prior shard")?
+                .max(1);
+            for member in &row.members {
+                if let Some(value) = sizes.get_mut(member) {
+                    if !seen.insert(member) {
+                        return Err("overlapping prior shards".into());
+                    }
+                    *value = row.module_sizes.get(member).copied().unwrap_or(average);
+                }
+            }
+        }
+        Ok(sizes)
+    }
+
+    fn weight(sizes: &Sizes, names: &[String]) -> Result<u64> {
+        let mut total = 0u64;
+        for name in names {
+            total = total
+                .checked_add(*sizes.get(name).ok_or("unknown module")?)
+                .ok_or("shard size overflow")?;
+        }
+        Ok(total)
+    }
+
+    fn partition(req: &Request, sizes: &Sizes) -> Result<Groups> {
+        let mut initial = Groups::new();
+        for name in sizes.keys() {
+            let mut prefix = name.as_str();
+            while !req.previous.contains_key(prefix) {
+                let Some((parent, _)) = prefix.rsplit_once('.') else {
+                    break;
+                };
+                prefix = parent;
+            }
+            initial
+                .entry(prefix.to_owned())
+                .or_default()
+                .push(name.clone());
+        }
+        // Separate the heaviest children until the remainder fits its old prefix.
+        let mut pending: Vec<_> = initial.into_iter().collect();
+        let mut groups = Groups::new();
+        while let Some((prefix, names)) = pending.pop() {
+            let mut bytes = weight(sizes, &names)?;
+            let (key, mut retained) = if split_required(names.len(), bytes, req.capacity) {
+                let mut branches = Groups::new();
+                let mut keep = Vec::new();
+                for name in names {
+                    if name == prefix {
+                        keep.push(name);
+                        continue;
+                    }
+                    let rest = &name[prefix.len() + 1..];
+                    let child = rest.split_once('.').map_or(rest, |(part, _)| part);
+                    branches
+                        .entry(format!("{prefix}.{child}"))
+                        .or_default()
+                        .push(name);
+                }
+                let mut ranked = Vec::new();
+                for (child, branch) in branches {
+                    ranked.push((Reverse(weight(sizes, &branch)?), child, branch));
+                }
+                ranked.sort_unstable();
+                for (Reverse(size), child, branch) in ranked {
+                    if bytes > req.capacity {
+                        pending.push((child, branch));
+                        bytes -= size;
+                    } else {
+                        keep.extend(branch);
+                    }
+                }
+                (prefix, keep)
+            } else if bytes > req.capacity {
+                (names[0].clone(), names)
+            } else {
+                (prefix, names)
+            };
+            if !retained.is_empty() {
+                retained.sort_unstable();
+                if groups.insert(key, retained).is_some() {
+                    return Err("colliding namespace groups".into());
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    fn plan(mut req: Request) -> Result<Value> {
+        let report = match req.kind.as_str() {
+            "compiler" => false,
+            "report" => true,
+            _ => return Err("invalid publication kind".into()),
+        };
+        if req.capacity == 0 || req.workers == 0 {
+            return Err("invalid planning limits".into());
+        }
+        let sizes = estimates(&req)?;
+        let groups = match req.groups.take() {
+            Some(g) => g,
+            None if report => return Err("missing compiler groups".into()),
+            None => partition(&req, &sizes)?,
+        };
+        if !req.confirmed.iter().all(|g| groups.contains_key(g)) {
+            return Err("unknown confirmed group".into());
+        }
+        let mut covered = BTreeSet::new();
+        let mut shards = BTreeMap::new();
+        let mut missing = Vec::new();
+        for (name, mut members) in groups {
+            members.sort_unstable();
+            let key = if report {
+                format!(
+                    "{}-report",
+                    req.compiler_keys.get(&name).ok_or("missing compiler key")?
+                )
+            } else {
+                format!("{}-{name}.tar.gz", req.mathlib_version)
+            };
+            let duplicate = members.iter().any(|m| !covered.insert(m.clone()));
+            if !valid_name(&name)
+                || !valid_group(key.chars().count(), duplicate, members.is_empty())
+            {
+                return Err("invalid shard group".into());
+            }
+            let size = weight(&sizes, &members)?;
+            let inputs: Vec<_> = members
+                .iter()
+                .map(|m| json!([m, req.targets[m].key]))
+                .collect();
+            let digest = fingerprint(&json!([
+                ["lean-module-shards-v1", req.kind],
+                req.mathlib,
+                inputs
+            ]))?;
+            if !req.confirmed.contains(&name) {
+                missing.push((Reverse(size), name.clone()));
+            }
+            shards.insert(name,json!({"key":key,"asset":key,"members":members,"fingerprint":digest,"artifact_kind":req.kind}));
+        }
+        if covered.len() != sizes.len() {
+            return Err("incomplete shard layout".into());
+        }
+        missing.sort_unstable();
+        let mut loads = vec![0u64; req.workers.min(missing.len())];
+        let mut lanes = vec![Vec::new(); loads.len()];
+        for (Reverse(size), name) in missing {
+            let lane = lightest(&loads);
+            loads[lane] = loads[lane]
+                .checked_add(size)
+                .ok_or("worker load overflow")?;
+            lanes[lane].push(name);
+        }
+        Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
+    }
+
+    pub fn run(file: &OsStr) -> ExitCode {
+        match fs::read(file)
+            .map_err(Into::into)
+            .and_then(|data| plan(serde_json::from_slice(&data)?))
+        {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}

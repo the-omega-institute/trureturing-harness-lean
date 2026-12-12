@@ -416,6 +416,86 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn plan_shards_and_assign_workers() {
+    let dir = Fixture::new("shard-plan");
+    let run = |input: &Value, ok: bool| {
+        let file = dir.file("request", input.to_string());
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("plan-module-shards")
+            .arg(file)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            ok,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if ok {
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        } else {
+            assert!(result.stdout.is_empty());
+            Value::Null
+        }
+    };
+    let input = json!({"kind":"compiler","capacity":10,"workers":2,"mathlib":"rev","mathlib_version":"v1",
+        "targets":{"A":{"key":"a"},"A.B":{"key":"b"},"A.C":{"key":"c"},"A.D.E":{"key":"d"},"Z":{"key":"z"}},
+        "legacy":{"targets":{"A":{"bytes":3},"A.B":{"bytes":1},"Z":{"bytes":12}}},
+        "previous":{"A":{"members":["A.B","A.C"],"bytes":16},
+                    "A.D":{"members":["A.D.E"],"bytes":9,"module_sizes":{"A.D.E":4}}},
+        "confirmed":["A.D"]});
+    let result = run(&input, true);
+    assert_eq!(
+        result["sizes"],
+        json!({"A":3,"A.B":8,"A.C":8,"A.D.E":4,"Z":12})
+    );
+    assert_eq!(result["lanes"], json!([["Z", "A"], ["A.B", "A.C"]]));
+    assert_eq!(result["shards"]["A.D"]["members"], json!(["A.D.E"]));
+    assert_eq!(result["shards"]["A.B"]["key"], "v1-A.B.tar.gz");
+    assert_eq!(
+        result["shards"]["Z"]["fingerprint"],
+        format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&json!([
+                    ["lean-module-shards-v1", "compiler"],
+                    "rev",
+                    [["Z", "z"]]
+                ]))
+                .unwrap()
+            )
+        )
+    );
+    let mut exact = input.clone();
+    exact["capacity"] = json!(11);
+    assert_eq!(
+        run(&exact, true)["shards"]["A"]["members"],
+        json!(["A", "A.C"])
+    );
+    let mut report = input.clone();
+    report["kind"] = json!("report");
+    report["groups"] = json!({"R":["Z","A.D.E","A.C","A.B","A"]});
+    report["compiler_keys"] = json!({"R":"compiled"});
+    report["confirmed"] = json!(["R"]);
+    let out = run(&report, true);
+    assert_eq!(out["shards"]["R"]["asset"], "compiled-report");
+    assert_eq!(out["lanes"], json!([]));
+    for (field, value) in [
+        ("capacity", json!(0)),
+        ("workers", json!(0)),
+        ("groups", json!({"x":["Z","Z"]})),
+        ("confirmed", json!(["missing"])),
+        ("mathlib_version", json!("x".repeat(512))),
+        ("targets", json!({"A..B":{"key":"x"}})),
+    ] {
+        let mut bad = input.clone();
+        bad[field] = value;
+        run(&bad, false);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn replay_saved_compiler_plan() {
     use std::os::unix::fs::PermissionsExt;
     let source = "a".repeat(40);

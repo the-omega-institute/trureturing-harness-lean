@@ -10,6 +10,9 @@
 #[path = "../publication_policy.rs"]
 mod publication_policy;
 
+#[path = "../module_publication.rs"]
+mod module_publication;
+
 #[path = "../custom_v4.rs"]
 mod custom_v4;
 
@@ -699,6 +702,12 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "module-request" || arg == "module-result")
+    {
+        return module_publication::runtime::run(&args);
+    }
     if args.first().is_some_and(|arg| arg == "adopt-preparation") {
         return match preparation_adopt::runtime::run(&args[1..]) {
             Ok(true) => ExitCode::SUCCESS,

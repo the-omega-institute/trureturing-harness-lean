@@ -325,6 +325,18 @@ pub mod runtime {
         }
     }
 
+    pub(crate) fn matches_plan(row: &Value, shard: &Value, report: bool) -> bool {
+        receipt_matches(
+            group_matches(
+                row["members"] == shard["members"],
+                row["fingerprint"] == shard["fingerprint"],
+            ),
+            shard.get("assembly").is_none() || row["assembly"] == shard["assembly"],
+            report,
+            shard["key"].is_string() && row["key"] == shard["key"],
+        )
+    }
+
     pub(crate) fn assemble(plan: &Value, partials: &Value) -> Result<Vec<u8>> {
         if truthy(&plan["historical_index"]) {
             return Err("historical compiler index unavailable".into());
@@ -341,17 +353,7 @@ pub mod runtime {
             let row = [inherited, partials]
                 .into_iter()
                 .filter_map(|source| source.get(name))
-                .find(|row| {
-                    receipt_matches(
-                        group_matches(
-                            row["members"] == shard["members"],
-                            row["fingerprint"] == shard["fingerprint"],
-                        ),
-                        shard.get("assembly").is_none() || row["assembly"] == shard["assembly"],
-                        report,
-                        shard["key"].is_string() && row["key"] == shard["key"],
-                    )
-                });
+                .find(|row| matches_plan(row, shard, report));
             if let Some(row) = row {
                 rows.insert(name.clone(), row.clone());
             } else {

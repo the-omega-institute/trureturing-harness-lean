@@ -422,6 +422,15 @@ fn stage_candidate_before_final_publication() {
     let repo = "the-omega-institute/trureturing";
     for (case, writes, ok) in [
         ("initial", "upload\ncache\n", true),
+        ("cold", "upload\ncache\n", true),
+        ("cold-report", "upload\ncache\n", true),
+        ("cold-split", "upload\ncache\n", true),
+        ("cold-legacy", "upload\ncache\n", true),
+        ("cold-changed", "", false),
+        ("cold-repeated", "", false),
+        ("cold-coherent", "", false),
+        ("cold-inherited", "upload\ncache\n", true),
+        ("cold-resume", "cache\n", true),
         ("concurrent", "upload\ncache\n", true),
         ("report", "upload\ncache\n", true),
         ("created", "create\nupload\ncache\n", true),
@@ -438,7 +447,7 @@ fn stage_candidate_before_final_publication() {
         ("cache-unavailable", "upload\ncache\n", true),
     ] {
         let dir = Fixture::new(&format!("stage-{case}"));
-        let report = case == "report";
+        let report = matches!(case, "report" | "cold-report");
         let suffix = if report { "-report" } else { "" };
         let kind = if report { "report" } else { "compiler" };
         let tag = format!("lean-modules-{source}{suffix}");
@@ -463,6 +472,34 @@ fn stage_candidate_before_final_publication() {
         }
         let mut plan = index.clone();
         plan["inherited"] = json!({});
+        let cold = case.starts_with("cold");
+        if cold {
+            plan["source_only"] = json!(true);
+            if case == "cold-inherited" {
+                plan["inherited"] = index["shards"].clone();
+            }
+            if matches!(case, "cold-coherent" | "cold-resume") {
+                plan["compiler_dag"] = json!({"coherent":true});
+                if case == "cold-resume" {
+                    index["compiler_imports_verified"] = json!(1);
+                }
+            }
+            for k in ["bytes", "sha256", "version"] {
+                plan["shards"]["one"].as_object_mut().unwrap().remove(k);
+            }
+        }
+        let split = matches!(
+            case,
+            "cold-split" | "cold-legacy" | "cold-changed" | "cold-repeated"
+        );
+        if split {
+            let mut row = index["shards"]["one"].clone();
+            row["asset"] = json!("mathlib-child.tar.gz");
+            row["key"] = row["asset"].clone();
+            row["artifact_kind"] = json!("compiler");
+            index["targets"]["A"]["shard"] = json!("child");
+            index["shards"] = json!({"child":row});
+        }
         let data = serde_json::to_vec(&index).unwrap();
         let hash = format!("{:x}", Sha256::digest(&data));
         dir.file("plan", plan.to_string());
@@ -475,7 +512,7 @@ fn stage_candidate_before_final_publication() {
             },
         );
         dir.file("data", &data);
-        let shard = json!({"id":7,"name":"a.tar.gz","state":"uploaded","size":31,"digest":format!("sha256:{digest}")});
+        let shard = json!({"id":7,"name":if split{"mathlib-child.tar.gz"}else{"a.tar.gz"},"label":fingerprint,"state":"uploaded","size":31,"digest":format!("sha256:{digest}")});
         let candidate = json!({"name":"candidate-index.json","id":11,"state":"uploaded","size":data.len(),"digest":format!("sha256:{hash}")});
         let release = |tag: &str, rows: &[Value]| json!({"tag_name":tag,"id":10,"assets":rows,"draft":false,"prerelease":false});
         dir.file(
@@ -490,7 +527,26 @@ fn stage_candidate_before_final_publication() {
         if matches!(case, "starter" | "occupied") {
             entries.push(json!({"name":"candidate-index.json","id":14,"state":"starter","size":u64::from(case=="occupied")}));
         }
-        if matches!(case, "resume" | "final" | "conflict") {
+        if split {
+            let identity = if case == "cold-legacy" {
+                fingerprint.clone()
+            } else {
+                format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&json!(["one", fingerprint])).unwrap())
+                )
+            };
+            let members = match case {
+                "cold-changed" => vec!["B"],
+                "cold-repeated" => vec!["A", "A"],
+                _ => vec!["A"],
+            };
+            let body = json!({"group":"one","fingerprint":fingerprint,"layout":{"child":members}})
+                .to_string();
+            dir.file("split", &body);
+            entries.push(json!({"name":format!("split-{identity}.json"),"id":15,"size":body.len(),"state":"uploaded","digest":format!("sha256:{:x}",Sha256::digest(body.as_bytes()))}));
+        }
+        if matches!(case, "resume" | "final" | "conflict" | "cold-resume") {
             let mut stored = candidate.clone();
             if case == "conflict" {
                 plan["targets"]["A"]["key"] = json!("changed");
@@ -523,6 +579,8 @@ if [ "$1" = release ]; then
     exit 0
 fi
 case "$3" in
+    */git/matching-refs/tags/*) [ "$CASE" != cold-inherited ] && [ "$CASE" != cold-resume ] || exit 42; echo '[]' ;;
+    */releases/assets/15) cat split ;;
     */git/ref/tags/*) cat reference ;;
     */releases/tags/lean-modules-c*) cat prior ;;
     */releases/tags/*)
@@ -560,7 +618,11 @@ echo cache >> writes
         let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
             .env_clear()
             .current_dir(&dir.0)
-            .args(["stage-module-index", "plan", "partials"])
+            .args(if cold {
+                vec!["stage-module-index", "plan"]
+            } else {
+                vec!["stage-module-index", "plan", "partials"]
+            })
             .env("CASE", case)
             .env(
                 "SOURCE",
@@ -606,8 +668,8 @@ echo cache >> writes
         );
         assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
         let expected = match case {
-            "report" => format!("report_sha256={hash}\n"),
-            "resume" | "final" => format!("candidate_sha256={hash}\n"),
+            "report" | "cold-report" => format!("report_sha256={hash}\n"),
+            "resume" | "final" | "cold-resume" => format!("candidate_sha256={hash}\n"),
             _ => String::new(),
         };
         assert_eq!(fs::read_to_string(output).unwrap(), expected, "{case}");

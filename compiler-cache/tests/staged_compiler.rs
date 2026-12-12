@@ -241,6 +241,181 @@ fn reuse_immutable_index_after_repartition() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recover_release_receipts() {
+    use std::os::unix::fs::PermissionsExt;
+    for (case, kind, success) in [
+        ("current", "compiler", true),
+        ("absent", "compiler", true),
+        ("duplicate", "report", true),
+        ("starter", "report", true),
+        ("zero", "compiler", true),
+        ("bad-digest", "compiler", true),
+        ("legacy", "compiler", true),
+        ("assembly", "compiler", true),
+        ("conflict", "compiler", false),
+        ("gzip", "compiler", true),
+        ("short", "compiler", true),
+        ("bad-label", "report", true),
+        ("overflow", "report", true),
+        ("owned", "report", true),
+        ("wrong-source", "report", false),
+        ("two-owned", "report", false),
+        ("unowned", "report", false),
+        ("pages", "compiler", true),
+        ("draft", "report", false),
+    ] {
+        let dir = Fixture::new(&format!("receipts-{case}"));
+        let source = "a".repeat(40);
+        let suffix = if kind == "report" { "-report" } else { "" };
+        let tag = format!("lean-modules-{source}{suffix}");
+        let older = format!("lean-modules-{}{suffix}", "b".repeat(40));
+        let part = format!("{tag}-part-2");
+        let base = format!("lean-modules-{}{suffix}", "c".repeat(40));
+        let fp = "a".repeat(64);
+        let digest = "b".repeat(64);
+        let mut row = json!({"asset":"new.tar.gz","key":"new","fingerprint":fp,"members":["X"]});
+        if case == "assembly" {
+            row["assembly"] = json!("current");
+        }
+        let shared = matches!(case, "owned" | "wrong-source" | "unowned" | "pages");
+        let plan = json!({"schema":"lean-module-shards-v1","kind":kind,"version":tag,"source":source,"base_version":base,"mathlib":"math","source_only":!shared,"shards":{"x":row}});
+        dir.file("plan", plan.to_string());
+        let mut asset = json!({"id":6,"name":"new.tar.gz","state":"uploaded","digest":format!("sha256:{digest}"),"size":180,"label":fp});
+        if matches!(case, "legacy" | "assembly") {
+            asset["name"] = json!("math-x.tar.gz");
+        }
+        if case == "bad-label" {
+            asset["label"] = json!("other");
+        }
+        match case {
+            "starter" => asset["state"] = json!("starter"),
+            "zero" => asset["size"] = json!(0),
+            "bad-digest" => asset["digest"] = json!("sha256:xyz"),
+            _ => (),
+        }
+        if matches!(case, "gzip" | "short") {
+            asset["label"] = Value::Null;
+        }
+        let release = |name: &str, files: Vec<Value>| json!({"tag_name":name,"draft":case=="draft","assets":files});
+        let empty = matches!(case, "pages" | "overflow" | "unowned");
+        dir.file(
+            "current",
+            release(&tag, if empty { vec![] } else { vec![asset.clone()] }).to_string(),
+        );
+        if matches!(case, "owned" | "wrong-source") {
+            asset["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
+        }
+        dir.file("old", release(&older, vec![asset.clone()]).to_string());
+        if !matches!(case, "overflow" | "duplicate") {
+            asset["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
+        }
+        dir.file("part", release(&part, vec![asset.clone()]).to_string());
+        dir.file(
+            "extra",
+            release(&format!("{older}-part-2"), vec![asset]).to_string(),
+        );
+        let has_part = matches!(case, "overflow" | "two-owned" | "conflict" | "duplicate");
+        let mut refs = vec![json!({"ref":format!("refs/tags/{tag}-part-10000000")})];
+        if has_part {
+            refs.push(json!({"ref":format!("refs/tags/{part}")}));
+        }
+        dir.file("refs", json!(refs).to_string());
+        let page = |names: Vec<&str>, next: bool| json!({"data":{"repository":{"refs":{"nodes":names.into_iter().map(|n|json!({"name":n})).collect::<Vec<_>>(),"pageInfo":{"hasNextPage":next,"endCursor":"more"}}}}});
+        dir.file("first", page(vec![&tag], true).to_string());
+        let extra_tag = format!("{older}-part-2");
+        let stale_tag = format!("{tag}-part-3");
+        dir.file(
+            "second",
+            page(
+                if case == "unowned" {
+                    vec![&older, &extra_tag, &base]
+                } else {
+                    vec![&older, &base, &stale_tag]
+                },
+                false,
+            )
+            .to_string(),
+        );
+        let object = if case == "wrong-source" {
+            "0".repeat(40)
+        } else {
+            source.clone()
+        };
+        dir.file(
+            "commit",
+            json!({"object":{"type":"commit","sha":object}}).to_string(),
+        );
+        let mut bytes = vec![0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 0];
+        bytes.extend(fp.bytes());
+        if case != "short" {
+            bytes.push(0);
+        }
+        dir.file("gzip", bytes);
+        let gh = dir.file(
+            "gh",
+            r#"#!/bin/sh
+set -eu
+case "$*" in
+ *graphql*cursor=more*) cat second ;;
+ *graphql*) test "$SHARED" = true; cat first ;;
+ *git/matching-refs/tags/"$TAG"-part-*) cat refs ;;
+ *git/ref/tags/"$TAG") cat commit ;;
+ *releases/tags/"$TAG") if [ "$CASE" = absent ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi; cat current ;;
+ *releases/tags/"$TAG"-part-2) cat part ;;
+ *releases/tags/"$OLDER") cat old ;;
+ *releases/tags/"$OLDER"-part-2) cat extra ;;
+ *releases/assets/6*"Range: bytes=0-74"*) cat gzip ;;
+ *) echo "unexpected request: $*" >&2; exit 71 ;;
+esac
+"#,
+        );
+        fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .args(["recover-module-receipts", "plan"])
+            .env("CASE", case)
+            .env("TAG", &tag)
+            .env("OLDER", &older)
+            .env("SHARED", shared.to_string())
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), success, "{case}: {err}");
+        if !success {
+            assert!(
+                result.stdout.is_empty() && !err.contains("unexpected request"),
+                "{case}: {err}"
+            );
+            continue;
+        }
+        let actual: Value = serde_json::from_slice(&result.stdout).unwrap();
+        if matches!(
+            case,
+            "assembly" | "bad-label" | "short" | "starter" | "zero" | "bad-digest" | "absent"
+        ) {
+            assert_eq!(actual, json!({}), "{case}");
+            continue;
+        }
+        let mut expected = row;
+        if case == "legacy" {
+            expected["key"] = json!("math-x");
+            expected["asset"] = json!("math-x.tar.gz");
+        }
+        expected["sha256"] = json!(digest);
+        expected["bytes"] = json!(180);
+        expected["version"] = json!(match case {
+            "overflow" => part,
+            "pages" => older,
+            _ => tag,
+        });
+        assert_eq!(actual, json!({"x":expected}), "{case}");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn stage_candidate_before_final_publication() {
     use std::os::unix::fs::PermissionsExt;
     let source = "a".repeat(40);

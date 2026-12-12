@@ -44,7 +44,9 @@ mod native {
         "tools/lean-inspector-interface/.lake/package-overrides.json",
     ];
     const DRIVER: &str = "trureturing-compiled-judge";
-    const USAGE: &str = "Usage: trureturing-compiled-judge-runtime --host-root HOST";
+    const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
+    const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
+    const USAGE: &str = "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]]]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -381,6 +383,121 @@ mod native {
         exec_error("make", error)
     }
 
+    fn inherit_guard(driver: &mut Command, guard: &File) {
+        // Keep the shared flock alive if the launcher is killed while its driver
+        // is still reading the tools tree. Release by closing, never by unlocking
+        // this open file description after it has been inherited.
+        let fd = guard.as_raw_fd();
+        unsafe {
+            driver.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn managed_reader(root: &Path, package: &Path, config: &Path) -> Result<Command> {
+        let adapter = package.join(GIT_ADAPTER);
+        require_file(&adapter)?;
+        if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "reader Git adapter is not executable: {}",
+                adapter.display()
+            )
+            .into());
+        }
+        let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let native_git = match env::var_os(READER_GIT).filter(|path| !path.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => env::split_paths(&path)
+                .map(|path| root.join(path).join("git"))
+                .find(|git| {
+                    fs::metadata(git)
+                        .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+                })
+                .ok_or("git is required")?,
+        };
+        let reader_path = env::join_paths(
+            std::iter::once(adapter.parent().unwrap().to_owned()).chain(env::split_paths(&path)),
+        )?;
+        let count = env::var("GIT_CONFIG_COUNT").or_else(|error| match error {
+            env::VarError::NotPresent => Ok(String::from("0")),
+            error => Err(error),
+        })?;
+        let index = count
+            .parse::<i32>()
+            .ok()
+            .filter(|_| count.bytes().all(|byte| byte.is_ascii_digit()))
+            .filter(|count| *count < i32::MAX)
+            .ok_or("invalid GIT_CONFIG_COUNT")?;
+        let dll = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
+            .filter(|dll| !dll.is_empty())
+            .map(PathBuf::from);
+        let dll = match dll {
+            Some(dll) => {
+                if !dll.is_absolute() || !dll.is_file() {
+                    return Err("candidate producer DLL is absent".into());
+                }
+                dll
+            }
+            None => {
+                let managed = package.join("managed");
+                for file in [
+                    "StrataLint.Lean.dll",
+                    "StrataLint.Lean.deps.json",
+                    "StrataLint.Lean.runtimeconfig.json",
+                ] {
+                    require_file(&managed.join(file))?;
+                }
+                managed.join("StrataLint.Lean.dll")
+            }
+        };
+
+        let mut reader = command("dotnet");
+        reader
+            .current_dir(root)
+            .env(REG_CONFIG, config)
+            .env("FULL_BUILD", "0")
+            .env("PATH", reader_path)
+            .env(READER_GIT, native_git)
+            .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+            .env(format!("GIT_CONFIG_KEY_{index}"), "diff.autoRefreshIndex")
+            .env(format!("GIT_CONFIG_VALUE_{index}"), "false")
+            .env("GIT_CONFIG_COUNT", (index + 1).to_string())
+            .arg(&dll)
+            .arg("with-cache-reader");
+        Ok(reader)
+    }
+
+    fn probe_reader(root: &Path, budget: &OsStr, probe: &Path, log: &File) -> Result<i32> {
+        let exe = env::current_exe()?.canonicalize()?;
+        let (_, guard) = shared_guard(root)?;
+        guard.lock_shared()?;
+        let mut reader = managed_reader(root, exe.parent().unwrap(), &reg_config(root)?)?;
+        if let Some(donor) =
+            env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
+        {
+            reader.arg("--donor-repository").arg(donor);
+        }
+        let timeout = if cfg!(target_os = "macos") {
+            "gtimeout"
+        } else {
+            "timeout"
+        };
+        reader
+            .args(["--", "lake", "env", timeout])
+            .arg(budget)
+            .arg("lean")
+            .arg(probe)
+            .env("LC_ALL", "C")
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?);
+        inherit_guard(&mut reader, &guard);
+        Ok(i32::from(exit_status(reader.status()?)))
+    }
+
     fn run(host: &OsStr) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         check_host(&root)?;
@@ -448,18 +565,7 @@ mod native {
             driver.env(MAKE_PATH, inherited_path);
         }
 
-        // Keep the shared flock alive if the launcher is killed while its driver
-        // is still reading the tools tree. Release by closing, never by unlocking
-        // this open file description after it has been inherited.
-        let fd = guard.as_raw_fd();
-        unsafe {
-            driver.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        inherit_guard(&mut driver, &guard);
         Ok(match driver.status() {
             Ok(status) => exit_status(status),
             Err(error) => exec_error(DRIVER, error),
@@ -481,11 +587,22 @@ mod native {
                     env!("CARGO_PKG_VERSION")
                 );
             }
-            [flag, root]
+            [flag, root, suffix @ ..]
                 if flag == "--host-root"
                     && !root.is_empty()
                     && !root.as_bytes().starts_with(b"--") =>
             {
+                if suffix.first().is_some_and(|arg| arg == "bindonly-probe") {
+                    return crate::bindonly::native::run(
+                        Path::new(root),
+                        &suffix[1..],
+                        probe_reader,
+                    );
+                }
+                if !suffix.is_empty() {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
                 return match run(root) {
                     Ok(code) => code,
                     Err(error) => {

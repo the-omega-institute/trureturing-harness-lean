@@ -16,6 +16,9 @@ mod module_publication;
 #[path = "../module_promotion.rs"]
 mod module_promotion;
 
+#[path = "../module_page.rs"]
+mod module_page;
+
 #[path = "../custom_v4.rs"]
 mod custom_v4;
 

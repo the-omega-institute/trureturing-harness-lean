@@ -100,6 +100,36 @@ fn accepted(
     !read_back.is_empty() && equal_bytes(read_back, verified) && metadata_matches && verified_label
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (uploaded && exact_metadata && fingerprint@.len() == 64 && label@ == fingerprint@
+        && forall|i:int| 0 <= i < 64 ==>
+        (('0' as u8) <= (#[trigger] fingerprint@[i]) <= ('9' as u8)
+         || ('a' as u8) <= fingerprint@[i] <= ('f' as u8)))
+))]
+fn temporary_label(label: &[u8], fingerprint: &[u8], uploaded: bool, exact_metadata: bool) -> bool {
+    uploaded && exact_metadata && lowercase_hex(fingerprint, 64) && equal_bytes(label, fingerprint)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (local && layout && stored@ == calculated@ && stored@ == label@)
+))]
+fn split_matches(
+    local: bool,
+    layout: bool,
+    stored: &[u8],
+    calculated: &[u8],
+    label: &[u8],
+) -> bool {
+    local && layout && equal_bytes(stored, calculated) && equal_bytes(stored, label)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (same_identity && same_content && no_label)
+))]
+fn cleared(same_identity: bool, same_content: bool, no_label: bool) -> bool {
+    same_identity && same_content && no_label
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -238,7 +268,13 @@ pub mod runtime {
             .is_some_and(|source| addressed_tag(root.as_bytes(), source.as_bytes(), report))
     }
 
-    fn check_shards(index: &Value, primary: &Value, report: bool) -> Result<()> {
+    fn check_shards(
+        index: &Value,
+        primary: &Value,
+        report: bool,
+        audit: bool,
+    ) -> Result<BTreeMap<u64, Value>> {
+        let mut pending = BTreeMap::new();
         let mut groups: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
         for row in index["shards"]
             .as_object()
@@ -268,17 +304,138 @@ pub mod runtime {
                 let digest = field(row, "sha256")?;
                 let size = row["bytes"].as_u64().ok_or("invalid shard size")?;
                 let asset = catalog.get(field(row, "asset")?);
-                statuses.push(confirmation(
+                let status = confirmation(
                     asset.is_some(),
                     asset.is_some_and(|a| a["state"] == "uploaded"),
                     asset.is_some_and(|a| a["size"] == size),
                     lowercase_hex(digest.as_bytes(), 64)
                         && asset.is_some_and(|a| a["digest"] == format!("sha256:{digest}")),
-                ));
+                );
+                statuses.push(status);
+                if !audit && status == 1 {
+                    let asset = asset.unwrap();
+                    if temporary_label(
+                        label(asset).as_bytes(),
+                        field(row, "fingerprint")?.as_bytes(),
+                        asset["state"] == "uploaded",
+                        status == 1,
+                    ) {
+                        pending.insert(identifier(asset)?, (*asset).clone());
+                    }
+                }
+            }
+            if !audit && owner != field(index, "version")? {
+                collect_splits(index, release, &mut pending)?;
             }
         }
         if !all_confirmed(&statuses) {
             return Err("staged module index references an unavailable shard".into());
+        }
+        if !audit {
+            collect_splits(index, primary, &mut pending)?;
+        }
+        Ok(pending)
+    }
+
+    fn label(asset: &Value) -> &str {
+        asset["label"].as_str().unwrap_or_default()
+    }
+
+    fn collect_splits(
+        index: &Value,
+        release: &Value,
+        pending: &mut BTreeMap<u64, Value>,
+    ) -> Result<()> {
+        let owner = field(release, "tag_name")?;
+        let root = field(index, "version")?;
+        let local = owner == root
+            || owner
+                .strip_prefix(root)
+                .is_some_and(|s| s.starts_with("-part-"));
+        if !local {
+            return Ok(());
+        }
+        for (name, asset) in assets(release)? {
+            let Some(key) = name
+                .strip_prefix("split-")
+                .and_then(|s| s.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if !temporary_label(
+                label(asset).as_bytes(),
+                key.as_bytes(),
+                asset["state"] == "uploaded",
+                asset["size"]
+                    .as_u64()
+                    .is_some_and(|n| (1..=LIMIT).contains(&n)),
+            ) {
+                continue;
+            }
+            let data: Value = serde_json::from_slice(&read_bytes(asset)?)?;
+            let Some(layout) = data["layout"].as_object() else {
+                continue;
+            };
+            let matches = !layout.is_empty()
+                && layout
+                    .iter()
+                    .all(|(k, v)| v.is_array() && index["shards"][k]["members"] == *v);
+            if !matches {
+                continue;
+            }
+            let mut members = Vec::new();
+            for part in layout.values() {
+                for name in part.as_array().unwrap() {
+                    let name = name.as_str().ok_or("invalid split member")?;
+                    members.push((name, field(&index["targets"][name], "key")?));
+                }
+            }
+            members.sort_unstable();
+            // A split describes the original group, independent of the report kind.
+            let calculated = crate::staged_compiler::runtime::fingerprint(&json!([
+                index["schema"],
+                index["mathlib"],
+                members
+            ]))?;
+            if split_matches(
+                local,
+                matches,
+                data["fingerprint"].as_str().unwrap_or_default().as_bytes(),
+                calculated.as_bytes(),
+                key.as_bytes(),
+            ) {
+                pending.insert(identifier(asset)?, asset.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_labels(pending: BTreeMap<u64, Value>) -> Result<()> {
+        for (id, asset) in pending {
+            let path = format!("releases/assets/{id}");
+            // A different publisher may already have completed or replaced this label.
+            let current = get(&path)?;
+            let unchanged = |item: &Value| {
+                ["id", "name", "size", "digest", "state"]
+                    .iter()
+                    .all(|key| item[*key] == asset[*key])
+            };
+            if !unchanged(&current) {
+                return Err("release asset changed before label removal".into());
+            }
+            if current["label"] != asset["label"] {
+                continue;
+            }
+            let updated: Value = serde_json::from_slice(&checked(
+                api(&path).args(["-X", "PATCH", "-f", "label="]).output()?,
+            )?)?;
+            if !cleared(
+                identifier(&updated)? == id,
+                unchanged(&updated),
+                matches!(updated.get("label"), Some(Value::Null)) || updated["label"] == "",
+            ) {
+                return Err("cleared label response differs from the release asset".into());
+            }
         }
         Ok(())
     }
@@ -606,7 +763,7 @@ pub mod runtime {
         if report {
             report_history(&index, source)?;
         }
-        check_shards(&index, &release, report)?;
+        let pending = check_shards(&index, &release, report, audit)?;
         let digest = format!("sha256:{expected}");
         let status = if audit {
             let asset = catalog.get(FINAL).ok_or("missing final index")?;
@@ -625,6 +782,48 @@ pub mod runtime {
             }
             "verified"
         } else {
+            if let Some(item) = catalog.get(FINAL) {
+                if !matches!(
+                    transfer(
+                        true,
+                        true,
+                        item["state"] == "starter",
+                        item["size"] == 0,
+                        false,
+                        item["state"] == "uploaded",
+                        matches(item, &data, &digest)
+                    ),
+                    Transfer::ReadBack | Transfer::Recover
+                ) {
+                    return Err("immutable Release asset conflicts: index.json".into());
+                }
+            }
+            if let Some((title, body)) =
+                crate::module_page::runtime::update(&index, &release, report)?
+            {
+                let id = identifier(&release)?;
+                let updated: Value = serde_json::from_slice(&checked(
+                    api(&format!("releases/{id}"))
+                        .args([
+                            "-X",
+                            "PATCH",
+                            "-f",
+                            &format!("name={title}"),
+                            "-f",
+                            &format!("body={body}"),
+                        ])
+                        .output()?,
+                )?)?;
+                if identifier(&updated)? != id
+                    || updated["tag_name"] != tag
+                    || updated["name"] != title
+                    || updated["body"] != body
+                {
+                    return Err("module release page update did not persist".into());
+                }
+            }
+            clear_labels(pending)?;
+            // Replace a temporary index fingerprint directly with the acceptance label after readback.
             finalize(&release, tag, report, &data, &digest)?;
             "published"
         };

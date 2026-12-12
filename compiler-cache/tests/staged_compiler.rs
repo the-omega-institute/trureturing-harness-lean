@@ -52,7 +52,32 @@ fn promote_verified_indexes_without_live_writes() {
     let previous = "b".repeat(40);
     let tag = format!("lean-modules-{source}");
     for (case, kind, writes, success) in [
-        ("initial", "compiler", "upload\nlabel\n", true),
+        (
+            "initial",
+            "compiler",
+            "page\nclear\nsplit\nupload\nlabel\n",
+            true,
+        ),
+        (
+            "bad-layout",
+            "compiler",
+            "page\nclear\nupload\nlabel\n",
+            true,
+        ),
+        (
+            "wrong-key",
+            "compiler",
+            "page\nclear\nupload\nlabel\n",
+            true,
+        ),
+        (
+            "wrong-label",
+            "compiler",
+            "page\nsplit\nupload\nlabel\n",
+            true,
+        ),
+        ("lost-page", "compiler", "page\n", false),
+        ("lost-clear", "compiler", "page\nclear\n", false),
         ("retry", "compiler", "", true),
         ("repair", "compiler", "label\n", true),
         ("recover", "compiler", "delete\nupload\nlabel\n", true),
@@ -67,7 +92,7 @@ fn promote_verified_indexes_without_live_writes() {
         ("lost-label", "compiler", "upload\nlabel\n", false),
         ("report-pair", "report", "", false),
         ("unrelated", "report", "", false),
-        ("report", "report", "upload\nlabel\n", true),
+        ("report", "report", "page\nupload\nlabel\n", true),
         ("audit", "report", "", true),
     ] {
         let dir = Fixture::new(case);
@@ -79,10 +104,22 @@ fn promote_verified_indexes_without_live_writes() {
         };
         let label = format!("verified-{kind}-index");
         let hash = "1".repeat(64);
-        let index = json!({"source":source,"version":version,"schema":"lean-module-shards-v1","kind":kind,
+        let mathlib = "c".repeat(40);
+        let address = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&json!([
+                    "lean-module-shards-v1",
+                    mathlib,
+                    [["Module", "key"]]
+                ]))
+                .unwrap()
+            )
+        );
+        let index = json!({"source":source,"version":version,"schema":"lean-module-shards-v1","kind":kind,"mathlib":mathlib,
             "compiler_version":if case=="report-pair" {"bad"} else {&tag},
-            "targets":{"Module":{"shard":"M"}},
-            "shards":{"M":{"version":version,"asset":"M.tar.gz","bytes":31,"sha256":hash}}});
+            "targets":{"Module":{"shard":"M","key":if case=="wrong-key"{"other"}else{"key"}}},
+            "shards":{"M":{"version":version,"asset":"M.tar.gz","bytes":31,"sha256":hash,"fingerprint":address,"members":["Module"]}}});
         let bytes = serde_json::to_vec(&index).unwrap();
         let digest = format!("{:x}", Sha256::digest(&bytes));
         let prepared = json!({"id":11,"name":"candidate-index.json","state":"uploaded","size":bytes.len(),"digest":format!("sha256:{digest}")});
@@ -90,10 +127,58 @@ fn promote_verified_indexes_without_live_writes() {
         final_item["name"] = json!("index.json");
         final_item["id"] = json!(12);
         let mut rows = vec![prepared];
-        if case != "missing" {
-            rows.push(json!({"name":"M.tar.gz","state":"uploaded","size":if case=="bad-shard"{11}else{31},"digest":format!("sha256:{hash}")}));
+        let pending = matches!(
+            case,
+            "initial"
+                | "bad-layout"
+                | "wrong-key"
+                | "wrong-label"
+                | "lost-clear"
+                | "audit"
+                | "conflict"
+        );
+        let mut shard = json!({"id":13,"name":"M.tar.gz","state":"uploaded","size":if case=="bad-shard"{11}else{31},"digest":format!("sha256:{hash}")});
+        shard["label"] = Value::Null;
+        dir.file("cleared", shard.to_string());
+        if pending {
+            shard["label"] = json!(if case == "wrong-label" {
+                &hash
+            } else {
+                &address
+            });
+            let split = json!({"layout":{"M":[if case=="bad-layout"{"Other"}else{"Module"}]},"fingerprint":address}).to_string();
+            dir.file("split", &split);
+            let mut layout = json!({"id":14,"name":format!("split-{address}.json"),"state":"uploaded","size":split.len(),"digest":format!("sha256:{:x}",Sha256::digest(split.as_bytes()))});
+            layout["label"] = Value::Null;
+            dir.file("split-clear", layout.to_string());
+            layout["label"] = json!(address);
+            dir.file("layout", layout.to_string());
+            dir.file("shard", shard.to_string());
+            rows.push(layout);
         }
-        let catalog = |rows: &[Value]| json!({"id":10,"tag_name":version,"draft":false,"prerelease":false,"assets":rows});
+        if case != "missing" {
+            rows.push(shard);
+        }
+        let repo = "https://github.com/the-omega-institute/trureturing";
+        let title = format!(
+            "{} · aaaaaaaa",
+            if report {
+                "Lean module report"
+            } else {
+                "Lean compilation cache"
+            }
+        );
+        let body = format!(
+            "[Download the latest Truth snapshot and DAG]({repo}/releases/latest) · [Download the full index (index.json)]({repo}/releases/download/{version}/index.json) · [View source (aaaaaaaa)]({repo}/tree/{source})\n\n**1** modules across **1** shards. This release publishes **1** and reuses **0** from earlier releases.\n\n### Downloads for this release\n\n| File | Modules | Compressed size |\n| --- | ---: | ---: |\n| [M.tar.gz]({repo}/releases/download/{version}/M.tar.gz) | 1 | 0.00 MiB |\n\nTo download a module, find `targets[module].shard` in the index. Use `shards[shard].version` and `.asset` to locate its file."
+        );
+        dir.file("title", &title);
+        dir.file("body", &body);
+        dir.file(
+            "page",
+            json!({"id":10,"tag_name":version,"name":title,"body":body}).to_string(),
+        );
+        let stale = pending || matches!(case, "report" | "lost-page");
+        let catalog = |rows: &[Value]| json!({"id":10,"tag_name":version,"draft":false,"prerelease":false,"assets":rows,"name":title,"body":if stale{""}else{&body}});
         let mut complete = rows.clone();
         complete.push(final_item.clone());
         dir.file("after", catalog(&complete).to_string());
@@ -132,6 +217,24 @@ case "$3" in
     */releases/tags/*)
         if grep -q upload "$FIX/writes"; then cat "$FIX/after"; else cat "$FIX/before"; fi ;;
     */releases/assets/11) cat "$FIX/data" ;;
+    */releases/10)
+        [ "$5" = PATCH ]
+        [ "$7" = "name=$(cat "$FIX/title")" ]
+        [ "$9" = "body=$(cat "$FIX/body")" ]
+        echo page >> "$FIX/writes"
+        if [ "$CASE" = lost-page ]; then cat "$FIX/before"; else cat "$FIX/page"; fi ;;
+    */releases/assets/13)
+        if [ "$#" = 3 ]; then cat "$FIX/shard"; exit 0; fi
+        [ "$5" = PATCH ] && [ "$7" = label= ] || exit 33
+        echo clear >> "$FIX/writes"
+        if [ "$CASE" = lost-clear ]; then cat "$FIX/ready"; else cat "$FIX/cleared"; fi ;;
+    */releases/assets/14)
+        if [ "$#" = 3 ]; then cat "$FIX/layout"; exit 0; fi
+        if [ "$5" = PATCH ]; then
+            [ "$7" = label= ]
+            echo split >> "$FIX/writes"
+            cat "$FIX/split-clear"
+        else cat "$FIX/split"; fi ;;
     */releases/assets/12)
         case "$5" in
             DELETE) echo delete >> "$FIX/writes" ;;
@@ -172,6 +275,7 @@ esac
             cmd.arg("--check-published");
         }
         let result = cmd
+            .current_dir(&dir.0)
             .args([kind, &version])
             .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
             .env("FIX", &dir.0)

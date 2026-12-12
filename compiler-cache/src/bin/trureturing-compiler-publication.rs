@@ -58,6 +58,12 @@ mod shard_plan;
 #[path = "../source_graph.rs"]
 mod source_graph;
 
+#[path = "../module_settings.rs"]
+mod module_settings;
+
+#[path = "../compiler_keys.rs"]
+mod compiler_keys;
+
 #[path = "../sparse_base.rs"]
 mod sparse_base;
 
@@ -717,6 +723,12 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|command| command == "compiler-source-keys")
+    {
+        return compiler_keys::runtime::run(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|command| command == "compiler-source-graph")

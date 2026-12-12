@@ -2999,6 +2999,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_keys.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/compiler_receipts.rs"
         },
         {
@@ -3178,6 +3182,76 @@
       }
     },
     {
+      "path": "compiler-cache/src/compiler_keys.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/source_graph.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_settings.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/staged_compiler.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/module_settings.rs",
+      "owner": "compiler-cache-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/leaf.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_keys.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/main.rs",
+            "operation": "verify.compiler-cache-policy"
+          },
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/src/source_graph.rs",
       "owner": "compiler-cache-publication",
       "surface": "product",
@@ -3336,6 +3410,10 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_settings.rs"
+        },
         {
           "kind": "runtime-input",
           "to": "file:.github/workflows/compiler-cache.yml"

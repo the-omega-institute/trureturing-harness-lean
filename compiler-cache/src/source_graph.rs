@@ -355,7 +355,7 @@ pub mod runtime {
         Ok(data.imports)
     }
 
-    fn graph(args: &[OsString]) -> Result<Value> {
+    pub(crate) fn graph(args: &[OsString]) -> Result<Value> {
         let inv = inventory()?;
         let requested: Option<Vec<String>> = if args.is_empty() {
             None

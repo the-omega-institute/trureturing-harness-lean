@@ -1,5 +1,11 @@
 # Lean compiler module restore
 
+## Reusing a staged module index
+
+On a staging retry, run `trureturing-compiler-publication reuse-module-index PLAN INDEX` with the original publication plan and the downloaded immutable index. The command emits the input index unchanged after validation. A mismatched plan or index exits 1 before any output. It accepts another physical partition of the same inputs when the declared members and fingerprints match. Historical compiler indexes use the original fingerprint domain without a publication kind.
+
+Verus checks the source tag, supported layouts, plan comparisons, membership and fingerprint gate, and import evidence decisions. File reads, JSON decoding, field observations, grouping and SHA-256 remain trusted. The caller still needs to confirm the availability and content of each physical asset before publishing.
+
 ## Verified module index transfer
 
 `trureturing-compiler-publication promote-module-index [--check-published] compiler|report VERSION` reads the matching `LEAN_COMPILER_VERIFIED_INDEX_SHA256` or `LEAN_REPORT_VERIFIED_INDEX_SHA256`. The protected publisher supplies that digest from verification or report readback. The addressed release and its source tag must match the digest-checked staged index. Reports must also name the corresponding compiler version and share history with the current report. Every physical shard must be available with the declared length and digest.

@@ -16,6 +16,9 @@ mod module_publication;
 #[path = "../module_promotion.rs"]
 mod module_promotion;
 
+#[path = "../compiler_receipts.rs"]
+mod compiler_receipts;
+
 #[path = "../module_page.rs"]
 mod module_page;
 

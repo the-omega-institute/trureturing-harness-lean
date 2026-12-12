@@ -429,6 +429,14 @@ fn stage_candidate_before_final_publication() {
         ("cold-changed", "", false),
         ("cold-repeated", "", false),
         ("cold-coherent", "", false),
+        ("cold-dag", "upload\ncache\n", true),
+        ("cold-dag-stale", "", false),
+        ("cold-dag-missing", "", false),
+        ("cold-dag-cycle", "", false),
+        ("cold-dag-physical", "upload\ncache\n", true),
+        ("cold-dag-physical-stale", "", false),
+        ("cold-dag-physical-partial", "", false),
+        ("cold-dag-physical-bad-header", "", false),
         ("cold-inherited", "upload\ncache\n", true),
         ("cold-resume", "cache\n", true),
         ("concurrent", "upload\ncache\n", true),
@@ -500,6 +508,79 @@ fn stage_candidate_before_final_publication() {
             index["targets"]["A"]["shard"] = json!("child");
             index["shards"] = json!({"child":row});
         }
+        let physical = case.starts_with("cold-dag-physical");
+        if case.starts_with("cold-dag") {
+            let hash = |v: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap()));
+            let parent = "f".repeat(64);
+            let unit = "1".repeat(64);
+            let parent_digest = "2".repeat(64);
+            let selected = "3".repeat(64);
+            let id = hash(json!([
+                "lean-compiler-checkpoint-v3",
+                unit,
+                [[parent, parent, parent_digest]]
+            ]));
+            let deps = if case == "cold-dag-cycle" {
+                vec![&unit]
+            } else {
+                vec![]
+            };
+            plan["compiler_dag"] = json!({"coherent":true,"units":{
+                (parent.clone()):{"deps":deps,"members":["Base"]},
+                (unit.clone()):{"deps":[parent],"members":["A"],"context":true}
+            },"seeds":{"owners":{},"rows":{}}});
+            let changed = if case == "cold-dag-stale" {
+                "4".repeat(64)
+            } else {
+                parent_digest
+            };
+            let mut cache = vec![json!({"id":id,"sha256":selected,"bytes":44})];
+            if case != "cold-dag-missing" {
+                cache.push(json!({"id":parent,"sha256":changed,"bytes":55}));
+            }
+            cache.push(json!({"id":id,"sha256":"5".repeat(64),"bytes":44}));
+            index["compiler_imports_verified"] = json!(1);
+            let assembly = hash(json!([fingerprint, [["A", selected]]]));
+            if physical {
+                cache.retain(|entry| entry["id"] == parent);
+                plan["mathlib_version"] = json!("v4.29.0");
+                plan["shards"]["one"]["key"] = json!("v4.29.0-one.tar.gz");
+                index["shards"]["one"]["key"] = plan["shards"]["one"]["key"].clone();
+                if case == "cold-dag-physical-partial" {
+                    plan["compiler_dag"]["units"][&unit]["members"] = json!(["A", "B"]);
+                }
+                let cache_id = if case == "cold-dag-physical-stale" {
+                    "7".repeat(64)
+                } else {
+                    id
+                };
+                let members=json!({"A":{"compiler_assembly":{"group":"one","origins":{(unit):[cache_id,selected,44]}}}}).to_string();
+                let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::default(),
+                ));
+                let mut header = tar::Header::new_gnu();
+                header.set_size(members.len() as u64);
+                header.set_mode(0o644);
+                let filename = if case == "cold-dag-physical-bad-header" {
+                    "other.json"
+                } else {
+                    "shard-members.json"
+                };
+                builder
+                    .append_data(&mut header, filename, members.as_bytes())
+                    .unwrap();
+                let compressed = builder.into_inner().unwrap().finish().unwrap();
+                index["shards"]["one"]["bytes"] = json!(compressed.len());
+                index["shards"]["one"]["sha256"] =
+                    json!(format!("{:x}", Sha256::digest(&compressed)));
+                dir.file("physical", compressed);
+            }
+            dir.file("units", json!(cache).to_string());
+            let address = hash(json!([index["shards"]["one"]["key"], assembly]));
+            index["shards"]["one"]["assembly"] = json!(assembly);
+            index["shards"]["one"]["asset"] = json!(format!("compiler-shard-{address}.tar.gz"));
+        }
         let data = serde_json::to_vec(&index).unwrap();
         let hash = format!("{:x}", Sha256::digest(&data));
         dir.file("plan", plan.to_string());
@@ -512,7 +593,8 @@ fn stage_candidate_before_final_publication() {
             },
         );
         dir.file("data", &data);
-        let shard = json!({"id":7,"name":if split{"mathlib-child.tar.gz"}else{"a.tar.gz"},"label":fingerprint,"state":"uploaded","size":31,"digest":format!("sha256:{digest}")});
+        let receipt = &index["shards"][if split { "child" } else { "one" }];
+        let shard = json!({"id":7,"name":receipt["asset"],"label":fingerprint,"state":"uploaded","size":receipt["bytes"],"digest":format!("sha256:{}",receipt["sha256"].as_str().unwrap())});
         let candidate = json!({"name":"candidate-index.json","id":11,"state":"uploaded","size":data.len(),"digest":format!("sha256:{hash}")});
         let release = |tag: &str, rows: &[Value]| json!({"tag_name":tag,"id":10,"assets":rows,"draft":false,"prerelease":false});
         dir.file(
@@ -581,6 +663,7 @@ fi
 case "$3" in
     */git/matching-refs/tags/*) [ "$CASE" != cold-inherited ] && [ "$CASE" != cold-resume ] || exit 42; echo '[]' ;;
     */releases/assets/15) cat split ;;
+    */releases/assets/7) [ "$7" = "Range: bytes=0-$(($(wc -c < physical)-1))" ]; cat physical ;;
     */git/ref/tags/*) cat reference ;;
     */releases/tags/lean-modules-c*) cat prior ;;
     */releases/tags/*)
@@ -601,6 +684,11 @@ esac
             "node",
             r#"#!/bin/sh
 set -eu
+if [ "$2" = compiler-cache-list ]; then
+    [ "$3" = unit ]
+    cp units "$4"
+    exit 0
+fi
 [ "$2" = module-put ]
 [ "$3" = "$KEY" ]
 [ "$4" = "$HASH" ]

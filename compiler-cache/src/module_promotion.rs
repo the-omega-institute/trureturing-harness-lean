@@ -1187,18 +1187,153 @@ pub mod runtime {
         Ok(())
     }
 
-    fn ordinary_index(mut plan: Value, report: bool) -> Result<Vec<u8>> {
+    struct AssetRange {
+        id: u64,
+        size: u64,
+        offset: u64,
+        next: u64,
+        bytes: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl std::io::Read for AssetRange {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use std::io::Error;
+            use std::process::Stdio;
+            let n = self.bytes.read(buf)?;
+            if n > 0 || buf.is_empty() || self.offset == self.size {
+                return Ok(n);
+            }
+            let length = self.next.min(self.size - self.offset);
+            let end = self.offset + length - 1;
+            let mut child = api(&format!("releases/assets/{}", self.id))
+                .args([
+                    "-H",
+                    "Accept: application/octet-stream",
+                    "-H",
+                    &format!("Range: bytes={}-{end}", self.offset),
+                ])
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut bytes = Vec::new();
+            let read = child
+                .stdout
+                .take()
+                .unwrap()
+                .take(length + 1)
+                .read_to_end(&mut bytes);
+            let status = child.wait()?;
+            if read? as u64 != length || !status.success() {
+                return Err(Error::other("invalid compiler checkpoint range"));
+            }
+            self.offset += length;
+            self.next = (self.next * 2).min(1024 * 1024);
+            self.bytes = std::io::Cursor::new(bytes);
+            self.bytes.read(buf)
+        }
+    }
+
+    fn compiler_inventory() -> Result<Value> {
+        let scratch = Scratch::new()?;
+        let file = scratch.0.canonicalize()?.join("entries.json");
+        let output = Command::new("node")
+            .args([
+                ".github/actions/lean-cache-shards/run.mjs",
+                "compiler-cache-list",
+                "unit",
+            ])
+            .arg(&file)
+            .output()?;
+        if !output.stdout.is_empty() {
+            eprint!("{}", String::from_utf8_lossy(&output.stdout));
+        }
+        checked(output)?;
+        Ok(serde_json::from_slice(&fs::read(file)?)?)
+    }
+
+    fn coherent_layout(plan: &mut Value) -> Result<()> {
+        use crate::compiler_receipts::runtime::{Physical, assembled, inventory, origin, select};
+        plan["source_only"] = json!(true);
+        let count = plan["compiler_dag"]["units"]
+            .as_object()
+            .ok_or("missing compiler units")?
+            .len();
+        let cache = if count == 0 {
+            BTreeMap::new()
+        } else {
+            inventory(&compiler_inventory()?)?
+        };
+        let mut physical = Physical::default();
+        let mut selected = select(plan, &cache, &physical)?;
+        if selected.len() != count {
+            let mut origins = BTreeMap::new();
+            for tag in candidate_tags(plan, false)? {
+                let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
+                    continue;
+                };
+                if release["tag_name"] != tag || release["draft"] != false {
+                    return Err("unexpected checkpoint release".into());
+                }
+                for (name, asset) in assets(&release)? {
+                    if !name.starts_with("compiler-shard-") || asset["state"] != "uploaded" {
+                        continue;
+                    }
+                    let raw = field(asset, "digest")?;
+                    let sha = raw.strip_prefix("sha256:").unwrap_or(raw);
+                    let size = asset["size"].as_u64().unwrap_or(0);
+                    if !receipt_metadata(true, size, sha.as_bytes()) {
+                        return Err("invalid physical compiler checkpoint address".into());
+                    }
+                    let manifest = match origins.entry(sha.to_owned()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(origin(AssetRange {
+                                id: identifier(asset)?,
+                                size: size.min(LIMIT),
+                                offset: 0,
+                                next: 32768,
+                                bytes: std::io::Cursor::default(),
+                            })?)
+                        }
+                    };
+                    physical.add(plan, manifest, name)?;
+                }
+            }
+            selected = select(plan, &cache, &physical)?;
+        }
+
+        // Split records are addressed by the pre-split assembly. Child shards
+        // need fresh identities over their own selected members.
+        let prepared = assembled(plan, &selected)?;
+        let original = plan["shards"].take();
+        plan["shards"] = prepared;
+        if plan["shards"]
+            .as_object()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            let splits = load_splits(plan)?;
+            if !splits.is_empty() {
+                plan["shards"] = original;
+                expand(plan, splits)?;
+                plan["shards"] = assembled(plan, &selected)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_index(mut plan: Value, report: bool) -> Result<Vec<u8>> {
         use crate::staged_compiler::runtime::{assemble, matches_plan};
         if plan["historical_index"] == true {
             return Err("historical compiler index unavailable".into());
         }
-        if plan["compiler_dag"]["coherent"] == true {
-            return Err("coherent compiler staging requires resolved receipts".into());
-        }
         let inherited = plan["inherited"]
             .as_object()
             .ok_or("missing inherited receipts")?;
-        if !report
+        if plan["compiler_dag"]["coherent"] == true {
+            if report {
+                return Err("unexpected compiler dependencies in report plan".into());
+            }
+            coherent_layout(&mut plan)?;
+        } else if !report
             && plan["shards"]
                 .as_object()
                 .ok_or("invalid planned shards")?
@@ -1277,7 +1412,7 @@ pub mod runtime {
             Some(asset) => read_bytes(asset)?,
             None => match partials {
                 Some(file) => assemble(&plan, &serde_json::from_slice(&fs::read(file)?)?)?,
-                None => ordinary_index(plan.clone(), report)?,
+                None => resolve_index(plan.clone(), report)?,
             },
         };
         if bytes.len() as u64 > LIMIT {

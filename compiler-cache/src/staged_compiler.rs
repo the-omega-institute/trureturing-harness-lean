@@ -389,7 +389,7 @@ pub mod runtime {
     }
 
     // Python's compact JSON encodes non-ASCII scalars as UTF-16 escape sequences.
-    fn fingerprint(value: &Value) -> Result<String> {
+    pub(crate) fn fingerprint(value: &Value) -> Result<String> {
         let serialized = serde_json::to_string(value)?;
         let mut encoded = String::with_capacity(serialized.len());
         for character in serialized.chars() {

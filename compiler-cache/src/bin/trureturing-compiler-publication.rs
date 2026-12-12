@@ -13,6 +13,9 @@ mod publication_policy;
 #[path = "../module_publication.rs"]
 mod module_publication;
 
+#[path = "../module_promotion.rs"]
+mod module_promotion;
+
 #[path = "../custom_v4.rs"]
 mod custom_v4;
 
@@ -702,6 +705,12 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "promote-module-index")
+    {
+        return module_promotion::runtime::run(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "module-request" || arg == "module-result")

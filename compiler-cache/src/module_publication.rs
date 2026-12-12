@@ -120,7 +120,7 @@ pub mod runtime {
         }
     }
 
-    fn check_publisher(report: bool) -> Result<()> {
+    pub(crate) fn check_publisher(report: bool) -> Result<()> {
         let repo = input("GITHUB_REPOSITORY")?;
         let name = if report { "report" } else { "cache" };
         let workflow =

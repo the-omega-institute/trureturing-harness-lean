@@ -46,6 +46,93 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn assemble_resolved_module_index() {
+    let dir = Fixture::new("assemble");
+    let source = "a".repeat(40);
+    let base = format!("lean-modules-{source}");
+    let schema = "lean-module-shards-v1";
+    let run = |plan: &Value, partials: &Value, expected: Option<&Value>| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .arg("assemble-module-index")
+            .arg(dir.file("plan.json", plan.to_string()))
+            .arg(dir.file("partials.json", partials.to_string()))
+            .output()
+            .unwrap();
+        if let Some(index) = expected {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                out.stdout,
+                index.to_string().replace('\u{03b1}', "\\u03b1").as_bytes()
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(!out.stderr.is_empty());
+        }
+    };
+    for kind in ["compiler", "report"] {
+        let report = kind == "report";
+        let version = if report {
+            format!("{base}-report")
+        } else {
+            base.clone()
+        };
+        let inputs = json!([[schema, kind], "mathlib", [["A", "alpha"]]]);
+        let hash = format!("{:x}", Sha256::digest(inputs.to_string().as_bytes()));
+        let shard = json!({"members":["A"],"key":"physical","fingerprint":hash,"assembly":"unit"});
+        let mut issued = shard.clone();
+        issued["asset"] = json!("\u{03b1}");
+        let partials = json!({"one":issued});
+        let mut index = json!({"schema":schema,"version":version,"source":source,"mathlib":"mathlib",
+            "kind":kind,"targets":{"A":{"key":"alpha","shard":"one"}}});
+        if report {
+            index["compiler_version"] = json!(base);
+            index["combined_report_version"] = Value::Null;
+        }
+        let mut plan = index.clone();
+        plan["shards"] = json!({"one":shard});
+        plan["inherited"] = json!({});
+        index["shards"] = partials.clone();
+        run(&plan, &partials, Some(&index));
+        plan["compiler_dag"] = json!({"coherent":!report,"environment":{"os":"macos"}});
+        if !report {
+            index["compiler_environment"] = json!({"os":"macos"});
+            index["compiler_imports_verified"] = json!(1);
+        }
+        run(&plan, &partials, Some(&index));
+        let mut inherited = plan.clone();
+        inherited["inherited"] = partials.clone();
+        let mut alternate = partials.clone();
+        alternate["one"]["asset"] = json!("alternate");
+        run(&inherited, &alternate, Some(&index));
+        inherited["inherited"]["one"]["fingerprint"] = json!("foreign");
+        run(&inherited, &partials, Some(&index));
+        for field in ["fingerprint", "assembly", "members", "key"] {
+            let mut bad = partials.clone();
+            bad["one"][field] = json!("wrong");
+            if field == "key" && !report {
+                let mut other = index.clone();
+                other["shards"] = bad.clone();
+                run(&plan, &bad, Some(&other));
+            } else {
+                run(&plan, &bad, None);
+            }
+        }
+        run(&plan, &json!({}), None);
+        let mut bad = plan.clone();
+        bad["targets"]["A"]["key"] = json!("changed");
+        run(&bad, &partials, None);
+        bad = plan.clone();
+        bad["source"] = json!("b".repeat(40));
+        run(&bad, &partials, None);
+        plan["historical_index"] = json!(true);
+        run(&plan, &partials, None);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reuse_immutable_index_after_repartition() {
     let dir = Fixture::new("reuse");
     let source = "a".repeat(40);

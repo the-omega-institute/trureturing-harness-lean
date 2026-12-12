@@ -79,6 +79,12 @@ verus_exec! {
         members_match && fingerprint_matches
     }
 
+    fn receipt_matches(group: bool, assembly: bool, report: bool, key: bool) -> (accepted: bool)
+        ensures accepted == (group && assembly && (!report || key)),
+    {
+        group && assembly && (!report || key)
+    }
+
     fn reusable_layout(compiler: bool, report: bool, historical: bool, addressed: bool, schema: bool) -> (accepted: bool)
         ensures accepted == (schema && addressed && (compiler || (report && !historical))),
     {
@@ -319,10 +325,83 @@ pub mod runtime {
         }
     }
 
-    pub fn reuse(args: &[OsString]) -> ExitCode {
-        fn execute(args: &[OsString]) -> Result<()> {
+    fn assemble(plan: &Value, partials: &Value) -> Result<Vec<u8>> {
+        if truthy(&plan["historical_index"]) {
+            return Err("historical compiler index unavailable".into());
+        }
+        let report = plan["kind"] == "report";
+        let planned = plan["shards"].as_object().ok_or("invalid planned shards")?;
+        let inherited = plan["inherited"]
+            .as_object()
+            .ok_or("invalid inherited receipts")?;
+        let partials = partials.as_object().ok_or("invalid partial receipts")?;
+        let mut rows = Map::new();
+        let mut missing = Vec::new();
+        for (name, shard) in planned {
+            let row = [inherited, partials]
+                .into_iter()
+                .filter_map(|source| source.get(name))
+                .find(|row| {
+                    receipt_matches(
+                        group_matches(
+                            row["members"] == shard["members"],
+                            row["fingerprint"] == shard["fingerprint"],
+                        ),
+                        shard.get("assembly").is_none() || row["assembly"] == shard["assembly"],
+                        report,
+                        shard["key"].is_string() && row["key"] == shard["key"],
+                    )
+                });
+            if let Some(row) = row {
+                rows.insert(name.clone(), row.clone());
+            } else {
+                missing.push(name);
+            }
+        }
+        if let Some(first) = missing.first() {
+            return Err(format!(
+                "{} planned shards unavailable, including {first}",
+                missing.len()
+            )
+            .into());
+        }
+        let mut index = json!({"shards":rows});
+        for key in [
+            "schema",
+            "source",
+            "version",
+            "mathlib",
+            "targets",
+            "kind",
+            "compiler_version",
+            "combined_report_version",
+        ] {
+            if let Some(value) = plan.get(key) {
+                index[key] = value.clone();
+            }
+        }
+        let dag = &plan["compiler_dag"];
+        if !report {
+            if let Some(environment) = dag.get("environment") {
+                index["compiler_environment"] = environment.clone();
+            }
+        }
+        if truthy(&dag["coherent"]) {
+            index["compiler_imports_verified"] = json!(1);
+        }
+        check_plan(plan, &index)?;
+        Ok(wire_json(&index)?.into_bytes())
+    }
+
+    pub fn module_index(args: &[OsString], reuse: bool) -> ExitCode {
+        fn execute(args: &[OsString], reuse: bool) -> Result<()> {
             let [plan, path] = args else {
-                return Err("usage: reuse-module-index PLAN INDEX".into());
+                return Err(if reuse {
+                    "usage: reuse-module-index PLAN INDEX"
+                } else {
+                    "usage: assemble-module-index PLAN PARTIALS"
+                }
+                .into());
             };
             let plan: Value = serde_json::from_slice(&std::fs::read(plan)?)?;
             let report = plan["kind"] == "report";
@@ -341,12 +420,17 @@ pub mod runtime {
                 return Err("invalid staged publication plan identity".into());
             }
             let bytes = std::fs::read(path)?;
-            let index: Value = serde_json::from_slice(&bytes)?;
-            check_plan(&plan, &index)?;
+            let data: Value = serde_json::from_slice(&bytes)?;
+            let bytes = if reuse {
+                check_plan(&plan, &data)?;
+                bytes
+            } else {
+                assemble(&plan, &data)?
+            };
             io::stdout().lock().write_all(&bytes)?;
             Ok(())
         }
-        match execute(args) {
+        match execute(args, reuse) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
@@ -433,7 +517,7 @@ pub mod runtime {
     }
 
     // Python's compact JSON encodes non-ASCII scalars as UTF-16 escape sequences.
-    pub(crate) fn fingerprint(value: &Value) -> Result<String> {
+    fn wire_json(value: &Value) -> Result<String> {
         let serialized = serde_json::to_string(value)?;
         let mut encoded = String::with_capacity(serialized.len());
         for character in serialized.chars() {
@@ -446,7 +530,11 @@ pub mod runtime {
                 encoded.push(character);
             }
         }
-        Ok(format!("{:x}", Sha256::digest(encoded)))
+        Ok(encoded)
+    }
+
+    pub(crate) fn fingerprint(value: &Value) -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(wire_json(value)?)))
     }
 
     fn write_report_index_digest(args: &[OsString]) -> Result<()> {

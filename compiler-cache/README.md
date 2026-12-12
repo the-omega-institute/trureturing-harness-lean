@@ -1,5 +1,13 @@
 # Lean compiler module restore
 
+## Verified module index transfer
+
+`trureturing-compiler-publication promote-module-index [--check-published] compiler|report VERSION` reads the matching `LEAN_COMPILER_VERIFIED_INDEX_SHA256` or `LEAN_REPORT_VERIFIED_INDEX_SHA256`. The protected publisher supplies that digest from verification or report readback. The addressed release and its source tag must match the digest-checked staged index. Reports must also name the corresponding compiler version and share history with the current report. Every physical shard must be available with the declared length and digest.
+
+The read-only option checks the published bytes and acceptance label. The writer requires the matching protected workflow for the project repository. It can recover a single empty upload reservation. It never replaces a conflicting index. It downloads the uploaded bytes before applying a missing acceptance label and verifies the returned asset. Release page maintenance and cleanup of temporary shard labels are tracked in [the host issue](https://github.com/the-omega-institute/trureturing/issues/43701).
+
+The production predicates verify repository matching, digest agreement, history admission, all shard confirmations, transfer selection and final acceptance. They trust the protected runner environment, Git and GitHub CLI observations, Serde decoding, filesystem and SHA-256. The command uses the runner's GitHub authorization and Git installation. Run `cargo test --locked --test staged_compiler promote_verified_indexes_without_live_writes` for isolated transfer cases.
+
 ## Module publication requests
 
 The [module Action](https://github.com/the-omega-institute/trureturing/blob/136bdc9db7bfd05ec3a2038ae5a19054cc48646d/.github/actions/lean-cache-shards/run.mjs#L800) supplies its existing environment and working directory to `trureturing-compiler-publication module-request OPERATION`. Supported operations are `module-plan`, `module-stage`, `module-promote` and `restore-published`. A successful request returns a JSON object. Pass its `args` array unchanged to the module executor with `LEAN_MODULE_ACTIONS_CACHE=1`. A null array means the selected target file was empty and no executor is needed. A failed request stops the action.

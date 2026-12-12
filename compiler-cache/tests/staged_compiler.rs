@@ -46,6 +46,201 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn promote_verified_indexes_without_live_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let source = "a".repeat(40);
+    let previous = "b".repeat(40);
+    let tag = format!("lean-modules-{source}");
+    for (case, kind, writes, success) in [
+        ("initial", "compiler", "upload\nlabel\n", true),
+        ("retry", "compiler", "", true),
+        ("repair", "compiler", "label\n", true),
+        ("recover", "compiler", "delete\nupload\nlabel\n", true),
+        ("conflict", "compiler", "", false),
+        ("missing", "compiler", "", false),
+        ("bad-shard", "compiler", "", false),
+        ("digest", "compiler", "", false),
+        ("fork", "compiler", "", false),
+        ("unprotected", "compiler", "", false),
+        ("wrong-ref", "compiler", "", false),
+        ("corrupt", "compiler", "upload\n", false),
+        ("lost-label", "compiler", "upload\nlabel\n", false),
+        ("report-pair", "report", "", false),
+        ("unrelated", "report", "", false),
+        ("report", "report", "upload\nlabel\n", true),
+        ("audit", "report", "", true),
+    ] {
+        let dir = Fixture::new(case);
+        let report = kind == "report";
+        let version = if report {
+            format!("{tag}-report")
+        } else {
+            tag.clone()
+        };
+        let label = format!("verified-{kind}-index");
+        let hash = "1".repeat(64);
+        let index = json!({"source":source,"version":version,"schema":"lean-module-shards-v1","kind":kind,
+            "compiler_version":if case=="report-pair" {"bad"} else {&tag},
+            "targets":{"Module":{"shard":"M"}},
+            "shards":{"M":{"version":version,"asset":"M.tar.gz","bytes":31,"sha256":hash}}});
+        let bytes = serde_json::to_vec(&index).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let prepared = json!({"id":11,"name":"candidate-index.json","state":"uploaded","size":bytes.len(),"digest":format!("sha256:{digest}")});
+        let mut final_item = prepared.clone();
+        final_item["name"] = json!("index.json");
+        final_item["id"] = json!(12);
+        let mut rows = vec![prepared];
+        if case != "missing" {
+            rows.push(json!({"name":"M.tar.gz","state":"uploaded","size":if case=="bad-shard"{11}else{31},"digest":format!("sha256:{hash}")}));
+        }
+        let catalog = |rows: &[Value]| json!({"id":10,"tag_name":version,"draft":false,"prerelease":false,"assets":rows});
+        let mut complete = rows.clone();
+        complete.push(final_item.clone());
+        dir.file("after", catalog(&complete).to_string());
+        if case == "repair" {
+            rows.push(final_item.clone());
+        }
+        final_item["label"] = json!(label);
+        if matches!(case, "retry" | "audit") {
+            rows.push(final_item.clone());
+        }
+        if case == "recover" {
+            rows.push(json!({"name":"index.json","id":12,"state":"starter","size":0}));
+        }
+        if case == "conflict" {
+            rows.push(json!({"name":"index.json","id":12,"state":"uploaded","size":1}));
+        }
+        if case == "lost-label" {
+            final_item["label"] = json!("");
+        }
+        dir.file("ready", final_item.to_string());
+        dir.file("before", catalog(&rows).to_string());
+        dir.file("data", &bytes);
+        dir.file("reference",json!({"ref":format!("refs/tags/{version}"),"object":{"type":"commit","sha":if case=="wrong-ref"{&previous}else{&source}}}).to_string());
+        let mock=dir.file("gh",r#"#!/bin/sh
+set -eu
+if [ "$1" = release ]; then
+    [ "$2" = upload ] && [ "$3" = "$TAG" ] && [ "$4" = -R ] && [ "$5" = the-omega-institute/trureturing ] || exit 25
+    cmp "$6" "$FIX/data"
+    echo upload >> "$FIX/writes"
+    exit 0
+fi
+[ "$1" = api ]
+case "$3" in
+    */git/ref/tags/*) cat "$FIX/reference" ;;
+    */releases/tags/lean-modules-b*) cat "$FIX/old" ;;
+    */releases/tags/*)
+        if grep -q upload "$FIX/writes"; then cat "$FIX/after"; else cat "$FIX/before"; fi ;;
+    */releases/assets/11) cat "$FIX/data" ;;
+    */releases/assets/12)
+        case "$5" in
+            DELETE) echo delete >> "$FIX/writes" ;;
+            PATCH) [ "$7" = "label=$LABEL" ]; echo label >> "$FIX/writes"; cat "$FIX/ready" ;;
+            *) if [ "$CASE" = corrupt ]; then echo bad; else cat "$FIX/data"; fi ;;
+        esac ;;
+    */branches/dev) printf '{"protected":true,"commit":{"sha":"%s"}}' "$SOURCE" ;;
+    */compare/*) printf '{"merge_base_commit":{"sha":"%s"}}' "$BASE" ;;
+    *) exit 31 ;;
+esac
+"#);
+        let git = dir.file(
+            "git",
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+    -c) printf '%s\trefs/tags/lean-modules-%s-report\n' "$OLD" "$OLD" ;;
+    rev-list) echo "$OLD" ;;
+    init|fetch) ;;
+    *) exit 29 ;;
+esac
+"#,
+        );
+        for exe in [mock, git] {
+            fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir.file("old",json!({"tag_name":format!("lean-modules-{previous}-report"),"draft":false,"prerelease":false,"assets":[final_item]}).to_string());
+        let log = dir.file("writes", "");
+        let repo = if case == "fork" {
+            "other/project"
+        } else {
+            "the-omega-institute/trureturing"
+        };
+        let workflow = if report { "report" } else { "cache" };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        cmd.env_clear().arg("promote-module-index");
+        if case == "audit" {
+            cmd.arg("--check-published");
+        }
+        let result = cmd
+            .args([kind, &version])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("FIX", &dir.0)
+            .env("CASE", case)
+            .env("LABEL", label)
+            .env("TAG", &version)
+            .env("SOURCE", &source)
+            .env("OLD", &previous)
+            .env(
+                "BASE",
+                if case == "unrelated" {
+                    &source[..5]
+                } else {
+                    &previous
+                },
+            )
+            .env("GITHUB_REPOSITORY", repo)
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", "refs/heads/dev")
+            .env(
+                "GITHUB_REF_PROTECTED",
+                if case == "unprotected" {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{repo}/.github/workflows/{workflow}-release-publish.yml@refs/heads/dev"),
+            )
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .env(
+                format!("LEAN_{}_VERIFIED_INDEX_SHA256", kind.to_uppercase()),
+                if case == "digest" { &hash } else { &digest },
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(if success { 0 } else { 1 }),
+            "{case}: {result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            writes,
+            "{case}: {result:?}"
+        );
+        if success {
+            let status = if case == "audit" {
+                "verified"
+            } else {
+                "published"
+            };
+            assert_eq!(
+                serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+                json!({"version":version,"status":status})
+            );
+        } else {
+            assert!(
+                result.stdout.is_empty() && !result.stderr.is_empty(),
+                "{case}: {result:?}"
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 #[ignore = "requires the assembled compiler-cache Release layout"]
 fn protected_check_runs_through_publication_cli() {
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap();

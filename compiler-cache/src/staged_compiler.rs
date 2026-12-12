@@ -79,13 +79,25 @@ verus_exec! {
         members_match && fingerprint_matches
     }
 
-    fn confirmation(present: bool, uploaded: bool, same_size: bool, same_digest: bool) -> (status: u8)
-        ensures
-            ((status == 0) == !present)
-                && ((status == 1) == (present && uploaded && same_size && same_digest))
-                && ((status == 2) == (present && !(uploaded && same_size && same_digest))),
-    {
-        if !present { 0 } else if uploaded && same_size && same_digest { 1 } else { 2 }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(status => ensures
+    (status == 0) == !present,
+    (status == 1) == (present && uploaded && same_size && same_digest),
+    (status == 2) == (present && !(uploaded && same_size && same_digest))
+))]
+pub(crate) fn confirmation(
+    present: bool,
+    uploaded: bool,
+    same_size: bool,
+    same_digest: bool,
+) -> u8 {
+    if !present {
+        0
+    } else if uploaded && same_size && same_digest {
+        1
+    } else {
+        2
     }
 }
 

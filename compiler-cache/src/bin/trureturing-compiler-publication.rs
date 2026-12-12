@@ -717,6 +717,9 @@ fn main() -> ExitCode {
     {
         return module_promotion::runtime::recover(&args[1..]);
     }
+    if matches!(args.as_slice(),[arg] if arg == "replay-compiler-plan") {
+        return module_promotion::runtime::replay_compiler_plan();
+    }
     if args.first().is_some_and(|arg| arg == "stage-module-index") {
         return module_promotion::runtime::stage(&args[1..]);
     }

@@ -141,6 +141,20 @@ fn stage_allowed(protected: bool, addressed: bool, checkout: &[u8], source: &[u8
     protected && addressed && source.len() == 40 && equal_bytes(checkout, source)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(miss => ensures
+    miss == (!present || (starter && size == 0))
+))]
+fn missing_plan(present: bool, starter: bool, size: u64) -> bool {
+    !present || (starter && size == 0)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (compiler && schema && version && checkout@ == source@ && source@.len() == 40)
+))]
+fn saved_plan(compiler: bool, schema: bool, version: bool, checkout: &[u8], source: &[u8]) -> bool {
+    compiler && schema && version && source.len() == 40 && equal_bytes(checkout, source)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
     (action is Upload) == !present,
     (action is Recover) == (present && named && starter && empty && !retried),
@@ -1358,6 +1372,86 @@ pub mod runtime {
             recover_rows(&lookup)?
         };
         assemble(&plan, &rows)
+    }
+
+    fn verify_checkout(source: &str) -> Result<()> {
+        let root = std::path::Path::new(".");
+        let status =
+            crate::input_status(root, crate::git).map_err(|_| "cannot inspect compiler inputs")?;
+        let head = crate::git(root, &["rev-parse", "--verify", "HEAD"], &[])
+            .map_err(|_| "cannot resolve compiler checkout")?;
+        if !crate::publication_policy::clean_checkout(
+            source.as_bytes(),
+            head.as_bytes(),
+            status.as_bytes(),
+        ) {
+            return Err("compiler inputs differ from the checked-out commit".into());
+        }
+        Ok(())
+    }
+
+    fn replay() -> Result<ExitCode> {
+        use std::io::Write;
+        crate::module_publication::runtime::admit_compiler_plan()?;
+        if env::var("GITHUB_REPOSITORY")? != REPO {
+            return Err("unexpected compiler repository".into());
+        }
+        let head = String::from_utf8(checked(
+            Command::new("git").args(["rev-parse", "HEAD"]).output()?,
+        )?)?;
+        let source = head.trim();
+        if !commit_id(source.as_bytes()) {
+            return Err("invalid compiler checkout".into());
+        }
+        verify_checkout(source)?;
+        let tag = format!("lean-modules-{source}");
+        let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
+            return Ok(ExitCode::from(3));
+        };
+        check_source(&release, &tag, source)?;
+        let catalog = assets(&release)?;
+        let asset = catalog.get("compiler-plan-v2.json").copied();
+        if missing_plan(
+            asset.is_some(),
+            asset.is_some_and(|a| a["state"] == "starter"),
+            asset.and_then(|a| a["size"].as_u64()).unwrap_or(u64::MAX),
+        ) {
+            return Ok(ExitCode::from(3));
+        }
+        let data = read_bytes(asset.ok_or("missing compiler plan")?)?;
+        let plan: Value = serde_json::from_slice(&data)?;
+        if !saved_plan(
+            plan["kind"] == "compiler",
+            plan["schema"] == "lean-module-shards-v1",
+            plan["version"] == tag,
+            source.as_bytes(),
+            field(&plan, "source")?.as_bytes(),
+        ) {
+            return Err("saved compiler plan differs from pinned source".into());
+        }
+        let lanes = plan["lanes"].as_array().ok_or("invalid saved lanes")?;
+        plan["shards"].as_object().ok_or("invalid saved shards")?;
+        verify_checkout(source)?;
+        std::io::stdout().lock().write_all(&data)?;
+        if let Some(output) = env::var_os("GITHUB_OUTPUT").filter(|s| !s.is_empty()) {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(output)?;
+            writeln!(
+                file,
+                "matrix={{\"lane\": []}}\nhas_work={}",
+                !lanes.is_empty()
+            )?;
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+
+    pub fn replay_compiler_plan() -> ExitCode {
+        replay().unwrap_or_else(|err| {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        })
     }
 
     fn stage_bytes(args: &[OsString]) -> Result<Vec<u8>> {

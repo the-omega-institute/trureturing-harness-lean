@@ -416,6 +416,140 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_source_graph() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("compiler-graph");
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&d.0)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    for folder in [
+        "src",
+        "D5",
+        "Reg",
+        "tools/lean-inspector",
+        "tools/lean-inspector-reg",
+        "tools/lean-inspector-interface",
+    ] {
+        fs::create_dir_all(d.0.join(folder)).unwrap();
+    }
+    d.file("lakefile.toml", "name='host'");
+    d.file(
+        "Reg/lakefile.toml",
+        "name='reg'\nbuildDir='../.lake/build/reg'",
+    );
+    d.file("tools/lean-inspector-reg/lakefile.toml","name='regInspector'\nbuildDir='../../.lake/build/regInspector'\n[[lean_lib]]\nname='Bound'");
+    d.file(
+        "tools/lean-inspector-interface/lakefile.toml",
+        "name='interface'\nbuildDir='../../.lake/build/interface'",
+    );
+    d.file("tools/lean-inspector/Bound.lean", "");
+    d.file("src/Leaf.lean", "");
+    d.file("D5/Root.lean", "import Leaf");
+    d.file("Reg/Two.lean", "");
+    let parser=d.file("lean",r#"#!/bin/sh
+set -eu
+[ "$*" = "--deps-json --stdin" ]
+printf '{"imports":['
+n=0
+while IFS= read -r file; do
+    [ "$n" = 0 ] || printf ','
+    n=$((n+1))
+    case "$file" in
+      D5/Root.lean) printf '{"errors":[],"result":{"imports":[{"module":"Leaf"},{"module":"Init"}]}}' ;;
+      D5/Error.lean) printf '{"errors":["parse"]}' ;;
+      *) printf '{"errors":[],"result":{"imports":[]}}' ;;
+    esac
+done
+echo "$n" >> batches
+printf ']}'
+"#);
+    fs::set_permissions(&parser, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str], ok: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .env("HOME", &d.0)
+            .current_dir(&d.0)
+            .arg("compiler-source-graph")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            ok,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if ok {
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        } else {
+            assert!(result.stdout.is_empty());
+            Value::Null
+        }
+    };
+    let single = run(&["D5.Root"], true);
+    assert_eq!(single["graph"], json!({"D5.Root":["Leaf"],"Leaf":[]}));
+    assert_eq!(single["external"]["D5.Root"], json!(["Init"]));
+    assert_eq!(single["modules"]["Bound"]["package"], "regInspector");
+    assert_eq!(single["release_roots"], json!(["D5.Root", "Reg.Two"]));
+    assert!(
+        Command::new("git")
+            .args(["add", "--", "src/Leaf.lean"])
+            .current_dir(&d.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_file(d.0.join("src/Leaf.lean")).unwrap();
+    run(&["D5.Root"], false);
+    d.file("src/Leaf.lean", "");
+    let source = "tools/lean-inspector/Bound.lean";
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    archive
+        .append_path_with_name(d.0.join(source), source)
+        .unwrap();
+    let bytes = archive.into_inner().unwrap().finish().unwrap();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    fs::create_dir_all(d.0.join("build/tools-releases")).unwrap();
+    fs::create_dir(d.0.join("Meta")).unwrap();
+    let pin = d.file("Meta/tools-release.json", json!({"sha256":sha}).to_string());
+    let tarball = format!("build/tools-releases/{sha}.tar.gz");
+    d.file(&tarball, bytes);
+    assert_eq!(run(&["D5.Root"], true), single);
+    d.file(source, "import Init");
+    run(&["D5.Root"], false);
+    d.file(source, "");
+    d.file(&tarball, "damaged");
+    run(&["D5.Root"], false);
+    fs::remove_file(pin).unwrap();
+    run(&["Missing"], false);
+    let ambiguous = d.file("src/Bound.lean", "");
+    run(&[], false);
+    fs::remove_file(ambiguous).unwrap();
+    let error = d.file("D5/Error.lean", "");
+    run(&[], false);
+    fs::remove_file(error).unwrap();
+    for i in 0..511 {
+        d.file(&format!("D5/M{i}.lean"), "");
+    }
+    let batches = d.file("batches", "");
+    assert_eq!(run(&[], true)["graph"].as_object().unwrap().len(), 514);
+    assert_eq!(fs::read_to_string(batches).unwrap(), "512\n1\n1\n");
+    d.file(
+        "lean",
+        "#!/bin/sh\ncat >/dev/null\necho '{\"imports\":[]}'\n",
+    );
+    run(&[], false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn plan_shards_and_assign_workers() {
     let dir = Fixture::new("shard-plan");
     let run = |input: &Value, ok: bool| {

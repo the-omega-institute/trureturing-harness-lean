@@ -20,6 +20,8 @@ Verus checks the source tag, supported layouts, plan comparisons, membership and
 
 ## Staging the candidate index
 
+For an ordinary compiler or report plan, run `trureturing-compiler-publication stage-module-index PLAN`. The publisher first looks for an immutable index. On a cold compiler stage it loads the addressed or historical split layouts, checks group ownership and member coverage, and regenerates child keys and fingerprints. Both kinds reuse matching inherited receipts and recover missing physical shards from Releases. An unresolved coherent compiler plan still requires the explicit receipts form below.
+
 The protected compiler or report publisher runs `trureturing-compiler-publication stage-module-index PLAN PARTIALS` from the source checkout. Supply a resolved plan and shard receipts in the same format as `assemble-module-index`. A matching staged or final index takes precedence over the receipts. Each shard must match its declared Release asset. The command checks the candidate after upload, returns its bytes on stdout and leaves verification and final publication to the subsequent jobs.
 
 The report writer receives `report_sha256` through `GITHUB_OUTPUT`. A retry that reuses an uploaded index also receives `candidate_sha256`. With `LEAN_MODULE_ACTIONS_CACHE=1` the existing Actions transport stores the verified bytes under the source-specific index key. Cache transport failure is nonfatal.

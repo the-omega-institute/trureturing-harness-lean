@@ -63,6 +63,42 @@ fn receipt_metadata(uploaded: bool, size: u64, digest: &[u8]) -> bool {
     uploaded && size > 0 && lowercase_hex(digest, 64)
 }
 
+enum SplitChoice {
+    Use,
+    SkipLegacy,
+    Reject,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(choice => ensures
+    (choice is Use) == (members && identity && owner),
+    (choice is SkipLegacy) == (members && identity && !owner && !addressed && historical),
+    (choice is Reject) == (!members || !identity || (!owner && (addressed || !historical)))
+))]
+fn split_choice(
+    members: bool,
+    identity: bool,
+    owner: bool,
+    addressed: bool,
+    historical: bool,
+) -> SplitChoice {
+    if !members || !identity {
+        SplitChoice::Reject
+    } else if owner {
+        SplitChoice::Use
+    } else if !addressed && historical {
+        SplitChoice::SkipLegacy
+    } else {
+        SplitChoice::Reject
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (nonempty && !duplicate && !collision && length <= 512)
+))]
+fn child_allowed(nonempty: bool, duplicate: bool, collision: bool, length: usize) -> bool {
+    nonempty && !duplicate && !collision && length <= 512
+}
+
 enum Resolution {
     Keep,
     CheckOwner,
@@ -905,7 +941,11 @@ pub mod runtime {
             return Err("usage: recover-module-receipts PLAN".into());
         };
         let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
-        let report = match field(&plan, "kind")? {
+        Ok(serde_json::to_vec(&recover_rows(&plan)?)?)
+    }
+
+    fn recover_rows(plan: &Value) -> Result<Value> {
+        let report = match field(plan, "kind")? {
             "compiler" => false,
             "report" => true,
             _ => return Err("invalid publication kind".into()),
@@ -1005,7 +1045,7 @@ pub mod runtime {
                 }
             }
         }
-        Ok(serde_json::to_vec(&receipts)?)
+        Ok(serde_json::to_value(receipts)?)
     }
 
     pub fn recover(args: &[OsString]) -> ExitCode {
@@ -1019,11 +1059,179 @@ pub mod runtime {
         }
     }
 
+    fn load_splits(plan: &Value) -> Result<BTreeMap<String, Value>> {
+        use crate::staged_compiler::runtime::fingerprint;
+        let mut expected = BTreeMap::new();
+        for (name, row) in plan["shards"].as_object().ok_or("missing shards")? {
+            let fp = field(row, "fingerprint")?;
+            let mut key = json!([name, fp]);
+            if let Some(assembly) = row.get("assembly") {
+                key.as_array_mut().unwrap().push(assembly.clone());
+            } else {
+                expected.insert(format!("split-{fp}.json"), (name, false));
+            }
+            expected.insert(format!("split-{}.json", fingerprint(&key)?), (name, true));
+        }
+        let mut splits = BTreeMap::new();
+        for tag in candidate_tags(plan, false)? {
+            let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
+                continue;
+            };
+            if release["tag_name"] != tag || release["draft"] != false {
+                return Err("invalid split release".into());
+            }
+            let catalog = assets(&release)?;
+            let mut files: Vec<_> = catalog
+                .iter()
+                .filter_map(|(k, v)| {
+                    expected
+                        .get(*k)
+                        .map(|(name, qualified)| (*name, *qualified, *v))
+                })
+                .collect();
+            files.sort_by_key(|(_, qualified, _)| !*qualified);
+            for (name, qualified, asset) in files {
+                if splits.contains_key(name)
+                    || asset["state"] != "uploaded"
+                    || !asset["size"]
+                        .as_u64()
+                        .is_some_and(|s| (1..=LIMIT).contains(&s))
+                {
+                    continue;
+                }
+                let data: Value = serde_json::from_slice(&read_bytes(asset)?)?;
+                let row = &plan["shards"][name];
+                let owner = field(&data, "group")?;
+                let mut members = Vec::new();
+                for list in data["layout"].as_object().ok_or("invalid layout")?.values() {
+                    for member in list.as_array().ok_or("invalid children")? {
+                        members.push(member.as_str().ok_or("invalid member")?);
+                    }
+                }
+                members.sort_unstable();
+                let prefix = format!("{owner}.");
+                let equal = !members.is_empty()
+                    && members.windows(2).all(|v| v[0] != v[1])
+                    && row["members"] == json!(members);
+                match split_choice(
+                    equal,
+                    data["fingerprint"] == row["fingerprint"]
+                        && data["assembly"] == row["assembly"],
+                    owner == name,
+                    qualified,
+                    members
+                        .iter()
+                        .all(|n| *n == owner || n.starts_with(&prefix)),
+                ) {
+                    SplitChoice::SkipLegacy => continue,
+                    SplitChoice::Reject => {
+                        return Err(format!("split differs from plan for {name}").into());
+                    }
+                    SplitChoice::Use => {
+                        splits.insert(name.clone(), data["layout"].clone());
+                    }
+                }
+            }
+        }
+        Ok(splits)
+    }
+
+    fn expand(plan: &mut Value, splits: BTreeMap<String, Value>) -> Result<()> {
+        use crate::staged_compiler::runtime::fingerprint;
+        let version = plan
+            .get("mathlib_version")
+            .unwrap_or(&plan["mathlib"])
+            .as_str()
+            .ok_or("missing mathlib version")?
+            .to_owned();
+        for (group, layout) in splits {
+            plan["shards"]
+                .as_object_mut()
+                .ok_or("invalid shards")?
+                .remove(&group)
+                .ok_or("missing split group")?;
+            for (child, list) in layout.as_object().ok_or("invalid split layout")? {
+                let mut names = list
+                    .as_array()
+                    .ok_or("invalid shard members")?
+                    .iter()
+                    .map(|n| n.as_str().ok_or("invalid member"))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                names.sort_unstable();
+                let key = format!("{version}-{child}.tar.gz");
+                if !child_allowed(
+                    !names.is_empty() && !child.is_empty(),
+                    names.windows(2).any(|pair| pair[0] == pair[1]),
+                    plan["shards"].get(child).is_some(),
+                    key.chars().count(),
+                ) {
+                    return Err(format!("invalid child shard {child}").into());
+                }
+                let mut inputs = Vec::new();
+                for name in &names {
+                    let target = &mut plan["targets"][*name];
+                    if target["shard"] != group {
+                        return Err("split target belongs to another group".into());
+                    }
+                    inputs.push(json!([name, field(target, "key")?]));
+                    target["shard"] = json!(child);
+                }
+                let fp = fingerprint(&json!([
+                    [plan["schema"], "compiler"],
+                    plan["mathlib"],
+                    inputs
+                ]))?;
+                plan["shards"][child] = json!({"members":names,"fingerprint":fp,"asset":key,"key":key,"artifact_kind":"compiler"});
+            }
+        }
+        Ok(())
+    }
+
+    fn ordinary_index(mut plan: Value, report: bool) -> Result<Vec<u8>> {
+        use crate::staged_compiler::runtime::{assemble, matches_plan};
+        if plan["historical_index"] == true {
+            return Err("historical compiler index unavailable".into());
+        }
+        if plan["compiler_dag"]["coherent"] == true {
+            return Err("coherent compiler staging requires resolved receipts".into());
+        }
+        let inherited = plan["inherited"]
+            .as_object()
+            .ok_or("missing inherited receipts")?;
+        if !report
+            && plan["shards"]
+                .as_object()
+                .ok_or("invalid planned shards")?
+                .keys()
+                .any(|k| !inherited.contains_key(k))
+        {
+            let splits = load_splits(&plan)?;
+            expand(&mut plan, splits)?;
+        }
+        let mut lookup = plan.clone();
+        lookup["shards"]
+            .as_object_mut()
+            .ok_or("invalid planned shards")?
+            .retain(|name, shard| {
+                !plan["inherited"]
+                    .get(name)
+                    .is_some_and(|row| matches_plan(row, shard, report))
+            });
+        let rows = if lookup["shards"].as_object().unwrap().is_empty() {
+            json!({})
+        } else {
+            recover_rows(&lookup)?
+        };
+        assemble(&plan, &rows)
+    }
+
     fn stage_bytes(args: &[OsString]) -> Result<Vec<u8>> {
         use crate::staged_compiler::runtime::{assemble, check_plan};
         use std::io::Write;
-        let [plan_path, partials] = args else {
-            return Err("usage: stage-module-index PLAN PARTIALS".into());
+        let (plan_path, partials) = match args {
+            [path] => (path, None),
+            [path, receipts] => (path, Some(receipts)),
+            _ => return Err("usage: stage-module-index PLAN [PARTIALS]".into()),
         };
         let plan: Value = serde_json::from_slice(&fs::read(plan_path)?)?;
         let report = match field(&plan, "kind")? {
@@ -1067,7 +1275,10 @@ pub mod runtime {
         };
         let bytes = match existing {
             Some(asset) => read_bytes(asset)?,
-            None => assemble(&plan, &serde_json::from_slice(&fs::read(partials)?)?)?,
+            None => match partials {
+                Some(file) => assemble(&plan, &serde_json::from_slice(&fs::read(file)?)?)?,
+                None => ordinary_index(plan.clone(), report)?,
+            },
         };
         if bytes.len() as u64 > LIMIT {
             return Err("invalid candidate index size".into());

@@ -48,6 +48,7 @@ mod controls {
     const CACHE: &str = "build/tools-releases";
     const SELECTOR: &str = "tools/StrataLint.Engine/RepositoryIo/RegisteredCheckMaterials.cs";
     const INVENTORY: &str = "tools/scripts/worktree/lean_artifact_inventory.py";
+    const FETCH: &str = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
@@ -357,7 +358,12 @@ mod controls {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| package.join("managed/StrataLint.Lean.dll"));
                 env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
-                for path in FROZEN_INPUTS.lines().chain([INVENTORY]) {
+                let installed = env::var_os("EXPECTED_INSTALLATION").map(PathBuf::from);
+                for path in FILES
+                    .lines()
+                    .chain(FROZEN_INPUTS.lines())
+                    .filter(|p| p.starts_with("tools/"))
+                {
                     let source = match path {
                         SELECTOR => env::var_os("EXPECTED_SELECTOR_SOURCE"),
                         INVENTORY => env::var_os("EXPECTED_INVENTORY_SOURCE"),
@@ -365,7 +371,7 @@ mod controls {
                     };
                     let expected = source
                         .map(PathBuf::from)
-                        .unwrap_or_else(|| package.join(path));
+                        .unwrap_or_else(|| installed.as_ref().unwrap_or(&package).join(path));
                     assert_eq!(
                         fs::read(host().join(path)).unwrap(),
                         fs::read(expected).unwrap(),
@@ -634,6 +640,22 @@ with tarfile.open(first) as archive:
         );
     }
 
+    fn copy_installation(root: &Path, host: &Path, dir: &Path, copied: &mut Vec<(PathBuf, u64)>) {
+        for child in fs::read_dir(root.join(dir)).unwrap() {
+            let child = child.unwrap();
+            let path = dir.join(child.file_name());
+            let dest = host.join(&path);
+            if child.file_type().unwrap().is_dir() {
+                fs::create_dir_all(dest).unwrap();
+                copy_installation(root, host, &path, copied);
+            } else {
+                assert!(child.file_type().unwrap().is_file());
+                fs::copy(child.path(), &dest).unwrap();
+                copied.push((path, fs::metadata(dest).unwrap().ino()));
+            }
+        }
+    }
+
     fn scoped_prepare_with_declared_release() {
         let f = Fixture::new();
         let profile = f.host.join("Meta/report-prepare");
@@ -730,6 +752,47 @@ with tarfile.open(first) as archive:
         assert!(!path.exists());
 
         fs::write(&path, content).unwrap();
+        if let Some(root) = env::var_os("COMPILED_JUDGE_TEST_TOOLS_423").map(PathBuf::from) {
+            let mut copied = Vec::new();
+            copy_installation(&root, &f.host, Path::new("tools"), &mut copied);
+            assert_eq!(copied.len(), 1341);
+            let sha = "af6b7c40b8c5aa980e52ed4e3a66461e080985f64444d51d146fcc413a459285";
+            fs::write(&issuer, format!(r#"{{"sha256":"{sha}"}}"#)).unwrap();
+            fs::write(&stamp, sha).unwrap();
+            let run = || {
+                prepare()
+                    .env("EXPECTED_INSTALLATION", &root)
+                    .output()
+                    .unwrap()
+            };
+            Fixture::assert_run(run(), 23, "");
+            for (name, ino) in copied {
+                let src = root.join(&name);
+                let dst = f.host.join(&name);
+                let meta = fs::metadata(&dst).unwrap();
+                assert_eq!(meta.ino(), ino, "{name:?}");
+                assert_eq!(meta.mode(), fs::metadata(&src).unwrap().mode(), "{name:?}");
+                assert_eq!(fs::read(dst).unwrap(), fs::read(src).unwrap(), "{name:?}");
+            }
+            for workspace in SPACES {
+                assert_eq!(
+                    fs::read(f.host.join(workspace).join(".lake/package-overrides.json")).unwrap(),
+                    fs::read(f.host.join("Reg/lake-manifest.json")).unwrap()
+                );
+            }
+            let path = f.host.join(FETCH);
+            let bytes = fs::read(&path).unwrap();
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            fs::write(&path, changed).unwrap();
+            Fixture::assert_run(run(), 1, FETCH);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            Fixture::assert_run(run(), 1, FETCH);
+            eprintln!(
+                "scoped preparation preserved all 1341 Tools #423 files and three Reg overrides"
+            );
+        }
         fs::remove_file(&issuer).unwrap();
         symlink("missing", &issuer).unwrap();
         Fixture::assert_run(permit(), 1, "aggregate host route");

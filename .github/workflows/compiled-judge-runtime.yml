@@ -62,7 +62,7 @@ jobs:
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         if: matrix.platform != 'linux-aarch64'
         with:
           version: 2026.11.12

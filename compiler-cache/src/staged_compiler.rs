@@ -79,6 +79,12 @@ verus_exec! {
         members_match && fingerprint_matches
     }
 
+    fn reusable_layout(compiler: bool, report: bool, historical: bool, addressed: bool, schema: bool) -> (accepted: bool)
+        ensures accepted == (schema && addressed && (compiler || (report && !historical))),
+    {
+        schema && addressed && (compiler || (report && !historical))
+    }
+
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(status => ensures
@@ -313,6 +319,42 @@ pub mod runtime {
         }
     }
 
+    pub fn reuse(args: &[OsString]) -> ExitCode {
+        fn execute(args: &[OsString]) -> Result<()> {
+            let [plan, path] = args else {
+                return Err("usage: reuse-module-index PLAN INDEX".into());
+            };
+            let plan: Value = serde_json::from_slice(&std::fs::read(plan)?)?;
+            let report = plan["kind"] == "report";
+            let addressed = addressed_tag(
+                field(&plan, "version")?.as_bytes(),
+                field(&plan, "source")?.as_bytes(),
+                report,
+            );
+            if !reusable_layout(
+                plan["kind"] == "compiler",
+                report,
+                truthy(&plan["historical_index"]),
+                addressed,
+                plan["schema"] == SCHEMA,
+            ) {
+                return Err("invalid staged publication plan identity".into());
+            }
+            let bytes = std::fs::read(path)?;
+            let index: Value = serde_json::from_slice(&bytes)?;
+            check_plan(&plan, &index)?;
+            io::stdout().lock().write_all(&bytes)?;
+            Ok(())
+        }
+        match execute(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     fn check_plan(plan: &Value, index: &Value) -> Result<()> {
         let expected_kind = if truthy(&plan["historical_index"]) {
             &Value::Null
@@ -332,7 +374,7 @@ pub mod runtime {
                 .all(|field| index[*field] == plan[*field]),
             ["schema", "source", "version", "mathlib"]
                 .iter()
-                .all(|field| index[*field] == plan[*field])
+                .all(|field| !plan[*field].is_null() && index[*field] == plan[*field])
                 && targets.keys().eq(planned.keys()),
         ) {
             1 => return Err("staged module publication kind differs from plan".into()),
@@ -343,16 +385,18 @@ pub mod runtime {
         let mut members: BTreeMap<&str, Vec<(&str, &Value)>> = BTreeMap::new();
         for (name, row) in targets {
             let mut input = row.as_object().ok_or("invalid indexed target")?.clone();
-            input.insert("shard".into(), planned[name]["shard"].clone());
+            input.insert("shard".into(), json!(field(&planned[name], "shard")?));
             if Value::Object(input) != planned[name] {
                 return Err(
                     format!("staged module inputs differ from publication plan: {name}").into(),
                 );
             }
-            members
-                .entry(field(row, "shard")?)
-                .or_default()
-                .push((name, &row["key"]));
+            members.entry(field(row, "shard")?).or_default().push((
+                name,
+                row.get("key")
+                    .filter(|v| !v.is_null())
+                    .ok_or("missing target key")?,
+            ));
         }
         let shards = index["shards"].as_object().ok_or(SHARD_MISMATCH)?;
         if !members

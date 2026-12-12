@@ -46,6 +46,114 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn reuse_immutable_index_after_repartition() {
+    let dir = Fixture::new("reuse");
+    let source = "a".repeat(40);
+    let tag = format!("lean-modules-{source}");
+    let schema = "lean-module-shards-v1";
+    for kind in ["compiler", "report", "historical"] {
+        let historical = kind == "historical";
+        let report = kind == "report";
+        let domain = if historical {
+            json!(schema)
+        } else {
+            json!([schema, kind])
+        };
+        let version = if report {
+            format!("{tag}-report")
+        } else {
+            tag.clone()
+        };
+        let inputs = json!([domain, "mathlib", [["A", "alpha"], ["B", "beta"]]]);
+        let address = format!("{:x}", Sha256::digest(serde_json::to_vec(&inputs).unwrap()));
+        let mut plan = json!({"schema":schema,"source":source,"version":version,"mathlib":"mathlib",
+            "kind":if report {"report"} else {"compiler"}, "historical_index":historical,
+            "targets":{"A":{"key":"alpha","shard":"one"},"B":{"key":"beta","shard":"two"}}});
+        if report {
+            plan["compiler_version"] = json!(tag);
+        } else if !historical {
+            plan["compiler_dag"] = json!({"coherent":true});
+        }
+        let mut index = plan.clone();
+        index.as_object_mut().unwrap().remove("historical_index");
+        index.as_object_mut().unwrap().remove("compiler_dag");
+        if historical {
+            index.as_object_mut().unwrap().remove("kind");
+        } else if !report {
+            index["compiler_imports_verified"] = json!(1);
+        }
+        for name in ["A", "B"] {
+            index["targets"][name]["shard"] = json!("both");
+        }
+        index["shards"] = json!({"both":{"members":["A","B"],"fingerprint":address}});
+        let test = |plan: &Value, index: &Value, ok: bool| {
+            let bytes = serde_json::to_vec_pretty(index).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                .env_clear()
+                .arg("reuse-module-index")
+                .arg(dir.file("plan.json", plan.to_string()))
+                .arg(dir.file("index.json", &bytes))
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if ok { 0 } else { 1 }),
+                "{kind} {output:?}"
+            );
+            if ok {
+                assert_eq!(output.stdout, bytes);
+            } else {
+                assert!(output.stdout.is_empty());
+                assert!(!output.stderr.is_empty());
+            }
+        };
+        test(&plan, &index, true);
+        for (path, replacement) in [
+            ("/version", json!("other")),
+            ("/source", json!("other")),
+            ("/targets/A/key", json!("substitute")),
+            ("/shards", json!({})),
+            ("/shards/both/members", json!(["B", "A"])),
+            ("/shards/both/fingerprint", json!("other")),
+        ] {
+            let mut bad = index.clone();
+            *bad.pointer_mut(path).unwrap() = replacement;
+            test(&plan, &bad, false);
+        }
+        let mut bad = index.clone();
+        bad["kind"] = json!("invalid");
+        test(&plan, &bad, false);
+        if report {
+            bad = index.clone();
+            bad["compiler_version"] = json!("other");
+            test(&plan, &bad, false);
+        } else if !historical {
+            bad = index.clone();
+            bad.as_object_mut()
+                .unwrap()
+                .remove("compiler_imports_verified");
+            test(&plan, &bad, false);
+        }
+        let mut invalid_plan = plan.clone();
+        invalid_plan.as_object_mut().unwrap().remove("mathlib");
+        bad = index.clone();
+        bad.as_object_mut().unwrap().remove("mathlib");
+        let empty_revision = json!([domain, null, [["A", "alpha"], ["B", "beta"]]]);
+        bad["shards"]["both"]["fingerprint"] = json!(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&empty_revision).unwrap())
+        ));
+        test(&invalid_plan, &bad, false);
+        invalid_plan = plan.clone();
+        invalid_plan["source"] = json!("different");
+        bad = index.clone();
+        bad["source"] = invalid_plan["source"].clone();
+        test(&invalid_plan, &bad, false);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn promote_verified_indexes_without_live_writes() {
     use std::os::unix::fs::PermissionsExt;
     let source = "a".repeat(40);

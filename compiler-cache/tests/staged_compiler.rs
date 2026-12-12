@@ -550,6 +550,148 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_source_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("compiler-keys");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&d.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (dir, name) in [
+        ("Reg", "reg"),
+        ("tools/lean-inspector-interface", "leanInspectorInterface"),
+        ("tools/lean-inspector-reg", "regInspector"),
+    ] {
+        fs::create_dir_all(d.0.join(dir)).unwrap();
+        d.file(
+            &format!("{dir}/lakefile.toml"),
+            format!(
+                "name='{name}'\nbuildDir='{}{}.lake/build/{name}'",
+                "../",
+                if dir == "Reg" { "" } else { "../" }
+            ),
+        );
+    }
+    for folder in ["D5", "src", "Meta"] {
+        fs::create_dir(d.0.join(folder)).unwrap();
+    }
+    d.file("lakefile.toml", "name='trureturing'");
+    d.file("lean-toolchain", "leanprover/lean4:v4.35.0");
+    let mathlib = json!({"name":"mathlib","rev":"a".repeat(40)});
+    d.file(
+        "lake-manifest.json",
+        json!({"packages":[mathlib]}).to_string(),
+    );
+    d.file("D5/Root.lean", "import Leaf");
+    d.file("D5/Other.lean", "");
+    d.file("src/Leaf.lean", "");
+    let parser = d.file(
+        "lean",
+        r#"#!/bin/sh
+set -eu
+printf '{"imports":['
+sep=''
+while IFS= read -r file; do
+  printf '%s' "$sep"
+  sep=,
+  case "$file" in
+    D5/Root.lean) dep=Leaf ;;
+    src/Leaf.lean) if [ -e cycle ]; then dep=D5.Root; else dep=Mathlib.Data; fi ;;
+    *) dep=Init ;;
+  esac
+  printf '{"errors":[],"result":{"imports":[{"module":"%s"}]}}' "$dep"
+done
+printf ']}'
+"#,
+    );
+    fs::set_permissions(parser, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |key: &str, value: &str, ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .env("HOME", &d.0)
+            .env(key, value)
+            .current_dir(&d.0)
+            .arg("compiler-source-keys")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if ok {
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["targets"].clone()
+        } else {
+            assert!(out.stdout.is_empty());
+            Value::Null
+        }
+    };
+    let ordinary = || run("ELAN_TOOLCHAIN", "", true);
+    let original = ordinary();
+    assert_eq!(original["D5.Root"]["deps"], json!(["Leaf"]));
+    assert_eq!(original["Leaf"]["key"].as_str().unwrap().len(), 64);
+    d.file("src/Leaf.lean", "-- changed");
+    let changed = ordinary();
+    for n in ["D5.Root", "Leaf"] {
+        assert_ne!(original[n], changed[n]);
+    }
+    assert_eq!(original["D5.Other"], changed["D5.Other"]);
+    d.file("src/Leaf.lean", "");
+    let alternate = run("ELAN_TOOLCHAIN", "fixture", true);
+    for n in ["D5.Root", "Leaf", "D5.Other"] {
+        assert_ne!(original[n], alternate[n]);
+    }
+    run("LEAN_OPTS", "-Dfoo=true", false);
+    let omega = json!({"name":"omegamath","type":"git","url":"https://github.com/the-omega-institute/omegamath.git","rev":"b".repeat(40)});
+    d.file(
+        "lake-manifest.json",
+        json!({"packages":[omega,mathlib]}).to_string(),
+    );
+    fs::create_dir(d.0.join("src/D5Checks")).unwrap();
+    d.file("src/D5Checks/host_lake.py", "");
+    for (pin, matches) in [("b", true), ("c", false)] {
+        d.file(
+            "Meta/omegamath-release.json",
+            json!({"repository":"the-omega-institute/omegamath","source":pin.repeat(40)})
+                .to_string(),
+        );
+        let observed = ordinary();
+        assert_eq!(observed["Leaf"] == original["Leaf"], matches);
+        assert_eq!(observed["D5.Root"] == original["D5.Root"], matches);
+        assert_eq!(observed["D5.Other"], original["D5.Other"]);
+    }
+    d.file(
+        "lake-manifest.json",
+        json!({"packages":[mathlib,{"name":"sample","type":"git","rev":"example"}]}).to_string(),
+    );
+    let resolved = ordinary();
+    assert_ne!(original["Leaf"], resolved["Leaf"]);
+    assert_eq!(original["D5.Other"], resolved["D5.Other"]);
+    d.file(
+        "lakefile.toml",
+        "name='trureturing'\n[[lean_lib]]\nname='D5'\nmoreLeanArgs=['-j2']",
+    );
+    let configured = ordinary();
+    assert_ne!(resolved["D5.Other"], configured["D5.Other"]);
+    assert_eq!(resolved["Leaf"], configured["Leaf"]);
+    let cycle = d.file("cycle", "");
+    run("ELAN_TOOLCHAIN", "", false);
+    fs::remove_file(cycle).unwrap();
+    d.file(
+        "lake-manifest.json",
+        json!({"packages":[mathlib,mathlib]}).to_string(),
+    );
+    run("ELAN_TOOLCHAIN", "", false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn plan_shards_and_assign_workers() {
     let dir = Fixture::new("shard-plan");
     let run = |input: &Value, ok: bool| {

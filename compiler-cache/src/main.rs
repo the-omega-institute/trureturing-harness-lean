@@ -2,6 +2,7 @@
 
 mod leaf;
 mod legacy_seed;
+mod module_settings;
 mod observer_io;
 mod policy;
 mod shard;

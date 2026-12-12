@@ -13,6 +13,222 @@ const MODULE: &str = "D5.Example";
 const SOURCE: &str = "D5/Example.lean";
 const SHARD_ASSET: &str = "shard.tar.gz";
 
+fn module_cli(command: &str, op: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+    cmd.env_clear()
+        .args([command, op])
+        .env("RUNNER_TEMP", "/tmp/test directory")
+        .env("GITHUB_REF", "refs/heads/dev")
+        .env("GITHUB_REF_PROTECTED", "true")
+        .env("STRATALINT_CACHE_WRITES", "true")
+        .env("GITHUB_REPOSITORY", "example/project")
+        .env("GITHUB_EVENT_NAME", "push")
+        .env(
+            "GITHUB_WORKFLOW_REF",
+            "example/project/.github/workflows/cache-release-publish.yml@refs/heads/dev",
+        );
+    cmd
+}
+
+#[test]
+fn module_writes_require_the_matching_publisher() {
+    for op in ["module-plan", "module-stage", "module-promote"] {
+        let mut cmd = module_cli("module-request", op);
+        cmd.env("INPUT_KIND", "compiler").env("INPUT_VERSION", "v");
+        let args = admitted(cmd.output().unwrap());
+        assert_eq!(
+            args["args"][0],
+            match op {
+                "module-plan" => "plan",
+                "module-stage" => "finish",
+                _ => "promote",
+            }
+        );
+        for key in [
+            "GITHUB_REPOSITORY",
+            "GITHUB_REF",
+            "GITHUB_REF_PROTECTED",
+            "STRATALINT_CACHE_WRITES",
+            "GITHUB_EVENT_NAME",
+            "GITHUB_WORKFLOW_REF",
+        ] {
+            let mut missing = module_cli("module-request", op);
+            missing
+                .env("INPUT_KIND", "compiler")
+                .env("INPUT_VERSION", "v")
+                .env_remove(key);
+            rejects(
+                missing.output().unwrap(),
+                1,
+                "shared cache writes require the protected dev Release publisher",
+            );
+        }
+        cmd.env("INPUT_KIND", "report");
+        assert!(!cmd.output().unwrap().status.success());
+        cmd.env(
+            "GITHUB_WORKFLOW_REF",
+            "example/project/.github/workflows/report-release-publish.yml@refs/heads/dev",
+        );
+        assert!(!cmd.output().unwrap().status.success());
+        cmd.env("GITHUB_EVENT_NAME", "workflow_run")
+            .env("LEAN_COMPILER_WORKERS", "0");
+        let report = admitted(cmd.output().unwrap());
+        assert!(
+            !report["args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("--compiler-dag"))
+        );
+    }
+}
+
+#[test]
+fn module_plan_bounds_match_the_action() {
+    let mut cmd = module_cli("module-request", "module-plan");
+    assert_eq!(
+        admitted(cmd.output().unwrap())["args"],
+        json!([
+            "plan",
+            "--kind",
+            "compiler",
+            "--capacity",
+            "268435456",
+            "--output",
+            "/tmp/test directory/module-plan.json",
+            "--prepare-release",
+            "--compiler-dag",
+            "--legacy-checkpoints",
+            "--workers",
+            "500"
+        ])
+    );
+    for bad in ["0", "2048", "0.5", "NaN", "-10"] {
+        rejects(
+            cmd.env("SHARD_MIB", bad).output().unwrap(),
+            1,
+            "shard_mib must be between 1 and 2047",
+        );
+    }
+    for mib in ["1", "0x1", "1e0", "2047"] {
+        let args = admitted(cmd.env("SHARD_MIB", mib).output().unwrap());
+        assert_eq!(
+            args["args"][4],
+            if mib == "2047" {
+                "2146435072"
+            } else {
+                "1048576"
+            }
+        );
+    }
+    for bad in ["0", "9007199254740992", "1.1"] {
+        rejects(
+            cmd.env("LEAN_COMPILER_WORKERS", bad).output().unwrap(),
+            1,
+            "LEAN_COMPILER_WORKERS must be a positive safe integer",
+        );
+    }
+    admitted(
+        cmd.env("LEAN_COMPILER_WORKERS", "9007199254740991")
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+fn module_restore_selects_the_pr_seed_and_retains_explicit_failures() {
+    let mut cmd = module_cli("module-request", "restore-published");
+    cmd.env("GITHUB_EVENT_NAME", "pull_request")
+        .env("INPUT_LAKE-SEED", "true")
+        .env("INPUT_VERSION", "v")
+        .env("INPUT_TARGETS", "A\nB")
+        .env("GITHUB_JOB", "omega-batch");
+    assert_eq!(
+        admitted(cmd.output().unwrap())["args"],
+        json!([
+            "restore",
+            "--version",
+            "v",
+            "--lake-seed",
+            "--targets",
+            "A",
+            "B"
+        ])
+    );
+    cmd.env("GITHUB_JOB", "current");
+    assert_eq!(
+        admitted(cmd.output().unwrap())["args"],
+        json!(["restore", "--version", "v", "--targets", "A", "B"])
+    );
+    cmd.env("INPUT_STAGED", "true");
+    rejects(
+        cmd.output().unwrap(),
+        1,
+        "--staged requires --kind and --version",
+    );
+    cmd.env("INPUT_KIND", "compiler")
+        .env("INPUT_TARGETS-FILE", "/dev/null");
+    assert!(admitted(cmd.output().unwrap())["args"].is_null());
+    let mut result = module_cli("module-result", "restore-published");
+    result.arg("3");
+    let output = result.output().unwrap();
+    assert!(output.status.success() && !output.stdout.is_empty());
+    assert!(
+        !result
+            .env("INPUT_VERSION", "v")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !module_cli("module-result", "module-stage")
+            .arg("3")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn module_promotion_requires_a_matching_final_record_for_the_summary() {
+    for (version, status, expected) in [
+        ("v", "published", "published and verified"),
+        ("v", "superseded", "A newer compiler"),
+        ("stale", "published", ""),
+        ("v", "failed", ""),
+    ] {
+        let mut child = module_cli("module-result", "module-promote")
+            .env("INPUT_KIND", "compiler")
+            .env("INPUT_VERSION", "v")
+            .arg("0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let original = format!(
+            "first line\n{}\n",
+            json!({"version":version,"status":status})
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(original.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        let summary = text.strip_prefix(&original).unwrap();
+        if expected.is_empty() {
+            assert!(summary.is_empty() && !out.stderr.is_empty());
+        } else {
+            assert!(summary.contains(expected) && out.stderr.is_empty());
+        }
+    }
+}
+
 fn run(command: &str, paths: &[&Path], request: &Value) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
         .arg(command)

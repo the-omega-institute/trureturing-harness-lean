@@ -168,6 +168,9 @@ mod native {
             "tools/scripts/report/lean-report-input.sh" => {
                 Some("ed209a44193eaf52c0a2ebad341a35e63c298924a15b3e922e4cdaddf08b1cfd")
             }
+            "tools/scripts/worktree/lean_artifact_inventory.py" => {
+                Some("0497154dab41657f56f43e509ee2469b3af05f27351beb70d10f2eea8cff5f5f")
+            }
             _ => None,
         }
     }

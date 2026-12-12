@@ -47,6 +47,7 @@ mod controls {
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const SELECTOR: &str = "tools/StrataLint.Engine/RepositoryIo/RegisteredCheckMaterials.cs";
+    const INVENTORY: &str = "tools/scripts/worktree/lean_artifact_inventory.py";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
@@ -356,13 +357,15 @@ mod controls {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| package.join("managed/StrataLint.Lean.dll"));
                 env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
-                for path in FROZEN_INPUTS.lines() {
-                    let source = if path == SELECTOR {
-                        env::var_os("EXPECTED_SELECTOR_SOURCE").map(PathBuf::from)
-                    } else {
-                        None
+                for path in FROZEN_INPUTS.lines().chain([INVENTORY]) {
+                    let source = match path {
+                        SELECTOR => env::var_os("EXPECTED_SELECTOR_SOURCE"),
+                        INVENTORY => env::var_os("EXPECTED_INVENTORY_SOURCE"),
+                        _ => None,
                     };
-                    let expected = source.unwrap_or_else(|| package.join(path));
+                    let expected = source
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| package.join(path));
                     assert_eq!(
                         fs::read(host().join(path)).unwrap(),
                         fs::read(expected).unwrap(),
@@ -672,22 +675,33 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(permit(), 23, "");
         fs::write(&stamp, "0".repeat(64)).unwrap();
         Fixture::assert_run(permit(), 1, "does not match");
-        fs::write(&stamp, digest).unwrap();
+        fs::write(&stamp, &digest).unwrap();
 
-        if let Some(source) = env::var_os("COMPILED_JUDGE_TEST_SELECTOR_SOURCE") {
-            let path = f.host.join(SELECTOR);
+        for (relative, input, expected) in [
+            (
+                SELECTOR,
+                "COMPILED_JUDGE_TEST_SELECTOR_SOURCE",
+                "EXPECTED_SELECTOR_SOURCE",
+            ),
+            (
+                INVENTORY,
+                "COMPILED_JUDGE_TEST_INVENTORY_SOURCE",
+                "EXPECTED_INVENTORY_SOURCE",
+            ),
+        ] {
+            let Some(source) = env::var_os(input) else {
+                continue;
+            };
+            let path = f.host.join(relative);
             let original = fs::read(&path).unwrap();
             let issued = fs::read(&source).unwrap();
+            assert_ne!(issued, original);
             fs::write(&path, &issued).unwrap();
             let ino = fs::metadata(&path).unwrap().ino();
-            Fixture::assert_run(
-                prepare()
-                    .env("EXPECTED_SELECTOR_SOURCE", source)
-                    .output()
-                    .unwrap(),
-                23,
-                "",
-            );
+            fs::remove_file(&stamp).unwrap();
+            Fixture::assert_run(permit(), 1, "runtime file collision");
+            fs::write(&stamp, &digest).unwrap();
+            Fixture::assert_run(prepare().env(expected, source).output().unwrap(), 23, "");
             assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
             assert_eq!(fs::read(&path).unwrap(), issued);
 

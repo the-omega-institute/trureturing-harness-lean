@@ -234,6 +234,14 @@ pub mod runtime {
         Ok(Some(args))
     }
 
+    pub(crate) fn admit_compiler_plan() -> Result<()> {
+        if !matches!(input("INPUT_KIND")?.as_str(), "" | "compiler") {
+            return Err("expected compiler plan".into());
+        }
+        request("module-plan", "compiler", "")?;
+        Ok(())
+    }
+
     fn request(op: &str, kind: &str, version: &str) -> Result<Option<Vec<String>>> {
         if op == "restore-published" {
             return restore(kind, version);

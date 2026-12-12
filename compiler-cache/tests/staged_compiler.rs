@@ -416,6 +416,155 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn replay_saved_compiler_plan() {
+    use std::os::unix::fs::PermissionsExt;
+    let source = "a".repeat(40);
+    let tag = format!("lean-modules-{source}");
+    let repo = "the-omega-institute/trureturing";
+    for (case, code) in [
+        ("work", 0),
+        ("empty", 0),
+        ("absent", 3),
+        ("no-asset", 3),
+        ("starter", 3),
+        ("unprotected", 1),
+        ("wrong-kind", 1),
+        ("wrong-tag", 1),
+        ("wrong-source", 1),
+        ("wrong-schema", 1),
+        ("bad-lanes", 1),
+        ("bad-shards", 1),
+        ("occupied", 1),
+        ("corrupt", 1),
+        ("failed", 1),
+        ("bad-release", 1),
+        ("bad-capacity", 1),
+    ] {
+        let dir = Fixture::new(&format!("replay-{case}"));
+        let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler",
+            "source":source,"version":tag,"shards":{"a":{}},"lanes":[["a"]]});
+        match case {
+            "empty" => plan["lanes"] = json!([]),
+            "wrong-kind" => plan["kind"] = json!("report"),
+            "wrong-source" => plan["source"] = json!("b".repeat(40)),
+            "wrong-tag" => plan["version"] = json!("other"),
+            "wrong-schema" => plan["schema"] = json!("old"),
+            "bad-lanes" => plan["lanes"] = json!(null),
+            "bad-shards" => plan["shards"] = json!([]),
+            _ => {}
+        }
+        let bytes = format!("{plan}\n");
+        dir.file("saved", &bytes);
+        let mut asset = json!({"name":"compiler-plan-v2.json","id":17,"state":"uploaded",
+            "size":bytes.len(),"digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes()))});
+        if matches!(case, "occupied" | "starter") {
+            asset["state"] = json!("starter");
+        }
+        if case == "starter" {
+            asset["size"] = json!(0);
+        }
+        let assets = if case == "no-asset" {
+            vec![]
+        } else {
+            vec![asset]
+        };
+        dir.file(
+            "release",
+            json!({"tag_name":tag,"draft":false,"prerelease":false,
+            "assets":assets})
+            .to_string(),
+        );
+        dir.file(
+            "reference",
+            json!({"ref":format!("refs/tags/{tag}"),
+            "object":{"type":"commit","sha":if case=="bad-release" {"other"} else {&source}}})
+            .to_string(),
+        );
+        let git = dir.file(
+            "git",
+            "#!/bin/sh\nset -eu\n[ \"$*\" = 'rev-parse HEAD' ]\necho \"$SOURCE\"\n",
+        );
+        let gh = dir.file(
+            "gh",
+            r#"#!/bin/sh
+set -eu
+echo "$3" >> calls
+case "$3" in
+  */releases/tags/"$TAG")
+    if [ "$CASE" = absent ]; then echo '(HTTP 404)' >&2; exit 1; fi
+    if [ "$CASE" = failed ]; then echo '(HTTP 503)' >&2; exit 1; fi
+    cat release ;;
+  */git/ref/tags/"$TAG") cat reference ;;
+  */releases/assets/17)
+    if [ "$CASE" = corrupt ]; then tr a b < saved; else cat saved; fi ;;
+  *) exit 22 ;;
+esac
+"#,
+        );
+        for exe in [git, gh] {
+            fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = dir.file("output", "");
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("replay-compiler-plan")
+            .env("CASE", case)
+            .env("SOURCE", &source)
+            .env("TAG", &tag)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("GITHUB_OUTPUT", &output)
+            .env("GITHUB_REPOSITORY", repo)
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", "refs/heads/dev")
+            .env(
+                "GITHUB_REF_PROTECTED",
+                if case == "unprotected" {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
+            .env(
+                "SHARD_MIB",
+                if case == "bad-capacity" {
+                    "2048"
+                } else {
+                    "256"
+                },
+            )
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .env("RUNNER_TEMP", &dir.0)
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{repo}/.github/workflows/cache-release-publish.yml@refs/heads/dev"),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{case}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if matches!(case, "unprotected" | "bad-capacity") {
+            assert!(!dir.0.join("calls").exists());
+        }
+        if code == 0 {
+            assert_eq!(result.stdout, bytes.as_bytes());
+            assert_eq!(
+                fs::read_to_string(output).unwrap(),
+                format!("matrix={{\"lane\": []}}\nhas_work={}\n", case != "empty")
+            );
+        } else {
+            assert!(result.stdout.is_empty(), "{case}");
+            assert!(fs::read(output).unwrap().is_empty(), "{case}");
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn stage_candidate_before_final_publication() {
     use std::os::unix::fs::PermissionsExt;
     let source = "a".repeat(40);

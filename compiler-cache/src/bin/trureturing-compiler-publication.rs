@@ -43,6 +43,8 @@ mod compiler_recovery;
 mod compiler_schedule;
 #[path = "../compiler_selection.rs"]
 mod compiler_selection;
+#[path = "../compiler_workers.rs"]
+mod compiler_workers;
 
 #[path = "../module_page.rs"]
 mod module_page;
@@ -792,6 +794,10 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "recover-compiler-candidates") {
         return compiler_recovery::runtime::run(&args[1]);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "snapshot-compiler-workers" || cmd=="read-compiler-workers")
+    {
+        return compiler_workers::runtime::run(&args[1], args[0] == "read-compiler-workers");
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "select-compiler-inputs") {
         return compiler_selection::runtime::run(&args[1]);

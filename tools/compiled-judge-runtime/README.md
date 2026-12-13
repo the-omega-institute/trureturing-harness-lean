@@ -2,6 +2,17 @@
 
 The runtime supplies the compiler cache launcher, Inspector workspaces, compiled judge and typed-capacity test for trureturing. The existing PR #112 driver still runs the three stages and provides the four-target listing. The host pins both components and selects the runtime only when the aggregate `Meta/tools-release.json` entry is absent.
 
+## Build the high-memory roots
+
+Run `trureturing-compiled-judge-runtime --host-root /absolute/lane oom-guard`
+before building a lane that contains the two high-memory modules described in
+[host issue 6360](https://github.com/the-omega-institute/trureturing/issues/6360).
+The command runs `make lean` with one explicit `LEAN_TARGETS` path at a time,
+first ExponentialImplicitParityPeriodThree and then VersionBOddCountUnderdetermines.
+It skips absent roots and waits for each build to finish before continuing.
+An invalid lane exits 2. A failed build stops the sequence and exits 1.
+The lane's Makefile determines which compiler and cache to use.
+
 ## Run
 
 With the archive extracted or installed by the host's versioned mise binding, put its executable and the pinned `trureturing-compiled-judge` on PATH. The runtime resolves its payload next to the physical executable.

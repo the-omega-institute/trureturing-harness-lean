@@ -28,6 +28,8 @@ mod utility_inputs;
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 
+#[path = "../compiler_pending.rs"]
+mod compiler_pending;
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
 
@@ -765,6 +767,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.first(),Some(cmd) if cmd=="compiler-pending-shards") {
+        return compiler_pending::runtime::run(&args[1..]);
+    }
     if matches!(args.as_slice(),[cmd,_] if cmd=="compiler-receipts") {
         return module_promotion::runtime::receipt_command(&args[1]);
     }

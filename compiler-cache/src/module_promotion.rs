@@ -1838,7 +1838,7 @@ pub mod runtime {
         Ok(Some(bytes))
     }
 
-    fn coherent_units(
+    pub(crate) fn coherent_units(
         plan: &mut Value,
         entries: &Value,
         parts: &mut Vec<Value>,
@@ -1895,7 +1895,7 @@ pub mod runtime {
         Ok(selected)
     }
 
-    fn unit_entries(plan: &Value) -> Result<Value> {
+    pub(crate) fn unit_entries(plan: &Value) -> Result<Value> {
         if plan["compiler_dag"]["units"]
             .as_object()
             .ok_or("missing compiler units")?
@@ -1980,8 +1980,8 @@ pub mod runtime {
         Ok(Value::Object(rows))
     }
 
-    fn receipt_bytes(path: &std::ffi::OsStr) -> Result<Vec<u8>> {
-        let mut plan: Value = serde_json::from_slice(&fs::read(path)?)?;
+    pub(crate) fn checked_compiler_plan(path: &std::ffi::OsStr) -> Result<(String, Value)> {
+        let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
         let source = field(&plan, "source")?.to_owned();
         if !commit_id(source.as_bytes())
             || plan["kind"] != "compiler"
@@ -1991,6 +1991,11 @@ pub mod runtime {
             return Err("invalid compiler receipt plan".into());
         }
         verify_checkout(&source)?;
+        Ok((source, plan))
+    }
+
+    fn receipt_bytes(path: &std::ffi::OsStr) -> Result<Vec<u8>> {
+        let (source, mut plan) = checked_compiler_plan(path)?;
         let result = if plan.get("compiler_dag").is_none()
             || (plan["compiler_dag"].is_object() && plan["compiler_dag"].get("units").is_none())
         {

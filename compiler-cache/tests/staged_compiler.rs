@@ -4061,6 +4061,113 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn pending_compiler_lanes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new("pending-compiler");
+    let git = dir.file(
+        "git",
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    "--no-optional-locks -C . status "*) exit 0 ;;
+    "--no-optional-locks -C . rev-parse --verify HEAD") echo "$SOURCE" ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let gh = dir.file(
+        "gh",
+        r#"#!/bin/sh
+set -eu
+case "$3" in
+    */git/matching-refs/tags/*) echo '[]' ;;
+    */releases/tags/*) cat release ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let node = dir.file(
+        "node",
+        r#"#!/bin/sh
+set -eu
+[ "$2" = compiler-cache-list ] && [ "$3" = unit ] || exit 1
+echo '[]' > "$4"
+"#,
+    );
+    for exe in [git, node, gh] {
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let source = "a".repeat(40);
+    let tag = format!("lean-modules-{source}");
+    dir.file(
+        "release",
+        json!({"tag_name":tag,"draft":false,"assets":[]}).to_string(),
+    );
+    let run = |plan: &Value, resume: bool, success: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        cmd.env_clear()
+            .current_dir(&dir.0)
+            .arg("compiler-pending-shards")
+            .arg(dir.file("plan", plan.to_string()))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("SOURCE", &source);
+        if resume {
+            cmd.arg("--resume");
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.success(), success, "{result:?}");
+        if !success {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut plan = json!({"source":source,"version":tag,"schema":"lean-module-shards-v1","kind":"compiler",
+        "mathlib":"mathlib","targets":{},"shards":{},"inherited":{},"lanes":[["A"],["B"],["C"]],
+        "compiler_dag":{"units":{},"seeds":{"owners":{},"rows":{}}}});
+    for (name, deps) in [("A", json!([])), ("B", json!(["A"])), ("C", json!(["B"]))] {
+        let key = format!("mathlib-{name}.tar.gz");
+        plan["targets"][name] = json!({"shard":name,"key":name});
+        plan["shards"][name] =
+            json!({"key":key,"asset":key,"members":[name],"fingerprint":"b".repeat(64)});
+        plan["compiler_dag"]["units"][name] = json!({"deps":deps,"members":[name]});
+    }
+    let mut warm = plan["shards"]["B"].clone();
+    warm["version"] = json!(tag);
+    warm["sha256"] = json!("c".repeat(64));
+    warm["bytes"] = json!(120);
+    plan["inherited"]["B"] = warm.clone();
+    let pending =
+        json!({"lanes":[0,2],"units":["A","B","C"],"lane_units":{"0":["A"],"2":["A","B","C"]}});
+    assert_eq!(run(&plan, false, true), pending);
+    let resumed = run(&plan, true, true);
+    assert_eq!(
+        resumed["pending"],
+        json!({"lanes":[0,2],"units":["A","C"],"lane_units":{"0":["A"],"2":["A","C"]}})
+    );
+    let dag = &resumed["resume_plan"]["compiler_dag"];
+    assert_eq!(dag["units"]["C"]["deps"], json!(["A"]));
+    assert_eq!(dag["units"]["A"]["next"], json!(["C"]));
+    assert!(dag["units"].get("B").is_none());
+    let owner = format!("{tag}/mathlib-B.tar.gz");
+    assert_eq!(dag["seeds"]["owners"]["B"], owner);
+    assert_eq!(dag["seeds"]["rows"][owner], warm);
+    plan["compiler_dag"]["coherent"] = json!(true);
+    let resumed = run(&plan, true, true);
+    assert_eq!(resumed["resume_plan"], plan);
+    let mut coherent = pending;
+    coherent["receipts"] = json!({});
+    assert_eq!(resumed["pending"], coherent);
+    plan["compiler_dag"]["units"]["A"]["deps"] = json!(["C"]);
+    run(&plan, true, false);
+    plan["compiler_dag"]["coherent"] = json!(false);
+    run(&plan, true, false);
+    plan["source"] = json!("b".repeat(40));
+    run(&plan, false, false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_unit_receipts() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Fixture::new("unit-receipts");

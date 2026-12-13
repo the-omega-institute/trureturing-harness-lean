@@ -354,6 +354,20 @@ fn inventory_entry(regular: bool, listed_once: bool) -> bool {
     regular && listed_once
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (!facts && (!report || combined))
+))]
+fn archive_flags(combined: bool, report: bool, facts: bool) -> bool {
+    !facts && (!report || combined)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (owned && unique)
+))]
+fn archive_owner(owned: bool, unique: bool) -> bool {
+    owned && unique
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2134,6 +2148,96 @@ pub mod runtime {
         Ok(Some((transport, payload)))
     }
 
+    fn declared_paths(name: &str, member: &Value, combined: bool) -> Result<BTreeSet<String>> {
+        let flag = |key: &str| {
+            member
+                .get(key)
+                .map_or(Some(false), Value::as_bool)
+                .ok_or("invalid compiler archive flag")
+        };
+        let plugin = flag("plugin_input")?;
+        let report = flag("report")?;
+        if !archive_flags(combined, report, member.get("report_facts").is_some()) {
+            return Err("unexpected report in compiler shard".into());
+        }
+        let mut roots = BTreeSet::new();
+        let primary = field(member, "build")?;
+        roots.insert(primary);
+        if let Some(extra) = member.get("extra_builds") {
+            for root in extra.as_array().ok_or("invalid build variants")? {
+                let extra = root.as_str().ok_or("invalid build root")?;
+                if extra == "." || !roots.insert(extra) {
+                    return Err("duplicate compiler build root".into());
+                }
+            }
+        }
+        let stem = name.replace('.', "/");
+        let mut allowed = BTreeSet::new();
+        for root in roots {
+            let prefix = if root == "." {
+                String::new()
+            } else {
+                if root.contains(['\\', '\0'])
+                    || root.split('/').any(|p| matches!(p, "" | "." | ".."))
+                {
+                    return Err("invalid compiler build root".into());
+                }
+                format!("{root}/")
+            };
+            for (location, suffixes) in [
+                (
+                    "lib/lean",
+                    &[
+                        "olean",
+                        "olean.server",
+                        "olean.private",
+                        "ilean",
+                        "ir",
+                        "ir.sig",
+                        "trace",
+                    ][..],
+                ),
+                ("ir", &["c", "bc"][..]),
+            ] {
+                for suffix in suffixes {
+                    let file = format!("{prefix}{location}/{stem}.{suffix}");
+                    allowed.insert(format!("{file}.hash"));
+                    allowed.insert(file);
+                }
+            }
+            // The archive can also contain unselected siblings from a different platform.
+            if plugin && root == primary {
+                let mut outputs = vec![format!("{prefix}ir/{stem}.c.o.export")];
+                if name == "OmegaChecks.InitCompiler" {
+                    for (lib, ext) in [("lib", "so"), ("lib", "dylib"), ("", "dll")] {
+                        outputs.push(format!(
+                            "{prefix}lib/{lib}trureturing_OmegaChecks_InitCompiler.{ext}"
+                        ));
+                    }
+                }
+                for output in outputs {
+                    for suffix in ["", ".hash", ".trace"] {
+                        allowed.insert(format!("{output}{suffix}"));
+                    }
+                }
+            }
+        }
+        if report {
+            let files = member["paths"].as_array().ok_or("missing report paths")?;
+            for suffix in [".zip", ".zip.hash", ".zip.trace"] {
+                let file = format!("lean-inspector/modules/{name}{suffix}");
+                if !files
+                    .iter()
+                    .any(|entry| entry.as_str() == Some(file.as_str()))
+                {
+                    return Err("incomplete combined report inventory".into());
+                }
+                allowed.insert(file);
+            }
+        }
+        Ok(allowed)
+    }
+
     fn inventory_archive(args: &[OsString]) -> Result<Value> {
         use std::io::Read;
         let [path, receipts, key, archive] = args else {
@@ -2219,13 +2323,10 @@ pub mod runtime {
                 .as_array()
                 .filter(|v| !v.is_empty())
                 .ok_or("empty compiler file inventory")?;
+            let allowed = declared_paths(name, member, kind == Some("combined"))?;
             for file in files {
                 let path = file.as_str().ok_or("invalid compiler path")?;
-                if path.contains(['\\', '\0'])
-                    || path.split('/').any(|p| matches!(p, "" | "." | ".."))
-                    || path == "shard-members.json"
-                    || !paths.insert(path.as_bytes())
-                {
+                if !archive_owner(allowed.contains(path), paths.insert(path.as_bytes())) {
                     return Err("unsafe or repeated compiler file".into());
                 }
             }

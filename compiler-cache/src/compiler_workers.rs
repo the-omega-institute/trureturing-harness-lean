@@ -170,6 +170,13 @@ pub(crate) mod runtime {
         files: BTreeMap<PathBuf, String>,
         modules: BTreeMap<String, Value>,
     }
+    pub(crate) fn checked_modules(dag: &Value) -> Result<Value> {
+        read(Snapshot {
+            environment: serde_json::from_value(dag["environment"].clone())?,
+            files: serde_json::from_value(dag["files"].clone())?,
+            modules: serde_json::from_value(dag["modules"].clone())?,
+        })
+    }
     fn read(snapshot: Snapshot) -> Result<Value> {
         let local = current_environment()?;
         let expected = snapshot.environment;

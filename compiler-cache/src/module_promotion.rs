@@ -368,6 +368,42 @@ fn archive_owner(owned: bool, unique: bool) -> bool {
     owned && unique
 }
 
+enum RestoreChoice {
+    Use,
+    Skip,
+    Reject,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(choice => ensures
+    (choice is Use) == (build && plugin && (extras || (conditional && plain))),
+    (choice is Skip) == (!(choice is Use) && coherent && candidate),
+    (choice is Reject) == (!(choice is Use) && !(coherent && candidate))
+))]
+fn restore_choice(
+    build: bool,
+    plugin: bool,
+    extras: bool,
+    conditional: bool,
+    plain: bool,
+    coherent: bool,
+    candidate: bool,
+) -> RestoreChoice {
+    if build && plugin && (extras || (conditional && plain)) {
+        RestoreChoice::Use
+    } else if coherent && candidate {
+        RestoreChoice::Skip
+    } else {
+        RestoreChoice::Reject
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (primary || (candidate && fallback))
+))]
+fn requested_owner(primary: bool, candidate: bool, fallback: bool) -> bool {
+    primary || (candidate && fallback)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2061,13 +2097,17 @@ pub mod runtime {
         Ok(())
     }
 
-    fn archive_row(
-        path: &OsString,
-        receipts: &OsString,
-        key: &OsString,
-    ) -> Result<(String, Value)> {
+    struct ArchivePlan {
+        source: String,
+        row: Value,
+        dag: Value,
+        owners: Value,
+        fallbacks: Value,
+    }
+
+    fn archive_row(path: &OsString, receipts: &OsString, key: &OsString) -> Result<ArchivePlan> {
         use crate::compiler_receipts::runtime::{checked as check_rows, restore_inputs};
-        let (source, plan) = checked_compiler_plan(path)?;
+        let (source, mut plan) = checked_compiler_plan(path)?;
         let key = key.to_str().ok_or("invalid archive owner")?;
         let received = check_rows(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
         let mut inputs = restore_inputs(&plan, &json!([]), received)?;
@@ -2075,7 +2115,13 @@ pub mod runtime {
             .get_mut(key)
             .ok_or("unknown archive owner")?
             .take();
-        Ok((source, row))
+        Ok(ArchivePlan {
+            source,
+            row,
+            dag: plan["compiler_dag"].take(),
+            owners: inputs["owners"].take(),
+            fallbacks: inputs["fallbacks"].take(),
+        })
     }
 
     fn archive_unit(row: &Value) -> Result<Option<&str>> {
@@ -2148,7 +2194,35 @@ pub mod runtime {
         Ok(Some((transport, payload)))
     }
 
-    fn declared_paths(name: &str, member: &Value, combined: bool) -> Result<BTreeSet<String>> {
+    fn plugin_paths(name: &str, root: &str, portable: bool) -> BTreeSet<String> {
+        let prefix = if root == "." {
+            String::new()
+        } else {
+            format!("{root}/")
+        };
+        let stem = name.replace('.', "/");
+        let mut outputs = vec![format!("{prefix}ir/{stem}.c.o.export")];
+        if name == "OmegaChecks.InitCompiler" {
+            for (lib, ext) in [("lib", "so"), ("lib", "dylib"), ("", "dll")] {
+                if portable || ext == env::consts::DLL_EXTENSION {
+                    outputs.push(format!(
+                        "{prefix}lib/{lib}trureturing_OmegaChecks_InitCompiler.{ext}"
+                    ));
+                }
+            }
+        }
+        outputs
+            .into_iter()
+            .flat_map(|output| ["", ".hash", ".trace"].map(|suffix| format!("{output}{suffix}")))
+            .collect()
+    }
+
+    fn declared_paths(
+        name: &str,
+        member: &Value,
+        combined: bool,
+        portable: bool,
+    ) -> Result<BTreeSet<String>> {
         let flag = |key: &str| {
             member
                 .get(key)
@@ -2205,22 +2279,15 @@ pub mod runtime {
                     allowed.insert(file);
                 }
             }
-            // The archive can also contain unselected siblings from a different platform.
-            if plugin && root == primary {
-                let mut outputs = vec![format!("{prefix}ir/{stem}.c.o.export")];
-                if name == "OmegaChecks.InitCompiler" {
-                    for (lib, ext) in [("lib", "so"), ("lib", "dylib"), ("", "dll")] {
-                        outputs.push(format!(
-                            "{prefix}lib/{lib}trureturing_OmegaChecks_InitCompiler.{ext}"
-                        ));
-                    }
-                }
-                for output in outputs {
-                    for suffix in ["", ".hash", ".trace"] {
-                        allowed.insert(format!("{output}{suffix}"));
-                    }
-                }
-            }
+        }
+        // A portable archive may contain unselected siblings built on other hosts.
+        if plugin
+            && (portable
+                || member
+                    .get("extra_builds")
+                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)))
+        {
+            allowed.extend(plugin_paths(name, primary, portable));
         }
         if report {
             let files = member["paths"].as_array().ok_or("missing report paths")?;
@@ -2238,14 +2305,103 @@ pub mod runtime {
         Ok(allowed)
     }
 
-    fn inventory_archive(args: &[OsString]) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RestoreRequest {
+        members: Vec<String>,
+        candidates: bool,
+    }
+
+    fn selected_files(
+        request: &OsString,
+        resolved: &ArchivePlan,
+        owner: &str,
+        manifest: &BTreeMap<String, Value>,
+        digest: &str,
+    ) -> Result<Value> {
+        let request: RestoreRequest = serde_json::from_slice(&fs::read(request)?)?;
+        let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
+        let coherent = resolved
+            .dag
+            .get("coherent")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or("invalid compiler coherence flag")?;
+        let mut selected = BTreeMap::new();
+        let mut skipped = BTreeSet::new();
+        for name in &request.members {
+            if selected.contains_key(name) || skipped.contains(name) {
+                return Err("repeated restore member".into());
+            }
+            if !requested_owner(
+                resolved.owners[name] == owner,
+                request.candidates,
+                resolved.fallbacks[name] == owner,
+            ) {
+                return Err("compiler archive does not own requested member".into());
+            }
+            let module = modules.get(name).ok_or("missing compiler worker module")?;
+            let entry = manifest
+                .get(name)
+                .ok_or("requested member missing from archive")?;
+            let empty = json!([]);
+            let extra = entry.get("extra_builds").unwrap_or(&empty);
+            let plugin = entry
+                .get("plugin_input")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match restore_choice(
+                entry["build"] == module["build"],
+                module["plugin_input"] == plugin,
+                module["extra_builds"] == *extra,
+                module["conditional_backends"] == true,
+                *extra == empty,
+                coherent,
+                request.candidates,
+            ) {
+                RestoreChoice::Use => (),
+                RestoreChoice::Skip => {
+                    skipped.insert(name);
+                    continue;
+                }
+                RestoreChoice::Reject => {
+                    return Err(format!("compiler layout differs for {name}").into());
+                }
+            }
+            let local = declared_paths(name, entry, true, false)?;
+            let mut paths = BTreeSet::new();
+            for item in entry["paths"].as_array().ok_or("missing archive paths")? {
+                let path = item.as_str().ok_or("invalid archive path")?;
+                if !local.contains(path) {
+                    return Err("compiler plugin belongs to another platform".into());
+                }
+                if !path.starts_with("lean-inspector/modules/") {
+                    paths.insert(path);
+                }
+            }
+            if coherent
+                && request.candidates
+                && plugin
+                && !plugin_paths(name, field(entry, "build")?, false)
+                    .iter()
+                    .all(|p| paths.contains(p.as_str()))
+            {
+                skipped.insert(name);
+                continue;
+            }
+            selected.insert(name, paths);
+        }
+        Ok(json!({"sha256":digest,"selected":selected,"skipped":skipped}))
+    }
+
+    fn inventory_archive(args: &[OsString], request: Option<&OsString>) -> Result<Value> {
         use std::io::Read;
         let [path, receipts, key, archive] = args else {
             return Err("usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE".into());
         };
-        let (source, row) = archive_row(path, receipts, key)?;
+        let resolved = archive_row(path, receipts, key)?;
+        let row = &resolved.row;
         let size = row["bytes"].as_u64().ok_or("missing archive size")?;
-        let digest = field(&row, "sha256")?;
+        let digest = field(row, "sha256")?;
         let kind = row
             .get("artifact_kind")
             .map_or(Some("combined"), Value::as_str);
@@ -2271,7 +2427,7 @@ pub mod runtime {
         if !verified_payload(&copy, size, digest)? {
             return Err("compiler archive digest mismatch".into());
         }
-        if let Some(fp) = archive_unit(&row)? {
+        if let Some(fp) = archive_unit(row)? {
             check_unit_header(&copy, fp)?;
         }
         let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(copy)?));
@@ -2302,7 +2458,7 @@ pub mod runtime {
             return Err("wrong compiler archive members".into());
         }
         if let Some(origins) = row.get("origins") {
-            let group = field(&row, "group")?;
+            let group = field(row, "group")?;
             if !origins.is_object()
                 || manifest[*indexed.first().unwrap()]["compiler_assembly"]
                     != json!({"group":group,"origins":origins})
@@ -2323,7 +2479,7 @@ pub mod runtime {
                 .as_array()
                 .filter(|v| !v.is_empty())
                 .ok_or("empty compiler file inventory")?;
-            let allowed = declared_paths(name, member, kind == Some("combined"))?;
+            let allowed = declared_paths(name, member, kind == Some("combined"), true)?;
             for file in files {
                 let path = file.as_str().ok_or("invalid compiler path")?;
                 if !archive_owner(allowed.contains(path), paths.insert(path.as_bytes())) {
@@ -2347,12 +2503,22 @@ pub mod runtime {
             return Err("missing compiler archive entries".into());
         }
         std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
-        verify_checkout(&source)?;
-        Ok(json!({"sha256":digest,"members":manifest}))
+        let result = match request {
+            Some(request) => selected_files(
+                request,
+                &resolved,
+                key.to_str().ok_or("invalid owner")?,
+                &manifest,
+                digest,
+            )?,
+            None => json!({"sha256":digest,"members":manifest}),
+        };
+        verify_checkout(&resolved.source)?;
+        Ok(result)
     }
 
-    pub fn inventory_command(args: &[OsString]) -> ExitCode {
-        match inventory_archive(args) {
+    pub fn inventory_command(args: &[OsString], request: Option<&OsString>) -> ExitCode {
+        match inventory_archive(args, request) {
             Ok(v) => {
                 println!("{v}");
                 ExitCode::SUCCESS
@@ -2368,7 +2534,7 @@ pub mod runtime {
         let [path, receipts, key, dest] = args else {
             return Err("usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION".into());
         };
-        let (source, row) = archive_row(path, receipts, key)?;
+        let ArchivePlan { source, row, .. } = archive_row(path, receipts, key)?;
         let dest = std::path::absolute(dest)?;
         if dest.try_exists()? {
             return Err("compiler archive destination exists".into());

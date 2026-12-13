@@ -4061,6 +4061,96 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_unit_receipts() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new("unit-receipts");
+    let source = "d".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let git = dir.file(
+        "git",
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    "--no-optional-locks -C . status "*) exit 0 ;;
+    "--no-optional-locks -C . rev-parse --verify HEAD") echo "$SOURCE" ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let node = dir.file(
+        "node",
+        r#"#!/bin/sh
+set -eu
+[ "$2" = compiler-cache-list ] && [ "$3" = unit ] || exit 1
+cp units "$4"
+"#,
+    );
+    let gh = dir.file(
+        "gh",
+        r#"#!/bin/sh
+set -eu
+case "$3" in
+    */git/matching-refs/tags/*) cat refs ;;
+    */releases/tags/*-part-10000009) cat release ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    for exe in [git, node, gh] {
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |plan: &Value| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("compiler-receipts")
+            .arg(dir.file("plan", plan.to_string()))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("SOURCE", &source)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler","version":version,"source":source});
+    assert_eq!(run(&plan), json!({}));
+    plan["compiler_dag"] = json!({"units":{},"coherent":true});
+    assert_eq!(run(&plan), json!({}));
+    let key = "e".repeat(64);
+    let asset = format!("compiler-unit-{key}.tar.gz");
+    let tag = format!("{version}-part-10000009");
+    let digest = "b".repeat(64);
+    plan["compiler_dag"] =
+        json!({"units":{(key.clone()):{"asset":asset,"members":["C","A"],"part":10000002}}});
+    dir.file(
+        "units",
+        json!([{"id":key,"sha256":digest,"bytes":12}]).to_string(),
+    );
+    let mut row = json!({"key":asset,"asset":asset,"fingerprint":key,"members":["A","C"],"artifact_kind":"compiler","version":"actions-cache","sha256":digest,"bytes":12});
+    assert_eq!(run(&plan), json!({(key.clone()):row}));
+    dir.file("units", "[]");
+    dir.file(
+        "refs",
+        json!([{"ref":format!("refs/tags/{tag}")}]).to_string(),
+    );
+    dir.file("release",json!({"tag_name":tag,"draft":false,"assets":[{"name":asset,"digest":format!("sha256:{digest}"),"state":"uploaded","size":52}]}).to_string());
+    row["version"] = json!(tag);
+    row["bytes"] = json!(52);
+    for part in [10000009, 10000002, 10000001] {
+        plan["compiler_dag"]["units"][&key]["part"] = json!(part);
+        assert_eq!(
+            run(&plan),
+            if part == 10000001 {
+                json!({})
+            } else {
+                json!({(key.clone()):row})
+            }
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn stage_candidate_before_final_publication() {
     use std::os::unix::fs::PermissionsExt;
     let source = "a".repeat(40);
@@ -4246,7 +4336,10 @@ fn stage_candidate_before_final_publication() {
             "prior",
             release(&owner, std::slice::from_ref(&shard)).to_string(),
         );
-        let mut entries = if matches!(case, "created" | "missing") {
+        let mut entries = if matches!(
+            case,
+            "created" | "missing" | "cold-dag-stale" | "cold-dag-missing"
+        ) {
             vec![]
         } else {
             vec![shard]
@@ -4291,6 +4384,10 @@ fn stage_candidate_before_final_publication() {
             "git",
             r#"#!/bin/sh
 set -eu
+case "$*" in
+    "--no-optional-locks -C . status "*) exit 0 ;;
+    "--no-optional-locks -C . rev-parse --verify HEAD") echo "$SOURCE"; exit 0 ;;
+esac
 [ "$1" = rev-parse ]
 echo "$SOURCE"
 "#,
@@ -4348,6 +4445,48 @@ echo cache >> writes
         let output = dir.file("output", "");
         let log = dir.file("writes", "");
         let workflow = if report { "report" } else { "cache" };
+        if case.starts_with("cold-dag") {
+            let run = |head: &str| {
+                Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                    .env_clear()
+                    .current_dir(&dir.0)
+                    .args(["compiler-receipts", "plan"])
+                    .env("CASE", case)
+                    .env("SOURCE", head)
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+                    .output()
+                    .unwrap()
+            };
+            let wrong = run("wrong");
+            assert!(!wrong.status.success() && wrong.stdout.is_empty());
+            let got = run(&source);
+            if matches!(case, "cold-dag-cycle" | "cold-dag-physical-bad-header") {
+                assert!(!got.status.success() && got.stdout.is_empty());
+            } else {
+                assert!(got.status.success(), "{case}: {got:?}");
+                let result: Value = serde_json::from_slice(&got.stdout).unwrap();
+                let unit = &result["1".repeat(64)];
+                if matches!(case, "cold-dag" | "cold-dag-physical") {
+                    assert_eq!(unit["sha256"], "3".repeat(64));
+                    assert_eq!(unit["bytes"], 44);
+                    assert_eq!(unit["members"], json!(["A"]));
+                    assert_eq!(unit["version"], "actions-cache");
+                    assert_eq!(unit["fingerprint"], "1".repeat(64));
+                    assert_eq!(unit.get("physical").is_some(), physical);
+                    if physical {
+                        let owner = &unit["physical"][0];
+                        assert_eq!(owner["version"], tag);
+                        assert_eq!(owner["asset"], index["shards"]["one"]["asset"]);
+                        assert_eq!(owner["origins"]["1".repeat(64)][0], unit["cache_id"]);
+                        assert_eq!(owner["sha256"], index["shards"]["one"]["sha256"]);
+                    }
+                } else {
+                    assert!(unit.is_null(), "{case}");
+                }
+            }
+            assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        }
         let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
             .env_clear()
             .current_dir(&dir.0)

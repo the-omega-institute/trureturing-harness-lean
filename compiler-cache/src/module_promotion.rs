@@ -1838,18 +1838,18 @@ pub mod runtime {
         Ok(Some(bytes))
     }
 
-    fn coherent_layout(plan: &mut Value) -> Result<()> {
-        use crate::compiler_receipts::runtime::{Physical, assembled, inventory, origin, select};
+    fn coherent_units(
+        plan: &mut Value,
+        entries: &Value,
+        parts: &mut Vec<Value>,
+    ) -> Result<crate::compiler_receipts::runtime::Selected> {
+        use crate::compiler_receipts::runtime::{Physical, inventory, origin, select};
         plan["source_only"] = json!(true);
         let count = plan["compiler_dag"]["units"]
             .as_object()
             .ok_or("missing compiler units")?
             .len();
-        let cache = if count == 0 {
-            BTreeMap::new()
-        } else {
-            inventory(&compiler_inventory("unit")?)?
-        };
+        let cache = inventory(entries)?;
         let mut physical = Physical::default();
         let mut selected = select(plan, &cache, &physical)?;
         if selected.len() != count {
@@ -1883,11 +1883,149 @@ pub mod runtime {
                             })?)
                         }
                     };
-                    physical.add(plan, manifest, name)?;
+                    let mut row = physical.add(plan, manifest, name)?;
+                    row["sha256"] = json!(sha);
+                    row["bytes"] = json!(size);
+                    row["version"] = json!(tag);
+                    parts.push(row);
                 }
             }
             selected = select(plan, &cache, &physical)?;
         }
+        Ok(selected)
+    }
+
+    fn unit_entries(plan: &Value) -> Result<Value> {
+        if plan["compiler_dag"]["units"]
+            .as_object()
+            .ok_or("missing compiler units")?
+            .is_empty()
+        {
+            return Ok(json!([]));
+        }
+        compiler_inventory("unit")
+    }
+
+    fn historical_units(plan: &Value, entries: &Value) -> Result<Value> {
+        use crate::compiler_receipts::runtime::{inventory, unit_row};
+        let units = plan["compiler_dag"]["units"]
+            .as_object()
+            .ok_or("missing compiler units")?;
+        inventory(entries)?;
+        let mut rows = serde_json::Map::new();
+        for entry in entries.as_array().ok_or("missing unit inventory")? {
+            let key = field(entry, "id")?;
+            if let Some(unit) = units.get(key) {
+                if rows.contains_key(key) {
+                    continue;
+                }
+                let mut row = unit_row(key, unit)?;
+                row["version"] = json!("actions-cache");
+                row["sha256"] = entry["sha256"].clone();
+                row["bytes"] = entry["bytes"].clone();
+                rows.insert(key.into(), row);
+            }
+        }
+        let mut historical = BTreeMap::new();
+        for (key, unit) in units {
+            if !rows.contains_key(key) && unit.get("part").is_some() {
+                historical.insert(
+                    (
+                        unit["part"].as_u64().ok_or("invalid compiler part")?,
+                        field(unit, "asset")?,
+                    ),
+                    key,
+                );
+            }
+        }
+        if !historical.is_empty() {
+            let query = json!({"version":plan["version"],"source_only":true});
+            for tag in all_candidate_tags(&query, false)? {
+                let Some((_, part)) = tag.split_once("-part-") else {
+                    continue;
+                };
+                let part = part.parse::<u64>()?;
+                let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
+                    continue;
+                };
+                if release["tag_name"] != tag || release["draft"] != false {
+                    return Err("unexpected compiler part".into());
+                }
+                for (name, asset) in assets(&release)? {
+                    let sha = asset["digest"].as_str().unwrap_or_default();
+                    let sha = sha.strip_prefix("sha256:").unwrap_or(sha);
+                    if !receipt_metadata(
+                        asset["state"] == "uploaded",
+                        asset["size"].as_u64().unwrap_or(0),
+                        sha.as_bytes(),
+                    ) {
+                        continue;
+                    }
+                    // Older workers reserved up to seven overflow parts per address.
+                    for reserved in part.saturating_sub(7)..=part {
+                        if let Some(&key) = historical.get(&(reserved, name)) {
+                            if rows.contains_key(key) {
+                                continue;
+                            }
+                            let mut row = unit_row(key, &units[key])?;
+                            row["version"] = json!(tag);
+                            row["sha256"] = json!(sha);
+                            row["bytes"] = asset["size"].clone();
+                            rows.insert(key.clone(), row);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Value::Object(rows))
+    }
+
+    fn receipt_bytes(path: &std::ffi::OsStr) -> Result<Vec<u8>> {
+        let mut plan: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let source = field(&plan, "source")?.to_owned();
+        if !commit_id(source.as_bytes())
+            || plan["kind"] != "compiler"
+            || plan["schema"] != "lean-module-shards-v1"
+            || plan["version"] != format!("lean-modules-{source}")
+        {
+            return Err("invalid compiler receipt plan".into());
+        }
+        verify_checkout(&source)?;
+        let result = if plan.get("compiler_dag").is_none()
+            || (plan["compiler_dag"].is_object() && plan["compiler_dag"].get("units").is_none())
+        {
+            json!({})
+        } else {
+            let entries = unit_entries(&plan)?;
+            if plan["compiler_dag"]["coherent"] == true {
+                let mut parts = Vec::new();
+                let selected = coherent_units(&mut plan, &entries, &mut parts)?;
+                crate::compiler_receipts::runtime::complete_rows(
+                    &plan, &selected, &entries, &parts,
+                )?
+            } else {
+                historical_units(&plan, &entries)?
+            }
+        };
+        verify_checkout(&source)?;
+        Ok(serde_json::to_vec(&result)?)
+    }
+
+    pub fn receipt_command(path: &std::ffi::OsStr) -> ExitCode {
+        use std::io::Write;
+        match receipt_bytes(path).and_then(|data| Ok(std::io::stdout().lock().write_all(&data)?)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    fn coherent_layout(plan: &mut Value) -> Result<()> {
+        use crate::compiler_receipts::runtime::assembled;
+        let entries = unit_entries(plan)?;
+        let selected = coherent_units(plan, &entries, &mut Vec::new())?;
 
         // Split records are addressed by the pre-split assembly. Child shards
         // need fresh identities over their own selected members.

@@ -326,6 +326,22 @@ fn unit_header(magic: u32, end: u8, name: &[u8], fingerprint: &[u8]) -> bool {
     magic == 0x1f8b0808 && end == 0 && name.len() == 64 && equal_bytes(name, fingerprint)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(seconds => ensures
+    120 <= seconds <= 1800,
+    seconds == if size / 524288 >= 1680 { 1800 } else { 120 + size / 524288 }
+))]
+fn cache_get_seconds(size: u64) -> u64 {
+    let blocks = size / 524288;
+    if blocks >= 1680 { 1800 } else { 120 + blocks }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(retry => ensures
+    retry == (attempt == 0 && time_left)
+))]
+fn retry_cache_timeout(attempt: u8, time_left: bool) -> bool {
+    attempt == 0 && time_left
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -343,7 +359,8 @@ pub mod runtime {
         ffi::OsString,
         fs,
         path::PathBuf,
-        process::{Command, ExitCode, Output},
+        process::{Command, ExitCode, ExitStatus, Output, Stdio},
+        time::{Duration, Instant},
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -1823,6 +1840,121 @@ pub mod runtime {
         Ok(())
     }
 
+    fn wait_get(cmd: &mut Command, deadline: Instant) -> Result<Option<ExitStatus>> {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        // The action writes its payload to a file, never to the receipt stream.
+        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).spawn()?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(Some(status)),
+                Ok(None) => (),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let kill = child.kill();
+                child.wait()?;
+                kill?;
+                return Ok(None);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    }
+
+    fn get_with_retry(
+        mut command: impl FnMut() -> Command,
+        scratch: &Scratch,
+        file: &std::path::Path,
+        deadline: Instant,
+        per_attempt: Duration,
+    ) -> Result<bool> {
+        for attempt in 0..=1 {
+            let dir = scratch.0.join(format!("get-{attempt}"));
+            fs::create_dir(&dir)?;
+            let stage = Scratch(dir);
+            let payload = stage.0.canonicalize()?.join("payload");
+            let mut cmd = command();
+            cmd.arg(&payload);
+            if let Some(temp) = env::var_os("RUNNER_TEMP") {
+                let sdk = PathBuf::from(temp).join("lean-actions-sdk");
+                fs::create_dir_all(&sdk)?;
+                std::os::unix::fs::symlink(sdk.canonicalize()?, stage.0.join("lean-actions-sdk"))?;
+                cmd.env("RUNNER_TEMP", &stage.0).env("TMPDIR", &stage.0);
+            }
+            let until = deadline.min(Instant::now() + per_attempt);
+            let Some(status) = wait_get(&mut cmd, until)? else {
+                if retry_cache_timeout(attempt, Instant::now() < deadline) {
+                    eprintln!("Compiler cache GET timed out, retrying once");
+                    continue;
+                }
+                return Err("compiler cache GET timed out".into());
+            };
+            if status.code() == Some(4) {
+                return Ok(false);
+            }
+            if !status.success() {
+                return Err(format!("compiler cache GET failed: {status}").into());
+            }
+            if !fs::symlink_metadata(&payload)?.is_file() {
+                return Err("invalid compiler cache payload".into());
+            }
+            fs::rename(payload, file)?;
+            return Ok(true);
+        }
+        Err("compiler cache GET timed out".into())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cache_get_budget_and_retry() {
+        assert_eq!(cache_get_seconds(0), 120);
+        assert_eq!(cache_get_seconds(524287), 120);
+        assert_eq!(cache_get_seconds(524288), 121);
+        assert_eq!(cache_get_seconds(1679 * 524288), 1799);
+        assert_eq!(cache_get_seconds(1680 * 524288), 1800);
+        assert_eq!(cache_get_seconds(u64::MAX), 1800);
+        let scratch = Scratch::new().unwrap();
+        let file = scratch.0.join("output");
+        for recover in [true, false] {
+            let mut calls = 0;
+            let result = get_with_retry(
+                || {
+                    calls += 1;
+                    let mut cmd = Command::new("sh");
+                    let script = if recover && calls == 2 {
+                        r#"test ! -e "$1" && printf good > "$1""#
+                    } else {
+                        r#"printf partial > "$1" && exec sleep 5"#
+                    };
+                    cmd.args(["-c", script, "test-get"]);
+                    cmd
+                },
+                &scratch,
+                &file,
+                Instant::now() + Duration::from_secs(10),
+                Duration::from_millis(300),
+            );
+            assert_eq!(calls, 2);
+            for attempt in 0..=1 {
+                assert!(!scratch.0.join(format!("get-{attempt}")).exists());
+            }
+            if recover {
+                assert!(result.unwrap());
+                assert_eq!(fs::read(&file).unwrap(), b"good");
+                fs::remove_file(&file).unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("timed out"));
+                assert!(!file.exists());
+            }
+        }
+    }
+
     fn cache_get(
         kind: &str,
         id: &str,
@@ -1831,28 +1963,29 @@ pub mod runtime {
         scratch: &Scratch,
         file: &std::path::Path,
     ) -> Result<bool> {
-        let mut cmd = Command::new("node");
-        cmd.args([
-            ".github/actions/lean-cache-shards/run.mjs",
-            "compiler-cache-get",
-            kind,
-            id,
-            digest,
-            &size.to_string(),
-        ])
-        .arg(&file);
-        if let Some(temp) = env::var_os("RUNNER_TEMP") {
-            let sdk = PathBuf::from(temp).join("lean-actions-sdk");
-            fs::create_dir_all(&sdk)?;
-            std::os::unix::fs::symlink(sdk.canonicalize()?, scratch.0.join("lean-actions-sdk"))?;
-            cmd.env("RUNNER_TEMP", &scratch.0).env("TMPDIR", &scratch.0);
-        }
-        let out = cmd.output()?;
-        if out.status.code() == Some(4) {
-            return Ok(false);
-        }
-        checked(out)?;
-        Ok(true)
+        const TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
+        let configured = env::var_os(TIMEOUT);
+        let raw = configured.as_deref().map(std::ffi::OsStr::as_encoded_bytes);
+        let seconds = crate::operation_budget::operation_timeout(raw)
+            .ok_or_else(|| format!("{TIMEOUT} must be 1..21600"))?;
+        get_with_retry(
+            || {
+                let mut cmd = Command::new("node");
+                cmd.args([
+                    ".github/actions/lean-cache-shards/run.mjs",
+                    "compiler-cache-get",
+                    kind,
+                    id,
+                    digest,
+                    &size.to_string(),
+                ]);
+                cmd
+            },
+            scratch,
+            file,
+            Instant::now() + Duration::from_secs(seconds.into()),
+            Duration::from_secs(cache_get_seconds(size)),
+        )
     }
 
     pub(crate) fn cache_catalog(id: &str, size: u64) -> Result<Option<Vec<u8>>> {

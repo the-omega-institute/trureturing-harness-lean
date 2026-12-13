@@ -16,6 +16,9 @@ mod module_publication;
 #[path = "../module_promotion.rs"]
 mod module_promotion;
 
+#[path = "../operation_budget.rs"]
+mod operation_budget;
+
 #[path = "../report_glob.rs"]
 mod report_glob;
 

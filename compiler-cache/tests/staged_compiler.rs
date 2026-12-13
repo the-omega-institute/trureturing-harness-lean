@@ -4090,7 +4090,9 @@ touch requested
 case "$2" in
     compiler-cache-get)
         [ "$3" = unit ] && [ "$4" = "$KEY" ] && [ "$5" = "$SHA" ] && [ "$6" = 75 ] || exit 7
+        echo "$7" >> attempts
         case "$CASE" in
+            expired) cp data "$7"; exec sleep 3 ;;
             miss) exit 4 ;;
             failure) exit 11 ;;
             corrupt) cp corrupt "$7" ;;
@@ -4124,6 +4126,8 @@ esac
     }
     for (case, seed, code) in [
         ("unit", false, 0),
+        ("invalid-timeout", false, 1),
+        ("expired", false, 1),
         ("miss", false, 4),
         ("failure", false, 1),
         ("corrupt", false, 1),
@@ -4156,6 +4160,7 @@ esac
             fs::remove_file(&requested).unwrap();
         }
         let dest = dir.0.join(format!("{case}.tar.gz"));
+        let attempts = dir.file("attempts", "");
         if case == "collision" {
             fs::write(&dest, b"retained").unwrap();
         }
@@ -4174,9 +4179,26 @@ esac
             .env("SHA", &sha)
             .env("LEAN_MODULE_ACTIONS_CACHE", "1")
             .env("RUNNER_TEMP", &dir.0)
+            .env(
+                "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS",
+                match case {
+                    "invalid-timeout" => "21601",
+                    "expired" => "1",
+                    _ => "1800",
+                },
+            )
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(code), "{case}: {out:?}");
+        let calls = fs::read_to_string(&attempts).unwrap();
+        let should_call = !seed && !matches!(case, "invalid-timeout" | "collision");
+        assert_eq!(calls.lines().count(), usize::from(should_call), "{case}");
+        for path in calls.lines() {
+            assert!(!std::path::Path::new(path).exists(), "{case}: {path}");
+        }
+        if case == "expired" {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("timed out"));
+        }
         if code == 0 {
             assert_eq!(fs::read(&dest).unwrap(), data);
             assert_eq!(

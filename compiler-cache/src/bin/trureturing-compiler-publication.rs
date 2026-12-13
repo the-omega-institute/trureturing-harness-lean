@@ -736,7 +736,10 @@ fn main() -> ExitCode {
         return source_graph::runtime::run(&args[1..]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-module-shards") {
-        return shard_plan::runtime::run(&args[1]);
+        return shard_plan::runtime::run(&args[1], false);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "plan-report-shards") {
+        return shard_plan::runtime::run(&args[1], true);
     }
     if args
         .first()

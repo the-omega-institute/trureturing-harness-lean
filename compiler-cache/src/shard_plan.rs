@@ -16,6 +16,29 @@ fn valid_group(length: usize, duplicate: bool, empty: bool) -> bool {
     length <= 512 && !duplicate && !empty
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (compiler && version && source@ == checkout@ && mathlib@ == revision@)
+))]
+fn same_compiler(
+    compiler: bool,
+    version: bool,
+    source: &[u8],
+    checkout: &[u8],
+    mathlib: &[u8],
+    revision: &[u8],
+) -> bool {
+    use crate::publication_policy::equal_bytes;
+    compiler && version && equal_bytes(source, checkout) && equal_bytes(mathlib, revision)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (input@.len() > 0 && input@ == published@ && group@ == owner@)
+))]
+fn report_member(input: &[u8], published: &[u8], group: &[u8], owner: &[u8]) -> bool {
+    use crate::publication_policy::equal_bytes;
+    !input.is_empty() && equal_bytes(input, published) && equal_bytes(group, owner)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(best => requires loads@.len() > 0,
     ensures best < loads@.len(),
         forall|i: int| 0 <= i < loads@.len() ==> loads@[best as int] <= #[trigger] loads@[i],
@@ -69,6 +92,39 @@ pub mod runtime {
     #[derive(Deserialize)]
     struct Target {
         key: String,
+        compiler_input: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct CompilerTarget {
+        shard: String,
+        key: String,
+        compiler_input: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct CompilerShard {
+        key: String,
+        members: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct CompilerIndex {
+        schema: String,
+        kind: Option<String>,
+        version: String,
+        source: String,
+        mathlib: String,
+        targets: BTreeMap<String, CompilerTarget>,
+        shards: BTreeMap<String, CompilerShard>,
+    }
+
+    #[derive(Deserialize)]
+    struct ReportRequest {
+        source: String,
+        compiler_index: CompilerIndex,
+        #[serde(flatten)]
+        request: Request,
     }
 
     #[derive(Deserialize)]
@@ -277,11 +333,82 @@ pub mod runtime {
         Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
     }
 
-    pub fn run(file: &OsStr) -> ExitCode {
-        match fs::read(file)
-            .map_err(Into::into)
-            .and_then(|data| plan(serde_json::from_slice(&data)?))
+    fn report_plan(input: ReportRequest) -> Result<Value> {
+        use crate::publication_policy::addressed_tag;
+        let ReportRequest {
+            source,
+            compiler_index: index,
+            request: mut req,
+        } = input;
+        if req.kind != "report"
+            || !req.compiler_keys.is_empty()
+            || index.schema != "lean-module-shards-v1"
+            || !same_compiler(
+                index.kind.as_deref().unwrap_or("compiler") == "compiler",
+                addressed_tag(index.version.as_bytes(), source.as_bytes(), false),
+                index.source.as_bytes(),
+                source.as_bytes(),
+                index.mathlib.as_bytes(),
+                req.mathlib.as_bytes(),
+            )
         {
+            return Err("report requires the compiler publication for this checkout".into());
+        }
+        let mut ownership = BTreeMap::new();
+        for (name, shard) in &index.shards {
+            for member in &shard.members {
+                if req.targets.contains_key(member) && ownership.insert(member, name).is_some() {
+                    return Err("ambiguous compiler shard membership".into());
+                }
+            }
+        }
+        let mut groups = Groups::new();
+        for (name, row) in &req.targets {
+            let published = index.targets.get(name).ok_or("missing compiler target")?;
+            let owner = *ownership.get(name).ok_or("missing compiler shard member")?;
+            if !report_member(
+                row.compiler_input
+                    .as_deref()
+                    .ok_or("missing compiler input")?
+                    .as_bytes(),
+                published
+                    .compiler_input
+                    .as_ref()
+                    .unwrap_or(&published.key)
+                    .as_bytes(),
+                published.shard.as_bytes(),
+                owner.as_bytes(),
+            ) {
+                return Err(
+                    format!("compiler publication differs from report target {name}").into(),
+                );
+            }
+            groups.entry(owner.clone()).or_default().push(name.clone());
+        }
+        if req.groups.as_ref().is_some_and(|saved| saved != &groups) {
+            return Err("saved report layout differs from compiler groups".into());
+        }
+        for name in groups.keys() {
+            let key = &index.shards[name].key;
+            if key.is_empty() {
+                return Err("missing compiler shard key".into());
+            }
+            req.compiler_keys.insert(name.clone(), key.clone());
+        }
+        req.groups = Some(groups);
+        let mut value = plan(req)?;
+        value["compiler_version"] = Value::String(index.version);
+        Ok(value)
+    }
+
+    pub fn run(file: &OsStr, bind_report: bool) -> ExitCode {
+        match fs::read(file).map_err(Into::into).and_then(|data| {
+            if bind_report {
+                report_plan(serde_json::from_slice(&data)?)
+            } else {
+                plan(serde_json::from_slice(&data)?)
+            }
+        }) {
             Ok(value) => {
                 println!("{value}");
                 ExitCode::SUCCESS

@@ -1150,6 +1150,70 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn read_utility_declarations() {
+    let d = Fixture::new("utility-declarations");
+    let run = |files: &Value, ok: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .arg("report-utility-inputs")
+            .arg(d.file("request", files.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        if !ok {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    let path = "D5/S0/Bucket/Proof.lean";
+    let claim = "D5/S0/Bucket/Claim.lean";
+    let header = |s: &str| {
+        format!(
+            "/- GID: D5/S0/Bucket/Proof\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: {s}\n   digest: bound -/\n"
+        )
+    };
+    let fields = "kind=checker; basis=refutes=task:D5-T0055; premises=D5/S0/Bucket/Claim.x,D5/S0/Bucket/Claim.y; result=D5/S0/Bucket/Proof.r; claim=D5/S0/Bucket/Claim.c";
+    let full = header(fields);
+    let result = run(
+        &json!({(path):full,(claim):"a\r\n","Reg/Ignore.lean":full}),
+        true,
+    );
+    assert_eq!(
+        result["scope_inputs"],
+        json!({(path):["D5.S0.Bucket.Claim","D5.S0.Bucket.Proof"]})
+    );
+    assert_eq!(
+        result["utilities"][path]["claimSourceSha256"],
+        format!("sha256:{:x}", Sha256::digest(b"a\r\n"))
+    );
+    assert_eq!(result["utilities"][path]["claimSelector"], "c");
+    assert_eq!(result["utilities"][path]["resultSelector"], "r");
+    run(&json!({(path):full}), false);
+    for invalid in [
+        "none",
+        "kind=checker; basis=terminal=task:D5-T005",
+        "kind=checker; basis=consumer=D5/S3/Foo/Foo/Bar.x",
+        "kind=checker; basis=refutes=task:D5-T0055; claim=D5/S1/Foo/Bar.c; result=D5/S1/Foo/Bar.r",
+        "kind=checker; basis=consumer=D5/S3/Foo/Bar.1x",
+        "kind=checker; basis=consumer=D5/S3/Foo/Bar.x; claim=D5/S3/Foo/Bar.z; claim=D5/S3/Foo/Bar.y",
+    ] {
+        assert_eq!(
+            run(&json!({(path):header(invalid)}), true),
+            json!({"utilities":{},"scope_inputs":{}})
+        );
+    }
+    let encoded = header(
+        "kind=certified-instance; basis=consumer=D5/S4/One/Two/Three/Test.\u{3b1}; instance=D5/X_Assumptions/Test.i",
+    );
+    assert_eq!(
+        run(&json!({(path):encoded}), true)["scope_inputs"][path],
+        json!(["D5.S4.One.Two.Three.Test", "D5.X_Assumptions.Test"])
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn select_registered_report_modules() {
     use std::os::unix::fs::symlink;
     let d = Fixture::new("report-files");

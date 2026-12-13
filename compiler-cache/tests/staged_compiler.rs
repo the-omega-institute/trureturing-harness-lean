@@ -4061,6 +4061,152 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn select_compiler_archive() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new("select-compiler-archive");
+    let source = "d".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let owner = format!("{version}/X.tar.gz");
+    let git = dir.file(
+        "git",
+        r#"#!/bin/sh
+case "$*" in
+  "--no-optional-locks -C . status "*) exit 0 ;;
+  "--no-optional-locks -C . rev-parse --verify HEAD") echo "$SOURCE" ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    fs::set_permissions(git, fs::Permissions::from_mode(0o755)).unwrap();
+    dir.file("lean-toolchain", "leanprover/lean4:v4.35.0\n");
+    dir.file(
+        "lake-manifest.json",
+        json!({"packages":[{"name":"mathlib","rev":"a".repeat(40)}]}).to_string(),
+    );
+    let mut plan = json!({"kind":"compiler","version":version,"schema":"lean-module-shards-v1","source":source,"mathlib":"mathlib","targets":{"A":{"key":"a"},"B":{"key":"b"}}});
+    let module = json!({"package":"leanInspector","source":"src/A.lean","build":".","extra_builds":[],"shared_builds":[],"conditional_backends":false,"plugin_input":false});
+    let mut req = json!({"plan":plan,"modules":{"A":module,"B":module},"schedule":{"units":{},"coherent":true,"seeds":{"owners":{"A":owner,"B":owner},"rows":{}}}});
+    req["modules"]["B"]["source"] = json!("src/B.lean");
+    let plugin = "OmegaChecks.InitCompiler";
+    req["plan"]["targets"][plugin] = json!({"key":"p"});
+    plan["targets"][plugin] = json!({"key":"p"});
+    req["modules"][plugin] = module.clone();
+    req["modules"][plugin]["source"] = json!("src/OmegaChecks/InitCompiler.lean");
+    req["modules"][plugin]["plugin_input"] = json!(true);
+    req["schedule"]["seeds"]["owners"][plugin] = json!(owner);
+    let snap = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .current_dir(&dir.0)
+        .arg("snapshot-compiler-workers")
+        .arg(dir.file("request", req.to_string()))
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(snap.status.success(), "{snap:?}");
+    let snapshot: Value = serde_json::from_slice(&snap.stdout).unwrap();
+    let manifest = json!({"A":{"build":".","report":true,"paths":["lib/lean/A.olean","lean-inspector/modules/A.zip","lean-inspector/modules/A.zip.hash","lean-inspector/modules/A.zip.trace"]},"B":{"build":".","paths":["ir/B.c"]},(plugin):{"build":".","paths":["lib/trureturing_OmegaChecks_InitCompiler.dll"],"plugin_input":true}});
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let mut add = |name: &str, data: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o644);
+        h.set_size(data.len() as u64);
+        tar.append_data(&mut h, name, data).unwrap();
+    };
+    add("shard-members.json", manifest.to_string().as_bytes());
+    for member in manifest.as_object().unwrap().values() {
+        for path in member["paths"].as_array().unwrap() {
+            add(path.as_str().unwrap(), b"example");
+        }
+    }
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let archive = dir.file("archive", &bytes);
+    let row = json!({"key":"X.tar.gz","asset":"X.tar.gz","sha256":sha,"bytes":bytes.len(),"version":version,"members":["A","B",plugin]});
+    for case in [
+        "required",
+        "candidate",
+        "partial",
+        "mismatch",
+        "noncoherent",
+        "conditional",
+        "extra",
+        "plugin",
+        "unknown",
+        "duplicate",
+        "missing-snapshot",
+        "bad-input",
+        "invalid-mode",
+        "foreign-owner",
+        "foreign-platform",
+        "fallback",
+    ] {
+        let mut dag = snapshot.clone();
+        dag["seeds"]["rows"][&owner] = row.clone();
+        let mut query = json!({"members":["A","B"],"candidates":matches!(case,"partial"|"candidate"|"noncoherent"|"fallback")});
+        match case {
+            "partial" | "mismatch" | "noncoherent" => {
+                dag["modules"]["B"][2] = json!("other");
+                dag["coherent"] = json!(case != "noncoherent");
+            }
+            "conditional" | "extra" => {
+                dag["modules"]["A"][3] = json!(["native"]);
+                dag["modules"]["A"][4] = json!(case == "conditional");
+            }
+            "plugin" => dag["modules"]["A"][6] = json!(true),
+            "unknown" => query["members"] = json!(["X"]),
+            "duplicate" => query["members"] = json!(["A", "A"]),
+            "missing-snapshot" => {
+                dag["modules"].as_object_mut().unwrap().remove("A");
+            }
+            "bad-input" => dag["files"] = json!({"lean-toolchain":"a".repeat(64)}),
+            "invalid-mode" => query["candidates"] = json!(1),
+            "foreign-platform" => query["members"] = json!([plugin]),
+            "foreign-owner" | "fallback" => {
+                dag["seeds"]["owners"]["A"] = json!("unrelated");
+                dag["seeds"]["fallbacks"] = json!({"A":owner});
+            }
+            _ => (),
+        }
+        plan["compiler_dag"] = dag;
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("select-compiler-archive")
+            .arg(dir.file("plan", plan.to_string()))
+            .arg(dir.file("receipts", "{}"))
+            .arg(&owner)
+            .arg(&archive)
+            .arg(dir.file("query", query.to_string()))
+            .env("SOURCE", &source)
+            .env("PATH", &dir.0)
+            .output()
+            .unwrap();
+        let ok = matches!(
+            case,
+            "required" | "candidate" | "partial" | "conditional" | "fallback"
+        );
+        assert_eq!(out.status.success(), ok, "{case}: {out:?}");
+        if ok {
+            let mut expected = json!({"sha256":sha,"selected":{"A":["lib/lean/A.olean"],"B":["ir/B.c"]},"skipped":[]});
+            if case == "partial" {
+                expected["selected"].as_object_mut().unwrap().remove("B");
+                expected["skipped"] = json!(["B"]);
+            }
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                expected,
+                "{case}"
+            );
+        } else {
+            assert!(out.stdout.is_empty(), "{case}");
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_archive_inventory() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Fixture::new("compiler-archive-inventory");

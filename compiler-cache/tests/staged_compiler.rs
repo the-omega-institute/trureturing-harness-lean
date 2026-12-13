@@ -4220,6 +4220,43 @@ echo '[]' > "$4"
     warm["sha256"] = json!("c".repeat(64));
     warm["bytes"] = json!(120);
     plan["inherited"]["B"] = warm.clone();
+    let layout = |value: &Value, lane: &str, receipts: Value, ok: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("compiler-lane-layout")
+            .arg(dir.file("lane-plan", value.to_string()))
+            .arg(lane)
+            .arg(dir.file("receipts", receipts.to_string()))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("SOURCE", &source)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        if !ok {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut task = plan.clone();
+    task["lanes"] = json!([["C", "B"], ["A"]]);
+    let expected = json!({"lane":0,"assigned":["C","B"],"pending":["C"],"splits":{},
+        "shards":{"C":task["shards"]["C"],"B":task["shards"]["B"]},"complete":{"B":warm}});
+    assert_eq!(layout(&task, "0", json!({}), true), expected);
+    for lane in ["-1", "2", "1.5"] {
+        layout(&task, lane, json!({}), false);
+    }
+    layout(&task, "0", json!({"unknown":{}}), false);
+    task["lanes"][0] = json!(["C", "C"]);
+    layout(&task, "0", json!({}), false);
+    task["lanes"][0] = json!(["unknown"]);
+    layout(&task, "0", json!({}), false);
+    task["lanes"][0] = json!(["B"]);
+    task["compiler_dag"]["coherent"] = json!(true);
+    let done = layout(&task, "0", json!({}), true);
+    assert_eq!(done["pending"], json!([]));
+    assert_eq!(done["shards"], json!({"B":warm}));
     let pending =
         json!({"lanes":[0,2],"units":["A","B","C"],"lane_units":{"0":["A"],"2":["A","B","C"]}});
     assert_eq!(run(&plan, false, true), pending);

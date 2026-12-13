@@ -251,6 +251,13 @@ pub mod runtime {
         Ok(())
     }
 
+    pub(crate) fn compiler_limits() -> Result<(u64, usize)> {
+        admit_compiler_plan()?;
+        let bytes = capacity(number("SHARD_MIB", 256)?).ok_or("invalid shard size")?;
+        let workers = usize::try_from(number("LEAN_COMPILER_WORKERS", 500)?)?;
+        Ok((bytes, workers))
+    }
+
     fn request(op: &str, kind: &str, version: &str) -> Result<Option<Vec<String>>> {
         if op == "restore-published" {
             return restore(kind, version);

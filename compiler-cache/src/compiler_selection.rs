@@ -205,6 +205,14 @@ pub mod runtime {
         Ok(records)
     }
 
+    pub(crate) fn selection(plan: Value, base: Value, modules: &Value) -> Result<Value> {
+        select(Request {
+            plan,
+            base,
+            modules: serde_json::from_value(modules.clone())?,
+        })
+    }
+
     fn select(req: Request) -> Result<Value> {
         let Request {
             mut plan,

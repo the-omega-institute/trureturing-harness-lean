@@ -130,6 +130,10 @@ pub mod runtime {
         observe(plan, previous, existing)
     }
 
+    pub(crate) fn layout(req: Value) -> Result<Value> {
+        recover(serde_json::from_value(req)?)
+    }
+
     fn recover(req: Request) -> Result<Value> {
         let Request {
             source,

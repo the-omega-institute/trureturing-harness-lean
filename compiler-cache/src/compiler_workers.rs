@@ -95,7 +95,7 @@ pub(crate) mod runtime {
         digest(fs::File::open(root.join(path))?)
     }
 
-    fn capture(mut request: Value) -> Result<Value> {
+    pub(crate) fn capture(mut request: Value) -> Result<Value> {
         let environment = current_environment()?;
         let root = env::current_dir()?.canonicalize()?;
         let plan = &request["plan"];

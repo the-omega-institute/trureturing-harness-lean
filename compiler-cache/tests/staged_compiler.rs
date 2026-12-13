@@ -1994,6 +1994,193 @@ esac
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn plan_checkout_source(d: &Fixture, pending: bool) -> (String, String, String, PathBuf) {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&d.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    for (dir, name) in [
+        ("Reg", "reg"),
+        ("tools/lean-inspector-interface", "leanInspectorInterface"),
+        ("tools/lean-inspector-reg", "regInspector"),
+    ] {
+        fs::create_dir_all(d.0.join(dir)).unwrap();
+        let prefix = if dir == "Reg" { "../" } else { "../../" };
+        d.file(
+            &format!("{dir}/lakefile.toml"),
+            format!("name='{name}'\nbuildDir='{prefix}.lake/build/{name}'"),
+        );
+    }
+    for dir in ["D5", "src", "Meta"] {
+        fs::create_dir(d.0.join(dir)).unwrap();
+    }
+    let rev = "1".repeat(40);
+    d.file(
+        "lake-manifest.json",
+        json!({"packages":[{"name":"mathlib","rev":rev,"inputRev":"v4.35.0"}]}).to_string(),
+    );
+    d.file("lakefile.toml", "name='trureturing'");
+    d.file("lean-toolchain", "leanprover/lean4:v4.35.0");
+    let root = d.file("Trureturing.lean", "");
+    if pending {
+        let empty = json!({"include":[],"exclude":[]});
+        d.file("lean-report-inputs.json",json!({
+                "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+                "report_modules":{"include":[{"pattern":"Trureturing.lean","optional":false}],"exclude":[]},
+                "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+                {"pattern":"lean-report-inputs.json","optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
+    }
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "source",
+    ]);
+    let source = git(&["rev-parse", "HEAD"]);
+    let tag = format!("lean-modules-{source}");
+
+    (source, tag, rev, root)
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn plan_compiler_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("compiler-checkout");
+    let (source, tag, _, root) = plan_checkout_source(&d, false);
+    let shell = |name: &str, body: &str| {
+        let path = d.file(name, format!("#!/bin/sh\nset -eu\n{body}\n"));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    shell(
+        "git",
+        r#"case "$*" in *ls-remote*) exit 0 ;; esac
+PATH=/usr/bin:/bin exec git "$@""#,
+    );
+    shell(
+        "lean",
+        r#"cat >/dev/null
+echo '{"imports":[{"errors":[],"result":{"imports":[]}}]}'"#,
+    );
+    shell(
+        "node",
+        r#"case "$2" in
+ compiler-cache-list) echo '[]' > "$4" ;;
+ compiler-cache-put) [ "$3" = catalog ]; [ -z "${INTERRUPT:-}" ] || exit 9; cp "$7" catalog; echo catalog >> writes ;;
+ *) exit 9 ;;
+esac"#,
+    );
+    shell(
+        "gh",
+        r#"if [ "$1" = release ]; then
+    [ "$2" = upload ] && [ "$3" = "$TAG" ]
+    name="${6##*/}"
+    echo "$name" >> writes
+    cp "$6" "$name"
+    exit 0
+fi
+if [ "$2" = graphql ]; then
+    echo '{"data":{"repository":{"refs":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}'
+    exit 0
+fi
+case "$3" in
+ */git/matching-refs/tags/*) echo '[]' ;;
+ */git/ref/tags/*) printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "$TAG" "$SOURCE" ;;
+ */releases/tags/"$TAG")
+    printf '{"tag_name":"%s","draft":false,"prerelease":false,"assets":[' "$TAG"
+    id=0
+    for name in publication-layout.json compiler-plan-v2.json; do
+        [ -f "$name" ] || continue
+        if [ "$id" != 0 ]; then printf ','; fi
+        id=$((id+1))
+        sha=$(shasum -a 256 "$name")
+        printf '{"name":"%s","id":%d,"size":%d,"state":"uploaded","digest":"sha256:%s"}' "$name" "$id" "$(wc -c < "$name")" "${sha%% *}"
+    done
+    echo ']}' ;;
+ */releases/assets/1) cat publication-layout.json ;;
+ */releases/assets/2) cat compiler-plan-v2.json ;;
+ *) exit 9 ;;
+esac"#,
+    );
+    let repo = "the-omega-institute/trureturing";
+    let command = |op: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        cmd.current_dir(&d.0)
+            .arg(op)
+            .env_clear()
+            .env("HOME", &d.0)
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .env("TAG", &tag)
+            .env("SOURCE", &source)
+            .env("GITHUB_REPOSITORY", repo)
+            .env("GITHUB_REF", "refs/heads/dev")
+            .env("GITHUB_REF_PROTECTED", "true")
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{repo}/.github/workflows/cache-release-publish.yml@refs/heads/dev"),
+            )
+            .env("INPUT_KIND", "compiler")
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .env("RUNNER_TEMP", &d.0)
+            .env("GITHUB_OUTPUT", d.0.join("outputs"));
+        cmd
+    };
+    let op = "plan-compiler-checkout";
+    for (key, value) in [
+        ("GITHUB_REF_PROTECTED", "false"),
+        ("LEAN_COMPILER_WORKERS", "0"),
+        ("SHARD_MIB", "2048"),
+        ("INPUT_KIND", "report"),
+    ] {
+        let result = command(op).env(key, value).output().unwrap();
+        assert!(!result.status.success() && result.stdout.is_empty());
+    }
+    fs::write(&root, "changed").unwrap();
+    assert!(!command(op).output().unwrap().status.success());
+    fs::write(root, "").unwrap();
+    let interrupted = command(op).env("INTERRUPT", "1").output().unwrap();
+    assert!(!interrupted.status.success() && interrupted.stdout.is_empty());
+    assert!(!d.0.join("outputs").exists());
+    assert!(!fs::read_dir(&d.0).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".partial")
+    }));
+    assert!(!d.0.join("writes").exists() && !d.0.join("module-plan.json").exists());
+    let out = command(op).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let read = |name: &str| fs::read_to_string(d.0.join(name)).unwrap();
+    let data = read("module-plan.json");
+    assert_eq!(data, format!("{}\n", read("compiler-plan-v2.json")));
+    let plan: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(plan["source"], source);
+    assert_eq!(plan["compiler_dag"]["names"], json!(["Trureturing"]));
+    assert!(plan["compiler_dag"]["catalog"].is_null());
+    assert_eq!(
+        read("writes"),
+        "catalog\npublication-layout.json\ncompiler-plan-v2.json\n"
+    );
+    assert_eq!(read("outputs"), "matrix={\"lane\": []}\nhas_work=true\n");
+    let replay = command("replay-compiler-plan").output().unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(replay.stdout, read("compiler-plan-v2.json").as_bytes());
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn plan_report_checkout() {
     use std::os::unix::fs::PermissionsExt;
@@ -2003,61 +2190,7 @@ fn plan_report_checkout() {
         } else {
             "complete-checkout"
         });
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&d.0)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
-        git(&["init", "-q"]);
-        for (dir, name) in [
-            ("Reg", "reg"),
-            ("tools/lean-inspector-interface", "leanInspectorInterface"),
-            ("tools/lean-inspector-reg", "regInspector"),
-        ] {
-            fs::create_dir_all(d.0.join(dir)).unwrap();
-            let prefix = if dir == "Reg" { "../" } else { "../../" };
-            d.file(
-                &format!("{dir}/lakefile.toml"),
-                format!("name='{name}'\nbuildDir='{prefix}.lake/build/{name}'"),
-            );
-        }
-        for dir in ["D5", "src", "Meta"] {
-            fs::create_dir(d.0.join(dir)).unwrap();
-        }
-        let rev = "1".repeat(40);
-        d.file(
-            "lake-manifest.json",
-            json!({"packages":[{"name":"mathlib","rev":rev,"inputRev":"v4.35.0"}]}).to_string(),
-        );
-        d.file("lakefile.toml", "name='trureturing'");
-        d.file("lean-toolchain", "leanprover/lean4:v4.35.0");
-        let root = d.file("Trureturing.lean", "");
-        if pending {
-            let empty = json!({"include":[],"exclude":[]});
-            d.file("lean-report-inputs.json",json!({
-                "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
-                "report_modules":{"include":[{"pattern":"Trureturing.lean","optional":false}],"exclude":[]},
-                "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
-                {"pattern":"lean-report-inputs.json","optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
-        }
-        git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "source",
-        ]);
-        let source = git(&["rev-parse", "HEAD"]);
-        let tag = format!("lean-modules-{source}");
+        let (source, tag, rev, root) = plan_checkout_source(&d, pending);
         let shell = |name: &str, body: &str| {
             let file = d.file(name, format!("#!/bin/sh\nset -eu\n{body}\n"));
             fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();

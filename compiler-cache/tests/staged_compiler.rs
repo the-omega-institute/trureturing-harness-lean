@@ -2218,6 +2218,122 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn schedule_compiler_units() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::Read;
+    let dir = Fixture::new("compiler-schedule");
+    let run = |graph: Value,
+               cold: Value,
+               basis: Value,
+               foundation: Value,
+               workers: usize,
+               success: bool| {
+        let mut targets = json!({});
+        let mut modules = json!({});
+        for n in graph.as_object().unwrap().keys() {
+            targets[n] = json!({"key":n});
+            modules[n] = json!({"extra_builds":[]});
+        }
+        let request = json!({"selection":{"plan":{"kind":"compiler","targets":targets,"mathlib":"m"},
+            "graph":graph,"seeds":{"owners":{},"rows":{}},"cold":cold,"basis":basis,"foundation":foundation},
+            "modules":modules,"workers":workers});
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("schedule-compiler-units")
+            .arg(dir.file("request", request.to_string()))
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{out:?}");
+        if !success {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let graph = json!({"A":[],"B":["A"],"C":["A"],"D":["A","B","W"],"W":["C"]});
+    let cold = json!(["A", "B", "C", "D"]);
+    let result = run(graph.clone(), cold.clone(), json!([]), json!([]), 2, true);
+    let units = result["units"].as_object().unwrap();
+    assert_eq!(units.len(), 4);
+    let unit = |name: &str| {
+        units
+            .values()
+            .find(|u| u["members"] == json!([name]))
+            .unwrap()
+    };
+    assert_eq!(unit("A")["rank"], 3);
+    assert_eq!(unit("D")["deps"].as_array().unwrap().len(), 2);
+    assert_eq!(unit("D")["deps"], unit("A")["next"]);
+    let compressed = STANDARD
+        .decode(unit("D")["restore"].as_str().unwrap())
+        .unwrap();
+    let mut bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed.as_slice())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, vec![0b10111]);
+    assert_eq!(result["catalog"]["format"], "compiler-checkpoints-v3");
+    let grouped = run(
+        graph.clone(),
+        cold.clone(),
+        json!(["B", "C"]),
+        json!(["A", "B", "C"]),
+        2,
+        true,
+    );
+    assert!(
+        grouped["units"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|u| u["members"] == json!(["A", "B", "C"]))
+    );
+    run(graph.clone(), cold.clone(), json!([]), json!([]), 0, false);
+    run(
+        json!({"A":["B"],"B":["A"]}),
+        json!(["A", "B"]),
+        json!([]),
+        json!([]),
+        2,
+        false,
+    );
+    let empty = run(graph, json!([]), json!([]), json!([]), 1, true);
+    assert_eq!(empty["units"], json!({}));
+    let names: Vec<_> = (0..33).map(|i| format!("M{i:02}")).collect();
+    let mut frontier = json!({});
+    for name in &names {
+        frontier[name] = json!([]);
+    }
+    let wide = run(frontier, json!(names), json!([]), json!([]), 1, true);
+    let mut sizes: Vec<_> = wide["units"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|u| u["members"].as_array().unwrap().len())
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, [16, 17]);
+    let mut chain = json!({});
+    let names: Vec<_> = (0..66).map(|i| format!("M{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        chain[name] = if i == 0 {
+            json!([])
+        } else {
+            json!([names[i - 1]])
+        };
+    }
+    let long = run(chain, json!(names), json!([]), json!([]), 1, true);
+    let tail = long["units"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|u| u["rank"] == 1)
+        .unwrap();
+    assert_eq!(tail["restore"], "eAH7/x8M5jMDACsgB5w=");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn select_compiler_inputs() {
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("compiler-selection");

@@ -333,6 +333,10 @@ pub mod runtime {
         Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
     }
 
+    pub(crate) fn bind_report(request: Value) -> Result<Value> {
+        report_plan(serde_json::from_value(request)?)
+    }
+
     fn report_plan(input: ReportRequest) -> Result<Value> {
         use crate::publication_policy::addressed_tag;
         let ReportRequest {

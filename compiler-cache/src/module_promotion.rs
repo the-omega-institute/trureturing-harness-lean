@@ -821,7 +821,7 @@ pub mod runtime {
         Ok(())
     }
 
-    fn validate_base(base: &Value, kind: &str) -> Result<()> {
+    pub(crate) fn validate_base(base: &Value, kind: &str) -> Result<()> {
         if !base.is_null() {
             let source = field(base, "source")?;
             let tag = field(base, "version")?;
@@ -853,7 +853,7 @@ pub mod runtime {
         Ok(index)
     }
 
-    fn validate_layout(layout: &Value, req: &Value, tag: &str) -> Result<()> {
+    pub(crate) fn validate_layout(layout: &Value, req: &Value, tag: &str) -> Result<()> {
         use crate::shard_plan::runtime::valid_name;
         use crate::staged_compiler::runtime::fingerprint;
         let targets = req["targets"].as_object().ok_or("missing targets")?;

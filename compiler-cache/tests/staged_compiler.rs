@@ -2218,6 +2218,143 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recover_compiler_candidates() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("unit-recovery");
+    for (name, script) in [
+        (
+            "node",
+            r#"#!/bin/sh
+set -eu
+case "$2" in
+  compiler-cache-list) cat "$3" > "$4" ;;
+  compiler-cache-get) [ "$3" = catalog ]; [ "$CASE" != evicted ] || exit 4; cat checkpoint > "$7" ;;
+  *) exit 9 ;;
+esac
+"#,
+        ),
+        (
+            "gh",
+            r#"#!/bin/sh
+set -eu
+if [ "$2" = graphql ]; then
+    echo '{"data":{"repository":{"refs":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}'
+    exit 0
+fi
+case "$3" in
+  */git/matching-refs/*) printf '[{"ref":"refs/tags/%s-part-10000000"}]' "$TAG" ;;
+  */releases/tags/*-part-10000000) cat overflow ;;
+  */releases/tags/*) printf '{"tag_name":"%s","assets":[],"draft":false,"prerelease":false}' "$TAG" ;;
+  */releases/assets/19) cat checkpoint ;;
+  *) exit 9 ;;
+esac
+"#,
+        ),
+    ] {
+        let path = d.file(name, script);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let digest = |v: Value| format!("{:x}", Sha256::digest(v.to_string().as_bytes()));
+    let tag = format!("lean-modules-{}", "a".repeat(40));
+    let overflow = format!("{tag}-part-10000000");
+    let context = "b".repeat(64);
+    let first = digest(json!(["lean-compiler-unit-v3", "m", [["A", "a"]], context]));
+    let second = digest(json!(["lean-compiler-unit-v3", "m", [["B", "b"]], context]));
+    let a = digest(json!(["lean-compiler-checkpoint-v3", first, []]));
+    let sha = "c".repeat(64);
+    let b = digest(json!([
+        "lean-compiler-checkpoint-v3",
+        second,
+        [[first, a, sha]]
+    ]));
+    let checkpoint = json!({"format":"compiler-checkpoints-v3","mathlib":"m","units":{
+        first.clone():{"inputs":{"A":"a"},"context":context,"deps":[]},
+        second.clone():{"inputs":{"B":"b"},"context":context,"deps":[first]}}});
+    let mut request = json!({"plan":{"kind":"compiler","targets":{"A":{"key":"a"},"B":{"key":"b"}},"version":tag,"mathlib":"m","source_only":true},
+        "schedule":{"units":{"one":{"members":["A","B"]}},"seeds":{"owners":{"B":"old/b"},"rows":{"old/b":{"sha256":sha}}}}});
+    let run = |req: &Value, case: &str, ok: bool| {
+        let mut cp = checkpoint.clone();
+        if case == "invalid" {
+            cp["units"][&first]["context"] = json!("changed");
+        }
+        let mut payload = cp.to_string();
+        if case == "duplicate" {
+            payload = payload.replace(r#""A":"a""#, r#""A":"wrong","A":"a""#);
+        }
+        let id = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        let size = payload.len();
+        if case == "corrupt" {
+            payload = payload.replace("\"m\"", "\"n\"");
+        }
+        d.file("checkpoint", payload);
+        d.file(
+            "catalog",
+            json!([{"id":id,"sha256":id,"bytes":size}]).to_string(),
+        );
+        let first_row =
+            json!({"id":a,"bytes":10,"sha256":if case=="changed"{"d".repeat(64)}else{sha.clone()}});
+        let second_row = json!({"id":b,"bytes":20,"sha256":sha});
+        let cache = match case {
+            "release" => json!([]),
+            "missing" => json!([second_row]),
+            _ => json!([first_row, second_row]),
+        };
+        d.file("unit", cache.to_string());
+        let assets = if case == "release" {
+            json!([
+            {"id":19,"name":format!("compiler-units-{id}.json"),"digest":format!("sha256:{id}"),"size":size,"state":"uploaded"},
+            {"name":format!("compiler-unit-{a}.tar.gz"),"digest":format!("sha256:{sha}"),"size":10,"state":"uploaded"},
+            {"name":format!("compiler-unit-{b}.tar.gz"),"digest":format!("sha256:{sha}"),"size":20,"state":"uploaded"}])
+        } else {
+            json!([])
+        };
+        d.file(
+            "overflow",
+            json!({"tag_name":overflow,"draft":false,"prerelease":false,"assets":assets})
+                .to_string(),
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&d.0)
+            .arg("recover-compiler-candidates")
+            .arg(d.file("request", req.to_string()))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .env("TAG", &tag)
+            .env("CASE", case)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{case}: {out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["units"], req["schedule"]["units"]);
+        value["seeds"].clone()
+    };
+    for (case, owner) in [("cache", "actions-cache"), ("release", overflow.as_str())] {
+        let seeds = run(&request, case, true);
+        assert_eq!(seeds["fallbacks"]["B"], "old/b");
+        let address = format!("{owner}/compiler-unit-{second}.tar.gz");
+        assert_eq!(seeds["owners"]["B"], address);
+        assert_eq!(seeds["rows"][address]["cache_id"], b);
+    }
+    for case in ["evicted", "missing", "changed"] {
+        let seeds = run(&request, case, true);
+        assert_eq!(seeds["owners"]["B"], "old/b");
+        assert!(seeds["fallbacks"].is_null());
+    }
+    for case in ["invalid", "corrupt", "duplicate"] {
+        run(&request, case, false);
+    }
+    request["plan"]["targets"]["A"]["key"] = json!("new");
+    let seeds = run(&request, "cache", true);
+    assert!(seeds["owners"]["A"].is_null());
+    assert_eq!(seeds["fallbacks"]["B"], "old/b");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn schedule_compiler_units() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::io::Read;

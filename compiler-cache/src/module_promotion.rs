@@ -410,7 +410,7 @@ pub mod runtime {
         format!("{:x}", Sha256::digest(data))
     }
 
-    fn read_bytes(asset: &Value) -> Result<Vec<u8>> {
+    pub(crate) fn read_bytes(asset: &Value) -> Result<Vec<u8>> {
         let size = asset["size"]
             .as_u64()
             .filter(|n| (1..=LIMIT).contains(n))
@@ -1242,6 +1242,16 @@ pub mod runtime {
     }
 
     fn candidate_tags(plan: &Value, report: bool) -> Result<Vec<String>> {
+        let mut tags = all_candidate_tags(plan, report)?;
+        // Parts from 10,000,000 onward are compiler unit catalogs.
+        tags.retain(|s| {
+            s.split_once("-part-")
+                .is_none_or(|(_, part)| part.len() < 8)
+        });
+        Ok(tags)
+    }
+
+    fn all_candidate_tags(plan: &Value, report: bool) -> Result<Vec<String>> {
         let tag = field(plan, "version")?;
         let mut tags = vec![tag.to_owned()];
         let mut seen = BTreeSet::from([tag.to_owned()]);
@@ -1294,12 +1304,43 @@ pub mod runtime {
                 tags.push(name.to_owned());
             }
         }
-        // Parts from 10,000,000 onward are compiler unit catalogs.
-        tags.retain(|s| {
-            s.split_once("-part-")
-                .is_none_or(|(_, part)| part.len() < 8)
-        });
         Ok(tags)
+    }
+
+    pub(crate) fn compiler_assets(
+        plan: &Value,
+        mut visit: impl FnMut(&str, &str, &Value) -> Result<()>,
+    ) -> Result<()> {
+        let version = field(plan, "version")?;
+        if plan["kind"] != "compiler" || !shard_owner(version, false) || version.contains("-part-")
+        {
+            return Err("invalid compiler recovery version".into());
+        }
+        let query =
+            json!({"version":version,"base_version":plan["base_version"],"source_only":false});
+        for tag in all_candidate_tags(&query, false)? {
+            let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
+                continue;
+            };
+            if release["tag_name"] != tag || release["draft"] != false {
+                return Err("unexpected compiler release".into());
+            }
+            // Preserve release order for competing catalogs with matching inputs.
+            let mut seen = BTreeSet::new();
+            for asset in release["assets"]
+                .as_array()
+                .ok_or("missing release assets")?
+            {
+                let name = field(asset, "name")?;
+                if !seen.insert(name) {
+                    return Err("duplicate release asset".into());
+                }
+                if asset["state"] == "uploaded" {
+                    visit(&tag, name, asset)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn checkpoint_header(asset: &Value, fp: &str) -> Result<bool> {
@@ -1724,14 +1765,14 @@ pub mod runtime {
         }
     }
 
-    fn compiler_inventory() -> Result<Value> {
+    pub(crate) fn compiler_inventory(kind: &str) -> Result<Value> {
         let scratch = Scratch::new()?;
         let file = scratch.0.canonicalize()?.join("entries.json");
         let output = Command::new("node")
             .args([
                 ".github/actions/lean-cache-shards/run.mjs",
                 "compiler-cache-list",
-                "unit",
+                kind,
             ])
             .arg(&file)
             .output()?;
@@ -1740,6 +1781,40 @@ pub mod runtime {
         }
         checked(output)?;
         Ok(serde_json::from_slice(&fs::read(file)?)?)
+    }
+
+    pub(crate) fn cache_catalog(id: &str, size: u64) -> Result<Option<Vec<u8>>> {
+        let scratch = Scratch::new()?;
+        let file = scratch.0.canonicalize()?.join("catalog.json");
+        let mut cmd = Command::new("node");
+        cmd.args([
+            ".github/actions/lean-cache-shards/run.mjs",
+            "compiler-cache-get",
+            "catalog",
+            id,
+            id,
+            &size.to_string(),
+        ])
+        .arg(&file);
+        if let Some(temp) = env::var_os("RUNNER_TEMP") {
+            let sdk = PathBuf::from(temp).join("lean-actions-sdk");
+            fs::create_dir_all(&sdk)?;
+            std::os::unix::fs::symlink(sdk.canonicalize()?, scratch.0.join("lean-actions-sdk"))?;
+            cmd.env("RUNNER_TEMP", &scratch.0).env("TMPDIR", &scratch.0);
+        }
+        let out = cmd.output()?;
+        if out.status.code() == Some(4) {
+            return Ok(None);
+        }
+        checked(out)?;
+        if fs::metadata(&file)?.len() != size {
+            return Err("compiler catalog length mismatch".into());
+        }
+        let bytes = fs::read(file)?;
+        if bytes.len() as u64 != size || sha(&bytes) != id {
+            return Err("compiler catalog digest mismatch".into());
+        }
+        Ok(Some(bytes))
     }
 
     fn coherent_layout(plan: &mut Value) -> Result<()> {
@@ -1752,7 +1827,7 @@ pub mod runtime {
         let cache = if count == 0 {
             BTreeMap::new()
         } else {
-            inventory(&compiler_inventory()?)?
+            inventory(&compiler_inventory("unit")?)?
         };
         let mut physical = Physical::default();
         let mut selected = select(plan, &cache, &physical)?;

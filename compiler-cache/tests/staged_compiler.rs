@@ -1614,6 +1614,162 @@ fn project_report_targets() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn observe_report_plan() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("observe-report-plan");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&d.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "test",
+    ]);
+    let source = git(&["rev-parse", "HEAD"]);
+    let gh=d.file("gh",r#"#!/bin/sh
+set -eu
+[ "$1" = api ]
+case "$3" in
+    */git/ref/tags/*) printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "${3##*/}" "$SOURCE" ;;
+    */releases/tags/*-report) cat report ;;
+    */git/matching-refs/tags/*-report-part-)
+        [ "$CASE" = recover ] || [ "$CASE" = cold ] || exit 17
+        printf '[]' ;;
+    */releases/tags/*)
+        if [ "$CASE" = absent ]; then echo "(HTTP 404)" >&2; exit 1; fi
+        if [ "$CASE" = transport ]; then exit 7; fi
+        cat compiler ;;
+    */releases/assets/*)
+        if [ "$CASE" = corrupt ]; then echo corrupt; else cat "${3##*/}"; fi ;;
+    *) exit 9 ;;
+esac
+"#);
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let tag = format!("lean-modules-{source}");
+    for (kind, id, suffix) in [("report", 2, "-report"), ("compiler", 1, "")] {
+        let version = format!("{tag}{suffix}");
+        let bytes = json!({"schema":"lean-module-shards-v1","source":source,"version":version,
+            "kind":kind,"mathlib":"m","targets":{},"shards":{}})
+        .to_string();
+        d.file(&id.to_string(), &bytes);
+        d.file(kind,json!({"tag_name":version,"draft":false,"prerelease":false,
+            "assets":[{"id":id,"name":"index.json","state":"uploaded","size":bytes.len(),
+            "digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes())),"label":format!("verified-{kind}-index")}]}).to_string());
+    }
+    for case in ["empty", "absent", "transport", "corrupt", "injected"] {
+        let mut request = json!({"targets":{},"base_version":format!("{tag}-report"),"workers":2,"capacity":20,"mathlib":"m","mathlib_version":"v1"});
+        if case == "injected" {
+            request["confirmed"] = json!({});
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&d.0)
+            .arg("observe-report-plan")
+            .arg(d.file("input", request.to_string()))
+            .env_clear()
+            .env("SOURCE", &source)
+            .env("CASE", case)
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), case == "empty", "{case} {out:?}");
+        if case == "empty" {
+            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["plan"]["lanes"], json!([]));
+            assert_eq!(result["plan"]["compiler_version"], tag);
+            assert_eq!(result["layout"], Value::Null);
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+    }
+    let empty = json!({"include":[],"exclude":[]});
+    d.file("lean-report-inputs.json",json!({
+        "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+        "report_modules":{"include":[{"pattern":"Trureturing.lean","optional":false}],"exclude":[]},
+        "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+        {"pattern":"lean-report-inputs.json","optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
+    d.file("Trureturing.lean", "");
+    let targets = json!({"Trureturing":{"key":"c","deps":[]}});
+    let input = json!({"targets":targets,"base_version":format!("{tag}-report"),"capacity":20,"workers":1,"mathlib":"m","mathlib_version":"v1"});
+    let run = |case: &str| {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&d.0)
+            .arg("observe-report-plan")
+            .arg(d.file("input", input.to_string()))
+            .env_clear()
+            .env("SOURCE", &source)
+            .env("CASE", case)
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .output()
+            .unwrap()
+    };
+    let catalog = |kind: &str, id: u8, index: &Value, asset: Option<Value>| {
+        let bytes = index.to_string();
+        d.file(&id.to_string(), &bytes);
+        let mut entries = vec![
+            json!({"id":id,"name":"index.json","state":"uploaded","size":bytes.len(),
+            "digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes())),"label":format!("verified-{kind}-index")}),
+        ];
+        entries.extend(asset);
+        d.file(
+            kind,
+            json!({"tag_name":index["version"],"draft":false,"prerelease":false,"assets":entries})
+                .to_string(),
+        );
+    };
+    catalog(
+        "compiler",
+        1,
+        &json!({"schema":"lean-module-shards-v1","source":source,"version":tag,"kind":"compiler","mathlib":"m",
+       "targets":{"Trureturing":{"key":"c","shard":"A"}},"shards":{"A":{"members":["Trureturing"],"key":"k"}}}),
+        None,
+    );
+    let mut index = json!({"schema":"lean-module-shards-v1","source":source,"version":format!("{tag}-report"),
+        "kind":"report","mathlib":"m","targets":targets,"shards":{}});
+    catalog("report", 2, &index, None);
+    let cold = run("cold");
+    assert!(cold.status.success(), "{cold:?}");
+    let plan = serde_json::from_slice::<Value>(&cold.stdout).unwrap()["plan"].clone();
+    assert_eq!(plan["lanes"], json!([["A"]]));
+    let digest = "a".repeat(64);
+    let mut row = plan["shards"]["A"].clone();
+    row["bytes"] = json!(80);
+    row["sha256"] = json!(digest);
+    row["version"] = index["version"].clone();
+    let asset = json!({"name":row["asset"],"state":"uploaded","size":80,"digest":format!("sha256:{digest}"),"label":row["fingerprint"]});
+    for case in ["recover", "confirmed", "owner"] {
+        if case == "confirmed" {
+            index["shards"]["A"] = row.clone();
+        }
+        if case == "owner" {
+            index["shards"]["A"]["version"] = json!("../invalid");
+        }
+        catalog("report", 2, &index, Some(asset.clone()));
+        let out = run(case);
+        assert_eq!(out.status.success(), case != "owner", "{case} {out:?}");
+        if case != "owner" {
+            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["plan"]["lanes"], json!([]));
+            assert_eq!(result["plan"]["inherited"]["A"], row);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compose_report_matrix() {
     let d = Fixture::new("report-matrix");
     let source = "a".repeat(40);

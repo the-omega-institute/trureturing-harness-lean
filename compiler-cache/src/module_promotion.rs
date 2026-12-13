@@ -774,7 +774,7 @@ pub mod runtime {
         Ok(None)
     }
 
-    fn baseline(args: &[OsString]) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn baseline(args: &[OsString]) -> Result<Option<Vec<u8>>> {
         let (kind, version) = match args {
             [kind] => (kind, None),
             [kind, version] => (kind, Some(version)),
@@ -897,7 +897,7 @@ pub mod runtime {
         Ok(())
     }
 
-    fn publication_inputs(mut req: Value) -> Result<Value> {
+    pub(crate) fn publication_inputs(mut req: Value) -> Result<Value> {
         let mut base = req
             .as_object_mut()
             .ok_or("invalid request")?
@@ -1320,7 +1320,45 @@ pub mod runtime {
         Ok(serde_json::to_vec(&recover_rows(&plan)?)?)
     }
 
-    fn recover_rows(plan: &Value) -> Result<Value> {
+    pub(crate) fn confirmed_reports(
+        rows: &BTreeMap<String, Value>,
+    ) -> Result<BTreeMap<String, Value>> {
+        let mut by_owner: BTreeMap<&str, Vec<(&String, &Value)>> = BTreeMap::new();
+        for (name, row) in rows {
+            let owner = field(row, "version")?;
+            if !shard_owner(owner, true) {
+                return Err("invalid report receipt owner".into());
+            }
+            by_owner.entry(owner).or_default().push((name, row));
+        }
+        let mut confirmed = BTreeMap::new();
+        for (owner, entries) in by_owner {
+            let Some(release) = optional(&format!("releases/tags/{owner}"))? else {
+                continue;
+            };
+            if !regular(&release, owner) {
+                return Err("invalid report owner release".into());
+            }
+            let catalog = assets(&release)?;
+            for (name, row) in entries {
+                let asset = catalog.get(field(row, "asset")?);
+                let digest = field(row, "sha256")?;
+                if confirmation(
+                    asset.is_some(),
+                    asset.is_some_and(|a| a["state"] == "uploaded"),
+                    asset.is_some_and(|a| a["size"] == row["bytes"]),
+                    lowercase_hex(digest.as_bytes(), 64)
+                        && asset.is_some_and(|a| a["digest"] == format!("sha256:{digest}")),
+                ) == 1
+                {
+                    confirmed.insert(name.clone(), row.clone());
+                }
+            }
+        }
+        Ok(confirmed)
+    }
+
+    pub(crate) fn recover_rows(plan: &Value) -> Result<Value> {
         let report = match field(plan, "kind")? {
             "compiler" => false,
             "report" => true,

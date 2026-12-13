@@ -492,7 +492,7 @@ pub mod runtime {
         restore_only: bool,
     }
 
-    fn checkout_reports(data: &[u8]) -> Result<Value> {
+    pub(crate) fn checkout_reports(data: &[u8]) -> Result<Value> {
         let Checkout {
             targets,
             requested,

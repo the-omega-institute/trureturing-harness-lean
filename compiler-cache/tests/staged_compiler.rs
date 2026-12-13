@@ -4061,6 +4061,89 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn checked_worker_receipts() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new("checked-receipts");
+    let source = "b".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let git = dir.file(
+        "git",
+        r#"#!/bin/sh
+case "$*" in
+    "--no-optional-locks -C . status "*) exit 0 ;;
+    "--no-optional-locks -C . rev-parse --verify HEAD") echo "$SOURCE" ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    fs::set_permissions(git, fs::Permissions::from_mode(0o755)).unwrap();
+    let check = |p: &Value, v: &Value, ok: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("check-compiler-receipts")
+            .arg(dir.file("plan", p.to_string()))
+            .arg(dir.file("receipts", v.to_string()))
+            .env("SOURCE", &source)
+            .env("PATH", &dir.0)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        if ok {
+            assert_eq!(serde_json::from_slice::<Value>(&result.stdout).unwrap(), *v)
+        } else {
+            assert!(result.stdout.is_empty());
+        }
+    };
+    let hash = |v: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap()));
+    let mut plan = json!({"kind":"compiler","version":version,"source":source,"mathlib":"mathlib","mathlib_version":"v4.29.0","schema":"lean-module-shards-v1","targets":{"A":{"key":"a"},"B":{"key":"b"}},"compiler_dag":{"units":{}}});
+    let mut receipts = json!({});
+    let mut deps = json!([]);
+    let mut parents = json!([]);
+    let mut keys = vec![];
+    for (name, input) in [("A", "a"), ("B", "b")] {
+        let key = hash(json!([
+            "lean-compiler-unit-v3",
+            "mathlib",
+            [[name, input]],
+            true
+        ]));
+        let id = hash(json!(["lean-compiler-checkpoint-v3", key, parents]));
+        let asset = format!("compiler-unit-{key}.tar.gz");
+        plan["compiler_dag"]["units"][&key] = json!({"context":true,"members":[name],"deps":deps});
+        receipts[&key] = json!({"key":asset,"asset":asset,"fingerprint":key,"members":[name],"artifact_kind":"compiler","cache_id":id,"version":"actions-cache","sha256":"c".repeat(64),"bytes":45});
+        deps = json!([key]);
+        parents = json!([[key, id, "c".repeat(64)]]);
+        keys.push(key);
+    }
+    check(&plan, &receipts, true);
+    let first = &keys[0];
+    let mut missing = receipts.clone();
+    missing.as_object_mut().unwrap().remove(first);
+    check(&plan, &missing, false);
+    for (k, v) in [
+        ("bytes", json!(0)),
+        ("sha256", json!("4".repeat(64))),
+        ("cache_id", json!("e".repeat(64))),
+        ("physical", json!([])),
+        ("physical", json!([{}])),
+        ("members", json!(["B"])),
+    ] {
+        let mut altered = receipts.clone();
+        altered[first][k] = v;
+        check(&plan, &altered, false);
+    }
+    let key = hash(json!(["lean-compiler-unit-v2", "mathlib", [["A", "a"]]]));
+    let asset = format!("compiler-unit-{key}.tar.gz");
+    plan["compiler_dag"]["units"] = json!({(key.clone()):{"members":["A"],"part":20}});
+    for part in [19, 20, 27, 28] {
+        let old = json!({(key.clone()):{"key":asset,"asset":asset,"fingerprint":key,"members":["A"],"artifact_kind":"compiler","version":format!("{version}-part-{part}"),"sha256":"1".repeat(64),"bytes":1}});
+        check(&plan, &old, (20..28).contains(&part));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn pending_compiler_lanes() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Fixture::new("pending-compiler");

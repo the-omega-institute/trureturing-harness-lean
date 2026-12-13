@@ -3,8 +3,9 @@ mod policy;
 
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
-    use crate::policy::{membership, Membership};
+    use crate::policy::{membership, use_packaged_ledger, Membership};
     use std::env;
+    use std::ffi::OsString;
     use std::io::{self, Read, Seek, Write};
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
@@ -41,24 +42,87 @@ mod deposit {
         }
     }
 
-    fn cli(verb: &str) -> Command {
-        let mut command = Command::new("dotnet");
-        command.args([
-            "run",
-            "--project",
-            PROJECT,
-            "--configuration",
-            "Release",
-            "--",
-            verb,
-        ]);
-        command
-    }
-
     struct Deposit<'a> {
         command: &'a str,
         module: String,
         report: PathBuf,
+        managed: Option<PathBuf>,
+    }
+
+    fn cli(managed: Option<&Path>, verb: &str) -> Command {
+        let mut command = Command::new("dotnet");
+        if let Some(managed) = managed {
+            command.arg(managed.join("StrataLint.dll"));
+            if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty()) {
+                command.env(
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    managed.join("StrataLint.Lean.dll"),
+                );
+            }
+        } else {
+            command.args([
+                "run",
+                "--project",
+                PROJECT,
+                "--configuration",
+                "Release",
+                "--",
+            ]);
+        }
+        command.arg(verb);
+        command
+    }
+
+    fn add_module(
+        managed: Option<&Path>,
+        module: &std::ffi::OsStr,
+        report: &std::ffi::OsStr,
+    ) -> Command {
+        let mut command = cli(managed, "ledger-align");
+        command
+            .arg("--add")
+            .arg(module)
+            .arg("--candidate-lean-report")
+            .arg(report);
+        command
+    }
+
+    fn valid_repin(args: &[OsString]) -> bool {
+        let (pairs, []) = args.as_chunks::<2>() else {
+            return false;
+        };
+        let mut selectors = 0;
+        let mut report = false;
+        for [option, value] in pairs {
+            if value.is_empty() || value.as_encoded_bytes().starts_with(b"--") {
+                return false;
+            }
+            match option.to_str() {
+                Some("--selector") => selectors += 1,
+                Some("--candidate-lean-report") if !report => report = true,
+                _ => return false,
+            }
+        }
+        selectors > 0 && report
+    }
+
+    fn research_align(managed: &Path, args: &[OsString]) -> Result<Command, Failure> {
+        let first_freeze = matches!(args, [add, _, candidate, _]
+            if add == "--add" && candidate == "--candidate-lean-report");
+        if !first_freeze && !valid_repin(args) {
+            eprintln!("usage: trureturing-lean-deposit ledger-align (--add MODULE | --selector MODULE [--selector MODULE ...]) --candidate-lean-report REPORT");
+            return Err(Failure(2));
+        }
+        // The first-freeze writer honors the host's standalone measurement tool.
+        // The re-pin writer remeasures surviving declarations with recorded libraries.
+        let managed = if first_freeze {
+            managed.to_path_buf()
+        } else {
+            managed.with_file_name("repin-managed")
+        };
+        let mut command = cli(Some(&managed), "ledger-align");
+        command.args(args);
+        Ok(command)
     }
 
     impl Deposit<'_> {
@@ -71,7 +135,7 @@ mod deposit {
             // The ledger returns a silent status 1 only for absent membership.
             // Capture both streams in their write order, including launcher diagnostics.
             let mut output = tempfile::tempfile()?;
-            let status = cli("ledger-frozen")
+            let status = cli(self.managed.as_deref(), "ledger-frozen")
                 .args(["--target", &self.module])
                 .env("STRATALINT_LEAN_REPORT", &self.report)
                 .stdout(output.try_clone()?)
@@ -140,7 +204,7 @@ mod deposit {
             }
             self.step(
                 "deposit-header-check",
-                cli("deposit-header-check").args([
+                cli(self.managed.as_deref(), "deposit-header-check").args([
                     "--target",
                     &self.module,
                     "--protected-base",
@@ -174,12 +238,11 @@ mod deposit {
                 Membership::Absent => {
                     self.step(
                         &format!("ledger-align --add {}", self.module),
-                        cli("ledger-align").args([
-                            "--add",
-                            &self.module,
-                            "--candidate-lean-report",
-                            REPORT,
-                        ]),
+                        &mut add_module(
+                            self.managed.as_deref(),
+                            self.module.as_ref(),
+                            REPORT.as_ref(),
+                        ),
                     )?;
                     if self.frozen()? != Membership::Present {
                         eprintln!(
@@ -196,6 +259,12 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if let [verb, ledger_args @ ..] = args.as_slice() {
+            if verb == "ledger-align" {
+                let managed = env::current_exe()?.with_file_name("managed");
+                return check(&mut research_align(&managed, ledger_args)?);
+            }
+        }
         let [Some(action @ ("deposit" | "deposit-uncovered")), Some(base), Some(gid)] =
             args.iter().map(|v| v.to_str()).collect::<Vec<_>>()[..]
         else {
@@ -216,7 +285,10 @@ mod deposit {
             eprintln!("PLAYBOOK_INVALID GID does not resolve to a Lean module: {gid}");
             return Err(Failure(2));
         };
+        let managed = env::current_exe()?.with_file_name("managed");
+        let aggregate = Path::new("Meta/tools-release.json").is_file();
         let job = Deposit {
+            managed: use_packaged_ledger(aggregate, managed.is_dir()).then_some(managed),
             command: action,
             module,
             report: env::current_dir()?.join(REPORT),
@@ -224,6 +296,100 @@ mod deposit {
         job.run(if base.is_empty() { "origin/dev" } else { base }, target)?;
         eprintln!("PLAYBOOK_DEPOSIT_FROZEN gid={gid}");
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn command(args: &[&str]) -> Result<Command, Failure> {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            research_align(Path::new("installed package/managed"), &args)
+        }
+
+        #[test]
+        fn research_ledger_forwards_repin_and_first_freeze_arguments() {
+            for (directory, args) in [
+                (
+                    "repin-managed",
+                    &[
+                        "--selector",
+                        "D5/Z.lean",
+                        "--selector",
+                        "D5/A.lean",
+                        "--candidate-lean-report",
+                        "scoped report.json",
+                    ][..],
+                ),
+                (
+                    "repin-managed",
+                    &[
+                        "--candidate-lean-report",
+                        "report.json",
+                        "--selector",
+                        "D5/A.lean",
+                    ],
+                ),
+                (
+                    "managed",
+                    &[
+                        "--add",
+                        "D5/A.lean",
+                        "--candidate-lean-report",
+                        "report.json",
+                    ],
+                ),
+            ] {
+                let child = command(args).unwrap_or_else(|_| panic!("rejected {args:?}"));
+                assert_eq!(child.get_program(), "dotnet");
+                assert!(child.get_args().eq([
+                    format!("installed package/{directory}/StrataLint.dll").as_str(),
+                    "ledger-align"
+                ]
+                .into_iter()
+                .chain(args.iter().copied())));
+            }
+        }
+
+        #[test]
+        fn research_ledger_rejects_incomplete_and_mixed_requests() {
+            for args in [
+                &["--selector", "D5/A.lean"][..],
+                &["--selector", "D5/A.lean", "--candidate-lean-report"],
+                &[
+                    "--selector",
+                    "--add",
+                    "--candidate-lean-report",
+                    "report.json",
+                ],
+                &["--candidate-lean-report", "report.json"],
+                &[
+                    "--selector",
+                    "D5/A.lean",
+                    "--candidate-lean-report",
+                    "report.json",
+                    "--candidate-lean-report",
+                    "other.json",
+                ],
+                &[
+                    "--selector",
+                    "D5/A.lean",
+                    "--add",
+                    "D5/B.lean",
+                    "--candidate-lean-report",
+                    "report.json",
+                ],
+                &[
+                    "--selector",
+                    "D5/A.lean",
+                    "--refresh-annotations",
+                    "--candidate-lean-report",
+                    "report.json",
+                ],
+            ] {
+                assert!(matches!(command(args), Err(Failure(2))), "{args:?}");
+            }
+        }
     }
 }
 

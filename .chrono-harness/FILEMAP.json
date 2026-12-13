@@ -1684,6 +1684,22 @@
       }
     },
     {
+      "path": "tools/deposit/package.py",
+      "owner": "deposit",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "tools/deposit/src/main.rs",
       "owner": "deposit",
       "surface": "product",

@@ -1,4 +1,4 @@
-"""Exercise the released deposit orchestration against Git, Make and ledger interfaces."""
+"""Exercise deposit orchestration with mocked Git, Make and ledger executables."""
 import json
 import os
 from pathlib import Path
@@ -11,11 +11,12 @@ import unittest
 PROGRAM = Path(sys.argv.pop(1)).resolve()
 MODULE = "D5/S0/Example"
 GID = MODULE + ".result"
+BASE = "0123456789abcdef0123456789abcdef01234567"
 # Distinguish a ledger miss from launcher and infrastructure errors.
 QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
-class DepositCommand(unittest.TestCase):
+class DepositFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="deposit fixture ")
         self.addCleanup(self.temp.cleanup)
@@ -26,17 +27,33 @@ class DepositCommand(unittest.TestCase):
         for name in ["ATOM_ID", "FAIL_STEP", "QUERY", "DROP_WRITE", "STRATALINT_LEAN_REPORT"]:
             self.env.pop(name, None)
         self.env["PATH"] = f"{self.bin}:{self.env['PATH']}"
-        for name in ["dotnet", "make", "python3"]:
+        for name in ["git", "dotnet", "make", "python3"]:
             shim = self.bin / name
             shim.write_text(f"#!{sys.executable}\n" + r"""
 from pathlib import Path
 import json, os, sys
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
+if name == "git":
+    log = Path("git-calls.jsonl")
+    index = len(log.read_text().splitlines()) if log.exists() else 0
+    with log.open("a") as file:
+        file.write(json.dumps(args) + "\n")
+    expected = json.loads(os.environ["DEPOSIT_TEST_GIT"])
+    assert index < len(expected), f"unexpected git invocation: {args!r}"
+    expected_args, status, stdout = expected[index]
+    assert args == expected_args, (args, expected_args)
+    sys.stdout.write(stdout)
+    sys.exit(status)
 if name == "dotnet":
-    assert args[:6] == ["run","--project","tools/StrataLint.Cli/StrataLint.Cli.csproj",
-                        "--configuration","Release","--"]
-    step = args[6]
+    if args[:1] == ["run"]:
+        assert args[:6] == ["run","--project","tools/StrataLint.Cli/StrataLint.Cli.csproj",
+                            "--configuration","Release","--"]
+        step = args[6]
+    else:
+        assert args[0] == os.environ["EXPECTED_LEDGER"]
+        assert os.environ["STRATALINT_LEAN_PRODUCER_DLL"] == os.environ["EXPECTED_PRODUCER"]
+        step = args[1]
 elif name == "make":
     step = args[0]
 else:
@@ -59,35 +76,50 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
     Path("frozen").touch()
 """)
             shim.chmod(0o755)
-        self.git("init", "-q")
-        self.git("config", "user.email", "fixture@example.invalid")
-        self.git("config", "user.name", "Fixture")
-        self.git("commit", "-qm", "empty base", "--allow-empty")
-        self.base = self.git("rev-parse", "HEAD")
-        path = self.root / (MODULE + ".lean")
-        path.parent.mkdir(parents=True)
-        path.touch()
-        self.mirror = self.root / ("Blueprint/" + MODULE + ".md")
-        self.mirror.parent.mkdir(parents=True)
-        self.mirror.touch()
         self.program = PROGRAM
         if PROGRAM.suffix == ".sh":
             self.program = self.root / "tools/scripts/workflow/playbook-workflows.sh"
             self.program.parent.mkdir(parents=True)
             shutil.copyfile(PROGRAM, self.program)
 
-    def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
-
-    def run_deposit(self, *args, status=0):
-        argv = ["/bin/bash", self.program] if self.program.suffix == ".sh" else [self.program]
-        result = subprocess.run([*argv, *(args or ["deposit", self.base, GID])],
-                                cwd=self.root, env=self.env, text=True, capture_output=True)
-        self.assertEqual(result.returncode, status, result)
-        file = self.root / "calls.jsonl"
+    def read_calls(self, name):
+        file = self.root / name
         calls = [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
         file.unlink(missing_ok=True)
-        return result.stderr, calls
+        return calls
+
+    def run_command(self, *args, status=0, git_calls=()):
+        argv = ["/bin/bash", self.program] if self.program.suffix == ".sh" else [self.program]
+        env = self.env | {"DEPOSIT_TEST_GIT": json.dumps(git_calls)}
+        result = subprocess.run([*argv, *args], cwd=self.root, env=env, text=True, capture_output=True)
+        self.assertEqual(self.read_calls("git-calls.jsonl"), [call[0] for call in git_calls], result)
+        self.assertEqual(result.returncode, status, result)
+        return result.stderr, self.read_calls("calls.jsonl")
+
+
+class DepositCommand(DepositFixture):
+    def setUp(self):
+        super().setUp()
+        path = self.root / (MODULE + ".lean")
+        path.parent.mkdir(parents=True)
+        path.touch()
+        self.mirror = self.root / ("Blueprint/" + MODULE + ".md")
+        self.mirror.parent.mkdir(parents=True)
+        self.mirror.touch()
+
+    def rev_parse(self, base):
+        args = ["rev-parse", "--verify"]
+        if PROGRAM.suffix != ".sh":
+            args.append("--end-of-options")
+        return [*args, base + "^{commit}"]
+
+    def run_deposit(self, command="deposit", base=BASE, *, status=0, tracked=False, reaches_header=True):
+        resolve = (self.rev_parse(base), 0, BASE + "\n")
+        tree = base if PROGRAM.suffix == ".sh" else BASE
+        git_calls = [resolve, (["cat-file", "-e", tree + ":" + MODULE + ".lean"], 0 if tracked else 128, "")]
+        if PROGRAM.suffix == ".sh" and reaches_header:
+            git_calls.append(resolve)
+        return self.run_command(command, base, GID, status=status, git_calls=git_calls)
 
     def test_first_freeze_and_repeat(self):
         pin = self.root / "Meta/tools-release.json"
@@ -95,7 +127,7 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
         pin.touch()
         for command in ["deposit", "deposit-uncovered"]:
             (self.root/"frozen").unlink(missing_ok=True)
-            message, calls = self.run_deposit(command, "HEAD", GID)
+            message, calls = self.run_deposit(command, "HEAD")
             report = ".lake/build/stratalint/delivery-lean-report.json"
             absolute = str(self.root.resolve()/report)
             self.assertTrue(all(row[2] == absolute for row in calls))
@@ -103,40 +135,66 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
                                                      "deposit-header-check","emit","ledger-frozen","ledger-align","ledger-frozen"])
             self.assertEqual(calls[0][1], ["lean-report-prepare", "LEAN_TARGETS=D5.S0.Example"])
             self.assertEqual(calls[1][1], ["lean-report-scoped","LEAN_TARGETS=D5.S0.Example","LEAN_REPORT="+absolute])
-            self.assertEqual(calls[2][1], [".github/scripts/install-tools.py","--cache-revision",self.base])
-            self.assertEqual(calls[3][1][6:], ["deposit-header-check","--target",MODULE+".lean","--protected-base",self.base])
+            self.assertEqual(calls[2][1], [".github/scripts/install-tools.py","--cache-revision",BASE])
+            self.assertEqual(calls[3][1][6:], ["deposit-header-check","--target",MODULE+".lean","--protected-base",BASE])
             self.assertEqual(bytes.fromhex(calls[4][3]), (MODULE+".lean").encode()+b"\0")
             self.assertFalse(Path(calls[4][1][1].removeprefix("PATHS=")).exists())
             self.assertEqual(calls[6][1][6:], ["ledger-align","--add",MODULE+".lean","--candidate-lean-report",report])
             self.assertIn("PLAYBOOK_DEPOSIT_FROZEN gid="+GID,message)
-            message, again = self.run_deposit(command, self.base, GID)
+            message, again = self.run_deposit(command)
             self.assertNotIn("ledger-align",[c[0] for c in again])
             self.assertIn("module-already-frozen",message)
 
+    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical shell uses the host project")
+    def test_packaged_first_freeze_and_aggregate_selection(self):
+        package = self.root / "issued package"
+        managed = package / "managed"
+        managed.mkdir(parents=True)
+        self.program = package / "trureturing-lean-deposit"
+        shutil.copy2(PROGRAM, self.program)
+        self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
+        self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
+        self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
+        _, calls = self.run_deposit()
+        ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
+        self.assertEqual([row[0] for row in ledger], ["deposit-header-check", "ledger-frozen", "ledger-align", "ledger-frozen"])
+        self.assertTrue(all(row[1][:2] == [self.env["EXPECTED_LEDGER"], row[0]] for row in ledger))
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "override.dll")
+        _, calls = self.run_deposit("deposit-uncovered")
+        self.assertNotIn("ledger-align", [row[0] for row in calls])
+        (self.root / "Meta").mkdir(exist_ok=True)
+        (self.root / "Meta/tools-release.json").touch()
+        _, calls = self.run_deposit()
+        header, = [row for row in calls if row[0] == "deposit-header-check"]
+        self.assertEqual(header[1][:3], ["run", "--project", "tools/StrataLint.Cli/StrataLint.Cli.csproj"])
+
     def test_invalid_invocations(self):
         for args in [["deposit","HEAD"], ["other","HEAD",GID], ["deposit","HEAD","D5/Absent.result"],
-                     ["deposit","HEAD","D5/S0/Example. "], ["deposit","missing-ref",GID]]:
+                     ["deposit","HEAD","D5/S0/Example. "]]:
             with self.subTest(args=args):
-                _, calls = self.run_deposit(*args,status=2)
+                _, calls = self.run_command(*args,status=2)
                 self.assertEqual(calls,[])
+        message, calls = self.run_command("deposit", "missing-ref", GID, status=2,
+                                          git_calls=[(self.rev_parse("missing-ref"), 128, "")])
+        self.assertIn("base does not resolve to a commit: missing-ref", message)
+        self.assertEqual(calls, [])
         for value in ["", "none", "atom-id"]:
             self.env["ATOM_ID"] = value
-            self.assertEqual(self.run_deposit(status=2)[1], [])
+            self.assertEqual(self.run_command("deposit", BASE, GID, status=2)[1], [])
 
     def test_missing_mirror(self):
         self.mirror.unlink()
-        message,calls = self.run_deposit(status=1)
+        message,calls = self.run_deposit(status=1, reaches_header=False)
         self.assertIn("missing Blueprint mirror", message)
         self.assertEqual(calls,[])
-        self.git("add", MODULE+".lean")
-        self.git("commit","-qm","tracked module")
-        self.run_deposit("deposit","HEAD",GID)
+        self.run_deposit(base="HEAD", tracked=True)
 
     def test_failed_steps_stop_before_writing(self):
         for step in ["lean-report-prepare","lean-report-scoped","deposit-header-check","emit","ledger-align"]:
             with self.subTest(step=step):
                 self.env["FAIL_STEP"] = step
-                _,calls = self.run_deposit(status=17)
+                _,calls = self.run_deposit(status=17, reaches_header=step not in
+                                           ("lean-report-prepare", "lean-report-scoped"))
                 self.assertEqual(calls[-1][0],step)
                 self.assertFalse((self.root/"frozen").exists())
 
@@ -157,6 +215,30 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
         message,calls=self.run_deposit(status=1)
         self.assertIn("ledger align did not freeze",message)
         self.assertEqual([c[0] for c in calls][-2:],["ledger-align","ledger-frozen"])
+
+
+@unittest.skipIf(PROGRAM.suffix == ".sh", "the standalone writer belongs to the issued deposit package")
+class ResearchLedgerCommand(DepositFixture):
+    def test_research_first_freeze_uses_issued_ledger_and_explicit_report(self):
+        package = self.root / "installed writer"
+        managed = package / "managed"
+        managed.mkdir(parents=True)
+        self.program = package / PROGRAM.name
+        shutil.copy2(PROGRAM, self.program)
+        (self.root / "Meta").mkdir()
+        (self.root / "Meta/tools-release.json").touch()
+        self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
+        self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
+        self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
+        args = ["ledger-align", "--add", MODULE + ".lean", "--candidate-lean-report", "scoped report.json"]
+        _, calls = self.run_command(*args)
+        expected = [["ledger-align", [self.env["EXPECTED_LEDGER"], *args], None]]
+        self.assertEqual(calls, expected)
+        self.env["FAIL_STEP"] = "ledger-align"
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "selected.dll")
+        self.assertEqual(self.run_command(*args, status=17)[1], expected)
+        self.assertEqual(self.run_command(*args[:-1], status=2)[1], [])
+        self.assertEqual(self.run_command("ledger-align", "--refresh-annotations", status=2)[1], [])
 
 
 if __name__ == "__main__":

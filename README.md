@@ -18,3 +18,31 @@ GitHub Actions 依赖默认每日检查。频率、更新范围和自动合并�
 模板维护者在功能 PR 中更新相应条款。可按稳定 ID 查阅依赖及已登记的版本记录。[产品规范](spec/catalog.json) · [版本与发布规范](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/versions.md)
 
 Lean 宿主可调用 Rust 命令列出四个 Lake 目标并运行编译判官和 typed-capacity 检查。[命令与发布说明](tools/compiled-judge/README.md)
+
+## Re-pin selected research ledger owners
+
+Run from the consumer repository root as its ledger writer. Use the deposit archive for your platform and keep the executable beside its managed directories.
+
+```bash
+set -e
+owners=(
+  D5/S3/Combinatorics/Graph/Distances/TreeContact.lean
+  D5/S3/Combinatorics/Graph/Eccentric/Poklukar/CaterpillarModel.lean
+  D5/S3/Combinatorics/Graph/Eccentric/Poklukar/CaterpillarScore.lean
+  D5/S3/Combinatorics/Graph/Eccentric/Poklukar/DiameterCandidates.lean
+  D5/S3/Combinatorics/Graph/Eccentric/Poklukar/LeafTransfer.lean
+)
+selectors=()
+targets=()
+for owner in "${owners[@]}"; do
+  selectors+=(--selector "$owner")
+  module=${owner%.lean}
+  targets+=("${module//\//.}")
+done
+report="$PWD/.lake/build/stratalint/owner-repin-report.json"
+make lean-report-prepare LEAN_TARGETS="${targets[*]}"
+make lean-report-scoped LEAN_TARGETS="${targets[*]}" LEAN_REPORT="$report"
+trureturing-lean-deposit ledger-align "${selectors[@]}" --candidate-lean-report "$report"
+```
+
+The report roots must match the selected owners exactly. The managed writer checks their import closure and existing registrations. Changed pins that require measurement use the consumer's `tools/scripts/agent/frozen-dependencies.sh` and the prepared Lean artifacts. Read the `LEDGER_ALIGN` summary and check the exit status before proceeding. First freeze uses `ledger-align --add MODULE.lean --candidate-lean-report REPORT` with a report rooted at that module.

@@ -767,6 +767,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.first(),Some(cmd) if cmd=="fetch-compiler-archive") {
+        return module_promotion::runtime::fetch_command(&args[1..]);
+    }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-lane-layout") {
         return compiler_pending::runtime::lane_command(&args[1..]);
     }

@@ -556,7 +556,7 @@ pub(crate) mod runtime {
         Ok(restored)
     }
 
-    fn restore_inputs(plan: &Value, order: &Value, receipts: Value) -> Result<Value> {
+    pub(crate) fn restore_inputs(plan: &Value, order: &Value, receipts: Value) -> Result<Value> {
         let dag = &plan["compiler_dag"];
         let units = units(plan)?;
         let received = receipts.as_object().ok_or("missing checked receipts")?;

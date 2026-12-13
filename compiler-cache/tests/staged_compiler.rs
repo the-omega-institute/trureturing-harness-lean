@@ -4061,6 +4061,145 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn fetch_compiler_archive() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new("fetch-compiler-archive");
+    let source = "d".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let key = hash(br#"["lean-compiler-unit-v2","mathlib",[["A","a"]]]"#);
+    let asset = format!("compiler-unit-{key}.tar.gz");
+    let git = dir.file(
+        "git",
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    "--no-optional-locks -C . status "*) exit 0 ;;
+    "--no-optional-locks -C . rev-parse --verify HEAD")
+        if [ "$CASE" = drift ] && [ -e requested ]; then echo wrong; else echo "$SOURCE"; fi ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let node = dir.file(
+        "node",
+        r#"#!/bin/sh
+set -eu
+[ "$1" = .github/actions/lean-cache-shards/run.mjs ]
+touch requested
+case "$2" in
+    compiler-cache-get)
+        [ "$3" = unit ] && [ "$4" = "$KEY" ] && [ "$5" = "$SHA" ] && [ "$6" = 75 ] || exit 7
+        case "$CASE" in
+            miss) exit 4 ;;
+            failure) exit 11 ;;
+            corrupt) cp corrupt "$7" ;;
+            *) cp data "$7" ;;
+        esac ;;
+    module-get)
+        [ "$3" = X.tar.gz ] && [ "$4" = "$SHA" ] || exit 7
+        case "$CASE" in
+            optional) cp data "$5" ;;
+            fallback) cp corrupt "$5" ;;
+            *) exit 4 ;;
+        esac ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let gh = dir.file(
+        "gh",
+        r#"#!/bin/sh
+set -eu
+[ "$CASE" != optional ] || exit 2
+case "$3" in
+    */releases/tags/*) cat release ;;
+    */releases/assets/7) if [ "$CASE" = bad-release ]; then cat corrupt; else cat data; fi ;;
+    *) exit 3 ;;
+esac
+"#,
+    );
+    for exe in [git, node, gh] {
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (case, seed, code) in [
+        ("unit", false, 0),
+        ("miss", false, 4),
+        ("failure", false, 1),
+        ("corrupt", false, 1),
+        ("header", false, 1),
+        ("drift", false, 1),
+        ("collision", false, 1),
+        ("optional", true, 0),
+        ("fallback", true, 0),
+        ("release", true, 0),
+        ("bad-release", true, 1),
+        ("metadata", true, 1),
+    ] {
+        let mut data = vec![31, 139, 8, 8, 0, 0, 0, 0, 0, 3];
+        data.extend_from_slice(key.as_bytes());
+        data.push(if case == "header" { 1 } else { 0 });
+        let sha = hash(&data);
+        dir.file("data", &data);
+        dir.file("corrupt", [0u8; 75]);
+        let row = json!({"key":"X.tar.gz","asset":"X.tar.gz","sha256":sha,"bytes":75,"version":version,"members":["A"]});
+        let owner = format!("{version}/X.tar.gz");
+        let plan = json!({"kind":"compiler","version":version,"schema":"lean-module-shards-v1","source":source,"mathlib":"mathlib","targets":{"A":{"key":"a"}},"compiler_dag":{"units":{(key.clone()):{"members":["A"],"deps":[]}},"seeds":{"owners":{"A":owner},"rows":{(owner.clone()):row}}}});
+        let receipts = if seed {
+            json!({})
+        } else {
+            json!({(key.clone()):{"key":asset,"asset":asset,"members":["A"],"artifact_kind":"compiler","version":"actions-cache","fingerprint":key,"sha256":sha,"bytes":75}})
+        };
+        dir.file("release",json!({"tag_name":version,"draft":false,"prerelease":false,"assets":[{"id":7,"name":"X.tar.gz","state":"uploaded","digest":format!("sha256:{sha}"),"size":if case=="metadata"{74}else{75}}]}).to_string());
+        let requested = dir.0.join("requested");
+        if requested.exists() {
+            fs::remove_file(&requested).unwrap();
+        }
+        let dest = dir.0.join(format!("{case}.tar.gz"));
+        if case == "collision" {
+            fs::write(&dest, b"retained").unwrap();
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("fetch-compiler-archive")
+            .arg(dir.file("plan", plan.to_string()))
+            .arg(dir.file("receipts", receipts.to_string()))
+            .arg(if seed { &owner } else { &key })
+            .arg(&dest)
+            .env("SOURCE", &source)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("CASE", case)
+            .env("KEY", &key)
+            .env("SHA", &sha)
+            .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+            .env("RUNNER_TEMP", &dir.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{case}: {out:?}");
+        if code == 0 {
+            assert_eq!(fs::read(&dest).unwrap(), data);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["source"],
+                if seed && case != "optional" {
+                    "github-release"
+                } else {
+                    "actions-cache"
+                }
+            );
+        } else {
+            assert!(out.stdout.is_empty());
+            if case == "collision" {
+                assert_eq!(fs::read(&dest).unwrap(), b"retained");
+            } else {
+                assert!(!dest.exists());
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn checked_worker_receipts() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Fixture::new("checked-receipts");

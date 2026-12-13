@@ -197,6 +197,14 @@ pub mod runtime {
         }
     }
 
+    pub(crate) fn scheduled(selection: Value, modules: &Value, workers: usize) -> Result<Value> {
+        schedule(Request {
+            selection: serde_json::from_value(selection)?,
+            modules: serde_json::from_value(modules.clone())?,
+            workers,
+        })
+    }
+
     fn schedule(req: Request) -> Result<Value> {
         let Request {
             selection: sel,

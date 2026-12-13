@@ -2029,11 +2029,15 @@ pub mod runtime {
     }
 
     pub(crate) fn report_source() -> Result<String> {
+        publication_source(true)
+    }
+
+    pub(crate) fn publication_source(report: bool) -> Result<String> {
         if !writer(
             env::var("GITHUB_REPOSITORY")?.as_bytes(),
-            check_publisher(true).is_ok(),
+            check_publisher(report).is_ok(),
         ) {
-            return Err("unexpected report publisher".into());
+            return Err("unexpected module publisher".into());
         }
         let head = String::from_utf8(checked(
             Command::new("git")

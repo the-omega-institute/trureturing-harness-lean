@@ -197,7 +197,7 @@ pub(crate) mod runtime {
         Ok(result)
     }
 
-    fn recover(mut request: Value) -> Result<Value> {
+    pub(crate) fn recover(mut request: Value) -> Result<Value> {
         let mut schedule = request["schedule"].take();
         let plan = &request["plan"];
         let mathlib = plan["mathlib"].as_str().ok_or("missing mathlib")?;

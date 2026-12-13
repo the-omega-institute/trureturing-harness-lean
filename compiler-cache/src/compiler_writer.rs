@@ -103,7 +103,7 @@ pub(crate) mod runtime {
         Ok(data)
     }
 
-    fn compose(mut req: Value) -> Result<(Value, Option<Vec<u8>>)> {
+    pub(crate) fn compose(mut req: Value) -> Result<(Value, Option<Vec<u8>>)> {
         use crate::module_promotion::runtime::validate_layout;
         use crate::shard_plan::runtime::distribute;
         use crate::staged_compiler::runtime::fingerprint;
@@ -196,13 +196,12 @@ pub(crate) mod runtime {
         Ok((plan, fresh.then(|| encode(&layout)).transpose()?))
     }
 
-    fn execute(request: Value, full: bool) -> Result<()> {
+    pub(crate) fn persist(
+        plan: &Value,
+        layout: Option<&[u8]>,
+        full: bool,
+    ) -> Result<Option<Vec<u8>>> {
         crate::module_publication::runtime::admit_compiler_plan()?;
-        let (plan, layout) = if full {
-            compose(request)?
-        } else {
-            (request, None)
-        };
         let source = plan["source"].as_str().ok_or("missing compiler source")?;
         let tag = plan["version"].as_str().ok_or("missing compiler version")?;
         if !allowed(
@@ -215,24 +214,26 @@ pub(crate) mod runtime {
             return Err("unexpected compiler publisher or plan".into());
         }
         verify_checkout(source)?;
-        let bytes = full.then(|| encode(&plan)).transpose()?;
-        if let Some(data) = catalog(&plan)? {
+        let bytes = full.then(|| encode(plan)).transpose()?;
+        if let Some(data) = catalog(plan)? {
             put_catalog(&data)?;
             verify_checkout(source)?;
         }
-        if let Some(data) = bytes {
-            use std::io::Write;
-            crate::module_promotion::runtime::store_compiler_metadata(
-                &plan,
-                layout.as_deref(),
-                &data,
-            )?;
-            std::io::stdout().lock().write_all(&data)?;
+        if let Some(data) = &bytes {
+            crate::module_promotion::runtime::store_compiler_metadata(plan, layout, data)?;
         }
-        Ok(())
+        Ok(bytes)
     }
     pub fn run(path: &OsStr, full: bool) -> ExitCode {
-        let request = || -> Result<()> { execute(serde_json::from_slice(&fs::read(path)?)?, full) };
+        let request = || -> Result<()> {
+            use std::io::Write;
+            let input = serde_json::from_slice(&fs::read(path)?)?;
+            let (plan, layout) = if full { compose(input)? } else { (input, None) };
+            if let Some(data) = persist(&plan, layout.as_deref(), full)? {
+                std::io::stdout().lock().write_all(&data)?;
+            }
+            Ok(())
+        };
         match request() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

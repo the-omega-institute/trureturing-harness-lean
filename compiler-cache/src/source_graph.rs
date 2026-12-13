@@ -31,6 +31,20 @@ fn default_root(project: bool, registry: bool) -> bool {
     project || registry
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (member && lean && !repeated)
+))]
+fn interface_member(member: bool, lean: bool, repeated: bool) -> bool {
+    member && lean && !repeated
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(include => ensures
+    include == (inspector || (interface && !bound))
+))]
+fn from_bundle(inspector: bool, interface: bool, bound: bool) -> bool {
+    inspector || (interface && !bound)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -161,10 +175,100 @@ pub mod runtime {
         Ok(())
     }
 
-    fn inspector_sources(root: &Path, sources: &mut BTreeSet<PathBuf>) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Binding {
+        revision: String,
+        source_dir: PathBuf,
+        config_dir: PathBuf,
+        build: PathBuf,
+        sources: Vec<PathBuf>,
+    }
+
+    fn interface_binding(root: &Path) -> Result<Option<Binding>> {
+        let default = root.join(".config/mise/conf.d");
+        let profile = "reg-interface.toml";
+        if !default.join(profile).is_file() {
+            return Ok(None);
+        }
+        let binary = match env::var_os("TRURETURING_INTERFACE_INVENTORY").filter(|s| !s.is_empty())
+        {
+            Some(binary) => binary,
+            None => {
+                let config = env::var_os("TRURETURING_REG_CONFIG_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or(default)
+                    .canonicalize()?;
+                let selection = Command::new("mise")
+                    .arg("-C")
+                    .arg(&config)
+                    .args([
+                        "which",
+                        "trureturing-interface-inventory",
+                        "--tool",
+                        "http:trureturing-interface-inventory",
+                    ])
+                    .env("MISE_OVERRIDE_CONFIG_FILENAMES", profile)
+                    .env(
+                        "MISE_CEILING_PATHS",
+                        config.parent().ok_or("missing config parent")?,
+                    )
+                    .output()?;
+                if !selection.status.success() {
+                    return Err("cannot resolve the Reg inventory".into());
+                }
+                OsString::from(std::str::from_utf8(&selection.stdout)?.trim_end_matches('\n'))
+            }
+        };
+        let result = Command::new(binary).arg(root).output()?;
+        if !result.status.success() {
+            return Err(format!(
+                "Reg inventory failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            )
+            .into());
+        }
+        let binding: Binding = serde_json::from_slice(&result.stdout)?;
+        for dir in [&binding.source_dir, &binding.config_dir, &binding.build] {
+            clean_path(dir)?;
+        }
+        if !crate::publication_policy::commit_id(binding.revision.as_bytes())
+            || binding.sources.is_empty()
+            || !binding.build.starts_with("lean-inspector")
+            || binding.source_dir.starts_with(INSPECTOR)
+        {
+            return Err("invalid Reg interface package".into());
+        }
+        let mut seen = BTreeSet::new();
+        for source in &binding.sources {
+            if !interface_member(
+                source.starts_with(&binding.source_dir),
+                lean_file(source),
+                !seen.insert(source),
+            ) {
+                return Err("invalid Reg interface source".into());
+            }
+            installed(root, source)?;
+        }
+        let dsl = binding.config_dir.join("lakefile.lean");
+        let config = if dsl.is_file() {
+            dsl
+        } else {
+            binding.config_dir.join("lakefile.toml")
+        };
+        installed(root, &config)?;
+        Ok(Some(binding))
+    }
+
+    fn inspector_sources(
+        root: &Path,
+        sources: &mut BTreeSet<PathBuf>,
+        bound: bool,
+    ) -> Result<bool> {
         let pin = Path::new("Meta/tools-release.json");
-        let inspector =
-            |p: &Path| lean_file(p) && (p.starts_with(INSPECTOR) || p.starts_with(INTERFACE));
+        let inspector = |p: &Path| {
+            lean_file(p) && from_bundle(p.starts_with(INSPECTOR), p.starts_with(INTERFACE), bound)
+        };
         if pin.is_file() {
             let release: Value = serde_json::from_slice(&fs::read(pin)?)?;
             let sha = release["sha256"].as_str().ok_or("missing release digest")?;
@@ -210,26 +314,37 @@ pub mod runtime {
     struct Inventory {
         modules: BTreeMap<String, Value>,
         release_roots: Names,
+        config_dir: PathBuf,
     }
 
     fn inventory() -> Result<Inventory> {
         let root = env::current_dir()?.canonicalize()?;
-        if Path::new(".config/mise/conf.d/reg-interface.toml").is_file() {
-            return Err("standalone Reg interface requires its bound inventory".into());
-        }
         if Path::new("src/OmegaChecks/strict_lake.py").is_file() {
             return Err("Omega workspaces require the overlay planner".into());
         }
+        let binding = interface_binding(&root)?;
+        let interface = binding
+            .as_ref()
+            .map_or(Path::new(INTERFACE), |b| b.source_dir.as_path());
         let mut packages = BTreeMap::new();
         for dir in [".", "Reg", REG, INTERFACE] {
+            if dir == INTERFACE && binding.is_some() {
+                continue;
+            }
             let pkg = Package::load(dir)?;
             let build = pkg.output(dir)?;
             packages.insert(dir, (pkg, build));
         }
         let mut sources = BTreeSet::new();
         let mut roots = vec!["D5", "Reg", "src", "Trureturing.lean"];
-        if !inspector_sources(&root, &mut sources)? {
-            roots.extend([INSPECTOR, INTERFACE]);
+        if !inspector_sources(&root, &mut sources, binding.is_some())? {
+            roots.push(INSPECTOR);
+            if binding.is_none() {
+                roots.push(INTERFACE);
+            }
+        }
+        if let Some(binding) = &binding {
+            sources.extend(binding.sources.iter().cloned());
         }
         let git = Command::new("git")
             .args([
@@ -261,7 +376,7 @@ pub mod runtime {
             let relative = p
                 .strip_prefix("src")
                 .or_else(|_| p.strip_prefix(INSPECTOR))
-                .or_else(|_| p.strip_prefix(INTERFACE))
+                .or_else(|_| p.strip_prefix(interface))
                 .unwrap_or(&p);
             let name = relative
                 .with_extension("")
@@ -274,7 +389,7 @@ pub mod runtime {
                 } else {
                     INSPECTOR
                 }
-            } else if p.starts_with(INTERFACE) {
+            } else if p.starts_with(interface) {
                 INTERFACE
             } else if p.starts_with("Reg") {
                 "Reg"
@@ -283,6 +398,8 @@ pub mod runtime {
             };
             let (package, build) = if owner == INSPECTOR {
                 ("leanInspector", Path::new("lean-inspector/producer"))
+            } else if let (INTERFACE, Some(binding)) = (owner, &binding) {
+                ("leanInspectorInterface", binding.build.as_path())
             } else {
                 let (pkg, build) = &packages[owner];
                 (pkg.name.as_str(), build.as_path())
@@ -299,6 +416,7 @@ pub mod runtime {
         Ok(Inventory {
             modules,
             release_roots,
+            config_dir: binding.map_or_else(|| PathBuf::from(INTERFACE), |b| b.config_dir),
         })
     }
 
@@ -355,7 +473,7 @@ pub mod runtime {
         Ok(data.imports)
     }
 
-    pub(crate) fn graph(args: &[OsString]) -> Result<Value> {
+    pub(crate) fn graph(args: &[OsString]) -> Result<(Value, PathBuf)> {
         let inv = inventory()?;
         let requested: Option<Vec<String>> = if args.is_empty() {
             None
@@ -417,15 +535,16 @@ pub mod runtime {
                 }
             }
         }
-        Ok(
+        Ok((
             json!({"modules":inv.modules,"release_roots":inv.release_roots,"requested":requested,
             "roots":roots,"graph":graph,"external":external}),
-        )
+            inv.config_dir,
+        ))
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
         match graph(args) {
-            Ok(data) => {
+            Ok((data, _)) => {
                 println!("{data}");
                 ExitCode::SUCCESS
             }

@@ -94,11 +94,13 @@ pub mod runtime {
     }
 
     impl Package {
-        fn load(package: &str) -> Result<Self> {
+        fn load(package: &str, interface: &Path) -> Result<Self> {
             let dir = Path::new(match package {
                 "trureturing" => ".",
                 "reg" => "Reg",
-                "leanInspectorInterface" => "tools/lean-inspector-interface",
+                "leanInspectorInterface" => {
+                    interface.to_str().ok_or("invalid interface directory")?
+                }
                 "leanInspector" => "tools/lean-inspector",
                 "regInspector" => "tools/lean-inspector-reg",
                 _ => return Err(format!("unknown compiler package: {package}").into()),
@@ -204,7 +206,7 @@ pub mod runtime {
             crate::Failure::Refused(err) => err,
             crate::Failure::Unsupported(msg) => Box::<dyn Error>::from(msg),
         })?;
-        let mut data = crate::source_graph::runtime::graph(args)?;
+        let (mut data, interface) = crate::source_graph::runtime::graph(args)?;
         let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
         let external: BTreeMap<String, Vec<String>> =
             serde_json::from_value(data["external"].clone())?;
@@ -232,7 +234,7 @@ pub mod runtime {
             }
             let owner = module["package"].as_str().ok_or("missing package")?;
             if !packages.contains_key(owner) {
-                packages.insert(owner, Package::load(owner)?);
+                packages.insert(owner, Package::load(owner, &interface)?);
             }
             let pkg = &packages[owner];
             let (settings, custom) = project(&pkg.config, name)?;

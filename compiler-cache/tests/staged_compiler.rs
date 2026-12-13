@@ -550,6 +550,150 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn standalone_reg_graph_and_keys() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("standalone-reg");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&d.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for folder in [
+        ".config/mise/conf.d",
+        "Reg",
+        "tools/lean-inspector-reg",
+        "tools/lean-inspector-interface",
+        "bound/src",
+        "bound/config",
+    ] {
+        fs::create_dir_all(d.0.join(folder)).unwrap();
+    }
+    d.file(".config/mise/conf.d/reg-interface.toml", "");
+    d.file("lakefile.toml", "name='trureturing'");
+    d.file(
+        "Reg/lakefile.toml",
+        "name='reg'\nbuildDir='../.lake/build/reg'",
+    );
+    d.file(
+        "tools/lean-inspector-reg/lakefile.toml",
+        "name='regInspector'\nbuildDir='../../.lake/build/regInspector'",
+    );
+    d.file("lean-toolchain", "leanprover/lean4:v4.35.0");
+    d.file(
+        "lake-manifest.json",
+        json!({"packages":[{"name":"mathlib","rev":"a".repeat(40)}]}).to_string(),
+    );
+    d.file("tools/lean-inspector-interface/Contract.lean", "-- legacy");
+    d.file("bound/src/Contract.lean", "-- selected");
+    d.file("bound/config/lakefile.lean", "-- package");
+    let binding = json!({"revision":"a".repeat(40),"source_dir":"bound/src","config_dir":"bound/config",
+        "build":"lean-inspector/reg-interface","sources":["bound/src/Contract.lean"]});
+    d.file("binding", binding.to_string());
+    let executable = |name: &str, text: &str| {
+        let file = d.file(name, text);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    };
+    executable(
+        "lean",
+        r#"#!/bin/sh
+set -eu
+read -r source
+[ "$source" = 'bound/src/Contract.lean' ]
+printf '%s' '{"imports":[{"errors":[],"result":{"imports":[]}}]}'
+"#,
+    );
+    let reader = executable(
+        "inventory",
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "$(pwd -P)" ]
+echo inventory >> visits
+cat binding
+"#,
+    );
+    executable(
+        "mise",
+        r#"#!/bin/sh
+set -eu
+[ "$MISE_OVERRIDE_CONFIG_FILENAMES" = reg-interface.toml ]
+[ "$MISE_CEILING_PATHS" = "$(pwd -P)/.config/mise" ]
+[ "$*" = "-C $(pwd -P)/.config/mise/conf.d which trureturing-interface-inventory --tool http:trureturing-interface-inventory" ]
+echo mise >> visits
+printf '%s/inventory\n' "$(pwd -P)"
+"#,
+    );
+    let run = |operation: &str, explicit: bool, ok: bool| {
+        let visits = d.file("visits", "");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        cmd.env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .env("HOME", &d.0)
+            .current_dir(&d.0)
+            .args([operation, "Contract"]);
+        if explicit {
+            cmd.env("TRURETURING_INTERFACE_INVENTORY", &reader);
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(
+            result.status.success(),
+            ok,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if !ok {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        assert_eq!(
+            fs::read_to_string(visits).unwrap(),
+            if explicit {
+                "inventory\n"
+            } else {
+                "mise\ninventory\n"
+            }
+        );
+        let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            data["modules"]["Contract"]["source"],
+            "bound/src/Contract.lean"
+        );
+        assert_eq!(
+            data["modules"]["Contract"]["package"],
+            "leanInspectorInterface"
+        );
+        assert_eq!(data["modules"]["Contract"]["build"], binding["build"]);
+        data
+    };
+    run("compiler-source-graph", false, true);
+    let first = run("compiler-source-keys", true, true);
+    d.file("bound/config/lakefile.lean", "-- changed");
+    assert_ne!(
+        first["targets"],
+        run("compiler-source-keys", false, true)["targets"]
+    );
+    for sources in [
+        json!([]),
+        json!(["bound/src/Contract.lean", "bound/src/Contract.lean"]),
+        json!(["tools/lean-inspector-interface/Contract.lean"]),
+        json!(["bound/src/../src/Contract.lean"]),
+        json!(["bound/src/Missing.lean"]),
+    ] {
+        let mut bad = binding.clone();
+        bad["sources"] = sources;
+        d.file("binding", bad.to_string());
+        run("compiler-source-graph", true, false);
+    }
+    d.file("binding", binding.to_string());
+    executable("inventory", "#!/bin/sh\ncat binding\nexit 1\n");
+    run("compiler-source-keys", true, false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_source_keys() {
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("compiler-keys");

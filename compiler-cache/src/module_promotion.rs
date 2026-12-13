@@ -215,6 +215,19 @@ fn stage_allowed(protected: bool, addressed: bool, checkout: &[u8], source: &[u8
     protected && addressed && source.len() == 40 && equal_bytes(checkout, source)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (authorized && report && source_only && compiler_matches && layout_matches_plan)
+))]
+fn report_plan_allowed(
+    authorized: bool,
+    report: bool,
+    source_only: bool,
+    compiler_matches: bool,
+    layout_matches_plan: bool,
+) -> bool {
+    authorized && report && source_only && compiler_matches && layout_matches_plan
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(miss => ensures
     miss == (!present || (starter && size == 0))
 ))]
@@ -1852,6 +1865,57 @@ pub mod runtime {
             eprintln!("{err}");
             ExitCode::FAILURE
         })
+    }
+
+    pub(crate) fn publish_report_layout(plan: &Value, layout: &Value) -> Result<()> {
+        let tag = field(plan, "version")?;
+        let source = field(plan, "source")?;
+        let protected = writer(
+            env::var("GITHUB_REPOSITORY")?.as_bytes(),
+            check_publisher(true).is_ok(),
+        );
+        let head = String::from_utf8(checked(
+            Command::new("git")
+                .args(["rev-parse", "--verify", "HEAD"])
+                .output()?,
+        )?)?;
+        let authorized = stage_allowed(
+            protected,
+            addressed_tag(tag.as_bytes(), source.as_bytes(), true),
+            head.trim_end().as_bytes(),
+            source.as_bytes(),
+        );
+        if !report_plan_allowed(
+            authorized,
+            plan["kind"] == "report" && plan["schema"] == "lean-module-shards-v1",
+            plan["source_only"] == true,
+            plan["compiler_version"] == format!("lean-modules-{source}"),
+            layout.is_null()
+                || (layout["base_version"] == plan["base_version"]
+                    && layout["capacity"] == plan["capacity"]
+                    && validate_layout(layout, plan, tag).is_ok()),
+        ) {
+            return Err("invalid report publisher, checkout or layout".into());
+        }
+        // Finished publications and validated checkpoints already own their coordinates.
+        if layout.is_null() {
+            return Ok(());
+        }
+        let data = crate::staged_compiler::runtime::wire_json(layout)?.into_bytes();
+        if data.len() as u64 > LIMIT {
+            return Err("invalid report layout size".into());
+        }
+        let release = match optional(&format!("releases/tags/{tag}"))? {
+            Some(release) => release,
+            None => create_release(tag, source, true)?,
+        };
+        check_source(&release, tag, source)?;
+        let digest = format!("sha256:{}", sha(&data));
+        let stored = store_index(&release, tag, "publication-layout.json", &data, &digest)?;
+        if !equal_bytes(&read_bytes(&stored)?, &data) {
+            return Err("stored report layout differs from plan".into());
+        }
+        check_source(&release, tag, source)
     }
 
     fn stage_bytes(args: &[OsString]) -> Result<Vec<u8>> {

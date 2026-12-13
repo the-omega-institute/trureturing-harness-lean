@@ -287,6 +287,25 @@ pub mod runtime {
         )
     }
 
+    pub fn publish(path: &OsStr) -> ExitCode {
+        let result = (|| -> Result<String> {
+            let observed = observed(&fs::read(path)?)?;
+            let plan = &observed["plan"];
+            crate::module_promotion::runtime::publish_report_layout(plan, &observed["layout"])?;
+            crate::staged_compiler::runtime::wire_json(plan)
+        })();
+        match result {
+            Ok(plan) => {
+                println!("{plan}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("publish report plan: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     pub fn run(path: &OsStr) -> ExitCode {
         output(
             fs::read(path)

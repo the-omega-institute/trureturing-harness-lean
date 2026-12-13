@@ -146,6 +146,20 @@ pub mod runtime {
         records: BTreeMap<String, Value>,
     }
 
+    pub(crate) fn valid_record(record: &Value) -> bool {
+        Record::parse(record.clone()).is_some()
+    }
+
+    pub(crate) fn classify_graph(
+        graph: &BTreeMap<String, BTreeSet<String>>,
+        records: BTreeMap<String, Value>,
+    ) -> Value {
+        classify(Request {
+            graph: graph.clone(),
+            records,
+        })
+    }
+
     fn classify(req: Request) -> Value {
         let records: BTreeMap<_, _> = req
             .records

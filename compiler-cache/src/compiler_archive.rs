@@ -274,6 +274,10 @@ pub mod runtime {
         Ok(result)
     }
 
+    pub(crate) fn inspect(request: Value) -> Result<Value> {
+        read(serde_json::from_value(request)?)
+    }
+
     fn read(req: Request) -> Result<Value> {
         let path = env::temp_dir()
             .canonicalize()?

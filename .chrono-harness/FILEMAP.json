@@ -3133,6 +3133,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/legacy_discovery.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
         }
       ],
       "verification": {
@@ -3162,6 +3166,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/tests/route.py"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
         }
       ],
       "verification": {
@@ -4887,6 +4895,43 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-admission.rs",
             "operation": "verify.compiler-cache-report"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/operation_budget.rs",
+      "owner": "compiler-cache-route",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "compile",
+          "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
+        },
+        {
+          "kind": "compile",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "operation": "verify.compiler-cache-route"
+          },
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
           }
         ]
       }

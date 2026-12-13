@@ -1333,14 +1333,15 @@ pub mod runtime {
         Ok(serde_json::to_vec(&recover_rows(&plan)?)?)
     }
 
-    pub(crate) fn confirmed_reports(
+    pub(crate) fn confirmed_rows(
         rows: &BTreeMap<String, Value>,
+        report: bool,
     ) -> Result<BTreeMap<String, Value>> {
         let mut by_owner: BTreeMap<&str, Vec<(&String, &Value)>> = BTreeMap::new();
         for (name, row) in rows {
             let owner = field(row, "version")?;
-            if !shard_owner(owner, true) {
-                return Err("invalid report receipt owner".into());
+            if !shard_owner(owner, report) {
+                return Err("invalid receipt owner".into());
             }
             by_owner.entry(owner).or_default().push((name, row));
         }
@@ -1350,7 +1351,7 @@ pub mod runtime {
                 continue;
             };
             if !regular(&release, owner) {
-                return Err("invalid report owner release".into());
+                return Err("invalid receipt owner release".into());
             }
             let catalog = assets(&release)?;
             for (name, row) in entries {
@@ -1486,7 +1487,7 @@ pub mod runtime {
         }
     }
 
-    fn load_splits(plan: &Value) -> Result<BTreeMap<String, Value>> {
+    pub(crate) fn load_splits(plan: &Value) -> Result<BTreeMap<String, Value>> {
         use crate::staged_compiler::runtime::fingerprint;
         let mut expected = BTreeMap::new();
         for (name, row) in plan["shards"].as_object().ok_or("missing shards")? {
@@ -1563,7 +1564,7 @@ pub mod runtime {
         Ok(splits)
     }
 
-    fn expand(plan: &mut Value, splits: BTreeMap<String, Value>) -> Result<()> {
+    pub(crate) fn expand(plan: &mut Value, splits: BTreeMap<String, Value>) -> Result<()> {
         use crate::staged_compiler::runtime::fingerprint;
         let version = plan
             .get("mathlib_version")

@@ -2218,6 +2218,163 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recover_compiler_groups() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("compiler-layout");
+    let source = "a".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let gh=d.file("gh", r#"#!/bin/sh
+set -eu
+[ "$1" = api ]
+if [ "$2" = graphql ]; then
+    [ "$CASE" != resumed ] || exit 11
+    echo '{"data":{"repository":{"refs":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}'
+    exit 0
+fi
+case "$3" in
+  */git/ref/tags/*) printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "${3##*/}" "$SOURCE" ;;
+  */git/matching-refs/tags/*-part-) echo '[]' ;;
+  */releases/tags/*) cat catalog ;;
+  */releases/assets/*) cat "${3##*/}" ;;
+  *) exit 8 ;;
+esac
+"#);
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let request = |n: usize| {
+        let mut targets = json!({});
+        for i in 0..n {
+            targets[format!("A.M{i:03}")] = json!({"key":format!("k{i}"),"deps":[]});
+        }
+        json!({"source":source,"mathlib":"m","mathlib_version":"v1","capacity":1_000_000_000,"targets":targets})
+    };
+    let run = |req: &Value, assets: Value, case: &str, ok: bool| {
+        d.file(
+            "catalog",
+            json!({"tag_name":version,"draft":false,"prerelease":false,"assets":assets})
+                .to_string(),
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&d.0)
+            .arg("recover-compiler-groups")
+            .arg(d.file("input", req.to_string()))
+            .env_clear()
+            .env("SOURCE", &source)
+            .env("CASE", case)
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{case} {out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    for (count, groups) in [(0, 0), (250, 1), (251, 2), (501, 252)] {
+        let result = run(&request(count), json!([]), "cold", true);
+        let plan = &result["plan"];
+        let shards = plan["shards"].as_object().unwrap();
+        assert_eq!(shards.len(), groups);
+        assert_eq!(plan["targets"].as_object().unwrap().len(), count);
+        for (owner, row) in shards {
+            let members = row["members"].as_array().unwrap();
+            assert!(members.len() <= 250);
+            for name in members {
+                assert_eq!(plan["targets"][name.as_str().unwrap()]["shard"], *owner);
+            }
+        }
+    }
+    let req = request(251);
+    let mut historical = request(2);
+    historical["base"] = json!({
+        "schema":"lean-module-shards-v1","version":version,"source":source,
+        "mathlib":"m","targets":{"A.M000":{"key":"mixed","compiler_input":"k0","shard":"A"}},
+        "shards":{"A":{"members":["A.M000"],"bytes":12}}
+    });
+    let restored = run(&historical, json!([]), "historical", true);
+    assert_eq!(restored["plan"]["historical_index"], true);
+    assert_eq!(restored["plan"]["inherited"], historical["base"]["shards"]);
+    assert_eq!(restored["plan"]["targets"], historical["base"]["targets"]);
+    assert_eq!(restored["plan"]["lanes"], json!([]));
+    historical["base"]["targets"]["A.M000"]["compiler_input"] = json!("changed");
+    run(&historical, json!([]), "conflicting-input", false);
+    let data: Vec<_> = (0..251)
+        .map(|i| json!([format!("A.M{i:03}"), format!("k{i}")]))
+        .collect();
+    let fingerprint = |data: &[Value]| {
+        format!(
+            "{:x}",
+            Sha256::digest(
+                json!([["lean-module-shards-v1", "compiler"], "m", data])
+                    .to_string()
+                    .as_bytes()
+            )
+        )
+    };
+    let fp = fingerprint(&data);
+    let receipt = |name: &str, hash: &str| json!({"name":format!("v1-{name}.tar.gz"),"label":hash,"state":"uploaded","size":80,"digest":format!("sha256:{}","1".repeat(64))});
+    let warm = run(&req, json!([receipt("A", &fp)]), "warm", true);
+    assert_eq!(
+        warm["plan"]["inherited"]["A"]["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        251
+    );
+    let asset = |id: u64, name: &str, obj: Value| {
+        let bytes = obj.to_string();
+        d.file(&id.to_string(), &bytes);
+        json!({"id":id,"name":name,"state":"uploaded","size":bytes.len(),"digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes()))})
+    };
+    let members: Vec<_> = data.iter().map(|r| r[0].clone()).collect();
+    let layout = json!({"kind":"compiler","version":version,"mathlib_version":"v1","capacity":100,
+        "base_version":null,"partials":{},"groups":{"A":members},"fingerprint":fp});
+    let resumed = run(
+        &req,
+        json!([asset(1, "publication-layout.json", layout.clone())]),
+        "resumed",
+        true,
+    );
+    assert_eq!(resumed["plan"]["capacity"], 100);
+    assert_eq!(resumed["plan"]["shards"].as_object().unwrap().len(), 1);
+    let mut bad = layout.clone();
+    bad["groups"]["A"][0] = json!("A.M001");
+    run(
+        &req,
+        json!([asset(1, "publication-layout.json", bad)]),
+        "duplicate",
+        false,
+    );
+    let child = fingerprint(&data[1..]);
+    let split =
+        json!({"group":"A","fingerprint":child,"layout":{"A":&members[2..],"A.M001":[members[1]]}});
+    let second = run(
+        &req,
+        json!([
+            asset(2, &format!("split-{child}.json"), split.clone()),
+            receipt("A.M001", &fingerprint(&data[1..2]))
+        ]),
+        "measured",
+        true,
+    );
+    assert_eq!(second["plan"]["shards"].as_object().unwrap().len(), 3);
+    assert_eq!(second["plan"]["targets"]["A.M001"]["shard"], "A.M001");
+    assert_eq!(
+        second["plan"]["inherited"]["A.M001"]["members"],
+        json!(["A.M001"])
+    );
+    let mut wrong = split;
+    wrong["layout"]["A.M001"] = json!(["A.M000"]);
+    run(
+        &req,
+        json!([asset(2, &format!("split-{child}.json"), wrong)]),
+        "changed",
+        false,
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compose_report_matrix() {
     let d = Fixture::new("report-matrix");
     let source = "a".repeat(40);

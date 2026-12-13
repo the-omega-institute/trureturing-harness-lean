@@ -31,6 +31,9 @@ mod utility_workspace;
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
 
+#[path = "../compiler_layout.rs"]
+mod compiler_layout;
+
 #[path = "../module_page.rs"]
 mod module_page;
 
@@ -773,6 +776,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-module-shards") {
         return shard_plan::runtime::run(&args[1], false);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "recover-compiler-groups") {
+        return compiler_layout::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-report-shards") {
         return shard_plan::runtime::run(&args[1], true);

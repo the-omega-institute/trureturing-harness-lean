@@ -750,7 +750,10 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(), [cmd, _] if cmd == "report-utility-inputs") {
         return utility_inputs::runtime::run(&args[1]);
     }
-    if args.first().is_some_and(|cmd| cmd == "report-utility-workspace") {
+    if args
+        .first()
+        .is_some_and(|cmd| cmd == "report-utility-workspace")
+    {
         return utility_workspace::runtime::run(&args[1..]);
     }
     if matches!(args.as_slice(), [cmd] if cmd == "select-report-modules") {

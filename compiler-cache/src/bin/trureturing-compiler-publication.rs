@@ -750,6 +750,9 @@ fn main() -> ExitCode {
     {
         return module_promotion::runtime::read_baseline(&args[1..]);
     }
+    if matches!(args.as_slice(),[arg, _] if arg == "recover-publication-layout") {
+        return module_promotion::runtime::recover_layout(&args[1]);
+    }
     if matches!(args.as_slice(),[arg] if arg == "replay-compiler-plan") {
         return module_promotion::runtime::replay_compiler_plan();
     }

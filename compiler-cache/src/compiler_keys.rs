@@ -228,7 +228,7 @@ pub mod runtime {
         }
     }
 
-    fn dependency_order(graph: &BTreeMap<String, Vec<String>>) -> Result<Vec<&str>> {
+    pub(crate) fn dependency_order(graph: &BTreeMap<String, Vec<String>>) -> Result<Vec<&str>> {
         let mut pending = BTreeMap::new();
         let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut ready = BTreeSet::new();

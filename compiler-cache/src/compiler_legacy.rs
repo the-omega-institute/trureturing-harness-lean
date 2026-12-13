@@ -50,7 +50,7 @@ pub(crate) mod runtime {
         volumes: Volumes,
     }
     #[derive(Deserialize)]
-    struct Request {
+    pub(crate) struct Request {
         source: String,
         targets: Rows,
         modules: Rows,
@@ -94,7 +94,10 @@ pub(crate) mod runtime {
 
     // Check all matching receipts before consulting remote presence. Eviction
     // cannot resolve a contradiction between two recorded outputs.
-    fn select(req: Request, confirm: impl FnOnce(&Volumes) -> Result<Volumes>) -> Result<Value> {
+    pub(crate) fn select(
+        req: Request,
+        confirm: impl FnOnce(&Volumes) -> Result<Volumes>,
+    ) -> Result<Value> {
         let Request {
             source,
             targets,

@@ -350,7 +350,7 @@ pub mod runtime {
         Ok(out.stdout)
     }
 
-    fn gh() -> Command {
+    pub(crate) fn gh() -> Command {
         let mut command = Command::new("gh");
         command
             .env("GH_HOST", "github.com")
@@ -358,7 +358,7 @@ pub mod runtime {
         command
     }
 
-    fn api(path: &str) -> Command {
+    pub(crate) fn api(path: &str) -> Command {
         let mut cmd = gh();
         cmd.args([
             "api",
@@ -368,7 +368,7 @@ pub mod runtime {
         cmd
     }
 
-    fn optional(path: &str) -> Result<Option<Value>> {
+    pub(crate) fn optional(path: &str) -> Result<Option<Value>> {
         let out = api(path).output()?;
         if !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("(HTTP 404)") {
             return Ok(None);

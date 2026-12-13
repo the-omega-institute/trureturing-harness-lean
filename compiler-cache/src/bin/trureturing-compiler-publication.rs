@@ -99,6 +99,8 @@ mod module_settings;
 
 #[path = "../compiler_keys.rs"]
 mod compiler_keys;
+#[path = "../legacy_discovery.rs"]
+mod legacy_discovery;
 #[path = "../legacy_keys.rs"]
 mod legacy_keys;
 #[path = "../legacy_receipt.rs"]
@@ -763,6 +765,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(),[cmd,_] if cmd=="discover-legacy-inputs") {
+        return legacy_discovery::runtime::run(&args[1]);
+    }
     if matches!(args.as_slice(),[cmd,_,_] if cmd=="check-legacy-receipt") {
         return legacy_receipt::runtime::run(&args[1], &args[2]);
     }

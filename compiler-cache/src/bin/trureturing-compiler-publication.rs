@@ -31,6 +31,8 @@ mod utility_workspace;
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
 
+#[path = "../compiler_archive.rs"]
+mod compiler_archive;
 #[path = "../compiler_imports.rs"]
 mod compiler_imports;
 #[path = "../compiler_layout.rs"]
@@ -778,6 +780,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-module-shards") {
         return shard_plan::runtime::run(&args[1], false);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "read-compiler-archive") {
+        return compiler_archive::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "classify-compiler-imports") {
         return compiler_imports::runtime::run(&args[1]);

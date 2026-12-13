@@ -35,9 +35,16 @@ jobs:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/deposit-dotnet
         with:
           global-json-file: pinned-tools-source/global.json
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: e68b645aef28783c234487819035f7fa12322279
+          path: repin-tools-source
+          persist-credentials: false
       - name: Build and exercise the binary
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/deposit-target
+          CARGO_BUILD_JOBS: 1
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
@@ -55,8 +62,16 @@ jobs:
               -p:UseAppHost=false -p:RestoreLockedMode=true "-p:PathMap=$PWD=/trureturing-tools" \
               --output "$RUNNER_TEMP/deposit-managed"
           )
-          python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$asset.tar.gz" --source-root pinned-tools-source
-          python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$RUNNER_TEMP/repeat.tar.gz" --source-root pinned-tools-source
+          (
+            cd repin-tools-source
+            dotnet publish tools/StrataLint.Cli/StrataLint.Cli.csproj -c Release --self-contained false \
+              -p:UseAppHost=false -p:RestoreLockedMode=true "-p:PathMap=$PWD=/trureturing-tools" \
+              --output "$RUNNER_TEMP/repin-managed"
+          )
+          for archive in "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"; do
+            python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$archive" \
+              --source-root pinned-tools-source --repin-managed "$RUNNER_TEMP/repin-managed"
+          done
           cmp "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"
           mkdir "$RUNNER_TEMP/issued-deposit"
           tar -xzf "$asset.tar.gz" -C "$RUNNER_TEMP/issued-deposit"
@@ -69,6 +84,13 @@ jobs:
           dotnet "$ledger" deposit-header-check > "$RUNNER_TEMP/header.log" 2>&1 || rc=$?
           test "$rc" -eq 2
           grep -F 'USAGE: StrataLint deposit-header-check' "$RUNNER_TEMP/header.log"
+          rc=0
+          "$RUNNER_TEMP/issued-deposit/trureturing-lean-deposit" ledger-align \
+            --selector D5/AbsentA.lean --selector D5/AbsentB.lean \
+            --candidate-lean-report "$RUNNER_TEMP/absent report.json" \
+            > "$RUNNER_TEMP/repin.log" 2>&1 || rc=$?
+          test "$rc" -eq 2
+          grep -F 'LEDGER_ALIGN_FAILED scoped Lean report target does not exist' "$RUNNER_TEMP/repin.log"
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         if: matrix.platform != 'linux-aarch64'
         with:

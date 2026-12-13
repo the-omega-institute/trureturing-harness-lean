@@ -2414,6 +2414,62 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn legacy_checkpoint_receipts() {
+    use sha2::{Digest, Sha256};
+    let d = Fixture::new("legacy-receipts");
+    let volume = "5".repeat(64);
+    let key = "1".repeat(64);
+    let other = "2".repeat(64);
+    let source = "b".repeat(40);
+    let original = json!({"producer":{"run":"1","attempt":"2"},"source":source,"volumes":{(volume.clone()):8},
+        "targets":{"A":{"key":key,"deps":["Unavailable"],"paths":["A"],"volume":volume,"sha256":"a".repeat(64),"bytes":4,"offset":0},
+        "B":{"key":other,"deps":["A"],"paths":["B"],"volume":volume,"sha256":"b".repeat(64),"bytes":4,"offset":4}}});
+    let descriptor = json!({"source":source,"advertised":[other,key],"run":{"repository":{"full_name":"the-omega-institute/trureturing"},
+        "event":"schedule","head_branch":"dev","path":".github/workflows/cache-release-publish.yml"}});
+    let check = |bytes: String, mut meta: Value, expected: Option<Value>| {
+        meta["digest"] = json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("check-legacy-receipt")
+            .arg(d.file("descriptor", meta.to_string()))
+            .arg(d.file("payload", bytes))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), expected.is_some(), "{out:?}");
+        if let Some(value) = expected {
+            assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), value);
+        } else {
+            assert!(out.stdout.is_empty())
+        }
+    };
+    check(
+        original.to_string(),
+        descriptor.clone(),
+        Some(original.clone()),
+    );
+    let duplicated = original
+        .to_string()
+        .replace(r#""offset":0"#, r#""offset":0,"offset":0"#);
+    check(duplicated, descriptor.clone(), Some(Value::Null));
+    for (field, bad) in [
+        ("bytes", json!(u64::MAX)),
+        ("offset", json!(3)),
+        ("deps", json!(["B"])),
+        ("paths", json!(["A/B"])),
+    ] {
+        let mut input = original.clone();
+        input["targets"]["B"][field] = bad;
+        check(input.to_string(), descriptor.clone(), Some(Value::Null));
+    }
+    let mut conflict = original.clone();
+    conflict["targets"]["B"]["key"] = json!(key);
+    check(conflict.to_string(), descriptor.clone(), None);
+    let mut invalid = descriptor;
+    invalid["run"]["head_branch"] = json!("feature");
+    check(original.to_string(), invalid, None);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn legacy_compiler_inputs() {
     let d = Fixture::new("legacy-inputs");
     let a = "a".repeat(64);

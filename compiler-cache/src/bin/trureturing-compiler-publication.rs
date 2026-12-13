@@ -744,6 +744,12 @@ fn main() -> ExitCode {
     {
         return module_promotion::runtime::recover(&args[1..]);
     }
+    if args
+        .first()
+        .is_some_and(|command| command == "read-published-index")
+    {
+        return module_promotion::runtime::read_baseline(&args[1..]);
+    }
     if matches!(args.as_slice(),[arg] if arg == "replay-compiler-plan") {
         return module_promotion::runtime::replay_compiler_plan();
     }

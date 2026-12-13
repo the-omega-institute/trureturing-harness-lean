@@ -37,6 +37,8 @@ mod compiler_archive;
 mod compiler_imports;
 #[path = "../compiler_layout.rs"]
 mod compiler_layout;
+#[path = "../compiler_selection.rs"]
+mod compiler_selection;
 
 #[path = "../module_page.rs"]
 mod module_page;
@@ -780,6 +782,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-module-shards") {
         return shard_plan::runtime::run(&args[1], false);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "select-compiler-inputs") {
+        return compiler_selection::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "read-compiler-archive") {
         return compiler_archive::runtime::run(&args[1]);

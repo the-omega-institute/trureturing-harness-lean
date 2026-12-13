@@ -1333,43 +1333,107 @@ pub mod runtime {
         Ok(serde_json::to_vec(&recover_rows(&plan)?)?)
     }
 
+    #[derive(Default)]
+    pub(crate) struct Catalogs(BTreeMap<String, Option<BTreeMap<String, Value>>>);
+
+    impl Catalogs {
+        fn lookup(&mut self, owner: &str) -> Result<Option<&BTreeMap<String, Value>>> {
+            if !self.0.contains_key(owner) {
+                let catalog = if let Some(release) = optional(&format!("releases/tags/{owner}"))? {
+                    if !regular(&release, owner) {
+                        return Err("invalid receipt owner release".into());
+                    }
+                    Some(
+                        assets(&release)?
+                            .into_iter()
+                            .map(|(k, v)| (k.to_owned(), v.clone()))
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                self.0.insert(owner.to_owned(), catalog);
+            }
+            Ok(self.0[owner].as_ref())
+        }
+
+        pub(crate) fn fetch_compiler(
+            &mut self,
+            row: &Value,
+            destination: &std::path::Path,
+        ) -> Result<()> {
+            let owner = field(row, "version")?;
+            if !shard_owner(owner, false) {
+                return Err("invalid compiler owner".into());
+            }
+            let catalog = self.lookup(owner)?.ok_or("missing compiler release")?;
+            let asset = catalog
+                .get(field(row, "asset")?)
+                .ok_or("missing compiler asset")?;
+            let size = row["bytes"]
+                .as_u64()
+                .filter(|s| *s > 0)
+                .ok_or("invalid compiler size")?;
+            if asset["state"] != "uploaded"
+                || asset["size"] != size
+                || asset["digest"] != format!("sha256:{}", field(row, "sha256")?)
+            {
+                return Err("versioned compiler metadata differs from index".into());
+            }
+            let file = fs::File::create_new(destination)?;
+            let out = api(&format!("releases/assets/{}", identifier(asset)?))
+                .args(["-H", "Accept: application/octet-stream"])
+                .stdout(file)
+                .output()?;
+            checked(out)?;
+            if fs::metadata(destination)?.len() != size {
+                return Err("compiler asset length differs".into());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn confirm(
+            &mut self,
+            rows: &BTreeMap<String, Value>,
+            report: bool,
+        ) -> Result<BTreeMap<String, Value>> {
+            let mut by_owner: BTreeMap<&str, Vec<(&String, &Value)>> = BTreeMap::new();
+            for (name, row) in rows {
+                let owner = field(row, "version")?;
+                if !shard_owner(owner, report) {
+                    return Err("invalid receipt owner".into());
+                }
+                by_owner.entry(owner).or_default().push((name, row));
+            }
+            let mut confirmed = BTreeMap::new();
+            for (owner, entries) in by_owner {
+                let Some(catalog) = self.lookup(owner)? else {
+                    continue;
+                };
+                for (name, row) in entries {
+                    let asset = catalog.get(field(row, "asset")?);
+                    let digest = field(row, "sha256")?;
+                    if confirmation(
+                        asset.is_some(),
+                        asset.is_some_and(|a| a["state"] == "uploaded"),
+                        asset.is_some_and(|a| a["size"] == row["bytes"]),
+                        lowercase_hex(digest.as_bytes(), 64)
+                            && asset.is_some_and(|a| a["digest"] == format!("sha256:{digest}")),
+                    ) == 1
+                    {
+                        confirmed.insert(name.clone(), row.clone());
+                    }
+                }
+            }
+            Ok(confirmed)
+        }
+    }
+
     pub(crate) fn confirmed_rows(
         rows: &BTreeMap<String, Value>,
         report: bool,
     ) -> Result<BTreeMap<String, Value>> {
-        let mut by_owner: BTreeMap<&str, Vec<(&String, &Value)>> = BTreeMap::new();
-        for (name, row) in rows {
-            let owner = field(row, "version")?;
-            if !shard_owner(owner, report) {
-                return Err("invalid receipt owner".into());
-            }
-            by_owner.entry(owner).or_default().push((name, row));
-        }
-        let mut confirmed = BTreeMap::new();
-        for (owner, entries) in by_owner {
-            let Some(release) = optional(&format!("releases/tags/{owner}"))? else {
-                continue;
-            };
-            if !regular(&release, owner) {
-                return Err("invalid receipt owner release".into());
-            }
-            let catalog = assets(&release)?;
-            for (name, row) in entries {
-                let asset = catalog.get(field(row, "asset")?);
-                let digest = field(row, "sha256")?;
-                if confirmation(
-                    asset.is_some(),
-                    asset.is_some_and(|a| a["state"] == "uploaded"),
-                    asset.is_some_and(|a| a["size"] == row["bytes"]),
-                    lowercase_hex(digest.as_bytes(), 64)
-                        && asset.is_some_and(|a| a["digest"] == format!("sha256:{digest}")),
-                ) == 1
-                {
-                    confirmed.insert(name.clone(), row.clone());
-                }
-            }
-        }
-        Ok(confirmed)
+        Catalogs::default().confirm(rows, report)
     }
 
     pub(crate) fn recover_rows(plan: &Value) -> Result<Value> {

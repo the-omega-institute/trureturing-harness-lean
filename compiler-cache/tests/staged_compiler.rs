@@ -2218,6 +2218,93 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn select_compiler_inputs() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("compiler-selection");
+    let gh = d.file(
+        "gh",
+        r#"#!/bin/sh
+set -eu
+case "$3" in
+  */releases/tags/*) echo catalog >> requests; cat catalog ;;
+  */releases/assets/17) cat archive ;;
+  *) exit 11 ;;
+esac
+"#,
+    );
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let source = "a".repeat(40);
+    let tag = format!("lean-modules-{source}");
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let bytes = tar::Builder::new(encoder)
+        .into_inner()
+        .unwrap()
+        .finish()
+        .unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    d.file("archive", &bytes);
+    d.file("catalog",json!({"tag_name":tag,"draft":false,"prerelease":false,
+        "assets":[{"id":17,"name":"A.tar.gz","state":"uploaded","size":bytes.len(),"digest":format!("sha256:{digest}")}]}).to_string());
+    let targets = json!({"A":{"key":"a","shard":"S","deps":[]},"B":{"key":"b","shard":"S","deps":["A"]},
+       "C":{"key":"c","shard":"S","deps":["B"]},"D":{"key":"d","shard":"S","deps":[]}});
+    let row = json!({"version":tag,"asset":"A.tar.gz","bytes":bytes.len(),"sha256":digest,"members":["A","B","C","D"]});
+    let mut req = json!({"plan":{"kind":"compiler","mathlib":"m","targets":targets,"inherited":{"S":row}},
+        "base":{"kind":"compiler","schema":"lean-module-shards-v1","mathlib":"m","source":source,
+            "version":tag,"compiler_imports_verified":1,"targets":targets,"shards":{"S":row}},
+        "modules":{"A":{"build":"."},"B":{"build":"."},"C":{"build":"."},"D":{"build":".","plugin_input":true}}});
+    let run = |request: &Value, ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("select-compiler-inputs")
+            .arg(d.file("request", request.to_string()))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .current_dir(&d.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let warm = run(&req, true);
+    assert_eq!(warm["cold"], json!([]));
+    assert_eq!(warm["plan"]["inherited"]["S"], row);
+    assert_eq!(warm["seeds"]["owners"]["C"], format!("{tag}/A.tar.gz"));
+    req["plan"]["inherited"] = json!({});
+    req["plan"]["targets"]["A"]["key"] = json!("new");
+    req["plan"]["targets"]["D"]["key"] = json!("new-plugin");
+    let stale = run(&req, true);
+    assert_eq!(stale["cold"], json!(["A", "B", "C", "D"]));
+    assert!(stale["seeds"]["owners"]["A"].is_string());
+    assert!(stale["seeds"]["owners"]["D"].is_null());
+    req["plan"]["targets"] = targets.clone();
+    req["base"]
+        .as_object_mut()
+        .unwrap()
+        .remove("compiler_imports_verified");
+    d.file("requests", "");
+    let unavailable = run(&req, true);
+    assert_eq!(
+        fs::read_to_string(d.0.join("requests")).unwrap(),
+        "catalog\n"
+    );
+    assert_eq!(unavailable["seeds"]["owners"], json!({}));
+    assert_eq!(unavailable["cold"], json!(["A", "B", "C", "D"]));
+    d.file("archive", vec![0u8; bytes.len()]);
+    run(&req, false);
+    let record = json!({"parts":["0000000000000001"],"imports":[],"native":false});
+    req["base"]["shards"]["S"]["compiler_evidence"] =
+        json!({"archive":digest,"modules":{"A":record,"B":record,"C":record,"D":record}});
+    let embedded = run(&req, true);
+    assert_eq!(embedded["cold"], json!(["B", "C"]));
+    req["plan"]["targets"]["A"]["deps"] = json!(["C"]);
+    run(&req, false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn read_compiler_archive() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Fixture::new("archive-imports");

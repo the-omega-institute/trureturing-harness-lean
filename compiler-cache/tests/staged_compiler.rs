@@ -1150,6 +1150,81 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn report_scope_and_restore_only() {
+    let d = Fixture::new("report-scope");
+    let run = |v: &Value, ok: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .arg("report-target-scope")
+            .arg(d.file("input", v.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        if !ok {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    let input = json!({"targets":{"A":{"deps":["B"],"key":"a"},"B":{"deps":[],"key":"b"},
+        "C":{"deps":[],"key":"c"},"D":{"deps":[],"key":"d"},"E":{"deps":[],"key":"e"}},
+        "reported":{"A":"A.lean","B":"B.lean","C":"C.lean","E":"E.lean"},
+        "requested":["A","absent"],"scope_roots":["A","absent"]});
+    let setup = run(&input, true);
+    assert_eq!(setup["subset"], json!(["A", "B"]));
+    assert_eq!(setup["roots"], json!(["A"]));
+    assert!(setup.get("targets").is_none());
+    let mut resolved = input.clone();
+    resolved["utilities"] = json!({"A.lean":{"claimModule":"D"}});
+    resolved["scope_inputs"] = json!({"A.lean":["C"],"B.lean":["E"]});
+    let full = run(&resolved, true);
+    assert_eq!(full["wanted"], json!(["A", "B", "C"]));
+    assert_eq!(full["supporting"], json!(["D"]));
+    assert_eq!(full["subset"], setup["subset"]);
+    assert_eq!(full["targets"]["A"]["report_inputs"], json!(["A", "D"]));
+    assert_eq!(
+        full["targets"]["E"],
+        json!({"key":null,"deps":[],"compiler_input":"e","report_inputs":[]})
+    );
+    assert_eq!(full["targets"]["D"], input["targets"]["D"]);
+    for requested in [json!([]), Value::Null] {
+        let mut req = resolved.clone();
+        req["requested"] = requested.clone();
+        let result = run(&req, true);
+        assert_eq!(
+            result["selected"].as_object().unwrap().len(),
+            if requested.is_null() { 4 } else { 0 }
+        );
+        assert!(result["subset"].is_null());
+    }
+    let mut bad = resolved.clone();
+    bad["utilities"]["A.lean"]["claimModule"] = json!("absent");
+    run(&bad, false);
+    bad["restore_only"] = json!(true);
+    let filtered = run(&bad, true);
+    assert!(filtered["targets"]["A"]["key"].is_null());
+    assert!(filtered["targets"]["B"]["key"].is_string());
+    bad["utility_error"] = json!(true);
+    let fallback = run(&bad, true);
+    assert_eq!(fallback["selected"], json!({}));
+    assert_eq!(fallback["wanted"], json!(["A", "B"]));
+    bad["restore_only"] = json!(false);
+    run(&bad, false);
+    let mut absent = input.clone();
+    absent["reported"] = Value::Null;
+    assert_eq!(run(&absent, true)["targets"], input["targets"]);
+    absent["reported"] = json!({"missing":"missing.lean"});
+    run(&absent, false);
+    for length in [63998, 63999, 64000] {
+        let name = "\u{3b1}".repeat(length);
+        let req = json!({"targets":{(name.clone()):{"key":"long","deps":[]}},
+            "reported":{(name.clone()):"long.lean"},"requested":[name]});
+        assert_eq!(run(&req, true)["subset"].is_array(), length < 63999);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn project_report_targets() {
     let d = Fixture::new("report-targets");
     let registry = "LeanInformationAudit.TemplateEnrollment";

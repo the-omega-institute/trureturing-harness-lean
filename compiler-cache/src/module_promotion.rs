@@ -11,6 +11,20 @@ fn writer(repository: &[u8], workflow: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (schema && version && source && kind)
+))]
+fn baseline_identity(schema: bool, version: bool, source: bool, kind: bool) -> bool {
+    schema && version && source && kind
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (compiler && verified)
+))]
+fn compiler_label(compiler: bool, verified: bool) -> bool {
+    compiler && verified
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok ==> expected@ == calculated@ && expected@ == advertised@ && expected@.len() == 64,
     ok ==> forall|i: int| 0 <= i < 64 ==>
        (('0' as u8) <= (#[trigger] expected@[i]) <= ('9' as u8) || ('a' as u8) <= expected@[i] <= ('f' as u8))
@@ -559,14 +573,19 @@ pub mod runtime {
         }
     }
 
-    fn report_accepted(tag: &str, source: &str) -> Result<bool> {
-        let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
-            return Ok(false);
-        };
-        if !regular(&release, tag) {
+    fn published_index_accepted(
+        release: &Value,
+        tag: &str,
+        source: &str,
+        report: bool,
+    ) -> Result<bool> {
+        if release["tag_name"] != tag {
+            return Err("release name differs from requested tag".into());
+        }
+        if !regular(release, tag) {
             return Ok(false);
         }
-        let catalog = assets(&release)?;
+        let catalog = assets(release)?;
         let Some(index) = catalog.get(FINAL).filter(|a| a["state"] == "uploaded") else {
             return Ok(false);
         };
@@ -580,6 +599,9 @@ pub mod runtime {
         {
             return Err("invalid module index metadata".into());
         }
+        if compiler_label(!report, index["label"] == "verified-compiler-index") {
+            return Ok(true);
+        }
         if let Some(marker) = catalog
             .get("published.json")
             .filter(|a| a["state"] == "uploaded")
@@ -590,10 +612,14 @@ pub mod runtime {
             }
             return Ok(true);
         }
-        if index["label"] == "verified-report-index" {
+        if report && index["label"] == "verified-report-index" {
             return Ok(true);
         }
-        let marker = "heads/lean-modules-published-report";
+        let marker = if report {
+            "heads/lean-modules-published-report"
+        } else {
+            "heads/lean-modules-published"
+        };
         let Some(legacy) = optional(&format!("git/ref/{marker}"))? else {
             return Ok(false);
         };
@@ -604,7 +630,16 @@ pub mod runtime {
         Ok(commit == source)
     }
 
-    fn previous_report() -> Result<Option<String>> {
+    fn published(source: &str, report: bool) -> Result<Option<Value>> {
+        let suffix = if report { "-report" } else { "" };
+        let tag = format!("lean-modules-{source}{suffix}");
+        let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
+            return Ok(None);
+        };
+        Ok(published_index_accepted(&release, &tag, source, report)?.then_some(release))
+    }
+
+    fn previous_publication(report: bool) -> Result<Option<(String, Value)>> {
         let work = Scratch::new()?;
         let endpoint = format!("https://github.com/{REPO}.git");
         let refs = work.git(&[
@@ -613,7 +648,11 @@ pub mod runtime {
             "ls-remote",
             "--tags",
             &endpoint,
-            "refs/tags/lean-modules-*-report*",
+            if report {
+                "refs/tags/lean-modules-*-report*"
+            } else {
+                "refs/tags/lean-modules-*"
+            },
         ])?;
         let mut tags = BTreeSet::new();
         for line in refs.lines() {
@@ -626,7 +665,7 @@ pub mod runtime {
             let plain = tag.strip_suffix("^{}").unwrap_or(tag);
             if let Some(source) = plain
                 .get(13..53)
-                .filter(|s| addressed_tag(plain.as_bytes(), s.as_bytes(), true))
+                .filter(|s| addressed_tag(plain.as_bytes(), s.as_bytes(), report))
             {
                 if target != source || tag != plain {
                     return Err("module tag differs from its claimed source".into());
@@ -656,10 +695,10 @@ pub mod runtime {
             ])?;
             let parents = work.git(&["rev-list", "--first-parent", tip])?;
             for commit in parents.lines() {
-                if tags.remove(commit)
-                    && report_accepted(&format!("lean-modules-{commit}-report"), commit)?
-                {
-                    return Ok(Some(commit.into()));
+                if tags.remove(commit) {
+                    if let Some(release) = published(commit, report)? {
+                        return Ok(Some((commit.into(), release)));
+                    }
                 }
             }
             let shallow = work.0.join("shallow");
@@ -675,12 +714,72 @@ pub mod runtime {
         Ok(None)
     }
 
+    fn baseline(args: &[OsString]) -> Result<Option<Vec<u8>>> {
+        let (kind, version) = match args {
+            [kind] => (kind, None),
+            [kind, version] => (kind, Some(version)),
+            _ => return Err("expected compiler|report [VERSION]".into()),
+        };
+        let kind = kind.to_str().ok_or("invalid module kind")?;
+        let report = match kind {
+            "compiler" => false,
+            "report" => true,
+            _ => return Err("invalid module kind".into()),
+        };
+        let selected = match version {
+            Some(version) => {
+                let tag = version.to_str().ok_or("invalid module version")?;
+                let source = tag
+                    .get(13..53)
+                    .filter(|s| addressed_tag(tag.as_bytes(), s.as_bytes(), report))
+                    .ok_or("invalid module version")?;
+                published(source, report)?.map(|release| (source.to_owned(), release))
+            }
+            None => previous_publication(report)?,
+        };
+        let Some((source, release)) = selected else {
+            return Ok(None);
+        };
+        let tag = field(&release, "tag_name")?;
+        check_source(&release, tag, &source)?;
+        let catalog = assets(&release)?;
+        let bytes = read_bytes(catalog.get(FINAL).ok_or("missing published index")?)?;
+        let index: Value = serde_json::from_slice(&bytes)?;
+        if !baseline_identity(
+            index["schema"] == "lean-module-shards-v1",
+            index["version"] == tag,
+            index["source"] == source,
+            index.get("kind").map_or(!report, |v| v == kind),
+        ) {
+            return Err("published index identity differs from version".into());
+        }
+        Ok(Some(bytes))
+    }
+
+    pub fn read_baseline(args: &[OsString]) -> ExitCode {
+        use std::io::Write;
+        match baseline(args) {
+            Ok(Some(data)) => match std::io::stdout().lock().write_all(&data) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("published index output: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Ok(None) => ExitCode::from(2),
+            Err(e) => {
+                eprintln!("published index: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     fn report_history(index: &Value, source: &str) -> Result<()> {
         let matches = index["compiler_version"] == format!("lean-modules-{source}");
         if !history(true, matches, false, false, false) {
             return Err("report index differs from its compiler source".into());
         }
-        let Some(current) = previous_report()?.filter(|c| c != source) else {
+        let Some((current, _)) = previous_publication(true)?.filter(|(c, _)| c != source) else {
             return Ok(());
         };
         let comparison = get(&format!("compare/{current}...{source}?per_page=1"))?;

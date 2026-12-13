@@ -416,6 +416,123 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn read_published_module_baseline() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("published-baseline");
+    let git = d.file(
+        "git",
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    -c)
+        if [ "$CASE" = no-history ]; then exit 0; fi
+        printf '%s\trefs/tags/%s\n' "$SOURCE" "$TAG"
+        printf '%s\trefs/tags/%s\n' "$NEW" "$NEW_TAG"
+        if [ "$CASE" = peeled ]; then printf '%s\trefs/tags/%s^{}\n' "$SOURCE" "$TAG"; fi ;;
+    rev-list) printf '%s\n%s\n' "$NEW" "$SOURCE" ;;
+    init|fetch) ;;
+    *) exit 29 ;;
+esac
+"#,
+    );
+    let gh = d.file(
+        "gh",
+        r#"#!/bin/sh
+set -eu
+[ "$1" = api ]
+[ "$#" = 3 ] || [ "$4" = -H ]
+case "$3" in
+    */branches/dev) printf '{"protected":true,"commit":{"sha":"%s"}}' "$NEW" ;;
+    */git/ref/tags/"$TAG") cat "$FIX/ref" ;;
+    */git/ref/heads/lean-modules-published*)
+        printf '{"ref":"refs/%s","object":{"type":"commit","sha":"%s"}}' "${3#*/git/ref/}" "$NEW" ;;
+    */releases/tags/"$NEW_TAG") cat "$FIX/candidate" ;;
+    */releases/tags/"$TAG")
+        if [ "$CASE" = transport ]; then exit 8; fi
+        if [ "$CASE" = absent ]; then echo "(HTTP 404)" >&2; exit 1; fi
+        cat "$FIX/catalog" ;;
+    */releases/assets/12)
+        if [ "$CASE" = corrupt ]; then echo bad; else cat "$FIX/data"; fi ;;
+    *) exit 31 ;;
+esac
+"#,
+    );
+    for file in [gh, git] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let source = "a".repeat(40);
+    let new = "b".repeat(40);
+    for kind in ["compiler", "report"] {
+        let suffix = if kind == "report" { "-report" } else { "" };
+        let tag = format!("lean-modules-{source}{suffix}");
+        let next = format!("lean-modules-{new}{suffix}");
+        d.file("candidate",json!({"tag_name":next,"draft":false,"prerelease":false,"assets":[{"name":"candidate-index.json","state":"uploaded"}]}).to_string());
+        for (case, exit) in [
+            ("current", 0),
+            ("fixed", 0),
+            ("promotion", 0),
+            ("candidate", 2),
+            ("no-history", 2),
+            ("moved", 2),
+            ("absent", 2),
+            ("transport", 1),
+            ("conflict", 1),
+            ("wrong-ref", 1),
+            ("identity", 1),
+            ("corrupt", 1),
+            ("peeled", 1),
+        ] {
+            let bytes = format!(
+                "{}\n",
+                json!({"schema":"lean-module-shards-v1","version":tag,"source":if case=="identity"{&new}else{&source},"kind":kind})
+            );
+            d.file("data", &bytes);
+            let hash = format!("sha256:{:x}", Sha256::digest(bytes.as_bytes()));
+            let mut rows = vec![
+                json!({"name":if case=="candidate"{"candidate-index.json"}else{"index.json"},"id":12,"state":"uploaded","digest":hash,"size":bytes.len(),"label":if matches!(case,"promotion"|"moved"|"conflict"){String::new()}else{format!("verified-{kind}-index")}}),
+            ];
+            if matches!(case, "promotion" | "conflict") {
+                let record = json!({"index_digest":hash,"version":tag});
+                let proof = format!("sha256:{:x}", Sha256::digest(record.to_string().as_bytes()));
+                rows.push(json!({"name":"published.json","state":"uploaded","digest":if case=="conflict"{&hash}else{&proof}}));
+            }
+            d.file(
+                "catalog",
+                json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":rows}).to_string(),
+            );
+            d.file("ref",json!({"ref":format!("refs/tags/{tag}"),"object":{"type":"commit","sha":if case=="wrong-ref"{&new}else{&source}}}).to_string());
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+            cmd.env_clear()
+                .current_dir(&d.0)
+                .args(["read-published-index", kind])
+                .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+                .env("FIX", &d.0)
+                .env("SOURCE", &source)
+                .env("TAG", &tag)
+                .env("NEW", &new)
+                .env("NEW_TAG", &next)
+                .env("CASE", case);
+            if !matches!(case, "current" | "no-history" | "peeled") {
+                cmd.arg(&tag);
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(exit),
+                "{kind} {case}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if exit == 0 {
+                assert_eq!(out.stdout, bytes.as_bytes())
+            } else {
+                assert!(out.stdout.is_empty())
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_source_graph() {
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("compiler-graph");

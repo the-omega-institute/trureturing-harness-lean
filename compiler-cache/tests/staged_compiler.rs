@@ -4061,6 +4061,148 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_archive_inventory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new("compiler-archive-inventory");
+    let source = "d".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let key = hash(br#"["lean-compiler-unit-v2","mathlib",[["A","a"]]]"#);
+    let git = dir.file(
+        "git",
+        r#"#!/bin/sh
+case "$*" in
+  "--no-optional-locks -C . status "*) exit 0 ;;
+  "--no-optional-locks -C . rev-parse --verify HEAD") echo "$SOURCE" ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    fs::set_permissions(git, fs::Permissions::from_mode(0o755)).unwrap();
+    for case in [
+        "unit",
+        "combined",
+        "physical",
+        "wrong-kind",
+        "unlisted",
+        "missing",
+        "link",
+        "duplicate",
+        "unsafe",
+        "header",
+        "bad-origin",
+        "bad-members",
+        "bad-size",
+        "bad-sha",
+        "duplicate-owner",
+        "bad-unit",
+    ] {
+        let unit = matches!(case, "unit" | "bad-unit");
+        let physical = matches!(case, "physical" | "bad-origin");
+        let path = "lib/lean/A.olean";
+        let mut manifest = json!({"A":{"build":"A","paths":[path]}});
+        let mut names = json!(["A"]);
+        let origins = json!({(key.clone()):["b".repeat(64), "c".repeat(64), 77]});
+        if physical {
+            manifest["A"]["compiler_assembly"] =
+                json!({"group":if case=="physical" {"one"} else {"other"},"origins":origins});
+        }
+        if case == "unsafe" {
+            manifest["A"]["paths"] = json!(["../escape"]);
+        }
+        if case == "bad-members" || case == "duplicate-owner" {
+            manifest["B"] = manifest["A"].clone();
+            if case == "duplicate-owner" {
+                names = json!(["A", "B"]);
+            }
+        }
+        let mut gz = flate2::GzBuilder::new();
+        if unit {
+            gz = gz.filename(if case == "unit" {
+                key.clone()
+            } else {
+                "f".repeat(64)
+            });
+        }
+        let mut tar = tar::Builder::new(gz.write(Vec::new(), flate2::Compression::fast()));
+        let mut add = |name: &str, body: &[u8], link: bool| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            if link {
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_link_name("outside").unwrap();
+            }
+            tar.append_data(&mut h, name, body).unwrap();
+        };
+        add(
+            if case == "header" {
+                "other"
+            } else {
+                "shard-members.json"
+            },
+            manifest.to_string().as_bytes(),
+            false,
+        );
+        if case != "missing" {
+            add(path, b"abc", case == "link");
+        }
+        if case == "duplicate" || case == "unlisted" {
+            add(
+                if case == "duplicate" { path } else { "other" },
+                b"x",
+                false,
+            );
+        }
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        let sha = hash(&bytes);
+        let mut row = json!({"key":"X.tar.gz","asset":"X.tar.gz","sha256":sha,"bytes":bytes.len(),"version":version,"members":names});
+        match case {
+            "bad-sha" => row["sha256"] = json!("e".repeat(64)),
+            "bad-size" => row["bytes"] = json!(bytes.len() + 1),
+            "wrong-kind" => row["artifact_kind"] = json!("report"),
+            _ if physical => {
+                row["group"] = json!("one");
+                row["origins"] = origins;
+                row["artifact_kind"] = json!("compiler");
+            }
+            _ => (),
+        }
+        let owner = format!("{version}/X.tar.gz");
+        let plan = json!({"kind":"compiler","version":version,"schema":"lean-module-shards-v1","source":source,"mathlib":"mathlib","targets":{"A":{"key":"a"},"B":{"key":"b"}},"compiler_dag":{"units":{(key.clone()):{"members":["A"],"deps":[]}},"seeds":{"owners":{"A":owner},"rows":{(owner.clone()):row}}}});
+        let asset = format!("compiler-unit-{key}.tar.gz");
+        let receipts = if unit {
+            json!({(key.clone()):{"key":asset,"asset":asset,"members":["A"],"artifact_kind":"compiler","version":"actions-cache","fingerprint":key,"sha256":sha,"bytes":bytes.len()}})
+        } else {
+            json!({})
+        };
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("compiler-archive-inventory")
+            .arg(dir.file("plan", plan.to_string()))
+            .arg(dir.file("receipts", receipts.to_string()))
+            .arg(if unit { &key } else { &owner })
+            .arg(dir.file("archive", &bytes))
+            .env("SOURCE", &source)
+            .env("PATH", &dir.0)
+            .output()
+            .unwrap();
+        let ok = matches!(case, "unit" | "combined" | "physical");
+        assert_eq!(out.status.success(), ok, "{case}: {out:?}");
+        if ok {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                json!({"sha256":sha,"members":manifest})
+            );
+        } else {
+            assert!(out.stdout.is_empty(), "{case}");
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn fetch_compiler_archive() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Fixture::new("fetch-compiler-archive");

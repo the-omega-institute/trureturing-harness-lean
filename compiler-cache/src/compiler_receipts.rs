@@ -31,7 +31,7 @@ fn ready(known: bool, duplicate: bool, selected: usize, required: usize) -> bool
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (regular && named && size>0 && size<=134217728)
 ))]
-fn manifest_allowed(regular: bool, named: bool, size: u64) -> bool {
+pub(crate) fn manifest_allowed(regular: bool, named: bool, size: u64) -> bool {
     regular && named && size > 0 && size <= 134217728
 }
 

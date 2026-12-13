@@ -773,6 +773,9 @@ fn main() -> ExitCode {
     if matches!(args.first(),Some(cmd) if cmd=="fetch-compiler-archive") {
         return module_promotion::runtime::fetch_command(&args[1..]);
     }
+    if matches!(args.first(),Some(cmd) if cmd=="compiler-archive-inventory") {
+        return module_promotion::runtime::inventory_command(&args[1..]);
+    }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-lane-layout") {
         return compiler_pending::runtime::lane_command(&args[1..]);
     }

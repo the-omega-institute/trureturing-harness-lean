@@ -200,7 +200,20 @@ pub mod runtime {
         Some(utility)
     }
 
-    fn read(files: BTreeMap<String, String>) -> Result<Value> {
+    pub(crate) fn references(text: &str, root: bool) -> BTreeSet<String> {
+        let Some(u) = parse(text) else {
+            return BTreeSet::new();
+        };
+        if root {
+            return u.references;
+        }
+        if obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
+            return u.claim.iter().map(Gid::module).collect();
+        }
+        BTreeSet::new()
+    }
+
+    pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
         let mut scopes = BTreeMap::new();
         let mut utilities = BTreeMap::new();
         for (path, text) in &files {

@@ -1,0 +1,188 @@
+//! Pure report publication over verified remote observations.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (1 <= workers && workers <= 256)
+))]
+fn matrix_limit(workers: u64) -> bool {
+    workers > 0 && workers <= 256
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(reuse => ensures
+    reuse == (matches && (confirmed || partial))
+))]
+fn reusable(matches: bool, confirmed: bool, partial: bool) -> bool {
+    matches && (confirmed || partial)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(emit => ensures
+    emit == (!finished && !resumed)
+))]
+fn new_layout(finished: bool, resumed: bool) -> bool {
+    !finished && !resumed
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub mod runtime {
+    use super::*;
+    use crate::module_promotion::runtime::{validate_base, validate_layout};
+    use crate::publication_policy::lowercase_hex;
+    use crate::shard_plan::runtime::bind_report;
+    use crate::staged_compiler::runtime::{fingerprint, matches_plan};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use std::{collections::BTreeMap, error::Error, ffi::OsStr, fs, process::ExitCode};
+    type Result<T> = std::result::Result<T, Box<dyn Error>>;
+    type Rows = BTreeMap<String, Value>;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        source: String,
+        mathlib: String,
+        mathlib_version: String,
+        capacity: u64,
+        workers: u64,
+        compiler_index: Value,
+        targets: Rows,
+        #[serde(default)]
+        base: Value,
+        #[serde(default)]
+        checkpoint: Value,
+        #[serde(default)]
+        confirmed: Rows,
+        #[serde(default)]
+        partials: Rows,
+    }
+
+    fn eligible(row: &Value, shard: &Value, confirmed: bool, partial: bool) -> bool {
+        reusable(matches_plan(row, shard, true), confirmed, partial)
+            && row["version"].is_string()
+            && row["bytes"].as_u64().is_some_and(|n| n > 0)
+            && row["sha256"]
+                .as_str()
+                .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
+    }
+
+    fn compose(req: Request) -> Result<Value> {
+        let Request {
+            source,
+            mathlib,
+            mathlib_version,
+            capacity,
+            workers,
+            compiler_index,
+            mut targets,
+            base,
+            checkpoint,
+            confirmed,
+            partials,
+        } = req;
+        if !matrix_limit(workers) || capacity == 0 || !lowercase_hex(source.as_bytes(), 40) {
+            return Err("invalid report source or planning limits".into());
+        }
+        validate_base(&base, "report")?;
+        let version = format!("lean-modules-{source}-report");
+        let finished = base["source"] == source
+            && base["targets"]
+                .as_object()
+                .is_some_and(|prior| prior.keys().eq(targets.keys()));
+        let resumed = !checkpoint.is_null() && !finished;
+        let mut inputs = Vec::new();
+        for (name, row) in &targets {
+            if !row["report_inputs"].is_array() || !row["key"].is_string() {
+                return Err("report keys are required for every target".into());
+            }
+            inputs.push(json!([name, row["key"]]));
+        }
+        let previous = if base.is_null() {
+            json!({})
+        } else {
+            base["shards"].clone()
+        };
+        let mut request = json!({"source":source,"kind":"report","mathlib":mathlib,"mathlib_version":mathlib_version,
+            "compiler_index":compiler_index,"capacity":capacity,"workers":workers,"targets":targets,"previous":previous});
+        if resumed {
+            validate_layout(&checkpoint, &request, &version)?;
+            if checkpoint.get("base_version") != Some(&base["version"]) {
+                return Err("original report base not restored".into());
+            }
+            request["capacity"] = checkpoint["capacity"].clone();
+            request["groups"] = checkpoint["groups"].clone();
+        }
+        let mut allocation = bind_report(request.clone())?;
+        let mut inherited = Rows::new();
+        let mut groups = Rows::new();
+        let mut saved = Rows::new();
+
+        for (name, shard) in allocation["shards"]
+            .as_object()
+            .ok_or("missing planned shards")?
+        {
+            let members = &shard["members"];
+            groups.insert(name.clone(), members.clone());
+            for member in members.as_array().ok_or("missing members")? {
+                let target = targets
+                    .get_mut(member.as_str().ok_or("invalid member")?)
+                    .ok_or("unknown member")?;
+                target["shard"] = json!(name);
+            }
+            let old = if resumed {
+                checkpoint["partials"].get(name)
+            } else {
+                None
+            }
+            .unwrap_or(&previous[name]);
+            let selected = confirmed
+                .get(name)
+                .filter(|row| eligible(row, shard, *row == old, false))
+                .or_else(|| {
+                    partials
+                        .get(name)
+                        .filter(|row| eligible(row, shard, false, true))
+                });
+            if let Some(row) = selected {
+                inherited.insert(name.clone(), row.clone());
+                if previous[name] != *row {
+                    saved.insert(name.clone(), row.clone());
+                }
+            }
+        }
+        if !inherited.is_empty() {
+            request["confirmed"] = json!(inherited.keys().collect::<Vec<_>>());
+            allocation = bind_report(request.clone())?;
+        }
+        let layout = if new_layout(finished, resumed) {
+            let digest = fingerprint(&json!([
+                ["lean-module-shards-v1", "report"],
+                mathlib,
+                inputs
+            ]))?;
+            json!({"version":version,"kind":"report","mathlib_version":mathlib_version,"base_version":base["version"],
+               "capacity":request["capacity"],"partials":saved,"groups":groups,"fingerprint":digest})
+        } else {
+            Value::Null
+        };
+        let plan = json!({"schema":"lean-module-shards-v1","source":source,"version":version,"kind":"report","mathlib":mathlib,
+            "mathlib_version":mathlib_version,"base_version":base["version"],"compiler_version":allocation["compiler_version"],
+            "source_only":true,"capacity":request["capacity"],"targets":targets,"shards":allocation["shards"],
+            "inherited":inherited,"lanes":allocation["lanes"]});
+        Ok(json!({"plan":plan,"layout":layout}))
+    }
+
+    pub fn run(path: &OsStr) -> ExitCode {
+        match fs::read(path)
+            .map_err(Into::into)
+            .and_then(|data| compose(serde_json::from_slice(&data)?))
+        {
+            Ok(result) => {
+                println!("{result}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("report publication: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}

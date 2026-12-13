@@ -1614,6 +1614,78 @@ fn project_report_targets() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compose_report_matrix() {
+    let d = Fixture::new("report-matrix");
+    let source = "a".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let mut request = json!({
+        "source":source,"capacity":1024,"workers":2,"mathlib":"m","mathlib_version":"v1",
+        "targets":{"One":{"deps":[],"key":"r1","compiler_input":"c1","report_inputs":["One"]},
+                   "Two":{"deps":[],"key":"r2","compiler_input":"c2","report_inputs":["Two"]}},
+        "compiler_index":{"source":source,"version":version,"mathlib":"m","kind":"compiler","schema":"lean-module-shards-v1",
+        "targets":{"One":{"key":"c1","shard":"A"},"Two":{"key":"c2","shard":"B"}},
+        "shards":{"A":{"key":"ac","members":["One"]},"B":{"key":"bc","members":["Two"]}}}
+    });
+    let run = |req: &Value, ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&d.0)
+            .arg("report-publication-plan")
+            .arg(d.file("request", req.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let cold = run(&request, true);
+    assert_eq!(cold["plan"]["lanes"], json!([["A"], ["B"]]));
+    assert_eq!(cold["plan"]["targets"]["One"]["shard"], "A");
+    assert_eq!(cold["layout"]["groups"], json!({"A":["One"],"B":["Two"]}));
+    let mut partial = cold["plan"]["shards"]["A"].clone();
+    partial["bytes"] = json!(4000);
+    partial["version"] = cold["plan"]["version"].clone();
+    partial["sha256"] = json!("b".repeat(64));
+    request["partials"] = json!({"A":partial});
+    let mixed = run(&request, true);
+    assert_eq!(mixed["plan"]["lanes"], json!([["B"]]));
+    assert_eq!(mixed["layout"]["partials"]["A"], partial);
+    request["partials"] = json!({});
+    request["checkpoint"] = mixed["layout"].clone();
+    request["capacity"] = json!(2048);
+    let unconfirmed = run(&request, true);
+    assert_eq!(unconfirmed["plan"]["lanes"], cold["plan"]["lanes"]);
+    request["confirmed"] = json!({"A":partial});
+    let resumed = run(&request, true);
+    assert_eq!(resumed["plan"], mixed["plan"]);
+    assert!(resumed["layout"].is_null());
+    request["confirmed"]["A"]["sha256"] = json!("c".repeat(64));
+    assert_eq!(run(&request, true)["plan"]["lanes"], cold["plan"]["lanes"]);
+    request["checkpoint"]["fingerprint"] = json!("invalid");
+    run(&request, false);
+    request["checkpoint"] = Value::Null;
+    request["workers"] = json!(257);
+    run(&request, false);
+    request["workers"] = json!(256);
+    let mut base = cold["plan"].clone();
+    for group in ["A", "B"] {
+        base["shards"][group]["bytes"] = json!(8);
+        base["shards"][group]["version"] = base["version"].clone();
+        base["shards"][group]["sha256"] = json!("d".repeat(64));
+    }
+    request["base"] = base.clone();
+    request["confirmed"] = base["shards"].clone();
+    let finished = run(&request, true);
+    assert_eq!(finished["plan"]["lanes"], json!([]));
+    assert!(finished["layout"].is_null());
+    assert!(!d.0.join("compiler-plan-v2.json").exists());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn bind_report_shards_to_compiler() {
     let d = Fixture::new("report-binding");
     let source = "a".repeat(40);

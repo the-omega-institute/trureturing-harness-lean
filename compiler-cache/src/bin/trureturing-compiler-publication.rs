@@ -67,6 +67,9 @@ mod staged_compiler;
 #[path = "../shard_plan.rs"]
 mod shard_plan;
 
+#[path = "../report_matrix.rs"]
+mod report_matrix;
+
 #[path = "../source_graph.rs"]
 mod source_graph;
 
@@ -773,6 +776,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-report-shards") {
         return shard_plan::runtime::run(&args[1], true);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "report-publication-plan") {
+        return report_matrix::runtime::run(&args[1]);
     }
     if args
         .first()

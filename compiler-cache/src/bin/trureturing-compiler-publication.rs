@@ -22,6 +22,9 @@ mod report_glob;
 #[path = "../report_selection.rs"]
 mod report_selection;
 
+#[path = "../utility_inputs.rs"]
+mod utility_inputs;
+
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
 
@@ -740,6 +743,9 @@ fn main() -> ExitCode {
         .is_some_and(|command| command == "compiler-source-graph")
     {
         return source_graph::runtime::run(&args[1..]);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "report-utility-inputs") {
+        return utility_inputs::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd] if cmd == "select-report-modules") {
         return report_selection::runtime::run();

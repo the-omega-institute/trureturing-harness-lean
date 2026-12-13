@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: 62c4f467972186c7d5b60180ba14fcbda95fd32d
+          ref: 4f34fae45d0f901fab3380bf8bdce8f395d93a94
           path: project-tools-source
           persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
@@ -58,13 +58,12 @@ jobs:
           export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/trureturing-harness-lean"$'\x1f'"--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$RUNNER_TEMP=/build"
           cargo +1.95.0 fmt --manifest-path "$manifest" --check
           cargo +1.95.0 build --manifest-path "$manifest" --release --locked
-          binary="$CARGO_TARGET_DIR/release/trureturing-compiled-judge-runtime"
           asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
           producer="$RUNNER_TEMP/published-producer.tar.gz"
-          curl -fsSL "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiled-judge-runtime-v0.1.0-alpha.10.pr.168/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz" -o "$producer"
-          inputs=(--project-tools-git project-tools-source --published-producer "$producer" --platform "$PLATFORM")
-          python3 -I -B "$project/package.py" "${inputs[@]}" pinned-tools-source "$binary" "$asset"
-          python3 -I -B "$project/package.py" "${inputs[@]}" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz"
+          curl -fsSL "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiled-judge-runtime-v0.1.0-alpha.12.pr.257/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz" -o "$producer"
+          inputs=(refresh-catalog "$PLATFORM" "$producer" project-tools-source)
+          python3 -I -B "$project/package.py" "${inputs[@]}" "$asset"
+          python3 -I -B "$project/package.py" "${inputs[@]}" "$RUNNER_TEMP/repeat.tar.gz"
           cmp "$asset" "$RUNNER_TEMP/repeat.tar.gz"
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
@@ -75,25 +74,37 @@ jobs:
           while IFS= read -r source; do
             git diff --no-index --exit-code -- "pinned-tools-source/$source" "$COMPILED_JUDGE_TEST_PAYLOAD/$source"
           done < "$RUNNER_TEMP/planning-files.txt"
-          python3 - "$COMPILED_JUDGE_TEST_PAYLOAD" <<'PYTHON'
-          import hashlib, pathlib, subprocess, sys
+          python3 - "$COMPILED_JUDGE_TEST_PAYLOAD" "$producer" "$asset" <<'PYTHON'
+          import hashlib, pathlib, subprocess, sys, tarfile
           payload = pathlib.Path(sys.argv[1])
-          for checkout, filename in (("pinned-tools-source", "historical-engineering-project-files.txt"),
-                                     ("project-tools-source", "engineering-project-files.txt")):
-              source = pathlib.Path(checkout)
-              tree = subprocess.check_output(["git", "-C", source, "ls-tree", "-rz", "HEAD", "--", "tools"])
-              records = {}
-              for row in tree.split(b"\0"):
-                  if not row:
-                      continue
-                  metadata, path = row.split(b"\t", 1)
-                  if path.endswith(b".csproj"):
-                      mode, kind, _ = metadata.split()
-                      assert kind == b"blob" and mode in (b"100644", b"100755")
-                      digest = hashlib.sha256((source / path.decode()).read_bytes()).hexdigest().encode()
-                      records[path] = b"\t".join((mode, digest, path)) + b"\n"
-              expected = b"".join(records[name] for name in sorted(records))
-              assert expected and expected == (payload / filename).read_bytes()
+          current = "engineering-project-files.txt"
+          historical = "historical-engineering-project-files.txt"
+          with tarfile.open(sys.argv[2]) as previous, tarfile.open(sys.argv[3]) as updated:
+              assert previous.getnames() == updated.getnames()
+              for entry in previous:
+                  if entry.name not in (current, historical):
+                      assert updated.getmember(entry.name).mode == entry.mode
+                      assert updated.extractfile(entry.name).read() == previous.extractfile(entry).read()
+              prior = previous.extractfile(current).read()
+              assert (payload / historical).read_bytes() == prior
+              removed = b"tools/tests/StrataLint.HeaderScript.Tests/StrataLint.HeaderScript.Tests.csproj"
+              rows = prior.splitlines(keepends=True)
+              kept = [row for row in rows if not row.endswith(b"\t" + removed + b"\n")]
+              assert len(kept) + 1 == len(rows) and b"".join(kept) == (payload / current).read_bytes()
+          source = pathlib.Path("project-tools-source")
+          tree = subprocess.check_output(["git", "-C", source, "ls-tree", "-rz", "HEAD", "--", "tools"])
+          records = {}
+          for row in tree.split(b"\0"):
+              if not row:
+                  continue
+              metadata, path = row.split(b"\t", 1)
+              if path.endswith(b".csproj"):
+                  mode, kind, _ = metadata.split()
+                  assert kind == b"blob" and mode in (b"100644", b"100755")
+                  digest = hashlib.sha256((source / path.decode()).read_bytes()).hexdigest().encode()
+                  records[path] = b"\t".join((mode, digest, path)) + b"\n"
+          expected = b"".join(records[name] for name in sorted(records))
+          assert expected and expected == (payload / current).read_bytes()
           PYTHON
           for name in BannedSymbols.txt BannedSymbols.Determinism.txt BannedSymbols.Guid.txt; do
             input="tools/Architecture/$name"

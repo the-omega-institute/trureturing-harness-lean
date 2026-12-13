@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -17,6 +18,12 @@ import tempfile
 SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 PROJECT_REVISION = "62c4f467972186c7d5b60180ba14fcbda95fd32d"
+CURRENT_PROJECT_REVISION = "4f34fae45d0f901fab3380bf8bdce8f395d93a94"
+CATALOG_BASE = {
+    "linux-aarch64": "1ebe59cc2b267214d27ba2e86862e35dd7a6addeb701a0ae2ddb44fb3e65cbec",
+    "linux-x86_64": "2cb6fc199d0a8607a3eb6c5b1fb45709bb282aaaf9009d04163962d4331d1d2e",
+    "macos-aarch64": "25e7d382088511dd0a75227979ecad52f871e9d17b1fc824b7d674b692a113e7",
+}
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 42
@@ -207,7 +214,33 @@ def retain_published_producer(archive, platform, payload):
                     source.extract(entry, payload, filter="data")
 
 
+def refresh_catalog(arguments):
+    parser = argparse.ArgumentParser(description="Refresh only the two engineering inventories in a published runtime.")
+    parser.add_argument("platform", choices=CATALOG_BASE)
+    parser.add_argument("previous", type=Path)
+    parser.add_argument("projects", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args(arguments)
+    with tempfile.TemporaryDirectory(prefix=".catalog-", dir=args.output.parent) as temporary:
+        stage = Path(temporary)
+        payload = stage / "payload"
+        with args.previous.open("rb") as contents:
+            if hashlib.file_digest(contents, "sha256").hexdigest() != CATALOG_BASE[args.platform]:
+                parser.error(f"unexpected {args.platform} catalog base")
+            contents.seek(0)
+            with tarfile.open(fileobj=contents, mode="r:gz") as archive:
+                archive.extractall(payload, filter="data")
+        catalog = payload / "engineering-project-files.txt"
+        catalog.replace(payload / "historical-engineering-project-files.txt")
+        record_engineering_projects(args.projects.resolve(), CURRENT_PROJECT_REVISION, stage / "projects", catalog)
+        archive_path = stage / "runtime.tar.gz"
+        package(payload, archive_path)
+        os.link(archive_path, args.output)
+
+
 def main():
+    if sys.argv[1:2] == ["refresh-catalog"]:
+        return refresh_catalog(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools_git", type=Path, help="local Git repository containing the pinned tools commit")
     parser.add_argument("runtime_binary", type=Path, help="built native runtime executable for this platform")

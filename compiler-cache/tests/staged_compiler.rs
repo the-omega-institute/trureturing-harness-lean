@@ -4094,6 +4094,13 @@ esac
     req["modules"][plugin]["source"] = json!("src/OmegaChecks/InitCompiler.lean");
     req["modules"][plugin]["plugin_input"] = json!(true);
     req["schedule"]["seeds"]["owners"][plugin] = json!(owner);
+    req["plan"]["targets"]["C"] = json!({"key":"c"});
+    plan["targets"]["C"] = json!({"key":"c"});
+    req["modules"]["C"] = module.clone();
+    req["modules"]["C"]["source"] = json!("src/C.lean");
+    req["modules"]["C"]["plugin_input"] = json!(true);
+    req["modules"]["C"]["extra_builds"] = json!(["native"]);
+    req["schedule"]["seeds"]["owners"]["C"] = json!(owner);
     let snap = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
         .current_dir(&dir.0)
         .arg("snapshot-compiler-workers")
@@ -4103,7 +4110,12 @@ esac
         .unwrap();
     assert!(snap.status.success(), "{snap:?}");
     let snapshot: Value = serde_json::from_slice(&snap.stdout).unwrap();
-    let manifest = json!({"A":{"build":".","report":true,"paths":["lib/lean/A.olean","lean-inspector/modules/A.zip","lean-inspector/modules/A.zip.hash","lean-inspector/modules/A.zip.trace"]},"B":{"build":".","paths":["ir/B.c"]},(plugin):{"build":".","paths":["lib/trureturing_OmegaChecks_InitCompiler.dll"],"plugin_input":true}});
+    let manifest = json!({
+        "A":{"build":".","report":true,"paths":["lib/lean/A.olean","lean-inspector/modules/A.zip","lean-inspector/modules/A.zip.hash","lean-inspector/modules/A.zip.trace"]},
+        "B":{"build":".","paths":["ir/B.c"]},
+        "C":{"build":".","extra_builds":["native"],"plugin_input":true,"paths":["ir/C.c","native/ir/C.c"]},
+        (plugin):{"build":".","paths":["lib/trureturing_OmegaChecks_InitCompiler.dll"],"plugin_input":true}
+    });
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),
         flate2::Compression::fast(),
@@ -4123,7 +4135,7 @@ esac
     let bytes = tar.into_inner().unwrap().finish().unwrap();
     let sha = format!("{:x}", Sha256::digest(&bytes));
     let archive = dir.file("archive", &bytes);
-    let row = json!({"key":"X.tar.gz","asset":"X.tar.gz","sha256":sha,"bytes":bytes.len(),"version":version,"members":["A","B",plugin]});
+    let row = json!({"key":"X.tar.gz","asset":"X.tar.gz","sha256":sha,"bytes":bytes.len(),"version":version,"members":["A","B","C",plugin]});
     for case in [
         "required",
         "candidate",
@@ -4140,6 +4152,7 @@ esac
         "invalid-mode",
         "foreign-owner",
         "foreign-platform",
+        "incomplete-plugin",
         "fallback",
     ] {
         let mut dag = snapshot.clone();
@@ -4163,6 +4176,7 @@ esac
             "bad-input" => dag["files"] = json!({"lean-toolchain":"a".repeat(64)}),
             "invalid-mode" => query["candidates"] = json!(1),
             "foreign-platform" => query["members"] = json!([plugin]),
+            "incomplete-plugin" => query = json!({"members":["A","B","C"],"candidates":true}),
             "foreign-owner" | "fallback" => {
                 dag["seeds"]["owners"]["A"] = json!("unrelated");
                 dag["seeds"]["fallbacks"] = json!({"A":owner});
@@ -4185,7 +4199,7 @@ esac
             .unwrap();
         let ok = matches!(
             case,
-            "required" | "candidate" | "partial" | "conditional" | "fallback"
+            "required" | "candidate" | "partial" | "conditional" | "fallback" | "incomplete-plugin"
         );
         assert_eq!(out.status.success(), ok, "{case}: {out:?}");
         if ok {
@@ -4193,6 +4207,9 @@ esac
             if case == "partial" {
                 expected["selected"].as_object_mut().unwrap().remove("B");
                 expected["skipped"] = json!(["B"]);
+            }
+            if case == "incomplete-plugin" {
+                expected["skipped"] = json!(["C"]);
             }
             assert_eq!(
                 serde_json::from_slice::<Value>(&out.stdout).unwrap(),

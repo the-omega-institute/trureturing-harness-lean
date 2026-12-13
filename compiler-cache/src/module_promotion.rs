@@ -2194,6 +2194,29 @@ pub mod runtime {
         Ok(Some((transport, payload)))
     }
 
+    fn plugin_paths(name: &str, root: &str, portable: bool) -> BTreeSet<String> {
+        let prefix = if root == "." {
+            String::new()
+        } else {
+            format!("{root}/")
+        };
+        let stem = name.replace('.', "/");
+        let mut outputs = vec![format!("{prefix}ir/{stem}.c.o.export")];
+        if name == "OmegaChecks.InitCompiler" {
+            for (lib, ext) in [("lib", "so"), ("lib", "dylib"), ("", "dll")] {
+                if portable || ext == env::consts::DLL_EXTENSION {
+                    outputs.push(format!(
+                        "{prefix}lib/{lib}trureturing_OmegaChecks_InitCompiler.{ext}"
+                    ));
+                }
+            }
+        }
+        outputs
+            .into_iter()
+            .flat_map(|output| ["", ".hash", ".trace"].map(|suffix| format!("{output}{suffix}")))
+            .collect()
+    }
+
     fn declared_paths(
         name: &str,
         member: &Value,
@@ -2256,25 +2279,15 @@ pub mod runtime {
                     allowed.insert(file);
                 }
             }
-            // The archive can also contain unselected siblings from a different platform.
-            if plugin && root == primary {
-                let mut outputs = vec![format!("{prefix}ir/{stem}.c.o.export")];
-                if name == "OmegaChecks.InitCompiler" {
-                    for (lib, ext) in [("lib", "so"), ("lib", "dylib"), ("", "dll")] {
-                        if !portable && ext != env::consts::DLL_EXTENSION {
-                            continue;
-                        }
-                        outputs.push(format!(
-                            "{prefix}lib/{lib}trureturing_OmegaChecks_InitCompiler.{ext}"
-                        ));
-                    }
-                }
-                for output in outputs {
-                    for suffix in ["", ".hash", ".trace"] {
-                        allowed.insert(format!("{output}{suffix}"));
-                    }
-                }
-            }
+        }
+        // A portable archive may contain unselected siblings built on other hosts.
+        if plugin
+            && (portable
+                || member
+                    .get("extra_builds")
+                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)))
+        {
+            allowed.extend(plugin_paths(name, primary, portable));
         }
         if report {
             let files = member["paths"].as_array().ok_or("missing report paths")?;
@@ -2364,6 +2377,16 @@ pub mod runtime {
                 if !path.starts_with("lean-inspector/modules/") {
                     paths.insert(path);
                 }
+            }
+            if coherent
+                && request.candidates
+                && plugin
+                && !plugin_paths(name, field(entry, "build")?, false)
+                    .iter()
+                    .all(|p| paths.contains(p.as_str()))
+            {
+                skipped.insert(name);
+                continue;
             }
             selected.insert(name, paths);
         }

@@ -4096,12 +4096,81 @@ esac
         "bad-sha",
         "duplicate-owner",
         "bad-unit",
+        "foreign",
+        "wrong-build",
+        "root-escape",
+        "extra",
+        "repeat-build",
+        "plugin",
+        "foreign-plugin",
+        "extra-plugin",
+        "bad-flag",
+        "report",
+        "incomplete-report",
+        "compiler-report",
+        "report-facts",
+        "plugin-linux",
+        "plugin-darwin",
+        "plugin-windows",
+        "bad-library",
     ] {
         let unit = matches!(case, "unit" | "bad-unit");
         let physical = matches!(case, "physical" | "bad-origin");
-        let path = "lib/lean/A.olean";
-        let mut manifest = json!({"A":{"build":"A","paths":[path]}});
+        let path = if case == "foreign" {
+            "lib/lean/B.olean"
+        } else {
+            "lib/lean/A.olean"
+        };
+        let mut manifest = json!({"A":{"build":".","paths":[path]}});
         let mut names = json!(["A"]);
+        match case {
+            "wrong-build" => manifest["A"]["build"] = json!("wrong"),
+            "root-escape" => manifest["A"]["build"] = json!("../escape"),
+            "extra" => {
+                manifest["A"]["extra_builds"] = json!(["native"]);
+                manifest["A"]["paths"] = json!([
+                    path,
+                    "native/ir/A.bc.hash",
+                    "native/lib/lean/A.olean.private"
+                ]);
+            }
+            "repeat-build" => manifest["A"]["extra_builds"] = json!(["extra", "extra"]),
+            "extra-plugin" => {
+                manifest["A"]["plugin_input"] = json!(true);
+                manifest["A"]["extra_builds"] = json!(["extra"]);
+                manifest["A"]["paths"] = json!([path, "extra/ir/A.c.o.export"]);
+            }
+            "plugin" | "foreign-plugin" => {
+                manifest["A"]["plugin_input"] = json!(case == "plugin");
+                manifest["A"]["paths"] = json!([path, "ir/A.c.o.export.trace"]);
+            }
+            "bad-flag" => manifest["A"]["report"] = json!(1),
+            "report-facts" => manifest["A"]["report_facts"] = json!(true),
+            "report" | "incomplete-report" | "compiler-report" => {
+                manifest["A"]["report"] = json!(true);
+                manifest["A"]["paths"] = json!([
+                    path,
+                    "lean-inspector/modules/A.zip",
+                    "lean-inspector/modules/A.zip.hash",
+                    "lean-inspector/modules/A.zip.trace"
+                ]);
+                if case == "incomplete-report" {
+                    manifest["A"]["paths"].as_array_mut().unwrap().pop();
+                }
+            }
+            "plugin-linux" | "plugin-darwin" | "plugin-windows" | "bad-library" => {
+                let file = match case {
+                    "plugin-linux" => "lib/libtrureturing_OmegaChecks_InitCompiler.so",
+                    "plugin-darwin" => "lib/libtrureturing_OmegaChecks_InitCompiler.dylib.hash",
+                    "plugin-windows" => "lib/trureturing_OmegaChecks_InitCompiler.dll.trace",
+                    _ => "lib/libtrureturing_OmegaChecks_InitCompiler.dll",
+                };
+                names = json!(["A", "OmegaChecks.InitCompiler"]);
+                manifest["OmegaChecks.InitCompiler"] =
+                    json!({"build":".","plugin_input":true,"paths":[file]});
+            }
+            _ => (),
+        }
         let origins = json!({(key.clone()):["b".repeat(64), "c".repeat(64), 77]});
         if physical {
             manifest["A"]["compiler_assembly"] =
@@ -4146,6 +4215,14 @@ esac
         );
         if case != "missing" {
             add(path, b"abc", case == "link");
+            for member in manifest.as_object().unwrap().values() {
+                for extra in member["paths"].as_array().unwrap() {
+                    let name = extra.as_str().unwrap();
+                    if name != path && case != "unsafe" {
+                        add(name, b"extra", false);
+                    }
+                }
+            }
         }
         if case == "duplicate" || case == "unlisted" {
             add(
@@ -4161,6 +4238,7 @@ esac
             "bad-sha" => row["sha256"] = json!("e".repeat(64)),
             "bad-size" => row["bytes"] = json!(bytes.len() + 1),
             "wrong-kind" => row["artifact_kind"] = json!("report"),
+            "compiler-report" => row["artifact_kind"] = json!("compiler"),
             _ if physical => {
                 row["group"] = json!("one");
                 row["origins"] = origins;
@@ -4188,7 +4266,18 @@ esac
             .env("PATH", &dir.0)
             .output()
             .unwrap();
-        let ok = matches!(case, "unit" | "combined" | "physical");
+        let ok = matches!(
+            case,
+            "unit"
+                | "combined"
+                | "physical"
+                | "extra"
+                | "plugin"
+                | "report"
+                | "plugin-linux"
+                | "plugin-darwin"
+                | "plugin-windows"
+        );
         assert_eq!(out.status.success(), ok, "{case}: {out:?}");
         if ok {
             assert_eq!(

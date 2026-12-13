@@ -2414,6 +2414,115 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn discover_legacy_inputs() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new("legacy-discovery");
+    let gh = dir.file(
+        "gh",
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    *graphql*cursor=more*) cat second ;;
+    *graphql*lean-checkpoint-v1-*) cat first ;;
+    *releases/tags/lean-cache-objects-v1)
+        test ! -f listed
+        touch listed
+        cat bucket ;;
+    *releases/tags/lean-cache-objects-v1-5)
+        test ! -f opened
+        touch opened
+        cat child ;;
+    *releases/assets/42*) cat payload ;;
+    *actions/runs/7/attempts/2)
+        test ! -f checked
+        touch checked
+        cat producer ;;
+    *) exit 33 ;;
+esac
+"#,
+    );
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let source = "a".repeat(40);
+    let key = "b".repeat(64);
+    let domain = "c".repeat(64);
+    let volume = "5".repeat(64);
+    let row = json!({"key":key,"deps":[],"paths":["A.olean"],"volume":volume,
+        "offset":0,"bytes":8,"sha256":"e".repeat(64)});
+    let payload = json!({"producer":{"run":"7","attempt":"2"},"source":source,
+        "targets":{"A":row},"volumes":{(volume.clone()):8}})
+    .to_string();
+    dir.file("payload", &payload);
+    let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let req=dir.file("input",json!({"source":source,"domain":domain,
+        "modules":{"A":{"extra_builds":[],"plugin_input":false}},"targets":{"A":{"key":key,"deps":[]}}}).to_string());
+    let producer = json!({"head_branch":"dev","event":"schedule","repository":{"full_name":"the-omega-institute/trureturing"},
+        "path":".github/workflows/cache-release-publish.yml"});
+    dir.file("producer", producer.to_string());
+    let desc = |k: &str| {
+        json!({"name":format!("lean-checkpoint-v1-{domain}-{digest}"),
+        "target":{"message":json!([k]).to_string(),"target":{"oid":source}}})
+    };
+    let page = |nodes: Value, next: bool| {
+        json!({"data":{"repository":{"refs":{"nodes":nodes,"pageInfo":{"endCursor":"more","hasNextPage":next}}}}}).to_string()
+    };
+    let run = |ok: bool| {
+        for p in ["listed", "opened", "checked"] {
+            if dir.0.join(p).exists() {
+                fs::remove_file(dir.0.join(p)).unwrap()
+            }
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&dir.0)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .arg("discover-legacy-inputs")
+            .arg(&req)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if ok {
+            serde_json::from_slice(&out.stdout).unwrap()
+        } else {
+            assert!(out.stdout.is_empty());
+            Value::Null
+        }
+    };
+    dir.file("first", page(json!([{}, desc(&"0".repeat(64))]), true));
+    dir.file("second", page(json!([]), false));
+    let empty = json!({"source":source,"targets":{},"volumes":{}});
+    assert_eq!(run(true), empty);
+    assert!(!dir.0.join("listed").exists());
+    dir.file("second", page(json!([]), true));
+    run(false);
+    dir.file("second", page(json!([desc(&key), desc(&key)]), false));
+    let bucket = "lean-cache-objects-v1";
+    dir.file("bucket",json!({"tag_name":bucket,"draft":false,"id":4,"assets":[
+        {"id":42,"name":format!("checkpoint-{digest}"),"digest":format!("sha256:{digest}"),"state":"uploaded","size":payload.len()},
+        {"name":volume,"state":"starter","size":0}]}).to_string());
+    let child = |assets: Value| {
+        dir.file(
+            "child",
+            json!({"tag_name":format!("{bucket}-5"),"draft":false,"id":5,"assets":assets})
+                .to_string(),
+        );
+    };
+    child(json!([]));
+    assert_eq!(run(true), empty);
+    assert!(dir.0.join("checked").exists());
+    let mut asset = json!({"name":volume,"state":"uploaded","size":8,"id":6,"digest":format!("sha256:{volume}")});
+    child(json!([asset]));
+    assert_eq!(
+        run(true),
+        json!({"source":source,"targets":{"A":row},"volumes":{(volume.clone()):8}})
+    );
+    asset["size"] = json!(7);
+    child(json!([asset]));
+    run(false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn legacy_checkpoint_receipts() {
     use sha2::{Digest, Sha256};
     let d = Fixture::new("legacy-receipts");

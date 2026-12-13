@@ -1770,6 +1770,231 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn publish_report_plan() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("publish-report-plan");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&d.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let repo = "the-omega-institute/trureturing";
+    let source = "a".repeat(40);
+    let old = "b".repeat(40);
+    let tag = format!("lean-modules-{source}-report");
+    let base = format!("lean-modules-{old}-report");
+    let git = d.file(
+        "git",
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = rev-parse ] && [ "$2" = --verify ]; then
+    if [ "$CASE" = moved ] && [ -e observed ]; then echo "$OLD"; else echo "$SOURCE"; fi
+else
+    PATH=/usr/bin:/bin exec git "$@"
+fi
+"#,
+    );
+    let gh=d.file("gh",r#"#!/bin/sh
+set -eu
+if [ "$1" = release ]; then
+    [ "$2" = upload ] && [ "$3" = "$TAG" ] && [ "$5" = "$REPO" ] || exit 8
+    [ "$#" = 6 ] && [ "${6##*/}" = publication-layout.json ] || exit 8
+    echo upload >> writes
+    cmp "$6" expected || exit 9
+    if [ "$CASE" = interrupted ]; then exit 10; fi
+    cp stored current
+    if [ "$CASE" = conflict ]; then cp different current; exit 11; fi
+    if [ "$CASE" = race ]; then exit 12; fi
+    exit 0
+fi
+[ "$1" = api ]
+if [ "$2" = graphql ]; then
+    echo '{"data":{"repository":{"refs":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}'
+    exit 0
+fi
+case "$3" in
+    */git/matching-refs/tags/*-report-part-) echo '[]' ;;
+    */git/ref/tags/*)
+        sha="$SOURCE"
+        if [ "${3##*/}" = "$BASE" ] || { [ "$CASE" = wrong-tag ] && [ "${3##*/}" = "$TAG" ]; }; then sha="$OLD"; fi
+        printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "${3##*/}" "$sha" ;;
+    */releases/tags/"$BASE") cat baseline ;;
+    */releases/tags/"$TAG")
+        touch observed
+        if [ ! -e current ]; then echo '(HTTP 404)' >&2; exit 1; fi
+        cat current ;;
+    */releases/tags/*) cat compiler ;;
+    */releases/assets/3)
+        if [ "$CASE" = corrupt ]; then echo corrupt; else cat expected; fi ;;
+    */releases/assets/4)
+        [ "$5" = DELETE ]
+        echo delete >> writes
+        cp blank current ;;
+    */releases/assets/*) cat "${3##*/}" ;;
+    */releases)
+        [ "$5" = POST ]
+        echo create >> writes
+        cp blank current
+        cat current ;;
+    *) exit 13 ;;
+esac
+"#);
+    for path in [gh, git] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let empty = json!({"include":[],"exclude":[]});
+    d.file("lean-report-inputs.json",json!({
+        "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+        "report_modules":{"include":[{"pattern":"Trureturing.lean","optional":false}],"exclude":[]},
+        "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+        {"pattern":"lean-report-inputs.json","optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
+    d.file("Trureturing.lean", "");
+    for (name, kind, id, version, sha) in [
+        (
+            "compiler",
+            "compiler",
+            1,
+            format!("lean-modules-{source}"),
+            &source,
+        ),
+        ("baseline", "report", 2, base.clone(), &old),
+    ] {
+        let mut index = json!({"kind":kind,"schema":"lean-module-shards-v1","version":version,"source":sha,
+            "mathlib":"m","targets":{},"shards":{}});
+        if kind == "compiler" {
+            index["targets"] = json!({"Trureturing":{"key":"c","shard":"A"}});
+            index["shards"] = json!({"A":{"members":["Trureturing"],"key":"k"}});
+        }
+        let bytes = index.to_string();
+        d.file(&id.to_string(), &bytes);
+        d.file(name,json!({"tag_name":version,"draft":false,"prerelease":false,"assets":[
+            {"id":id,"name":"index.json","state":"uploaded","size":bytes.len(),
+             "digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes())),"label":format!("verified-{kind}-index")}]}).to_string());
+    }
+    let input = json!({"mathlib":"m","mathlib_version":"v\u{3b1}","capacity":32,"workers":1,
+        "targets":{"Trureturing":{"key":"c","deps":[]}},"base_version":base});
+    let run = |case: &str, cmd: &str, req: &Value| {
+        let owner = if case == "foreign" {
+            "other/repo"
+        } else {
+            repo
+        };
+        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&d.0)
+            .arg(cmd)
+            .arg(d.file("request", req.to_string()))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .env("SOURCE", &source)
+            .env("OLD", &old)
+            .env("BASE", &base)
+            .env("TAG", &tag)
+            .env("CASE", case)
+            .env("REPO", repo)
+            .env("GITHUB_REPOSITORY", owner)
+            .env("GITHUB_REF", "refs/heads/dev")
+            .env(
+                "GITHUB_REF_PROTECTED",
+                if case == "unprotected" {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
+            .env(
+                "GITHUB_EVENT_NAME",
+                if case == "push" {
+                    "push"
+                } else {
+                    "workflow_run"
+                },
+            )
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{owner}/.github/workflows/report-release-publish.yml@refs/heads/dev"),
+            )
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .output()
+            .unwrap()
+    };
+    let observed = run("read", "observe-report-plan", &input);
+    assert!(observed.status.success(), "{observed:?}");
+    let result: Value = serde_json::from_slice(&observed.stdout).unwrap();
+    assert_eq!(result["layout"]["version"], tag);
+    assert_eq!(result["layout"]["groups"], json!({"A":["Trureturing"]}));
+    assert_eq!(result["plan"]["lanes"], json!([["A"]]));
+    let bytes = result["layout"].to_string().replace('\u{3b1}', "\\u03b1");
+    d.file("expected", &bytes);
+    let catalog = |assets: Value| {
+        json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":assets}).to_string()
+    };
+    d.file("blank", catalog(json!([])));
+    let mut asset = json!({"name":"publication-layout.json","id":3,"size":bytes.len(),"state":"uploaded",
+        "digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes()))});
+    d.file("stored", catalog(json!([asset])));
+    asset["digest"] = json!(format!("sha256:{}", "f".repeat(64)));
+    d.file("different", catalog(json!([asset])));
+    let current = d.0.join("current");
+    let cmd = "publish-report-plan";
+    for (case, writes, success) in [
+        ("create", "create\nupload\n", true),
+        ("replay", "", true),
+        ("unprotected", "", false),
+        ("foreign", "", false),
+        ("push", "", false),
+        ("wrong-tag", "", false),
+        ("moved", "", false),
+        ("injected", "", false),
+        ("interrupted", "upload\n", false),
+        ("resume", "upload\n", true),
+        ("race", "upload\n", true),
+        ("conflict", "upload\n", false),
+        ("starter", "delete\nupload\n", true),
+        ("corrupt", "upload\n", false),
+        ("recover", "", true),
+    ] {
+        let mut request = input.clone();
+        if !matches!(case, "create" | "replay" | "resume" | "recover") {
+            fs::copy(d.0.join("blank"), &current).unwrap();
+        }
+        if case == "starter" {
+            d.file(
+                "current",
+                catalog(
+                    json!([{"name":"publication-layout.json","state":"starter","size":0,"id":4}]),
+                ),
+            );
+        }
+        if case == "injected" {
+            request["layout"] = result["layout"].clone();
+        }
+        if case == "replay" {
+            request["capacity"] = json!(64);
+        }
+        if d.0.join("observed").exists() {
+            fs::remove_file(d.0.join("observed")).unwrap();
+        }
+        let log = d.file("writes", "");
+        let out = run(case, cmd, &request);
+        assert_eq!(out.status.success(), success, "{case} {out:?}");
+        assert_eq!(fs::read_to_string(log).unwrap(), writes, "{case}");
+        if success {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                result["plan"],
+                "{case}"
+            );
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compose_report_matrix() {
     let d = Fixture::new("report-matrix");
     let source = "a".repeat(40);

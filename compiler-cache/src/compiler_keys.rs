@@ -124,7 +124,7 @@ pub mod runtime {
                 }))
     }
 
-    fn file_sha(path: &Path) -> Result<String> {
+    pub(crate) fn file_sha(path: &Path) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
     }
 

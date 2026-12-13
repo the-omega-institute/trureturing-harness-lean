@@ -99,6 +99,8 @@ mod module_settings;
 
 #[path = "../compiler_keys.rs"]
 mod compiler_keys;
+#[path = "../legacy_keys.rs"]
+mod legacy_keys;
 
 #[path = "../sparse_base.rs"]
 mod sparse_base;
@@ -759,6 +761,12 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|cmd| cmd == "legacy-checkpoint-keys")
+    {
+        return legacy_keys::runtime::run(&args[1..]);
+    }
     if args
         .first()
         .is_some_and(|command| command == "compiler-source-keys")

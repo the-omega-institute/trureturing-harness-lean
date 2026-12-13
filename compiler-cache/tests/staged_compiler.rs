@@ -2218,6 +2218,186 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn publish_compiler_catalog() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("compiler-catalog");
+    let source = "a".repeat(40);
+    let tag = format!("lean-modules-{source}");
+    let repo = "the-omega-institute/trureturing";
+    for (name, script) in [
+        (
+            "gh",
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = release ]; then
+    name="${6##*/}"
+    echo "$name" >> uploads
+    if [ "$CASE" = "$name" ]; then exit 10; fi
+    case "$name" in
+        publication-layout.json) cmp "$6" layout; cp first current ;;
+        compiler-plan-v2.json) cmp "$6" final; cp second current ;;
+        *) exit 15 ;;
+    esac
+    exit 0
+fi
+case "$3" in
+    */git/ref/tags/*) printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "${3##*/}" "$SOURCE" ;;
+    */releases/tags/*) cat current ;;
+    */releases/assets/1) cat layout ;;
+    */releases/assets/2) cat final ;;
+    *) exit 9 ;;
+esac
+"#,
+        ),
+        (
+            "git",
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = rev-parse ]; then echo "$SOURCE"; exit 0; fi
+case "$4" in
+ status) if [ "$CASE" = dirty ]; then echo dirty; fi ;;
+ rev-parse) echo "$SOURCE" ;;
+ *) exit 9 ;;
+esac
+"#,
+        ),
+        (
+            "node",
+            r#"#!/bin/sh
+set -eu
+[ "$2" = compiler-cache-put ]
+[ "$3" = catalog ]
+[ "$4" = "$5" ]
+echo "$4 $6" >> writes
+cmp "$7" expected
+if [ "$CASE" = interrupted ]; then exit 11; fi
+"#,
+        ),
+    ] {
+        let path = d.file(name, script);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let context = "b".repeat(64);
+    let digest = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+    let key = digest(&json!(["lean-compiler-unit-v3", "m", [["A", "a"]], context]).to_string());
+    let unit = json!({"inputs":{"A":"a"},"context":context,"deps":[]});
+    let catalog =
+        json!({"format":"compiler-checkpoints-v3","mathlib":"m","units":{key.clone():unit}});
+    let payload = catalog.to_string();
+    d.file("expected", &payload);
+    let plan = json!({"schema":"lean-module-shards-v1","source":source,"version":tag,"kind":"compiler","mathlib":"m",
+        "targets":{"A":{"key":"a"}},"compiler_dag":{"coherent":true,"units":{key.clone():{"members":["A"],"context":context,"deps":[]}}}});
+    let run = |input: &Value, case: &str, ok: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        if case == "replay" {
+            cmd.arg("replay-compiler-plan");
+        } else {
+            cmd.arg(if input.get("plan").is_some() {
+                "publish-compiler-plan"
+            } else {
+                "publish-compiler-catalog"
+            })
+            .arg(d.file("req", input.to_string()));
+        }
+        let result = cmd
+            .current_dir(&d.0)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .env("SOURCE", &source)
+            .env("CASE", case)
+            .env("GITHUB_REPOSITORY", repo)
+            .env("GITHUB_REF", "refs/heads/dev")
+            .env("GITHUB_REF_PROTECTED", "true")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{repo}/.github/workflows/cache-release-publish.yml@refs/heads/dev"),
+            )
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env(
+                "STRATALINT_CACHE_WRITES",
+                if case == "denied" { "false" } else { "true" },
+            )
+            .env("RUNNER_TEMP", &d.0)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{case}: {result:?}");
+        if ok && input.get("plan").is_some() {
+            assert_eq!(result.stdout, fs::read(d.0.join("final")).unwrap());
+        } else {
+            assert!(result.stdout.is_empty());
+        }
+    };
+    run(&plan, "denied", false);
+    run(&plan, "dirty", false);
+    let mut changed = plan.clone();
+    changed["compiler_dag"]["units"][&key]["deps"] = json!(["absent"]);
+    run(&changed, "deps", false);
+    changed["compiler_dag"]["units"][&key]["deps"] = json!([]);
+    changed["targets"]["A"]["key"] = json!("new");
+    run(&changed, "input", false);
+    changed["compiler_dag"]["units"] = json!({});
+    run(&changed, "empty", true);
+    assert!(!d.0.join("writes").exists());
+    run(&plan, "interrupted", false);
+    run(&plan, "retry", true);
+    assert_eq!(
+        fs::read_to_string(d.0.join("writes")).unwrap(),
+        format!("{} {}\n", digest(&payload), payload.len()).repeat(2)
+    );
+    let mut full = plan.clone();
+    let mut schedule = full
+        .as_object_mut()
+        .unwrap()
+        .remove("compiler_dag")
+        .unwrap();
+    schedule["modules"] = json!({"A":["p","A.lean",".",[],false,[],false]});
+    schedule["files"] = json!({});
+    schedule["environment"] = json!(["lean", [], ""]);
+    schedule["seeds"] = json!({"rows":{},"owners":{}});
+    full["targets"]["A"]["shard"] = json!("A");
+    full["shards"] = json!({"A":{"members":["A"]}});
+    full["inherited"] = json!({});
+    full["source_only"] = json!(false);
+    full["capacity"] = json!(1048576);
+    full["base_version"] = Value::Null;
+    full["mathlib_version"] = json!("v1");
+    let mut req = json!({"plan":full,"schedule":schedule,"finished":false,"resumed":false,"sizes":{"A":5},"workers":2,"base":null});
+    full["compiler_dag"] = schedule;
+    full["source_only"] = json!(true);
+    full["lanes"] = json!([["A"]]);
+    let fp = digest(&json!([["lean-module-shards-v1", "compiler"], "m", [["A", "a"]]]).to_string());
+    let layout = json!({"kind":"compiler","version":tag,"mathlib_version":"v1","base_version":null,
+        "partials":{},"capacity":1048576,"groups":{"A":["A"]},"fingerprint":fp});
+    let mut release = json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[]});
+    d.file("current", release.to_string());
+    for (path, asset, value, id, state) in [
+        ("layout", "publication-layout.json", layout, 1, "first"),
+        ("final", "compiler-plan-v2.json", full, 2, "second"),
+    ] {
+        let data = value.to_string();
+        d.file(path, &data);
+        release["assets"].as_array_mut().unwrap().push(json!({"id":id,"name":asset,"size":data.len(),"digest":format!("sha256:{}",digest(&data)),"state":"uploaded"}));
+        d.file(state, release.to_string());
+    }
+    run(&req, "interrupted", false);
+    assert!(!d.0.join("uploads").exists());
+    run(&req, "publication-layout.json", false);
+    run(&req, "compiler-plan-v2.json", false);
+    req["resumed"] = json!(true);
+    req["plan"]["source_only"] = json!(true);
+    let mut conflict = req.clone();
+    conflict["plan"]["capacity"] = json!(2097152);
+    run(&conflict, "conflict", false);
+    run(&req, "restart", true);
+    run(&req, "replay", true);
+    assert_eq!(
+        fs::read_to_string(d.0.join("uploads")).unwrap(),
+        "publication-layout.json\npublication-layout.json\ncompiler-plan-v2.json\ncompiler-plan-v2.json\n"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_worker_snapshot() {
     use std::os::unix::fs::symlink;
     let d = Fixture::new("worker-snapshot");

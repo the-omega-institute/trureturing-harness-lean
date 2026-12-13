@@ -45,6 +45,8 @@ mod compiler_schedule;
 mod compiler_selection;
 #[path = "../compiler_workers.rs"]
 mod compiler_workers;
+#[path = "../compiler_writer.rs"]
+mod compiler_writer;
 
 #[path = "../module_page.rs"]
 mod module_page;
@@ -794,6 +796,12 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "recover-compiler-candidates") {
         return compiler_recovery::runtime::run(&args[1]);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "publish-compiler-catalog") {
+        return compiler_writer::runtime::run(&args[1], false);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "publish-compiler-plan") {
+        return compiler_writer::runtime::run(&args[1], true);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "snapshot-compiler-workers" || cmd=="read-compiler-workers")
     {

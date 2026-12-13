@@ -46,7 +46,7 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
-    const USAGE: &str = "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]]]";
+    const USAGE: &str = "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -598,6 +598,9 @@ mod native {
                         &suffix[1..],
                         probe_reader,
                     );
+                }
+                if matches!(suffix, [command] if command == "oom-guard") {
+                    return crate::oom_guard::run(Path::new(root));
                 }
                 if !suffix.is_empty() {
                     eprintln!("{USAGE}");

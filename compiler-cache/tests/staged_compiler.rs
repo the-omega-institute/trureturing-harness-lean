@@ -1150,6 +1150,87 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn checkout_report_targets() {
+    let d = Fixture::new("checkout-report-targets");
+    let run = |request: &Value, ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("checkout-report-targets")
+            .arg(d.file("request", request.to_string()))
+            .current_dir(&d.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let root = "D5.S0.Foo.Root";
+    let other = "D5.S0.Foo.Other";
+    let targets = json!({(root):{"key":"first","deps":[]},(other):{"key":"second","deps":[]}});
+    let mut req = json!({"targets":targets});
+    assert_eq!(run(&req, true)["targets"], targets);
+    assert!(
+        Command::new("git")
+            .current_dir(&d.0)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let manifest = "lean-report-inputs.json";
+    let empty = json!({"include":[],"exclude":[]});
+    d.file(manifest,json!({
+        "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+        "report_modules":{"include":[{"pattern":"D5/**/*.lean","optional":false}],"exclude":[]},
+        "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+        {"pattern":manifest,"optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
+    fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
+    let path = "D5/S0/Foo/Root.lean";
+    let header = "/- GID: D5/S0/Foo/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=";
+    d.file(
+        path,
+        format!("{header}consumer=D5/S0/Foo/Other.u\n   digest: bound -/\n"),
+    );
+    d.file("D5/S0/Foo/Other.lean", "");
+    let all = run(&req, true);
+    assert_eq!(all["targets"][root]["compiler_input"], "first");
+    assert_eq!(all["targets"][other]["report_inputs"], json!([other]));
+    assert!(all["targets"][root]["key"].is_string());
+    req["requested"] = json!([root]);
+    let one = run(&req, true);
+    assert_eq!(one["targets"][root], all["targets"][root]);
+    assert_eq!(one["targets"][other]["key"], Value::Null);
+    req["scope_roots"] = json!([]);
+    let expanded = run(&req, true);
+    assert_eq!(expanded["targets"], all["targets"]);
+    assert_eq!(expanded["scope_roots"], json!([other]));
+    for field in [
+        "utilities",
+        "reported",
+        "scope_inputs",
+        "selected",
+        "utility_error",
+    ] {
+        let mut bad = req.clone();
+        bad[field] = json!({});
+        run(&bad, false);
+    }
+    d.file(path,format!("{header}refutes=task:D5-T0001; result=D5/S0/Foo/Root.r; claim=D5/S0/Foo/Absent.c\n   digest: bound -/\n"));
+    run(&req, false);
+    req["restore_only"] = json!(true);
+    let restored = run(&req, true);
+    assert_eq!(restored["selected"], json!({}));
+    assert_eq!(restored["targets"][root]["compiler_input"], "first");
+    assert_eq!(restored["targets"][root]["key"], Value::Null);
+    req["requested"] = json!([]);
+    req["restore_only"] = json!(false);
+    assert_eq!(run(&req, true)["selected"], json!({}));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn capture_report_workspace() {
     let d = Fixture::new("report-workspace");
     let git = |args: &[&str]| {

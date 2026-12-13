@@ -196,7 +196,7 @@ pub mod runtime {
     fn exact(values: &[String], expected: &[&str]) -> bool {
         values.len() == expected.len() && expected.iter().all(|x| values.iter().any(|v| v == x))
     }
-    fn modules() -> Result<Option<BTreeMap<String, String>>> {
+    pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
         let root = File::open(".")?;
         match file_type(&root, MANIFEST)? {
             None => return Ok(None),

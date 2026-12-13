@@ -280,7 +280,7 @@ pub mod runtime {
         }
     }
 
-    fn workspace(args: &[OsString]) -> Result<Value> {
+    pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [] => return read(capture(false)?),
             [flag, names] if flag == "--targets" => names.to_str().ok_or("invalid targets")?,

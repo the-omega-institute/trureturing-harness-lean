@@ -762,6 +762,9 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(), [cmd, _] if cmd == "project-report-targets") {
         return compiler_keys::runtime::report(&args[1], false);
     }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "checkout-report-targets") {
+        return compiler_keys::runtime::checkout(&args[1]);
+    }
     if matches!(args.as_slice(), [cmd, _] if cmd == "report-target-scope") {
         return compiler_keys::runtime::report(&args[1], true);
     }

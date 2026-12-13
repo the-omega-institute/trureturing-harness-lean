@@ -56,6 +56,13 @@ fn report_failure(restore: bool, reader_failed: bool, missing_claim: bool) -> bo
     !restore && (reader_failed || missing_claim)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(read => ensures
+    read == (checkout && selected > 0)
+))]
+fn needs_workspace(checkout: bool, selected: usize) -> bool {
+    checkout && selected > 0
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -346,7 +353,7 @@ pub mod runtime {
         restore_only: bool,
     }
 
-    fn resolve_scope(req: Scope) -> Result<Value> {
+    fn resolve_scope(mut req: Scope, checkout: bool) -> Result<Value> {
         let reported = req.reported.unwrap_or_default();
         let mut graph = BTreeMap::new();
         for (name, row) in &req.targets {
@@ -379,11 +386,43 @@ pub mod runtime {
         let subset = explicit_subset(req.requested.is_some(), count)
             .then(|| selected.keys().collect::<Vec<_>>());
         let mut output = json!({"subset":subset,"roots":roots,"wanted":wanted,"selected":selected});
+        if needs_workspace(checkout, selected.len()) {
+            let args = match subset {
+                Some(names) => vec![
+                    OsString::from("--targets"),
+                    OsString::from(
+                        names
+                            .into_iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                ],
+                None => Vec::new(),
+            };
+            match crate::utility_workspace::runtime::workspace(&args) {
+                Ok(mut inputs) => {
+                    req.scope_inputs = serde_json::from_value(inputs["scope_inputs"].take())?;
+                    req.utilities = Some(serde_json::from_value(inputs["utilities"].take())?);
+                }
+                Err(e) if !report_failure(req.restore_only, true, false) => {
+                    eprintln!(
+                        "Report inputs unavailable; restoring matching compiler artifacts: {e}"
+                    );
+                    req.utility_error = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         // Resolve the parser scope before any claim or utility references expand it.
         if !selected.is_empty() && req.utilities.is_none() && !req.utility_error {
             return Ok(output);
         }
         let utilities = req.utilities.unwrap_or_default();
+        if checkout {
+            output["reported"] = json!(reported);
+            output["utilities"] = json!(utilities);
+        }
         let mut scope_roots = req.scope_roots;
         if !selected.is_empty() && req.utility_error {
             if report_failure(req.restore_only, true, false) {
@@ -443,14 +482,58 @@ pub mod runtime {
         Ok(output)
     }
 
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Checkout {
+        targets: BTreeMap<String, Value>,
+        requested: Option<BTreeSet<String>>,
+        scope_roots: Option<BTreeSet<String>>,
+        #[serde(default)]
+        restore_only: bool,
+    }
+
+    fn checkout_reports(data: &[u8]) -> Result<Value> {
+        let Checkout {
+            targets,
+            requested,
+            scope_roots,
+            restore_only,
+        } = serde_json::from_slice(data)?;
+        let reported = crate::report_selection::runtime::modules()?;
+        resolve_scope(
+            Scope {
+                targets,
+                reported,
+                requested,
+                scope_roots,
+                restore_only,
+                scope_inputs: BTreeMap::new(),
+                utilities: None,
+                utility_error: false,
+            },
+            true,
+        )
+    }
+
+    pub fn checkout(file: &std::ffi::OsStr) -> ExitCode {
+        report_result(
+            fs::read(file)
+                .map_err(Into::into)
+                .and_then(|data| checkout_reports(&data)),
+        )
+    }
+
     pub fn report(file: &std::ffi::OsStr, scope: bool) -> ExitCode {
-        match fs::read(file).map_err(Into::into).and_then(|data| {
+        report_result(fs::read(file).map_err(Into::into).and_then(|data| {
             if scope {
-                resolve_scope(serde_json::from_slice(&data)?)
+                resolve_scope(serde_json::from_slice(&data)?, false)
             } else {
                 project_reports(serde_json::from_slice(&data)?)
             }
-        }) {
+        }))
+    }
+    fn report_result(result: Result<Value>) -> ExitCode {
+        match result {
             Ok(value) => {
                 println!("{value}");
                 ExitCode::SUCCESS

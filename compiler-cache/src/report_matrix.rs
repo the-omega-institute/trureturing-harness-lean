@@ -30,6 +30,13 @@ fn historical_scan(finished: bool, checkpoint: bool) -> bool {
     !finished && !checkpoint
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (same_source && lanes <= 20 && lanes <= shards)
+))]
+fn job_plan(same_source: bool, lanes: usize, shards: usize) -> bool {
+    same_source && lanes <= 20 && lanes <= shards
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -221,7 +228,7 @@ pub mod runtime {
         capacity: u64,
         workers: u64,
     }
-    fn observed(data: &[u8]) -> Result<Value> {
+    fn observed(input: Checkout) -> Result<Value> {
         use crate::compiler_keys::runtime::checkout_reports;
         use crate::module_promotion::runtime::{baseline, publication_inputs};
         use std::process::Command;
@@ -232,7 +239,7 @@ pub mod runtime {
             mathlib_version,
             workers,
             capacity,
-        } = serde_json::from_slice(data)?;
+        } = input;
         if !matrix_limit(workers) || capacity == 0 {
             return Err("invalid report planning limits".into());
         }
@@ -283,13 +290,13 @@ pub mod runtime {
         output(
             fs::read(path)
                 .map_err(Into::into)
-                .and_then(|data| observed(&data)),
+                .and_then(|data| observed(serde_json::from_slice(&data)?)),
         )
     }
 
     pub fn publish(path: &OsStr) -> ExitCode {
         let result = (|| -> Result<String> {
-            let observed = observed(&fs::read(path)?)?;
+            let observed = observed(serde_json::from_slice(&fs::read(path)?)?)?;
             let plan = &observed["plan"];
             crate::module_promotion::runtime::publish_report_layout(plan, &observed["layout"])?;
             crate::staged_compiler::runtime::wire_json(plan)
@@ -304,6 +311,79 @@ pub mod runtime {
                 ExitCode::FAILURE
             }
         }
+    }
+
+    fn checkout_plan() -> Result<Value> {
+        use crate::module_promotion::runtime::{
+            publish_report_layout, report_source, verify_checkout,
+        };
+        use std::{env, io::Write, path::PathBuf};
+        let capacity = crate::module_publication::runtime::report_capacity()?;
+        let source = report_source()?;
+        let dir = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing runner temp")?);
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err("expected an absolute runner temp directory".into());
+        }
+        let (mathlib, mathlib_version) =
+            crate::module_page::runtime::mathlib()?.ok_or("missing mathlib manifest")?;
+        let targets = crate::compiler_keys::runtime::targets(&[])?["targets"].take();
+        let result = observed(Checkout {
+            mathlib,
+            mathlib_version,
+            targets: serde_json::from_value(targets)?,
+            base_version: None,
+            capacity,
+            workers: 20,
+        })?;
+        let plan = &result["plan"];
+        let lanes = plan["lanes"]
+            .as_array()
+            .ok_or("missing report lanes")?
+            .len();
+        let shards = plan["shards"]
+            .as_object()
+            .ok_or("missing report shards")?
+            .len();
+        if !job_plan(plan["source"] == source, lanes, shards) {
+            return Err("report plan differs from checkout or worker limit".into());
+        }
+        let bytes = crate::staged_compiler::runtime::wire_json(plan)?;
+        let partial = dir.join(format!("module-plan.{}.partial", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&partial)?;
+        let persist = (|| -> Result<()> {
+            writeln!(file, "{bytes}")?;
+            file.sync_all()?;
+            drop(file);
+            verify_checkout(&source)?;
+            publish_report_layout(plan, &result["layout"])?;
+            verify_checkout(&source)?;
+            fs::rename(&partial, dir.join("module-plan.json"))?;
+            Ok(())
+        })();
+        if persist.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        persist?;
+        if let Some(output) = env::var_os("GITHUB_OUTPUT").filter(|s| !s.is_empty()) {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(output)?;
+            let matrix = (0..lanes).collect::<Vec<_>>();
+            writeln!(
+                file,
+                "matrix={{\"lane\": {matrix:?}}}\nhas_work={}",
+                lanes > 0
+            )?;
+        }
+        Ok(json!({"shards":shards,"lanes":lanes}))
+    }
+
+    pub fn job() -> ExitCode {
+        output(checkout_plan())
     }
 
     pub fn run(path: &OsStr) -> ExitCode {

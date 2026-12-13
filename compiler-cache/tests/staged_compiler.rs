@@ -1995,6 +1995,229 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn plan_report_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    for pending in [true, false] {
+        let d = Fixture::new(if pending {
+            "pending-checkout"
+        } else {
+            "complete-checkout"
+        });
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&d.0)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        for (dir, name) in [
+            ("Reg", "reg"),
+            ("tools/lean-inspector-interface", "leanInspectorInterface"),
+            ("tools/lean-inspector-reg", "regInspector"),
+        ] {
+            fs::create_dir_all(d.0.join(dir)).unwrap();
+            let prefix = if dir == "Reg" { "../" } else { "../../" };
+            d.file(
+                &format!("{dir}/lakefile.toml"),
+                format!("name='{name}'\nbuildDir='{prefix}.lake/build/{name}'"),
+            );
+        }
+        for dir in ["D5", "src", "Meta"] {
+            fs::create_dir(d.0.join(dir)).unwrap();
+        }
+        let rev = "1".repeat(40);
+        d.file(
+            "lake-manifest.json",
+            json!({"packages":[{"name":"mathlib","rev":rev,"inputRev":"v4.35.0"}]}).to_string(),
+        );
+        d.file("lakefile.toml", "name='trureturing'");
+        d.file("lean-toolchain", "leanprover/lean4:v4.35.0");
+        let root = d.file("Trureturing.lean", "");
+        if pending {
+            let empty = json!({"include":[],"exclude":[]});
+            d.file("lean-report-inputs.json",json!({
+                "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+                "report_modules":{"include":[{"pattern":"Trureturing.lean","optional":false}],"exclude":[]},
+                "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+                {"pattern":"lean-report-inputs.json","optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
+        }
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "source",
+        ]);
+        let source = git(&["rev-parse", "HEAD"]);
+        let tag = format!("lean-modules-{source}");
+        let shell = |name: &str, body: &str| {
+            let file = d.file(name, format!("#!/bin/sh\nset -eu\n{body}\n"));
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        shell(
+            "git",
+            r#"case "$*" in *ls-remote*) exit 0 ;; esac
+PATH=/usr/bin:/bin exec git "$@""#,
+        );
+        shell(
+            "lean",
+            r#"cat >/dev/null
+echo '{"imports":[{"errors":[],"result":{"imports":[]}}]}'"#,
+        );
+        shell(
+            "gh",
+            r#"if [ "$1" = release ]; then
+    [ "$2" = upload ] && [ "$3" = "$TAG-report" ] && [ "${6##*/}" = publication-layout.json ] || exit 8
+    cmp "$6" expected
+    echo upload >> writes
+    cp stored current
+    exit 0
+fi
+[ "$1" = api ]
+if [ "$2" = graphql ]; then
+    echo '{"data":{"repository":{"refs":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}'
+    exit 0
+fi
+case "$3" in
+ */git/matching-refs/tags/*) echo '[]' ;;
+ */git/ref/tags/*) printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "${3##*/}" "$SOURCE" ;;
+ */releases/tags/"$TAG") cat compiler ;;
+ */releases/tags/"$TAG-report") cat current ;;
+ */releases/assets/1) cat index ;;
+ */releases/assets/2) cat expected ;;
+ *) exit 9 ;;
+esac"#,
+        );
+        let repo = "the-omega-institute/trureturing";
+        let command = |name: &str| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+            cmd.current_dir(&d.0)
+                .arg(name)
+                .env_clear()
+                .env("HOME", &d.0)
+                .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+                .env("TAG", &tag)
+                .env("SOURCE", &source)
+                .env("GITHUB_REPOSITORY", repo)
+                .env("GITHUB_REF", "refs/heads/dev")
+                .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+                .env("GITHUB_REF_PROTECTED", "true")
+                .env(
+                    "GITHUB_WORKFLOW_REF",
+                    format!("{repo}/.github/workflows/report-release-publish.yml@refs/heads/dev"),
+                )
+                .env("INPUT_KIND", "report")
+                .env("STRATALINT_CACHE_WRITES", "true")
+                .env("RUNNER_TEMP", &d.0)
+                .env("GITHUB_OUTPUT", d.0.join("outputs"));
+            cmd
+        };
+        let keys = command("compiler-source-keys").output().unwrap();
+        assert!(keys.status.success(), "{keys:?}");
+        let targets = serde_json::from_slice::<Value>(&keys.stdout).unwrap()["targets"].clone();
+        let index=json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source,"version":tag,"mathlib":rev,
+            "targets":{"Trureturing":{"shard":"A","key":targets["Trureturing"]["key"]}},
+            "shards":{"A":{"key":"k","members":["Trureturing"]}}}).to_string();
+        d.file("index", &index);
+        let asset = |id: u8, name: &str, data: &str| {
+            json!({"id":id,"name":name,"state":"uploaded","size":data.len(),
+            "digest":format!("sha256:{:x}",Sha256::digest(data.as_bytes()))})
+        };
+        let mut item = asset(1, "index.json", &index);
+        item["label"] = json!("verified-compiler-index");
+        d.file(
+            "compiler",
+            json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[item]}).to_string(),
+        );
+        let catalog = |assets: Value| {
+            json!({"tag_name":format!("{tag}-report"),"draft":false,"prerelease":false,"assets":assets}).to_string()
+        };
+        d.file("current", catalog(json!([])));
+        let request=d.file("reference",json!({"targets":targets,"capacity":268435456,"workers":20,"mathlib":rev,"mathlib_version":"v4.35.0"}).to_string());
+        let observation = command("observe-report-plan")
+            .arg(request)
+            .output()
+            .unwrap();
+        assert!(observation.status.success(), "{observation:?}");
+        let expected: Value = serde_json::from_slice(&observation.stdout).unwrap();
+        let data = expected["layout"].to_string();
+        d.file("expected", &data);
+        d.file(
+            "stored",
+            catalog(json!([asset(2, "publication-layout.json", &data)])),
+        );
+        let op = "plan-report-checkout";
+        let file = d.file("module-plan.json", "old");
+        let outputs = d.file("outputs", "");
+        let writes = d.file("writes", "");
+        for (key, value) in [
+            ("INPUT_KIND", "compiler"),
+            ("SHARD_MIB", "2048"),
+            ("SHARD_MIB", "0"),
+            ("GITHUB_REF_PROTECTED", "false"),
+            ("GITHUB_REPOSITORY", "other/repo"),
+            ("STRATALINT_CACHE_WRITES", "false"),
+        ] {
+            let out = command(op).env(key, value).output().unwrap();
+            assert!(!out.status.success() && out.stdout.is_empty());
+        }
+        fs::write(&root, "-- changed").unwrap();
+        assert!(!command(op).output().unwrap().status.success());
+        fs::write(&root, "").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&writes).unwrap(), "");
+        assert_eq!(fs::read_to_string(&outputs).unwrap(), "");
+        // The remote upload survives a local rename failure. A fresh process must reuse it.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let interrupted = command(op).output().unwrap();
+        assert!(!interrupted.status.success() && interrupted.stdout.is_empty());
+        assert!(file.is_dir());
+        assert_eq!(fs::read_to_string(&writes).unwrap(), "upload\n");
+        assert_eq!(fs::read_to_string(&outputs).unwrap(), "");
+        assert!(!fs::read_dir(&d.0).unwrap().any(|p| {
+            p.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        }));
+        fs::remove_dir(&file).unwrap();
+        for _ in 0..2 {
+            d.file("outputs", "");
+            let out = command(op).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let n = usize::from(pending);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                json!({"shards":n,"lanes":n})
+            );
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                format!("{}\n", expected["plan"])
+            );
+            assert_eq!(
+                fs::read_to_string(&outputs).unwrap(),
+                if pending {
+                    "matrix={\"lane\": [0]}\nhas_work=true\n"
+                } else {
+                    "matrix={\"lane\": []}\nhas_work=false\n"
+                }
+            );
+        }
+        assert_eq!(fs::read_to_string(&writes).unwrap(), "upload\n");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compose_report_matrix() {
     let d = Fixture::new("report-matrix");
     let source = "a".repeat(40);

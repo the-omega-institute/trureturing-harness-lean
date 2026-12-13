@@ -56,7 +56,7 @@ pub mod runtime {
         }) && components.next().is_none()
     }
 
-    fn checkout(index: &Value) -> Result<Option<String>> {
+    pub(crate) fn mathlib() -> Result<Option<(String, String)>> {
         let path = Path::new("lake-manifest.json");
         if !path.is_file() {
             return Ok(None);
@@ -81,7 +81,11 @@ pub mod runtime {
             .as_str()
             .filter(|v| version(v))
             .ok_or("expected a mathlib release version")?;
-        Ok((index["mathlib"] == rev).then(|| input.to_owned()))
+        Ok(Some((rev.to_owned(), input.to_owned())))
+    }
+
+    fn checkout(index: &Value) -> Result<Option<String>> {
+        Ok(mathlib()?.and_then(|(rev, input)| (index["mathlib"] == rev).then_some(input)))
     }
 
     fn grouped(value: usize) -> String {

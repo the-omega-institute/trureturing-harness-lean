@@ -4118,6 +4118,62 @@ esac
     }
     check(&plan, &receipts, true);
     let first = &keys[0];
+    let second = &keys[1];
+    let restore = |plan: &Value, order: Value, received: Value, ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("compiler-restore-inputs")
+            .arg(dir.file("plan", plan.to_string()))
+            .arg(dir.file("assignment", order.to_string()))
+            .arg(dir.file("receipts", received.to_string()))
+            .env("SOURCE", &source)
+            .env("PATH", &dir.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let mut worker = plan.clone();
+    worker["compiler_dag"]["names"] = json!(["A", "B"]);
+    worker["compiler_dag"]["seeds"] =
+        json!({"rows":{"old":{"asset":"old"}},"owners":{"A":"old"},"fallbacks":{"B":"old"}});
+    // zlib-compressed little-endian masks for the empty set and bit zero.
+    worker["compiler_dag"]["units"][first]["restore"] = json!("eAEDAAAAAAE=");
+    worker["compiler_dag"]["units"][second]["restore"] = json!("eAFjBAAAAgAC");
+    let parent = json!({(first):receipts[first]});
+    let task = restore(&worker, json!([second]), parent.clone(), true);
+    assert_eq!(task["owners"]["A"], *first);
+    assert_eq!(task["rows"][first], receipts[first]);
+    assert_eq!(task["fallbacks"]["B"], "old");
+    assert_eq!(task["steps"], json!([{"unit":second,"restore":["A"]}]));
+    let batch = restore(&worker, json!(keys), json!({}), true);
+    assert_eq!(batch["steps"][0]["restore"], json!([]));
+    assert_eq!(batch["steps"][1]["restore"], json!(["A"]));
+    assert_eq!(
+        restore(&worker, json!([]), receipts.clone(), true)["steps"],
+        json!([])
+    );
+    for invalid in [
+        json!([second]),
+        json!([second, first]),
+        json!([first, first]),
+        json!(["unknown"]),
+    ] {
+        restore(&worker, invalid, json!({}), false);
+    }
+    let mut changed = worker.clone();
+    changed["targets"]["B"]["key"] = json!("different");
+    restore(&changed, json!([second]), parent.clone(), false);
+    let mut truncated = worker.clone();
+    truncated["compiler_dag"]["units"][second]["restore"] = json!("eAFjBAA=");
+    restore(&truncated, json!([second]), parent.clone(), false);
+    worker["compiler_dag"]["names"] = json!([]);
+    restore(&worker, json!([second]), parent, false);
     let mut missing = receipts.clone();
     missing.as_object_mut().unwrap().remove(first);
     check(&plan, &missing, false);

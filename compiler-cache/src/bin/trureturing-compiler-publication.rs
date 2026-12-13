@@ -770,8 +770,11 @@ fn main() -> ExitCode {
     if matches!(args.first(),Some(cmd) if cmd=="compiler-lane-layout") {
         return compiler_pending::runtime::lane_command(&args[1..]);
     }
+    if matches!(args.as_slice(),[cmd,_,_,_] if cmd=="compiler-restore-inputs") {
+        return compiler_receipts::runtime::check_command(&args[1], &args[3], Some(&args[2]));
+    }
     if matches!(args.as_slice(),[cmd,_,_] if cmd=="check-compiler-receipts") {
-        return compiler_receipts::runtime::check_command(&args[1], &args[2]);
+        return compiler_receipts::runtime::check_command(&args[1], &args[2], None);
     }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-pending-shards") {
         return compiler_pending::runtime::run(&args[1..]);

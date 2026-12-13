@@ -54,6 +54,20 @@ fn accepts_part(same: bool, bound: bool, before: usize, remaining: usize) -> boo
     same && bound && contributes(before, remaining)
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (unique && identity && available==required)
+))]
+fn admit_task(unique: bool, identity: bool, available: usize, required: usize) -> bool {
+    unique && identity && available == required
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (index < count)
+))]
+fn valid_index(index: usize, count: usize) -> bool {
+    index < count
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -424,31 +438,35 @@ pub(crate) mod runtime {
         Ok(())
     }
 
+    fn unit_identity(plan: &Value, unit: &Value) -> Result<String> {
+        let mut inputs = BTreeMap::new();
+        for name in strings(&unit["members"])? {
+            inputs.insert(name, field(&plan["targets"][name], "key")?);
+        }
+        let pairs: Vec<_> = inputs.iter().collect();
+        let identity = if unit["context"].is_null() {
+            json!(["lean-compiler-unit-v2", plan["mathlib"], pairs])
+        } else {
+            json!([
+                "lean-compiler-unit-v3",
+                plan["mathlib"],
+                pairs,
+                unit["context"]
+            ])
+        };
+        Ok(fingerprint(&identity)?)
+    }
+
     pub(crate) fn checked(plan: &Value, receipts: &Value) -> Result<Value> {
         let units = units(plan)?;
         let entries = receipts.as_object().ok_or("missing compiler receipts")?;
         let mut rows = Rows::new();
         for (key, r) in entries {
             let unit = units.get(key).ok_or("unknown compiler receipt")?;
-            let mut inputs = BTreeMap::new();
-            for name in strings(&unit["members"])? {
-                inputs.insert(name, field(&plan["targets"][name], "key")?);
-            }
-            let pairs: Vec<_> = inputs.iter().collect();
-            let identity = if unit["context"].is_null() {
-                json!(["lean-compiler-unit-v2", plan["mathlib"], pairs])
-            } else {
-                json!([
-                    "lean-compiler-unit-v3",
-                    plan["mathlib"],
-                    pairs,
-                    unit["context"]
-                ])
-            };
             let mut row = unit_row(key, unit)?;
             let sha = field(r, "sha256")?;
             let size = r["bytes"].as_u64().unwrap_or(0);
-            if fingerprint(&identity)? != *key
+            if unit_identity(plan, unit)? != *key
                 || !address(key.as_bytes(), sha.as_bytes(), size)
                 || row
                     .as_object()
@@ -507,15 +525,115 @@ pub(crate) mod runtime {
         Ok(Value::Object(rows))
     }
 
+    fn restore_scope<'a>(encoded: &str, names: &[&'a str]) -> Result<Vec<&'a str>> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let limit = names.len().div_ceil(8);
+        let compressed = STANDARD.decode(encoded)?;
+        let mut bytes = Vec::new();
+        let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
+        decoder
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err("compiler restore scope exceeds module count".into());
+        }
+        let mut restored = Vec::new();
+        for (i, byte) in bytes.iter().enumerate() {
+            for bit in 0..8 {
+                if byte & (1 << bit) == 0 {
+                    continue;
+                }
+                let index = 8 * i + bit;
+                if !valid_index(index, names.len()) {
+                    return Err("compiler restore bit outside module table".into());
+                }
+                restored.push(names[index]);
+            }
+        }
+        restored.sort_unstable();
+        restored.dedup();
+        Ok(restored)
+    }
+
+    fn restore_inputs(plan: &Value, order: &Value, receipts: Value) -> Result<Value> {
+        let dag = &plan["compiler_dag"];
+        let units = units(plan)?;
+        let received = receipts.as_object().ok_or("missing checked receipts")?;
+        let assignment = strings(order)?;
+        let mut available: BTreeSet<_> = received.keys().map(String::as_str).collect();
+        let mut seen = BTreeSet::new();
+        let mut steps = Vec::new();
+        let names = if assignment.is_empty() {
+            Vec::new()
+        } else {
+            strings(&dag["names"])?
+        };
+        for key in assignment {
+            let unit = units.get(key).ok_or("unknown assigned compiler unit")?;
+            let deps = strings(&unit["deps"])?;
+            let count = deps.iter().filter(|d| available.contains(**d)).count();
+            if !admit_task(
+                seen.insert(key),
+                unit_identity(plan, unit)? == key,
+                count,
+                deps.len(),
+            ) {
+                return Err("invalid compiler assignment or missing prerequisites".into());
+            }
+            let scope = restore_scope(field(unit, "restore")?, &names)?;
+            steps.push(json!({"unit":key,"restore":scope}));
+            available.insert(key);
+        }
+        let seeds = &dag["seeds"];
+        let mut owners = seeds["owners"]
+            .as_object()
+            .ok_or("missing compiler seed owners")?
+            .clone();
+        let mut rows = seeds["rows"]
+            .as_object()
+            .ok_or("missing compiler seed rows")?
+            .clone();
+        let fallbacks = seeds.get("fallbacks").cloned().unwrap_or_else(|| json!({}));
+        if !fallbacks.is_object() {
+            return Err("invalid compiler fallback map".into());
+        }
+        for (key, row) in received {
+            let members: BTreeSet<_> = strings(&units[key]["members"])?.into_iter().collect();
+            for name in &members {
+                owners.insert(name.to_string(), json!(key));
+            }
+            rows.insert(key.clone(), row.clone());
+            // A physical shard may also contain modules owned by unrelated units.
+            for shard in row["physical"].as_array().into_iter().flatten() {
+                let address = format!("{}/{}", field(shard, "version")?, field(shard, "asset")?);
+                for name in strings(&shard["members"])? {
+                    if members.contains(name) {
+                        owners.insert(name.to_owned(), json!(address));
+                    }
+                }
+                rows.insert(address, shard.clone());
+            }
+        }
+        Ok(json!({"steps":steps,"rows":rows,"owners":owners,"fallbacks":fallbacks}))
+    }
+
     pub fn check_command(
         path: &std::ffi::OsStr,
         receipts: &std::ffi::OsStr,
+        assignment: Option<&std::ffi::OsStr>,
     ) -> std::process::ExitCode {
         use crate::module_promotion::runtime::{checked_compiler_plan, verify_checkout};
         use std::process::ExitCode;
         let run = || -> Result<()> {
             let (source, plan) = checked_compiler_plan(path)?;
             let rows = checked(&plan, &serde_json::from_slice(&std::fs::read(receipts)?)?)?;
+            let rows = match assignment {
+                Some(path) => {
+                    restore_inputs(&plan, &serde_json::from_slice(&std::fs::read(path)?)?, rows)?
+                }
+                None => rows,
+            };
             verify_checkout(&source)?;
             serde_json::to_writer(std::io::stdout().lock(), &rows)?;
             Ok(())

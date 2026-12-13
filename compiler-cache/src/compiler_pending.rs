@@ -16,6 +16,20 @@ fn pending_lane(missing: usize) -> bool {
     missing > 0
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (lane < count && groups > 0 && groups == distinct)
+))]
+fn assigned_lane(lane: usize, count: usize, groups: usize, distinct: usize) -> bool {
+    lane < count && groups > 0 && groups == distinct
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes == (!complete && (!coherent || assembled))
+))]
+fn needs_assembly(complete: bool, coherent: bool, assembled: bool) -> bool {
+    !complete && (!coherent || assembled)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -75,6 +89,14 @@ pub(crate) mod runtime {
         } else {
             plan["shards"].clone()
         };
+        if selected.is_some() {
+            let scoped = plan["shards"]
+                .as_object_mut()
+                .ok_or("missing compiler shards")?;
+            for (group, row) in rows(&ready)? {
+                scoped.insert(group.clone(), row.clone());
+            }
+        }
         let mut complete = Rows::new();
         let inherited = rows(&plan["inherited"])?;
         let remaining = ready.as_object_mut().ok_or("missing compiler shards")?;
@@ -244,6 +266,70 @@ pub(crate) mod runtime {
         Ok(json!({"lanes":lanes,"units":units,"lane_units":lane_units}))
     }
 
+    fn lane_layout(args: &[OsString]) -> Result<Value> {
+        let [path, lane, receipts] = args else {
+            return Err("usage: compiler-lane-layout PLAN LANE RECEIPTS".into());
+        };
+        let (source, mut plan) = checked_compiler_plan(path)?;
+        let lane = lane
+            .to_str()
+            .ok_or("invalid compiler lane")?
+            .parse::<usize>()?;
+        let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
+        let groups = names(lanes.get(lane).ok_or("unknown compiler lane")?)?;
+        let mut scoped = Rows::new();
+        for group in &groups {
+            let row = plan["shards"].get(*group).ok_or("unknown assigned shard")?;
+            scoped.insert(group.to_string(), row.clone());
+        }
+        if !assigned_lane(lane, lanes.len(), groups.len(), scoped.len()) {
+            return Err("invalid compiler lane".into());
+        }
+        let groups: Vec<String> = groups.into_iter().map(str::to_owned).collect();
+        let checked = crate::compiler_receipts::runtime::checked(
+            &plan,
+            &serde_json::from_slice(&std::fs::read(receipts)?)?,
+        )?;
+        let coherent = plan["compiler_dag"]["coherent"] == true;
+        let mut selected = Selected::new();
+        if coherent {
+            for (key, row) in rows(&checked)? {
+                let id = row.get("cache_id").map(text).transpose()?.unwrap_or(key);
+                selected.insert(
+                    key.clone(),
+                    (id.to_owned(), text(&row["sha256"])?.to_owned()),
+                );
+            }
+        }
+        plan["shards"] = Value::Object(scoped);
+        let (splits, complete) = recover(&mut plan, coherent.then_some(&selected))?;
+        let mut assigned = Vec::new();
+        for group in &groups {
+            if let Some(split) = splits.get(group) {
+                assigned.extend(rows(split)?.keys());
+            } else {
+                assigned.push(group);
+            }
+        }
+        let mut pending = Vec::new();
+        for &name in &assigned {
+            let done = complete.contains_key(name);
+            if needs_assembly(
+                done,
+                coherent,
+                plan["shards"][name].get("assembly").is_some(),
+            ) {
+                pending.push(name);
+            } else if !done {
+                return Err(format!("missing receipts for compiler shard {name}").into());
+            }
+        }
+        verify_checkout(&source)?;
+        Ok(
+            json!({"lane":lane,"assigned":assigned,"pending":pending,"shards":plan["shards"],"complete":complete,"splits":splits}),
+        )
+    }
+
     fn execute(args: &[OsString]) -> Result<Value> {
         let (path, resume) = match args {
             [path] => (path, false),
@@ -297,7 +383,15 @@ pub(crate) mod runtime {
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
-        match execute(args).and_then(|data| {
+        write_result(execute(args))
+    }
+
+    pub fn lane_command(args: &[OsString]) -> ExitCode {
+        write_result(lane_layout(args))
+    }
+
+    fn write_result(result: Result<Value>) -> ExitCode {
+        match result.and_then(|data| {
             Ok(std::io::stdout()
                 .lock()
                 .write_all(&serde_json::to_vec(&data)?)?)

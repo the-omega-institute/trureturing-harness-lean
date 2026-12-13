@@ -1,5 +1,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+#[path = "../operation_budget.rs"]
+mod operation_budget;
 #[path = "../route_policy.rs"]
 mod route_policy;
 
@@ -84,7 +86,7 @@ fn checks_the_tag_and_checkout_before_addressed_routing() {
 #[cfg(test)]
 #[test]
 fn selects_the_numeric_release_operation_budget() {
-    use route_policy::operation_timeout;
+    use operation_budget::operation_timeout;
 
     assert_eq!(operation_timeout(None), Some(1800));
     for (input, seconds) in [
@@ -315,7 +317,7 @@ fn run() -> io::Result<ExitCode> {
             let request = request.expect("addressed requests have parsed arguments");
             let configured = std::env::var_os(TIMEOUT);
             let raw = configured.as_deref().map(OsStr::as_encoded_bytes);
-            let seconds = route_policy::operation_timeout(raw)
+            let seconds = operation_budget::operation_timeout(raw)
                 .ok_or_else(|| io::Error::other(format!("{TIMEOUT} must be 1..21600")))?;
             let digits = raw.map_or(0, <[u8]>::len);
             // Keep the cache guard and its children in the process that receives cancellation.

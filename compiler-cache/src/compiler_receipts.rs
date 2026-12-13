@@ -40,6 +40,20 @@ fn contributes(prior: usize, remaining: usize) -> bool {
     remaining < prior
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes == (first<=part && (part as int) < (first as int)+8)
+))]
+fn reserved(first: u64, part: u64) -> bool {
+    first <= part && part - first < 8
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes == (same && bound && remaining < before)
+))]
+fn accepts_part(same: bool, bound: bool, before: usize, remaining: usize) -> bool {
+    same && bound && contributes(before, remaining)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -355,6 +369,164 @@ pub(crate) mod runtime {
         Ok(
             json!({"key":asset,"asset":asset,"members":members,"fingerprint":key,"artifact_kind":"compiler"}),
         )
+    }
+
+    fn part(plan: &Value, tag: &str) -> Result<u64> {
+        let n = tag
+            .strip_prefix(field(plan, "version")?)
+            .and_then(|s| s.strip_prefix("-part-"))
+            .filter(|n| !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or("invalid compiler receipt part")?
+            .parse::<u64>()?;
+        if n < 2 {
+            return Err("invalid compiler receipt part".into());
+        }
+        Ok(n)
+    }
+
+    fn validate_physical(plan: &Value, key: &str, row: &Value, parts: &Value) -> Result<()> {
+        let mut remaining: BTreeSet<_> = strings(&row["members"])?.into_iter().collect();
+        let address = json!([row["cache_id"], row["sha256"], row["bytes"]]);
+        let parts = parts
+            .as_array()
+            .filter(|p| !p.is_empty())
+            .ok_or("empty physical receipt")?;
+        for p in parts {
+            let tag = field(p, "version")?;
+            if tag != field(plan, "version")? {
+                part(plan, tag)?;
+            }
+            let sha = field(p, "sha256")?;
+            let size = p["bytes"].as_u64().unwrap_or(0);
+            if !lowercase_hex(sha.as_bytes(), 64) || size == 0 {
+                return Err("invalid physical receipt address".into());
+            }
+            let mut expected = Physical::default().add(plan, p, field(p, "asset")?)?;
+            expected["version"] = json!(tag);
+            expected["sha256"] = json!(sha);
+            expected["bytes"] = json!(size);
+            let before = remaining.len();
+            for name in strings(&expected["members"])? {
+                remaining.remove(name);
+            }
+            if !accepts_part(
+                *p == expected,
+                expected["origins"][key] == address,
+                before,
+                remaining.len(),
+            ) {
+                return Err("physical receipt does not match compiler unit".into());
+            }
+        }
+        if !remaining.is_empty() {
+            return Err("incomplete physical compiler receipt".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checked(plan: &Value, receipts: &Value) -> Result<Value> {
+        let units = units(plan)?;
+        let entries = receipts.as_object().ok_or("missing compiler receipts")?;
+        let mut rows = Rows::new();
+        for (key, r) in entries {
+            let unit = units.get(key).ok_or("unknown compiler receipt")?;
+            let mut inputs = BTreeMap::new();
+            for name in strings(&unit["members"])? {
+                inputs.insert(name, field(&plan["targets"][name], "key")?);
+            }
+            let pairs: Vec<_> = inputs.iter().collect();
+            let identity = if unit["context"].is_null() {
+                json!(["lean-compiler-unit-v2", plan["mathlib"], pairs])
+            } else {
+                json!([
+                    "lean-compiler-unit-v3",
+                    plan["mathlib"],
+                    pairs,
+                    unit["context"]
+                ])
+            };
+            let mut row = unit_row(key, unit)?;
+            let sha = field(r, "sha256")?;
+            let size = r["bytes"].as_u64().unwrap_or(0);
+            if fingerprint(&identity)? != *key
+                || !address(key.as_bytes(), sha.as_bytes(), size)
+                || row
+                    .as_object()
+                    .ok_or("invalid unit")?
+                    .iter()
+                    .any(|(k, v)| r[k] != *v)
+            {
+                return Err("compiler receipt differs from planned inputs".into());
+            }
+            let version = field(r, "version")?;
+            if version != "actions-cache"
+                && !reserved(
+                    unit["part"].as_u64().ok_or("missing compiler part")?,
+                    part(plan, version)?,
+                )
+            {
+                return Err("compiler receipt outside reserved range".into());
+            }
+            row["version"] = json!(version);
+            row["sha256"] = json!(sha);
+            row["bytes"] = json!(size);
+            if unit.get("context").is_some() {
+                let id = field(r, "cache_id")?;
+                if version != "actions-cache" || !lowercase_hex(id.as_bytes(), 64) {
+                    return Err("invalid compiler worker cache address".into());
+                }
+                row["cache_id"] = json!(id);
+                if let Some(parts) = r.get("physical") {
+                    validate_physical(plan, key, &row, parts)?;
+                    row["physical"] = parts.clone();
+                }
+            }
+            rows.insert(key.clone(), row);
+        }
+        // Bind the selected bytes of every parent, independent of receipt order.
+        for (key, row) in &rows {
+            if let Some(id) = row.get("cache_id") {
+                let mut deps = strings(&units[key]["deps"])?;
+                deps.sort_unstable();
+                let mut parents = Vec::new();
+                for dep in deps {
+                    let parent = rows
+                        .get(dep)
+                        .ok_or("missing compiler prerequisite receipt")?;
+                    parents.push(json!([
+                        dep,
+                        field(parent, "cache_id")?,
+                        field(parent, "sha256")?
+                    ]));
+                }
+                if *id != fingerprint(&json!(["lean-compiler-checkpoint-v3", key, parents]))? {
+                    return Err("compiler checkpoint differs from selected prerequisites".into());
+                }
+            }
+        }
+        Ok(Value::Object(rows))
+    }
+
+    pub fn check_command(
+        path: &std::ffi::OsStr,
+        receipts: &std::ffi::OsStr,
+    ) -> std::process::ExitCode {
+        use crate::module_promotion::runtime::{checked_compiler_plan, verify_checkout};
+        use std::process::ExitCode;
+        let run = || -> Result<()> {
+            let (source, plan) = checked_compiler_plan(path)?;
+            let rows = checked(&plan, &serde_json::from_slice(&std::fs::read(receipts)?)?)?;
+            verify_checkout(&source)?;
+            serde_json::to_writer(std::io::stdout().lock(), &rows)?;
+            Ok(())
+        };
+        match run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     // Recover the complete, ordered ownership list for the selected address.

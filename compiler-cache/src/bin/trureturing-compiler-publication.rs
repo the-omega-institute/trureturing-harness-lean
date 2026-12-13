@@ -767,6 +767,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(),[cmd,_,_] if cmd=="check-compiler-receipts") {
+        return compiler_receipts::runtime::check_command(&args[1], &args[2]);
+    }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-pending-shards") {
         return compiler_pending::runtime::run(&args[1..]);
     }

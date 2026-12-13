@@ -1150,6 +1150,73 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn select_registered_report_modules() {
+    use std::os::unix::fs::symlink;
+    let d = Fixture::new("report-files");
+    let run = |ok: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&d.0)
+            .arg("select-report-modules")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        if !ok {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    assert_eq!(run(true), Value::Null);
+    let manifest = "lean-report-inputs.json";
+    let empty = json!({"include":[],"exclude":[]});
+    let data = json!({
+        "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+        "report_modules":{"include":[{"pattern":"D5/**/*.lean","optional":false},
+           {"pattern":"absent.lean","optional":true}],"exclude":["D5/skip/**"]},
+        "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+        {"pattern":manifest,"optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}});
+    d.file(manifest, data.to_string());
+    run(false);
+    for dir in ["D5/sub", "D5/skip"] {
+        fs::create_dir_all(d.0.join(dir)).unwrap();
+    }
+    d.file("D5/sub/Leaf.lean", "");
+    d.file("D5/Top.lean", "");
+    d.file("D5/skip/Ignored.lean", "");
+    let modules = json!({"D5.Top":"D5/Top.lean","D5.sub.Leaf":"D5/sub/Leaf.lean"});
+    assert_eq!(run(true), modules);
+    let duplicate = d.file("D5/sub.Leaf.lean", "");
+    run(false);
+    fs::remove_file(duplicate).unwrap();
+    let link = d.0.join("D5/symlink.lean");
+    symlink("Top.lean", &link).unwrap();
+    run(false);
+    fs::remove_file(link).unwrap();
+    symlink("D5", d.0.join("alias")).unwrap();
+    for pattern in [
+        "alias/**/*.lean",
+        "/tmp/*.lean",
+        "../D5/*.lean",
+        "D5/skip/*.lean",
+        "D5/?.lean",
+    ] {
+        let mut bad = data.clone();
+        bad["report_modules"]["include"][0]["pattern"] = json!(pattern);
+        d.file(manifest, bad.to_string());
+        run(false);
+    }
+    d.file(
+        manifest,
+        data.to_string().replacen("{", "{\"schema_version\":1,", 1),
+    );
+    run(false);
+    d.file(manifest, data.to_string());
+    assert_eq!(run(true), modules);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn report_scope_and_restore_only() {
     let d = Fixture::new("report-scope");
     let run = |v: &Value, ok: bool| {

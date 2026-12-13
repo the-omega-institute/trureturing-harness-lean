@@ -1150,6 +1150,76 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn project_report_targets() {
+    let d = Fixture::new("report-targets");
+    let registry = "LeanInformationAudit.TemplateEnrollment";
+    let contract = "LeanInformationAuditInterface.Contract.Registration";
+    let input = json!({"targets":{
+        "M":{"key":"k","deps":["N"]},"N":{"key":"b","deps":[contract]},
+        (contract):{"key":"c","deps":[]},(registry):{"key":"r","deps":[]},
+        "A":{"key":"a","deps":[]}},
+        "selected":{"A":"A.lean","M":"M.lean"},
+        "utilities":{"M.lean":{"claimModule":"A","modulePath":"M.lean"}}});
+    let run = |v: &Value, ok: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .arg("project-report-targets")
+            .arg(d.file("input", v.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        if !ok {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    let result = run(&input, true);
+    assert_eq!(
+        result["targets"]["M"]["report_inputs"],
+        json!(["A", registry, "M"])
+    );
+    assert_eq!(result["targets"]["M"]["deps"], json!(["N"]));
+    assert_eq!(result["targets"]["M"]["compiler_input"], "k");
+    assert_eq!(result["targets"]["A"]["report_inputs"], json!(["A"]));
+    assert_eq!(result["targets"].as_object().unwrap().len(), 2);
+    assert_eq!(result["empty_projections"]["M"]["deps"], json!(["A", "M"]));
+    let expected = json!([
+        "report-v1",
+        "M",
+        "stratalint-raw-lean-report-v4",
+        input["utilities"]["M.lean"],
+        [["A", "a"], [registry, "r"], ["M", "k"]]
+    ]);
+    assert_eq!(
+        result["targets"]["M"]["key"],
+        format!("{:x}", Sha256::digest(expected.to_string()))
+    );
+    let mut same = input.clone();
+    same["utilities"]["M.lean"]["claimModule"] = json!("M");
+    assert_eq!(
+        run(&same, true)["targets"]["M"]["report_inputs"],
+        json!([registry, "M"])
+    );
+    same["utilities"]["M.lean"]["claimModule"] = json!(registry);
+    assert_eq!(run(&same, true)["empty_projections"], json!({}));
+    let mut missing = input.clone();
+    missing["targets"].as_object_mut().unwrap().remove(registry);
+    run(&missing, false);
+    for (path, value) in [
+        ("/targets/N/deps", json!(["M"])),
+        ("/targets/N/deps", json!(["missing"])),
+        ("/utilities/M.lean/claimModule", json!("missing")),
+        ("/selected", json!({"Unknown":"path"})),
+    ] {
+        let mut bad = input.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        run(&bad, false);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn bind_report_shards_to_compiler() {
     let d = Fixture::new("report-binding");
     let source = "a".repeat(40);

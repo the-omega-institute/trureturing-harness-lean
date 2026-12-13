@@ -2119,6 +2119,53 @@ fn plan_checkout_source(d: &Fixture, pending: bool) -> (String, String, String, 
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_request_checkout() {
+    let d = Fixture::new("request-checkout");
+    let request = |kind: &str, event: &str, enabled: bool| {
+        let workflow = if kind == "compiler" {
+            "cache"
+        } else {
+            "report"
+        };
+        let out=Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&d.0).env_clear().args(["module-request","module-plan"])
+            .env("RUNNER_TEMP",&d.0)
+            .env("INPUT_KIND",kind)
+            .env("GITHUB_REF","refs/heads/dev")
+            .env("GITHUB_REF_PROTECTED","true")
+            .env("STRATALINT_CACHE_WRITES",if enabled{"true"}else{"false"})
+            .env("GITHUB_REPOSITORY","the-omega-institute/trureturing")
+            .env("GITHUB_EVENT_NAME",event)
+            .env("GITHUB_WORKFLOW_REF",format!("the-omega-institute/trureturing/.github/workflows/{workflow}-release-publish.yml@refs/heads/dev"))
+            .output().unwrap();
+        assert_eq!(out.status.success(), enabled, "{out:?}");
+        if enabled {
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        } else {
+            assert!(out.stdout.is_empty());
+            Value::Null
+        }
+    };
+    let old = request("compiler", "push", true);
+    assert!(old.get("checkout").is_none());
+    fs::create_dir_all(d.0.join("src/D5Checks")).unwrap();
+    d.file("src/D5Checks/host_lake.py", "");
+    let live = request("compiler", "push", true);
+    assert_eq!(live["checkout"], true);
+    assert_eq!(live["args"], old["args"]);
+    request("compiler", "push", false);
+    assert!(
+        request("report", "workflow_run", true)
+            .get("checkout")
+            .is_none()
+    );
+    fs::create_dir_all(d.0.join("src/OmegaChecks")).unwrap();
+    d.file("src/OmegaChecks/strict_lake.py", "");
+    assert_eq!(request("compiler", "push", true), old);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn plan_compiler_checkout() {
     for mode in ["unavailable", "empty", "hit"] {
         compiler_checkout_with_history(mode);

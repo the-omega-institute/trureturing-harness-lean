@@ -40,6 +40,13 @@ fn valid_workers(n: u64) -> bool {
     n > 0 && n <= 9007199254740991
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (compiler && plan && current && !overlay)
+))]
+fn checkout_capable(compiler: bool, plan: bool, current: bool, overlay: bool) -> bool {
+    compiler && plan && current && !overlay
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(seed => ensures seed == (
     requested && pr && (current || omega) && !report && !staged
     && (!versioned || (omega && !kind))
@@ -382,7 +389,18 @@ pub mod runtime {
         match args {
             [command, _] if command == "module-request" => {
                 let args = request(op, &kind, &version)?;
-                println!("{}", json!({"args": args}));
+                let mut response = json!({"args":args});
+                // Omit the field on older layouts so the controller can use
+                // the same request protocol after rolling back this pin.
+                if checkout_capable(
+                    kind == "compiler",
+                    op == "module-plan",
+                    std::path::Path::new("src/D5Checks/host_lake.py").is_file(),
+                    std::path::Path::new("src/OmegaChecks/strict_lake.py").is_file(),
+                ) {
+                    response["checkout"] = json!(true);
+                }
+                println!("{response}");
             }
             [command, _, code] if command == "module-result" => {
                 let status: u8 = code.to_str().ok_or("invalid exit code")?.parse()?;

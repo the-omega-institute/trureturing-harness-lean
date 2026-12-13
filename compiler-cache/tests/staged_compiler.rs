@@ -1150,6 +1150,76 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn bind_report_shards_to_compiler() {
+    let d = Fixture::new("report-binding");
+    let source = "a".repeat(40);
+    let tag = format!("lean-modules-{source}");
+    let index = json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source,
+        "mathlib":"math","version":tag,"targets":{
+        "A":{"shard":"first","key":"old","compiler_input":"a"},
+        "B":{"shard":"first","key":"b"},"C":{"shard":"spare","key":"c"}},
+        "shards":{"first":{"members":["A","B","D"],"key":"compiled"},"spare":{"members":["C"],"key":"unused"}}});
+    let req = json!({"kind":"report","source":source,"mathlib":"math","mathlib_version":"v1",
+        "workers":2,"capacity":12,"targets":{"A":{"key":"alpha","compiler_input":"a"},
+        "B":{"key":"beta","compiler_input":"b"}},"compiler_index":index});
+    let run = |request: &Value, ok: bool| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .arg("plan-report-shards")
+            .arg(d.file("input", request.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        if !ok {
+            assert!(result.stdout.is_empty());
+            return;
+        }
+        let out: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(out["compiler_version"], tag);
+        assert_eq!(out["shards"].as_object().unwrap().len(), 1);
+        assert_eq!(out["shards"]["first"]["members"], json!(["A", "B"]));
+        assert_eq!(out["shards"]["first"]["key"], "compiled-report");
+        assert_eq!(out["lanes"], json!([["first"]]));
+    };
+    run(&req, true);
+    let mut legacy = req.clone();
+    legacy["compiler_index"]
+        .as_object_mut()
+        .unwrap()
+        .remove("kind");
+    legacy["groups"] = json!({"first":["A","B"]});
+    run(&legacy, true);
+    for (path, value) in [
+        ("/kind", json!("compiler")),
+        ("/compiler_index/kind", json!("report")),
+        ("/compiler_index/schema", json!("other")),
+        ("/compiler_index/source", json!("b".repeat(40))),
+        ("/compiler_index/mathlib", json!("different")),
+        ("/compiler_index/version", json!(format!("{tag}-report"))),
+        ("/targets/A/compiler_input", json!("old")),
+        ("/targets/B/compiler_input", Value::Null),
+        ("/compiler_index/targets/A/shard", json!("spare")),
+        ("/compiler_index/targets/B/key", json!("wrong")),
+        ("/compiler_index/shards/first/members", json!(["A"])),
+        ("/compiler_index/shards/first/key", Value::Null),
+        ("/compiler_index/shards/spare/members", json!(["A", "C"])),
+    ] {
+        let mut bad = req.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        run(&bad, false);
+    }
+    for (key, value) in [
+        ("groups", json!({"first":["B","A"]})),
+        ("compiler_keys", json!({"first":"override"})),
+    ] {
+        let mut bad = req.clone();
+        bad[key] = value;
+        run(&bad, false);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn plan_shards_and_assign_workers() {
     let dir = Fixture::new("shard-plan");
     let run = |input: &Value, ok: bool| {

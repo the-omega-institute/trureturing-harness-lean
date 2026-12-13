@@ -545,7 +545,7 @@ pub mod runtime {
         }
     }
 
-    fn targets(args: &[OsString]) -> Result<Value> {
+    pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
         let platform = crate::Platform {
             system: match env::consts::OS {
                 "macos" => "darwin",

@@ -1787,7 +1787,7 @@ pub mod runtime {
         assemble(&plan, &rows)
     }
 
-    fn verify_checkout(source: &str) -> Result<()> {
+    pub(crate) fn verify_checkout(source: &str) -> Result<()> {
         let root = std::path::Path::new(".");
         let status =
             crate::input_status(root, crate::git).map_err(|_| "cannot inspect compiler inputs")?;
@@ -1865,6 +1865,23 @@ pub mod runtime {
             eprintln!("{err}");
             ExitCode::FAILURE
         })
+    }
+
+    pub(crate) fn report_source() -> Result<String> {
+        if !writer(
+            env::var("GITHUB_REPOSITORY")?.as_bytes(),
+            check_publisher(true).is_ok(),
+        ) {
+            return Err("unexpected report publisher".into());
+        }
+        let head = String::from_utf8(checked(
+            Command::new("git")
+                .args(["rev-parse", "--verify", "HEAD"])
+                .output()?,
+        )?)?;
+        let source = head.trim_end();
+        verify_checkout(source)?;
+        Ok(source.to_owned())
     }
 
     pub(crate) fn publish_report_layout(plan: &Value, layout: &Value) -> Result<()> {

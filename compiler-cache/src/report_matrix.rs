@@ -1,4 +1,4 @@
-//! Pure report publication over verified remote observations.
+//! Report publication from explicit or live release observations.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -21,6 +21,13 @@ fn reusable(matches: bool, confirmed: bool, partial: bool) -> bool {
 ))]
 fn new_layout(finished: bool, resumed: bool) -> bool {
     !finished && !resumed
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(scan => ensures
+    scan == (!finished && !checkpoint)
+))]
+fn historical_scan(finished: bool, checkpoint: bool) -> bool {
+    !finished && !checkpoint
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -64,7 +71,7 @@ pub mod runtime {
                 .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
     }
 
-    fn compose(req: Request) -> Result<Value> {
+    fn compose(req: Request, live: bool) -> Result<Value> {
         let Request {
             source,
             mathlib,
@@ -75,8 +82,8 @@ pub mod runtime {
             mut targets,
             base,
             checkpoint,
-            confirmed,
-            partials,
+            mut confirmed,
+            mut partials,
         } = req;
         if !matrix_limit(workers) || capacity == 0 || !lowercase_hex(source.as_bytes(), 40) {
             return Err("invalid report source or planning limits".into());
@@ -111,6 +118,40 @@ pub mod runtime {
             request["groups"] = checkpoint["groups"].clone();
         }
         let mut allocation = bind_report(request.clone())?;
+        if live {
+            use crate::module_promotion::runtime::{confirmed_reports, recover_rows};
+            let planned = allocation["shards"]
+                .as_object()
+                .ok_or("missing planned shards")?;
+            let mut candidates = Rows::new();
+            for (name, shard) in planned {
+                let old = if resumed {
+                    checkpoint["partials"].get(name)
+                } else {
+                    None
+                }
+                .unwrap_or(&previous[name]);
+                if matches_plan(old, shard, true) {
+                    candidates.insert(name.clone(), old.clone());
+                }
+            }
+            confirmed = confirmed_reports(&candidates)?;
+            let mut missing = Rows::new();
+            for (name, shard) in planned {
+                if !confirmed
+                    .get(name)
+                    .is_some_and(|r| eligible(r, shard, true, false))
+                {
+                    missing.insert(name.clone(), shard.clone());
+                }
+            }
+            if !missing.is_empty() {
+                let recovery = json!({"schema":"lean-module-shards-v1","version":version,"kind":"report",
+                    "source":source,"mathlib":mathlib,"shards":missing,"base_version":base["version"],
+                    "source_only":!historical_scan(finished,resumed)});
+                partials = serde_json::from_value(recover_rows(&recovery)?)?;
+            }
+        }
         let mut inherited = Rows::new();
         let mut groups = Rows::new();
         let mut saved = Rows::new();
@@ -170,11 +211,92 @@ pub mod runtime {
         Ok(json!({"plan":plan,"layout":layout}))
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Checkout {
+        mathlib: String,
+        mathlib_version: String,
+        targets: Rows,
+        base_version: Option<String>,
+        capacity: u64,
+        workers: u64,
+    }
+    fn observed(data: &[u8]) -> Result<Value> {
+        use crate::compiler_keys::runtime::checkout_reports;
+        use crate::module_promotion::runtime::{baseline, publication_inputs};
+        use std::process::Command;
+        let Checkout {
+            targets,
+            base_version,
+            mathlib,
+            mathlib_version,
+            workers,
+            capacity,
+        } = serde_json::from_slice(data)?;
+        if !matrix_limit(workers) || capacity == 0 {
+            return Err("invalid report planning limits".into());
+        }
+        let head = Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()?;
+        let source = std::str::from_utf8(&head.stdout)?.trim().to_owned();
+        if !head.status.success() || !lowercase_hex(source.as_bytes(), 40) {
+            return Err("invalid checkout HEAD".into());
+        }
+        let mut projected = checkout_reports(&serde_json::to_vec(&json!({"targets":targets}))?)?;
+        let mut targets: Rows = serde_json::from_value(projected["targets"].take())?;
+        targets.retain(|_, row| row.get("report_inputs").is_some());
+        let compiler = baseline(&["compiler".into(), format!("lean-modules-{source}").into()])?
+            .ok_or("missing published compiler index for checkout")?;
+        let mut args = vec!["report".into()];
+        let explicit = base_version.is_some();
+        if let Some(version) = base_version {
+            args.push(version.into())
+        }
+        let base = match baseline(&args)? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None if explicit => return Err("missing requested report baseline".into()),
+            None => Value::Null,
+        };
+        let mut recovered =
+            publication_inputs(json!({"kind":"report","source":source,"mathlib":mathlib,
+            "mathlib_version":mathlib_version,"capacity":capacity,"targets":targets,"base":base}))?;
+        compose(
+            Request {
+                source,
+                mathlib,
+                mathlib_version,
+                capacity,
+                workers,
+                compiler_index: serde_json::from_slice(&compiler)?,
+                targets,
+                base: recovered["base"].take(),
+                checkpoint: recovered["layout"].take(),
+                confirmed: Rows::new(),
+                partials: Rows::new(),
+            },
+            true,
+        )
+    }
+
+    pub fn observe(path: &OsStr) -> ExitCode {
+        output(
+            fs::read(path)
+                .map_err(Into::into)
+                .and_then(|data| observed(&data)),
+        )
+    }
+
     pub fn run(path: &OsStr) -> ExitCode {
-        match fs::read(path)
-            .map_err(Into::into)
-            .and_then(|data| compose(serde_json::from_slice(&data)?))
-        {
+        output(
+            fs::read(path)
+                .map_err(Into::into)
+                .and_then(|data| compose(serde_json::from_slice(&data)?, false)),
+        )
+    }
+
+    fn output(result: Result<Value>) -> ExitCode {
+        match result {
             Ok(result) => {
                 println!("{result}");
                 ExitCode::SUCCESS

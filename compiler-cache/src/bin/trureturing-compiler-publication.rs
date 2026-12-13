@@ -780,6 +780,9 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(), [cmd, _] if cmd == "report-publication-plan") {
         return report_matrix::runtime::run(&args[1]);
     }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "observe-report-plan") {
+        return report_matrix::runtime::observe(&args[1]);
+    }
     if args
         .first()
         .is_some_and(|arg| arg == "recover-module-receipts")

@@ -1009,8 +1009,23 @@ printf '%s/inventory\n' "$(pwd -P)"
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn compiler_source_keys() {
+    check_source_keys(false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn legacy_checkpoint_keys() {
+    check_source_keys(true);
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_source_keys(legacy: bool) {
     use std::os::unix::fs::PermissionsExt;
-    let d = Fixture::new("compiler-keys");
+    let d = Fixture::new(if legacy {
+        "legacy-keys"
+    } else {
+        "compiler-keys"
+    });
     assert!(
         Command::new("git")
             .args(["init", "-q"])
@@ -1074,7 +1089,11 @@ printf ']}'
             .env("HOME", &d.0)
             .env(key, value)
             .current_dir(&d.0)
-            .arg("compiler-source-keys")
+            .arg(if legacy {
+                "legacy-checkpoint-keys"
+            } else {
+                "compiler-source-keys"
+            })
             .output()
             .unwrap();
         assert_eq!(
@@ -1090,6 +1109,27 @@ printf ']}'
             Value::Null
         }
     };
+    let manifest = "lean-report-inputs.json";
+    if legacy {
+        fs::create_dir_all(d.0.join("tools/lean-inspector")).unwrap();
+        d.file("tools/lean-inspector/lakefile.lean", "-- inspector");
+        run("ELAN_TOOLCHAIN", "", false);
+        let empty = json!({"include":[],"exclude":[]});
+        let mut config = json!({
+            "schema_version":1,"config_inputs":{"include":[{"pattern":"lean-toolchain","optional":false}],"exclude":[]},
+            "inspector_sources":empty,"report_modules":empty,
+            "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+                {"pattern":manifest,"optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}
+        });
+        d.file(manifest, config.to_string());
+        run("ELAN_TOOLCHAIN", "", false);
+        config["report_execution"] = json!({"tools":["lean","lake"],"platform":["system","machine"],
+            "environment":["LEAN_OPTS","LEAN_PATH","LEAN_SRC_PATH","ELAN_TOOLCHAIN","LEAN_SYSROOT"],"toolchain":"lean-toolchain"});
+        d.file(manifest, config.to_string());
+        run("ELAN_TOOLCHAIN", "", false);
+        fs::create_dir_all(d.0.join("tools/scripts/report")).unwrap();
+        d.file("tools/scripts/report/lean-report-selection.py", "");
+    }
     let ordinary = || run("ELAN_TOOLCHAIN", "", true);
     let original = ordinary();
     assert_eq!(original["D5.Root"]["deps"], json!(["Leaf"]));
@@ -1106,6 +1146,29 @@ printf ']}'
         assert_ne!(original[n], alternate[n]);
     }
     run("LEAN_OPTS", "-Dfoo=true", false);
+    if legacy {
+        let lock = d.file("Reg/lake-manifest.json", r#"{"packages":[]}"#);
+        let locked = ordinary();
+        for n in ["D5.Root", "Leaf", "D5.Other"] {
+            assert_ne!(original[n], locked[n]);
+        }
+        fs::remove_file(lock).unwrap();
+        d.file(
+            "lakefile.toml",
+            "name='trureturing'\n[[require]]\nname='local'",
+        );
+        assert_ne!(original["Leaf"], ordinary()["Leaf"]);
+        d.file(
+            "lakefile.toml",
+            "name='trureturing'\n[[lean_lib]]\nname='D5'\nmoreLeanArgs=['-j2']",
+        );
+        let scoped = ordinary();
+        assert_eq!(original["Leaf"], scoped["Leaf"]);
+        assert_ne!(original["D5.Root"], scoped["D5.Root"]);
+        d.file("cycle", "");
+        run("ELAN_TOOLCHAIN", "", false);
+        return;
+    }
     let omega = json!({"name":"omegamath","type":"git","url":"https://github.com/the-omega-institute/omegamath.git","rev":"b".repeat(40)});
     d.file(
         "lake-manifest.json",

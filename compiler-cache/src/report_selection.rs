@@ -197,6 +197,13 @@ pub mod runtime {
         values.len() == expected.len() && expected.iter().all(|x| values.iter().any(|v| v == x))
     }
     pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
+        registered(false)
+    }
+    pub(crate) fn require_execution() -> Result<()> {
+        registered(true)?.ok_or("missing report registration")?;
+        Ok(())
+    }
+    fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
         let root = File::open(".")?;
         match file_type(&root, MANIFEST)? {
             None => return Ok(None),
@@ -247,6 +254,21 @@ pub mod runtime {
                 )
             {
                 return Err("unsupported report execution contract".into());
+            }
+        } else if require_execution {
+            return Err("missing report execution contract".into());
+        }
+        if require_execution {
+            report.expand(&root)?;
+            data.inspector_sources.expand(&root)?;
+            if let Some(paths) = &data.dependency_sources {
+                if paths
+                    .expand(&root)?
+                    .iter()
+                    .any(|path| !path.ends_with(".lean"))
+                {
+                    return Err("non-Lean dependency source".into());
+                }
             }
         }
         let mut modules = BTreeMap::new();

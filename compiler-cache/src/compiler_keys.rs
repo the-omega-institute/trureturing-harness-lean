@@ -545,7 +545,7 @@ pub mod runtime {
         }
     }
 
-    pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
+    pub(crate) fn current_environment() -> Result<crate::Environment> {
         let platform = crate::Platform {
             system: match env::consts::OS {
                 "macos" => "darwin",
@@ -554,10 +554,14 @@ pub mod runtime {
             .into(),
             machine: env::consts::ARCH.into(),
         };
-        let environment = crate::environment(Path::new("."), platform).map_err(|e| match e {
+        crate::environment(Path::new("."), platform).map_err(|e| match e {
             crate::Failure::Refused(err) => err,
             crate::Failure::Unsupported(msg) => Box::<dyn Error>::from(msg),
-        })?;
+        })
+    }
+
+    pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
+        let environment = current_environment()?;
         let (mut data, interface) = crate::source_graph::runtime::graph(args)?;
         let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
         let external: BTreeMap<String, Vec<String>> =

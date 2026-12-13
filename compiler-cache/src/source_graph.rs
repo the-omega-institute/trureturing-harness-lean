@@ -65,9 +65,9 @@ pub mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Names = BTreeSet<String>;
-    const INSPECTOR: &str = "tools/lean-inspector";
+    pub(crate) const INSPECTOR: &str = "tools/lean-inspector";
     const INTERFACE: &str = "tools/lean-inspector-interface";
-    const REG: &str = "tools/lean-inspector-reg";
+    pub(crate) const REG: &str = "tools/lean-inspector-reg";
     const TEMPLATE: &str = "LeanInformationAudit.TemplateEnrollment";
 
     #[derive(Deserialize)]
@@ -146,7 +146,7 @@ pub mod runtime {
         }
     }
 
-    fn clean_path(p: &Path) -> Result<()> {
+    pub(crate) fn clean_path(p: &Path) -> Result<()> {
         if p.as_os_str().is_empty()
             || !p.components().all(|c| matches!(c, Component::Normal(_)))
             || p.to_str().is_none_or(|s| s.contains(['\r', '\n']))
@@ -161,13 +161,13 @@ pub mod runtime {
             && path.file_name().is_some_and(|v| v != "lakefile.lean")
     }
 
-    fn digest(mut reader: impl io::Read) -> Result<String> {
+    pub(crate) fn digest(mut reader: impl io::Read) -> Result<String> {
         let mut hash = Sha256::new();
         io::copy(&mut reader, &mut hash)?;
         Ok(format!("{:x}", hash.finalize()))
     }
 
-    fn installed(root: &Path, p: &Path) -> Result<()> {
+    pub(crate) fn installed(root: &Path, p: &Path) -> Result<()> {
         clean_path(p)?;
         if !p.is_file() || p.canonicalize()? != root.join(p) {
             return Err(format!("missing or redirected source {}", p.display()).into());
@@ -182,6 +182,10 @@ pub mod runtime {
         config_dir: PathBuf,
         build: PathBuf,
         sources: Vec<PathBuf>,
+    }
+
+    pub(crate) fn interface_config(root: &Path) -> Result<PathBuf> {
+        Ok(interface_binding(root)?.map_or_else(|| PathBuf::from(INTERFACE), |b| b.config_dir))
     }
 
     fn interface_binding(root: &Path) -> Result<Option<Binding>> {

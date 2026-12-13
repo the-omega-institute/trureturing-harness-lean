@@ -2218,6 +2218,84 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_worker_snapshot() {
+    use std::os::unix::fs::symlink;
+    let d = Fixture::new("worker-snapshot");
+    d.file("lean-toolchain", "leanprover/lean4:v4.35.0\n");
+    d.file(
+        "lake-manifest.json",
+        json!({"packages":[{"name":"mathlib","rev":"a".repeat(40)}]}).to_string(),
+    );
+    let source = "tools/lean-inspector/Example.lean";
+    let module = json!({"package":"leanInspector","source":source,"build":"lean-inspector/producer","extra_builds":["more"],"shared_builds":["shared"],"conditional_backends":true,"plugin_input":true});
+    let req = json!({"plan":{"kind":"compiler","targets":{"Example":{"key":"abc"}}},"modules":{"Example":module,"Unused":{}},"schedule":{"units":{},"seeds":{"owners":{"Example":"old"}},"catalog":null}});
+    let run = |cmd: &str, input: &Value, env: &str, ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&d.0)
+            .arg(cmd)
+            .arg(d.file("request", input.to_string()))
+            .env_clear()
+            .env("LEAN_OPTS", env)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{cmd}: {out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let capture = "snapshot-compiler-workers";
+    let check = "read-compiler-workers";
+    let bare = run(capture, &req, "", true);
+    assert_eq!(bare["files"], json!({}));
+    assert_eq!(bare["seeds"], req["schedule"]["seeds"]);
+    assert_eq!(
+        bare["modules"],
+        json!({"Example":["leanInspector",source,"lean-inspector/producer",["more"],true,["shared"],true]})
+    );
+    assert_eq!(run(check, &bare, "", true), json!({"Example":module}));
+    run(capture, &req, "-Dfoo", false);
+    run(check, &bare, "-Dbar", false);
+    for dir in [
+        "Meta",
+        "build/tools-releases",
+        "tools/lean-inspector",
+        "tools/lean-inspector-reg",
+        "tools/lean-inspector-interface",
+    ] {
+        fs::create_dir_all(d.0.join(dir)).unwrap();
+    }
+    let sha = format!("{:x}", Sha256::digest(b"tools"));
+    d.file("Meta/tools-release.json", json!({"sha256":sha}).to_string());
+    let archive = d.file(&format!("build/tools-releases/{sha}.tar.gz"), "tools");
+    let src = d.file(source, "example");
+    let config = d.file("tools/lean-inspector-interface/lakefile.lean", "interface");
+    d.file("tools/lean-inspector/lakefile.toml", "producer");
+    d.file("tools/lean-inspector-reg/lake-manifest.json", "{}");
+    let snap = run(capture, &req, "", true);
+    assert_eq!(snap["files"].as_object().unwrap().len(), 6);
+    assert_eq!(run(check, &snap, "", true), json!({"Example":module}));
+    d.file("lean-toolchain", "other");
+    run(check, &snap, "", false);
+    d.file("lean-toolchain", "leanprover/lean4:v4.35.0");
+    d.file(source, "changed");
+    run(check, &snap, "", false);
+    fs::remove_file(&src).unwrap();
+    symlink(d.file("identical", "example"), &src).unwrap();
+    run(check, &snap, "", false);
+    fs::remove_file(&src).unwrap();
+    d.file(source, "example");
+    fs::remove_file(config).unwrap();
+    run(check, &snap, "", false);
+    d.file("tools/lean-inspector-interface/lakefile.lean", "interface");
+    fs::write(archive, "wrong").unwrap();
+    run(check, &snap, "", false);
+    run(capture, &req, "", false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recover_compiler_candidates() {
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("unit-recovery");

@@ -342,6 +342,18 @@ fn retry_cache_timeout(attempt: u8, time_left: bool) -> bool {
     attempt == 0 && time_left
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (supported && regular && expected > 0 && actual == expected)
+))]
+fn archive_allowed(supported: bool, regular: bool, expected: u64, actual: u64) -> bool {
+    supported && regular && expected > 0 && actual == expected
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (regular && listed_once)))]
+fn inventory_entry(regular: bool, listed_once: bool) -> bool {
+    regular && listed_once
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2020,24 +2032,60 @@ pub mod runtime {
         ))
     }
 
-    fn worker_archive(row: &Value, scratch: &Scratch) -> Result<Option<(&'static str, PathBuf)>> {
+    fn check_unit_header(path: &std::path::Path, fp: &str) -> Result<()> {
         use std::io::Read;
+        let mut header = [0u8; 75];
+        fs::File::open(path)?.read_exact(&mut header)?;
+        if !unit_header(
+            u32::from_be_bytes(header[..4].try_into()?),
+            header[74],
+            &header[10..74],
+            fp.as_bytes(),
+        ) {
+            return Err("compiler unit header differs from requested inputs".into());
+        }
+        Ok(())
+    }
+
+    fn archive_row(
+        path: &OsString,
+        receipts: &OsString,
+        key: &OsString,
+    ) -> Result<(String, Value)> {
+        use crate::compiler_receipts::runtime::{checked as check_rows, restore_inputs};
+        let (source, plan) = checked_compiler_plan(path)?;
+        let key = key.to_str().ok_or("invalid archive owner")?;
+        let received = check_rows(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
+        let mut inputs = restore_inputs(&plan, &json!([]), received)?;
+        let row = inputs["rows"]
+            .get_mut(key)
+            .ok_or("unknown archive owner")?
+            .take();
+        Ok((source, row))
+    }
+
+    fn archive_unit(row: &Value) -> Result<Option<&str>> {
+        let asset = field(row, "asset")?;
+        if asset.starts_with("compiler-unit-") {
+            let fp = field(row, "fingerprint")?;
+            if !lowercase_hex(fp.as_bytes(), 64) || asset != format!("compiler-unit-{fp}.tar.gz") {
+                return Err("invalid compiler unit identity".into());
+            }
+            Ok(Some(fp))
+        } else if field(row, "version")? == "actions-cache" {
+            Err("missing compiler unit fingerprint".into())
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn worker_archive(row: &Value, scratch: &Scratch) -> Result<Option<(&'static str, PathBuf)>> {
         let digest = field(row, "sha256")?;
         let size = row["bytes"].as_u64().unwrap_or(0);
         if !receipt_metadata(true, size, digest.as_bytes()) {
             return Err("invalid compiler download address".into());
         }
-        let asset = field(row, "asset")?;
-        let unit = asset.starts_with("compiler-unit-");
-        let unit_fp = if unit {
-            let fp = field(row, "fingerprint")?;
-            if !lowercase_hex(fp.as_bytes(), 64) || asset != format!("compiler-unit-{fp}.tar.gz") {
-                return Err("invalid compiler unit identity".into());
-            }
-            Some(fp)
-        } else {
-            None
-        };
+        let unit_fp = archive_unit(row)?;
         let file = scratch.0.join("archive");
         let mut transport = "actions-cache";
         let mut payload = file.clone();
@@ -2081,37 +2129,152 @@ pub mod runtime {
             }
         }
         if let Some(fp) = unit_fp {
-            let mut header = [0u8; 75];
-            fs::File::open(&payload)?.read_exact(&mut header)?;
-            if !unit_header(
-                u32::from_be_bytes(header[..4].try_into()?),
-                header[74],
-                &header[10..74],
-                fp.as_bytes(),
-            ) {
-                return Err("compiler unit header differs from requested inputs".into());
-            }
+            check_unit_header(&payload, fp)?;
         }
         Ok(Some((transport, payload)))
     }
 
+    fn inventory_archive(args: &[OsString]) -> Result<Value> {
+        use std::io::Read;
+        let [path, receipts, key, archive] = args else {
+            return Err("usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE".into());
+        };
+        let (source, row) = archive_row(path, receipts, key)?;
+        let size = row["bytes"].as_u64().ok_or("missing archive size")?;
+        let digest = field(&row, "sha256")?;
+        let kind = row
+            .get("artifact_kind")
+            .map_or(Some("combined"), Value::as_str);
+        let info = fs::symlink_metadata(archive)?;
+        if !archive_allowed(
+            matches!(kind, Some("combined" | "compiler")),
+            info.is_file(),
+            size,
+            info.len(),
+        ) || !receipt_metadata(true, size, digest.as_bytes())
+        {
+            return Err("invalid compiler archive metadata".into());
+        }
+        // Only parse the private copy whose complete compressed digest was checked.
+        let stage = Scratch::new()?;
+        let copy = stage.0.join("archive");
+        let mut output = fs::File::create_new(&copy)?;
+        std::io::copy(
+            &mut fs::File::open(archive)?.take(size.saturating_add(1)),
+            &mut output,
+        )?;
+        drop(output);
+        if !verified_payload(&copy, size, digest)? {
+            return Err("compiler archive digest mismatch".into());
+        }
+        if let Some(fp) = archive_unit(&row)? {
+            check_unit_header(&copy, fp)?;
+        }
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(copy)?));
+        let mut entries = tar.entries()?;
+        let mut first = entries.next().ok_or("missing shard manifest")??;
+        if !crate::compiler_receipts::manifest_allowed(
+            first.header().entry_type().is_file(),
+            first.path_bytes().as_ref() == b"shard-members.json",
+            first.size(),
+        ) {
+            return Err("invalid shard manifest".into());
+        }
+        let manifest: BTreeMap<String, Value> = serde_json::from_reader(&mut first)?;
+        let names = row["members"]
+            .as_array()
+            .ok_or("missing compiler members")?;
+        let indexed = names
+            .iter()
+            .map(|n| n.as_str().ok_or("invalid member"))
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        if indexed.is_empty()
+            || indexed.len() != names.len()
+            || !indexed
+                .iter()
+                .copied()
+                .eq(manifest.keys().map(String::as_str))
+        {
+            return Err("wrong compiler archive members".into());
+        }
+        if let Some(origins) = row.get("origins") {
+            let group = field(&row, "group")?;
+            if !origins.is_object()
+                || manifest[*indexed.first().unwrap()]["compiler_assembly"]
+                    != json!({"group":group,"origins":origins})
+            {
+                return Err("wrong compiler archive provenance".into());
+            }
+        }
+        let mut paths = BTreeSet::new();
+        for (name, member) in &manifest {
+            if !name.split('.').all(|p| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }) {
+                return Err("invalid compiler module name".into());
+            }
+            let files = member["paths"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or("empty compiler file inventory")?;
+            for file in files {
+                let path = file.as_str().ok_or("invalid compiler path")?;
+                if path.contains(['\\', '\0'])
+                    || path.split('/').any(|p| matches!(p, "" | "." | ".."))
+                    || path == "shard-members.json"
+                    || !paths.insert(path.as_bytes())
+                {
+                    return Err("unsafe or repeated compiler file".into());
+                }
+            }
+        }
+        for entry in entries {
+            let mut entry = entry?;
+            if !inventory_entry(
+                entry.header().entry_type().is_file(),
+                paths.remove(entry.path_bytes().as_ref()),
+            ) {
+                return Err("invalid compiler archive entry".into());
+            }
+            if std::io::copy(&mut entry, &mut std::io::sink())? != entry.size() {
+                return Err("truncated compiler archive".into());
+            }
+        }
+        if !paths.is_empty() {
+            return Err("missing compiler archive entries".into());
+        }
+        std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
+        verify_checkout(&source)?;
+        Ok(json!({"sha256":digest,"members":manifest}))
+    }
+
+    pub fn inventory_command(args: &[OsString]) -> ExitCode {
+        match inventory_archive(args) {
+            Ok(v) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     fn download(args: &[OsString]) -> Result<ExitCode> {
-        use crate::compiler_receipts::runtime::{checked as check_rows, restore_inputs};
         let [path, receipts, key, dest] = args else {
             return Err("usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION".into());
         };
-        let (source, plan) = checked_compiler_plan(path)?;
-        let key = key.to_str().ok_or("invalid archive owner")?;
-        let received = check_rows(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
-        let inputs = restore_inputs(&plan, &json!([]), received)?;
-        let row = inputs["rows"].get(key).ok_or("unknown archive owner")?;
+        let (source, row) = archive_row(path, receipts, key)?;
         let dest = std::path::absolute(dest)?;
         if dest.try_exists()? {
             return Err("compiler archive destination exists".into());
         }
         let parent = dest.parent().ok_or("missing compiler archive directory")?;
         let scratch = Scratch::in_directory(parent)?;
-        let result = worker_archive(row, &scratch)?;
+        let result = worker_archive(&row, &scratch)?;
         verify_checkout(&source)?;
         let Some((transport, payload)) = result else {
             return Ok(ExitCode::from(4));

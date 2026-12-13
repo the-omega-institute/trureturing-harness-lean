@@ -1,0 +1,312 @@
+//! Reconstruct the compiler coordinator's pending lanes for one source.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes == (resume && !coherent && members > 0 && recovered == members)
+))]
+fn omit_unit(resume: bool, coherent: bool, members: usize, recovered: usize) -> bool {
+    resume && !coherent && members > 0 && recovered == members
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes == (missing > 0)
+))]
+fn pending_lane(missing: usize) -> bool {
+    missing > 0
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod runtime {
+    use super::*;
+    use crate::compiler_receipts::runtime::{Selected, assembly_rows, complete_rows};
+    use crate::module_promotion::runtime::{
+        checked_compiler_plan, coherent_units, expand, load_splits, recover_rows, unit_entries,
+        verify_checkout,
+    };
+    use crate::staged_compiler::runtime::matches_plan;
+    use serde_json::{Map, Value, json};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        ffi::OsString,
+        io::Write,
+        process::ExitCode,
+    };
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    type Rows = Map<String, Value>;
+    type Splits = BTreeMap<String, Value>;
+
+    fn rows(v: &Value) -> Result<&Rows> {
+        v.as_object().ok_or_else(|| "expected compiler map".into())
+    }
+    fn text(v: &Value) -> Result<&str> {
+        v.as_str().ok_or_else(|| "expected compiler name".into())
+    }
+    fn names(v: &Value) -> Result<Vec<&str>> {
+        v.as_array()
+            .ok_or("expected compiler list")?
+            .iter()
+            .map(text)
+            .collect()
+    }
+
+    fn recover(plan: &mut Value, selected: Option<&Selected>) -> Result<(Splits, Rows)> {
+        plan["source_only"] = json!(true);
+        let original = if let Some(units) = selected {
+            let ready = assembly_rows(plan, units, true)?;
+            Some(std::mem::replace(&mut plan["shards"], ready))
+        } else {
+            None
+        };
+        let splits = if rows(&plan["shards"])?.is_empty() {
+            Splits::new()
+        } else {
+            load_splits(plan)?
+        };
+        if let Some(original) = original {
+            plan["shards"] = original;
+        }
+        expand(plan, splits.clone())?;
+        // An unassembled child still belongs to a pending lane, but has no
+        // content address to look up until its inputs are known.
+        let mut ready = if let Some(units) = selected {
+            assembly_rows(plan, units, true)?
+        } else {
+            plan["shards"].clone()
+        };
+        let mut complete = Rows::new();
+        let inherited = rows(&plan["inherited"])?;
+        let remaining = ready.as_object_mut().ok_or("missing compiler shards")?;
+        remaining.retain(|name, shard| {
+            if let Some(row) = inherited
+                .get(name)
+                .filter(|r| matches_plan(r, shard, false))
+            {
+                complete.insert(name.clone(), row.clone());
+                return false;
+            }
+            true
+        });
+        if !remaining.is_empty() {
+            let all = std::mem::replace(&mut plan["shards"], ready);
+            let recovered = recover_rows(plan)?;
+            for (name, row) in rows(&recovered)? {
+                if matches_plan(row, &plan["shards"][name], false) {
+                    complete.insert(name.clone(), row.clone());
+                }
+            }
+            plan["shards"] = all;
+        }
+        Ok((splits, complete))
+    }
+
+    fn recovered_seeds(plan: &Value, complete: &Rows) -> Result<(Rows, Rows)> {
+        let mut archives = Rows::new();
+        let mut owners = Rows::new();
+        for (group, row) in complete {
+            let key = format!("{}/{}", text(&row["version"])?, text(&row["asset"])?);
+            for name in names(&row["members"])? {
+                let target = &plan["targets"][name];
+                if target["shard"] != *group {
+                    return Err("invalid compiler shard assignment".into());
+                }
+                if target
+                    .get("compiler_input")
+                    .is_some_and(|v| v != &target["key"])
+                {
+                    continue;
+                }
+                archives.entry(key.clone()).or_insert_with(|| row.clone());
+                owners.insert(name.into(), json!(key));
+            }
+        }
+        Ok((archives, owners))
+    }
+
+    // Traverse breadth-first in dependency order so each retained unit's
+    // list of direct successors follows the coordinator's original order.
+    fn collapse(units: &Rows, warm: &Rows, resume: bool, coherent: bool) -> Result<Rows> {
+        let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
+        let mut pending = BTreeMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        for (key, unit) in units {
+            let deps = names(&unit["deps"])?;
+            let mut unique = BTreeSet::new();
+            for dep in &deps {
+                if !units.contains_key(*dep) || !unique.insert(*dep) {
+                    return Err("invalid compiler dependency".into());
+                }
+                reverse.entry(dep).or_default().push(key);
+            }
+            if deps.is_empty() {
+                queue.push_back(key.as_str())
+            }
+            pending.insert(key.as_str(), deps.len());
+        }
+        let mut kept = Rows::new();
+        let mut forwarded = BTreeMap::<&str, BTreeSet<&str>>::new();
+        while let Some(key) = queue.pop_front() {
+            let unit = &units[key];
+            let mut parents = BTreeSet::new();
+            for dep in names(&unit["deps"])? {
+                parents.extend(
+                    forwarded
+                        .get(dep)
+                        .ok_or("missing compiler prerequisite")?
+                        .iter()
+                        .copied(),
+                );
+            }
+            let members = names(&unit["members"])?;
+            if members.is_empty() {
+                return Err("empty compiler unit".into());
+            }
+            let count = members.iter().filter(|m| warm.contains_key(**m)).count();
+            if omit_unit(resume, coherent, members.len(), count) {
+                forwarded.insert(key, parents);
+            } else {
+                let mut row = unit.clone();
+                row["deps"] = json!(parents);
+                row["next"] = json!([]);
+                for parent in parents {
+                    kept.get_mut(parent).ok_or("unknown compiler parent")?["next"]
+                        .as_array_mut()
+                        .ok_or("missing successors")?
+                        .push(json!(key));
+                }
+                kept.insert(key.into(), row);
+                forwarded.insert(key, BTreeSet::from([key]));
+            }
+            for &child in reverse.get(key).into_iter().flatten() {
+                let n = pending.get_mut(child).ok_or("unknown dependent")?;
+                *n -= 1;
+                if *n == 0 {
+                    queue.push_back(child)
+                }
+            }
+        }
+        if forwarded.len() != units.len() {
+            return Err("compiler dependency cycle".into());
+        }
+        Ok(kept)
+    }
+
+    fn schedule(plan: &Value, remaining: &Rows, splits: &Splits, complete: &Rows) -> Result<Value> {
+        let mut owners = BTreeMap::new();
+        for (key, row) in remaining {
+            for name in names(&row["members"])? {
+                if owners.insert(name, key.as_str()).is_some() {
+                    return Err("duplicate compiler owner".into());
+                }
+            }
+        }
+        let mut lanes = Vec::new();
+        let mut units = BTreeSet::new();
+        let mut lane_units = Rows::new();
+        for (i, lane) in plan["lanes"]
+            .as_array()
+            .ok_or("missing lanes")?
+            .iter()
+            .enumerate()
+        {
+            let mut stack = Vec::new();
+            let mut missing = 0;
+            for group in names(lane)? {
+                let children = match splits.get(group) {
+                    Some(split) => rows(split)?.keys().map(String::as_str).collect(),
+                    None => vec![group],
+                };
+                for child in children {
+                    if complete.contains_key(child) {
+                        continue;
+                    }
+                    missing += 1;
+                    for name in names(&plan["shards"][child]["members"])? {
+                        if let Some(&key) = owners.get(name) {
+                            stack.push(key)
+                        }
+                    }
+                }
+            }
+            if pending_lane(missing) {
+                let mut needed = BTreeSet::new();
+                while let Some(unit) = stack.pop() {
+                    if needed.insert(unit) {
+                        stack.extend(names(&remaining[unit]["deps"])?)
+                    }
+                }
+                lanes.push(i);
+                lane_units.insert(i.to_string(), json!(needed));
+                units.extend(needed);
+            }
+        }
+        Ok(json!({"lanes":lanes,"units":units,"lane_units":lane_units}))
+    }
+
+    fn execute(args: &[OsString]) -> Result<Value> {
+        let (path, resume) = match args {
+            [path] => (path, false),
+            [path, option] if option == "--resume" => (path, true),
+            _ => return Err("usage: compiler-pending-shards PLAN [--resume]".into()),
+        };
+        let (source, mut original) = checked_compiler_plan(path)?;
+        let mut plan = original.clone();
+        let coherent = plan["compiler_dag"]["coherent"] == true;
+        let mut receipts = None;
+        let selected = if coherent {
+            let entries = unit_entries(&plan)?;
+            let mut parts = Vec::new();
+            let selected = coherent_units(&mut plan, &entries, &mut parts)?;
+            if resume {
+                receipts = Some(complete_rows(&plan, &selected, &entries, &parts)?);
+            }
+            Some(selected)
+        } else {
+            None
+        };
+        let (splits, complete) = recover(&mut plan, selected.as_ref())?;
+        let (archives, warm) = recovered_seeds(&plan, &complete)?;
+        let empty = Rows::new();
+        let units = plan["compiler_dag"]
+            .get("units")
+            .map(rows)
+            .transpose()?
+            .unwrap_or(&empty);
+        let remaining = collapse(units, &warm, resume, coherent)?;
+        let mut pending = schedule(&plan, &remaining, &splits, &complete)?;
+        if let Some(receipts) = receipts {
+            pending["receipts"] = receipts;
+        }
+        if resume && !coherent && original["compiler_dag"].get("seeds").is_some() {
+            let dag = &mut original["compiler_dag"];
+            dag["units"] = Value::Object(remaining);
+            for (field, entries) in [("rows", archives), ("owners", warm)] {
+                dag["seeds"][field]
+                    .as_object_mut()
+                    .ok_or("invalid compiler seeds")?
+                    .extend(entries);
+            }
+        }
+        verify_checkout(&source)?;
+        if resume {
+            Ok(json!({"pending":pending,"resume_plan":original}))
+        } else {
+            Ok(pending)
+        }
+    }
+
+    pub fn run(args: &[OsString]) -> ExitCode {
+        match execute(args).and_then(|data| {
+            Ok(std::io::stdout()
+                .lock()
+                .write_all(&serde_json::to_vec(&data)?)?)
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}

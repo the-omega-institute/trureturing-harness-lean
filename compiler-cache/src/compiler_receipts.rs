@@ -193,6 +193,9 @@ pub(crate) mod runtime {
         Ok(())
     }
     pub fn assembled(plan: &Value, selected: &Selected) -> Result<Value> {
+        assembly_rows(plan, selected, false)
+    }
+    pub(crate) fn assembly_rows(plan: &Value, selected: &Selected, partial: bool) -> Result<Value> {
         let mut owners = BTreeMap::new();
         for (key, unit) in units(plan)? {
             for name in strings(&unit["members"])? {
@@ -202,7 +205,7 @@ pub(crate) mod runtime {
             }
         }
         let mut rows = Map::new();
-        for (group, shard) in plan["shards"]
+        'group: for (group, shard) in plan["shards"]
             .as_object()
             .ok_or("missing compiler shards")?
         {
@@ -213,6 +216,7 @@ pub(crate) mod runtime {
             let mut inputs = BTreeMap::new();
             for name in strings(&shard["members"])? {
                 let digest = match owners.get(name) {
+                    Some(key) if partial && !selected.contains_key(*key) => continue 'group,
                     Some(key) => selected
                         .get(*key)
                         .ok_or_else(|| format!("missing selected compiler unit {key}"))?

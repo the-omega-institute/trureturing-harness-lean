@@ -126,7 +126,7 @@ pub mod runtime {
         }
         let mut allocation = bind_report(request.clone())?;
         if live {
-            use crate::module_promotion::runtime::{confirmed_reports, recover_rows};
+            use crate::module_promotion::runtime::{confirmed_rows, recover_rows};
             let planned = allocation["shards"]
                 .as_object()
                 .ok_or("missing planned shards")?;
@@ -142,7 +142,7 @@ pub mod runtime {
                     candidates.insert(name.clone(), old.clone());
                 }
             }
-            confirmed = confirmed_reports(&candidates)?;
+            confirmed = confirmed_rows(&candidates, true)?;
             let mut missing = Rows::new();
             for (name, shard) in planned {
                 if !confirmed

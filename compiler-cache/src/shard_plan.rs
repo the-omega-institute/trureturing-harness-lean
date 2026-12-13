@@ -201,11 +201,11 @@ pub mod runtime {
         Ok(total)
     }
 
-    fn partition(req: &Request, sizes: &Sizes) -> Result<Groups> {
+    fn partition(sizes: &Sizes, capacity: u64, previous: impl Fn(&str) -> bool) -> Result<Groups> {
         let mut initial = Groups::new();
         for name in sizes.keys() {
             let mut prefix = name.as_str();
-            while !req.previous.contains_key(prefix) {
+            while !previous(prefix) {
                 let Some((parent, _)) = prefix.rsplit_once('.') else {
                     break;
                 };
@@ -221,7 +221,7 @@ pub mod runtime {
         let mut groups = Groups::new();
         while let Some((prefix, names)) = pending.pop() {
             let mut bytes = weight(sizes, &names)?;
-            let (key, mut retained) = if split_required(names.len(), bytes, req.capacity) {
+            let (key, mut retained) = if split_required(names.len(), bytes, capacity) {
                 let mut branches = Groups::new();
                 let mut keep = Vec::new();
                 for name in names {
@@ -242,7 +242,7 @@ pub mod runtime {
                 }
                 ranked.sort_unstable();
                 for (Reverse(size), child, branch) in ranked {
-                    if bytes > req.capacity {
+                    if bytes > capacity {
                         pending.push((child, branch));
                         bytes -= size;
                     } else {
@@ -250,7 +250,7 @@ pub mod runtime {
                     }
                 }
                 (prefix, keep)
-            } else if bytes > req.capacity {
+            } else if bytes > capacity {
                 (names[0].clone(), names)
             } else {
                 (prefix, names)
@@ -278,7 +278,9 @@ pub mod runtime {
         let groups = match req.groups.take() {
             Some(g) => g,
             None if report => return Err("missing compiler groups".into()),
-            None => partition(&req, &sizes)?,
+            None => partition(&sizes, req.capacity, |prefix| {
+                req.previous.contains_key(prefix)
+            })?,
         };
         if !req.confirmed.iter().all(|g| groups.contains_key(g)) {
             return Err("unknown confirmed group".into());
@@ -331,6 +333,21 @@ pub mod runtime {
             lanes[lane].push(name);
         }
         Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
+    }
+
+    pub(crate) fn compiler_groups(request: Value) -> Result<Value> {
+        plan(serde_json::from_value(request)?)
+    }
+
+    pub(crate) fn cold_groups(owner: &str, members: &[Value], capacity: u64) -> Result<Value> {
+        let mut sizes = Sizes::new();
+        for member in members {
+            let name = member.as_str().ok_or("invalid cold member")?;
+            if sizes.insert(name.to_string(), 1).is_some() {
+                return Err("duplicate cold member".into());
+            }
+        }
+        Ok(json!(partition(&sizes, capacity, |prefix| prefix == owner)?))
     }
 
     pub(crate) fn bind_report(request: Value) -> Result<Value> {

@@ -2218,6 +2218,101 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn read_compiler_archive() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new("archive-imports");
+    let lean = dir.file(
+        "lean",
+        r#"#!/bin/sh
+set -eu
+[ "$1" = --run ] && [ -s "$2" ] || exit 8
+read -r input || [ -n "$input" ]
+case "$input" in *localTraces*) ;; *) exit 9;; esac
+printf '%s\n' "$HASH" "$TRACE"
+"#,
+    );
+    fs::set_permissions(lean, fs::Permissions::from_mode(0o755)).unwrap();
+    let hash = "0000000000000001";
+    let nil = "00000000000006bb";
+    let trace = json!({"synthetic":false,"schemaVersion":"2025-09-10",
+        "outputs":{"m":false,"o":["0000000000000001.olean"]},
+        "inputs":[["deps",[["imports",[["B transitive imports (legacy)",nil],["B:importAllArts",hash]]]]],["libs",nil]]});
+    let run = |case: &str, ok: bool| {
+        let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(enc);
+        let mut add = |suffix: &str, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            if case == "link" && suffix == "trace" {
+                h.set_entry_type(tar::EntryType::Symlink);
+            }
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            tar.append_data(&mut h, format!("pkg/lib/lean/A/Example.{suffix}"), data)
+                .unwrap();
+        };
+        add("trace", trace.to_string().as_bytes());
+        if case == "duplicate" {
+            add("trace", b"{}");
+        }
+        if case != "missing" {
+            add("olean", b"data");
+        }
+        add(
+            "olean.hash",
+            if case == "sidecar" {
+                b"0000000000000001\n"
+            } else {
+                hash.as_bytes()
+            },
+        );
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let mut req = json!({"archive":dir.file("archive",&bytes),"sha256":sha,"members":["A.Example","Missing"],
+            "modules":{"A.Example":{"build":"pkg","plugin_input":case=="plugin"},"Missing":{"build":"."}}});
+        if case == "digest" {
+            req["sha256"] = json!("0".repeat(64));
+        }
+        if case == "foreign" {
+            req["members"] = json!(["A.Example"]);
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .arg("read-compiler-archive")
+            .arg(dir.file("request", req.to_string()))
+            .env_clear()
+            .env("PATH", &dir.0)
+            .env("TMPDIR", &dir.0)
+            .env("HASH", if case == "bytes" { nil } else { hash })
+            .env("TRACE", if case == "trace" { "invalid" } else { "valid" })
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{case}: {out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return;
+        }
+        let evidence: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(evidence["archive"], sha);
+        assert_eq!(evidence["modules"].get("Missing"), Some(&Value::Null));
+        let row = &evidence["modules"]["A.Example"];
+        if matches!(case, "ok" | "plugin") {
+            assert_eq!(
+                row,
+                &json!({"parts":[hash],"imports":[["B","legacy",nil,hash]],"native":case=="plugin"})
+            );
+        } else {
+            assert!(row.is_null());
+        }
+    };
+    for case in ["ok", "plugin", "missing", "sidecar", "trace", "bytes"] {
+        run(case, true);
+    }
+    for case in ["duplicate", "link", "digest", "foreign"] {
+        run(case, false);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn classify_compiler_imports() {
     let dir = Fixture::new("compiler-imports");
     let nil = "00000000000006bb";

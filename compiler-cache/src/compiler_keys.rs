@@ -1,4 +1,4 @@
-//! Ordinary module keys for compiler publication.
+//! Module keys for compiler and report publication.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -26,6 +26,20 @@ fn satisfy(previous: usize) -> Option<usize> {
 ))]
 fn closed(expected: usize, derived: usize) -> bool {
     expected == derived
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(required => ensures
+    required == (catalog || registration || inherited)
+))]
+fn may_register(catalog: bool, registration: bool, inherited: bool) -> bool {
+    catalog || registration || inherited
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(required => ensures
+    required == (registers && !already_bound)
+))]
+fn needs_registry(registers: bool, already_bound: bool) -> bool {
+    registers && !already_bound
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -193,6 +207,115 @@ pub mod runtime {
         }
     }
 
+    fn dependency_order(graph: &BTreeMap<String, Vec<String>>) -> Result<Vec<&str>> {
+        let mut pending = BTreeMap::new();
+        let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut ready = BTreeSet::new();
+        for (name, deps) in graph {
+            pending.insert(name.as_str(), deps.len());
+            if deps.is_empty() {
+                ready.insert(name.as_str());
+            }
+            for dep in deps {
+                if !graph.contains_key(dep) {
+                    return Err(format!("missing dependency: {dep}").into());
+                }
+                reverse.entry(dep).or_default().push(name);
+            }
+        }
+        let mut order = Vec::with_capacity(graph.len());
+        while let Some(name) = ready.pop_first() {
+            order.push(name);
+            for dependent in reverse.get(name).into_iter().flatten() {
+                let count = pending.get_mut(dependent).ok_or("missing node")?;
+                *count = satisfy(*count).ok_or("duplicate dependency")?;
+                if *count == 0 {
+                    ready.insert(*dependent);
+                }
+            }
+        }
+        if !closed(graph.len(), order.len()) {
+            return Err("cycle in compiler dependencies".into());
+        }
+        Ok(order)
+    }
+
+    fn project_reports(input: Value) -> Result<Value> {
+        const REGISTRY: &str = "LeanInformationAudit.TemplateEnrollment";
+        const FORMAT: &str = "stratalint-raw-lean-report-v4";
+        let targets = input["targets"]
+            .as_object()
+            .ok_or("missing compiler targets")?;
+        let utilities = input["utilities"].as_object().ok_or("missing utilities")?;
+        let selected = input["selected"].as_object().ok_or("missing selection")?;
+        let mut graph = BTreeMap::new();
+        for (name, row) in targets {
+            graph.insert(name.clone(), serde_json::from_value(row["deps"].clone())?);
+        }
+        let mut registered = BTreeSet::new();
+        for name in dependency_order(&graph)? {
+            if may_register(
+                name == "LeanInformationAuditInterface.Contract.Catalog",
+                name == "LeanInformationAuditInterface.Contract.Registration",
+                graph[name].iter().any(|n| registered.contains(n.as_str())),
+            ) {
+                registered.insert(name);
+            }
+        }
+        let mut reports = BTreeMap::new();
+        let mut empty = BTreeMap::new();
+        for (name, path) in selected {
+            let mut row = targets.get(name).ok_or("unknown report target")?.clone();
+            let utility = utilities
+                .get(path.as_str().ok_or("invalid report path")?)
+                .unwrap_or(&Value::Null);
+            let mut deps = BTreeSet::from([name.as_str()]);
+            if !utility.is_null() {
+                deps.insert(
+                    utility["claimModule"]
+                        .as_str()
+                        .ok_or("missing claim module")?,
+                );
+            }
+            let key = |deps: &BTreeSet<&str>| -> Result<String> {
+                let mut keys = Vec::new();
+                for n in deps {
+                    let compiler = targets
+                        .get(*n)
+                        .ok_or_else(|| format!("unknown report dependency {n}"))?;
+                    keys.push((*n, compiler["key"].as_str().ok_or("missing compiler key")?));
+                }
+                fingerprint(&json!(["report-v1", name, FORMAT, utility, keys]))
+            };
+            if needs_registry(registered.contains(name.as_str()), deps.contains(REGISTRY)) {
+                // Only producer-checked empty input projections can use this alternative.
+                empty.insert(name, json!({"key":key(&deps)?,"deps":deps}));
+                deps.insert(REGISTRY);
+            }
+            row["compiler_input"] = row["key"].take();
+            row["key"] = json!(key(&deps)?);
+            row["report_inputs"] = json!(deps);
+            reports.insert(name, row);
+        }
+        Ok(json!({"targets":reports,"empty_projections":empty}))
+    }
+
+    pub fn report(file: &std::ffi::OsStr) -> ExitCode {
+        match fs::read(file)
+            .map_err(Into::into)
+            .and_then(|data| project_reports(serde_json::from_slice(&data)?))
+        {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("report targets: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     fn targets(args: &[OsString]) -> Result<Value> {
         let platform = crate::Platform {
             system: match env::consts::OS {
@@ -210,24 +333,9 @@ pub mod runtime {
         let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
         let external: BTreeMap<String, Vec<String>> =
             serde_json::from_value(data["external"].clone())?;
-        let mut pending = BTreeMap::new();
-        let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let mut ready = BTreeSet::new();
-        for (name, deps) in &graph {
-            pending.insert(name.as_str(), deps.len());
-            if deps.is_empty() {
-                ready.insert(name.as_str());
-            }
-            for dep in deps {
-                if !graph.contains_key(dep) {
-                    return Err(format!("missing dependency: {dep}").into());
-                }
-                reverse.entry(dep).or_default().push(name);
-            }
-        }
         let mut packages = BTreeMap::new();
         let mut targets: BTreeMap<&str, Value> = BTreeMap::new();
-        while let Some(name) = ready.pop_first() {
+        for name in dependency_order(&graph)? {
             let module = &data["modules"][name];
             if module["plugin_input"] != false || module["conditional_backends"] != false {
                 return Err("module needs native compiler inputs".into());
@@ -256,16 +364,6 @@ pub mod runtime {
                 keys
             ]))?;
             targets.insert(name, json!({"key":key,"deps":deps}));
-            for dependent in reverse.get(name).into_iter().flatten() {
-                let count = pending.get_mut(dependent).ok_or("missing node")?;
-                *count = satisfy(*count).ok_or("duplicate dependency")?;
-                if *count == 0 {
-                    ready.insert(*dependent);
-                }
-            }
-        }
-        if !closed(graph.len(), targets.len()) {
-            return Err("cycle in compiler dependencies".into());
         }
         data["environment"] = json!(environment);
         data["targets"] = json!(targets);

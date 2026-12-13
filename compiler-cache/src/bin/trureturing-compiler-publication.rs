@@ -735,6 +735,9 @@ fn main() -> ExitCode {
     {
         return source_graph::runtime::run(&args[1..]);
     }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "project-report-targets") {
+        return compiler_keys::runtime::report(&args[1]);
+    }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-module-shards") {
         return shard_plan::runtime::run(&args[1], false);
     }

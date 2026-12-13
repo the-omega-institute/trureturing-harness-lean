@@ -2218,6 +2218,62 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn classify_compiler_imports() {
+    let dir = Fixture::new("compiler-imports");
+    let nil = "00000000000006bb";
+    let public = "d636c7f9afd7b5da";
+    let all = "762e33ecd399e114";
+    let old = json!(["0000000000000001"]);
+    let modern = json!([
+        "0000000000000001",
+        "0000000000000002",
+        "0000000000000003",
+        "0000000000000004",
+        "0000000000000005"
+    ]);
+    let mut req = json!({
+        "graph":{"A":[],"B":["A"],"C":["A"],"D":["A"],"E":["A"],"F":[],"G":["B"],"H":["A","F"],"I":[]},
+        "records":{
+            "A":{"parts":modern,"imports":[],"native":false},
+            "B":{"parts":modern,"imports":[["A","public",nil,public]],"native":false},
+            "C":{"parts":modern,"imports":[["A","all",nil,all]],"native":false},
+            "D":{"parts":modern,"imports":[["A","all",public,all]],"native":true},
+            "E":{"parts":old,"imports":[["A","legacy",nil,all]],"native":false},
+            "F":null,
+            "G":{"parts":modern,"imports":[["B","public",nil,public]],"native":false},
+            "H":{"parts":modern,"imports":[["F","public",nil,public],["A","all",nil,public]],"native":false},
+            "I":{"parts":modern,"imports":[],"native":true}
+        }
+    });
+    let run = |req: &Value| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .arg("classify-compiler-imports")
+            .arg(dir.file("imports.json", req.to_string()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        run(&req),
+        json!({"mismatch":["D","H"],"unknown":["F","G","I"]})
+    );
+    req["records"]["C"]["imports"][0][1] = json!({"all":null});
+    assert_eq!(run(&req)["unknown"], json!(["C", "F", "G", "I"]));
+    req["records"]["C"]["imports"][0][1] = json!("all");
+    req["records"]["C"]["native"] = json!(1);
+    req["records"]["E"]["imports"][0][1] = json!("all");
+    req["records"]["B"]["imports"] = json!([]);
+    req["records"]["I"]["parts"][0] = json!("FFFFFFFFFFFFFFFF");
+    assert_eq!(
+        run(&req),
+        json!({"mismatch":["D","H"],"unknown":["B","C","E","F","I"]})
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn recover_compiler_groups() {
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("compiler-layout");

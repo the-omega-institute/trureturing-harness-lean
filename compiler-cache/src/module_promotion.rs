@@ -312,6 +312,20 @@ fn cleared(same_identity: bool, same_content: bool, no_label: bool) -> bool {
     same_identity && same_content && no_label
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (size>0 && size==actual && expected@==digest@)
+))]
+fn payload_matches(size: u64, actual: u64, expected: &[u8], digest: &[u8]) -> bool {
+    size > 0 && size == actual && equal_bytes(expected, digest)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (magic==0x1f8b0808 && end==0 && name@.len()==64 && name@==fingerprint@)
+))]
+fn unit_header(magic: u32, end: u8, name: &[u8], fingerprint: &[u8]) -> bool {
+    magic == 0x1f8b0808 && end == 0 && name.len() == 64 && equal_bytes(name, fingerprint)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -625,8 +639,10 @@ pub mod runtime {
     struct Scratch(PathBuf);
     impl Scratch {
         fn new() -> Result<Self> {
-            let path =
-                env::temp_dir().join(format!("lean-module-promotion-{}", std::process::id()));
+            Self::in_directory(&env::temp_dir())
+        }
+        fn in_directory(parent: &std::path::Path) -> Result<Self> {
+            let path = parent.join(format!("lean-module-promotion-{}", std::process::id()));
             fs::create_dir(&path)?;
             Ok(Self(path))
         }
@@ -1361,9 +1377,12 @@ pub mod runtime {
                 .output()?,
         )?;
         Ok(bytes.len() == 75
-            && bytes[..4] == [0x1f, 0x8b, 8, 8]
-            && bytes[10..74] == *fp.as_bytes()
-            && bytes[74] == 0)
+            && unit_header(
+                u32::from_be_bytes(bytes[..4].try_into()?),
+                bytes[74],
+                &bytes[10..74],
+                fp.as_bytes(),
+            ))
     }
 
     fn recover_bytes(args: &[OsString]) -> Result<Vec<u8>> {
@@ -1804,16 +1823,21 @@ pub mod runtime {
         Ok(())
     }
 
-    pub(crate) fn cache_catalog(id: &str, size: u64) -> Result<Option<Vec<u8>>> {
-        let scratch = Scratch::new()?;
-        let file = scratch.0.canonicalize()?.join("catalog.json");
+    fn cache_get(
+        kind: &str,
+        id: &str,
+        digest: &str,
+        size: u64,
+        scratch: &Scratch,
+        file: &std::path::Path,
+    ) -> Result<bool> {
         let mut cmd = Command::new("node");
         cmd.args([
             ".github/actions/lean-cache-shards/run.mjs",
             "compiler-cache-get",
-            "catalog",
+            kind,
             id,
-            id,
+            digest,
             &size.to_string(),
         ])
         .arg(&file);
@@ -1825,9 +1849,18 @@ pub mod runtime {
         }
         let out = cmd.output()?;
         if out.status.code() == Some(4) {
-            return Ok(None);
+            return Ok(false);
         }
         checked(out)?;
+        Ok(true)
+    }
+
+    pub(crate) fn cache_catalog(id: &str, size: u64) -> Result<Option<Vec<u8>>> {
+        let scratch = Scratch::new()?;
+        let file = scratch.0.canonicalize()?.join("catalog.json");
+        if !cache_get("catalog", id, id, size, &scratch, &file)? {
+            return Ok(None);
+        }
         if fs::metadata(&file)?.len() != size {
             return Err("compiler catalog length mismatch".into());
         }
@@ -1836,6 +1869,137 @@ pub mod runtime {
             return Err("compiler catalog digest mismatch".into());
         }
         Ok(Some(bytes))
+    }
+
+    fn verified_payload(path: &std::path::Path, size: u64, digest: &str) -> Result<bool> {
+        let info = fs::symlink_metadata(path)?;
+        if !info.is_file() || info.len() != size {
+            return Ok(false);
+        }
+        let mut hasher = Sha256::new();
+        let actual = std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+        let computed = format!("{:x}", hasher.finalize());
+        Ok(payload_matches(
+            size,
+            actual,
+            digest.as_bytes(),
+            computed.as_bytes(),
+        ))
+    }
+
+    fn worker_archive(row: &Value, scratch: &Scratch) -> Result<Option<(&'static str, PathBuf)>> {
+        use std::io::Read;
+        let digest = field(row, "sha256")?;
+        let size = row["bytes"].as_u64().unwrap_or(0);
+        if !receipt_metadata(true, size, digest.as_bytes()) {
+            return Err("invalid compiler download address".into());
+        }
+        let asset = field(row, "asset")?;
+        let unit = asset.starts_with("compiler-unit-");
+        let unit_fp = if unit {
+            let fp = field(row, "fingerprint")?;
+            if !lowercase_hex(fp.as_bytes(), 64) || asset != format!("compiler-unit-{fp}.tar.gz") {
+                return Err("invalid compiler unit identity".into());
+            }
+            Some(fp)
+        } else {
+            None
+        };
+        let file = scratch.0.join("archive");
+        let mut transport = "actions-cache";
+        let mut payload = file.clone();
+        if field(row, "version")? == "actions-cache" {
+            let fp = unit_fp.ok_or("missing compiler unit fingerprint")?;
+            let id = match row.get("cache_id") {
+                Some(_) => field(row, "cache_id")?,
+                None => fp,
+            };
+            if !lowercase_hex(id.as_bytes(), 64) {
+                return Err("invalid compiler cache ID".into());
+            }
+            if !cache_get("unit", id, digest, size, scratch, &file)? {
+                return Ok(None);
+            }
+            if !verified_payload(&file, size, digest)? {
+                return Err("invalid compiler cache payload".into());
+            }
+        } else {
+            let key = field(row, "key")?;
+            let cached = env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Ok("1")
+                && Command::new("node")
+                    .args([
+                        ".github/actions/lean-cache-shards/run.mjs",
+                        "module-get",
+                        key,
+                        digest,
+                    ])
+                    .arg(&file)
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+                && verified_payload(&file, size, digest).unwrap_or(false);
+            if !cached {
+                // A failed optional cache read may leave a partial archive.
+                payload = scratch.0.join("release");
+                Catalogs::default().fetch_compiler(row, &payload)?;
+                if !verified_payload(&payload, size, digest)? {
+                    return Err("invalid compiler release payload".into());
+                }
+                transport = "github-release";
+            }
+        }
+        if let Some(fp) = unit_fp {
+            let mut header = [0u8; 75];
+            fs::File::open(&payload)?.read_exact(&mut header)?;
+            if !unit_header(
+                u32::from_be_bytes(header[..4].try_into()?),
+                header[74],
+                &header[10..74],
+                fp.as_bytes(),
+            ) {
+                return Err("compiler unit header differs from requested inputs".into());
+            }
+        }
+        Ok(Some((transport, payload)))
+    }
+
+    fn download(args: &[OsString]) -> Result<ExitCode> {
+        use crate::compiler_receipts::runtime::{checked as check_rows, restore_inputs};
+        let [path, receipts, key, dest] = args else {
+            return Err("usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION".into());
+        };
+        let (source, plan) = checked_compiler_plan(path)?;
+        let key = key.to_str().ok_or("invalid archive owner")?;
+        let received = check_rows(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
+        let inputs = restore_inputs(&plan, &json!([]), received)?;
+        let row = inputs["rows"].get(key).ok_or("unknown archive owner")?;
+        let dest = std::path::absolute(dest)?;
+        if dest.try_exists()? {
+            return Err("compiler archive destination exists".into());
+        }
+        let parent = dest.parent().ok_or("missing compiler archive directory")?;
+        let scratch = Scratch::in_directory(parent)?;
+        let result = worker_archive(row, &scratch)?;
+        verify_checkout(&source)?;
+        let Some((transport, payload)) = result else {
+            return Ok(ExitCode::from(4));
+        };
+        // Keep publication atomic and never replace an existing destination.
+        fs::hard_link(payload, dest)?;
+        println!(
+            "{}",
+            json!({"source":transport,"sha256":row["sha256"],"bytes":row["bytes"]})
+        );
+        Ok(ExitCode::SUCCESS)
+    }
+
+    pub fn fetch_command(args: &[OsString]) -> ExitCode {
+        match download(args) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     pub(crate) fn coherent_units(

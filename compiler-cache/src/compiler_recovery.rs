@@ -158,7 +158,7 @@ pub(crate) mod runtime {
 
     // Normalize legacy rows for the same dependency and checkpoint selector used
     // by physical assembly. A v1 identity has no compatible archive.
-    fn units(catalog: &Value, coherent: bool) -> Result<Rows> {
+    pub(crate) fn units(catalog: &Value, coherent: bool) -> Result<Rows> {
         let mut result = Rows::new();
         let mathlib = &catalog["mathlib"];
         for (key, row) in catalog["units"]

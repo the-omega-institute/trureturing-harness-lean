@@ -322,8 +322,19 @@ pub mod runtime {
         if covered.len() != sizes.len() {
             return Err("incomplete shard layout".into());
         }
+        let lanes = distribute(missing, req.workers)?;
+        Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
+    }
+
+    pub(crate) fn distribute(
+        mut missing: Vec<(Reverse<u64>, String)>,
+        workers: usize,
+    ) -> Result<Vec<Vec<String>>> {
+        if workers == 0 {
+            return Err("missing workers".into());
+        }
         missing.sort_unstable();
-        let mut loads = vec![0u64; req.workers.min(missing.len())];
+        let mut loads = vec![0u64; workers.min(missing.len())];
         let mut lanes = vec![Vec::new(); loads.len()];
         for (Reverse(size), name) in missing {
             let lane = lightest(&loads);
@@ -332,7 +343,7 @@ pub mod runtime {
                 .ok_or("worker load overflow")?;
             lanes[lane].push(name);
         }
-        Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
+        Ok(lanes)
     }
 
     pub(crate) fn compiler_groups(request: Value) -> Result<Value> {

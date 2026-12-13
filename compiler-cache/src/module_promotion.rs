@@ -1783,6 +1783,27 @@ pub mod runtime {
         Ok(serde_json::from_slice(&fs::read(file)?)?)
     }
 
+    pub(crate) fn put_catalog(data: &[u8]) -> Result<()> {
+        let scratch = Scratch::new()?;
+        let file = scratch.0.canonicalize()?.join("catalog.json");
+        fs::write(&file, data)?;
+        let id = sha(data);
+        checked(
+            Command::new("node")
+                .args([
+                    ".github/actions/lean-cache-shards/run.mjs",
+                    "compiler-cache-put",
+                    "catalog",
+                    &id,
+                    &id,
+                    &data.len().to_string(),
+                ])
+                .arg(file)
+                .output()?,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn cache_catalog(id: &str, size: u64) -> Result<Option<Vec<u8>>> {
         let scratch = Scratch::new()?;
         let file = scratch.0.canonicalize()?.join("catalog.json");
@@ -2022,6 +2043,54 @@ pub mod runtime {
         let source = head.trim_end();
         verify_checkout(source)?;
         Ok(source.to_owned())
+    }
+
+    pub(crate) fn store_compiler_metadata(
+        plan: &Value,
+        layout: Option<&[u8]>,
+        data: &[u8],
+    ) -> Result<()> {
+        let tag = field(plan, "version")?;
+        let source = field(plan, "source")?;
+        verify_checkout(source)?;
+        let release = match optional(&format!("releases/tags/{tag}"))? {
+            Some(release) => release,
+            None if layout.is_some() => create_release(tag, source, false)?,
+            None => return Err("missing compiler publication".into()),
+        };
+        check_source(&release, tag, source)?;
+        let catalog = assets(&release)?;
+        if layout.is_none() {
+            if let Some(index) = catalog.get(FINAL).filter(|a| a["state"] == "uploaded") {
+                let saved: Value = serde_json::from_slice(&read_bytes(index)?)?;
+                check_index_identity(&saved, tag, source, "compiler")?;
+            } else {
+                let asset = catalog
+                    .get("publication-layout.json")
+                    .ok_or("missing prior compiler coordinates")?;
+                let saved: Value = serde_json::from_slice(&read_bytes(asset)?)?;
+                validate_layout(&saved, plan, tag)?;
+                if saved["capacity"] != plan["capacity"]
+                    || saved["base_version"] != plan["base_version"]
+                {
+                    return Err("compiler checkpoint coordinates changed".into());
+                }
+            }
+        }
+        for (name, bytes) in [
+            ("publication-layout.json", layout),
+            ("compiler-plan-v2.json", Some(data)),
+        ] {
+            let Some(bytes) = bytes else { continue };
+            verify_checkout(source)?;
+            let digest = format!("sha256:{}", sha(bytes));
+            let stored = store_index(&release, tag, name, bytes, &digest)?;
+            if !equal_bytes(&read_bytes(&stored)?, bytes) {
+                return Err("stored compiler metadata differs from plan".into());
+            }
+            check_source(&release, tag, source)?;
+        }
+        verify_checkout(source)
     }
 
     pub(crate) fn publish_report_layout(plan: &Value, layout: &Value) -> Result<()> {

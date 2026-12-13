@@ -17,6 +17,66 @@ fn baseline_identity(schema: bool, version: bool, source: bool, kind: bool) -> b
     schema && version && source && kind
 }
 
+enum IndexChoice {
+    Candidate,
+    Final,
+    Base,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(choice => ensures
+    (choice is Candidate) == (!same && candidate),
+    (choice is Final) == (!same && !candidate && promoted),
+    (choice is Base) == (same || (!candidate && !promoted))
+))]
+fn choose_index(same: bool, candidate: bool, promoted: bool) -> IndexChoice {
+    if same {
+        IndexChoice::Base
+    } else if candidate {
+        IndexChoice::Candidate
+    } else if promoted {
+        IndexChoice::Final
+    } else {
+        IndexChoice::Base
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (kind && version && mathlib && capacity > 0 && expected@ == actual@)
+))]
+fn layout_matches(
+    kind: bool,
+    version: bool,
+    mathlib: bool,
+    capacity: u64,
+    expected: &[u8],
+    actual: &[u8],
+) -> bool {
+    kind && version && mathlib && capacity > 0 && equal_bytes(expected, actual)
+}
+
+// Sorted target positions must form exactly 0..count, including multiplicity.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (positions@.len() == count && forall|i:int| 0 <= i < positions@.len() ==> #[trigger] positions@[i] == i)
+))]
+fn exact_membership(positions: &[usize], count: usize) -> bool {
+    if positions.len() != count {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= positions@.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] positions@[j] == j,
+        decreases positions.len() - i
+    ))]
+    while i < positions.len() {
+        if positions[i] != i {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (compiler && verified)
 ))]
@@ -745,15 +805,218 @@ pub mod runtime {
         let catalog = assets(&release)?;
         let bytes = read_bytes(catalog.get(FINAL).ok_or("missing published index")?)?;
         let index: Value = serde_json::from_slice(&bytes)?;
+        check_index_identity(&index, tag, &source, kind)?;
+        Ok(Some(bytes))
+    }
+
+    fn check_index_identity(index: &Value, tag: &str, source: &str, kind: &str) -> Result<()> {
         if !baseline_identity(
             index["schema"] == "lean-module-shards-v1",
             index["version"] == tag,
             index["source"] == source,
-            index.get("kind").map_or(!report, |v| v == kind),
+            index.get("kind").map_or(kind == "compiler", |v| v == kind),
         ) {
             return Err("published index identity differs from version".into());
         }
-        Ok(Some(bytes))
+        Ok(())
+    }
+
+    fn validate_base(base: &Value, kind: &str) -> Result<()> {
+        if !base.is_null() {
+            let source = field(base, "source")?;
+            let tag = field(base, "version")?;
+            if !addressed_tag(tag.as_bytes(), source.as_bytes(), kind == "report")
+                || !base["targets"].is_object()
+                || !base["shards"].is_object()
+            {
+                return Err("invalid publication base".into());
+            }
+            check_index_identity(base, tag, source, kind)?;
+        }
+        Ok(())
+    }
+
+    fn original_index(tag: &str, kind: &str) -> Result<Value> {
+        let source = tag
+            .get(13..53)
+            .filter(|s| addressed_tag(tag.as_bytes(), s.as_bytes(), kind == "report"))
+            .ok_or("invalid original publication version")?;
+        let release = get(&format!("releases/tags/{tag}"))?;
+        check_source(&release, tag, source)?;
+        let catalog = assets(&release)?;
+        let asset = catalog
+            .get(FINAL)
+            .ok_or("missing original module publication base")?;
+        let index = serde_json::from_slice(&read_bytes(asset)?)?;
+        check_index_identity(&index, tag, source, kind)?;
+        validate_base(&index, kind)?;
+        Ok(index)
+    }
+
+    fn validate_layout(layout: &Value, req: &Value, tag: &str) -> Result<()> {
+        use crate::shard_plan::runtime::valid_name;
+        use crate::staged_compiler::runtime::fingerprint;
+        let targets = req["targets"].as_object().ok_or("missing targets")?;
+        let mut positions = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for (i, (name, row)) in targets.iter().enumerate() {
+            positions.insert(name.as_str(), i);
+            inputs.push(json!([name, field(row, "key")?]));
+        }
+        let expected = fingerprint(&json!([
+            ["lean-module-shards-v1", req["kind"]],
+            req["mathlib"],
+            inputs
+        ]))?;
+        if !layout_matches(
+            layout["kind"] == req["kind"],
+            layout["version"] == tag,
+            field(layout, "mathlib_version")? == field(req, "mathlib_version")?,
+            layout["capacity"].as_u64().unwrap_or(0),
+            expected.as_bytes(),
+            field(layout, "fingerprint")?.as_bytes(),
+        ) || !layout["partials"].is_object()
+        {
+            return Err("module publication layout differs from checkout".into());
+        }
+        let mut covered = Vec::new();
+        for (name, members) in layout["groups"].as_object().ok_or("missing groups")? {
+            let group = members.as_array().ok_or("invalid group members")?;
+            if !valid_name(name) || group.is_empty() {
+                return Err("invalid publication group".into());
+            }
+            for member in group {
+                let key = member.as_str().ok_or("invalid group member")?;
+                covered.push(*positions.get(key).ok_or("unknown group member")?);
+            }
+        }
+        covered.sort_unstable();
+        if !exact_membership(&covered, targets.len()) {
+            return Err("incomplete or overlapping publication groups".into());
+        }
+        Ok(())
+    }
+
+    fn publication_inputs(mut req: Value) -> Result<Value> {
+        let mut base = req
+            .as_object_mut()
+            .ok_or("invalid request")?
+            .remove("base")
+            .unwrap_or_default();
+        let kind = field(&req, "kind")?;
+        let suffix = match kind {
+            "compiler" => "",
+            "report" => "-report",
+            _ => return Err("invalid module kind".into()),
+        };
+        let source = field(&req, "source")?;
+        if !commit_id(source.as_bytes()) || !req["capacity"].as_u64().is_some_and(|n| n > 0) {
+            return Err("invalid publication inputs".into());
+        }
+        let targets = req["targets"].as_object().ok_or("missing targets")?;
+        field(&req, "mathlib")?;
+        field(&req, "mathlib_version")?;
+        validate_base(&base, kind)?;
+        let tag = format!("lean-modules-{source}{suffix}");
+        let same = base["version"] == tag;
+        let complete = |index: &Value| {
+            index["source"] == source
+                && index["targets"]
+                    .as_object()
+                    .is_some_and(|old| old.keys().eq(targets.keys()))
+        };
+        let mixed = |index: &Value| {
+            kind == "compiler" && index["source"] == source && index.get("kind").is_none()
+        };
+        let release = if same && (complete(&base) || mixed(&base)) {
+            None
+        } else {
+            optional(&format!("releases/tags/{tag}"))?
+        };
+        let catalog = if let Some(release) = &release {
+            check_source(release, &tag, source)?;
+            assets(release)?
+        } else {
+            BTreeMap::new()
+        };
+        let uploaded = |name: &str| catalog.get(name).is_some_and(|a| a["state"] == "uploaded");
+        let selected = match choose_index(same, uploaded(CANDIDATE), uploaded(FINAL)) {
+            IndexChoice::Base => None,
+            IndexChoice::Candidate => Some(CANDIDATE),
+            IndexChoice::Final => Some(FINAL),
+        };
+        let mut digest = None;
+        if let Some(name) = selected {
+            let bytes = read_bytes(catalog[name])?;
+            base = serde_json::from_slice(&bytes)?;
+            check_index_identity(&base, &tag, source, kind)?;
+            validate_base(&base, kind)?;
+            digest = Some(sha(&bytes));
+        }
+        let finished = complete(&base);
+        let historical = mixed(&base);
+        let mut layout = Value::Null;
+        if historical {
+            for (name, row) in base["targets"]
+                .as_object()
+                .ok_or("missing historical targets")?
+            {
+                let input = row.get("compiler_input").unwrap_or(&row["key"]);
+                if input.as_str().is_none() || input != &req["targets"][name]["key"] {
+                    return Err(
+                        "historical module publication differs from current compiler inputs".into(),
+                    );
+                }
+            }
+        } else if let Some(asset) = catalog.get("publication-layout.json").filter(|_| !finished) {
+            if !missing_plan(
+                true,
+                asset["state"] == "starter",
+                asset["size"].as_u64().ok_or("invalid layout size")?,
+            ) {
+                layout = serde_json::from_slice(&read_bytes(asset)?)?;
+                validate_layout(&layout, &req, &tag)?;
+                let original = layout.get("base_version").ok_or("missing layout base")?;
+                if original != &base["version"] {
+                    base = if original.is_null() {
+                        Value::Null
+                    } else {
+                        original_index(original.as_str().ok_or("invalid layout base")?, kind)?
+                    };
+                }
+            }
+        }
+        let settings = if layout.is_null() { &req } else { &layout };
+        let value = json!({"base":base,"layout":layout,"finished":finished,"historical_index":historical,
+            "capacity":settings["capacity"],"legacy":settings["legacy"]});
+        if let (Some(digest), Some(path)) = (
+            digest,
+            env::var_os("GITHUB_OUTPUT").filter(|p| !p.is_empty()),
+        ) {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            writeln!(file, "candidate_sha256={digest}")?;
+        }
+        Ok(value)
+    }
+
+    pub fn recover_layout(request: &std::ffi::OsStr) -> ExitCode {
+        match fs::read(request)
+            .map_err(Into::into)
+            .and_then(|data| publication_inputs(serde_json::from_slice(&data)?))
+        {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("publication layout: {e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     pub fn read_baseline(args: &[OsString]) -> ExitCode {

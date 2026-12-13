@@ -533,6 +533,203 @@ esac
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn recover_immutable_publication_layout() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("layout");
+    let gh = d.file("gh", r#"#!/bin/sh
+set -eu
+[ "$1" = api ] && [ "$2" = --allow-escape-sequences ] || exit 8
+case "$3" in
+    */releases/tags/"$TAG")
+        if [ "$CASE" = first ]; then echo "(HTTP 404)" >&2; exit 1; fi
+        if [ "$CASE" = local ]; then exit 7; fi
+        cat "$FIX/current" ;;
+    */releases/tags/"$OLD")
+        if [ "$CASE" = missing ]; then echo "(HTTP 404)" >&2; exit 1; fi
+        cat "$FIX/original" ;;
+    */git/ref/tags/*)
+        tag=${3##*/}
+        sha=${tag#lean-modules-}
+        if [ "$CASE" = ref ]; then sha=bad; fi
+        printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "$tag" "${sha%-report}" ;;
+    */releases/assets/*) cat "$FIX/${3##*/}" ;;
+    *) exit 9 ;;
+esac
+"#);
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let source = "a".repeat(40);
+    let prior = "b".repeat(40);
+    let advanced = "c".repeat(40);
+    let hash = |v: &Value| format!("{:x}", Sha256::digest(v.to_string().as_bytes()));
+    let asset = |name: &str, id: u64, v: &Value| {
+        d.file(&id.to_string(), v.to_string());
+        json!({"name":name,"id":id,"state":"uploaded","size":v.to_string().len(),"digest":format!("sha256:{}",hash(v))})
+    };
+    for kind in ["compiler", "report"] {
+        let suffix = if kind == "report" { "-report" } else { "" };
+        let version = |s: &str| format!("lean-modules-{s}{suffix}");
+        let tag = version(&source);
+        let old = version(&prior);
+        let index = |s: &str| json!({"schema":"lean-module-shards-v1","source":s,"version":version(s),"kind":kind,"targets":{"A":{"key":"k","shard":"S"}},"shards":{"S":{"members":["A"]}}});
+        let fp = hash(&json!([
+            ["lean-module-shards-v1", kind],
+            "math",
+            [["A", "k"]]
+        ]));
+        for case in [
+            "candidate",
+            "final",
+            "original",
+            "empty",
+            "local",
+            "historical",
+            "cold",
+            "first",
+            "bad-input",
+            "corrupt",
+            "kind",
+            "version",
+            "mathlib",
+            "fingerprint",
+            "duplicate",
+            "unknown",
+            "absent",
+            "missing",
+            "ref",
+            "wrong-index",
+            "bad-capacity",
+        ] {
+            if kind == "report" && matches!(case, "historical" | "bad-input") {
+                continue;
+            }
+            let mut req = json!({"source":source,"kind":kind,"mathlib":"math","mathlib_version":"m1","capacity":40,
+                "base":index(&advanced),"targets":{"A":{"key":"k"}}});
+            let mut layout = json!({"kind":kind,"version":tag,"mathlib_version":"m1","base_version":old,"capacity":21,"legacy":{"targets":{}},"partials":{"S":{}},"groups":{"S":["A"]},"fingerprint":fp});
+            let mut candidate = index(&source);
+            match case {
+                "local" => req["base"] = candidate.clone(),
+                "first" => {
+                    req.as_object_mut().unwrap().remove("base");
+                }
+                "historical" | "bad-input" => {
+                    candidate.as_object_mut().unwrap().remove("kind");
+                    candidate["targets"]["A"]["compiler_input"] =
+                        json!(if case == "bad-input" { "changed" } else { "k" });
+                }
+                "wrong-index" => candidate["source"] = json!(prior),
+                "empty" => layout["base_version"] = Value::Null,
+                "kind" => layout["kind"] = json!("other"),
+                "version" => layout["version"] = json!(old),
+                "mathlib" => layout["mathlib_version"] = json!("m2"),
+                "bad-capacity" => layout["capacity"] = json!(0),
+                "fingerprint" => layout["fingerprint"] = json!("bad"),
+                "duplicate" => layout["groups"]["S"] = json!(["A", "A"]),
+                "unknown" => layout["groups"]["S"] = json!(["B"]),
+                "absent" => layout["groups"] = json!({}),
+                _ => {}
+            }
+            let mut rows = vec![asset("publication-layout.json", 10, &layout)];
+            if case == "cold" {
+                rows[0]["state"] = json!("starter");
+                rows[0]["size"] = json!(0);
+            }
+            if matches!(
+                case,
+                "candidate" | "corrupt" | "historical" | "bad-input" | "wrong-index"
+            ) {
+                rows.push(asset("candidate-index.json", 11, &candidate));
+                if case == "corrupt" {
+                    d.file("11", "bad");
+                }
+            }
+            if matches!(case, "final" | "candidate" | "corrupt") {
+                let mut final_index = index(&source);
+                final_index["final"] = json!(true);
+                rows.push(asset("index.json", 12, &final_index));
+            }
+            let catalog = |t: &str, assets: Vec<Value>| {
+                json!({"tag_name":t,"draft":false,"prerelease":false,"assets":assets}).to_string()
+            };
+            d.file("current", catalog(&tag, rows));
+            d.file(
+                "original",
+                catalog(&old, vec![asset("index.json", 13, &index(&prior))]),
+            );
+            let output = d.file("output", "");
+            let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                .env_clear()
+                .env("FIX", &d.0)
+                .env("TAG", &tag)
+                .env("OLD", &old)
+                .env("CASE", case)
+                .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+                .env("GITHUB_OUTPUT", &output)
+                .arg("recover-publication-layout")
+                .arg(d.file("request", req.to_string()))
+                .output()
+                .unwrap();
+            let receipt = fs::read_to_string(output).unwrap();
+            let ok = matches!(
+                case,
+                "candidate"
+                    | "final"
+                    | "original"
+                    | "empty"
+                    | "local"
+                    | "historical"
+                    | "cold"
+                    | "first"
+            );
+            assert_eq!(result.status.success(), ok, "{kind} {case} {result:?}");
+            if !ok {
+                assert!(result.stdout.is_empty() && receipt.is_empty());
+                continue;
+            }
+            let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+            if matches!(case, "candidate" | "final" | "historical") {
+                assert_eq!(
+                    receipt,
+                    format!("candidate_sha256={}\n", hash(&value["base"]))
+                );
+                assert_eq!(value["base"]["final"] == true, case == "final");
+            } else {
+                assert!(receipt.is_empty());
+            }
+            match case {
+                "first" => {
+                    assert!(value["base"].is_null() && value["layout"].is_null());
+                    assert_eq!(value["finished"], false);
+                }
+                "original" | "empty" => {
+                    assert_eq!(
+                        value["base"],
+                        if case == "original" {
+                            index(&prior)
+                        } else {
+                            Value::Null
+                        }
+                    );
+                    assert_eq!(value["layout"], layout);
+                    assert_eq!(value["capacity"], 21);
+                    assert_eq!(value["legacy"], layout["legacy"]);
+                }
+                "cold" => {
+                    assert_eq!(value["base"], index(&advanced));
+                    assert_eq!(value["capacity"], 40);
+                    assert!(value["layout"].is_null());
+                }
+                "historical" => assert_eq!(value["historical_index"], true),
+                _ => {
+                    assert_eq!(value["finished"], true);
+                    assert!(value["layout"].is_null());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_source_graph() {
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("compiler-graph");

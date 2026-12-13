@@ -99,7 +99,7 @@ pub mod runtime {
         confirmed: BTreeSet<String>,
     }
 
-    fn valid_name(name: &str) -> bool {
+    pub(crate) fn valid_name(name: &str) -> bool {
         name.split('.').all(|s| {
             !s.is_empty()
                 && s.bytes()

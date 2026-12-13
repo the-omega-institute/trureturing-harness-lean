@@ -85,7 +85,7 @@ pub mod runtime {
         report_execution: Option<Execution>,
     }
 
-    fn directory(root: &File, prefix: &str) -> Result<Option<File>> {
+    pub(crate) fn directory(root: &File, prefix: &str) -> Result<Option<File>> {
         let mut dir = root.try_clone()?;
         for part in prefix.split('/').filter(|s| !s.is_empty()) {
             match fs::openat(&dir, part, DIRECTORY, Mode::empty()) {

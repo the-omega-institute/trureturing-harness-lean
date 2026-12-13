@@ -25,6 +25,9 @@ mod report_selection;
 #[path = "../utility_inputs.rs"]
 mod utility_inputs;
 
+#[path = "../utility_workspace.rs"]
+mod utility_workspace;
+
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
 
@@ -746,6 +749,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "report-utility-inputs") {
         return utility_inputs::runtime::run(&args[1]);
+    }
+    if args.first().is_some_and(|cmd| cmd == "report-utility-workspace") {
+        return utility_workspace::runtime::run(&args[1..]);
     }
     if matches!(args.as_slice(), [cmd] if cmd == "select-report-modules") {
         return report_selection::runtime::run();

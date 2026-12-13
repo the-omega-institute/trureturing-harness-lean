@@ -1150,6 +1150,113 @@ printf ']}'
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn capture_report_workspace() {
+    let d = Fixture::new("report-workspace");
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(&d.0)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let run = |args: &[&str], ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&d.0)
+            .arg("report-utility-workspace")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let header = |fields: &str| {
+        format!(
+            "/- GID: D5/S0/Foo/Test\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis={fields}\n   digest: value -/\n"
+        )
+    };
+    git(&["init", "-q"]);
+    fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
+    fs::create_dir(d.0.join("Reg")).unwrap();
+    let subdir = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        .current_dir(d.0.join("D5"))
+        .arg("report-utility-workspace")
+        .output()
+        .unwrap();
+    assert!(!subdir.status.success() && subdir.stdout.is_empty());
+    let root = "D5/S0/Foo/Root.lean";
+    let claim = "D5/S0/Foo/Claim.lean";
+    d.file(root, "import D5.Wrong");
+    d.file(claim, "old bytes");
+    d.file(".gitignore", "D5/Ignore.lean\n");
+    git(&["add", "D5"]);
+    d.file(claim, "new bytes\r\n");
+    d.file("D5/Ignore.lean", [255]);
+    d.file(root,header("consumer=D5/S0/Foo/Input.x")+"module\n/- /- import D5.Fake -/ -/\npublic meta import all Reg.\u{ab}Proof\u{bb}\nimport Mathlib\ndef z := \"import D5.Missing\"\n");
+    d.file(
+        "D5/S0/Foo/Input.lean",
+        header("consumer=D5/S0/Foo/Absent.x"),
+    );
+    d.file("Reg/Proof.lean", "import D5.S0.Foo.Child\n");
+    d.file(
+        "D5/S0/Foo/Child.lean",
+        header("refutes=task:D5-T0001; result=D5/S0/Foo/Other.x; claim=D5/S0/Foo/Claim.c")
+            + "import D5.S0.Foo.Root\n",
+    );
+    let all = run(&[], true);
+    assert_eq!(
+        all["utilities"]["D5/S0/Foo/Child.lean"]["claimSourceSha256"],
+        format!("sha256:{:x}", Sha256::digest(b"new bytes\r\n"))
+    );
+    let args = ["--targets", "D5.S0.Foo.Root D5.S0.Foo.Root"];
+    let scoped = run(&args, true);
+    assert_eq!(
+        scoped["modules"],
+        json!([
+            "D5.S0.Foo.Child",
+            "D5.S0.Foo.Claim",
+            "D5.S0.Foo.Input",
+            "D5.S0.Foo.Root",
+            "Reg.Proof"
+        ])
+    );
+    assert_eq!(scoped["utilities"], all["utilities"]);
+    for bad in [
+        "",
+        "Reg.Missing",
+        "D5.S0.Foo.Input",
+        "D5.S0.Foo.Child",
+        "Mathlib",
+        "../",
+    ] {
+        run(&["--targets", bad], false);
+    }
+    for invalid in [
+        "import Reg.Bad",
+        "import Trureturing",
+        "import",
+        "/- open",
+        "import D5.\u{ab}Broken",
+    ] {
+        d.file(root, invalid);
+        run(&args, false);
+    }
+    d.file(root, "import Reg.Proof");
+    fs::remove_file(d.0.join(claim)).unwrap();
+    run(&args, false);
+    run(&[], false);
+    std::os::unix::fs::symlink("Root.lean", d.0.join(claim)).unwrap();
+    run(&args, false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn read_utility_declarations() {
     let d = Fixture::new("utility-declarations");
     let run = |files: &Value, ok: bool| {

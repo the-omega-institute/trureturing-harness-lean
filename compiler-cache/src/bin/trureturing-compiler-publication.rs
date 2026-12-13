@@ -765,6 +765,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(),[cmd,_] if cmd=="compiler-receipts") {
+        return module_promotion::runtime::receipt_command(&args[1]);
+    }
     if matches!(args.as_slice(),[cmd,_] if cmd=="discover-legacy-inputs") {
         return legacy_discovery::runtime::run(&args[1]);
     }

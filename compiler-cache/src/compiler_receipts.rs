@@ -35,6 +35,11 @@ fn manifest_allowed(regular: bool, named: bool, size: u64) -> bool {
     regular && named && size > 0 && size <= 134217728
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures ok == (remaining < prior)))]
+fn contributes(prior: usize, remaining: usize) -> bool {
+    remaining < prior
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -45,7 +50,7 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Rows = Map<String, Value>;
-    type Selected = BTreeMap<String, (String, String)>;
+    pub(crate) type Selected = BTreeMap<String, (String, String)>;
     type Inventory = BTreeMap<String, String>;
 
     fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
@@ -258,7 +263,7 @@ pub(crate) mod runtime {
     }
 
     impl Physical {
-        pub fn add(&mut self, plan: &Value, origin: &Value, asset: &str) -> Result<()> {
+        pub fn add(&mut self, plan: &Value, origin: &Value, asset: &str) -> Result<Value> {
             let group = field(origin, "group")?;
             if !group.split('.').all(|p| {
                 !p.is_empty()
@@ -331,7 +336,95 @@ pub(crate) mod runtime {
                     .or_default()
                     .extend(seen);
             }
-            Ok(())
+            descriptor["members"] = origin["members"].clone();
+            descriptor["artifact_kind"] = json!("compiler");
+            descriptor["group"] = json!(group);
+            descriptor["origins"] = origin["origins"].clone();
+            Ok(descriptor)
         }
+    }
+
+    pub(crate) fn unit_row(key: &str, unit: &Value) -> Result<Value> {
+        let asset = format!("compiler-unit-{key}.tar.gz");
+        let mut members = strings(&unit["members"])?;
+        members.sort_unstable();
+        Ok(
+            json!({"key":asset,"asset":asset,"members":members,"fingerprint":key,"artifact_kind":"compiler"}),
+        )
+    }
+
+    // Recover the complete, ordered ownership list for the selected address.
+    // Two compressed alternatives cannot jointly cover one logical unit.
+    pub(crate) fn complete_rows(
+        plan: &Value,
+        selected: &Selected,
+        cache: &Value,
+        parts: &[Value],
+    ) -> Result<Value> {
+        let mut sizes = BTreeMap::new();
+        for entry in cache.as_array().ok_or("missing unit inventory")? {
+            sizes.entry(field(entry, "id")?).or_insert(&entry["bytes"]);
+        }
+        let mut owners = BTreeMap::<&str, BTreeMap<u64, Vec<&Value>>>::new();
+        for row in parts {
+            for (key, address) in row["origins"]
+                .as_object()
+                .ok_or("missing physical origins")?
+            {
+                let Some((id, sha)) = selected.get(key) else {
+                    continue;
+                };
+                if address[0] == *id && address[1] == *sha {
+                    let size = address[2].as_u64().ok_or("invalid origin size")?;
+                    owners
+                        .entry(key)
+                        .or_default()
+                        .entry(size)
+                        .or_default()
+                        .push(row);
+                }
+            }
+        }
+        let mut receipts = Rows::new();
+        for (key, (id, sha)) in selected {
+            let mut row = unit_row(key, &units(plan)?[key])?;
+            row["version"] = json!("actions-cache");
+            row["cache_id"] = json!(id);
+            row["sha256"] = json!(sha);
+            if let Some(alternatives) = owners.get_mut(key.as_str()) {
+                for (size, candidates) in alternatives {
+                    let mut remaining: BTreeSet<_> =
+                        strings(&row["members"])?.into_iter().collect();
+                    fn order<'a>(r: &&'a Value) -> (Option<&'a str>, Option<&'a str>) {
+                        (r["asset"].as_str(), r["version"].as_str())
+                    }
+                    candidates.sort_by_key(order);
+                    let mut cover = Vec::new();
+                    for &part in candidates.iter() {
+                        let prior = remaining.len();
+                        for member in strings(&part["members"])? {
+                            remaining.remove(member);
+                        }
+                        if contributes(prior, remaining.len()) {
+                            cover.push(part)
+                        }
+                        if remaining.is_empty() {
+                            break;
+                        }
+                    }
+                    if remaining.is_empty() {
+                        row["physical"] = json!(cover);
+                        row["bytes"] = json!(size);
+                        break;
+                    }
+                }
+            }
+            if row.get("physical").is_none() {
+                row["bytes"] =
+                    (*sizes.get(id.as_str()).ok_or("missing selected unit size")?).clone();
+            }
+            receipts.insert(key.to_owned(), row);
+        }
+        Ok(Value::Object(receipts))
     }
 }

@@ -2351,6 +2351,70 @@ esac"#,
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn legacy_compiler_inputs() {
+    let d = Fixture::new("legacy-inputs");
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let va = "c".repeat(64);
+    let vb = "d".repeat(64);
+    let source = "f".repeat(40);
+    let module = json!({"plugin_input":false,"extra_builds":[]});
+    let targets = json!({"A":{"key":a,"deps":[]},"B":{"key":b,"deps":["A"]}});
+    let first =
+        json!({"key":a,"deps":[],"sha256":a,"volume":va,"paths":["A.olean"],"offset":0,"bytes":3});
+    let second = json!({"key":b,"deps":["A"],"sha256":b,"volume":vb,"paths":["B.olean"],"offset":0,"bytes":4});
+    let snap = json!({"targets":{"A":first,"B":second},"volumes":{va.clone():3,vb.clone():4}});
+    let input = json!({"source":source,"targets":targets,"modules":{"A":module,"B":module},"snapshots":[snap],"confirmed":snap["volumes"]});
+    let run = |req: &Value, ok: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .arg("select-legacy-compiler-inputs")
+            .arg(d.file("request", req.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), ok, "{output:?}");
+        if !ok {
+            assert!(output.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let all = run(&input, true);
+    assert_eq!(all["source"], source);
+    assert_eq!(all["targets"], snap["targets"]);
+    assert_eq!(all["volumes"], snap["volumes"]);
+    let mut req = input.clone();
+    req["confirmed"] = json!({vb.clone():4});
+    assert_eq!(run(&req, true)["targets"], json!({}));
+    req["confirmed"] = json!({va.clone():3});
+    assert_eq!(run(&req, true)["targets"], json!({"A":first}));
+    for (name, value) in [
+        ("plugin_input", json!(true)),
+        ("extra_builds", json!(["extra"])),
+    ] {
+        let mut req = input.clone();
+        req["modules"]["B"][name] = value;
+        assert_eq!(run(&req, true)["volumes"], json!({va.clone():3}));
+    }
+    let mut changed = input.clone();
+    changed["targets"]["A"]["key"] = json!(b);
+    assert_eq!(run(&changed, true)["targets"], json!({}));
+    let mut duplicate = input.clone();
+    duplicate["snapshots"] = json!([snap, snap]);
+    assert_eq!(run(&duplicate, true), all);
+    for (field, v) in [("sha256", json!(b)), ("paths", json!(["other.olean"]))] {
+        let mut req = duplicate.clone();
+        req["snapshots"][1]["targets"]["A"][field] = v;
+        run(&req, false);
+    }
+    duplicate["snapshots"][1]["volumes"][&va] = json!(30);
+    run(&duplicate, false);
+    changed["targets"]["A"]["deps"] = json!(["B"]);
+    run(&changed, false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn publish_compiler_catalog() {
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("compiler-catalog");

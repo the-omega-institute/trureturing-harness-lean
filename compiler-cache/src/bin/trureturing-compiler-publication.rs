@@ -39,6 +39,8 @@ mod compiler_checkout;
 mod compiler_imports;
 #[path = "../compiler_layout.rs"]
 mod compiler_layout;
+#[path = "../compiler_legacy.rs"]
+mod compiler_legacy;
 #[path = "../compiler_recovery.rs"]
 mod compiler_recovery;
 #[path = "../compiler_schedule.rs"]
@@ -811,6 +813,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "select-compiler-inputs") {
         return compiler_selection::runtime::run(&args[1]);
+    }
+    if matches!(args.as_slice(), [cmd, _] if cmd == "select-legacy-compiler-inputs") {
+        return compiler_legacy::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "read-compiler-archive") {
         return compiler_archive::runtime::run(&args[1]);

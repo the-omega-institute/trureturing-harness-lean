@@ -3742,6 +3742,14 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/legacy_keys.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/legacy_discovery.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/compiler_layout.rs"
         },
         {

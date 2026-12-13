@@ -17,6 +17,13 @@ fn valid_lanes(lanes: usize, workers: usize, shards: usize) -> bool {
     workers > 0 && lanes <= workers && lanes <= shards
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (!baseline && count>0)
+))]
+fn needs_history(baseline: bool, count: usize) -> bool {
+    !baseline && count > 0
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -34,15 +41,36 @@ pub(crate) mod runtime {
         }
         let (mathlib, version) =
             crate::module_page::runtime::mathlib()?.ok_or("missing mathlib manifest")?;
-        let mut keys = crate::compiler_keys::runtime::targets(&[])?;
-        let modules = keys["modules"].take();
+        let (mut keys, interface) = crate::compiler_keys::runtime::checkout_targets(&[])?;
         let base = match baseline(&["compiler".into()])? {
             Some(bytes) => serde_json::from_slice(&bytes)?,
             None => Value::Null,
         };
+        // A successful empty lookup is part of the saved plan. A failed
+        // lookup must leave the plan independent of all historical rows.
+        let legacy = if needs_history(
+            !base.is_null(),
+            keys["targets"].as_object().ok_or("missing targets")?.len(),
+        ) {
+            let observed =
+                crate::legacy_keys::runtime::derive(&keys, &interface).and_then(|mut req| {
+                    req["modules"] = keys["modules"].clone();
+                    req["source"] = json!(source);
+                    crate::legacy_discovery::runtime::discover(req)
+                });
+            observed.unwrap_or_else(|error| {
+                eprintln!("Compiler checkpoints unavailable; continuing with Lake: {error}");
+                Value::Null
+            })
+        } else {
+            Value::Null
+        };
+        let modules = keys["modules"].take();
+        drop(keys["graph"].take());
+        drop(keys["external"].take());
         let mut request = crate::compiler_layout::runtime::layout(json!({
             "source":source,"mathlib":mathlib,"mathlib_version":version,"capacity":capacity,
-            "targets":keys["targets"].take(),"base":base
+            "targets":keys["targets"].take(),"base":base,"legacy":legacy
         }))?;
         if request["plan"]["historical_index"] == true {
             return Err("historical compiler index requires its original planner".into());

@@ -561,6 +561,10 @@ pub mod runtime {
     }
 
     pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
+        checkout_targets(args).map(|(data, _)| data)
+    }
+
+    pub(crate) fn checkout_targets(args: &[OsString]) -> Result<(Value, std::path::PathBuf)> {
         let environment = current_environment()?;
         let (mut data, interface) = crate::source_graph::runtime::graph(args)?;
         let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
@@ -600,7 +604,7 @@ pub mod runtime {
         }
         data["environment"] = json!(environment);
         data["targets"] = json!(targets);
-        Ok(data)
+        Ok((data, interface))
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {

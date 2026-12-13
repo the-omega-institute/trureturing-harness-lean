@@ -2120,9 +2120,55 @@ fn plan_checkout_source(d: &Fixture, pending: bool) -> (String, String, String, 
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn plan_compiler_checkout() {
+    for mode in ["unavailable", "empty", "hit"] {
+        compiler_checkout_with_history(mode);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn compiler_checkout_with_history(mode: &str) {
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("compiler-checkout");
-    let (source, tag, _, root) = plan_checkout_source(&d, false);
+    let (mut source, mut tag, _, root) = plan_checkout_source(&d, false);
+    if mode != "unavailable" {
+        let empty = json!({"include":[],"exclude":[]});
+        d.file("lean-report-inputs.json",json!({"schema_version":1,
+            "inspector_sources":empty,"config_inputs":{"include":[{"pattern":"lean-toolchain","optional":false}],"exclude":[]},
+            "report_modules":{"include":[{"pattern":"Trureturing.lean","optional":false}],"exclude":[]},
+            "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+                {"pattern":"lean-report-inputs.json","optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}},
+            "report_execution":{"tools":["lake","lean"],"platform":["system","machine"],
+                "environment":["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"],"toolchain":"lean-toolchain"}
+        }).to_string());
+        fs::create_dir_all(d.0.join("tools/scripts/report")).unwrap();
+        d.file("tools/scripts/report/lean-report-selection.py", "");
+        fs::create_dir_all(d.0.join("tools/lean-inspector")).unwrap();
+        d.file("tools/lean-inspector/lakefile.lean", "-- inspector");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&d.0)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "registered",
+        ]);
+        source = git(&["rev-parse", "HEAD"]);
+        tag = format!("lean-modules-{source}");
+    }
     let shell = |name: &str, body: &str| {
         let path = d.file(name, format!("#!/bin/sh\nset -eu\n{body}\n"));
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -2155,10 +2201,16 @@ esac"#,
     exit 0
 fi
 if [ "$2" = graphql ]; then
+    case "$*" in
+        *lean-checkpoint-v1-*) if [ -e receipts ]; then cat receipts; exit 0; fi ;;
+    esac
     echo '{"data":{"repository":{"refs":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}'
     exit 0
 fi
 case "$3" in
+ */releases/tags/lean-cache-objects-v1) cat bucket ;;
+ */releases/assets/41) cat receipt ;;
+ */actions/runs/42/attempts/1) echo '{"repository":{"full_name":"the-omega-institute/trureturing"},"event":"schedule","head_branch":"dev","path":".github/workflows/cache-release-publish.yml"}' ;;
  */git/matching-refs/tags/*) echo '[]' ;;
  */git/ref/tags/*) printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "$TAG" "$SOURCE" ;;
  */releases/tags/"$TAG")
@@ -2202,6 +2254,28 @@ esac"#,
         cmd
     };
     let op = "plan-compiler-checkout";
+    let mut expected = json!({"source":source,"targets":{},"volumes":{}});
+    if mode == "hit" {
+        let out = command("legacy-checkpoint-keys").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let observed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let key = &observed["targets"]["Trureturing"]["key"];
+        let domain = observed["domain"].as_str().unwrap();
+        let volume = "8".repeat(64);
+        expected["targets"]["Trureturing"] = json!({"key":key,"deps":[],"sha256":"5".repeat(64),"volume":volume,
+            "paths":["Trureturing.olean"],"offset":0,"bytes":1234});
+        expected["volumes"][&volume] = json!(1234);
+        let mut receipt = expected.clone();
+        receipt["producer"] = json!({"run":"42","attempt":"1"});
+        let bytes = receipt.to_string();
+        let digest = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+        d.file("receipt", &bytes);
+        d.file("bucket",json!({"id":44,"tag_name":"lean-cache-objects-v1","draft":false,
+            "assets":[{"id":41,"name":format!("checkpoint-{digest}"),"digest":format!("sha256:{digest}"),"size":bytes.len(),"state":"uploaded"},
+                {"id":42,"name":volume,"digest":format!("sha256:{volume}"),"size":1234,"state":"uploaded"}]}).to_string());
+        d.file("receipts",json!({"data":{"repository":{"refs":{"pageInfo":{"hasNextPage":false},
+            "nodes":[{"name":format!("lean-checkpoint-v1-{domain}-{digest}"),"target":{"target":{"oid":source},"message":json!([key]).to_string()}}]}}}}).to_string());
+    }
     for (key, value) in [
         ("GITHUB_REF_PROTECTED", "false"),
         ("LEAN_COMPILER_WORKERS", "0"),
@@ -2232,6 +2306,13 @@ esac"#,
     let plan: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(plan["source"], source);
     assert_eq!(plan["compiler_dag"]["names"], json!(["Trureturing"]));
+    let layout: Value = serde_json::from_str(&read("publication-layout.json")).unwrap();
+    if mode == "unavailable" {
+        assert!(plan["legacy"].is_null() && layout["legacy"].is_null());
+    } else {
+        assert_eq!(plan["legacy"], expected);
+        assert_eq!(layout["legacy"], expected);
+    }
     assert!(plan["compiler_dag"]["catalog"].is_null());
     assert_eq!(
         read("writes"),

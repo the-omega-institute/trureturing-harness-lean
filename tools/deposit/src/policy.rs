@@ -24,8 +24,8 @@ pub fn membership(status: i32, diagnostic: bool) -> Membership {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == (!aggregate && installed)
+    result == (required || installed)
 ))]
-pub fn use_packaged_ledger(aggregate: bool, installed: bool) -> bool {
-    !aggregate && installed
+pub fn use_packaged_ledger(required: bool, installed: bool) -> bool {
+    required || installed
 }

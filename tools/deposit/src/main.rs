@@ -265,10 +265,16 @@ mod deposit {
                 return check(&mut research_align(&managed, ledger_args)?);
             }
         }
+        let (required, args) = match args.as_slice() {
+            [flag, rest @ ..] if flag == "--packaged" => (true, rest),
+            args => (false, args),
+        };
         let [Some(action @ ("deposit" | "deposit-uncovered")), Some(base), Some(gid)] =
             args.iter().map(|v| v.to_str()).collect::<Vec<_>>()[..]
         else {
-            eprintln!("usage: trureturing-lean-deposit deposit|deposit-uncovered BASE GID");
+            eprintln!(
+                "usage: trureturing-lean-deposit [--packaged] deposit|deposit-uncovered BASE GID"
+            );
             return Err(Failure(2));
         };
         if env::var_os("ATOM_ID").is_some() {
@@ -286,9 +292,19 @@ mod deposit {
             return Err(Failure(2));
         };
         let managed = env::current_exe()?.with_file_name("managed");
-        let aggregate = Path::new("Meta/tools-release.json").is_file();
+        // Only the standalone executable supports a host project. A historical
+        // Tools pin must not select the implementation of the current writer.
+        let managed = if use_packaged_ledger(required, managed.try_exists()?) {
+            if !managed.join("StrataLint.dll").is_file() {
+                eprintln!("PLAYBOOK_INVALID missing packaged frozen state writer");
+                return Err(Failure(2));
+            }
+            Some(managed)
+        } else {
+            None
+        };
         let job = Deposit {
-            managed: use_packaged_ledger(aggregate, managed.is_dir()).then_some(managed),
+            managed,
             command: action,
             module,
             report: env::current_dir()?.join(REPORT),

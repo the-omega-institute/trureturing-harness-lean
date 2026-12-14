@@ -113,13 +113,15 @@ class DepositCommand(DepositFixture):
             args.append("--end-of-options")
         return [*args, base + "^{commit}"]
 
-    def run_deposit(self, command="deposit", base=BASE, *, status=0, tracked=False, reaches_header=True):
+    def run_deposit(self, command="deposit", base=BASE, *, status=0, tracked=False, reaches_header=True,
+                    packaged=False):
         resolve = (self.rev_parse(base), 0, BASE + "\n")
         tree = base if PROGRAM.suffix == ".sh" else BASE
         git_calls = [resolve, (["cat-file", "-e", tree + ":" + MODULE + ".lean"], 0 if tracked else 128, "")]
         if PROGRAM.suffix == ".sh" and reaches_header:
             git_calls.append(resolve)
-        return self.run_command(command, base, GID, status=status, git_calls=git_calls)
+        flags = ["--packaged"] if packaged else []
+        return self.run_command(*flags, command, base, GID, status=status, git_calls=git_calls)
 
     def test_first_freeze_and_repeat(self):
         pin = self.root / "Meta/tools-release.json"
@@ -150,6 +152,7 @@ class DepositCommand(DepositFixture):
         package = self.root / "issued package"
         managed = package / "managed"
         managed.mkdir(parents=True)
+        (managed / "StrataLint.dll").touch()
         self.program = package / "trureturing-lean-deposit"
         shutil.copy2(PROGRAM, self.program)
         self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
@@ -164,9 +167,27 @@ class DepositCommand(DepositFixture):
         self.assertNotIn("ledger-align", [row[0] for row in calls])
         (self.root / "Meta").mkdir(exist_ok=True)
         (self.root / "Meta/tools-release.json").touch()
-        _, calls = self.run_deposit()
-        header, = [row for row in calls if row[0] == "deposit-header-check"]
-        self.assertEqual(header[1][:3], ["run", "--project", "tools/StrataLint.Cli/StrataLint.Cli.csproj"])
+        for action in ("deposit", "deposit-uncovered"):
+            (self.root / "frozen").unlink(missing_ok=True)
+            _, calls = self.run_deposit(action, packaged=True)
+            self.assertIn("historic-tools", [row[0] for row in calls])
+            ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
+            self.assertEqual([row[0] for row in ledger],
+                             ["deposit-header-check", "ledger-frozen", "ledger-align", "ledger-frozen"])
+            self.assertTrue(all(row[1][0] == self.env["EXPECTED_LEDGER"] for row in ledger))
+            _, again = self.run_deposit(action)
+            self.assertNotIn("ledger-align", [row[0] for row in again])
+            header, = [row for row in again if row[0] == "deposit-header-check"]
+            self.assertEqual(header[1][0], self.env["EXPECTED_LEDGER"])
+
+        (managed / "StrataLint.dll").unlink()
+        for missing in ("assembly", "directory"):
+            if missing == "directory":
+                managed.rmdir()
+            with self.subTest(missing=missing):
+                message, calls = self.run_command("--packaged", "deposit", BASE, GID, status=2)
+                self.assertIn("missing packaged frozen state writer", message)
+                self.assertEqual(calls, [])
 
     def test_invalid_invocations(self):
         for args in [["deposit","HEAD"], ["other","HEAD",GID], ["deposit","HEAD","D5/Absent.result"],

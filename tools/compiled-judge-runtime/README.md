@@ -59,6 +59,18 @@ The runtime resolves the pinned Lake planner from `Meta/lake-build-plan/mise.tom
 
 Named targets and empty target lists follow the original Make admission rules. A full build requires `FULL_BUILD=1`. The launcher uses the bundled managed cache reader by default and honors a nonempty `STRATALINT_LEAN_PRODUCER_DLL` override.
 
+## Read compiled dependencies
+
+After building `leanInspector/dependencyReadout`, create a private directory
+under `.lake` with the prefix `compiled-dependencies-` and put the module
+request in `request.json`. Pass only the directory name to
+`trureturing-compiled-judge-runtime --host-root HOST read-dependencies REQUEST_DIR`.
+The runtime holds the install guard, validates the installed archive or
+activates the published workspace, then uses the cache reader to run
+`dependencyReadout` in the Inspector Reg environment. The executable writes
+`raw.json` in the same directory. A missing input, linked directory, or existing
+output fails the request. The caller owns the directory and checks completeness.
+
 ## Prepare the project cache
 
 The Actions cache producer calls `make lean-cache-prepare FULL_BUILD=1`. With the workspace release installed, the corresponding command is `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST prepare-cache`. Pass `--regenerate` to rebuild module reports. The runtime activates the shared workspace and the 162 registered report inputs, then runs its original `build_inputs.py prepare-cache` from the host root under the installation lock. It honors a supplied managed reader and otherwise selects the bundled reader. The host's input selection, sparse plan, report workspace and invocation-local build-work record govern the result.

@@ -59,7 +59,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ...]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | read-dependencies REQUEST_DIR | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ...]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -118,7 +118,7 @@ mod native {
             if matches!(entry, Entry::EnsureCache) {
                 return Err("missing installed Tools archive stamp for ensure-cache".into());
             }
-            if matches!(entry, Entry::Build) {
+            if matches!(entry, Entry::Build | Entry::ReadDependencies) {
                 return Err("missing installed Tools archive stamp for build".into());
             }
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
@@ -654,6 +654,34 @@ mod native {
 
     mod public_build;
 
+    fn read_dependencies(root: &Path, package: &Path, request: &OsStr, guard: &File) -> Result<u8> {
+        let dir = Path::new(request);
+        if dir.parent() != Some(Path::new(""))
+            || !request.as_bytes().starts_with(b"compiled-dependencies-")
+        {
+            return Err("expected the name of a compiled-dependencies request directory".into());
+        }
+        let relative = Path::new(".lake").join(dir);
+        directories(root, &relative, false)?;
+        let input = root.join(&relative).join("request.json");
+        let output = root.join(&relative).join("raw.json");
+        require_file(&input)?;
+        if kind(&output)?.is_some() {
+            return Err("dependency readout destination already exists".into());
+        }
+        let bin = Path::new(".lake/build/lean-inspector/producer/bin");
+        directories(root, bin, false)?;
+        let program = root.join(bin).join("dependencyReadout");
+        require_file(&program)?;
+        let mut reader = lake_reader(root, package)?;
+        reader
+            .args(["--", "lake", "-d", "tools/lean-inspector-reg", "env"])
+            .arg(program)
+            .arg(input)
+            .arg(output);
+        Ok(run_driver(&mut reader, "dotnet", guard))
+    }
+
     fn ensure_command(root: &Path, package: &Path, installed: bool) -> Result<Command> {
         let dll = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
             .filter(|p| !p.is_empty())
@@ -705,8 +733,11 @@ mod native {
             // Read the issuer and installed stamp under the same guard as the launcher.
             read_guard(&guard, &entry)?;
             if matches!(check_host(&root, &entry)?, HostRoute::InstalledArchive) {
-                if matches!(entry, Entry::Build) {
+                if matches!(entry, Entry::Build | Entry::ReadDependencies) {
                     installed_archive(&root)?;
+                    if matches!(entry, Entry::ReadDependencies) {
+                        return read_dependencies(&root, package, &targets[0], &guard);
+                    }
                     return public_build::run(&root, package, targets, &guard);
                 }
                 if matches!(entry, Entry::EnsureCache) {
@@ -768,8 +799,11 @@ mod native {
                     DRIVER,
                 )
             }
-            Entry::Build => {
+            Entry::Build | Entry::ReadDependencies => {
                 install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
+                if matches!(entry, Entry::ReadDependencies) {
+                    return read_dependencies(&root, package, &targets[0], &guard);
+                }
                 return public_build::run(&root, package, targets, &guard);
             }
             Entry::EnsureCache => (ensure_command(&root, package, false)?, "dotnet"),
@@ -855,6 +889,7 @@ mod native {
             {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
+                    Some("read-dependencies") => Entry::ReadDependencies,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,

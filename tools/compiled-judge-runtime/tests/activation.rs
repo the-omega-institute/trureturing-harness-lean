@@ -1064,6 +1064,76 @@ exit 72
         assert_eq!(fs::read(&material).unwrap(), b"edited input");
     }
 
+    fn dependency_reader_entry() {
+        let f = Fixture::new();
+        fs::set_permissions(
+            f.package.join(GIT_ADAPTER),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let dotnet = f.bin.join("dotnet");
+        fs::write(
+            &dotnet,
+            r#"#!/bin/bash
+[[ $PWD == "$FAKE_HOST" && $FULL_BUILD == 0 && $# == 10 ]] || exit 20
+[[ $1 == "$FAKE_PACKAGE/managed/StrataLint.Lean.dll" && $2 == with-cache-reader ]] || exit 21
+[[ $3 == -- && $4 == lake && $5 == -d && $6 == tools/lean-inspector-reg && $7 == env ]] || exit 22
+[[ $8 == "$PWD/.lake/build/lean-inspector/producer/bin/dependencyReadout" ]] || exit 23
+[[ $9 == "$PWD/.lake/compiled-dependencies-case 1/request.json" ]] || exit 24
+[[ ${10} == "$PWD/.lake/compiled-dependencies-case 1/raw.json" ]] || exit 25
+exit 31
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(dotnet, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = env::join_paths(
+            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let read = |args: &[&str]| {
+            f.runtime()
+                .arg("read-dependencies")
+                .args(args)
+                .env("PATH", &path)
+                .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .output()
+                .unwrap()
+        };
+        let name = "compiled-dependencies-case 1";
+        let request = f.host.join(".lake").join(name);
+        let program = f
+            .host
+            .join(".lake/build/lean-inspector/producer/bin/dependencyReadout");
+        Fixture::assert_run(read(&[]), 2, "--host-root");
+        Fixture::assert_run(read(&[name, "extra"]), 2, "--host-root");
+        Fixture::assert_run(
+            read(&["compiled-dependencies-dir/../other"]),
+            1,
+            "directory",
+        );
+        fs::create_dir_all(&request).unwrap();
+        fs::write(request.join("request.json"), "{}").unwrap();
+        Fixture::assert_run(read(&[name]), 1, "dependencyReadout");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(program, "reader").unwrap();
+        let output = request.join("raw.json");
+        symlink("absent", &output).unwrap();
+        Fixture::assert_run(read(&[name]), 1, "destination already exists");
+        fs::remove_file(output).unwrap();
+        Fixture::assert_run(read(&[name]), 31, "");
+        let digest = "a".repeat(64);
+        fs::write(
+            f.host.join("Meta/tools-release.json"),
+            format!(r#"{{"sha256":"{digest}"}}"#),
+        )
+        .unwrap();
+        Fixture::assert_run(read(&[name]), 1, "missing installed Tools archive stamp");
+        fs::write(f.host.join("tools/.release-sha256"), digest).unwrap();
+        fs::remove_file(f.host.join(PROBE)).unwrap();
+        Fixture::assert_run(read(&[name]), 31, "");
+    }
+
     fn public_build_entry() {
         let f = Fixture::new();
         if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_none() {
@@ -1262,6 +1332,7 @@ exit 35
             exits_and_shared_snapshot,
             frozen_entry,
             public_build_entry,
+            dependency_reader_entry,
             cache_preparation_entry,
             cache_ensure_entries,
             installed_cache_ensure,

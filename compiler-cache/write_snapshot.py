@@ -141,7 +141,7 @@ def publish(binary, root, partition, identity, physical, plan):
             require(exchange("restored", installed=restore_full(root, stage, tag, metadata, draft, deadline)), "promote")
             deadline = host.operation_deadline()
             progress("snapshot_promote")
-            host.gh(deadline, "release", "edit", tag, "--repo", host.REPO, "--draft=false")
+            host.gh(deadline, "release", "edit", tag, "--repo", host.REPO, "--draft=false", "--latest=false")
             progress("snapshot_readback")
             current = host.existing_release(tag, deadline)
             if current is None or current["draft"]:

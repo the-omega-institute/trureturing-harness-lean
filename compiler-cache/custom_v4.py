@@ -86,7 +86,7 @@ def publish(root, partition, candidate, step):
         lake.gh(deadline, "release", "upload", tag, *(str(stage/p["name"]) for p in metadata["parts"]),
                 str(manifest), "--repo", lake.REPO)
         require(step("uploaded"), "promote")
-        lake.gh(deadline, "release", "edit", tag, "--repo", lake.REPO, "--draft=false")
+        lake.gh(deadline, "release", "edit", tag, "--repo", lake.REPO, "--draft=false", "--latest=false")
         if candidate is not None:
             require(step("promoted"), "recover")
             for name in {lake.ASSET, *(part["name"] for part in metadata["parts"])}:

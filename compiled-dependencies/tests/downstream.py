@@ -55,12 +55,21 @@ class DependencyTests(unittest.TestCase):
         self.reader.parent.mkdir(parents=True)
         self.reader.write_text('#!/bin/sh\ncp raw.json "$2"\n')
         self.reader.chmod(0o755)
-        self.cache = self.root / "tools/scripts/worktree/lean-cache-run.sh"
-        self.cache.parent.mkdir(parents=True)
-        self.cache.write_text('shift 4\nexec "$@"\n')
+        profile = self.root / "Meta/lean-build-workspace"
+        profile.mkdir(parents=True)
+        (profile / "mise.toml").touch()
+        mise = self.root / "mise"
+        mise.write_text("""#!/bin/sh
+set -eu
+dir=".lake/${10}"
+exec .lake/build/lean-inspector/producer/bin/dependencyReadout "$dir/request.json" "$dir/raw.json"
+""")
+        mise.chmod(0o755)
         (self.root / "Makefile").write_text("lean:\n\t@true\n")
 
     def invoke(self, query, *args, root=None, env=None):
+        if env is None:
+            env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         result = subprocess.run([BINARY, root or self.root, *args], input=json.dumps(query),
                                 capture_output=True, text=True, env=env)
         self.assertIn(result.returncode, (0, 2), result.stderr)
@@ -223,6 +232,7 @@ class DependencyEntryTests(unittest.TestCase):
         pin = ".config/mise/conf.d/compiled-dependencies.toml"
         local_pin = "tools/consumer/compiled-dependencies/mise.toml"
         fixture.copy(pin if (self.source_root / pin).is_file() else local_pin)
+        fixture.copy("Meta/lean-build-workspace/mise.toml")
         fixture.env["MISE_TRUSTED_CONFIG_PATHS"] = os.pathsep.join(
             filter(None, [fixture.env.get("MISE_TRUSTED_CONFIG_PATHS"), str(fixture.root)]))
         config = fixture.root / "tools/lean-inspector/lakefile.lean"
@@ -234,7 +244,7 @@ class DependencyEntryTests(unittest.TestCase):
             "globs := #[.one `LeanInformationAudit.DependencyReadout, .one `LeanInformationAudit.Registry.Repository, "
             ".one `LeanInformationAudit.RawArtifacts")
         config.write_text(source)
-        # Route the unmodified cache entry to the same built producer used by native tests.
+        # The pinned workspace uses the same producer as the native fixture.
         # Cold-build consent applies only to this private core-only project.
         fixture.env.update(STRATALINT_LEAN_PRODUCER_DLL=str(fixture.cli),
                            STRATALINT_ACCEPT_COLD_BUILD="1",

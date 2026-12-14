@@ -67,45 +67,30 @@ fn head(root: &Path) -> Result<String, Failure> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn cache_reader(root: &Path) -> Result<Command, Failure> {
-    let mut command = Command::new("/bin/bash");
-    command
-        .arg(root.join("tools/scripts/worktree/lean-cache-run.sh"))
-        .arg("lake");
+fn cache_reader(root: &Path, request: &Path) -> Result<Command, Failure> {
     let profile = root.join("Meta/lean-build-workspace");
-    if profile.join("mise.toml").is_file()
-        && std::env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|path| path.is_empty())
-    {
-        let installed = Command::new("mise")
-            .current_dir(profile)
-            .args(["where", "http:trureturing-compiled-judge-runtime"])
-            .output()?;
-        if !installed.status.success() {
-            return Err(format!(
-                "resolve the Lean build workspace ({}): {}",
-                installed.status,
-                String::from_utf8_lossy(&installed.stderr)
-            )
-            .into());
-        }
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        let directory = Path::new(OsStr::from_bytes(
-            installed
-                .stdout
-                .strip_suffix(b"\n")
-                .unwrap_or(&installed.stdout),
-        ));
-        let assembly = directory.join("managed/StrataLint.Lean.dll");
-        if !assembly.is_absolute() || !assembly.is_file() {
-            return Err(format!(
-                "missing Lean cache reader assembly at {}",
-                assembly.display()
-            )
-            .into());
-        }
-        command.env("STRATALINT_LEAN_PRODUCER_DLL", assembly);
+    if !profile.join("mise.toml").is_file() {
+        return Err("missing Lean build workspace profile".into());
     }
+    let mut command = Command::new("mise");
+    command
+        .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+        .arg("-C")
+        .arg(profile)
+        .args([
+            "exec",
+            "http:trureturing-compiled-judge-runtime",
+            "--",
+            "trureturing-compiled-judge-runtime",
+            "--host-root",
+        ])
+        .arg(root)
+        .arg("read-dependencies")
+        .arg(
+            request
+                .file_name()
+                .ok_or("missing request directory name")?,
+        );
     Ok(command)
 }
 
@@ -185,15 +170,15 @@ pub fn acquire(root: &Path, query: &Request, no_build: bool) -> Result<(Value, V
         serde_json::to_vec(&json!({"modules":query.domain.modules}))?,
     )?;
     let mut command = if no_build {
-        Command::new("lake")
+        let mut lake = Command::new("lake");
+        lake.args(["-d", "tools/lean-inspector-reg", "env"])
+            .arg(program)
+            .arg(input)
+            .arg(&output);
+        lake
     } else {
-        cache_reader(root)?
+        cache_reader(root, tmp.path())?
     };
-    command
-        .args(["-d", "tools/lean-inspector-reg", "env"])
-        .arg(program)
-        .arg(input)
-        .arg(&output);
     let code = execute(root, &mut command)?;
     receipt["reader_exit"] = json!(code);
     if code != 0 || !output.is_file() {

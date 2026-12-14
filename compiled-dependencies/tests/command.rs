@@ -118,17 +118,9 @@ fn fresh_build_reads_without_a_restore_stamp_and_no_build_remains_partial() {
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::create_dir_all(root.join("tools/scripts/worktree")).unwrap();
     fs::write(
         root.join("Makefile"),
         "lean:\n\t@test -f .lake/build/lean-inspector/producer/bin/dependencyReadout\n",
-    )
-    .unwrap();
-    // Simulate only the cache owner's Lake invocation; the regression is in
-    // deciding whether to start it after the successful build.
-    fs::write(
-        root.join("tools/scripts/worktree/lean-cache-run.sh"),
-        "shift 4\nexec \"$@\"\n",
     )
     .unwrap();
     fs::write(root.join(".gitignore"), ".lake/\n").unwrap();
@@ -149,51 +141,61 @@ fn fresh_build_reads_without_a_restore_stamp_and_no_build_remains_partial() {
         ],
     );
     let request = json!({"revision":git(root,&["rev-parse","HEAD"]), "domain":{"modules":["Module"],"complete":true}, "targets":["Module.value"]});
-    for (args, expected, reader) in [
-        (vec![], "built", Some(0)),
-        (vec!["--no-build"], "missing_artifacts", None),
+    for (args, expected) in [
+        (vec![], "runtime_unavailable"),
+        (vec!["--no-build"], "missing_artifacts"),
     ] {
         let output = invoke(root, &args, &request);
         assert_eq!(output.status.code(), Some(2));
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["acquisition"]["status"], expected);
-        assert_eq!(report["acquisition"]["reader_exit"].as_i64(), reader);
+        assert!(report["acquisition"]["reader_exit"].is_null());
         assert!(report["queries"][0]["external_value_user_count"].is_null());
     }
 
     let workspace = root.join("Meta/lean-build-workspace");
     fs::create_dir_all(&workspace).unwrap();
     fs::write(workspace.join("mise.toml"), "").unwrap();
-    let installed = root.join("pinned runtime");
-    fs::create_dir_all(installed.join("managed")).unwrap();
-    let assembly = installed.join("managed/StrataLint.Lean.dll");
-    fs::write(&assembly, "published assembly").unwrap();
-
     let mise = root.join("mise");
-    fs::write(&mise, "#!/bin/sh\n[ \"$PWD\" = \"$TEST_PROFILE\" ] && [ \"$#\" = 2 ] && [ \"$1\" = where ] && [ \"$2\" = http:trureturing-compiled-judge-runtime ] || exit 3\nprintf '%s\\n' \"$TEST_INSTALL\"\n").unwrap();
+    fs::write(
+        &mise,
+        r#"#!/bin/sh
+set -eu
+test "$#" = 10
+test "$1" = -C
+test "$2" = "$PWD/Meta/lean-build-workspace"
+test "$3" = exec
+test "$4" = http:trureturing-compiled-judge-runtime
+test "$5" = --
+test "$6" = trureturing-compiled-judge-runtime
+test "$7" = --host-root
+test "$8" = "$PWD"
+test "$9" = read-dependencies
+dir="${10}"
+case "$dir" in */*) exit 3;; compiled-dependencies-*) ;; *) exit 4;; esac
+test -f ".lake/$dir/request.json"
+test ! -e ".lake/$dir/raw.json"
+if test "$READER_EXIT" != 0; then exit "$READER_EXIT"; fi
+exec .lake/build/lean-inspector/producer/bin/dependencyReadout ".lake/$dir/request.json" ".lake/$dir/raw.json"
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(root.join("tools/scripts/worktree/lean-cache-run.sh"),
-        "test \"$STRATALINT_LEAN_PRODUCER_DLL\" = \"$TEST_EXPECTED\" || exit 4\nshift 4\nexec \"$@\"\n").unwrap();
     let path = std::env::join_paths(
         std::iter::once(root.to_owned())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    for supplied in [None, Some(root.join("explicit assembly.dll"))] {
+    for (code, expected) in [(0, "built"), (23, "reader_failed")] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-dependencies"));
         cmd.arg(root)
             .env("PATH", &path)
-            .env("TEST_PROFILE", workspace.canonicalize().unwrap())
-            .env("TEST_INSTALL", &installed)
-            .env("TEST_EXPECTED", supplied.as_ref().unwrap_or(&assembly))
-            .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
-        if let Some(explicit) = supplied {
-            cmd.env("STRATALINT_LEAN_PRODUCER_DLL", explicit);
-        }
+            .env("READER_EXIT", code.to_string());
         let output = run_request(&mut cmd, &request);
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["acquisition"]["status"], "built", "{report}");
-        assert_eq!(report["acquisition"]["reader_exit"], 0);
+        assert_eq!(report["acquisition"]["status"], expected, "{report}");
+        assert_eq!(report["acquisition"]["reader_exit"], code);
+        assert!(report["queries"][0]["external_value_user_count"].is_null());
     }
 }
 

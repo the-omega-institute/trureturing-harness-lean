@@ -8,7 +8,7 @@ The Rust CLI uses the Verus-checked `exact_count` in `src/admission.rs` to publi
 
 From this directory run `cargo test --locked`. The selected upstream Verus release checks `src/main.rs` with `--crate-type=lib --no-cheating --no-external-by-default`. The release asset is the executable for the consuming platform.
 
-After a successful guarded build, acquisition runs the available reader against the requested compiled modules. On a host with a published Lean build workspace, the command resolves its selected mise installation and gives the original cache lock the packaged `managed/StrataLint.Lean.dll`. An explicitly supplied `STRATALINT_LEAN_PRODUCER_DLL` retains precedence. A prebuilt-only query requires both the reader and the restore stamp and records unverified freshness when it can read the artifacts.
+After a successful guarded build, the CLI runs `read-dependencies` through the same `Meta/lean-build-workspace` mise profile as `make lean`. The runtime receives only the name of the private request directory under `.lake`, selects the reader and holds the install and cache guards. It honors `STRATALINT_LEAN_PRODUCER_DLL` for a candidate producer. A prebuilt-only query uses Lake directly, requires both the reader and the restore stamp and records unverified freshness.
 
 Verus checks the production request revision format, reader admission, source freshness priority, graph discovery and external-user filters, exact-count admission and process exit status. A regression proof composes reader admission with a partial-domain count. The CLI tests exercise Git, subprocess acquisition and the structured report. The compiler reader, JSON decoder, observed repository state and filesystem remain runtime inputs.
 

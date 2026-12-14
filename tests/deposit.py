@@ -176,12 +176,13 @@ class DepositCommand(DepositFixture):
             state.unlink()
             (self.root / "frozen").unlink(missing_ok=True)
             _, calls = self.run_deposit(action, packaged=True)
-            self.assertIn("historic-tools", [row[0] for row in calls])
+            self.assertNotIn("historic-tools", [row[0] for row in calls])
             ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
             self.assertEqual([row[0] for row in ledger],
                              ["deposit-header-check", "ledger-align"])
             self.assertTrue(all(row[1][0] == self.env["EXPECTED_LEDGER"] for row in ledger))
             _, again = self.run_deposit(action)
+            self.assertNotIn("historic-tools", [row[0] for row in again])
             self.assertNotIn("ledger-align", [row[0] for row in again])
             header, = [row for row in again if row[0] == "deposit-header-check"]
             self.assertEqual(header[1][0], self.env["EXPECTED_LEDGER"])

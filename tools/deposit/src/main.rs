@@ -4,7 +4,7 @@ mod state;
 
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
-    use crate::policy::{membership, use_packaged_ledger, Membership};
+    use crate::policy::{cache_historical_tools, membership, use_packaged_ledger, Membership};
     use std::env;
     use std::ffi::OsString;
     use std::io::{self, Read, Seek, Write};
@@ -199,7 +199,10 @@ mod deposit {
                     .args(["lean-report-scoped", &targets])
                     .arg(format!("LEAN_REPORT={}", self.report.display())),
             )?;
-            if Path::new("Meta/tools-release.json").is_file() {
+            if cache_historical_tools(
+                self.managed.is_some(),
+                Path::new("Meta/tools-release.json").is_file(),
+            ) {
                 check(
                     Command::new("python3")
                         .args([".github/scripts/install-tools.py", "--cache-revision", sha])

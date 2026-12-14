@@ -1,5 +1,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 mod policy;
+#[cfg(not(verus_keep_ghost))]
+mod state;
 
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
@@ -132,6 +134,9 @@ mod deposit {
         }
 
         fn frozen(&self) -> Result<Membership, Failure> {
+            if self.managed.is_some() {
+                return Ok(crate::state::membership(Path::new("."), &self.module));
+            }
             // The ledger returns a silent status 1 only for absent membership.
             // Capture both streams in their write order, including launcher diagnostics.
             let mut output = tempfile::tempfile()?;

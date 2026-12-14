@@ -1,0 +1,329 @@
+use crate::policy::{state_membership, Membership};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    statement_id: String,
+    declarations: Vec<Declaration>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    declaration_name_key: String,
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    libraries: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    axioms: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict_omega: Option<Measurement>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Measurement {
+    declaration_name_key: String,
+    kind: String,
+    statement_type_address: String,
+    official_statement_type_address: String,
+    libraries: Vec<String>,
+    axioms: Vec<String>,
+}
+
+fn address(s: &str) -> bool {
+    s.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+
+// Lean names nest from the last component inward. String lengths count UTF-8 bytes.
+fn name(key: &str) -> bool {
+    let mut rest = key;
+    let mut tags = Vec::new();
+    while rest.starts_with("ns(") || rest.starts_with("nn(") {
+        if tags.len() == 256 {
+            return false;
+        }
+        tags.push(rest.starts_with("ns("));
+        rest = &rest[3..];
+    }
+    if tags.is_empty() || !rest.starts_with("n0") {
+        return false;
+    }
+    rest = &rest[2..];
+    for string in tags.into_iter().rev() {
+        let Some(part) = rest.strip_prefix(',') else {
+            return false;
+        };
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits > 1 && part.starts_with('0') {
+            return false;
+        }
+        rest = &part[digits..];
+        if string {
+            let Ok(length) = part[..digits].parse::<usize>() else {
+                return false;
+            };
+            let Some(suffix) = rest.strip_prefix(':').and_then(|s| s.get(length..)) else {
+                return false;
+            };
+            rest = suffix;
+        }
+        let Some(next) = rest.strip_prefix(')') else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.is_empty()
+}
+
+fn ordered(values: &[String]) -> bool {
+    values
+        .iter()
+        .all(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        && values
+            .windows(2)
+            .all(|pair| pair[0].encode_utf16().cmp(pair[1].encode_utf16()).is_lt())
+}
+
+fn admitted(axioms: &[String]) -> bool {
+    ordered(axioms)
+        && axioms
+            .iter()
+            .all(|s| matches!(s.as_str(), "Classical.choice" | "Quot.sound" | "propext"))
+}
+
+impl Declaration {
+    fn valid(&self) -> bool {
+        name(&self.declaration_name_key)
+            && matches!(
+                self.kind.as_str(),
+                "axiom"
+                    | "constructor"
+                    | "def"
+                    | "inductive"
+                    | "opaque"
+                    | "quotient"
+                    | "recursor"
+                    | "theorem"
+            )
+            && self.libraries.as_deref().is_none_or(ordered)
+            && self
+                .axioms
+                .as_deref()
+                .is_none_or(|a| admitted(a) && (a.len() < 3 || self.libraries.is_some()))
+            && self.strict_omega.as_ref().is_none_or(|m| {
+                self.libraries.is_some()
+                    && self.axioms.is_some()
+                    && m.declaration_name_key == self.declaration_name_key
+                    && m.kind == self.kind
+                    && address(&m.statement_type_address)
+                    && address(&m.official_statement_type_address)
+                    && ordered(&m.libraries)
+                    && admitted(&m.axioms)
+            })
+    }
+}
+
+// FrozenStateRecord.Encode uses the default System.Text.Json encoder.
+struct GoldenJson;
+
+impl serde_json::ser::Formatter for GoldenJson {
+    fn write_string_fragment<W: ?Sized + Write>(&mut self, w: &mut W, s: &str) -> io::Result<()> {
+        for unit in s.encode_utf16() {
+            if (0x20..=0x7e).contains(&unit) && !b"&'<>+\x60".contains(&(unit as u8)) {
+                w.write_all(&[unit as u8])?;
+            } else {
+                write!(w, "\\u{unit:04X}")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_char_escape<W: ?Sized + Write>(
+        &mut self,
+        w: &mut W,
+        escape: serde_json::ser::CharEscape,
+    ) -> io::Result<()> {
+        if matches!(escape, serde_json::ser::CharEscape::Quote) {
+            w.write_all(br"\u0022")
+        } else {
+            serde_json::ser::CompactFormatter.write_char_escape(w, escape)
+        }
+    }
+}
+
+fn valid(bytes: &[u8]) -> bool {
+    let Ok(record) = serde_json::from_slice::<Record>(bytes) else {
+        return false;
+    };
+    if !address(&record.statement_id)
+        || !record.declarations.iter().all(Declaration::valid)
+        || !record.declarations.windows(2).all(|pair| {
+            let [a, b] = pair else { return false };
+            a.declaration_name_key
+                .encode_utf16()
+                .cmp(b.declaration_name_key.encode_utf16())
+                .then_with(|| a.kind.cmp(&b.kind))
+                .is_lt()
+        })
+    {
+        return false;
+    }
+    let mut encoded = Vec::new();
+    if record
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut encoded,
+            GoldenJson,
+        ))
+        .is_err()
+    {
+        return false;
+    }
+    encoded.push(b'\n');
+    encoded == bytes
+}
+
+fn read(root: &Path, module: &str) -> io::Result<Option<Vec<u8>>> {
+    let Some(stem) = module.strip_suffix(".lean") else {
+        return Err(io::Error::other("expected Lean module"));
+    };
+    if !stem.split('/').all(|s| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }) {
+        return Err(io::Error::other("invalid module path"));
+    }
+    let relative = format!("Golden/Frozen/state/{module}.json");
+    let mut path = root.to_path_buf();
+    for part in Path::new(&relative).components() {
+        path.push(part);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if path == root.join(&relative) {
+            if !metadata.is_file() {
+                return Err(io::Error::other("expected a regular state file"));
+            }
+        } else if !metadata.is_dir() {
+            return Err(io::Error::other("expected a plain directory"));
+        }
+    }
+    fs::read(path).map(Some)
+}
+
+pub fn membership(root: &Path, module: &str) -> Membership {
+    let outcome = match read(root, module) {
+        Ok(Some(bytes)) => state_membership(true, true, valid(&bytes)),
+        Ok(None) => state_membership(true, false, false),
+        Err(error) => {
+            eprintln!("LEDGER_FROZEN_INVALID {module}: {error}");
+            return state_membership(false, false, false);
+        }
+    };
+    if matches!(outcome, Membership::Failed(_)) {
+        eprintln!("LEDGER_FROZEN_INVALID malformed Golden state for {module}");
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(declarations: &str) -> String {
+        format!(
+            "{{\"statement_id\":\"sha256:{}\",\"declarations\":[{declarations}]}}\n",
+            "a".repeat(64)
+        )
+    }
+
+    #[test]
+    fn encoded_names_and_measurements() {
+        let item = r#"{"declaration_name_key":"ns(nn(n0,2),2:\u03B1)","kind":"theorem","libraries":["A","B"],"axioms":["propext"]}"#;
+        assert!(valid(record(item).as_bytes()));
+        for invalid in [
+            item.replace("2:", "1:"),
+            item.replace(",2)", ",02)"),
+            item.replace("theorem", "unknown"),
+            item.replace("propext", "sorryAx"),
+            item.replace("\"A\",\"B\"", "\"B\",\"A\""),
+            item.replace("03B1", "03b1"),
+            item.replace("\"kind\":", "\"kind\":\"def\",\"kind\":"),
+            format!("{item},{item}"),
+        ] {
+            assert!(!valid(record(&invalid).as_bytes()), "{invalid}");
+        }
+        assert!(!valid(record("").trim_end().as_bytes()));
+        assert!(!valid(record("").replace("[]", "null").as_bytes()));
+    }
+
+    #[test]
+    fn strict_measurement_requires_matching_identity() {
+        let item = r#"{"declaration_name_key":"ns(n0,1:A)","kind":"def","libraries":[],"axioms":[],"strict_omega":{"declaration_name_key":"ns(n0,1:A)","kind":"def","statement_type_address":"HASH","official_statement_type_address":"HASH","libraries":[],"axioms":[]}}"#
+            .replace("HASH", &format!("sha256:{}", "a".repeat(64)));
+        assert!(valid(record(&item).as_bytes()));
+        assert!(!valid(record(&item.replacen("1:A", "1:B", 1)).as_bytes()));
+        assert!(!valid(
+            record(&item.replacen("\"libraries\":[],", "", 1)).as_bytes()
+        ));
+    }
+
+    #[test]
+    fn missing_invalid_and_symlinked_states() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let module = "D5/Test.lean";
+        assert_eq!(membership(root, module), Membership::Absent);
+        assert_eq!(membership(root, "D5/../Test.lean"), Membership::Failed(2));
+        let file = root.join("Golden/Frozen/state/D5/Test.lean.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, record("")).unwrap();
+        assert_eq!(membership(root, module), Membership::Present);
+        fs::write(&file, "{}\n").unwrap();
+        assert_eq!(membership(root, module), Membership::Failed(2));
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("missing", &file).unwrap();
+        assert_eq!(membership(root, module), Membership::Failed(2));
+    }
+
+    #[test]
+    #[ignore = "requires a host checkout in GOLDEN_HOST"]
+    fn host_corpus() {
+        let root = std::path::PathBuf::from(std::env::var_os("GOLDEN_HOST").unwrap());
+        let paths = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["ls-files", "-z", "--", "Golden/Frozen/state"])
+            .output()
+            .unwrap();
+        assert!(paths.status.success());
+        let mut count = 0;
+        let mut invalid = Vec::new();
+        for path in std::str::from_utf8(&paths.stdout)
+            .unwrap()
+            .split_terminator('\0')
+        {
+            let module = path
+                .strip_prefix("Golden/Frozen/state/")
+                .unwrap()
+                .strip_suffix(".json")
+                .unwrap();
+            if membership(&root, module) != Membership::Present {
+                invalid.push(path);
+            }
+            count += 1;
+        }
+        eprintln!("Golden records: {count}, invalid: {}", invalid.len());
+        assert!(count > 0 && invalid.is_empty(), "{invalid:?}");
+    }
+}

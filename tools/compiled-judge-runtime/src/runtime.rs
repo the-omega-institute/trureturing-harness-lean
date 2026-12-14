@@ -7,6 +7,10 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
     (expected & 0o111) == (actual & 0o111)
 }
 
+#[cfg(verus_keep_ghost)]
+#[path = "runtime/native/public_build.rs"]
+mod public_build;
+
 #[cfg(not(verus_keep_ghost))]
 pub use native::main;
 

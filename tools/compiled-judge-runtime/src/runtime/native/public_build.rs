@@ -1,6 +1,17 @@
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use crate::policy::{build_scope, BuildScope};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(complete => ensures
+    complete == (finished > 0 && pending == 0)))]
+fn complete_plan(finished: usize, pending: usize) -> bool {
+    finished != 0 && pending == 0
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let bytes = checked_output(
         command("git").current_dir(root).args(args),
@@ -9,6 +20,7 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn common_dir(root: &Path) -> Result<PathBuf> {
     Ok(OsString::from_vec(git(
         root,
@@ -17,6 +29,7 @@ fn common_dir(root: &Path) -> Result<PathBuf> {
     .into())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn warming_allowed(root: &Path) -> Result<bool> {
     let dir = git(root, &["rev-parse", "--absolute-git-dir"])?;
     Ok(
@@ -28,6 +41,7 @@ fn warming_allowed(root: &Path) -> Result<bool> {
 }
 
 // Validate the entire NUL-delimited plan before starting any workspace.
+#[cfg(not(verus_keep_ghost))]
 fn groups(bytes: &[u8]) -> Option<Vec<Vec<&OsStr>>> {
     let mut groups = Vec::new();
     let mut args = Vec::new();
@@ -41,9 +55,10 @@ fn groups(bytes: &[u8]) -> Option<Vec<Vec<&OsStr>>> {
             args.push(OsStr::from_bytes(field));
         }
     }
-    (!groups.is_empty() && args.is_empty()).then_some(groups)
+    complete_plan(groups.len(), args.len()).then_some(groups)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn run(root: &Path, package: &Path, targets: &[OsString], guard: &File) -> Result<u8> {
     let enabled = |key: &str| env::var_os(key).as_deref() == Some(OsStr::new("1"));
     let blank = targets

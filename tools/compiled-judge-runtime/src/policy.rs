@@ -35,6 +35,7 @@ pub enum Entry {
     Judge,
     Frozen,
     Build,
+    ReadDependencies,
     PrepareCache,
     EnsureCache,
     FetchMathlib,
@@ -47,9 +48,13 @@ pub fn scoped_mathlib(selected: &Entry) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
-    (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache || *selected == Entry::Build)))]
+    (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache || *selected == Entry::Build || *selected == Entry::ReadDependencies)))]
 pub fn accepts_archive(selected: &Entry) -> bool {
-    scoped_mathlib(selected) || matches!(selected, Entry::EnsureCache | Entry::Build)
+    scoped_mathlib(selected)
+        || matches!(
+            selected,
+            Entry::EnsureCache | Entry::Build | Entry::ReadDependencies
+        )
 }
 
 pub enum HostRoute {
@@ -59,8 +64,8 @@ pub enum HostRoute {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == HostRoute::Refuse) <==> (issuer && *selected != Entry::FetchMathlibRoots && (!archive || (*selected != Entry::EnsureCache && *selected != Entry::Build))),
-    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache || *selected == Entry::Build)),
+    (result == HostRoute::Refuse) <==> (issuer && *selected != Entry::FetchMathlibRoots && (!archive || (*selected != Entry::EnsureCache && *selected != Entry::Build && *selected != Entry::ReadDependencies))),
+    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache || *selected == Entry::Build || *selected == Entry::ReadDependencies)),
     (result == HostRoute::Snapshot) <==> (!issuer || (!archive && *selected == Entry::FetchMathlibRoots)),
 ))]
 pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
@@ -107,6 +112,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
     (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
+    (result == Some(Entry::ReadDependencies)) <==> (suffix_count == 2 && requested == Entry::ReadDependencies),
     (result == Some(Entry::EnsureCache)) <==> (suffix_count == 1 && requested == Entry::EnsureCache),
     (result == Some(Entry::FetchMathlib)) <==> (suffix_count == 1 && requested == Entry::FetchMathlib),
     (result == Some(Entry::FetchMathlibRoots)) <==> (suffix_count >= 2 && requested == Entry::FetchMathlibRoots),
@@ -116,6 +122,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     ),
     (result == None::<Entry>) <==> (suffix_count > 0
         && requested != Entry::Build
+        && !(suffix_count == 2 && requested == Entry::ReadDependencies)
         && !(suffix_count >= 2 && requested == Entry::FetchMathlibRoots)
         && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen))
         && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
@@ -124,6 +131,7 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
     match (suffix_count, requested) {
         (0, _) => Some(Entry::Judge),
         (_, Entry::Build) => Some(Entry::Build),
+        (2, Entry::ReadDependencies) => Some(Entry::ReadDependencies),
         (1, Entry::EnsureCache) => Some(Entry::EnsureCache),
         (1, Entry::FetchMathlib) => Some(Entry::FetchMathlib),
         (count, Entry::FetchMathlibRoots) if count >= 2 => Some(Entry::FetchMathlibRoots),

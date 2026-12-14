@@ -14,8 +14,8 @@ pub use native::main;
 mod native {
     use super::same_executable_mode;
     use crate::policy::{
-        entry, host_route, needs_report_inputs, scoped_mathlib, select, Action, Entry, HostRoute,
-        Observed,
+        accepts_archive, entry, host_route, needs_report_inputs, scoped_mathlib, select, Action,
+        Entry, HostRoute, Observed,
     };
     use std::env;
     use std::ffi::{OsStr, OsString};
@@ -107,7 +107,7 @@ mod native {
     fn check_host(root: &Path, entry: &Entry) -> Result<HostRoute> {
         let issuer =
             directories(root, Path::new("Meta"), false)? && kind(&root.join(ISSUER))?.is_some();
-        let archive = if issuer && scoped_mathlib(entry) {
+        let archive = if issuer && accepts_archive(entry) {
             require_file(&root.join(ISSUER))?;
             directories(root, Path::new("tools"), false)?
                 && kind(&root.join(ARCHIVE_STAMP))?.is_some()
@@ -116,6 +116,9 @@ mod native {
         };
         let route = host_route(entry, issuer, archive);
         if matches!(route, HostRoute::Refuse) {
+            if matches!(entry, Entry::EnsureCache) {
+                return Err("missing installed Tools archive stamp for ensure-cache".into());
+            }
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
         for input in [
@@ -356,7 +359,7 @@ mod native {
     }
 
     fn read_guard(guard: &File, entry: &Entry) -> Result<()> {
-        if scoped_mathlib(entry) {
+        if accepts_archive(entry) {
             guard.try_lock_shared().map_err(|error| {
                 format!("tools installation guard is busy or unavailable: {error}")
             })?;
@@ -643,18 +646,66 @@ mod native {
         Ok(run_driver(&mut reader, "dotnet", guard))
     }
 
+    fn ensure_command(root: &Path, package: &Path, installed: bool) -> Result<Command> {
+        let dll = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| package.join("managed/StrataLint.Lean.dll"));
+        require_file(&dll)?;
+        let mut driver = command("dotnet");
+        driver
+            .current_dir(root)
+            .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+            .arg(&dll)
+            .arg("ensure-cache");
+        if let Some(donor) =
+            env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
+        {
+            driver.arg("--donor-repository").arg(donor);
+        }
+        if env::var_os("LEAN_CACHE_RESTORE_DEPENDENCIES").as_deref() == Some(OsStr::new("1")) {
+            driver.arg("--restore-dependencies");
+        }
+        // Only a staged snapshot has the runtime's exact Inspector manifest.
+        if !installed {
+            driver
+                .env("TRURETURING_CACHE_RUNTIME_HOST", root)
+                .env("TRURETURING_CACHE_RUNTIME_PACKAGE", package)
+                .env("TRURETURING_CACHE_RUNTIME_FILES", RUNTIME_FILES);
+        }
+        if let Some(parent) =
+            env::var_os("TRURETURING_MAINTENANCE_RUN_ID").filter(|id| !id.is_empty())
+        {
+            driver.env("TRURETURING_MAINTENANCE_PARENT_RUN_ID", parent);
+        }
+        driver
+            .env_remove("TRURETURING_MAINTENANCE_RUN_ID")
+            .env("TRURETURING_MAINTENANCE_SCRIPT", "lean-cache-ensure")
+            .env("TRURETURING_MAINTENANCE_REPOSITORY", root);
+        Ok(driver)
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        if !scoped_mathlib(&entry) {
+        if !accepts_archive(&entry) {
             check_host(&root, &entry)?;
         }
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
         let (cache, guard) = shared_guard(&root)?;
-        if scoped_mathlib(&entry) {
+        if accepts_archive(&entry) {
             // Read the issuer and installed stamp under the same guard as the launcher.
             read_guard(&guard, &entry)?;
             if matches!(check_host(&root, &entry)?, HostRoute::InstalledArchive) {
+                if matches!(entry, Entry::EnsureCache) {
+                    installed_archive(&root)?;
+                    let config = reg_config(&root)?;
+                    let mut reader = ensure_command(&root, package, true)?;
+                    reader
+                        .env(REG_CONFIG, &config)
+                        .envs(interface_tools(&config)?);
+                    return Ok(run_driver(&mut reader, "dotnet", &guard));
+                }
                 return installed_mathlib(&root, package, targets, &guard);
             }
             guard.unlock()?;
@@ -720,19 +771,9 @@ mod native {
                 cache_reader(&mut build, package)?;
                 (build, "/bin/bash")
             }
-            Entry::EnsureCache | Entry::FetchMathlib | Entry::FetchMathlibRoots => {
-                let mut cache = if matches!(entry, Entry::EnsureCache) {
-                    let mut ensure = command("/bin/bash");
-                    ensure
-                        .current_dir(&root)
-                        .arg("tools/scripts/worktree/lean-cache-ensure.sh")
-                        .env("TRURETURING_CACHE_RUNTIME_HOST", &root)
-                        .env("TRURETURING_CACHE_RUNTIME_PACKAGE", package)
-                        .env("TRURETURING_CACHE_RUNTIME_FILES", RUNTIME_FILES);
-                    ensure
-                } else {
-                    mathlib_command(&root, targets)
-                };
+            Entry::EnsureCache => (ensure_command(&root, package, false)?, "dotnet"),
+            Entry::FetchMathlib | Entry::FetchMathlibRoots => {
+                let mut cache = mathlib_command(&root, targets);
                 if scoped_mathlib(&entry) {
                     cache.env("FULL_BUILD", "0");
                 }
@@ -826,6 +867,30 @@ mod native {
                     return 2;
                 };
                 let targets = suffix.get(1..).unwrap_or_default();
+                if matches!(selected, Entry::EnsureCache) {
+                    if env::var_os("FULL_BUILD").as_deref() != Some(OsStr::new("1")) {
+                        eprintln!("lean-cache-ensure requires explicit FULL_BUILD=1");
+                        return 2;
+                    }
+                    if !matches!(
+                        env::var_os("LEAN_CACHE_RESTORE_DEPENDENCIES")
+                            .as_deref()
+                            .map(OsStr::as_bytes),
+                        None | Some(b"" | b"0" | b"1")
+                    ) {
+                        eprintln!("lean-cache-ensure: RESTORE_DEPENDENCIES must be 0 or 1");
+                        return 2;
+                    }
+                    if let Some(path) =
+                        env::var_os("STRATALINT_LEAN_PRODUCER_DLL").filter(|p| !p.is_empty())
+                    {
+                        let path = Path::new(&path);
+                        if !path.is_absolute() || !path.is_file() {
+                            eprintln!("lean-cache-ensure: STRATALINT_LEAN_PRODUCER_DLL must be an existing absolute path");
+                            return 2;
+                        }
+                    }
+                }
                 if matches!(selected, Entry::FetchMathlibRoots)
                     && !targets.iter().all(|target| explicit_mathlib_root(target))
                 {

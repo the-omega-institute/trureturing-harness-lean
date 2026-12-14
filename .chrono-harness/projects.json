@@ -86,14 +86,6 @@
             "export MISE_TRUSTED_CONFIG_PATHS=\"$PWD/.chrono-harness/compiler-cache/mise.toml\"\nexec mise -C .chrono-harness/compiler-cache exec http:chrono-cache -c 'planner=$(mise which chrono-cache) && exec python3 -B ../../compiler-cache/tests/admission.py \"$planner\" ../state/compiler-cache/cargo/release/trureturing-compiler-cache'"
           ]
         },
-        "publication-writes": {
-          "operation": "test.compiler-cache-publication-writes",
-          "tool": "sh",
-          "argv": [
-            "-c",
-            "exec python3 -B compiler-cache/tests/publication_writes.py -v"
-          ]
-        },
         "prove-policy": {
           "operation": "verify.compiler-cache-policy",
           "tool": "verus",

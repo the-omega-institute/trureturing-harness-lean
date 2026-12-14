@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: e68b645aef28783c234487819035f7fa12322279
+          ref: 1c3cdeddfec926ccf5884e13e8f151ee91e76621
           path: repin-tools-source
           persist-credentials: false
       - name: Build and exercise the binary

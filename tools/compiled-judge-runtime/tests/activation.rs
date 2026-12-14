@@ -1105,6 +1105,19 @@ exit 35
         };
         let args = ["Reg.Example", "argument with space"];
         Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        for path in [
+            "tools/lean-inspector/DependencyReadoutMain.lean",
+            "tools/lean-inspector/LeanInformationAudit/DependencyReadout.lean",
+            "tools/lean-inspector/LeanInformationAudit/Contract/CompiledExpressions.lean",
+            "tools/lean-inspector/LeanInformationAudit/ReadoutProvenance/Carriers.lean",
+            GIT_ADAPTER,
+        ] {
+            assert_eq!(
+                fs::read(f.host.join(path)).unwrap(),
+                fs::read(f.package.join(path)).unwrap(),
+                "{path}"
+            );
+        }
         let launcher = f.host.join(BUILD);
         assert!(!launcher.exists());
         let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();

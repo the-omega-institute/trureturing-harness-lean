@@ -136,19 +136,6 @@ mod controls {
                     fs::write(path, format!("shared {name}")).unwrap();
                 }
             }
-            if let Some(measured) = &measured {
-                fs::copy(measured.join(BUILD), package.join(BUILD)).unwrap();
-            } else {
-                fs::write(
-                    package.join(BUILD),
-                    r#"
-[[ "$1" == "--build" ]] || exit 84
-shift
-exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
-"#,
-                )
-                .unwrap();
-            }
             let archive_binary = measured
                 .as_ref()
                 .map(|dir| dir.join(RUNTIME))
@@ -235,6 +222,11 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let tool = args.last().unwrap();
         let config = match tool.as_str() {
             "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
+            "http:trureturing-lake-build-plan"
+                if !host.join("Meta/lake-build-plan/mise.toml").exists() =>
+            {
+                host.join("Meta/lean-build-workspace")
+            }
             "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
             _ => host.join("custom mise/config"),
         };
@@ -475,7 +467,13 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                     writer.try_lock(),
                     Err(fs::TryLockError::WouldBlock)
                 ));
-                process::exit(73);
+                match env::var("BUILD_PLAN").as_deref() {
+                    Ok("two") => {
+                        print!("build\0argument with space\0\0-d\0Reg\0build\0Reg.Example\0\0")
+                    }
+                    Ok("broken") => print!("build\0\0-d\0Reg\0"),
+                    _ => process::exit(73),
+                }
             }
             DRIVER => mock_driver(&args),
             "make" => {
@@ -934,7 +932,6 @@ exit 26
         for other in [
             vec![],
             vec!["fetch-mathlib"],
-            vec!["build", "Reg"],
             vec!["prepare-cache"],
             vec!["frozen-refresh"],
         ] {
@@ -1069,6 +1066,26 @@ exit 72
 
     fn public_build_entry() {
         let f = Fixture::new();
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_none() {
+            fs::set_permissions(
+                f.package.join(GIT_ADAPTER),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let dotnet = f.bin.join("dotnet");
+        fs::write(&dotnet, r#"#!/bin/bash
+[[ $PWD == "$FAKE_HOST" && $FULL_BUILD == 0 ]] || exit 24
+[[ $1 == "$FAKE_PACKAGE/managed/StrataLint.Lean.dll" && $2 == with-cache-reader && $3 == -- && $4 == lake && $5 == --log-level=error ]] || exit 25
+if [[ $6 == build && $7 == "argument with space" && $# == 7 ]]; then
+  printf 'root\n' >> build.log
+  exit 0
+fi
+[[ $6 == -d && $7 == Reg && $8 == build && $9 == Reg.Example && $# == 9 ]] || exit 26
+printf 'reg\n' >> build.log
+exit 35
+"#).unwrap();
+        fs::set_permissions(dotnet, fs::Permissions::from_mode(0o755)).unwrap();
         let profile = f.host.join("Meta/lake-build-plan");
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "planner pin").unwrap();
@@ -1082,13 +1099,14 @@ exit 72
                 .env("PATH", &path)
                 .env("LEAN_SKIP_LOCK", "1")
                 .env("FULL_BUILD", "0")
+                .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY")
                 .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
             cmd
         };
         let args = ["Reg.Example", "argument with space"];
         Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
         let launcher = f.host.join(BUILD);
-        let original = fs::metadata(&launcher).unwrap().ino();
+        assert!(!launcher.exists());
         let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();
         Fixture::assert_run(f.invoke(), 0, "");
         let dll = f.host.join("override.dll");
@@ -1119,15 +1137,52 @@ exit 72
                 "candidate producer DLL is absent",
             );
         }
-        assert_eq!(fs::metadata(&launcher).unwrap().ino(), original);
+        assert!(!launcher.exists());
         assert_eq!(fs::metadata(f.host.join(PROBE)).unwrap().ino(), probe);
-        fs::write(&launcher, "different contents").unwrap();
+        fs::write(f.host.join(PROBE), "different contents").unwrap();
         Fixture::assert_run(
             build().args(args).output().unwrap(),
             1,
             "runtime file collision",
         );
-        assert_eq!(fs::read(&launcher).unwrap(), b"different contents");
+        assert_eq!(fs::read(f.host.join(PROBE)).unwrap(), b"different contents");
+        let issuer = f.host.join("Meta/tools-release.json");
+        let digest = "a".repeat(64);
+        fs::write(issuer, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "missing installed Tools archive stamp",
+        );
+        let stamp = f.host.join("tools/.release-sha256");
+        fs::write(&stamp, "wrong").unwrap();
+        Fixture::assert_run(build().args(args).output().unwrap(), 1, "does not match");
+        fs::write(&stamp, digest).unwrap();
+        fs::rename(&profile, f.host.join("Meta/lean-build-workspace")).unwrap();
+        Fixture::assert_run(build().arg(" ").output().unwrap(), 2, "empty module");
+        Fixture::assert_run(
+            build()
+                .args(args)
+                .env("BUILD_PLAN", "broken")
+                .output()
+                .unwrap(),
+            2,
+            "incomplete Lake",
+        );
+        assert!(!f.host.join("build.log").exists());
+        Fixture::assert_run(
+            build()
+                .args(args)
+                .env("BUILD_PLAN", "two")
+                .output()
+                .unwrap(),
+            35,
+            "",
+        );
+        assert_eq!(fs::read(f.host.join("build.log")).unwrap(), b"root\nreg\n");
+        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        assert_eq!(fs::read(f.host.join(PROBE)).unwrap(), b"different contents");
+        assert!(!launcher.exists());
     }
 
     fn exits_and_shared_snapshot() {

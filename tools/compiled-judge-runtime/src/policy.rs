@@ -47,9 +47,9 @@ pub fn scoped_mathlib(selected: &Entry) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
-    (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache)))]
+    (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache || *selected == Entry::Build)))]
 pub fn accepts_archive(selected: &Entry) -> bool {
-    scoped_mathlib(selected) || matches!(selected, Entry::EnsureCache)
+    scoped_mathlib(selected) || matches!(selected, Entry::EnsureCache | Entry::Build)
 }
 
 pub enum HostRoute {
@@ -59,8 +59,8 @@ pub enum HostRoute {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == HostRoute::Refuse) <==> (issuer && *selected != Entry::FetchMathlibRoots && (!archive || *selected != Entry::EnsureCache)),
-    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache)),
+    (result == HostRoute::Refuse) <==> (issuer && *selected != Entry::FetchMathlibRoots && (!archive || (*selected != Entry::EnsureCache && *selected != Entry::Build))),
+    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache || *selected == Entry::Build)),
     (result == HostRoute::Snapshot) <==> (!issuer || (!archive && *selected == Entry::FetchMathlibRoots)),
 ))]
 pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
@@ -72,6 +72,26 @@ pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
         HostRoute::Snapshot
     } else {
         HostRoute::Refuse
+    }
+}
+
+pub enum BuildScope {
+    Refuse,
+    Named,
+    Full,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == BuildScope::Full) <==> (count == 0 && confirmed),
+    (result == BuildScope::Named) <==> (count > 0 && !blank),
+    (result == BuildScope::Refuse) <==> ((count == 0 && !confirmed) || (count > 0 && blank)),
+))]
+pub fn build_scope(count: usize, blank: bool, confirmed: bool) -> BuildScope {
+    match count {
+        0 if confirmed => BuildScope::Full,
+        0 => BuildScope::Refuse,
+        _ if blank => BuildScope::Refuse,
+        _ => BuildScope::Named,
     }
 }
 

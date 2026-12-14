@@ -49,7 +49,6 @@ mod native {
     ];
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
-    const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const CACHE_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
@@ -118,6 +117,9 @@ mod native {
         if matches!(route, HostRoute::Refuse) {
             if matches!(entry, Entry::EnsureCache) {
                 return Err("missing installed Tools archive stamp for ensure-cache".into());
+            }
+            if matches!(entry, Entry::Build) {
+                return Err("missing installed Tools archive stamp for build".into());
             }
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
@@ -236,7 +238,6 @@ mod native {
             .lines()
             .chain(frozen_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
-            .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
             .chain(archive_inputs.lines())
         {
@@ -558,6 +559,14 @@ mod native {
         guard: &File,
     ) -> Result<u8> {
         installed_archive(root)?;
+        let mut reader = lake_reader(root, package)?;
+        reader
+            .args(["--", "lake", "exe", "cache", "get"])
+            .args(targets);
+        Ok(run_driver(&mut reader, "dotnet", guard))
+    }
+
+    fn lake_reader(root: &Path, package: &Path) -> Result<Command> {
         let adapter = package.join(GIT_ADAPTER);
         require_file(&adapter)?;
         if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
@@ -640,11 +649,10 @@ mod native {
         {
             reader.arg("--donor-repository").arg(donor);
         }
-        reader
-            .args(["--", "lake", "exe", "cache", "get"])
-            .args(targets);
-        Ok(run_driver(&mut reader, "dotnet", guard))
+        Ok(reader)
     }
+
+    mod public_build;
 
     fn ensure_command(root: &Path, package: &Path, installed: bool) -> Result<Command> {
         let dll = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
@@ -697,6 +705,10 @@ mod native {
             // Read the issuer and installed stamp under the same guard as the launcher.
             read_guard(&guard, &entry)?;
             if matches!(check_host(&root, &entry)?, HostRoute::InstalledArchive) {
+                if matches!(entry, Entry::Build) {
+                    installed_archive(&root)?;
+                    return public_build::run(&root, package, targets, &guard);
+                }
                 if matches!(entry, Entry::EnsureCache) {
                     installed_archive(&root)?;
                     let config = reg_config(&root)?;
@@ -757,19 +769,8 @@ mod native {
                 )
             }
             Entry::Build => {
-                let profile = root.join("Meta/lake-build-plan");
-                let tool = "http:trureturing-lake-build-plan";
-                install_tool(&profile, "mise.toml", tool)?;
-                let planner = which(&profile, "mise.toml", tool, PLANNER)?;
-                let mut build = command("/bin/bash");
-                build
-                    .current_dir(&root)
-                    .arg(root.join(BUILD_LAUNCHER))
-                    .arg("--build")
-                    .args(targets)
-                    .env("TRURETURING_LAKE_BUILD_PLAN", planner);
-                cache_reader(&mut build, package)?;
-                (build, "/bin/bash")
+                install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
+                return public_build::run(&root, package, targets, &guard);
             }
             Entry::EnsureCache => (ensure_command(&root, package, false)?, "dotnet"),
             Entry::FetchMathlib | Entry::FetchMathlibRoots => {

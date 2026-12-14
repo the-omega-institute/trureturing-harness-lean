@@ -61,10 +61,19 @@
 +def checkout_targets(root, *, kind='compiler', requested=None, restore_only=False, scope_roots=None, report_modules=None, source_identities=None):
      modules = inventory.workspace_modules(root)
      roots = inventory.release_roots(modules) | omega_roots(root, modules)
-@@ -335,5 +335,5 @@
+@@ -335,5 +335,14 @@
          from lean_cache_release import report_selection
          from lean_generation_facets import module_report_targets, utility_inputs
 -        reported = report_selection.Selection(root).modules()
++        workspace = os.environ.get("COMPILER_CACHE_REPORT_WORKSPACE")
++        if restore_only and workspace and report_modules is None:
++            selected = subprocess.run([workspace, "--host-root", root, "validate-inputs", "--modules-json"],
++                                      stdout=subprocess.PIPE)
++            if selected.returncode:
++                raise ValueError("workspace rejected registered report inputs")
++            report_modules = json.loads(selected.stdout)
++            if type(report_modules) is not dict or any(type(v) is not str for v in report_modules.values()):
++                raise ValueError("invalid registered report module inventory")
 +        reported = report_selection.Selection(root).modules() if report_modules is None else report_modules
          if not reported.keys() <= scope:
              raise ValueError('reported module is outside the compiler release')

@@ -158,6 +158,35 @@ def test(directory, real_sources=None):
         assert packaged.returncode == 0, packaged.stderr.decode()
         assert json.loads(packaged.stdout) == json.loads(historical.stdout)
         assert inventory(build) == legacy
+        # Exercise the report workspace protocol without installing a utility reader.
+        workspace = directory / "workspace"
+        put(workspace, '#!/bin/sh\n[ "$1" = --host-root ] && [ "$2" = "$PWD" ] && '
+            '[ "$3" = validate-inputs ] && [ "$4" = --modules-json ] || exit 1\n'
+            'touch workspace-called\nprintf "{}"\n')
+        workspace.chmod(0o755)
+        digest = hashlib.sha256(workspace.read_bytes()).hexdigest()
+        config = host / "Meta/scoped-report-workspace/mise.toml"
+        put(config, "[vars]\n" + "".join(
+            f'filemap_validate_inputs_sha256_{platform} = "{digest}"\n'
+            for platform in ("macos_arm64", "linux_arm64", "linux_x64")))
+        manifest = host / "lean-report-inputs.json"
+        put(manifest, "{}")
+        marker = host / "workspace-called"
+        scoped = [*default_command, "--report-workspace", workspace]
+        shutil.rmtree(build)
+        selected = run(scoped, cwd=host, env=env)
+        assert selected.returncode == 0 and marker.is_file(), selected.stderr.decode()
+        assert json.loads(selected.stdout) == json.loads(packaged.stdout) and inventory(build) == legacy
+        marker.unlink()
+        pin.symlink_to("absent")
+        assert run(scoped, cwd=host, env=env).returncode == 1
+        pin.unlink()
+        put(workspace, workspace.read_text() + "# changed\n")
+        mismatch = run(scoped, cwd=host, env=env)
+        assert mismatch.returncode == 1 and b"matching registered digest" in mismatch.stderr
+        assert not marker.exists()
+        manifest.unlink()
+        config.unlink()
         put(pin, json.dumps({"source_sha": "a" * 40, "sha256": "b" * 64}))
         explicit = restore(BINARY, host, requested, env)
         assert explicit.returncode == 1 and b"differs from requested" in explicit.stderr

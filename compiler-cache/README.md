@@ -162,3 +162,12 @@ nonignored untracked files. The caller supplies the matching managed utility
 reader. The historical benchmark builds it from the selected archive. A
 registered independent runtime can supply its assembly through
 `managed-lean-path` when it provides the selected issuer's utility parser.
+
+For the current reader in a checkout without `Meta/tools-release.json`, add
+`--report-workspace PROGRAM` to use the independent report input validator.
+The launcher checks the executable against the platform's
+`filemap_validate_inputs_sha256_*` entry in
+`Meta/scoped-report-workspace/mise.toml`. The validator supplies the report
+module inventory through `validate-inputs --modules-json`. Keep supplying
+`--utility-reader DLL` for the separate utility parser. Omit the workspace
+option to restore the original reader behavior.

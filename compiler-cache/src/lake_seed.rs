@@ -39,9 +39,29 @@ fn use_packaged_input(installed: bool, inspector_member: bool) -> bool {
     !installed && inspector_member
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> current && !aggregate && authenticated,
+))]
+fn allow_report_workspace(current: bool, aggregate: bool, authenticated: bool) -> bool {
+    current && !aggregate && authenticated
+}
+
+#[cfg(test)]
+#[test]
+fn only_authenticated_standalone_current_reader_can_use_workspace() {
+    for mask in 0..8 {
+        assert_eq!(
+            allow_report_workspace(mask & 4 != 0, mask & 2 != 0, mask & 1 != 0),
+            mask == 5
+        );
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{CURRENT, HISTORICAL, Issuer, select_issuer, use_packaged_input};
+    use super::{
+        CURRENT, HISTORICAL, Issuer, allow_report_workspace, select_issuer, use_packaged_input,
+    };
     use serde::Deserialize;
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
@@ -85,6 +105,42 @@ pub mod runtime {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn report_workspace(
+        repository: &Path,
+        source: Issuer,
+        program: &OsStr,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let aggregate = match fs::symlink_metadata(repository.join("Meta/tools-release.json")) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let workspace = Path::new(program).canonicalize()?;
+        if !workspace.is_file() {
+            return Err("report workspace must be a regular file".into());
+        }
+        let config: toml::Value =
+            fs::read_to_string(repository.join("Meta/scoped-report-workspace/mise.toml"))?
+                .parse()?;
+        let platform = match (env::consts::OS, env::consts::ARCH) {
+            ("linux", "aarch64") => "linux_arm64",
+            ("linux", "x86_64") => "linux_x64",
+            ("macos", "aarch64") => "macos_arm64",
+            _ => return Err("unsupported report workspace platform".into()),
+        };
+        let key = format!("filemap_validate_inputs_sha256_{platform}");
+        let registered = config
+            .get("vars")
+            .and_then(|vars| vars.get(&key))
+            .and_then(toml::Value::as_str)
+            .ok_or("missing report workspace digest")?;
+        let digest = format!("{:x}", Sha256::digest(fs::read(&workspace)?));
+        if !allow_report_workspace(source == Issuer::Current, aggregate, digest == registered) {
+            return Err("report workspace requires the current reader without an aggregate and a matching registered digest".into());
+        }
+        Ok(workspace)
     }
 
     fn inputs(
@@ -227,6 +283,7 @@ pub mod runtime {
         }
         let mut issuer = None;
         let mut utility = None;
+        let mut workspace = None;
         let mut version = None;
         let mut options = options.chunks_exact(2);
         for pair in &mut options {
@@ -235,6 +292,9 @@ pub mod runtime {
                 Some("--utility-reader") if utility.is_none() => {
                     utility = Some(pair[1].as_os_str())
                 }
+                Some("--report-workspace") if workspace.is_none() => {
+                    workspace = Some(pair[1].as_os_str())
+                }
                 Some("--version") if version.is_none() => version = Some(pair[1].as_os_str()),
                 _ => return usage(),
             }
@@ -242,7 +302,7 @@ pub mod runtime {
         if !options.remainder().is_empty() {
             return usage();
         }
-        match restore(root, targets, issuer, utility, version) {
+        match restore(root, targets, issuer, utility, workspace, version) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Lake seed restore: {error}");
@@ -253,7 +313,7 @@ pub mod runtime {
 
     fn usage() -> ExitCode {
         eprintln!(
-            "usage: trureturing-compiler-publication restore-lake-seed --repository PATH --targets-file FILE [--issuer SHA] [--utility-reader DLL] [--version RELEASE]"
+            "usage: trureturing-compiler-publication restore-lake-seed --repository PATH --targets-file FILE [--issuer SHA] [--utility-reader DLL] [--report-workspace PROGRAM] [--version RELEASE]"
         );
         ExitCode::from(2)
     }
@@ -263,6 +323,7 @@ pub mod runtime {
         targets: &OsStr,
         requested_issuer: Option<&OsStr>,
         utility: Option<&OsStr>,
+        workspace: Option<&OsStr>,
         version: Option<&OsStr>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let issuer = requested_issuer
@@ -309,9 +370,16 @@ pub mod runtime {
             .args(["restore", "--lake-seed", "--targets-file"])
             .arg(targets)
             .env("COMPILER_CACHE_INSPECTOR_INPUTS", serde_json::to_string(&projected_inputs)?)
-            .env_remove("COMPILER_CACHE_UTILITY_READER");
+            .env_remove("COMPILER_CACHE_UTILITY_READER")
+            .env_remove("COMPILER_CACHE_REPORT_WORKSPACE");
         if source != Issuer::Installed {
             command.env_remove("TRURETURING_COMPILER_CACHE_COMPONENT");
+        }
+        if let Some(workspace) = workspace {
+            command.env(
+                "COMPILER_CACHE_REPORT_WORKSPACE",
+                report_workspace(&repository, source, workspace)?,
+            );
         }
         if let Some(version) = version {
             command.arg("--version").arg(version);

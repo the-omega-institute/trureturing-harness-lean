@@ -31,6 +31,17 @@ jobs:
           ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
           path: pinned-tools-source
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: 37677ce448b9c40240cbc0bb43c7bfcb0d2bed9b
+          path: installed-inputs
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/lean-inspector/build_inputs.py
+            /tools/scripts/report/lean-report-input.sh
+            /tools/scripts/worktree/lean_artifact_inventory.py
+          persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
@@ -60,6 +71,7 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          export COMPILED_JUDGE_INSTALLED_INPUTS="$GITHUB_WORKSPACE/installed-inputs"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         if: matrix.platform != 'linux-aarch64'

@@ -1,6 +1,6 @@
 # Compiled judge runtime for Lean #109
 
-The runtime supplies the compiler cache launcher, Inspector workspaces, compiled judge and typed-capacity test for trureturing. The existing PR #112 driver still runs the three stages and provides the four-target listing. The host pins both components and selects the runtime only when the aggregate `Meta/tools-release.json` entry is absent.
+The runtime supplies the compiler cache launcher, Inspector workspaces, compiled judge and typed-capacity test for trureturing. The existing PR #112 driver still runs the three stages and provides the four-target listing. The judge and report entries require a checkout without `Meta/tools-release.json`. The two program entries also support an installed Tools release.
 
 The frozen entry also installs the compiler sources, project and lock files, build policy, and scripts listed in `frozen-inputs.txt`. The frozen report hashes these files through the host’s shared Lean producer registration. The archive takes them from the same pinned Git tree as the cache reader.
 
@@ -17,6 +17,8 @@ Use a Git worktree with the normal root Makefile, Lake manifests and Elan toolch
 The launcher passes the absolute path of `managed/StrataLint.Lean.dll` as both `STRATALINT_LEAN_PRODUCER_DLL` and `STRATALINT_NATIVE_DOTNET_CLI`. A temporary `make` adapter sets `TRURETURING_COMPILED_JUDGE_RUNTIME=1` on the driver's `make -C HOST lean LEAN_TARGETS=…` call. It then executes the real `make` with the original PATH. The host Makefile uses that marker, the absent aggregate entry and both component pins to bypass aggregate installation for this scoped build. The original launcher still guards the build and compiled judge, and the driver runs typed capacity from its original working directory. Build and test processes see the current D5 and Reg worktree, including changed and untracked files.
 
 The CI plan reader uses `build-programs MODULE ...` to compile its modules together in the Inspector Reg workspace and `test-programs MODULE ...` to invoke the host Lake test driver. Both take individual dotted module names, run under the cache reader with `FULL_BUILD=0`, and return the child status. The program build includes the three additional Inspector sources in `program-inputs.txt` from the runtime’s pinned tools revision.
+
+When the host has a regular Tools pin, the host installer remains responsible for installing and validating its archive. The program entries check their inputs under the shared install lock. All source bytes and execute bits must match the packaged inputs, with three additional accepted SHA-256 digests from Tools #477 for the Inspector build inputs, report input launcher and artifact inventory. Missing or conflicting installed sources stop the operation. Only the Reg workspace can supply missing generated package overrides. Without a pin the original installation rules apply.
 
 ## Files in the host
 
@@ -44,7 +46,8 @@ The archive has a flat root with `trureturing-compiled-judge-runtime`, `runtime-
 CI builds Linux x86-64, Linux ARM64 and macOS ARM64 assets and uses the extracted executable in the activation controls. To run the same controls locally against an extracted archive, use the following command.
 
 ```sh
-COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
+COMPILED_JUDGE_INSTALLED_INPUTS=/absolute/tools-checkout-at-37677ce448b9 \
+  COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
 

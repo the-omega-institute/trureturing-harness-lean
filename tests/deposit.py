@@ -74,6 +74,10 @@ if step == "ledger-frozen":
     sys.exit(0 if Path("frozen").exists() else 1)
 if step == "ledger-align" and not os.getenv("DROP_WRITE"):
     Path("frozen").touch()
+    if args[:1] != ["run"] and "--add" in args:
+        state = Path("Golden/Frozen/state") / (args[args.index("--add")+1] + ".json")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text('{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n')
 """)
             shim.chmod(0o755)
         self.program = PROGRAM
@@ -160,26 +164,37 @@ class DepositCommand(DepositFixture):
         self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
         _, calls = self.run_deposit()
         ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
-        self.assertEqual([row[0] for row in ledger], ["deposit-header-check", "ledger-frozen", "ledger-align", "ledger-frozen"])
+        self.assertEqual([row[0] for row in ledger], ["deposit-header-check", "ledger-align"])
         self.assertTrue(all(row[1][:2] == [self.env["EXPECTED_LEDGER"], row[0]] for row in ledger))
         self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "override.dll")
         _, calls = self.run_deposit("deposit-uncovered")
         self.assertNotIn("ledger-align", [row[0] for row in calls])
         (self.root / "Meta").mkdir(exist_ok=True)
         (self.root / "Meta/tools-release.json").touch()
+        state = self.root / "Golden/Frozen/state" / (MODULE + ".lean.json")
         for action in ("deposit", "deposit-uncovered"):
+            state.unlink()
             (self.root / "frozen").unlink(missing_ok=True)
             _, calls = self.run_deposit(action, packaged=True)
             self.assertIn("historic-tools", [row[0] for row in calls])
             ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
             self.assertEqual([row[0] for row in ledger],
-                             ["deposit-header-check", "ledger-frozen", "ledger-align", "ledger-frozen"])
+                             ["deposit-header-check", "ledger-align"])
             self.assertTrue(all(row[1][0] == self.env["EXPECTED_LEDGER"] for row in ledger))
             _, again = self.run_deposit(action)
             self.assertNotIn("ledger-align", [row[0] for row in again])
             header, = [row for row in again if row[0] == "deposit-header-check"]
             self.assertEqual(header[1][0], self.env["EXPECTED_LEDGER"])
 
+        state.write_bytes(b'{}\n')
+        message, calls = self.run_deposit(status=2, packaged=True)
+        self.assertIn("LEDGER_FROZEN_INVALID", message)
+        self.assertNotIn("ledger-align", [row[0] for row in calls])
+        self.assertEqual(state.read_bytes(), b'{}\n')
+        state.unlink()
+        self.env["DROP_WRITE"] = "1"
+        message, _ = self.run_deposit(status=1, packaged=True)
+        self.assertIn("did not freeze target module", message)
         (managed / "StrataLint.dll").unlink()
         for missing in ("assembly", "directory"):
             if missing == "directory":

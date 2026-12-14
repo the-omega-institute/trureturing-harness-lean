@@ -13,7 +13,10 @@ pub use native::main;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::same_executable_mode;
-    use crate::policy::{entry, needs_registered_inputs, select, Action, Entry, Observed};
+    use crate::policy::{
+        activation, entry, needs_registered_inputs, program_entry, Action, Entry, Observed,
+    };
+    use sha2::{Digest, Sha256};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
@@ -93,11 +96,16 @@ mod native {
         Ok(true)
     }
 
-    fn check_host(root: &Path) -> Result<()> {
-        if directories(root, Path::new("Meta"), false)?
-            && kind(&root.join("Meta/tools-release.json"))?.is_some()
-        {
-            return Err("Meta/tools-release.json is present, use the aggregate host route".into());
+    fn check_host(root: &Path, selected: &Entry) -> Result<bool> {
+        let pin = root.join("Meta/tools-release.json");
+        let pinned = directories(root, Path::new("Meta"), false)? && kind(&pin)?.is_some();
+        if pinned {
+            if !program_entry(selected) {
+                return Err(
+                    "Meta/tools-release.json is present, use the aggregate host route".into(),
+                );
+            }
+            require_file(&pin)?;
         }
         for input in [
             "Makefile",
@@ -107,7 +115,7 @@ mod native {
         ] {
             require_file(&root.join(input))?;
         }
-        Ok(())
+        Ok(pinned)
     }
 
     fn command(program: impl AsRef<OsStr>) -> Command {
@@ -254,7 +262,29 @@ mod native {
             .collect())
     }
 
-    fn observation(root: &Path, path: &Path, expected: Option<&Path>) -> Result<Observed> {
+    // These are the only byte differences across the 183 program inputs in
+    // Tools #477 (37677ce448b9). The packaged executable bits still apply.
+    fn released_variant(path: &Path, size: u64) -> Option<&'static str> {
+        match (path.to_str()?, size) {
+            ("tools/lean-inspector/build_inputs.py", 12396) => {
+                Some("2986240c9c3f5341473db968e64466e9602c3cf7844bb970a08e1479e21e6e4a")
+            }
+            ("tools/scripts/report/lean-report-input.sh", 2563) => {
+                Some("ed209a44193eaf52c0a2ebad341a35e63c298924a15b3e922e4cdaddf08b1cfd")
+            }
+            ("tools/scripts/worktree/lean_artifact_inventory.py", 16588) => {
+                Some("0497154dab41657f56f43e509ee2469b3af05f27351beb70d10f2eea8cff5f5f")
+            }
+            _ => None,
+        }
+    }
+
+    fn observation(
+        root: &Path,
+        path: &Path,
+        expected: Option<&Path>,
+        pinned: bool,
+    ) -> Result<Observed> {
         if !directories(root, path.parent().unwrap(), false)? {
             return Ok(Observed::Absent);
         }
@@ -265,18 +295,35 @@ mod native {
         if let Some(expected) = expected.filter(|_| kind.is_file()) {
             let expected_mode = fs::metadata(expected)?.permissions().mode();
             let actual_mode = fs::metadata(&destination)?.permissions().mode();
-            if same_executable_mode(expected_mode, actual_mode)
-                && fs::metadata(expected)?.len() == fs::metadata(&destination)?.len()
-                && fs::read(expected)? == fs::read(&destination)?
-            {
-                return Ok(Observed::Matching);
+            if same_executable_mode(expected_mode, actual_mode) {
+                let size = fs::metadata(&destination)?.len();
+                if fs::metadata(expected)?.len() == size
+                    && fs::read(expected)? == fs::read(&destination)?
+                {
+                    return Ok(Observed::Matching);
+                }
+                if pinned {
+                    if let Some(digest) = released_variant(path, size) {
+                        if format!("{:x}", Sha256::digest(fs::read(&destination)?)) == digest {
+                            return Ok(Observed::Matching);
+                        }
+                    }
+                }
             }
         }
         Ok(Observed::Occupied)
     }
 
-    fn activation_plan(root: &Path, stage: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-        check_host(root)?;
+    fn activation_plan(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        entry: &Entry,
+        pinned: bool,
+    ) -> Result<Vec<PathBuf>> {
+        if check_host(root, entry)? != pinned {
+            return Err("host tools pin changed during activation".into());
+        }
         let tracked = tracked_paths(root)?;
         let mut additions = Vec::new();
         for path in paths {
@@ -286,14 +333,19 @@ mod native {
                 None if OVERRIDES.contains(&path.to_str().unwrap_or_default()) => None,
                 _ => return Err(format!("invalid staged input at {}", candidate.display()).into()),
             };
-            let observed = observation(root, path, expected)?;
-            let indexed = matches!(observed, Observed::Absent)
+            let observed = observation(root, path, expected, pinned)?;
+            let missing = matches!(observed, Observed::Absent);
+            let indexed = missing
                 && tracked
                     .iter()
                     .any(|entry| path.starts_with(entry) || entry.starts_with(path));
-            match select(expected.is_some(), observed, indexed) {
+            let generated = OVERRIDES.contains(&path.to_str().unwrap_or_default());
+            match activation(expected.is_some(), observed, indexed, pinned, generated) {
                 Action::Keep => {}
                 Action::Add => additions.push(path.clone()),
+                Action::Refuse if pinned && !generated && missing => {
+                    return Err(format!("missing installed input {}", path.display()).into());
+                }
                 Action::Refuse if indexed => {
                     return Err(format!(
                         "restore the indexed host path {} before activation",
@@ -311,15 +363,23 @@ mod native {
         Ok(additions)
     }
 
-    fn install_snapshot(root: &Path, stage: &Path, paths: &[PathBuf], guard: &File) -> Result<()> {
+    fn install_snapshot(
+        root: &Path,
+        stage: &Path,
+        paths: &[PathBuf],
+        guard: &File,
+        entry: &Entry,
+        pinned: bool,
+    ) -> Result<()> {
+        let plan = || activation_plan(root, stage, paths, entry, pinned);
         guard.lock_shared()?;
-        if activation_plan(root, stage, paths)?.is_empty() {
+        if plan()?.is_empty() {
             return Ok(());
         }
 
         guard.unlock()?;
         guard.lock()?;
-        for path in activation_plan(root, stage, paths)? {
+        for path in plan()? {
             directories(root, path.parent().unwrap(), true)?;
             let destination = root.join(&path);
             // Linking a complete staged file is atomic and cannot replace a destination.
@@ -330,7 +390,7 @@ mod native {
         // flock mode conversion need not be atomic. Revalidate under the read lock.
         guard.unlock()?;
         guard.lock_shared()?;
-        if !activation_plan(root, stage, paths)?.is_empty() {
+        if !plan()?.is_empty() {
             return Err("runtime files changed while acquiring the shared install lock".into());
         }
         Ok(())
@@ -480,7 +540,7 @@ mod native {
 
     fn run(host: &OsStr, entry: Entry, operands: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        check_host(&root)?;
+        let pinned = check_host(&root, &entry)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
         let config = reg_config(&root)?;
@@ -607,7 +667,7 @@ mod native {
             driver.env("STRATALINT_LEAN_PRODUCER_DLL", producer);
         }
         driver.env(REG_CONFIG, &config).envs(interfaces);
-        install_snapshot(&root, stage.path(), &paths, &guard)?;
+        install_snapshot(&root, stage.path(), &paths, &guard, &entry, pinned)?;
 
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking

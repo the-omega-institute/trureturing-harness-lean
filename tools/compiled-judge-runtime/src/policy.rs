@@ -41,6 +41,28 @@ pub enum Entry {
     TestPrograms,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::BuildPrograms || *selected == Entry::TestPrograms)))]
+pub fn program_entry(selected: &Entry) -> bool {
+    matches!(selected, Entry::BuildPrograms | Entry::TestPrograms)
+}
+
+/// Under an existing pin only generated Reg overrides may be added.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    pinned && !generated && wanted && observed == Observed::Absent ==> result == Action::Refuse,
+    (result == Action::Keep) <==> ((wanted && observed == Observed::Matching) || (!wanted && observed == Observed::Absent)),
+    (result == Action::Add) <==> (wanted && observed == Observed::Absent && !indexed && (!pinned || generated)),
+    observed == Observed::Occupied ==> result == Action::Refuse,
+))]
+pub fn activation(
+    wanted: bool,
+    observed: Observed,
+    indexed: bool,
+    pinned: bool,
+    generated: bool,
+) -> Action {
+    select(wanted, observed, indexed || (pinned && !generated))
+}
+
 /// The report entries fingerprint the registered producer sources.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::Prepare || *selected == Entry::Report || *selected == Entry::VerifyScoped)))]
 pub fn needs_registered_inputs(selected: &Entry) -> bool {

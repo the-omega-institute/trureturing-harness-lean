@@ -28,7 +28,7 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 ## Build a platform archive
 
-The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. The same local Git repository must contain public Make launcher revision `beac0d256a8e748a1ec0ea8e37c4840190463162`. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Build with Rust 1.95.0 and Python 3.12 or newer. The archive report reader uses the managed fetch adapter and two Python modules from tools revision `cce70baf8f653afdac1bd832a5c7ccbb2ea0999d`. The shared host paths keep the original snapshot so other pinned runtimes can reuse the same worktree.
+The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Build with Rust 1.95.0 and Python 3.12 or newer. The archive report reader uses the managed fetch adapter and two Python modules from tools revision `cce70baf8f653afdac1bd832a5c7ccbb2ea0999d`. The shared host paths keep the original snapshot so other pinned runtimes can reuse the same worktree.
 
 ```sh
 cargo +1.95.0 build --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --target-dir /absolute/build
@@ -53,7 +53,9 @@ Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an
 
 ## Public Make builds
 
-Run `trureturing-compiled-judge-runtime --host-root HOST build [TARGET ...]` in the host without the aggregate pin. The runtime prepares the shared workspace, resolves the host's planner from `Meta/lake-build-plan/mise.toml`, and runs the tools #165 launcher with the target arguments and the host as its working directory. The public launcher is installed at `tools/scripts/worktree/lean-cache-public-build.sh`. Earlier judge and frozen releases can reuse the same checkout and their original launcher.
+Run `trureturing-compiled-judge-runtime --host-root HOST build [TARGET ...]`. Hosts with an aggregate pin must install the matching archive first. The runtime checks the installation stamp under the shared install guard. A host without the pin uses the component snapshot with the regular collision checks.
+
+The runtime resolves the pinned Lake planner from `Meta/lake-build-plan/mise.toml` or, when that file is absent, `Meta/lean-build-workspace/mise.toml`. Rust checks the complete NUL-delimited argument groups before running the managed cache reader for each workspace. The build lock in the common Git directory spans all groups unless `LEAN_SKIP_LOCK=1`. A failed planner or reader stops the build with its exit code.
 
 Named targets and empty target lists follow the original Make admission rules. A full build requires `FULL_BUILD=1`. The launcher uses the bundled managed cache reader by default and honors a nonempty `STRATALINT_LEAN_PRODUCER_DLL` override.
 

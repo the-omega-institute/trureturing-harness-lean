@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use crate::policy::{select, Action, Observed};
+use crate::policy::{activation, select, Action, Observed};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -16,6 +16,10 @@ fn activation_expectations() {
     assert(deleted is Refuse);
     let modified = select(true, Observed::Occupied, true);
     assert(modified is Refuse);
+    let missing = activation(true, Observed::Absent, false, true, false);
+    assert(missing is Refuse);
+    let generated = activation(true, Observed::Absent, false, true, true);
+    assert(generated is Add);
 }
 }
 
@@ -44,6 +48,7 @@ mod controls {
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
+    const PROGRAM_INPUTS: &str = include_str!("../program-inputs.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
@@ -103,7 +108,11 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES.lines().chain(FROZEN_INPUTS.lines()) {
+            for name in FILES
+                .lines()
+                .chain(FROZEN_INPUTS.lines())
+                .chain(PROGRAM_INPUTS.lines())
+            {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -133,6 +142,7 @@ mod controls {
             let test = env::current_exe().unwrap();
             for name in [
                 "verify-scoped-control",
+                "program-control",
                 "git",
                 "mise",
                 "trureturing-reg-workspace",
@@ -325,6 +335,45 @@ mod controls {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
         match name {
+            "program-control" => {
+                let host = host();
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                assert_eq!(env::current_dir().unwrap(), host);
+                env_assert("FULL_BUILD", "0");
+                let lock = File::options()
+                    .append(true)
+                    .open(host.join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                if args.get(1).map(String::as_str) == Some("-d") {
+                    assert_eq!(
+                        args,
+                        [
+                            "lake",
+                            "-d",
+                            "tools/lean-inspector-reg",
+                            "build",
+                            "+DependencyReadoutMain",
+                            "+LeanInformationAuditRegTests.A'"
+                        ]
+                    );
+                    env_assert(
+                        "STRATALINT_LEAN_PRODUCER_DLL",
+                        package.join("managed/StrataLint.Lean.dll"),
+                    );
+                    for source in PROGRAM_INPUTS.lines() {
+                        assert_eq!(
+                            fs::read(host.join(source)).unwrap(),
+                            fs::read(package.join(source)).unwrap()
+                        );
+                    }
+                } else {
+                    assert_eq!(args, ["lake", "test", "--", "D5Checks.A"]);
+                    env_assert("STRATALINT_LEAN_PRODUCER_DLL", "selected producer");
+                }
+                eprintln!("selected Lake operation");
+                process::exit(29);
+            }
             "verify-scoped-control" => {
                 let host = host();
                 let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
@@ -668,6 +717,104 @@ with tarfile.open(first) as archive:
         );
     }
 
+    fn program_entries() {
+        let f = Fixture::new();
+        fs::write(
+            f.package.join(PROBE),
+            r#"exec "$FAKE_BIN/program-control" "$@"
+"#,
+        )
+        .unwrap();
+        for args in [
+            vec!["build-programs"],
+            vec!["build-programs", "A", "B", ""],
+            vec!["test-programs", "A..B"],
+            vec!["test-programs", "--help"],
+        ] {
+            Fixture::assert_run(f.runtime().args(args).output().unwrap(), 2, "--host-root");
+        }
+        let pin = f.host.join("Meta/tools-release.json");
+        let probe = f.host.join(PROBE);
+        let build = || {
+            f.runtime()
+                .args([
+                    "build-programs",
+                    "DependencyReadoutMain",
+                    "LeanInformationAuditRegTests.A'",
+                ])
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .env("FULL_BUILD", "1")
+                .output()
+                .unwrap()
+        };
+        let test = || {
+            f.runtime()
+                .args(["test-programs", "D5Checks.A"])
+                .env("STRATALINT_LEAN_PRODUCER_DLL", "selected producer")
+                .output()
+                .unwrap()
+        };
+        symlink("missing", &pin).unwrap();
+        Fixture::assert_run(build(), 1, "expected a regular file");
+        fs::remove_file(&pin).unwrap();
+        fs::write(&pin, "{}").unwrap();
+        Fixture::assert_run(build(), 1, "missing installed input");
+        assert!(!probe.exists());
+        fs::remove_file(&pin).unwrap();
+        Fixture::assert_run(build(), 29, "selected Lake operation");
+        Fixture::assert_run(test(), 29, "selected Lake operation");
+        fs::write(&pin, "{}").unwrap();
+        Fixture::assert_run(f.invoke(), 1, "Meta/tools-release.json is present");
+        for workspace in SPACES {
+            fs::remove_file(f.host.join(workspace).join(".lake/package-overrides.json")).unwrap();
+        }
+        Fixture::assert_run(build(), 29, "selected Lake operation");
+        for workspace in SPACES {
+            assert_eq!(
+                fs::read(f.host.join(workspace).join(".lake/package-overrides.json")).unwrap(),
+                b"live Reg lock"
+            );
+        }
+        if let Some(inputs) = env::var_os("COMPILED_JUDGE_INSTALLED_INPUTS") {
+            for path in [
+                "tools/lean-inspector/build_inputs.py",
+                "tools/scripts/report/lean-report-input.sh",
+                "tools/scripts/worktree/lean_artifact_inventory.py",
+            ] {
+                let source = Path::new(&inputs).join(path);
+                let installed = f.host.join(path);
+                let original = fs::read(&source).unwrap();
+                assert_ne!(fs::read(&installed).unwrap(), original);
+                fs::copy(&source, &installed).unwrap();
+                Fixture::assert_run(build(), 29, "selected Lake operation");
+                let mut changed = original.clone();
+                changed[0] ^= 1;
+                fs::write(&installed, &changed).unwrap();
+                Fixture::assert_run(build(), 1, "runtime file collision");
+                assert_eq!(fs::read(&installed).unwrap(), changed);
+                fs::write(&installed, &original).unwrap();
+                let mode = fs::metadata(&installed).unwrap().permissions().mode();
+                fs::set_permissions(&installed, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+                Fixture::assert_run(build(), 1, "runtime file collision");
+                fs::remove_file(&installed).unwrap();
+                symlink(&source, &installed).unwrap();
+                Fixture::assert_run(build(), 1, "runtime file collision");
+                fs::remove_file(&installed).unwrap();
+                fs::copy(&source, &installed).unwrap();
+            }
+            fs::remove_file(&pin).unwrap();
+            Fixture::assert_run(build(), 1, "runtime file collision");
+            fs::write(&pin, "{}").unwrap();
+        }
+        Fixture::assert_run(test(), 29, "selected Lake operation");
+        fs::write(&probe, "user change").unwrap();
+        Fixture::assert_run(build(), 1, "runtime file collision");
+        assert_eq!(fs::read(&probe).unwrap(), b"user change");
+        fs::remove_file(&probe).unwrap();
+        Fixture::assert_run(build(), 1, "missing installed input");
+        assert!(!probe.exists());
+    }
+
     fn verify_scoped_entry() {
         let f = Fixture::new();
         for suffix in [
@@ -856,6 +1003,7 @@ with tarfile.open(first) as archive:
             prepare_entry,
             report_entry,
             verify_scoped_entry,
+            program_entries,
         ] {
             test();
         }

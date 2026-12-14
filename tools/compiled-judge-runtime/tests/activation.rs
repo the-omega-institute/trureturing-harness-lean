@@ -355,6 +355,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
         match name {
+            "dotnet" => mock_ensure(&args),
             "git" => {
                 assert_eq!(&args[..2], ["-C", host().to_str().unwrap()]);
                 match &args[2..] {
@@ -696,72 +697,169 @@ with tarfile.open(first) as archive:
                 "--host-root",
             );
         }
-        let ensure = "tools/scripts/worktree/lean-cache-ensure.sh";
-        let path = env::join_paths(
-            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
-        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
-            Fixture::assert_run(
-                f.runtime()
-                    .arg("ensure-cache")
-                    .env("PATH", &path)
-                    .env("FULL_BUILD", "0")
-                    .output()
-                    .unwrap(),
-                2,
-                "requires explicit FULL_BUILD=1",
-            );
-            Fixture::assert_run(
-                f.runtime()
-                    .arg("ensure-cache")
-                    .env("PATH", &path)
-                    .env("FULL_BUILD", "1")
-                    .env("LEAN_CACHE_RESTORE_DEPENDENCIES", "bad")
-                    .output()
-                    .unwrap(),
-                2,
-                "must be 0 or 1",
-            );
-            Fixture::assert_run(
-                f.runtime()
-                    .arg("ensure-cache")
-                    .env("PATH", &path)
-                    .env("FULL_BUILD", "1")
-                    .output()
-                    .unwrap(),
-                2,
-                "must be an existing absolute path",
-            );
-        }
-        for (entry, file, shell) in [
-            (
-                "ensure-cache",
-                ensure,
-                "[[ $# == 0 && -f tools/scripts/maintenance_log.py && -f tools/scripts/worktree/lean-cache-publish.sh && -f tools/scripts/worktree/lean_module_cache.py ]] || exit 25\n[[ $TRURETURING_CACHE_RUNTIME_HOST == \"$FAKE_HOST\" && $TRURETURING_CACHE_RUNTIME_PACKAGE == \"$FAKE_PACKAGE\" && $TRURETURING_CACHE_RUNTIME_FILES == \"$(<\"$FAKE_PACKAGE/runtime-files.txt\")\"$'\\n' ]] || exit 27",
-            ),
-            (
-                "fetch-mathlib",
-                PROBE,
-                "[[ $# == 4 && $1 == lake && $2 == exe && $3 == cache && $4 == get ]] || exit 26",
-            ),
-        ] {
-            let target = f.package.join(file);
-            fs::write(&target,format!("set -eu\n{shell}\n[[ $PWD == \"$FAKE_HOST\" && $STRATALINT_LEAN_PRODUCER_DLL == \"$FAKE_PACKAGE/managed/StrataLint.Lean.dll\" ]] || exit 24\nexit 71\n")).unwrap();
-            let installed = f.host.join(file);
-            if installed.exists() {
-                fs::remove_file(installed).unwrap();
+        let ensure = || {
+            let mut cmd = f.runtime();
+            cmd.arg("ensure-cache")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .env("FULL_BUILD", "1")
+                .env("TRURETURING_MAINTENANCE_RUN_ID", "parent");
+            cmd
+        };
+        symlink(env::current_exe().unwrap(), f.bin.join("dotnet")).unwrap();
+        Fixture::assert_run(
+            ensure().env("FULL_BUILD", "0").output().unwrap(),
+            2,
+            "requires explicit FULL_BUILD=1",
+        );
+        Fixture::assert_run(
+            ensure()
+                .env("LEAN_CACHE_RESTORE_DEPENDENCIES", "bad")
+                .output()
+                .unwrap(),
+            2,
+            "must be 0 or 1",
+        );
+        Fixture::assert_run(
+            ensure()
+                .env("STRATALINT_LEAN_PRODUCER_DLL", "relative")
+                .output()
+                .unwrap(),
+            2,
+            "must be an existing absolute path",
+        );
+        let tools = f.host.join("tools");
+        assert!(!tools.exists());
+        Fixture::assert_run(ensure().output().unwrap(), 71, "");
+        assert!(!tools.join("scripts/worktree/lean-cache-ensure.sh").exists());
+
+        let f = Fixture::new();
+        fs::write(
+            f.package.join(PROBE),
+            "set -eu\n[[ $# == 4 && $1 == lake && $2 == exe && $3 == cache && $4 == get ]] || exit 26\n[[ $PWD == \"$FAKE_HOST\" && $STRATALINT_LEAN_PRODUCER_DLL == \"$FAKE_PACKAGE/managed/StrataLint.Lean.dll\" ]] || exit 24\nexit 71\n",
+        ).unwrap();
+        Fixture::assert_run(
+            f.runtime()
+                .arg("fetch-mathlib")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .output()
+                .unwrap(),
+            71,
+            "",
+        );
+    }
+
+    fn installed_cache_ensure() {
+        let f = Fixture::new();
+        symlink(env::current_exe().unwrap(), f.bin.join("dotnet")).unwrap();
+        let pin = f.host.join("Meta/tools-release.json");
+        let digest = "b".repeat(64);
+        fs::write(&pin, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+        let ensure = || {
+            let mut cmd = f.runtime();
+            cmd.arg("ensure-cache")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .env("FULL_BUILD", "1")
+                .env("TRURETURING_MAINTENANCE_RUN_ID", "parent");
+            cmd
+        };
+        Fixture::assert_run(
+            ensure().output().unwrap(),
+            1,
+            "missing installed Tools archive stamp",
+        );
+        let tools = f.host.join("tools");
+        assert!(!tools.exists());
+        fs::create_dir(&tools).unwrap();
+        let stamp = tools.join(".release-sha256");
+        fs::write(&stamp, "wrong").unwrap();
+        Fixture::assert_run(
+            ensure().output().unwrap(),
+            1,
+            "does not match Meta/tools-release.json",
+        );
+        fs::write(&stamp, &digest).unwrap();
+        let lock = File::options()
+            .append(true)
+            .open(f.host.join(CACHE).join("install.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        Fixture::assert_run(
+            ensure().output().unwrap(),
+            1,
+            "tools installation guard is busy",
+        );
+        lock.unlock().unwrap();
+        Fixture::assert_run(ensure().output().unwrap(), 71, "");
+        let alternate = f.host.join("custom reader.dll");
+        fs::write(&alternate, "override").unwrap();
+        Fixture::assert_run(
+            ensure()
+                .env("STRATALINT_LEAN_PRODUCER_DLL", &alternate)
+                .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "read only donor")
+                .env("LEAN_CACHE_RESTORE_DEPENDENCIES", "1")
+                .output()
+                .unwrap(),
+            71,
+            "",
+        );
+        assert_eq!(fs::read_dir(&tools).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(stamp).unwrap(), digest);
+    }
+
+    fn mock_ensure(args: &[String]) {
+        let root = host();
+        let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+        assert_eq!(env::current_dir().unwrap(), root);
+        env_assert("FULL_BUILD", "1");
+        env_assert("TRURETURING_MAINTENANCE_SCRIPT", "lean-cache-ensure");
+        env_assert("TRURETURING_MAINTENANCE_REPOSITORY", &root);
+        env_assert("TRURETURING_MAINTENANCE_PARENT_RUN_ID", "parent");
+        assert!(env::var_os("TRURETURING_MAINTENANCE_RUN_ID").is_none());
+        if root.join("Meta/tools-release.json").exists() {
+            for key in [
+                "TRURETURING_CACHE_RUNTIME_HOST",
+                "TRURETURING_CACHE_RUNTIME_PACKAGE",
+                "TRURETURING_CACHE_RUNTIME_FILES",
+            ] {
+                assert!(env::var_os(key).is_none());
             }
-            Fixture::assert_run(
-                f.runtime()
-                    .arg(entry)
-                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
-                    .output()
-                    .unwrap(),
-                71,
-                "",
-            );
+        } else {
+            env_assert("TRURETURING_CACHE_RUNTIME_HOST", &root);
+            env_assert("TRURETURING_CACHE_RUNTIME_PACKAGE", &package);
+            env_assert("TRURETURING_CACHE_RUNTIME_FILES", FILES);
+            for path in [
+                "tools/scripts/maintenance_log.py",
+                "tools/scripts/worktree/lean-cache-publish.sh",
+                "tools/scripts/worktree/lean_module_cache.py",
+            ] {
+                assert!(root.join(path).is_file());
+            }
         }
+        let lock = File::options()
+            .append(true)
+            .open(root.join(CACHE).join("install.lock"))
+            .unwrap();
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        env_assert("STRATALINT_LEAN_PRODUCER_DLL", &args[0]);
+        if env::var_os("LEAN_CACHE_RESTORE_DEPENDENCIES").is_some() {
+            assert_eq!(Path::new(&args[0]), root.join("custom reader.dll"));
+            assert_eq!(
+                args[1..],
+                [
+                    "ensure-cache",
+                    "--donor-repository",
+                    "read only donor",
+                    "--restore-dependencies"
+                ]
+            );
+        } else {
+            assert_eq!(
+                Path::new(&args[0]),
+                package.join("managed/StrataLint.Lean.dll")
+            );
+            assert_eq!(args[1..], ["ensure-cache"]);
+        }
+        process::exit(71);
     }
 
     fn cache_root_entries() {
@@ -836,7 +934,6 @@ exit 26
         for other in [
             vec![],
             vec!["fetch-mathlib"],
-            vec!["ensure-cache"],
             vec!["build", "Reg"],
             vec!["prepare-cache"],
             vec!["frozen-refresh"],
@@ -1099,6 +1196,7 @@ exit 72
             public_build_entry,
             cache_preparation_entry,
             cache_ensure_entries,
+            installed_cache_ensure,
             cache_root_entries,
             cache_roots_with_issuer,
         ] {

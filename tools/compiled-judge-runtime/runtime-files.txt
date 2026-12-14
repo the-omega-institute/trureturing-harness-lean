@@ -167,7 +167,6 @@ tools/scripts/report/lean-report-selection.py
 tools/scripts/report/report-supervisor.sh
 tools/scripts/workflow/ci_compute.py
 tools/scripts/worktree/cache_material.py
-tools/scripts/worktree/lean-cache-ensure.sh
 tools/scripts/worktree/lean-cache-input.sh
 tools/scripts/worktree/lean-cache-run.sh
 tools/scripts/worktree/lean-git/git

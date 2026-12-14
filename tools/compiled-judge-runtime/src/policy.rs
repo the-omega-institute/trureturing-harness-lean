@@ -46,6 +46,12 @@ pub fn scoped_mathlib(selected: &Entry) -> bool {
     matches!(selected, Entry::FetchMathlibRoots)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
+    (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache)))]
+pub fn accepts_archive(selected: &Entry) -> bool {
+    scoped_mathlib(selected) || matches!(selected, Entry::EnsureCache)
+}
+
 pub enum HostRoute {
     Snapshot,
     InstalledArchive,
@@ -53,19 +59,19 @@ pub enum HostRoute {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == HostRoute::Refuse) <==> (issuer && *selected != Entry::FetchMathlibRoots),
-    (result == HostRoute::InstalledArchive) <==> (issuer && archive && *selected == Entry::FetchMathlibRoots),
+    (result == HostRoute::Refuse) <==> (issuer && *selected != Entry::FetchMathlibRoots && (!archive || *selected != Entry::EnsureCache)),
+    (result == HostRoute::InstalledArchive) <==> (issuer && archive && (*selected == Entry::FetchMathlibRoots || *selected == Entry::EnsureCache)),
     (result == HostRoute::Snapshot) <==> (!issuer || (!archive && *selected == Entry::FetchMathlibRoots)),
 ))]
 pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
     if !issuer {
         HostRoute::Snapshot
-    } else if !scoped_mathlib(selected) {
-        HostRoute::Refuse
-    } else if archive {
+    } else if archive && accepts_archive(selected) {
         HostRoute::InstalledArchive
-    } else {
+    } else if scoped_mathlib(selected) {
         HostRoute::Snapshot
+    } else {
+        HostRoute::Refuse
     }
 }
 

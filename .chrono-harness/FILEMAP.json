@@ -2595,6 +2595,10 @@
           "to": "file:compiler-cache/src/custom_v4.rs"
         },
         {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/publication_writes.py"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         }
@@ -5588,6 +5592,27 @@
       }
     },
     {
+      "path": "compiler-cache/tests/publication_writes.py",
+      "owner": "compiler-cache-fixtures",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/tests/route.py",
       "owner": "compiler-cache-fixtures",
       "surface": "test",
@@ -5687,6 +5712,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/write_snapshot.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/publication_writes.py"
         },
         {
           "kind": "test-execution",
@@ -5804,6 +5833,7 @@
         "build.compiler-cache",
         "test.compiler-cache-cargo",
         "test.compiler-cache-fixtures",
+        "test.compiler-cache-publication-writes",
         "verify.compiler-cache-policy",
         "verify.compiler-cache-route",
         "verify.compiler-cache-publication",

@@ -29,3 +29,10 @@ pub fn membership(status: i32, diagnostic: bool) -> Membership {
 pub fn use_packaged_ledger(required: bool, installed: bool) -> bool {
     required || installed
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (!packaged && host_pin)
+))]
+pub fn cache_historical_tools(packaged: bool, host_pin: bool) -> bool {
+    !packaged && host_pin
+}

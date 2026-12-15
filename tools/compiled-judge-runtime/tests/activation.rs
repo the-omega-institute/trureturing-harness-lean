@@ -991,11 +991,24 @@ exit 72
             cmd
         };
         let args = ["Reg.Example", "argument with space"];
+        let capacity = f
+            .host
+            .join("tools/lean-inspector/tests/test_typed_capacity.py");
+        let support = f
+            .host
+            .join("tools/lean-inspector/tests/test_native_support.py");
+        fs::create_dir_all(support.parent().unwrap()).unwrap();
+        fs::write(&support, "host-owned support").unwrap();
         Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        assert_eq!(fs::read(&support).unwrap(), b"host-owned support");
+        assert!(!capacity.exists());
+        Fixture::assert_run(f.invoke(), 1, "runtime file collision");
+        fs::remove_file(&support).unwrap();
         let launcher = f.host.join(BUILD);
         let original = fs::metadata(&launcher).unwrap().ino();
         let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();
         Fixture::assert_run(f.invoke(), 0, "");
+        assert!(capacity.is_file() && support.is_file());
         let dll = f.host.join("override.dll");
         fs::write(&dll, "custom").unwrap();
         Fixture::assert_run(

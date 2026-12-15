@@ -308,6 +308,14 @@ mod native {
             .lines()
             .chain(frozen_inputs.lines())
             .filter(|name| {
+                // Only the Judge invokes the typed capacity suite and its native support.
+                if matches!(
+                    *name,
+                    "tools/lean-inspector/tests/test_typed_capacity.py"
+                        | "tools/lean-inspector/tests/test_native_support.py"
+                ) {
+                    return matches!(entry, Entry::Judge);
+                }
                 if layer {
                     // The report dispatcher belongs to report preparation, independent of Lake.
                     (name.starts_with("tools/lean-inspector/") && *name != REPORT_INPUTS)

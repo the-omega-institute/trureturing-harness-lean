@@ -87,3 +87,17 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
 pub fn accepts_report_selection(names_valid: bool, missing_roots: usize) -> bool {
     names_valid && missing_roots == 0
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (member && !visited && !covered),
+))]
+pub fn request_report(member: bool, visited: bool, covered: bool) -> bool {
+    member && !visited && !covered
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (requested && includes_self),
+))]
+pub fn report_hit(requested: bool, includes_self: bool) -> bool {
+    requested && includes_self
+}

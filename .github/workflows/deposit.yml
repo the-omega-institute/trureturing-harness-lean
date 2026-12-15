@@ -1,10 +1,10 @@
 name: Lean module deposit
 on:
   pull_request:
-    paths: ['.github/workflows/deposit.yml', 'tools/deposit/**', 'compiler-cache/src/lean_imports.rs', 'compiler-cache/src/report_glob.rs', 'tests/deposit.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/deposit.yml', 'tools/deposit/**', 'compiler-cache/src/git_inventory.rs', 'compiler-cache/src/lean_imports.rs', 'compiler-cache/src/report_glob.rs', 'tests/deposit.py', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/deposit.yml', 'tools/deposit/**', 'compiler-cache/src/lean_imports.rs', 'compiler-cache/src/report_glob.rs', 'tests/deposit.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/deposit.yml', 'tools/deposit/**', 'compiler-cache/src/git_inventory.rs', 'compiler-cache/src/lean_imports.rs', 'compiler-cache/src/report_glob.rs', 'tests/deposit.py', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: 9ace8df288bef6cda89ab6763971c7f1a79d28ce
+          ref: 9d804f67604771e015d4fdcbfb9d668996f0184f
           path: pinned-tools-source
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: aebd758bff35ef3082e1c0ab15c05df8a0eb8d96
+          ref: 81e129c0d0583ab5ff961739053dcec802dc19f9
           path: repin-tools-source
           persist-credentials: false
       - name: Build and exercise the binary

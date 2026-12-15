@@ -3,6 +3,8 @@ mod archive;
 mod canonical;
 mod closure;
 mod gid;
+#[path = "../../../compiler-cache/src/git_inventory.rs"]
+mod git_inventory;
 mod header;
 mod interface;
 #[path = "../../../compiler-cache/src/lean_imports.rs"]
@@ -361,6 +363,14 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if matches!(args.as_slice(), [verb] if verb == "inventory-frozen") {
+            return crate::git_inventory::inventory(&[], true)
+                .and_then(|paths| Ok(serde_json::to_writer(io::stdout().lock(), &paths)?))
+                .map_err(|reason| {
+                    eprintln!("LEDGER_INVENTORY_INVALID {reason}");
+                    Failure(2)
+                });
+        }
         if matches!(args.as_slice(), [verb] if verb == "scope-frozen") {
             return crate::scope::select(io::stdin().lock(), io::stdout().lock()).map_err(
                 |reason| {

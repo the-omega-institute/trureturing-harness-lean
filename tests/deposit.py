@@ -21,6 +21,36 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_inventory_frozen_keeps_index_modes_and_untracked_overrides(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+
+            def git(*args, data=None):
+                return subprocess.run(["git", *args], cwd=repo, input=data, check=True,
+                                      text=True, capture_output=True).stdout.strip()
+
+            git("init", "-q")
+            (repo / "tracked").write_text("old")
+            (repo / "absent").write_text("absent")
+            (repo / "alias").symlink_to("tracked")
+            git("add", "tracked", "absent", "alias")
+            git("update-index", "--chmod=+x", "tracked")
+            (repo / "absent").unlink()
+            (repo / ".gitignore").write_text("ignored/\n")
+            (repo / "ignored").mkdir()
+            (repo / "ignored/body").write_text("x")
+            (repo / "new body").write_bytes(b"\xff")
+            call = [PROGRAM, "inventory-frozen"]
+            result = subprocess.run(call, cwd=repo, capture_output=True, check=True)
+            self.assertEqual(json.loads(result.stdout),
+                             {"tracked": "100755", "alias": "120000", "absent": "100644",
+                              ".gitignore": None, "new body": None})
+            oid = git("rev-parse", ":tracked")
+            git("update-index", "--index-info", data=f"100644 {oid} 2\tconflict\n")
+            bad = subprocess.run(call, cwd=repo, capture_output=True)
+            self.assertEqual((bad.returncode, bad.stdout), (2, b""))
+            self.assertIn(b"unsupported index entry: conflict", bad.stderr)
+
     def test_frozen_scope_follows_sources_and_omits_unreachable_bodies(self):
         (self.root / "D5").mkdir(exist_ok=True)
         (self.root / "Reg").mkdir(exist_ok=True)

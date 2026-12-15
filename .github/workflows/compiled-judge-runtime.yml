@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: 4f34fae45d0f901fab3380bf8bdce8f395d93a94
+          ref: 3c784afc0b01a3878f4dbefd99b0d274046e3612
           path: project-tools-source
           persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
@@ -60,8 +60,8 @@ jobs:
           cargo +1.95.0 build --manifest-path "$manifest" --release --locked
           asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
           producer="$RUNNER_TEMP/published-producer.tar.gz"
-          curl -fsSL "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiled-judge-runtime-v0.1.0-alpha.12.pr.257/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz" -o "$producer"
-          inputs=(refresh-catalog "$PLATFORM" "$producer" project-tools-source)
+          curl -fsSL "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiled-judge-runtime-v0.1.0-alpha.15.pr.440/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz" -o "$producer"
+          inputs=(refresh-catalog "$PLATFORM" "$producer" project-tools-source pinned-tools-source)
           python3 -I -B "$project/package.py" "${inputs[@]}" "$asset"
           python3 -I -B "$project/package.py" "${inputs[@]}" "$RUNNER_TEMP/repeat.tar.gz"
           cmp "$asset" "$RUNNER_TEMP/repeat.tar.gz"
@@ -78,19 +78,22 @@ jobs:
           import hashlib, pathlib, subprocess, sys, tarfile
           payload = pathlib.Path(sys.argv[1])
           current = "engineering-project-files.txt"
-          historical = "historical-engineering-project-files.txt"
+          prior = "pre-worktree-retirement-engineering-project-files.txt"
+          original = "original-engineering-project-files.txt"
           with tarfile.open(sys.argv[2]) as previous, tarfile.open(sys.argv[3]) as updated:
-              assert previous.getnames() == updated.getnames()
+              assert sorted(updated.getnames()) == sorted([*previous.getnames(), prior, original])
               for entry in previous:
-                  if entry.name not in (current, historical):
-                      assert updated.getmember(entry.name).mode == entry.mode
-                      assert updated.extractfile(entry.name).read() == previous.extractfile(entry).read()
-              prior = previous.extractfile(current).read()
-              assert (payload / historical).read_bytes() == prior
-              removed = b"tools/tests/StrataLint.HeaderScript.Tests/StrataLint.HeaderScript.Tests.csproj"
-              rows = prior.splitlines(keepends=True)
-              kept = [row for row in rows if not row.endswith(b"\t" + removed + b"\n")]
-              assert len(kept) + 1 == len(rows) and b"".join(kept) == (payload / current).read_bytes()
+                  target = prior if entry.name == current else entry.name
+                  assert updated.getmember(target).mode == entry.mode
+                  assert updated.extractfile(target).read() == previous.extractfile(entry).read()
+          expected_digests = {
+              current: "60ffca3ed79f997c9c3efdeec67d2800ba822b6c66e9c54e7b24ae74ee6d3ab9",
+              prior: "cc0e03d9ee69e5149d41c8b74f6d4330d566cffeaa12bcfdf4f7bc7b9dd70cd5",
+              "historical-engineering-project-files.txt": "8a4acbec9d73a718783407860cef70e5e6b1c75566abeed55e71a0344d215126",
+              original: "8cc7d866273cc6ec17d6be7d5f5368ac416355aa94b8d790048414a1b1a1cecf",
+          }
+          for name, digest in expected_digests.items():
+              assert hashlib.sha256((payload / name).read_bytes()).hexdigest() == digest
           source = pathlib.Path("project-tools-source")
           tree = subprocess.check_output(["git", "-C", source, "ls-tree", "-rz", "HEAD", "--", "tools"])
           records = {}

@@ -18,11 +18,11 @@ import tempfile
 SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
 PROJECT_REVISION = "62c4f467972186c7d5b60180ba14fcbda95fd32d"
-CURRENT_PROJECT_REVISION = "4f34fae45d0f901fab3380bf8bdce8f395d93a94"
+CURRENT_PROJECT_REVISION = "3c784afc0b01a3878f4dbefd99b0d274046e3612"
 CATALOG_BASE = {
-    "linux-aarch64": "1ebe59cc2b267214d27ba2e86862e35dd7a6addeb701a0ae2ddb44fb3e65cbec",
-    "linux-x86_64": "2cb6fc199d0a8607a3eb6c5b1fb45709bb282aaaf9009d04163962d4331d1d2e",
-    "macos-aarch64": "25e7d382088511dd0a75227979ecad52f871e9d17b1fc824b7d674b692a113e7",
+    "linux-aarch64": "0cb85fd7917ccee544e9235f1d8d2496791837a1211d56fd44aa5a19cd2212e7",
+    "linux-x86_64": "88a94ae7a4134f28bc04e6c69d4862c5a550d84febcfb5e9eb21d119d98efa5c",
+    "macos-aarch64": "455b6f2ec05ba1ef2e3331c3c81cbd7db0a9d3826ef9886759c1d79920dee9cb",
 }
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
@@ -215,10 +215,11 @@ def retain_published_producer(archive, platform, payload):
 
 
 def refresh_catalog(arguments):
-    parser = argparse.ArgumentParser(description="Refresh only the two engineering inventories in a published runtime.")
+    parser = argparse.ArgumentParser(description="Refresh only the engineering inventories in a published runtime.")
     parser.add_argument("platform", choices=CATALOG_BASE)
     parser.add_argument("previous", type=Path)
     parser.add_argument("projects", type=Path)
+    parser.add_argument("original", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(arguments)
     with tempfile.TemporaryDirectory(prefix=".catalog-", dir=args.output.parent) as temporary:
@@ -231,7 +232,9 @@ def refresh_catalog(arguments):
             with tarfile.open(fileobj=contents, mode="r:gz") as archive:
                 archive.extractall(payload, filter="data")
         catalog = payload / "engineering-project-files.txt"
-        catalog.replace(payload / "historical-engineering-project-files.txt")
+        catalog.replace(payload / "pre-worktree-retirement-engineering-project-files.txt")
+        record_engineering_projects(args.original.resolve(), REVISION, stage / "original",
+                                    payload / "original-engineering-project-files.txt")
         record_engineering_projects(args.projects.resolve(), CURRENT_PROJECT_REVISION, stage / "projects", catalog)
         archive_path = stage / "runtime.tar.gz"
         package(payload, archive_path)

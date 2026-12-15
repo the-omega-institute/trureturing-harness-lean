@@ -1,6 +1,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 mod gid;
 mod header;
+mod material;
 mod policy;
 mod state;
 mod utility;
@@ -350,6 +351,14 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if matches!(args.as_slice(), [verb] if verb == "check-materials") {
+            let count = crate::material::check(io::stdin().lock()).map_err(|reason| {
+                eprintln!("LEDGER_MATERIAL_INVALID {reason}");
+                Failure(2)
+            })?;
+            println!("accepted {count}");
+            return Ok(());
+        }
         if let [verb, directory] = args.as_slice() {
             if verb == "check-measurements" {
                 return crate::state::check_batch(Path::new(directory)).map_err(|reason| {

@@ -1729,6 +1729,35 @@
       }
     },
     {
+      "path": "tools/deposit/src/archive.rs",
+      "owner": "deposit-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit/src/main.rs",
+            "operation": "verify.deposit-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/deposit/src/canonical.rs",
       "owner": "deposit-policy",
       "surface": "product",

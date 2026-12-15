@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 PROGRAM = Path(sys.argv.pop(1)).resolve()
 MODULE = "D5/S0/Example"
@@ -20,6 +21,62 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_read_scoped_report_and_material_archive(self):
+        def address(data):
+            return "sha256:" + hashlib.sha256(b"trureturing:statement:v1\0" + data).hexdigest()
+
+        def encode(value):
+            return json.dumps(value, sort_keys=True, ensure_ascii=False).encode() + b"\n"
+
+        text = "a" * 65535 + "\u03b1\n"
+        data = text.encode()
+        path = "D5/A.lean"
+        entry = address(data).replace(":", "/")
+        doc = dict(declaration_name_key="x", kind="theorem", module_path=path,
+                   schema="declaration-statement-v1", statement_material=text)
+        decl = dict(name="x", name_key="x", kind="theorem", type_sha256=address(data),
+                    statement_id=address(encode(doc)), include_in_statement=True, axioms=[])
+        row = dict(module="D5.A", source_path=path, source_sha256=address(b""), imports=[], declarations=[decl])
+        report = self.root / "scoped report.json"
+        archive = Path(str(report) + ".materials.zip")
+        selection = self.root / "selection.json"
+        env = dict(os.environ, STRATALINT_REPORT_FACT_SELECTION=str(selection))
+
+        def check(entries, code=2, method=zipfile.ZIP_DEFLATED, targets=(path,)):
+            with zipfile.ZipFile(archive, "w", compression=method) as z:
+                for name, value in entries:
+                    z.writestr(name, value)
+            result = subprocess.run([PROGRAM, "read-scoped-report", report], input=encode(targets),
+                                    capture_output=True, env=env)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual(result.stdout, b"" if code else b"accepted 1\naccepted 1\n" + report.read_bytes())
+
+        report.write_bytes(encode(dict(modules=[row], schema="stratalint-scoped-lean-report-v2")))
+        good = [(entry, data)]
+        check(good, 0)
+        check(good, 0, zipfile.ZIP_STORED)
+        check([])
+        check([(entry, b"wrong")])
+        check([(entry, b"\xff")])
+        check(good + [(address(b"").replace(":", "/"), b"")])
+        check(good + [("../x", b"")])
+        with self.assertWarns(UserWarning):
+            check(good + good)
+
+        report.write_bytes(encode(dict(modules=[row], schema="stratalint-scoped-lean-report-facts-v1")))
+        check(good)
+        singleton = encode(dict(modules=[row], schema="stratalint-raw-lean-report-v4"))
+        digest = hashlib.sha256(singleton).hexdigest()
+        valid = encode(dict(schema="lean-report-fact-selection-v1", rows={"D5.A": digest}))
+        selection.write_bytes(valid)
+        check(good, 0)
+        check([])
+        check([], 0, targets=[])
+        selection.write_bytes(valid.replace(digest.encode(), b"0" * 64))
+        check(good)
+        selection.write_bytes(valid.replace(b'"D5.A":', b'"D5.A": "", "D5.A":'))
+        check(good)
+
     def test_raw_scoped_rows_require_exact_fields_and_ordinal_order(self):
         digest = "sha256:" + "a" * 64
         decl = dict(name="x", name_key="\U00010000", kind="theorem", type_sha256=digest,

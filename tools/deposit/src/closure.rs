@@ -32,6 +32,9 @@ fn classify(present: bool, read: bool, imports: bool, declarations: bool) -> Ver
 #[cfg(not(verus_keep_ghost))]
 pub use stream::{check, report};
 
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use stream::parse;
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (module_order && import_order && error_order && declarations)
 ))]
@@ -49,24 +52,23 @@ mod stream {
     // A flattened map forces object decoding. Positional arrays cannot stand in for records.
     type Extra = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
     #[derive(Deserialize)]
-    struct Report {
+    pub(crate) struct Report {
         #[serde(flatten)]
         extra: Extra,
-        schema: String,
-        modules: Vec<ReportModule>,
+        pub schema: String,
+        pub modules: Vec<ReportModule>,
     }
 
     #[derive(Deserialize)]
-    struct ReportModule {
+    pub(crate) struct ReportModule {
         #[serde(flatten)]
         extra: Extra,
-        module: String,
-        #[serde(rename = "source_path")]
-        _path: String,
+        pub module: String,
+        pub source_path: String,
         #[serde(rename = "source_sha256")]
         _sha: String,
         imports: Vec<String>,
-        declarations: Vec<ReportDeclaration>,
+        pub declarations: Vec<ReportDeclaration>,
         #[serde(default)]
         information_registration_errors: Vec<String>,
         #[serde(rename = "information_templates")]
@@ -76,18 +78,17 @@ mod stream {
     }
 
     #[derive(Deserialize)]
-    struct ReportDeclaration {
+    pub(crate) struct ReportDeclaration {
         #[serde(flatten)]
         extra: Extra,
         #[serde(rename = "name")]
         _name: String,
-        #[serde(rename = "kind")]
-        _kind: String,
+        pub kind: String,
         #[serde(rename = "include_in_statement")]
         _included: bool,
-        name_key: String,
-        type_sha256: String,
-        statement_id: String,
+        pub name_key: String,
+        pub type_sha256: String,
+        pub statement_id: String,
         axioms: Vec<String>,
     }
 
@@ -102,18 +103,21 @@ mod stream {
     pub fn report(mut reader: impl BufRead) -> Result<usize, String> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        if !crate::canonical::check(&bytes) {
+        Ok(parse(&bytes)?.modules.len())
+    }
+
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Report, String> {
+        if !crate::canonical::check(bytes) {
             return Err("Raw Lean report bytes are not canonical JSON.".into());
         }
-        let report: Report = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        drop(bytes);
+        let report: Report = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if !report.extra.is_empty()
             || !matches!(
                 report.schema.as_str(),
                 "stratalint-scoped-lean-report-v2" | "stratalint-scoped-lean-report-facts-v1"
             )
         {
-            return Err("invalid scoped report schema".into());
+            return Err("Lean report schema must be stratalint-scoped-lean-report-v2.".into());
         }
         let mut previous = None;
         for row in &report.modules {
@@ -142,7 +146,7 @@ mod stream {
             }
             previous = Some(row.module.as_str());
         }
-        Ok(report.modules.len())
+        Ok(report)
     }
 
     #[derive(Deserialize)]

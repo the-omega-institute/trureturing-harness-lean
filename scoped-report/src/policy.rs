@@ -23,6 +23,20 @@ pub fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     true
 }
 
+#[allow(dead_code)]
+pub fn matches_provenance(
+    schema: &[u8], required_schema: &[u8], recorded_sha: &[u8], report_sha: &[u8],
+    recorded: &[u8], current: &[u8], expected: Option<&[u8]>,
+) -> (accepted: bool)
+    ensures accepted == (schema@ == required_schema@ && recorded_sha@ == report_sha@
+        && recorded@ == current@
+        && match expected { Some(data) => data@ == current@, None => true }),
+{
+    same_bytes(schema, required_schema) && same_bytes(recorded_sha, report_sha)
+        && same_bytes(recorded, current)
+        && match expected { Some(data) => same_bytes(data, current), None => true }
+}
+
 /// A native trace may prefix the literal Lake caption with the producing checkout.
 pub fn matches_file_caption(label: &[u8], literal: &[u8]) -> (valid: bool)
     ensures valid == (0 < literal.len() <= label.len()

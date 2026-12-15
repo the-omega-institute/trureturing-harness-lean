@@ -159,10 +159,10 @@ def checked_scope_rows(report, current, origins, *, protected):
     verifier = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
     identities = native.scoped_identities(current)
     if protected:
-        flag = '--verify-protected-bundle'
+        flag = '--verify-protected-report-rows'
         request = dict(identities=identities, roots=current['scope']['roots'], trusted_rows=protected_rows())
     else:
-        flag, request = '--verify-bundle', identities
+        flag, request = '--verify-report-rows', identities
     with subprocess.Popen([verifier, flag], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child:
         try:
@@ -171,12 +171,7 @@ def checked_scope_rows(report, current, origins, *, protected):
             child.stdin.flush()
 
             def check(row, missing=False):
-                identity = {key: row[key] for key in ('module', 'source_path', 'source_sha256', 'imports')}
-                digest = hashlib.sha256(materials.canonical_json(
-                    dict(schema=materials.REPORT_SCHEMA, modules=[row]))).hexdigest()
-                message = dict(identity=identity, digest=digest, missing_material=missing,
-                               origin=origins.get(row['module']),
-                               utility_refutation=row.get('utility_refutation'))
+                message = dict(row=row, missing_material=missing, origin=origins.get(row['module']))
                 try:
                     child.stdin.write(materials.canonical_json(message))
                     child.stdin.flush()

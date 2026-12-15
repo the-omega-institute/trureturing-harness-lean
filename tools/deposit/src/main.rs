@@ -4,6 +4,7 @@ mod canonical;
 mod closure;
 mod gid;
 mod header;
+mod interface;
 mod material;
 mod policy;
 mod state;
@@ -402,6 +403,17 @@ mod deposit {
             }
         }
         if let [verb, directory] = args.as_slice() {
+            if verb == "select-frozen-interface" {
+                return crate::interface::snapshot(
+                    io::stdin().lock(),
+                    io::stdout().lock(),
+                    Path::new(directory),
+                )
+                .map_err(|reason| {
+                    eprintln!("LEDGER_INTERFACE_INVALID {reason}");
+                    Failure(2)
+                });
+            }
             if verb == "prepare-frozen" && (directory == "--add" || directory == "--repin") {
                 return crate::state::prepare(
                     io::stdin().lock(),

@@ -21,6 +21,33 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_interface_inventory_uses_the_invoking_checkout_and_preserves_distinct_local_inputs(self):
+        tool = self.root / "issued inventory"
+        tool.write_text('#!/bin/bash\n[ "$1" = --ledger-sources ] && [ "$2" = "$PWD" ] || exit 7\ncat interface.json\n')
+        tool.chmod(0o700)
+        source = dict(path="tools/lean-inspector-interface/M.lean", bytes=[1, 2, 3])
+        material = self.root / "interface.json"
+        material.write_text(json.dumps([source]))
+
+        def select(local, reader=tool, code=0):
+            request = dict(aggregate=True, listed=False, installed=local)
+            result = subprocess.run([PROGRAM, "select-frozen-interface", reader],
+                                    cwd=self.root, input=json.dumps(request), text=True, capture_output=True)
+            self.assertEqual(result.returncode, code, result.stderr)
+            if code:
+                self.assertEqual(result.stdout, "")
+            else:
+                return json.loads(result.stdout)
+
+        self.assertEqual(select([]), [source])
+        self.assertEqual(select([source]), [source])
+        self.assertIsNone(select([dict(source, bytes=[1])]))
+        select([], reader="untrusted", code=2)
+        material.write_text("[]")
+        select([], code=2)
+        material.unlink()
+        select([], code=2)
+
     def test_prepare_frozen_reuses_pins_and_remeasures_shared_libraries_on_repin(self):
         tool = self.root / "pinned measurement"
         tool.write_text('#!/bin/bash\n[ "$1" = measure-dependencies ] || exit 9\ncp response.json "$3"\n')

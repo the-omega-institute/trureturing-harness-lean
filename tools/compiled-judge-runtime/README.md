@@ -4,7 +4,7 @@ The runtime supplies the compiler cache launcher, Inspector workspaces, compiled
 
 The archive also carries the original Lean modules under the Inspector and Inspector interface directories. The change planner reads their paths from `inspector-planning-files.txt`. The runtime uses `runtime-files.txt` to select files for host activation.
 
-The current engineering project inventory is available in `engineering-project-files.txt`. Release archives also carry the preceding inventory in `historical-engineering-project-files.txt` for hosts comparing snapshots across the retirement of the PR script. Each row records the Git mode, SHA-256 of the original project file and its repository path in ordinal path order.
+The current engineering project inventory is available in `engineering-project-files.txt`. Release archives also carry the 53-project inventory in `historical-engineering-project-files.txt` for hosts comparing snapshots across the retirement of the PR script. Each row records the Git mode, SHA-256 of the original project file and its repository path in ordinal path order.
 
 ## Run
 
@@ -32,11 +32,11 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Build with Rust 1.95.0 and Python 3.12 or newer.
 
-The current catalog release reads the engineering projects from Tools commit `4f34fae45d0f901fab3380bf8bdce8f395d93a94`. It moves the preceding catalog from Tools commit `62c4f467972186c7d5b60180ba14fcbda95fd32d` to the historical slot. All other files, including the native executable, come from the authenticated `.12.pr.257` archive for the same platform.
+The current catalog release reads the 52 engineering projects from Tools commit `3c784afc0b01a3878f4dbefd99b0d274046e3612`. The authenticated `.15.pr.440` archive supplies the unchanged runtime and the historical 53-project inventory. Its 52-project inventory moves to `pre-worktree-retirement-engineering-project-files.txt` for comparisons with the previous CLI project. The original Tools revision supplies the 54-project `original-engineering-project-files.txt` inventory for older comparisons. Admission selects each inventory by its SHA-256 digest.
 
 ```sh
 python3 -I -B tools/compiled-judge-runtime/package.py refresh-catalog "$PLATFORM" \
-  /absolute/runtime-alpha.12.pr.257.tar.gz /absolute/project-source /absolute/stage/runtime.tar.gz
+  /absolute/runtime-alpha.15.pr.440.tar.gz /absolute/project-source /absolute/pinned-tools-source /absolute/stage/runtime.tar.gz
 ```
 
 ### Reproducing the preceding release

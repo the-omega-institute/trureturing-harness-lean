@@ -59,6 +59,11 @@ pub enum Entry {
     ValidateInputModules,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (absolute_report && explicit_roots)))]
+pub fn verification_inputs(absolute_report: bool, explicit_roots: bool) -> bool {
+    absolute_report && explicit_roots
+}
+
 /// The activating report entries stage the registered producer sources.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected != Entry::Judge && *selected != Entry::ValidateInputs && *selected != Entry::ValidateInputModules)))]
 pub fn needs_registered_inputs(selected: &Entry) -> bool {

@@ -628,11 +628,16 @@ mod native {
                 let [report, roots] = operands else {
                     return Err("missing report or roots".into());
                 };
-                let mut verifier = command("/bin/bash");
+                let mut verifier = pinned_driver(
+                    &root,
+                    "Meta/scoped-report-verifier",
+                    "http:trureturing-lean-report",
+                    "trureturing-lean-report",
+                )?;
                 verifier
-                    .current_dir(&root)
-                    .arg(root.join("tools/scripts/report/lean-report-input.sh"))
-                    .args(["verify-scoped", "--repository"])
+                    .env("LC_ALL", "C")
+                    .env("PYTHONDONTWRITEBYTECODE", "1")
+                    .args(["verify", "--repository"])
                     .arg(&root)
                     .arg("--report")
                     .arg(report)
@@ -720,6 +725,18 @@ mod native {
                     eprintln!("{USAGE}");
                     return 2;
                 };
+                if matches!(selected, Entry::VerifyScoped)
+                    && !crate::policy::verification_inputs(
+                        Path::new(&suffix[1]).is_absolute(),
+                        suffix[2]
+                            .as_bytes()
+                            .iter()
+                            .any(|b| !b.is_ascii_whitespace() && *b != b'\x0b'),
+                    )
+                {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
                 return match run(root, selected, suffix.get(1..).unwrap_or_default()) {
                     Ok(code) => code,
                     Err(error) => {

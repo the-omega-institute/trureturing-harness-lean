@@ -207,20 +207,19 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     """Validate completed scoped bytes against independently discovered roots."""
     report = Path(report)
     public._require_bundle_files(report)
-    sha = public.digest(report)
-    if public.member(report, '.sha256').read_text(encoding='ascii') != f'{sha}  {report.name}\n':
-        raise ValueError('scoped report SHA mismatch')
     provenance = public.read_json(public.member(report, '.provenance.json').read_bytes())
     protected = isinstance(provenance, dict) and provenance.get('protected_facts') is True
     fields = {'schema', 'inputs', 'report_sha256', 'module_origins'}
     materials.require_keys(provenance, fields | ({'protected_facts'} if protected else set()), 'scoped provenance')
     current = capture(repository, scope, utilities)
-    if (provenance['schema'] != PROVENANCE_SCHEMA or provenance['report_sha256'] != sha
-            or provenance['inputs'] != current or expected is not None and expected != current):
-        raise ValueError('stale scoped input/provenance')
-    attestation = (f'schema={ATTESTATION_SCHEMA}\ninput_sha256={input_sha(current)}\nreport_sha256={sha}\n')
-    if public.member(report, '.input.attestation').read_text(encoding='ascii') != attestation:
-        raise ValueError('invalid scoped input attestation')
+    verifier = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
+    evidence = dict(schema=provenance['schema'], report_sha256=provenance['report_sha256'],
+                    inputs=provenance['inputs'], current=current, expected=expected)
+    result = subprocess.run([verifier, '--verify-provenance', '--', report],
+                            input=materials.canonical_json(evidence), capture_output=True)
+    if result.returncode or result.stdout != b'accepted\n':
+        raise ValueError(result.stderr.decode('utf-8', errors='replace').strip()
+                         or 'scoped provenance verification failed')
     origins = provenance['module_origins']
     materials.require_keys(origins, {row['module'] for row in scope['modules']}, 'scoped production origins')
     obligations = {entry['modulePath']: entry for entry in current['utilities']}

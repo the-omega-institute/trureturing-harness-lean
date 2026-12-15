@@ -1,5 +1,6 @@
 mod policy;
 mod preparation;
+mod provenance;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -162,6 +163,9 @@ fn main() {
     let result = match args.as_slice() {
         [flag] if flag == "--preparation-targets" => preparation::print_targets(),
         [flag] if flag == "--verify-native-captions" => verify_native_captions(),
+        [flag, separator, report] if flag == "--verify-provenance" && separator == "--" => {
+            provenance::verify(Path::new(report))
+        }
         [flag] if flag == "--verify-identities" => verify_rows(false),
         [flag] if flag == "--verify-protected-identities" => verify_rows(true),
         [request, output] => assemble(Path::new(request), Path::new(output)),

@@ -2,6 +2,7 @@ mod origin;
 mod policy;
 mod preparation;
 mod provenance;
+mod utility;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,10 +56,30 @@ struct OriginRow {
     digest: String,
     missing_material: bool,
     origin: origin::Origin,
+    utility_refutation: Option<utility::Evidence>,
 }
 
-fn verify_rows(protected: bool, with_origin: bool) -> Result<(), Box<dyn Error>> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UtilityRequest {
+    utilities: Vec<utility::Obligation>,
+}
+
+enum Verification {
+    Identity,
+    Origin,
+    Bundle,
+}
+
+fn verify_rows(protected: bool, verification: Verification) -> Result<(), Box<dyn Error>> {
     let mut lines = io::stdin().lock().lines();
+    let utilities = if matches!(verification, Verification::Bundle) {
+        let inputs = lines.next().ok_or("missing scoped utility request")??;
+        let request: UtilityRequest = serde_json::from_str(&inputs)?;
+        Some(utility::Utilities::new(request.utilities)?)
+    } else {
+        None
+    };
     let header = lines.next().ok_or("missing scoped request")??;
     let (request, roots, trusted_rows) = if protected {
         let request: ProtectedRequest = serde_json::from_str(&header)?;
@@ -80,9 +101,14 @@ fn verify_rows(protected: bool, with_origin: bool) -> Result<(), Box<dyn Error>>
     let mut output = io::stdout().lock();
     for line in lines {
         let line = line?;
-        let (identity, material) = if with_origin {
+        let (identity, material) = if !matches!(verification, Verification::Identity) {
             let row: OriginRow = serde_json::from_str(&line)?;
             row.origin.check(&row.identity.module, &row.digest)?;
+            if let Some(utilities) = &utilities {
+                utilities.check(&row.identity.source_path, row.utility_refutation.as_ref())?;
+            } else if row.utility_refutation.is_some() {
+                return Err("utility evidence requires bundle verification".into());
+            }
             if !protected && row.missing_material {
                 return Err("missing ordinary report material".into());
             }
@@ -186,10 +212,14 @@ fn main() {
         [flag, separator, report] if flag == "--verify-provenance" && separator == "--" => {
             provenance::verify(Path::new(report))
         }
-        [flag] if flag == "--verify-identities" => verify_rows(false, false),
-        [flag] if flag == "--verify-protected-identities" => verify_rows(true, false),
-        [flag] if flag == "--verify-origins" => verify_rows(false, true),
-        [flag] if flag == "--verify-protected-origins" => verify_rows(true, true),
+        [flag] if flag == "--verify-identities" => verify_rows(false, Verification::Identity),
+        [flag] if flag == "--verify-protected-identities" => {
+            verify_rows(true, Verification::Identity)
+        }
+        [flag] if flag == "--verify-origins" => verify_rows(false, Verification::Origin),
+        [flag] if flag == "--verify-protected-origins" => verify_rows(true, Verification::Origin),
+        [flag] if flag == "--verify-bundle" => verify_rows(false, Verification::Bundle),
+        [flag] if flag == "--verify-protected-bundle" => verify_rows(true, Verification::Bundle),
         [request, output] => assemble(Path::new(request), Path::new(output)),
         _ => Err("usage: trureturing-scoped-report REQUEST OUTPUT < canonical-rows.jsonl".into()),
     };

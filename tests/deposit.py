@@ -74,6 +74,13 @@ if step == "ledger-frozen":
     sys.exit(0 if Path("frozen").exists() else 1)
 if step == "ledger-align" and not os.getenv("DROP_WRITE"):
     Path("frozen").touch()
+    if "--selector" in args:
+        assert args[-1] == "--prepare-repin"
+        modules = sorted(args[i+1] for i, key in enumerate(args) if key == "--selector")
+        print(json.dumps([{"module": module,
+                           "previous": (Path("Golden/Frozen/state") / (module + ".json")).read_text(),
+                           "candidate": '{"statement_id":"sha256:' + "b"*64 + '","declarations":[]}\n'}
+                          for module in modules]))
     if args[:1] != ["run"] and "--add" in args:
         state = Path("Golden/Frozen/state") / (args[args.index("--add")+1] + ".json")
         assert "--prepare-add" in args
@@ -259,6 +266,29 @@ class DepositCommand(DepositFixture):
 
 @unittest.skipIf(PROGRAM.suffix == ".sh", "the standalone writer belongs to the issued deposit package")
 class ResearchLedgerCommand(DepositFixture):
+    def test_repin_uses_owner_measurer_and_writes_the_verified_selection(self):
+        package = self.root / "installed writer"
+        managed = package / "repin-managed"
+        managed.mkdir(parents=True)
+        self.program = package / PROGRAM.name
+        shutil.copy2(PROGRAM, self.program)
+        self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "selected.dll")
+        old = '{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n'
+        new = old.replace("a"*64, "b"*64)
+        root = self.root / "Golden/Frozen/state/D5"
+        root.mkdir(parents=True)
+        first, second = root / "A.lean.json", root / "B.lean.json"
+        first.write_text(old)
+        second.write_text(new)
+        inode = second.stat().st_ino
+        args = ["ledger-align", "--selector", "D5/B.lean", "--selector", "D5/A.lean",
+                "--candidate-lean-report", "scoped report.json"]
+        _, calls = self.run_command(*args)
+        self.assertEqual(calls, [["ledger-align", [self.env["EXPECTED_LEDGER"], *args, "--prepare-repin"], None]])
+        self.assertEqual(first.read_text(), new)
+        self.assertEqual(second.stat().st_ino, inode)
+
     def test_research_first_freeze_uses_issued_ledger_and_explicit_report(self):
         package = self.root / "installed writer"
         managed = package / "managed"

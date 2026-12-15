@@ -402,6 +402,17 @@ mod deposit {
             }
         }
         if let [verb, directory] = args.as_slice() {
+            if verb == "prepare-frozen" && (directory == "--add" || directory == "--repin") {
+                return crate::state::prepare(
+                    io::stdin().lock(),
+                    io::stdout().lock(),
+                    directory == "--repin",
+                )
+                .map_err(|reason| {
+                    eprintln!("LEDGER_PLAN_INVALID {reason}");
+                    Failure(2)
+                });
+            }
             if verb == "read-scoped-report" {
                 return crate::archive::read(
                     Path::new(directory),

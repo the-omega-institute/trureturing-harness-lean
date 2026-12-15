@@ -2073,6 +2073,35 @@
       }
     },
     {
+      "path": "tools/deposit/src/state/planning.rs",
+      "owner": "deposit-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit/src/state.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit/src/main.rs",
+            "operation": "verify.deposit-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/fork-scope/Cargo.lock",
       "owner": "fork-scope",
       "surface": "product",

@@ -16,8 +16,11 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
 }
 
 mod measurement;
+mod planning;
 #[cfg(not(verus_keep_ghost))]
 pub use measurement::{check_batch, measure};
+#[cfg(not(verus_keep_ghost))]
+pub use planning::prepare;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use reader::{address, standard_axiom};
 #[cfg(not(verus_keep_ghost))]
@@ -83,9 +86,9 @@ mod reader {
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Record {
-        statement_id: String,
-        declarations: Vec<Declaration>,
+    pub(super) struct Record {
+        pub(super) statement_id: String,
+        pub(super) declarations: Vec<Declaration>,
     }
 
     #[derive(Deserialize, Serialize)]
@@ -243,7 +246,7 @@ mod reader {
         }
     }
 
-    fn decode(bytes: &[u8]) -> Option<Record> {
+    pub(super) fn decode(bytes: &[u8]) -> Option<Record> {
         let record = serde_json::from_slice::<Record>(bytes).ok()?;
         if !address(&record.statement_id)
             || !record.declarations.iter().all(Declaration::valid)
@@ -258,15 +261,17 @@ mod reader {
         {
             return None;
         }
+        (encode(&record).ok()? == bytes).then_some(record)
+    }
+
+    pub(super) fn encode(record: &Record) -> Result<Vec<u8>, serde_json::Error> {
         let mut encoded = Vec::new();
-        record
-            .serialize(&mut serde_json::Serializer::with_formatter(
-                &mut encoded,
-                GoldenJson,
-            ))
-            .ok()?;
+        record.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut encoded,
+            GoldenJson,
+        ))?;
         encoded.push(b'\n');
-        (encoded == bytes).then_some(record)
+        Ok(encoded)
     }
 
     fn valid(bytes: &[u8]) -> bool {
@@ -286,7 +291,7 @@ mod reader {
         Ok(format!("Golden/Frozen/state/{module}.json"))
     }
 
-    fn read(root: &Path, module: &str) -> io::Result<Option<Vec<u8>>> {
+    pub(super) fn read(root: &Path, module: &str) -> io::Result<Option<Vec<u8>>> {
         let relative = relative_path(module)?;
         let mut path = root.to_path_buf();
         for part in Path::new(&relative).components() {
@@ -307,14 +312,14 @@ mod reader {
         fs::read(path).map(Some)
     }
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Plan {
-        module: String,
+    pub(super) struct Plan {
+        pub(super) module: String,
         #[serde(default)]
-        mathlib_only: bool,
-        previous: Option<String>,
-        candidate: String,
+        pub(super) mathlib_only: bool,
+        pub(super) previous: Option<String>,
+        pub(super) candidate: String,
     }
 
     fn check_measurements(

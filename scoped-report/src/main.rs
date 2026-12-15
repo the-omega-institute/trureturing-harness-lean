@@ -1,3 +1,4 @@
+mod canonical;
 mod origin;
 mod policy;
 mod preparation;
@@ -219,7 +220,10 @@ fn main() {
         [flag] if flag == "--preparation-targets" => preparation::print_targets(),
         [flag] if flag == "--verify-native-captions" => verify_native_captions(),
         [flag, separator, report] if flag == "--verify-provenance" && separator == "--" => {
-            provenance::verify(Path::new(report))
+            provenance::verify(Path::new(report), false)
+        }
+        [flag, separator, report] if flag == "--verify-captured-inputs" && separator == "--" => {
+            provenance::verify(Path::new(report), true)
         }
         [flag] if flag == "--verify-identities" => verify_rows(false, Verification::Identity),
         [flag] if flag == "--verify-protected-identities" => {

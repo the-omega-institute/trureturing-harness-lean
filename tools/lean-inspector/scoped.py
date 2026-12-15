@@ -210,8 +210,9 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     verifier = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
     evidence = dict(schema=provenance['schema'], report_sha256=provenance['report_sha256'],
                     inputs=provenance['inputs'], current=current, expected=expected)
-    result = subprocess.run([verifier, '--verify-provenance', '--', report],
-                            input=materials.canonical_json(evidence), capture_output=True)
+    result = subprocess.run([verifier, '--verify-captured-inputs', '--', report],
+                            input=json.dumps(evidence, ensure_ascii=False, allow_nan=False,
+                                             separators=(',', ':')).encode('utf-8'), capture_output=True)
     if result.returncode or result.stdout != b'accepted\n':
         raise ValueError(result.stderr.decode('utf-8', errors='replace').strip()
                          or 'scoped provenance verification failed')

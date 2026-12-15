@@ -1,4 +1,4 @@
-use crate::policy;
+use crate::{canonical, policy};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -33,7 +33,7 @@ fn sidecar(report: &Path, suffix: &str) -> io::Result<String> {
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-pub fn verify(report: &Path) -> Result<(), Box<dyn Error>> {
+pub fn verify(report: &Path, captured: bool) -> Result<(), Box<dyn Error>> {
     let name = report
         .file_name()
         .and_then(|n| n.to_str())
@@ -46,15 +46,24 @@ pub fn verify(report: &Path) -> Result<(), Box<dyn Error>> {
         return Err("scoped report SHA mismatch".into());
     }
     let evidence: Evidence = serde_json::from_reader(io::stdin().lock())?;
-    let current = evidence.current.get().as_bytes();
+    let encode = |value: &RawValue| {
+        if captured {
+            canonical::input(value)
+        } else {
+            Ok(value.get().as_bytes().to_vec())
+        }
+    };
+    let recorded = encode(&evidence.inputs)?;
+    let current = encode(&evidence.current)?;
+    let expected = evidence.expected.as_deref().map(encode).transpose()?;
     if !policy::matches_provenance(
         evidence.schema.as_bytes(),
         SCHEMA.as_bytes(),
         evidence.report_sha256.as_bytes(),
         sha.as_bytes(),
-        evidence.inputs.get().as_bytes(),
-        current,
-        evidence.expected.as_ref().map(|data| data.get().as_bytes()),
+        &recorded,
+        &current,
+        expected.as_deref(),
     ) {
         return Err("stale scoped input/provenance".into());
     }

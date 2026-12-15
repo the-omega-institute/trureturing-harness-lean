@@ -20,9 +20,9 @@ fn verify_the_report_name_contents_inputs_and_attestation_together() {
     let evidence = format!(
         r#"{{"schema":"stratalint-scoped-lean-report-provenance-v1","report_sha256":"{sha}","inputs":{input},"current":{input},"expected":{input}}}"#
     );
-    let verify = |request: &str, reason: &str| {
+    let invoke = |mode: &str, request: &str, reason: &str| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-scoped-report"))
-            .args(["--verify-provenance", "--"])
+            .args([mode, "--"])
             .arg(&report)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -48,6 +48,15 @@ fn verify_the_report_name_contents_inputs_and_attestation_together() {
             );
         }
     };
+    let verify = |request: &str, reason: &str| invoke("--verify-provenance", request, reason);
+    let wire = evidence.replace(input, r#"{"note":"\ud83d\ude00","module":"X"}"#);
+    invoke("--verify-captured-inputs", &wire, "");
+    invoke(
+        "--verify-captured-inputs",
+        &wire.replacen("X", "Y", 1),
+        "stale scoped input",
+    );
+    verify(&wire, "invalid scoped input attestation");
     verify(&evidence, "");
     verify(
         &evidence.replace(&format!("\"expected\":{input}"), "\"expected\":null"),

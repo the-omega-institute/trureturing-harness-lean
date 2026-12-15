@@ -6,6 +6,22 @@ use verus_builtin_macros::verus;
 use vstd::prelude::*;
 
 verus! {
+#[allow(dead_code)]
+pub fn supplementary(code: u32) -> (pair: Option<(u32,u32)>)
+    ensures
+        pair.is_some() == (0x10000 <= code <= 0x10ffff),
+        match pair {
+            Some((high, low)) => 0xd800 <= high <= 0xdbff
+                && 0xdc00 <= low <= 0xdfff
+                && code as int == 0x10000 + (high as int - 0xd800) * 1024 + (low as int - 0xdc00),
+            None => true,
+        },
+{
+    if code < 0x10000 || code > 0x10ffff { return None; }
+    let value = code - 0x10000;
+    Some((0xd800 + value / 1024, 0xdc00 + value % 1024))
+}
+
 pub fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
     ensures same == (left@ == right@),
 {

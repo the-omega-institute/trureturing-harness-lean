@@ -30,7 +30,7 @@ fn valid_evidence(claim: bool, result_gid: bool, closed: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{first_freeze, validate, Inputs};
+pub use runtime::{first_freeze, scope_references, validate, Inputs};
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
 enum Reachability {
@@ -328,6 +328,26 @@ mod runtime {
         let end = digest.split('\n').next()?.rfind(" -/")? + 3;
         let body = &digest[end..];
         Some((utility, body.strip_prefix('\n').unwrap_or(body)))
+    }
+
+    pub fn scope_references(source: &str, root: bool) -> Vec<String> {
+        let Some(utility) = utility_and_body(source).and_then(|(line, _)| parse(line)) else {
+            return vec![];
+        };
+        let names: Vec<_> = if root {
+            utility.references().collect()
+        } else if utility.basis == "refutes" && utility.result.is_some() {
+            utility.claim.into_iter().collect()
+        } else {
+            vec![]
+        };
+        names
+            .into_iter()
+            .map(|gid| {
+                let (module, _) = gid.rsplit_once('.').expect("parsed declaration GID");
+                format!("{module}.lean")
+            })
+            .collect()
     }
 
     fn resolve<'a>(module: &'a Module, selector: &str) -> Option<&'a Declaration> {
@@ -714,6 +734,22 @@ mod runtime {
                     axioms: vec![],
                 });
             denied(&checker, &i, "TARGET_DANGLING", &format!("target={RESULT}"));
+        }
+
+        #[test]
+        fn scope_uses_all_root_references_but_only_paired_transitive_claims() {
+            let start = format!("kind=certified-instance; basis=refutes=gid:{CLAIM}");
+            let claim = "D5/S0/Carrier/Other.value";
+            let text = source(&format!("{start}; result={RESULT}; claim={claim}"));
+            assert_eq!(
+                scope_references(&text, true),
+                [MODULE, MODULE, "D5/S0/Carrier/Other.lean"]
+            );
+            assert_eq!(scope_references(&text, false), ["D5/S0/Carrier/Other.lean"]);
+            assert!(
+                scope_references(&source(&format!("{start}; claim={claim}")), false).is_empty()
+            );
+            assert!(scope_references(&source("none"), true).is_empty());
         }
 
         #[test]

@@ -5,8 +5,11 @@ mod closure;
 mod gid;
 mod header;
 mod interface;
+#[path = "../../../compiler-cache/src/lean_imports.rs"]
+mod lean_imports;
 mod material;
 mod policy;
+mod scope;
 mod state;
 mod truth;
 mod utility;
@@ -356,6 +359,14 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if matches!(args.as_slice(), [verb] if verb == "scope-frozen") {
+            return crate::scope::select(io::stdin().lock(), io::stdout().lock()).map_err(
+                |reason| {
+                    eprintln!("LEDGER_SCOPE_INVALID {reason}");
+                    Failure(2)
+                },
+            );
+        }
         if matches!(args.as_slice(), [verb] if verb == "check-scoped-report") {
             let count = crate::closure::report(io::stdin().lock()).map_err(|reason| {
                 eprintln!("LEDGER_REPORT_INVALID {reason}");

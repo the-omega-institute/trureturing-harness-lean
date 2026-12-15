@@ -21,6 +21,43 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_frozen_scope_follows_sources_and_omits_unreachable_bodies(self):
+        (self.root / "D5").mkdir(exist_ok=True)
+        (self.root / "Reg").mkdir(exist_ok=True)
+        a, b, extra = "D5/A.lean", "Reg/B.lean", "D5/Other.lean"
+        interface = "tools/lean-inspector-interface/C.lean"
+        (self.root / a).write_text("module\n/- import D5.Other -/\npublic meta import all Reg.B\nimport Mathlib\n")
+        (self.root / b).write_text("import C\n")
+        (self.root / extra).write_bytes(b"\xff")
+        inventory = dict(paths=[a, b, extra, interface], targets=[a, a],
+                         dependencies=[interface], supplied={interface: "import D5.A\n"})
+
+        def select(error=None, **changes):
+            result = subprocess.run([PROGRAM, "scope-frozen"], cwd=self.root, input=json.dumps(inventory | changes),
+                                    text=True, capture_output=True)
+            if error is None:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertIn(error, result.stderr)
+
+        expected = dict(paths=[a, b], targets=[a], loaded={p: (self.root / p).read_text() for p in (a, b)})
+        self.assertEqual(select(), expected)
+        select("targets must be nonempty", targets=[])
+        select("not a report module", targets=[interface])
+        select("outside the selected", supplied={"D5/Unknown.lean": ""})
+        select("missing module Reg.B", paths=[a, interface])
+        select("source bytes are unavailable", targets=[extra])
+        select("invalid Lean source path", paths=[a, interface, "D5/../escape.lean"])
+        select("unknown field", report={"targets": [extra]})
+        (self.root / b).unlink()
+        (self.root / b).symlink_to(self.root / a)
+        select("source bytes are unavailable")
+        (self.root / "Reg").rename(self.root / "old-reg")
+        (self.root / "Reg").symlink_to(self.root / "D5", target_is_directory=True)
+        (self.root / "D5/B.lean").write_text("")
+        select("source bytes are unavailable")
+
     def test_interface_inventory_uses_the_invoking_checkout_and_preserves_distinct_local_inputs(self):
         tool = self.root / "issued inventory"
         tool.write_text('#!/bin/bash\n[ "$1" = --ledger-sources ] && [ "$2" = "$PWD" ] || exit 7\ncat interface.json\n')

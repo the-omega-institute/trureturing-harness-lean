@@ -28,6 +28,9 @@ mod report_selection;
 #[path = "../utility_inputs.rs"]
 mod utility_inputs;
 
+#[path = "../lean_imports.rs"]
+mod lean_imports;
+
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 

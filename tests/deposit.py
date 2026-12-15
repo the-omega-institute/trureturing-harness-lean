@@ -20,6 +20,40 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_raw_scoped_rows_require_exact_fields_and_ordinal_order(self):
+        digest = "sha256:" + "a" * 64
+        decl = dict(name="x", name_key="\U00010000", kind="theorem", type_sha256=digest,
+                    statement_id=digest, include_in_statement=True, axioms=["a", "z"])
+        later = dict(decl, name_key="\ue000")
+        row = dict(module="D5.A", source_path="D5/A.lean", source_sha256=digest,
+                   imports=["Init"], declarations=[decl, later])
+        other = dict(row, module="D5.B", source_path="D5/B.lean", declarations=[],
+                     information_registration_errors=["a"], information_templates={})
+
+        def run(rows, schema="stratalint-scoped-lean-report-v2"):
+            data = json.dumps(dict(schema=schema, modules=rows), sort_keys=True) + "\n"
+            return subprocess.run([PROGRAM, "check-scoped-report"], input=data, text=True, capture_output=True)
+
+        for schema in ["stratalint-scoped-lean-report-v2", "stratalint-scoped-lean-report-facts-v1"]:
+            good = run([row, other], schema)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(good.stdout, "accepted 2\n")
+        self.assertEqual(run([row], "stratalint-raw-lean-report-v4").returncode, 2)
+        missing = dict(decl)
+        del missing["include_in_statement"]
+        positional = ["x", "theorem", True, "key", digest, digest, []]
+        for rows in [[row, row], [other, row], [dict(row, imports=["z", "a"])],
+                     [dict(other, information_registration_errors=["a", "a"])],
+                     [dict(row, unknown=None)], [dict(row, declarations=[later, decl])],
+                     [dict(row, declarations=[decl, decl])]] + [
+                         [dict(row, declarations=[invalid])] for invalid in [
+                             missing, positional, dict(decl, kind=1), dict(decl, unknown=None),
+                             dict(decl, type_sha256=digest.upper()), dict(decl, statement_id=digest[:-1]),
+                             dict(decl, axioms=["z", "a"]), dict(decl, axioms=["a", "a"])]]:
+            result = run(rows)
+            self.assertEqual(result.returncode, 2, rows)
+            self.assertEqual(result.stdout, "")
+
     def test_selected_truth_precedence_and_statement_projection(self):
         declaration = dict(name_key="z", kind="theorem", statement_id="sha256:" + "a" * 64,
                            include_in_statement=True, axioms=["Classical.choice", "propext"])

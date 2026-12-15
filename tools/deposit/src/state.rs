@@ -19,6 +19,8 @@ mod measurement;
 #[cfg(not(verus_keep_ghost))]
 pub use measurement::check_batch;
 #[cfg(not(verus_keep_ghost))]
+pub(crate) use reader::address;
+#[cfg(not(verus_keep_ghost))]
 pub use reader::{apply_add, apply_repin, membership};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
@@ -110,7 +112,7 @@ mod reader {
         axioms: Vec<String>,
     }
 
-    fn address(s: &str) -> bool {
+    pub(crate) fn address(s: &str) -> bool {
         s.strip_prefix("sha256:").is_some_and(|hex| {
             hex.len() == 64
                 && hex

@@ -20,6 +20,29 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_closure_validates_all_scoped_rows_before_acknowledging(self):
+        digest = "sha256:" + "a" * 64
+        decl = dict(name="x", name_key="n0", kind="theorem", type_sha256=digest,
+                    statement_id=digest, axioms=["sorryAx"])
+        row = dict(path="D5/A.lean", present=True, read=True, imports=["Init"], declarations=[decl])
+
+        def run(second):
+            data = (json.dumps(row) + "\n" + json.dumps(second) + "\n").encode()
+            return subprocess.run([PROGRAM, "check-scoped-closure"], input=data, capture_output=True)
+
+        good = run(dict(row, path="Reg/D5/B.lean", declarations=[]))
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(good.stdout, b"accepted 2\n")
+        for change in [dict(present=False), dict(read=False), dict(imports=["\u00a0"]),
+                       dict(declarations=[dict(decl, name="")]), dict(declarations=[dict(decl, kind=" ")]),
+                       dict(declarations=[dict(decl, name_key="\t")]),
+                       dict(declarations=[dict(decl, axioms=["\u2003"])]),
+                       dict(declarations=[dict(decl, type_sha256=digest.upper())]),
+                       dict(declarations=[dict(decl, statement_id=digest[:-1])])]:
+            result = run(dict(row, **change))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, b"")
+
     def test_material_stream_requires_both_digests_and_complete_utf8(self):
         def address(data):
             return "sha256:" + hashlib.sha256(b"trureturing:statement:v1\0" + data).hexdigest()

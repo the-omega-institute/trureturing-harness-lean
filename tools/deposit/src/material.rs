@@ -1,5 +1,4 @@
-//! The reader holds the open ZIP. Each JSON header is followed by exactly
-//! length uncompressed bytes, so neither process buffers a full statement.
+//! Verify each statement in bounded chunks, from a ZIP member or a framed stream.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -28,7 +27,7 @@ fn classify(address: bool, declaration: bool) -> Verdict {
 #[cfg(not(verus_keep_ghost))]
 pub use stream::check;
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use stream::{append, digest, encode};
+pub(crate) use stream::{append, digest, encode, verify, Header};
 
 #[cfg(not(verus_keep_ghost))]
 mod stream {
@@ -40,13 +39,13 @@ mod stream {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Header {
-        path: String,
-        kind: String,
-        name_key: String,
-        address: String,
-        statement_id: String,
-        length: u32,
+    pub(crate) struct Header {
+        pub path: String,
+        pub kind: String,
+        pub name_key: String,
+        pub address: String,
+        pub statement_id: String,
+        pub length: u32,
     }
 
     // Match StructuredCanonicalWriter's relaxed UTF-8 JSON, including
@@ -100,7 +99,11 @@ mod stream {
         format!("sha256:{:x}", hash.finalize())
     }
 
-    fn verify(reader: &mut impl Read, row: Header, buffer: &mut [u8]) -> Result<(), String> {
+    pub(crate) fn verify(
+        reader: &mut impl Read,
+        row: Header,
+        buffer: &mut [u8],
+    ) -> Result<(), String> {
         if row.length > i32::MAX as u32 {
             return Err("Lean statement material is too large".into());
         }

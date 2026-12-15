@@ -1,4 +1,5 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+mod archive;
 mod canonical;
 mod closure;
 mod gid;
@@ -387,6 +388,17 @@ mod deposit {
             return Ok(());
         }
         if let [verb, directory] = args.as_slice() {
+            if verb == "read-scoped-report" {
+                return crate::archive::read(
+                    Path::new(directory),
+                    io::stdin().lock(),
+                    io::stdout().lock(),
+                )
+                .map_err(|reason| {
+                    eprintln!("LEDGER_REPORT_INVALID {reason}");
+                    Failure(2)
+                });
+            }
             if verb == "check-measurements" {
                 return crate::state::check_batch(Path::new(directory)).map_err(|reason| {
                     eprintln!("LEDGER_MEASUREMENT_INVALID {reason}");

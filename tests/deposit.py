@@ -70,12 +70,15 @@ if os.environ.get("FAIL_STEP") == step:
     sys.exit(17)
 if step == "deposit-header-check" and args[0] != "run":
     assert args[-1] == "--prepare-header"
-    assert os.getenv("STRATALINT_DEPOSIT_HEADER_INPUT") == "peers-v1"
+    assert os.getenv("STRATALINT_DEPOSIT_HEADER_INPUT") == "utility-v1"
     target = args[args.index("--target")+1]
     facts = dict(target=target, protectedBase=args[args.index("--protected-base")+1],
                  lines=Path(target).read_bytes().decode().split("\n")[:7],
-                 peers=[], utility="accepted", detail="")
-    print(json.dumps(facts | json.loads(os.getenv("HEADER_OVERRIDE", "{}"))))
+                 peers=[], inputs=dict(frozen=True, previous=None, tasks=[], report=None))
+    facts.update(json.loads(os.getenv("HEADER_OVERRIDE", "{}")))
+    if facts.get("inputs") and not facts["inputs"]["frozen"]:
+        facts["inputs"].setdefault("current", Path(target).read_bytes().decode())
+    print(json.dumps(facts))
 if step == "ledger-frozen":
     if "QUERY" in os.environ:
         status, diagnostic = os.environ["QUERY"].split(":")
@@ -193,7 +196,7 @@ class DepositCommand(DepositFixture):
         peer.write_text(wrong)
         owner = dict(path="D5/S0/Carrier/Other.lean", lines=wrong.split("\n"))
         utility = "DEPOSIT_HEADER_UTILITY_MISSING module=" + MODULE + ".lean\n"
-        missing = dict(utility="rejected", detail=utility)
+        missing = dict(inputs=dict(frozen=False, previous=None, tasks=[], report=None))
         for text, facts, status, message in [
             ("\ufeff" + HEADER, missing, 1, "canonical Lean header"),
             (HEADER.replace("[]", "[x,\n    y]"), {}, 1, "canonical Lean header"),
@@ -203,11 +206,13 @@ class DepositCommand(DepositFixture):
             (wrong, dict(peers=[owner | dict(lines=HEADER.split("\n"))]), 2, "inconsistent peer inputs"),
             (wrong, dict(peers=[owner | dict(path=MODULE+".lean")]), 2, "inconsistent peer inputs"),
             (HEADER, missing, 1, utility),
-            (HEADER, dict(utility="invalid", detail="DEPOSIT_HEADER_CHECK_INVALID report\n"), 2, "report"),
+            (HEADER.replace("   digest:", "   utility: none\n   digest:"), missing, 1, "reason=current-lean-report-load-failed"),
+            (HEADER, dict(inputs=None), 2, "invalid utility inputs"),
+            (HEADER, dict(inputs=dict(frozen=False, tasks=[], current=HEADER+"changed\n")), 2, "inconsistent utility source"),
             (HEADER, dict(target="D5/Other.lean"), 2, "inconsistent header inputs"),
             (HEADER, dict(protectedBase="b"*40), 2, "inconsistent header inputs"),
             (HEADER, dict(lines=wrong.split("\n")), 2, "inconsistent header inputs"),
-            (HEADER, dict(utility="unknown"), 2, "invalid utility result"),
+            (HEADER, dict(utility="accepted", detail=""), 2, "invalid utility inputs"),
         ]:
             with self.subTest(text=text, facts=facts):
                 path.write_text(text)
@@ -217,7 +222,7 @@ class DepositCommand(DepositFixture):
                 self.assertEqual(calls[-1][0], "deposit-header-check")
                 self.assertFalse((self.root / "Golden").exists())
         for text, facts in [(wrong, dict(peers=[owner])), (HEADER.replace(MODULE, "not-a-gid"), {}),
-                            (HEADER, dict(peers=None, validGid=True, otherOwner=False)),
+                            (HEADER, dict(peers=None, validGid=True, otherOwner=False, inputs=None, utility="accepted", detail="")),
                             (HEADER.replace("   digest:", "   utility: none\n   digest:"), {})]:
             path.write_text(text)
             self.env["HEADER_OVERRIDE"] = json.dumps(facts)

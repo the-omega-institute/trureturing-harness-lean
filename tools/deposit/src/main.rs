@@ -3,6 +3,7 @@ mod gid;
 mod header;
 mod policy;
 mod state;
+mod utility;
 
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
@@ -263,7 +264,7 @@ mod deposit {
                 );
                 let facts = header
                     .arg("--prepare-header")
-                    .env("STRATALINT_DEPOSIT_HEADER_INPUT", "peers-v1")
+                    .env("STRATALINT_DEPOSIT_HEADER_INPUT", "utility-v1")
                     .env("STRATALINT_LEAN_REPORT", &self.report)
                     .stderr(Stdio::inherit())
                     .output()?;

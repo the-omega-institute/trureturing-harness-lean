@@ -33,6 +33,8 @@ fn shape(gid: bool, generality: bool, mirrors: bool, anchors: bool, digest: bool
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) use runtime::header;
+#[cfg(not(verus_keep_ghost))]
 pub use runtime::{check, Error};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
@@ -69,8 +71,9 @@ mod runtime {
         peers: Option<Vec<Peer>>,
         valid_gid: Option<bool>,
         other_owner: Option<bool>,
-        utility: String,
-        detail: String,
+        inputs: Option<crate::utility::Inputs>,
+        utility: Option<String>,
+        detail: Option<String>,
     }
 
     pub fn check(target: &str, base: &str, data: &[u8]) -> Result<(), Error> {
@@ -107,10 +110,28 @@ mod runtime {
                 )));
             }
         }
-        evaluate(&facts)
+        evaluate(&facts)?;
+        match (
+            &facts.inputs,
+            facts.utility.as_deref(),
+            facts.detail.as_deref(),
+        ) {
+            (Some(inputs), None, None) if facts.peers.is_some() => {
+                crate::utility::validate(target, &text, inputs)
+            }
+            // A standalone legacy harness may supply its original header response.
+            (None, Some("accepted"), Some(""))
+                if facts.peers.is_none()
+                    && facts.valid_gid.is_some()
+                    && facts.other_owner.is_some() =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Invalid(format!("invalid utility inputs: {target}"))),
+        }
     }
 
-    fn header(lines: &[String]) -> Option<&str> {
+    pub(crate) fn header(lines: &[String]) -> Option<&str> {
         // Preserve CR and BOM. Only the protected baseline permits wrapped anchors.
         let line = |n: usize| lines.get(n).map_or("", String::as_str);
         let gid = line(0).strip_prefix("/- GID: ").unwrap_or_default();
@@ -168,17 +189,7 @@ mod runtime {
             Decision::Mismatch => return Err(Error::Rejected(format!("SL-012 {target}: GID '{address}' does not match '{expected}'"))),
             Decision::Continue => {}
         }
-        let detail = facts.detail.strip_suffix('\n').unwrap_or(&facts.detail);
-        match facts.utility.as_str() {
-            "accepted" if detail.is_empty() => Ok(()),
-            "rejected" if detail.starts_with("DEPOSIT_HEADER_UTILITY_") => {
-                Err(Error::Rejected(detail.to_owned()))
-            }
-            "invalid" if detail.starts_with("DEPOSIT_HEADER_CHECK_INVALID ") => Err(
-                Error::Invalid(detail["DEPOSIT_HEADER_CHECK_INVALID ".len()..].to_owned()),
-            ),
-            _ => Err(Error::Invalid(format!("invalid utility result: {target}"))),
-        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -195,8 +206,9 @@ mod runtime {
                 valid_gid: None,
                 other_owner: None,
                 peers: Some(Vec::new()),
-                utility: "accepted".into(),
-                detail: String::new(),
+                inputs: None,
+                utility: None,
+                detail: None,
             }
         }
 

@@ -20,7 +20,7 @@ fn formal_scope(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use syntax::canonical;
+pub use syntax::{canonical, declaration_gid};
 
 #[cfg(not(verus_keep_ghost))]
 mod syntax {
@@ -105,6 +105,12 @@ mod syntax {
                 formal(&coords, false)
             }
         }
+    }
+
+    pub fn declaration_gid(s: &str) -> bool {
+        s.strip_prefix("D5/").is_some_and(|tail| {
+            tail.contains('.') && formal(&tail.split('/').collect::<Vec<_>>(), true)
+        })
     }
 
     pub fn canonical(s: &str) -> bool {

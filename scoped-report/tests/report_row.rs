@@ -15,12 +15,26 @@ fn the_original_declaration_bytes_determine_the_digest_in_both_modes() {
         json!([{"module":"X","imports":[],"source_path":"X.lean","source_sha256":"abc"}]);
     let header = json!({"identities":identities,"roots":["X"],"trusted_rows":{"X":digest}});
     let message = format!(r#"{{"origin":{origin},"missing_material":false,"row":{row}}}"#);
-    for (flag, request, reply) in [
-        ("--verify-report-rows", identities, "accepted\n"),
-        ("--verify-protected-report-rows", header, "digest\n"),
+    let compact = message.replace(row, r#"{"source_sha256":"abc","source_path":"X.lean","module":"X","imports":[],"declarations":[{"name":"\ud835\udd18"}]}"#);
+    for (flag, request, reply, captured) in [
+        ("--verify-report-rows", &identities, "accepted\n", false),
+        ("--verify-protected-report-rows", &header, "digest\n", false),
+        ("--verify-captured-rows", &identities, "accepted\n", true),
+        (
+            "--verify-protected-captured-rows",
+            &header,
+            "digest\n",
+            true,
+        ),
     ] {
         for (input, valid) in [
             (message.clone(), true),
+            (compact.clone(), captured),
+            (compact.replace("dd18", "dd19"), false),
+            (
+                compact.replace("\"name\":", r#""name":"ignored","\u006eame":"#),
+                false,
+            ),
             (message.replace("DD18", "DD19"), false),
             (
                 message.replacen('{', &format!("{{\"digest\":\"{digest}\","), 1),

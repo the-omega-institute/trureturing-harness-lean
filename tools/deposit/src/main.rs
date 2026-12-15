@@ -1,4 +1,5 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+mod closure;
 mod gid;
 mod header;
 mod material;
@@ -351,6 +352,14 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if matches!(args.as_slice(), [verb] if verb == "check-scoped-closure") {
+            let count = crate::closure::check(io::stdin().lock()).map_err(|reason| {
+                eprintln!("LEDGER_CLOSURE_INVALID {reason}");
+                Failure(2)
+            })?;
+            println!("accepted {count}");
+            return Ok(());
+        }
         if matches!(args.as_slice(), [verb] if verb == "check-materials") {
             let count = crate::material::check(io::stdin().lock()).map_err(|reason| {
                 eprintln!("LEDGER_MATERIAL_INVALID {reason}");

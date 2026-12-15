@@ -97,8 +97,15 @@ mod deposit {
         selectors: &[&str],
     ) -> Result<(), Failure> {
         use crate::state::Action;
+        let writer = env::current_exe()?;
+        let verifier = writer.with_file_name("trureturing-scoped-report");
+        if !verifier.is_file() {
+            eprintln!("LEDGER_ALIGN_FAILED missing installed Golden report verifier");
+            return Err(Failure(2));
+        }
         let output = command
-            .env("TRURETURING_DEPOSIT_MEASUREMENTS", env::current_exe()?)
+            .env("TRURETURING_DEPOSIT_MEASUREMENTS", writer)
+            .env("TRURETURING_DEPOSIT_IDENTITIES", verifier)
             .arg(if add.is_some() {
                 "--prepare-add"
             } else {

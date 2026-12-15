@@ -102,6 +102,8 @@ if step == "ledger-frozen":
         sys.exit(int(status))
     sys.exit(0 if Path("frozen").exists() else 1)
 if step == "ledger-align" and not os.getenv("DROP_WRITE"):
+    if args[:1] != ["run"]:
+        assert Path(os.environ["TRURETURING_DEPOSIT_IDENTITIES"]) == Path(args[0]).parents[1] / "trureturing-scoped-report"
     Path("frozen").touch()
     if "--selector" in args:
         assert args[-1] == "--prepare-repin"
@@ -209,6 +211,21 @@ class DepositCommand(DepositFixture):
             self.assertNotIn("ledger-align",[c[0] for c in again])
             self.assertIn("module-already-frozen",message)
 
+    @unittest.skipIf(PROGRAM.suffix == ".sh", "only the issued writer requires the verifier")
+    def test_missing_verifier_stops_before_preparing_a_write(self):
+        package, _ = self.install_package()
+        verifier = package / "trureturing-scoped-report"
+        verifier.unlink()
+        self.env["TRURETURING_DEPOSIT_IDENTITIES"] = str(self.program)
+        for wrong_type in (False, True):
+            if wrong_type:
+                verifier.mkdir()
+            error, calls = self.run_command("ledger-align", "--add", MODULE + ".lean",
+                                            "--candidate-lean-report", "report.json", status=2)
+            self.assertIn("missing installed Golden report verifier", error)
+            self.assertEqual(calls, [])
+            self.assertFalse((self.root / "Golden").exists())
+
     def install_package(self):
         package = self.root / "issued package"
         managed = package / "managed"
@@ -216,6 +233,7 @@ class DepositCommand(DepositFixture):
         (managed / "StrataLint.dll").touch()
         self.program = package / "trureturing-lean-deposit"
         shutil.copy2(PROGRAM, self.program)
+        shutil.copy2(PROGRAM, package / "trureturing-scoped-report")
         self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
         self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
         self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
@@ -369,6 +387,7 @@ class ResearchLedgerCommand(DepositFixture):
         managed.mkdir(parents=True)
         self.program = package / PROGRAM.name
         shutil.copy2(PROGRAM, self.program)
+        shutil.copy2(PROGRAM, package / "trureturing-scoped-report")
         self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
         self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "selected.dll")
         old = '{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n'
@@ -392,6 +411,7 @@ class ResearchLedgerCommand(DepositFixture):
         managed.mkdir(parents=True)
         self.program = package / PROGRAM.name
         shutil.copy2(PROGRAM, self.program)
+        shutil.copy2(PROGRAM, package / "trureturing-scoped-report")
         (self.root / "Meta").mkdir()
         (self.root / "Meta/tools-release.json").touch()
         self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)

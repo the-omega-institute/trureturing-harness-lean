@@ -24,6 +24,23 @@ pub fn same_bytes(left: &[u8], right: &[u8]) -> (same: bool)
 }
 
 #[allow(dead_code)]
+pub fn utility_matches(
+    expected: Option<&[u8]>, observed: Option<&[u8]>,
+) -> (accepted: bool)
+    ensures accepted == match (expected, observed) {
+        (Some(a), Some(b)) => a@ == b@,
+        (None, None) => true,
+        _ => false,
+    },
+{
+    match (expected, observed) {
+        (Some(a), Some(b)) => same_bytes(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
 pub fn matches_provenance(
     schema: &[u8], required_schema: &[u8], recorded_sha: &[u8], report_sha: &[u8],
     recorded: &[u8], current: &[u8], expected: Option<&[u8]>,

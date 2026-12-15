@@ -125,6 +125,25 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
 
 
 class DepositCommand(DepositFixture):
+    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical script has no native admission reader")
+    def test_sl031_first_freeze_batch(self):
+        target = MODULE + ".lean"
+        row = dict(target=target, inputs=dict(frozen=False, previous=None, tasks=[],
+                   current=HEADER.replace("   digest:", "   utility: none\n   digest:"),
+                   report=[dict(path=target, error=False, declarations=[], refutation=None)]))
+        bad = dict(target="D5/S0/Carrier/Other.lean", inputs=dict(frozen=False, previous=None,
+                   current=HEADER, report=None, tasks=[]))
+        def run(second):
+            return subprocess.run([PROGRAM, "first-freeze-utility"], text=True, capture_output=True,
+                                  input=json.dumps(dict(modules=[row, second], graph=[])), cwd=self.root)
+        accepted = run(bad)
+        self.assertEqual(accepted.returncode, 0, accepted)
+        self.assertEqual(json.loads(accepted.stdout), [dict(target=target, finding=None),
+            dict(target=bad["target"], finding="UTILITY-MISSING module=" + bad["target"])])
+        invalid = run(row | dict(inputs=row["inputs"] | dict(frozen=True)))
+        self.assertEqual(invalid.returncode, 2, invalid)
+        self.assertEqual(invalid.stdout, "")
+
     def setUp(self):
         super().setUp()
         path = self.root / (MODULE + ".lean")

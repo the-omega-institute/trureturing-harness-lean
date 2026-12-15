@@ -2,6 +2,7 @@ mod origin;
 mod policy;
 mod preparation;
 mod provenance;
+mod report_row;
 mod utility;
 
 use serde::{Deserialize, Serialize};
@@ -69,11 +70,15 @@ enum Verification {
     Identity,
     Origin,
     Bundle,
+    ReportRows,
 }
 
 fn verify_rows(protected: bool, verification: Verification) -> Result<(), Box<dyn Error>> {
     let mut lines = io::stdin().lock().lines();
-    let utilities = if matches!(verification, Verification::Bundle) {
+    let utilities = if matches!(
+        verification,
+        Verification::Bundle | Verification::ReportRows
+    ) {
         let inputs = lines.next().ok_or("missing scoped utility request")??;
         let request: UtilityRequest = serde_json::from_str(&inputs)?;
         Some(utility::Utilities::new(request.utilities)?)
@@ -102,7 +107,11 @@ fn verify_rows(protected: bool, verification: Verification) -> Result<(), Box<dy
     for line in lines {
         let line = line?;
         let (identity, material) = if !matches!(verification, Verification::Identity) {
-            let row: OriginRow = serde_json::from_str(&line)?;
+            let row: OriginRow = if matches!(verification, Verification::ReportRows) {
+                report_row::decode(&line)?
+            } else {
+                serde_json::from_str(&line)?
+            };
             row.origin.check(&row.identity.module, &row.digest)?;
             if let Some(utilities) = &utilities {
                 utilities.check(&row.identity.source_path, row.utility_refutation.as_ref())?;
@@ -220,6 +229,10 @@ fn main() {
         [flag] if flag == "--verify-protected-origins" => verify_rows(true, Verification::Origin),
         [flag] if flag == "--verify-bundle" => verify_rows(false, Verification::Bundle),
         [flag] if flag == "--verify-protected-bundle" => verify_rows(true, Verification::Bundle),
+        [flag] if flag == "--verify-report-rows" => verify_rows(false, Verification::ReportRows),
+        [flag] if flag == "--verify-protected-report-rows" => {
+            verify_rows(true, Verification::ReportRows)
+        }
         [request, output] => assemble(Path::new(request), Path::new(output)),
         _ => Err("usage: trureturing-scoped-report REQUEST OUTPUT < canonical-rows.jsonl".into()),
     };

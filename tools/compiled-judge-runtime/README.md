@@ -52,6 +52,8 @@ Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an
 
 With explicit roots, `--host-root HOST prepare "D5.First Reg.Second"` stages the registered sources under the same workspace lock and passes the original roots argument to the host-pinned `Meta/report-prepare` command. The caller selects its scope reader. A nonempty `STRATALINT_LEAN_PRODUCER_DLL` is passed through for validation by the preparer. Otherwise the workspace supplies its published Lean DLL.
 
+Use `--host-root HOST verify-scoped /absolute/report.json "D5.First Reg.Second"` with a prepared workspace. The launcher requires a host pin at `Meta/scoped-report-verifier/mise.toml` and runs its `trureturing-lean-report verify` under the shared lock. The Inspector reads the bundle and checks the requested membership with its native verifier. A missing pin fails before activation. The registered producer inputs remain available for provenance checks.
+
 The `report ROOTS` entry runs the public Inspector selected in the caller’s environment, through the workspace report supervisor and the host’s Lean slot when pinned. It uses the host working directory, the original root string, `LEAN_REPORT` and `STRATALINT_LEAN_REPORT_LOG_DIR`. It selects the managed producer as the explicit preparation entry does.
 
 ## Validate a FILEMAP report declaration

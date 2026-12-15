@@ -143,7 +143,7 @@ mod controls {
             }
             let test = env::current_exe().unwrap();
             for name in [
-                "verify-scoped-control",
+                "trureturing-lean-report",
                 "git",
                 "mise",
                 "trureturing-reg-workspace",
@@ -215,6 +215,8 @@ mod controls {
             host.join("Meta/lean-report-slot")
         } else if tool == "http:trureturing-report-prepare" {
             host.join("Meta/report-prepare")
+        } else if tool == "http:trureturing-lean-report" {
+            host.join("Meta/scoped-report-verifier")
         } else {
             host.join("custom mise/config")
         };
@@ -223,6 +225,7 @@ mod controls {
         let (pin, executable) = match tool.as_str() {
             "http:trureturing-lean-slot" => ("mise.toml", Some("trureturing-lean-slot")),
             "http:trureturing-report-prepare" => ("mise.toml", Some("trureturing-report-prepare")),
+            "http:trureturing-lean-report" => ("mise.toml", Some("trureturing-lean-report")),
             "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
             "http:trureturing-reg-workspace" => {
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
@@ -336,7 +339,9 @@ mod controls {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
         match name {
-            "verify-scoped-control" => {
+            "trureturing-lean-report" => {
+                env_assert("LC_ALL", "C");
+                env_assert("PYTHONDONTWRITEBYTECODE", "1");
                 let host = host();
                 let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
@@ -344,7 +349,7 @@ mod controls {
                 assert_eq!(
                     args,
                     [
-                        "verify-scoped",
+                        "verify",
                         "--repository",
                         host.to_str().unwrap(),
                         "--report",
@@ -856,28 +861,26 @@ with tarfile.open(first) as archive:
             vec!["verify-scoped", "report"],
             vec!["verify-scoped", "", "D5.First"],
             vec!["verify-scoped", "report", ""],
+            vec!["verify-scoped", "relative.json", "D5.First"],
+            vec!["verify-scoped", "/result.json", " \t\n\x0b"],
             vec!["verify-scoped", "report", "D5.First", "Reg.Second"],
         ] {
             Fixture::assert_run(f.runtime().args(suffix).output().unwrap(), 2, "--host-root");
         }
-        let script = f.package.join("tools/scripts/report/lean-report-input.sh");
-        fs::write(
-            script,
-            r#"exec "$FAKE_BIN/verify-scoped-control" "$@"
-"#,
-        )
-        .unwrap();
-        Fixture::assert_run(
+        let call = || {
             f.runtime()
                 .arg("verify-scoped")
                 .arg(f.host.join("result folder/report.json"))
                 .arg("D5.First Reg.Second")
                 .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
                 .output()
-                .unwrap(),
-            37,
-            "scoped verification control",
-        );
+                .unwrap()
+        };
+        let pin = f.host.join("Meta/scoped-report-verifier");
+        fs::create_dir_all(&pin).unwrap();
+        Fixture::assert_run(call(), 1, "mise.toml");
+        fs::write(pin.join("mise.toml"), "verifier pin").unwrap();
+        Fixture::assert_run(call(), 37, "scoped verification control");
     }
 
     fn prepare_entry() {

@@ -1,0 +1,586 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (ordinary && !refutes)
+))]
+fn ordinary_banned(ordinary: bool, refutes: bool) -> bool {
+    ordinary && !refutes
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (previous_ordinary && !current_ordinary && unchanged)
+))]
+fn downgrade(previous_ordinary: bool, current_ordinary: bool, unchanged: bool) -> bool {
+    previous_ordinary && !current_ordinary && unchanged
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (distinct && local && matches_target)
+))]
+fn valid_pair(distinct: bool, local: bool, matches_target: bool) -> bool {
+    distinct && local && matches_target
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (claim && result_gid && closed)
+))]
+fn valid_evidence(claim: bool, result_gid: bool, closed: bool) -> bool {
+    claim && result_gid && closed
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub use runtime::{validate, Inputs};
+
+#[cfg(not(verus_keep_ghost))]
+mod runtime {
+    use crate::gid::declaration_gid;
+    use crate::header::{header, Error};
+    use serde::Deserialize;
+    use std::collections::HashMap;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Inputs {
+        frozen: bool,
+        current: Option<String>,
+        previous: Option<String>,
+        tasks: Vec<Task>,
+        report: Option<Vec<Module>>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Task {
+        path: String,
+        code: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Module {
+        path: String,
+        error: bool,
+        declarations: Vec<Declaration>,
+        refutation: Option<Evidence>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Declaration {
+        name: String,
+        included: bool,
+        kind: String,
+        axioms: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Evidence {
+        claim: String,
+        result: String,
+        closed: bool,
+    }
+
+    #[derive(Default)]
+    struct Utility<'a> {
+        kind: &'a str,
+        basis: &'a str,
+        target: &'a str,
+        external: Option<&'a str>,
+        instance: Option<&'a str>,
+        premises: Vec<&'a str>,
+        result: Option<&'a str>,
+        claim: Option<&'a str>,
+    }
+
+    impl<'a> Utility<'a> {
+        fn ordinary(&self) -> bool {
+            matches!(self.kind, "bounded-enumeration" | "certified-instance")
+        }
+
+        fn references(&self) -> impl Iterator<Item = &'a str> + '_ {
+            (self.external.is_none() && !self.target.is_empty())
+                .then_some(self.target)
+                .into_iter()
+                .chain(self.instance)
+                .chain(self.premises.iter().copied())
+                .chain(self.result)
+                .chain(self.claim)
+        }
+    }
+
+    fn parse(text: &str) -> Option<Utility<'_>> {
+        if text == "none" {
+            return Some(Utility {
+                kind: "none",
+                ..Utility::default()
+            });
+        }
+        let mut fields = text.split("; ");
+        let kind = fields.next()?.strip_prefix("kind=")?;
+        if !matches!(
+            kind,
+            "certified-instance" | "bounded-enumeration" | "checker" | "numeric-reduction"
+        ) {
+            return None;
+        }
+        let (basis, target) = fields.next()?.strip_prefix("basis=")?.split_once('=')?;
+        let (external, target) = match basis {
+            "consumer" if declaration_gid(target) => (None, target),
+            "refutes" | "terminal" => match target.split_once(':')? {
+                ("gid", gid) if declaration_gid(gid) => (None, gid),
+                ("atom", id)
+                    if id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) =>
+                {
+                    (Some("atom"), id)
+                }
+                ("task", task)
+                    if task.len() == 8
+                        && task.starts_with("D5-T")
+                        && task[4..].bytes().all(|c| c.is_ascii_digit()) =>
+                {
+                    (Some("task"), task)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let mut result = Utility {
+            kind,
+            basis,
+            target,
+            external,
+            ..Utility::default()
+        };
+        let mut order = ["instance", "premises", "result", "claim"].into_iter();
+        for field in fields {
+            let (key, value) = field.split_once('=')?;
+            order.find(|name| *name == key)?;
+            match key {
+                "premises" => {
+                    for item in value.split(',') {
+                        if !declaration_gid(item) {
+                            return None;
+                        }
+                        result.premises.push(item);
+                    }
+                }
+                "instance" if declaration_gid(value) => result.instance = Some(value),
+                "result" if declaration_gid(value) => result.result = Some(value),
+                "claim" if declaration_gid(value) => result.claim = Some(value),
+                _ => return None,
+            }
+        }
+        Some(result)
+    }
+
+    fn utility_and_body(source: &str) -> Option<(&str, &str)> {
+        let lines: Vec<_> = source.split('\n').take(7).map(str::to_owned).collect();
+        header(&lines)?;
+        let rest = source.splitn(6, '\n').nth(5)?;
+        let (line, digest) = rest.split_once('\n')?;
+        let utility = line.strip_prefix("   utility: ")?;
+        // The original grammar greedily consumes the last closer on its digest
+        // line and at most one newline. Body comparison is byte exact.
+        let end = digest.split('\n').next()?.rfind(" -/")? + 3;
+        let body = &digest[end..];
+        Some((utility, body.strip_prefix('\n').unwrap_or(body)))
+    }
+
+    fn resolve<'a>(module: &'a Module, selector: &str) -> Option<&'a Declaration> {
+        let mut matches = module
+            .declarations
+            .iter()
+            .filter(|item| item.included && item.name.rsplit('.').next() == Some(selector));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    fn standard(item: &Declaration) -> bool {
+        item.axioms
+            .iter()
+            .all(|a| matches!(a.as_str(), "propext" | "Classical.choice" | "Quot.sound"))
+    }
+
+    pub fn validate(path: &str, source: &str, inputs: &Inputs) -> Result<(), Error> {
+        if inputs.frozen {
+            if inputs.current.is_some()
+                || inputs.report.is_some()
+                || !inputs.tasks.is_empty()
+                || inputs.previous.is_some()
+            {
+                return Err(Error::Invalid(format!(
+                    "inconsistent protected inputs: {path}"
+                )));
+            }
+            return Ok(());
+        }
+        if inputs.current.as_deref() != Some(source) {
+            return Err(Error::Invalid(format!(
+                "inconsistent utility source: {path}"
+            )));
+        }
+        classify(path, source, inputs)
+    }
+
+    fn classify(path: &str, source: &str, inputs: &Inputs) -> Result<(), Error> {
+        let failure = |code: &str, detail: &str| {
+            let separator = if detail.is_empty() { "" } else { " " };
+            Error::Rejected(format!(
+                "DEPOSIT_HEADER_UTILITY_{code} module={path}{separator}{detail}"
+            ))
+        };
+        let (text, body) = utility_and_body(source)
+            .filter(|(text, _)| *text != "EDIT-ME")
+            .ok_or_else(|| failure("MISSING", ""))?;
+        let u = parse(text).ok_or_else(|| failure("SYNTAX", ""))?;
+        let report = inputs
+            .report
+            .as_ref()
+            .ok_or_else(|| failure("INPUT_UNKNOWN", "reason=current-lean-report-load-failed"))?;
+        let modules: HashMap<_, _> = report.iter().map(|row| (row.path.as_str(), row)).collect();
+        if modules.len() != report.len() {
+            return Err(Error::Invalid(format!(
+                "duplicate utility report modules: {path}"
+            )));
+        }
+        let current = modules
+            .get(path)
+            .filter(|m| !m.error)
+            .ok_or_else(|| failure("INPUT_UNKNOWN", "reason=current-lean-report-missing"))?;
+        let refutes = u.basis == "refutes";
+        if super::ordinary_banned(u.ordinary(), refutes) {
+            return Err(failure(
+                "ORDINARY_INSTANCE_BANNED",
+                "reason=ordinary-positive-instances-require-refutation",
+            ));
+        }
+        if !refutes {
+            match u.kind {
+                "checker" if u.instance.is_none() => return Err(failure("INSTANCE_MISSING", "")),
+                "numeric-reduction" if u.premises.is_empty() => {
+                    return Err(failure("PREMISES_MISSING", ""))
+                }
+                "numeric-reduction" if u.basis != "consumer" => {
+                    return Err(failure(
+                        "SYNTAX",
+                        "reason=numeric-reduction-requires-consumer-or-refutes",
+                    ))
+                }
+                _ => {}
+            }
+        }
+        let mut declarations = HashMap::new();
+        for gid in u.references() {
+            let (module, selector) = gid.rsplit_once('.').expect("parsed declaration GID");
+            let file = format!("{module}.lean");
+            let row = modules
+                .get(file.as_str())
+                .filter(|m| !m.error)
+                .ok_or_else(|| {
+                    failure(
+                        "INPUT_UNKNOWN",
+                        &format!("target_module={file} reason=current-lean-report-missing"),
+                    )
+                })?;
+            let declaration = resolve(row, selector)
+                .ok_or_else(|| failure("TARGET_DANGLING", &format!("target={gid}")))?;
+            declarations.insert(gid, declaration);
+        }
+        if u.external == Some("atom") {
+            return Err(failure(
+                "TARGET_DANGLING",
+                &format!(
+                    "target=atom:{} reason=use-a-local-task-or-declaration",
+                    u.target
+                ),
+            ));
+        }
+        if u.external == Some("task") {
+            let mut owners = HashMap::new();
+            for item in &inputs.tasks {
+                if owners
+                    .insert(&item.code, &item.path)
+                    .is_some_and(|old| old != &item.path)
+                {
+                    return Err(failure("INPUT_UNKNOWN", "reason=ambiguous-task-owner"));
+                }
+            }
+            if !owners.keys().any(|key| key.as_str() == u.target) {
+                return Err(failure(
+                    "TARGET_DANGLING",
+                    &format!("target=task:{}", u.target),
+                ));
+            }
+        }
+        if refutes {
+            let (Some(claim), Some(result)) = (u.claim, u.result) else {
+                return Err(failure(
+                    "REFUTATION_INVALID",
+                    "reason=claim-and-result-required",
+                ));
+            };
+            if !super::valid_pair(
+                claim != result,
+                result.rsplit_once('.').map(|(p, _)| p) == path.strip_suffix(".lean"),
+                u.external.is_some() || u.target == claim,
+            ) {
+                return Err(failure(
+                    "REFUTATION_INVALID",
+                    "reason=claim-result-target-mismatch",
+                ));
+            }
+            let theorem = declarations[result];
+            let definition = declarations[claim];
+            if theorem.kind != "theorem"
+                || definition.kind != "def"
+                || !standard(theorem)
+                || !standard(definition)
+            {
+                return Err(failure(
+                    "REFUTATION_INVALID",
+                    "reason=invalid-result-or-claim-declaration",
+                ));
+            }
+            let evidence = current.refutation.as_ref().ok_or_else(|| {
+                failure(
+                    "REFUTATION_EVIDENCE_MISSING",
+                    "reason=current-typed-refutation-evidence-required",
+                )
+            })?;
+            if !super::valid_evidence(
+                evidence.claim == claim,
+                evidence.result == result,
+                evidence.closed,
+            ) {
+                return Err(failure(
+                    "REFUTATION_INVALID",
+                    "reason=not-a-closed-proof-of-not-claim",
+                ));
+            }
+        }
+        if let Some((old, old_body)) = inputs.previous.as_deref().and_then(utility_and_body) {
+            if super::downgrade(
+                parse(old).is_some_and(|v| v.ordinary()),
+                u.ordinary(),
+                body == old_body,
+            ) {
+                return Err(failure(
+                    "CLASSIFICATION_DOWNGRADE",
+                    "reason=ordinary-body-unchanged",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        const MODULE: &str = "D5/S0/Carrier/Probe.lean";
+        const CLAIM: &str = "D5/S0/Carrier/Probe.claim";
+        const RESULT: &str = "D5/S0/Carrier/Probe.result";
+
+        fn source(utility: &str) -> String {
+            format!("/- GID: D5/S0/Carrier/Probe\n   generality: G\n   mirror-B: B\n   mirror-E: E\n   anchors: []\n   utility: {utility}\n   digest: x -/\nbody\n")
+        }
+
+        fn inputs() -> Inputs {
+            serde_json::from_value(json!({
+                "frozen":false, "previous":null,"tasks":[],
+                "report":[{
+                    "path":MODULE,"error":false,
+                    "declarations":[
+                        {"name":"ns.claim","kind":"def","included":true,"axioms":[]},
+                        {"name":"ns.result","kind":"theorem","included":true,"axioms":["Quot.sound"]}],
+                    "refutation":{"claim":CLAIM,"result":RESULT,"closed":true}
+                }]
+            })).unwrap()
+        }
+
+        fn denied(text: &str, inputs: &Inputs, code: &str, reason: &str) {
+            let err = classify(MODULE, &source(text), inputs).unwrap_err();
+            let expected = format!("DEPOSIT_HEADER_UTILITY_{code} module={MODULE} {reason}");
+            assert_eq!(err, Error::Rejected(expected.trim_end().to_owned()));
+        }
+
+        #[test]
+        fn frozen_skips_report_and_first_freeze_preserves_failure_order() {
+            let mut i = inputs();
+            i.report = None;
+            denied("EDIT-ME", &i, "MISSING", "");
+            denied("", &i, "SYNTAX", "");
+            denied(
+                "none",
+                &i,
+                "INPUT_UNKNOWN",
+                "reason=current-lean-report-load-failed",
+            );
+            i.frozen = true;
+            assert_eq!(validate(MODULE, "no utility", &i), Ok(()));
+            i.previous = Some(String::new());
+            assert!(matches!(
+                validate(MODULE, "no utility", &i),
+                Err(Error::Invalid(_))
+            ));
+            i = inputs();
+            i.report.as_mut().unwrap().clear();
+            denied(
+                "none",
+                &i,
+                "INPUT_UNKNOWN",
+                "reason=current-lean-report-missing",
+            );
+        }
+
+        #[test]
+        fn field_order_target_types_and_ordinary_cases() {
+            let i = inputs();
+            let checker = format!("kind=checker; basis=terminal=gid:{CLAIM}");
+            denied(&checker, &i, "INSTANCE_MISSING", "");
+            let full = format!("{checker}; instance={RESULT}");
+            assert_eq!(classify(MODULE, &source(&full), &i), Ok(()));
+            for malformed in [
+                format!("{full}; instance={RESULT}"),
+                format!("{checker}; result={RESULT}; premises={CLAIM}"),
+                full.replace("; ", ";"),
+                full.replace(CLAIM, "D5/S0/Carrier/Probe"),
+                full.replace(RESULT, "D5/B/S0/Carrier/Probe"),
+                full.replace(CLAIM, "D5/S0/Carrier/Probe._3.xy"),
+            ] {
+                denied(&malformed, &i, "SYNTAX", "");
+            }
+            for kind in ["bounded-enumeration", "certified-instance"] {
+                denied(
+                    &checker.replace("checker", kind),
+                    &i,
+                    "ORDINARY_INSTANCE_BANNED",
+                    "reason=ordinary-positive-instances-require-refutation",
+                );
+            }
+            let numeric = checker.replace("checker", "numeric-reduction");
+            denied(&numeric, &i, "PREMISES_MISSING", "");
+            denied(
+                &format!("{numeric}; premises={CLAIM}"),
+                &i,
+                "SYNTAX",
+                "reason=numeric-reduction-requires-consumer-or-refutes",
+            );
+            let valid = format!(
+                "kind=numeric-reduction; basis=consumer={CLAIM}; premises={RESULT},{CLAIM}"
+            );
+            assert_eq!(classify(MODULE, &source(&valid), &i), Ok(()));
+        }
+
+        #[test]
+        fn ambiguous_references_tasks_and_atom_fail_closed() {
+            let mut i = inputs();
+            let checker = format!("kind=checker; basis=terminal=task:D5-T0032; instance={RESULT}");
+            denied(&checker, &i, "TARGET_DANGLING", "target=task:D5-T0032");
+            i.tasks.push(Task {
+                path: MODULE.into(),
+                code: "D5-T0032".into(),
+            });
+            assert_eq!(classify(MODULE, &source(&checker), &i), Ok(()));
+            i.tasks.push(Task {
+                path: "D5/S0/Carrier/Other.lean".into(),
+                code: "D5-T0032".into(),
+            });
+            denied(&checker, &i, "INPUT_UNKNOWN", "reason=ambiguous-task-owner");
+            let atom = "a".repeat(64);
+            denied(
+                &checker.replace("task:D5-T0032", &format!("atom:{atom}")),
+                &i,
+                "TARGET_DANGLING",
+                &format!("target=atom:{atom} reason=use-a-local-task-or-declaration"),
+            );
+            denied(
+                &checker.replace(RESULT, "D5/S0/Carrier/Other.result"),
+                &i,
+                "INPUT_UNKNOWN",
+                "target_module=D5/S0/Carrier/Other.lean reason=current-lean-report-missing",
+            );
+            i.report.as_mut().unwrap()[0]
+                .declarations
+                .push(Declaration {
+                    name: "duplicate.result".into(),
+                    kind: "def".into(),
+                    included: true,
+                    axioms: vec![],
+                });
+            denied(&checker, &i, "TARGET_DANGLING", &format!("target={RESULT}"));
+        }
+
+        #[test]
+        fn closed_refutation_requires_exact_pair_and_standard_axioms() {
+            let mut i = inputs();
+            let start = format!("kind=certified-instance; basis=refutes=gid:{CLAIM}");
+            denied(
+                &start,
+                &i,
+                "REFUTATION_INVALID",
+                "reason=claim-and-result-required",
+            );
+            let text = format!("{start}; result={RESULT}; claim={CLAIM}");
+            assert_eq!(classify(MODULE, &source(&text), &i), Ok(()));
+            denied(
+                &text.replace(RESULT, CLAIM),
+                &i,
+                "REFUTATION_INVALID",
+                "reason=claim-result-target-mismatch",
+            );
+            i.report.as_mut().unwrap()[0]
+                .refutation
+                .as_mut()
+                .unwrap()
+                .closed = false;
+            denied(
+                &text,
+                &i,
+                "REFUTATION_INVALID",
+                "reason=not-a-closed-proof-of-not-claim",
+            );
+            i.report.as_mut().unwrap()[0].refutation = None;
+            denied(
+                &text,
+                &i,
+                "REFUTATION_EVIDENCE_MISSING",
+                "reason=current-typed-refutation-evidence-required",
+            );
+            i.report.as_mut().unwrap()[0].declarations[0]
+                .axioms
+                .push("sorryAx".into());
+            denied(
+                &text,
+                &i,
+                "REFUTATION_INVALID",
+                "reason=invalid-result-or-claim-declaration",
+            );
+        }
+
+        #[test]
+        fn downgrade_uses_byte_exact_body_after_last_header_closer() {
+            let mut i = inputs();
+            let previous = source(&format!(
+                "kind=bounded-enumeration; basis=terminal=gid:{CLAIM}"
+            ));
+            i.previous = Some(previous.replace("x -/", "x -/ more -/"));
+            denied(
+                "none",
+                &i,
+                "CLASSIFICATION_DOWNGRADE",
+                "reason=ordinary-body-unchanged",
+            );
+            i.previous = Some(previous.replace("body\n", "body \n"));
+            assert_eq!(classify(MODULE, &source("none"), &i), Ok(()));
+            i.previous = Some(previous.replace("   digest:", "   broken:"));
+            assert_eq!(classify(MODULE, &source("none"), &i), Ok(()));
+        }
+    }
+}

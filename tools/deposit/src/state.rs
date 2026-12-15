@@ -19,6 +19,13 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
 pub use reader::{apply_add, apply_repin, membership};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (mathlib_only || !previously_measured || measured)
+))]
+pub fn measurement_retained(mathlib_only: bool, previously_measured: bool, measured: bool) -> bool {
+    mathlib_only || !previously_measured || measured
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (selected && registered && canonical && matches_previous)
 ))]
 pub fn repin_allowed(
@@ -230,10 +237,8 @@ mod reader {
         }
     }
 
-    fn valid(bytes: &[u8]) -> bool {
-        let Ok(record) = serde_json::from_slice::<Record>(bytes) else {
-            return false;
-        };
+    fn decode(bytes: &[u8]) -> Option<Record> {
+        let record = serde_json::from_slice::<Record>(bytes).ok()?;
         if !address(&record.statement_id)
             || !record.declarations.iter().all(Declaration::valid)
             || !record.declarations.windows(2).all(|pair| {
@@ -245,20 +250,21 @@ mod reader {
                     .is_lt()
             })
         {
-            return false;
+            return None;
         }
         let mut encoded = Vec::new();
-        if record
+        record
             .serialize(&mut serde_json::Serializer::with_formatter(
                 &mut encoded,
                 GoldenJson,
             ))
-            .is_err()
-        {
-            return false;
-        }
+            .ok()?;
         encoded.push(b'\n');
-        encoded == bytes
+        (encoded == bytes).then_some(record)
+    }
+
+    fn valid(bytes: &[u8]) -> bool {
+        decode(bytes).is_some()
     }
 
     fn relative_path(module: &str) -> io::Result<String> {
@@ -299,8 +305,37 @@ mod reader {
     #[serde(deny_unknown_fields)]
     struct Plan {
         module: String,
+        #[serde(default)]
+        mathlib_only: bool,
         previous: Option<String>,
         candidate: String,
+    }
+
+    fn check_measurements(
+        module: &str,
+        mathlib_only: bool,
+        old: &Record,
+        new: &Record,
+    ) -> io::Result<()> {
+        let measured: std::collections::BTreeSet<_> = old
+            .declarations
+            .iter()
+            .filter(|d| d.strict_omega.is_some())
+            .map(|d| (&d.declaration_name_key, &d.kind))
+            .collect();
+        for declaration in &new.declarations {
+            let identity = (&declaration.declaration_name_key, &declaration.kind);
+            if !super::measurement_retained(
+                mathlib_only,
+                measured.contains(&identity),
+                declaration.strict_omega.is_some(),
+            ) {
+                return Err(io::Error::other(format!(
+                    "selector {module} update would discard strict_omega measurement"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn ensure_directory(path: &Path) -> io::Result<()> {
@@ -352,9 +387,12 @@ mod reader {
         let relative = relative_path(module)?;
         let candidate = plan.candidate.as_bytes();
         let previous = plan.previous.as_deref().map(str::as_bytes);
-        let authenticated = module == plan.module && valid(candidate) && previous.is_none_or(valid);
         let _lock = write_guard(root)?;
         let current = read(root, module)?;
+        let old = previous.and_then(decode);
+        let new = decode(candidate);
+        let authenticated =
+            module == plan.module && new.is_some() && (previous.is_none() || old.is_some());
         let action = write_action(
             authenticated,
             current.as_deref() == previous,
@@ -368,7 +406,10 @@ mod reader {
                 )))
             }
             Action::Unchanged => return Ok(action),
-            Action::Add | Action::Update => {}
+            Action::Add => {}
+            Action::Update => {
+                check_measurements(module, plan.mathlib_only, &old.unwrap(), &new.unwrap())?
+            }
         }
         let mut directory = root.to_path_buf();
         for part in Path::new(&relative).parent().unwrap().components() {
@@ -400,10 +441,12 @@ mod reader {
             let current = read(root, module)?;
             let previous = plan.previous.as_deref().map(str::as_bytes);
             let candidate = plan.candidate.as_bytes();
+            let old = previous.and_then(decode);
+            let new = decode(candidate);
             if !super::repin_allowed(
                 module == plan.module,
                 current.is_some(),
-                previous.is_some_and(valid) && valid(candidate),
+                old.is_some() && new.is_some(),
                 current.as_deref() == previous,
             ) {
                 return Err(io::Error::other(format!(
@@ -419,6 +462,7 @@ mod reader {
             }
             let prior = previous.unwrap();
             if prior != candidate {
+                check_measurements(module, plan.mathlib_only, &old.unwrap(), &new.unwrap())?;
                 let dir = path.parent().unwrap();
                 writes.push((stage(dir, candidate)?, stage(dir, prior)?, path));
             }
@@ -619,10 +663,85 @@ mod reader {
             assert!(!valid(record("").replace("[]", "null").as_bytes()));
         }
 
+        fn measured_declaration() -> String {
+            r#"{"declaration_name_key":"ns(n0,1:A)","kind":"def","libraries":[],"axioms":[],"strict_omega":{"declaration_name_key":"ns(n0,1:A)","kind":"def","statement_type_address":"HASH","official_statement_type_address":"HASH","libraries":[],"axioms":[]}}"#
+            .replace("HASH", &format!("sha256:{}", "a".repeat(64)))
+        }
+
+        const BARE: &str = r#"{"declaration_name_key":"ns(n0,1:A)","kind":"def"}"#;
+
+        #[test]
+        fn add_retains_the_same_name_and_kind_even_for_legacy_plans() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let module = "D5/A.lean";
+            let path = root.join(relative_path(module).unwrap());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let measured = measured_declaration();
+            let previous = record(&measured);
+            let candidate = record(BARE);
+            fs::write(&path, &previous).unwrap();
+            let mut plan =
+                serde_json::json!({"module":module,"previous":previous,"candidate":candidate});
+            let apply = |plan: &serde_json::Value| {
+                apply_add(root, module, &serde_json::to_vec(plan).unwrap())
+            };
+            assert_eq!(
+                apply(&plan).unwrap_err().to_string(),
+                "selector D5/A.lean update would discard strict_omega measurement"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), previous);
+            plan["mathlib_only"] = true.into();
+            assert_eq!(apply(&plan).unwrap(), Action::Update);
+            assert_eq!(fs::read_to_string(&path).unwrap(), candidate);
+            plan["mathlib_only"] = false.into();
+            for declaration in [
+                String::new(),
+                BARE.replace("def", "theorem"),
+                BARE.replace("1:A", "1:B"),
+                measured.replace(&"a".repeat(64), &"b".repeat(64)),
+            ] {
+                fs::write(&path, &previous).unwrap();
+                plan["candidate"] = record(&declaration).into();
+                assert_eq!(apply(&plan).unwrap(), Action::Update);
+            }
+        }
+
+        #[test]
+        fn repin_rejects_measurement_loss_before_committing_any_module() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let modules = ["D5/A.lean", "D5/B.lean"];
+            let previous = record(&measured_declaration());
+            let candidate = record(BARE);
+            let mut plans = Vec::new();
+            for module in modules {
+                let path = root.join(relative_path(module).unwrap());
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, &previous).unwrap();
+                plans.push(serde_json::json!({"module":module,"previous":previous,
+                    "candidate":candidate,"mathlib_only":module == modules[0]}));
+            }
+            let apply = |plans: &[serde_json::Value]| {
+                apply_repin(root, &modules, &serde_json::to_vec(plans).unwrap())
+            };
+            assert_eq!(
+                apply(&plans).unwrap_err().to_string(),
+                "selector D5/B.lean update would discard strict_omega measurement"
+            );
+            for module in modules {
+                assert_eq!(read(root, module).unwrap().unwrap(), previous.as_bytes());
+            }
+            plans[1]["mathlib_only"] = true.into();
+            assert_eq!(apply(&plans).unwrap(), 2);
+            for module in modules {
+                assert_eq!(read(root, module).unwrap().unwrap(), candidate.as_bytes());
+            }
+        }
+
         #[test]
         fn strict_measurement_requires_matching_identity() {
-            let item = r#"{"declaration_name_key":"ns(n0,1:A)","kind":"def","libraries":[],"axioms":[],"strict_omega":{"declaration_name_key":"ns(n0,1:A)","kind":"def","statement_type_address":"HASH","official_statement_type_address":"HASH","libraries":[],"axioms":[]}}"#
-            .replace("HASH", &format!("sha256:{}", "a".repeat(64)));
+            let item = measured_declaration();
             assert!(valid(record(&item).as_bytes()));
             assert!(!valid(record(&item.replacen("1:A", "1:B", 1)).as_bytes()));
             assert!(!valid(

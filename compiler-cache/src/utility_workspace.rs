@@ -10,13 +10,6 @@ fn included(managed: bool, registration: bool, scoped: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (present || (!owned && !reference))
-))]
-fn resolved(present: bool, owned: bool, reference: bool) -> bool {
-    present || (!owned && !reference)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (regular && unmerged == false && duplicate == false)
 ))]
 fn index_entry(regular: bool, unmerged: bool, duplicate: bool) -> bool {
@@ -26,6 +19,7 @@ fn index_entry(regular: bool, unmerged: bool, duplicate: bool) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
+    use crate::lean_imports::{imports, resolved};
     use crate::{
         report_selection::runtime::directory,
         utility_inputs::runtime::{read, references},
@@ -43,7 +37,6 @@ pub mod runtime {
         io::Read,
         process::{Command, ExitCode},
     };
-    use unicode_general_category::{GeneralCategory::*, get_general_category};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Sources = BTreeMap<String, String>;
 
@@ -150,136 +143,6 @@ pub mod runtime {
         Ok(files)
     }
 
-    fn start(c: char) -> bool {
-        c == '_'
-            || matches!(
-                get_general_category(c),
-                UppercaseLetter
-                    | LowercaseLetter
-                    | TitlecaseLetter
-                    | ModifierLetter
-                    | OtherLetter
-                    | LetterNumber
-            )
-    }
-    fn part(c: char) -> bool {
-        start(c)
-            || c == '\''
-            || matches!(
-                get_general_category(c),
-                DecimalNumber | NonspacingMark | SpacingMark | OtherNumber
-            )
-    }
-
-    // Stop after the first non-header command. Later quotations are not imports.
-    fn token<'a>(src: &mut &'a str) -> Result<&'a str> {
-        loop {
-            *src = src.trim_start();
-            if src.starts_with("--") {
-                *src = src.split_once('\n').map_or("", |(_, rest)| rest);
-            } else if let Some(rest) = src.strip_prefix("/-") {
-                let mut depth = 1;
-                *src = rest;
-                while depth != 0 {
-                    if let Some(tail) = src.strip_prefix("/-") {
-                        depth += 1;
-                        *src = tail;
-                    } else if let Some(tail) = src.strip_prefix("-/") {
-                        depth -= 1;
-                        *src = tail;
-                    } else {
-                        *src = src
-                            .get(src.chars().next().ok_or("unterminated comment")?.len_utf8()..)
-                            .unwrap();
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        let input = *src;
-        let Some(first) = input.chars().next() else {
-            return Ok("");
-        };
-        if first == '"' {
-            let mut escaped = false;
-            for (i, c) in input.char_indices().skip(1) {
-                if c == '"' && !escaped {
-                    *src = &input[i + 1..];
-                    return Ok(&input[..i + 1]);
-                }
-                escaped = !escaped && c == '\\';
-            }
-            return Err("unterminated string".into());
-        }
-        if matches!(first, ')' | '}' | ']') {
-            return Err("unbalanced header".into());
-        }
-        if first != '\u{ab}' && !start(first) {
-            *src = &input[first.len_utf8()..];
-        } else {
-            while let Some(c) = src.chars().next() {
-                if c == '\u{ab}' {
-                    *src = src.split_once('\u{bb}').ok_or("unterminated identifier")?.1;
-                } else if part(c) || matches!(c, '.' | '?' | '!') {
-                    *src = &src[c.len_utf8()..];
-                } else {
-                    break;
-                }
-            }
-        }
-        Ok(&input[..input.len() - src.len()])
-    }
-
-    fn unquote(mut s: &str) -> String {
-        let mut result = String::new();
-        while let Some((before, tail)) = s.split_once('\u{ab}') {
-            let Some((segment, after)) = tail.split_once('\u{bb}') else {
-                break;
-            };
-            result.push_str(before);
-            if segment.starts_with(start) && segment.chars().all(part) {
-                result.push_str(segment)
-            } else {
-                result.push('\u{ab}');
-                result.push_str(segment);
-                result.push('\u{bb}');
-            }
-            s = after;
-        }
-        result.push_str(s);
-        result
-    }
-
-    fn imports(mut src: &str) -> Result<BTreeSet<String>> {
-        let mut names = BTreeSet::new();
-        let mut word = token(&mut src)?;
-        for prefix in ["module", "prelude"] {
-            if word == prefix {
-                word = token(&mut src)?
-            }
-        }
-        loop {
-            for modifier in ["public", "meta"] {
-                if word == modifier {
-                    word = token(&mut src)?
-                }
-            }
-            if word != "import" {
-                return Ok(names);
-            }
-            word = token(&mut src)?;
-            if word == "all" {
-                word = token(&mut src)?
-            }
-            if !word.starts_with(start) && !word.starts_with('\u{ab}') {
-                return Err("expected import name".into());
-            }
-            names.insert(unquote(word));
-            word = token(&mut src)?;
-        }
-    }
-
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [] => return read(capture(false)?),
@@ -320,6 +183,8 @@ pub mod runtime {
             let text = &files[path];
             let refs = references(text, roots.contains(name.as_str()));
             for (dep, reference) in imports(text)?
+                .into_iter()
+                .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(|s| (s, false))
                 .chain(refs.into_iter().map(|s| (s, true)))

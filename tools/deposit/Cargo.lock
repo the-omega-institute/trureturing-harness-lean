@@ -288,6 +288,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "rawzip",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

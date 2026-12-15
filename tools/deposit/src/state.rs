@@ -16,11 +16,42 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use reader::membership;
+pub use reader::{apply_add, membership};
+
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
+pub enum Action {
+    Conflict,
+    Unchanged,
+    Add,
+    Update,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {
+    Action::Conflict => !authenticated || !matches_previous,
+    Action::Unchanged => authenticated && matches_previous && exists && identical,
+    Action::Add => authenticated && matches_previous && !exists,
+    Action::Update => authenticated && matches_previous && exists && !identical,
+}))]
+pub fn write_action(
+    authenticated: bool,
+    matches_previous: bool,
+    exists: bool,
+    identical: bool,
+) -> Action {
+    if !authenticated || !matches_previous {
+        Action::Conflict
+    } else if !exists {
+        Action::Add
+    } else if identical {
+        Action::Unchanged
+    } else {
+        Action::Update
+    }
+}
 
 #[cfg(not(verus_keep_ghost))]
 mod reader {
-    use super::{state_membership, Membership};
+    use super::{state_membership, write_action, Action, Membership};
     use serde::{Deserialize, Serialize};
     use std::fs;
     use std::io::{self, Write};
@@ -218,7 +249,7 @@ mod reader {
         encoded == bytes
     }
 
-    fn read(root: &Path, module: &str) -> io::Result<Option<Vec<u8>>> {
+    fn relative_path(module: &str) -> io::Result<String> {
         let Some(stem) = module.strip_suffix(".lean") else {
             return Err(io::Error::other("expected Lean module"));
         };
@@ -228,7 +259,11 @@ mod reader {
         }) {
             return Err(io::Error::other("invalid module path"));
         }
-        let relative = format!("Golden/Frozen/state/{module}.json");
+        Ok(format!("Golden/Frozen/state/{module}.json"))
+    }
+
+    fn read(root: &Path, module: &str) -> io::Result<Option<Vec<u8>>> {
+        let relative = relative_path(module)?;
         let mut path = root.to_path_buf();
         for part in Path::new(&relative).components() {
             path.push(part);
@@ -246,6 +281,86 @@ mod reader {
             }
         }
         fs::read(path).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Plan {
+        module: String,
+        previous: Option<String>,
+        candidate: String,
+    }
+
+    fn ensure_directory(path: &Path) -> io::Result<()> {
+        match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(path)?.is_dir() =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn apply_add(root: &Path, module: &str, payload: &[u8]) -> io::Result<Action> {
+        use std::os::unix::fs::PermissionsExt;
+        let plan: Plan = serde_json::from_slice(payload)?;
+        let relative = relative_path(module)?;
+        let candidate = plan.candidate.as_bytes();
+        let previous = plan.previous.as_deref().map(str::as_bytes);
+        let authenticated = module == plan.module && valid(candidate) && previous.is_none_or(valid);
+        let lake = root.join(".lake");
+        ensure_directory(&lake)?;
+        let guard = lake.join("frozen-state-write.lock");
+        match fs::symlink_metadata(&guard) {
+            Ok(info) if !info.is_file() => {
+                return Err(io::Error::other("invalid frozen state lock"))
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(guard)?;
+        lock.try_lock().map_err(io::Error::other)?;
+        let current = read(root, module)?;
+        let action = write_action(
+            authenticated,
+            current.as_deref() == previous,
+            current.is_some(),
+            previous == Some(candidate),
+        );
+        match action {
+            Action::Conflict => {
+                return Err(io::Error::other(format!(
+                    "invalid or stale frozen state for {module}"
+                )))
+            }
+            Action::Unchanged => return Ok(action),
+            Action::Add | Action::Update => {}
+        }
+        let mut directory = root.to_path_buf();
+        for part in Path::new(&relative).parent().unwrap().components() {
+            directory.push(part);
+            ensure_directory(&directory)?;
+        }
+        let mut temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(directory)?;
+        temp.write_all(candidate)?;
+        temp.as_file().sync_all()?;
+        let destination = root.join(relative);
+        if matches!(action, Action::Add) {
+            temp.persist_noclobber(destination)?;
+        } else {
+            temp.persist(destination)?;
+        }
+        Ok(action)
     }
 
     pub fn membership(root: &Path, module: &str) -> Membership {
@@ -272,6 +387,62 @@ mod reader {
                 "{{\"statement_id\":\"sha256:{}\",\"declarations\":[{declarations}]}}\n",
                 "a".repeat(64)
             )
+        }
+
+        #[test]
+        fn apply_add_checks_snapshot_and_keeps_unchanged_records() {
+            use std::os::unix::fs::MetadataExt;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let module = "D5/A.lean";
+            let path = root.join(relative_path(module).unwrap());
+            let first = record("");
+            let second = first.replace(&"a".repeat(64), &"b".repeat(64));
+            let plan = |old: Option<&str>, new: &str| {
+                serde_json::to_vec(
+                    &serde_json::json!({"module":module,"previous":old,"candidate":new}),
+                )
+                .unwrap()
+            };
+            let apply = |old: Option<&str>, new: &str| apply_add(root, module, &plan(old, new));
+            assert!(apply(None, "{}").is_err());
+            assert!(apply_add(root, "D5/B.lean", &plan(None, &first)).is_err());
+            assert!(!path.exists());
+            assert_eq!(apply(None, &first).unwrap(), Action::Add);
+            assert_eq!(fs::read_to_string(&path).unwrap(), first);
+            let inode = fs::metadata(&path).unwrap().ino();
+            assert!(apply(None, &second).is_err());
+            assert_eq!(apply(Some(&first), &first).unwrap(), Action::Unchanged);
+            assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+            let lock = fs::File::open(root.join(".lake/frozen-state-write.lock")).unwrap();
+            lock.try_lock().unwrap();
+            assert!(apply(Some(&first), &second).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), first);
+            drop(lock);
+            assert_eq!(apply(Some(&first), &second).unwrap(), Action::Update);
+            assert!(apply(Some(&first), &first).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), second);
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn prepared_state_never_writes_through_a_link() {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let module = "D5/A.lean";
+            let plan = serde_json::to_vec(
+                &serde_json::json!({"module":module,"previous":null,"candidate":record("")}),
+            )
+            .unwrap();
+            let lake = dir.path().join(".lake");
+            fs::create_dir(&lake).unwrap();
+            let guard = lake.join("frozen-state-write.lock");
+            std::os::unix::fs::symlink(outside.path().join("missing"), &guard).unwrap();
+            assert!(apply_add(dir.path(), module, &plan).is_err());
+            fs::remove_file(guard).unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("Golden")).unwrap();
+            assert!(apply_add(dir.path(), module, &plan).is_err());
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         }
 
         #[test]

@@ -88,6 +88,34 @@ mod deposit {
         command
     }
 
+    fn apply_add(command: &mut Command, module: &str) -> Result<(), Failure> {
+        use crate::state::Action;
+        let output = command
+            .arg("--prepare-add")
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !output.status.success() {
+            io::stdout().write_all(&output.stdout)?;
+            return Err(Failure(code(output.status)));
+        }
+        let (changed, added, unchanged) =
+            match crate::state::apply_add(Path::new("."), module, &output.stdout) {
+                Ok(Action::Add) => (0, 1, 0),
+                Ok(Action::Update) => (1, 0, 0),
+                Ok(Action::Unchanged) => (0, 0, 1),
+                Ok(Action::Conflict) => unreachable!(),
+                Err(error) => {
+                    println!(
+                    "LEDGER_ALIGN selectors_considered=0 changed=0 added=0 unchanged=0 conflicts=1"
+                );
+                    eprintln!("LEDGER_ALIGN_FAILED {error}");
+                    return Err(Failure(2));
+                }
+            };
+        println!("LEDGER_ALIGN selectors_considered=1 changed={changed} added={added} unchanged={unchanged} conflicts=0");
+        Ok(())
+    }
+
     fn valid_repin(args: &[OsString]) -> bool {
         let (pairs, []) = args.as_chunks::<2>() else {
             return false;
@@ -243,14 +271,21 @@ mod deposit {
                     }
                 }
                 Membership::Absent => {
-                    self.step(
-                        &format!("ledger-align --add {}", self.module),
-                        &mut add_module(
-                            self.managed.as_deref(),
-                            self.module.as_ref(),
-                            REPORT.as_ref(),
-                        ),
-                    )?;
+                    let mut add = add_module(
+                        self.managed.as_deref(),
+                        self.module.as_ref(),
+                        REPORT.as_ref(),
+                    );
+                    let label = format!("ledger-align --add {}", self.module);
+                    if self.managed.is_some() {
+                        eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
+                        apply_add(
+                            add.env("STRATALINT_LEAN_REPORT", &self.report),
+                            &self.module,
+                        )?;
+                    } else {
+                        self.step(&label, &mut add)?;
+                    }
                     if self.frozen()? != Membership::Present {
                         eprintln!(
                             "PLAYBOOK_INVALID ledger align did not freeze target module: {}",
@@ -269,7 +304,11 @@ mod deposit {
         if let [verb, ledger_args @ ..] = args.as_slice() {
             if verb == "ledger-align" {
                 let managed = env::current_exe()?.with_file_name("managed");
-                return check(&mut research_align(&managed, ledger_args)?);
+                let mut child = research_align(&managed, ledger_args)?;
+                if ledger_args[0] == "--add" {
+                    return apply_add(&mut child, ledger_args[1].to_str().ok_or(Failure(2))?);
+                }
+                return check(&mut child);
             }
         }
         let (required, args) = match args.as_slice() {

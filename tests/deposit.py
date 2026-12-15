@@ -76,8 +76,10 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
     Path("frozen").touch()
     if args[:1] != ["run"] and "--add" in args:
         state = Path("Golden/Frozen/state") / (args[args.index("--add")+1] + ".json")
-        state.parent.mkdir(parents=True, exist_ok=True)
-        state.write_text('{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n')
+        assert "--prepare-add" in args
+        print(json.dumps({"module": args[args.index("--add")+1],
+                          "previous": state.read_text() if state.exists() else None,
+                          "candidate": '{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n'}))
 """)
             shim.chmod(0o755)
         self.program = PROGRAM
@@ -194,8 +196,9 @@ class DepositCommand(DepositFixture):
         self.assertEqual(state.read_bytes(), b'{}\n')
         state.unlink()
         self.env["DROP_WRITE"] = "1"
-        message, _ = self.run_deposit(status=1, packaged=True)
-        self.assertIn("did not freeze target module", message)
+        message, _ = self.run_deposit(status=2, packaged=True)
+        self.assertIn("LEDGER_ALIGN_FAILED", message)
+        self.assertFalse(state.exists())
         (managed / "StrataLint.dll").unlink()
         for missing in ("assembly", "directory"):
             if missing == "directory":
@@ -269,8 +272,10 @@ class ResearchLedgerCommand(DepositFixture):
         self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
         args = ["ledger-align", "--add", MODULE + ".lean", "--candidate-lean-report", "scoped report.json"]
         _, calls = self.run_command(*args)
-        expected = [["ledger-align", [self.env["EXPECTED_LEDGER"], *args], None]]
+        expected = [["ledger-align", [self.env["EXPECTED_LEDGER"], *args, "--prepare-add"], None]]
         self.assertEqual(calls, expected)
+        state = self.root / "Golden/Frozen/state" / (MODULE + ".lean.json")
+        self.assertEqual(state.read_bytes(), ('{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n').encode())
         self.env["FAIL_STEP"] = "ledger-align"
         self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "selected.dll")
         self.assertEqual(self.run_command(*args, status=17)[1], expected)

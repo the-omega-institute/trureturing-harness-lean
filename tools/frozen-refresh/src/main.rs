@@ -164,19 +164,30 @@ mod refresh {
                     .ok_or_else(|| io::Error::other("missing output directory"))?,
             )?;
         let measured = directory.path().join("response.json");
-        let lake = env::var_os("LAKE_BIN")
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "lake".into());
-        let status = Command::new("bash")
-            .args(["tools/scripts/worktree/lean-cache-run.sh", "--prebuilt"])
-            .arg(lake)
-            .args([
-                "-d",
-                "tools/lean-inspector-reg",
-                "script",
-                "run",
-                "leanInspector/frozenDependencies",
-            ])
+        let root = env::current_dir()?;
+        let profile = root.join("Meta/frozen-membership");
+        let pin = Command::new("mise")
+            .args(["--quiet", "config", "get", "--file"])
+            .arg(profile.join("mise.toml"))
+            .arg(r#"tools."http:trureturing-compiled-judge-runtime".version"#)
+            .output()?;
+        let version = std::str::from_utf8(&pin.stdout)
+            .map_err(io::Error::other)?
+            .trim();
+        if !pin.status.success() || version.is_empty() {
+            return Err(io::Error::other(
+                "missing frozen measurement reader version",
+            ));
+        }
+        let status = Command::new("mise")
+            .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+            .arg("-C")
+            .arg(profile)
+            .arg("exec")
+            .arg(format!("http:trureturing-compiled-judge-runtime@{version}"))
+            .args(["--", "trureturing-compiled-judge-runtime", "--host-root"])
+            .arg(root)
+            .arg("read-frozen-dependencies")
             .arg(request)
             .arg(&measured)
             .status()?;

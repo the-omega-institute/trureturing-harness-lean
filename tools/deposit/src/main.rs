@@ -98,6 +98,7 @@ mod deposit {
     ) -> Result<(), Failure> {
         use crate::state::Action;
         let output = command
+            .env("TRURETURING_DEPOSIT_MEASUREMENTS", env::current_exe()?)
             .arg(if add.is_some() {
                 "--prepare-add"
             } else {
@@ -342,6 +343,14 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if let [verb, directory] = args.as_slice() {
+            if verb == "check-measurements" {
+                return crate::state::check_batch(Path::new(directory)).map_err(|reason| {
+                    eprintln!("LEDGER_MEASUREMENT_INVALID {reason}");
+                    Failure(2)
+                });
+            }
+        }
         if matches!(args.as_slice(), [verb] if verb == "first-freeze-utility") {
             return crate::utility::first_freeze().map_err(|reason| {
                 eprintln!("FIRST_FREEZE_UTILITY_INVALID {reason}");

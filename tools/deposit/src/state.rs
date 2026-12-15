@@ -16,7 +16,22 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use reader::{apply_add, apply_repin, membership};
+pub use reader::{apply_add, apply_repin, check_batch, membership};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (if derived {
+        eligible && included && !strict
+    } else {
+        strict == (eligible && included)
+    })
+))]
+pub fn eligible_measurement(eligible: bool, included: bool, derived: bool, strict: bool) -> bool {
+    if derived {
+        eligible && included && !strict
+    } else {
+        strict == (eligible && included)
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (mathlib_only || !previously_measured || measured)
@@ -70,7 +85,9 @@ pub fn write_action(
 
 #[cfg(not(verus_keep_ghost))]
 mod reader {
+    mod measurement;
     use super::{state_membership, write_action, Action, Membership};
+    pub use measurement::check_batch;
     use serde::{Deserialize, Serialize};
     use std::fs;
     use std::io::{self, Write};

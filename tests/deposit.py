@@ -20,6 +20,31 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_selected_truth_precedence_and_statement_projection(self):
+        declaration = dict(name_key="z", kind="theorem", statement_id="sha256:" + "a" * 64,
+                           include_in_statement=True, axioms=["Classical.choice", "propext"])
+        excluded = dict(declaration, name_key="x", include_in_statement=False)
+        entries = [declaration, excluded, dict(declaration, name_key="a")]
+        row = dict(path="D5/A.lean", source="-- TASK D1-T0000_", declarations=entries)
+        cases = [row, dict(row, source="-- TASK D1-T0000"),
+                 dict(row, path="D5/X_Frontier/A.lean"),
+                 dict(row, path="D5/X_Assumptions/A.lean"),
+                 dict(row, declarations=[dict(excluded, kind="axiom")]),
+                 dict(row, declarations=[dict(excluded, axioms=["other"])]),
+                 dict(row, path="D5/X_Assumptions/B.lean", declarations=[dict(excluded, axioms=["sorryAx"])])]
+        data = "".join(json.dumps(item) + "\n" for item in cases)
+        result = subprocess.run([PROGRAM, "project-frozen"], input=data, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertEqual([r["state"] for r in rows], ["Closed", "Open", "Open", "Tail", "Tail", "Tail", "Open"])
+        self.assertEqual([e["declaration_name_key"] for e in rows[0]["declarations"]], ["a", "z"])
+        module = dict(module_path=row["path"], schema="module-statement-v1",
+                      declarations=[dict(kind="theorem", name_key=key, statement_id=declaration["statement_id"])
+                                    for key in ["a", "z"]])
+        canonical = json.dumps(module, sort_keys=True).encode() + b"\n"
+        self.assertEqual(rows[0]["statement_id"], "sha256:" + hashlib.sha256(
+            b"trureturing:statement:v1\0" + canonical).hexdigest())
+
     def test_closure_validates_all_scoped_rows_before_acknowledging(self):
         digest = "sha256:" + "a" * 64
         decl = dict(name="x", name_key="n0", kind="theorem", type_sha256=digest,

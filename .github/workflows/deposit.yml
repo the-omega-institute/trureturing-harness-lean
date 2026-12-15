@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: cc0a26667d8c883e6a5cb711539acbe83b802b73
+          ref: cbc471ea0d4b57f1a455cbd2ddc65bddf38fb8cb
           path: pinned-tools-source
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: 44c8dfcbd56879c4ec02ad3ffa4d6b2646ae3f8d
+          ref: 0f5928780d489176b9211cf080c182dc63ae66d6
           path: repin-tools-source
           persist-credentials: false
       - name: Build and exercise the binary

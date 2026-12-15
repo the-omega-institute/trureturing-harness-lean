@@ -27,6 +27,8 @@ fn classify(address: bool, declaration: bool) -> Verdict {
 
 #[cfg(not(verus_keep_ghost))]
 pub use stream::check;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use stream::{append, digest};
 
 #[cfg(not(verus_keep_ghost))]
 mod stream {
@@ -49,7 +51,7 @@ mod stream {
 
     // Match StructuredCanonicalWriter's relaxed UTF-8 JSON, including
     // uppercase UTF-16 escapes for supplementary and blocked scalars.
-    fn append(hash: &mut Sha256, text: &str) {
+    pub(crate) fn append(hash: &mut Sha256, text: &str) {
         let mut start = 0;
         for (i, c) in text.char_indices() {
             let escaped = match c {
@@ -90,7 +92,7 @@ mod stream {
         hash.update(&text.as_bytes()[start..]);
     }
 
-    fn digest(hash: Sha256) -> String {
+    pub(crate) fn digest(hash: Sha256) -> String {
         format!("sha256:{:x}", hash.finalize())
     }
 

@@ -16,8 +16,15 @@ pub fn eligible_measurement(eligible: bool, included: bool, derived: bool, stric
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (1 <= modules && modules <= 16 && unique)
+))]
+fn valid_request(modules: usize, unique: bool) -> bool {
+    (modules > 0 && modules <= 16) && unique
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::check_batch;
+pub use runtime::{check_batch, measure};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -25,7 +32,9 @@ mod runtime {
     use serde::{Deserialize, Deserializer, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    use std::io::{Read, Write};
     use std::path::Path;
+    use std::process::{Command, Stdio};
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -213,6 +222,53 @@ mod runtime {
             ));
         }
         Ok(output)
+    }
+
+    pub fn measure(
+        input: impl Read,
+        output: impl Write,
+        tool: &Path,
+        pinned: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reports: Vec<Report> = serde_json::from_reader(input)?;
+        let modules: Vec<_> = reports.iter().map(|r| r.module.as_str()).collect();
+        let unique = modules.iter().collect::<BTreeSet<_>>().len() == modules.len();
+        if !super::valid_request(modules.len(), unique) {
+            return Err("expected 1 to 16 distinct measurement modules".into());
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("frozen-dependencies-")
+            .tempdir()?;
+        let request = temp.path().join("request.json");
+        let response = temp.path().join("response.json");
+        fs::write(&request, serde_json::to_vec(&modules)?)?;
+        let mut command = if pinned {
+            let mut child = Command::new(tool);
+            child.arg("measure-dependencies");
+            child
+        } else {
+            let mut child = Command::new("/bin/bash");
+            child.arg(tool.join("tools/scripts/agent/frozen-dependencies.sh"));
+            child
+        };
+        // The caller bounds the entire process tree. Keep stdout for checked rows only.
+        let status = command
+            .arg(request)
+            .arg(&response)
+            .stdin(Stdio::null())
+            .stdout(std::io::stderr())
+            .status()?;
+        if !status.success() {
+            return Err(format!(
+                "compiled declaration measurement exited {}",
+                status.code().unwrap_or(-1)
+            )
+            .into());
+        }
+        let responses = serde_json::from_slice(&fs::read(response)?)?;
+        let checked = batch(reports, responses)?;
+        serde_json::to_writer(output, &checked)?;
+        Ok(())
     }
 
     pub fn check_batch(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {

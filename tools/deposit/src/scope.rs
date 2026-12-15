@@ -16,6 +16,20 @@ fn source(report: bool, dependency: bool) -> bool {
     report || dependency
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (optional || matched)
+))]
+fn registered(optional: bool, matched: bool) -> bool {
+    optional || matched
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (lean && !unavailable)
+))]
+fn readable(lean: bool, unavailable: bool) -> bool {
+    lean && !unavailable
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::select;
 
@@ -23,6 +37,7 @@ pub use runtime::select;
 mod runtime {
     use super::*;
     use crate::lean_imports::{imports, resolved};
+    use crate::report_glob::matches_glob;
     use crate::utility::scope_references;
     use rustix::fs::{openat, Mode, OFlags};
     use serde::{Deserialize, Serialize};
@@ -35,8 +50,9 @@ mod runtime {
     #[serde(deny_unknown_fields)]
     struct Inventory {
         targets: Vec<String>,
-        paths: Vec<String>,
-        dependencies: BTreeSet<String>,
+        paths: BTreeSet<String>,
+        manifest: Option<String>,
+        unavailable: BTreeSet<String>,
         supplied: BTreeMap<String, String>,
     }
 
@@ -44,7 +60,106 @@ mod runtime {
     struct Scope {
         targets: Vec<String>,
         paths: BTreeSet<String>,
+        dependencies: BTreeSet<String>,
         loaded: BTreeMap<String, String>,
+    }
+
+    // A derived struct also accepts positional arrays. Require JSON objects
+    // and check duplicate keys before projecting the dependency registration.
+    struct Object<'a>(BTreeMap<String, &'a serde_json::value::RawValue>);
+
+    impl<'de> Deserialize<'de> for Object<'de> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Fields;
+            impl<'de> serde::de::Visitor<'de> for Fields {
+                type Value = Object<'de>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut input: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut fields = BTreeMap::new();
+                    while let Some((key, value)) = input.next_entry()? {
+                        if fields.insert(key, value).is_some() {
+                            return Err(serde::de::Error::custom("duplicate field"));
+                        }
+                    }
+                    Ok(Object(fields))
+                }
+            }
+            d.deserialize_map(Fields)
+        }
+    }
+
+    impl<'a> Object<'a> {
+        fn field<T: Deserialize<'a>>(&mut self, name: &str) -> Result<T> {
+            let raw = self
+                .0
+                .remove(name)
+                .ok_or_else(|| format!("missing field {name}"))?;
+            Ok(serde_json::from_str(raw.get())?)
+        }
+
+        fn finish(self) -> Result<()> {
+            if let Some(name) = self.0.keys().next() {
+                return Err(format!("unknown field {name}").into());
+            }
+            Ok(())
+        }
+    }
+
+    fn dependencies(request: &Inventory) -> Result<BTreeSet<String>> {
+        let mut found = BTreeSet::new();
+        let Some(text) = &request.manifest else {
+            return Ok(found);
+        };
+        let manifest: Object = serde_json::from_str(text)?;
+        let Some(raw) = manifest.0.get("dependency_sources") else {
+            return Ok(found);
+        };
+        let mut paths: Object = serde_json::from_str(raw.get())?;
+        let include: Vec<Object> = paths.field("include")?;
+        let exclude: Vec<String> = paths.field("exclude")?;
+        paths.finish()?;
+        for pattern in &exclude {
+            matches_glob(pattern, "")?;
+        }
+        for mut item in include {
+            let pattern: String = item.field("pattern")?;
+            let optional: bool = item.field("optional")?;
+            item.finish()?;
+            matches_glob(&pattern, "")?;
+            let mut matched = false;
+            'paths: for path in &request.paths {
+                if !matches_glob(&pattern, path)? {
+                    continue;
+                }
+                for omitted in &exclude {
+                    if matches_glob(omitted, path)? {
+                        continue 'paths;
+                    }
+                }
+                if !readable(path.ends_with(".lean"), request.unavailable.contains(path)) {
+                    return Err(format!(
+                        "dependency_sources must contain readable Lean source: {path}"
+                    )
+                    .into());
+                }
+                matched = true;
+                found.insert(path.clone());
+            }
+            if !registered(optional, matched) {
+                return Err(format!(
+                    "required dependency_sources registration has no files: {pattern}"
+                )
+                .into());
+            }
+        }
+        Ok(found)
     }
 
     fn report(path: &str) -> bool {
@@ -92,11 +207,13 @@ mod runtime {
     }
 
     fn collect(root: &File, request: Inventory) -> Result<Scope> {
+        let dependencies = dependencies(&request)
+            .map_err(|err| format!("invalid lean-report-inputs.json dependency_sources: {err}"))?;
         let Inventory {
             mut targets,
             paths,
-            dependencies,
             supplied,
+            ..
         } = request;
         targets.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         targets.dedup();
@@ -114,10 +231,9 @@ mod runtime {
             }
             allowed.insert(path.as_str());
         }
-        if dependencies
-            .iter()
-            .chain(supplied.keys())
-            .any(|path| !allowed.contains(path.as_str()))
+        if supplied
+            .keys()
+            .any(|path| !path.ends_with(".lean") || !paths.contains(path))
         {
             return Err("source outside the selected Lean inventory".into());
         }
@@ -172,6 +288,7 @@ mod runtime {
         Ok(Scope {
             targets,
             paths: selected,
+            dependencies,
             loaded,
         })
     }

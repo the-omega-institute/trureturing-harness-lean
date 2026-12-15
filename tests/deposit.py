@@ -29,8 +29,13 @@ class DepositFixture(unittest.TestCase):
         (self.root / a).write_text("module\n/- import D5.Other -/\npublic meta import all Reg.B\nimport Mathlib\n")
         (self.root / b).write_text("import C\n")
         (self.root / extra).write_bytes(b"\xff")
-        inventory = dict(paths=[a, b, extra, interface], targets=[a, a],
-                         dependencies=[interface], supplied={interface: "import D5.A\n"})
+        declaration = dict(include=[dict(pattern="tools/lean-inspector-interface/**/*.lean", optional=False),
+                                    dict(pattern=interface, optional=False),
+                                    dict(pattern="tools/lean-inspector/**/*.lean", optional=True)],
+                           exclude=["**/.lake/**"])
+        inventory = dict(paths=[a, b, extra, interface, "tools/lean-inspector-interface/.lake/Bad.lean"],
+                         targets=[a, a], manifest=json.dumps(dict(dependency_sources=declaration)),
+                         unavailable=[], supplied={interface: "import D5.A\n"})
 
         def select(error=None, **changes):
             result = subprocess.run([PROGRAM, "scope-frozen"], cwd=self.root, input=json.dumps(inventory | changes),
@@ -41,7 +46,8 @@ class DepositFixture(unittest.TestCase):
             self.assertEqual((result.returncode, result.stdout), (2, ""))
             self.assertIn(error, result.stderr)
 
-        expected = dict(paths=[a, b], targets=[a], loaded={p: (self.root / p).read_text() for p in (a, b)})
+        expected = dict(paths=[a, b], targets=[a], dependencies=[interface],
+                        loaded={p: (self.root / p).read_text() for p in (a, b)})
         self.assertEqual(select(), expected)
         select("targets must be nonempty", targets=[])
         select("not a report module", targets=[interface])
@@ -57,6 +63,44 @@ class DepositFixture(unittest.TestCase):
         (self.root / "Reg").symlink_to(self.root / "D5", target_is_directory=True)
         (self.root / "D5/B.lean").write_text("")
         select("source bytes are unavailable")
+
+    def test_frozen_dependencies_are_selected_from_the_entire_snapshot(self):
+        root, source = "D5/A.lean", "Pkg/B.lean"
+        request = dict(paths=[root, source, "Pkg/readme.md"], targets=[root],
+                       unavailable=[], supplied={root: "import Pkg.B\n", source: "import Reg.Missing\n"})
+
+        def select(manifest, error=None, **changes):
+            call = request | changes | dict(manifest=manifest)
+            result = subprocess.run([PROGRAM, "scope-frozen"], cwd=self.root, input=json.dumps(call),
+                                    text=True, capture_output=True)
+            if error:
+                self.assertEqual((result.returncode, result.stdout), (2, ""), result)
+                self.assertIn(error, result.stderr)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["dependencies"], [])
+
+        def register(pattern, exclude=(), optional=False):
+            return json.dumps(dict(dependency_sources=dict(include=[dict(pattern=pattern, optional=optional)],
+                                                            exclude=exclude)))
+
+        select(None)
+        select('{"other": 42}')
+        select(register("pkg/*.lean", optional=True))
+        select(register("Pkg/*.lean"), "missing module Reg.Missing")
+        select(register("Pkg/*", optional=True), "readable Lean source: Pkg/readme.md")
+        select(register(source), "readable Lean source: Pkg/B.lean", unavailable=[source])
+        select(register(source, ["**/B.lean"]), "registration has no files")
+        select(register("Pkg/../*.lean", optional=True), "unsafe")
+        select(register("Missing", ["?"], optional=True), "unsafe")
+        for bad in ('null', '[]', '{"dependency_sources":null}', '{"dependency_sources":[[],[]]}',
+                    '{"dependency_sources":{"include":[["Pkg/*",true]],"exclude":[]}}',
+                    '{"dependency_sources":{"include":[],"exclude":[],"other":true}}',
+                    '{"dependency_sources":{"include":[],"include":[],"exclude":[]}}',
+                    '{"dependency_sources":{"include":[],"exclude":[]},"dependency_sources":{}}',
+                    '{"dependency_sources":{"include":[{"pattern":"Pkg/*"}],"exclude":[]}}'):
+            with self.subTest(bad=bad):
+                select(bad, "invalid lean-report-inputs.json")
 
     def test_interface_inventory_uses_the_invoking_checkout_and_preserves_distinct_local_inputs(self):
         tool = self.root / "issued inventory"

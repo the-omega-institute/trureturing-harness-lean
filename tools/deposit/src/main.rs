@@ -9,6 +9,8 @@ mod interface;
 mod lean_imports;
 mod material;
 mod policy;
+#[path = "../../../compiler-cache/src/report_glob.rs"]
+mod report_glob;
 mod scope;
 mod state;
 mod truth;

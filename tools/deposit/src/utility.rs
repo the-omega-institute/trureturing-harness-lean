@@ -30,7 +30,29 @@ fn valid_evidence(claim: bool, result_gid: bool, closed: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{validate, Inputs};
+pub use runtime::{first_freeze, validate, Inputs};
+
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
+enum Reachability {
+    Reached,
+    Unknown,
+    Unreachable,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {
+    Reachability::Reached => reached,
+    Reachability::Unknown => !reached && missing,
+    Reachability::Unreachable => !reached && !missing,
+}))]
+fn reachability(reached: bool, missing: bool) -> Reachability {
+    if reached {
+        Reachability::Reached
+    } else if missing {
+        Reachability::Unknown
+    } else {
+        Reachability::Unreachable
+    }
+}
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -38,6 +60,123 @@ mod runtime {
     use crate::header::{header, Error};
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Batch {
+        modules: Vec<FirstFreeze>,
+        graph: Vec<Node>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FirstFreeze {
+        target: String,
+        inputs: Inputs,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Node {
+        path: String,
+        module: String,
+        imports: Option<Vec<String>>,
+    }
+
+    fn consumer_path(source: &str, target: &str, graph: &[Node]) -> Result<Option<String>, String> {
+        let by_path: HashMap<_, _> = graph.iter().map(|n| (n.path.as_str(), n)).collect();
+        let names: HashMap<_, _> = graph
+            .iter()
+            .map(|n| (n.module.as_str(), n.path.as_str()))
+            .collect();
+        if graph.len() != by_path.len() || graph.len() != names.len() {
+            return Err("duplicate managed Lean module".into());
+        }
+        let mut pending = vec![source];
+        let mut visited = std::collections::HashSet::new();
+        let mut missing: Option<&str> = None;
+        let mut reached = false;
+        while let Some(path) = pending.pop() {
+            if !visited.insert(path) {
+                continue;
+            }
+            let Some(imports) = by_path.get(path).and_then(|node| node.imports.as_ref()) else {
+                if missing.is_none_or(|prior| path.encode_utf16().cmp(prior.encode_utf16()).is_lt())
+                {
+                    missing = Some(path);
+                }
+                continue;
+            };
+            if path == target {
+                reached = true;
+                break;
+            }
+            pending.extend(
+                imports
+                    .iter()
+                    .filter_map(|name| names.get(name.as_str()).copied()),
+            );
+        }
+        Ok(match super::reachability(reached, missing.is_some()) {
+            super::Reachability::Reached => None,
+            super::Reachability::Unknown => Some(format!(
+                "UTILITY-INPUT-UNKNOWN module={target} reason=consumer-path-input-missing:{}",
+                missing.unwrap()
+            )),
+            super::Reachability::Unreachable => Some(format!(
+                "UTILITY-CONSUMER-UNREACHABLE module={target} consumer_module={source}"
+            )),
+        })
+    }
+
+    impl FirstFreeze {
+        fn check(&self, graph: &[Node]) -> Result<Option<String>, String> {
+            let path = &self.target;
+            // SL-031 emits the protected classification finding separately.
+            if self.inputs.frozen
+                || self.inputs.previous.is_some()
+                || !path.starts_with("D5/")
+                || !path.ends_with(".lean")
+            {
+                return Err("invalid first-freeze scope".into());
+            }
+            let source = self.inputs.current.as_deref().ok_or("missing source")?;
+            match classify(path, source, &self.inputs) {
+                Err(Error::Invalid(reason)) => return Err(reason),
+                Err(Error::Rejected(message)) => {
+                    let (code, details) = message.split_once(' ').ok_or("missing failure code")?;
+                    let code = code
+                        .strip_prefix("DEPOSIT_HEADER_")
+                        .ok_or("unknown failure code")?
+                        .replace('_', "-");
+                    return Ok(Some(format!("{code} {details}")));
+                }
+                Ok(()) => {}
+            }
+            let utility = utility_and_body(source)
+                .and_then(|(text, _)| parse(text))
+                .ok_or("invalid accepted utility")?;
+            if utility.basis != "consumer" {
+                return Ok(None);
+            }
+            let (module, _) = utility
+                .target
+                .rsplit_once('.')
+                .ok_or("missing consumer selector")?;
+            consumer_path(&format!("{module}.lean"), path, graph)
+        }
+    }
+
+    pub fn first_freeze() -> Result<(), String> {
+        let batch: Batch =
+            serde_json::from_reader(std::io::stdin().lock()).map_err(|e| e.to_string())?;
+        let mut replies = Vec::with_capacity(batch.modules.len());
+        for request in batch.modules {
+            let finding = request.check(&batch.graph)?;
+            replies.push(serde_json::json!({"target":request.target,"finding":finding}));
+        }
+        serde_json::to_writer(std::io::stdout().lock(), &replies).map_err(|e| e.to_string())
+    }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -402,6 +541,66 @@ mod runtime {
                     "refutation":{"claim":CLAIM,"result":RESULT,"closed":true}
                 }]
             })).unwrap()
+        }
+
+        #[test]
+        fn first_freeze_reaches_imports_through_cycles_and_reports_missing_in_order() {
+            let node = |name: &str, imports: Option<&[&str]>| Node {
+                path: format!("{name}.lean"),
+                module: name.into(),
+                imports: imports.map(|items| items.iter().map(|s| s.to_string()).collect()),
+            };
+            let mut graph = vec![
+                node(
+                    "Consumer",
+                    Some(&["MissingB", "Cycle", "MissingA", "External", "Cycle"]),
+                ),
+                node("Cycle", Some(&["Consumer", "Target"])),
+                node("Target", Some(&[])),
+                node("MissingB", None),
+                node("MissingA", None),
+            ];
+            let check = |nodes: &[Node]| consumer_path("Consumer.lean", "Target.lean", nodes);
+            assert_eq!(check(&graph), Ok(None));
+            graph[1].imports = Some(vec!["Consumer".into()]);
+            assert_eq!(check(&graph),Ok(Some("UTILITY-INPUT-UNKNOWN module=Target.lean reason=consumer-path-input-missing:MissingA.lean".into())));
+            graph.truncate(3);
+            assert_eq!(
+                check(&graph),
+                Ok(Some(
+                    "UTILITY-CONSUMER-UNREACHABLE module=Target.lean consumer_module=Consumer.lean"
+                        .into()
+                ))
+            );
+            graph.push(node("Cycle", None));
+            assert!(check(&graph).is_err());
+        }
+
+        #[test]
+        fn first_freeze_adds_consumer_path_after_utility_and_keeps_sl031_codes() {
+            let mut request = FirstFreeze {
+                target: MODULE.into(),
+                inputs: inputs(),
+            };
+            request.inputs.current = Some(source("EDIT-ME"));
+            assert_eq!(
+                request.check(&[]),
+                Ok(Some(format!("UTILITY-MISSING module={MODULE}")))
+            );
+            request.inputs.current = Some(source(&format!(
+                "kind=checker; basis=consumer={CLAIM}; instance={RESULT}"
+            )));
+            assert_eq!(request.check(&[]),Ok(Some(format!("UTILITY-INPUT-UNKNOWN module={MODULE} reason=consumer-path-input-missing:{MODULE}"))));
+            assert_eq!(
+                request.check(&[Node {
+                    path: MODULE.into(),
+                    module: "D5.S0.Carrier.Probe".into(),
+                    imports: Some(vec![])
+                }]),
+                Ok(None)
+            );
+            request.inputs.frozen = true;
+            assert!(request.check(&[]).is_err());
         }
 
         fn denied(text: &str, inputs: &Inputs, code: &str, reason: &str) {

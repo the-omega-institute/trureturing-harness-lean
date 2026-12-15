@@ -342,6 +342,12 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if matches!(args.as_slice(), [verb] if verb == "first-freeze-utility") {
+            return crate::utility::first_freeze().map_err(|reason| {
+                eprintln!("FIRST_FREEZE_UTILITY_INVALID {reason}");
+                Failure(2)
+            });
+        }
         if let [verb, ledger_args @ ..] = args.as_slice() {
             if verb == "ledger-align" {
                 let managed = env::current_exe()?.with_file_name("managed");

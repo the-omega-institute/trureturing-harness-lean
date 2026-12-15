@@ -99,10 +99,12 @@ def preparation_targets(scope):
         [selector, '--preparation-targets'], input=json.dumps(scope).encode()))
 
 
-def selected_utilities(scope, utilities):
-    paths = {row['source_path'] for row in scope['modules']}
-    return sorted((entry for entry in utilities if entry['modulePath'] in paths),
-                  key=lambda entry: entry['modulePath'])
+def native_json(*args, payload=None):
+    command = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
+    result = subprocess.run([command, *args], input=payload, capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode('utf-8', errors='replace').strip() or 'scoped input error')
+    return public.read_json(result.stdout)
 
 
 def capture(repository, scope, utilities=()):
@@ -111,14 +113,10 @@ def capture(repository, scope, utilities=()):
     execution = inputs.data.get('report_execution')
     if execution is None:
         raise ValueError('scoped report execution inputs must be registered')
-    paths = sorted({row['source_path'] for row in scope['dependencies']}
-                   | set(inputs.expand('config_inputs')))
-    files = {path: public.digest(inputs.safe_file(path)) for path in paths}
-    return dict(schema=SCHEMA, report_format=public.selection.REPORT_FORMAT,
-        scope=scope, files=files, utilities=selected_utilities(scope, utilities),
-        execution=dict(toolchain=execution['toolchain'], tools=execution['tools'],
-            platform={name: getattr(platform, name)() for name in execution['platform']},
-            environment={name: os.environ.get(name, '') for name in execution['environment']}))
+    request = dict(scope=scope, config_inputs=inputs.expand('config_inputs'),
+                   utilities=list(utilities), execution=execution,
+                   platform={name: getattr(platform, name)() for name in execution['platform']})
+    return native_json('--capture-inputs', '--', inputs.root, payload=transport(request))
 
 
 def transport(value):
@@ -135,21 +133,7 @@ def write_sidecars(report, inputs, origins):
 
 
 def protected_rows():
-    path = os.environ.get('STRATALINT_REPORT_FACT_SELECTION')
-    if not path:
-        return {}
-    selection = public.read_json(Path(path).read_bytes())
-    if not isinstance(selection, dict) or 'schema' not in selection:
-        raise ValueError('invalid protected report selection')
-    if selection['schema'] != FACT_SELECTION:
-        return {}
-    # The restore producer uses keys to select archives. Report readers consume row digests.
-    rows = selection.get('rows', {})
-    if not isinstance(rows, dict) or any(
-            not MODULE.fullmatch(name) or not isinstance(digest, str) or not public.HEX.fullmatch(digest)
-            for name, digest in rows.items()):
-        raise ValueError('invalid protected report selection rows')
-    return rows
+    return native_json('--protected-rows')
 
 
 def checked_scope_rows(report, current, origins, *, protected):

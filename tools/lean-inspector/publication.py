@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import zipfile
 
@@ -48,8 +49,18 @@ KINDS = {'axiom', 'def', 'theorem', 'opaque', 'quotient', 'constructor', 'recurs
 
 def report_rows(report, schema, *, canonical=False):
     """Consume one module at a time; only the current JSON value is buffered."""
-    expected = hashlib.sha256(b'{"modules": [') if canonical else None
-    count = 0
+    if canonical:
+        reader = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
+        with subprocess.Popen([reader, '--read-canonical-report', '--', report, schema],
+                              stdout=subprocess.PIPE) as child:
+            try:
+                for line in child.stdout:
+                    yield read_json(line)
+                if child.wait():
+                    raise ValueError('noncanonical raw report bytes')
+            finally:
+                child.kill()
+        return
     with Path(report).open(encoding='utf-8') as source:
         buffered = ''
         decoder = json.JSONDecoder(object_pairs_hook=unique_object)
@@ -102,11 +113,6 @@ def report_rows(report, schema, *, canonical=False):
                         row = value(c)
                         if not isinstance(row, dict):
                             raise ValueError('invalid report module')
-                        if expected is not None:
-                            if count:
-                                expected.update(b', ')
-                            expected.update(materials.canonical_json(row)[:-1])
-                        count += 1
                         yield row
                         del row
                         c = token()
@@ -122,10 +128,6 @@ def report_rows(report, schema, *, canonical=False):
                 raise ValueError('invalid report field separator')
         if fields != {'modules', 'schema'} or token():
             raise ValueError('invalid raw report schema')
-    if expected is not None:
-        expected.update(b'], "schema": ' + materials.canonical_json(schema)[:-1] + b'}\n')
-        if expected.hexdigest() != digest(report):
-            raise ValueError('noncanonical raw report bytes')
 
 
 def member(report, suffix):

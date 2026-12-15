@@ -10,6 +10,8 @@ import unittest
 
 PROGRAM = Path(sys.argv.pop(1)).resolve()
 MODULE = "D5/S0/Example"
+HEADER = (f"/- GID: {MODULE}\n   generality: G\n   mirror-B: B\n   mirror-E: E\n"
+          "   anchors: []\n   digest: example -/\n")
 GID = MODULE + ".result"
 BASE = "0123456789abcdef0123456789abcdef01234567"
 # Distinguish a ledger miss from launcher and infrastructure errors.
@@ -66,6 +68,13 @@ with open("calls.jsonl", "a") as file:
     file.write(json.dumps(entry) + "\n")
 if os.environ.get("FAIL_STEP") == step:
     sys.exit(17)
+if step == "deposit-header-check" and args[0] != "run":
+    assert args[-1] == "--prepare-header"
+    target = args[args.index("--target")+1]
+    facts = dict(target=target, protectedBase=args[args.index("--protected-base")+1],
+                 lines=Path(target).read_bytes().decode().split("\n")[:7],
+                 validGid=True, otherOwner=False, utility="accepted", detail="")
+    print(json.dumps(facts | json.loads(os.getenv("HEADER_OVERRIDE", "{}"))))
 if step == "ledger-frozen":
     if "QUERY" in os.environ:
         status, diagnostic = os.environ["QUERY"].split(":")
@@ -105,6 +114,7 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
         argv = ["/bin/bash", self.program] if self.program.suffix == ".sh" else [self.program]
         env = self.env | {"DEPOSIT_TEST_GIT": json.dumps(git_calls)}
         result = subprocess.run([*argv, *args], cwd=self.root, env=env, text=True, capture_output=True)
+        self.stdout = result.stdout
         self.assertEqual(self.read_calls("git-calls.jsonl"), [call[0] for call in git_calls], result)
         self.assertEqual(result.returncode, status, result)
         return result.stderr, self.read_calls("calls.jsonl")
@@ -115,7 +125,7 @@ class DepositCommand(DepositFixture):
         super().setUp()
         path = self.root / (MODULE + ".lean")
         path.parent.mkdir(parents=True)
-        path.touch()
+        path.write_text(HEADER)
         self.mirror = self.root / ("Blueprint/" + MODULE + ".md")
         self.mirror.parent.mkdir(parents=True)
         self.mirror.touch()
@@ -160,8 +170,7 @@ class DepositCommand(DepositFixture):
             self.assertNotIn("ledger-align",[c[0] for c in again])
             self.assertIn("module-already-frozen",message)
 
-    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical shell uses the host project")
-    def test_packaged_first_freeze_and_aggregate_selection(self):
+    def install_package(self):
         package = self.root / "issued package"
         managed = package / "managed"
         managed.mkdir(parents=True)
@@ -171,6 +180,45 @@ class DepositCommand(DepositFixture):
         self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
         self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
         self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
+        return package, managed
+
+    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical shell uses the host project")
+    def test_packaged_header_precedes_emit_and_ledger(self):
+        self.install_package()
+        path = self.root / (MODULE + ".lean")
+        wrong = HEADER.replace(MODULE, "D5/S0/Other")
+        utility = "DEPOSIT_HEADER_UTILITY_MISSING module=" + MODULE + ".lean\n"
+        missing = dict(utility="rejected", detail=utility)
+        for text, facts, status, message in [
+            ("\ufeff" + HEADER, missing, 1, "canonical Lean header"),
+            (HEADER.replace("[]", "[x,\n    y]"), {}, 1, "canonical Lean header"),
+            (HEADER.replace("example", " "), {}, 1, "canonical Lean header"),
+            (wrong, missing, 1, "GID 'D5/S0/Other' does not match"),
+            (HEADER, missing, 1, utility),
+            (HEADER, dict(utility="invalid", detail="DEPOSIT_HEADER_CHECK_INVALID report\n"), 2, "report"),
+            (HEADER, dict(target="D5/Other.lean"), 2, "inconsistent header inputs"),
+            (HEADER, dict(protectedBase="b"*40), 2, "inconsistent header inputs"),
+            (HEADER, dict(lines=wrong.split("\n")), 2, "inconsistent header inputs"),
+            (HEADER, dict(utility="unknown"), 2, "invalid utility result"),
+        ]:
+            with self.subTest(text=text, facts=facts):
+                path.write_text(text)
+                self.env["HEADER_OVERRIDE"] = json.dumps(facts)
+                stderr, calls = self.run_deposit("deposit-uncovered", packaged=True, status=status)
+                self.assertIn(message, self.stdout if status == 1 else stderr)
+                self.assertEqual(calls[-1][0], "deposit-header-check")
+                self.assertFalse((self.root / "Golden").exists())
+        for text, facts in [(wrong, dict(otherOwner=True)), (wrong, dict(validGid=False)),
+                            (HEADER.replace("   digest:", "   utility: none\n   digest:"), {})]:
+            path.write_text(text)
+            self.env["HEADER_OVERRIDE"] = json.dumps(facts)
+            _, calls = self.run_deposit(packaged=True)
+            self.assertIn("DEPOSIT_HEADER_CHECKED SL-012 " + MODULE + ".lean\n", self.stdout)
+            self.assertIn("emit", [row[0] for row in calls])
+
+    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical shell uses the host project")
+    def test_packaged_first_freeze_and_aggregate_selection(self):
+        package, managed = self.install_package()
         _, calls = self.run_deposit()
         ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
         self.assertEqual([row[0] for row in ledger], ["deposit-header-check", "ledger-align"])

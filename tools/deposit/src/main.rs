@@ -1,4 +1,5 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+mod header;
 mod policy;
 mod state;
 
@@ -252,15 +253,36 @@ mod deposit {
                         .env("STRATALINT_LEAN_REPORT", &self.report),
                 )?;
             }
-            self.step(
-                "deposit-header-check",
-                cli(self.managed.as_deref(), "deposit-header-check").args([
-                    "--target",
-                    &self.module,
-                    "--protected-base",
-                    sha,
-                ]),
-            )?;
+            let mut header = cli(self.managed.as_deref(), "deposit-header-check");
+            header.args(["--target", &self.module, "--protected-base", sha]);
+            if self.managed.is_some() {
+                eprintln!(
+                    "PLAYBOOK_STEP command={} detail=deposit-header-check",
+                    self.command
+                );
+                let facts = header
+                    .arg("--prepare-header")
+                    .env("STRATALINT_LEAN_REPORT", &self.report)
+                    .stderr(Stdio::inherit())
+                    .output()?;
+                if !facts.status.success() {
+                    io::stdout().write_all(&facts.stdout)?;
+                    return Err(Failure(code(facts.status)));
+                }
+                match crate::header::check(&self.module, sha, &facts.stdout) {
+                    Ok(()) => println!("DEPOSIT_HEADER_CHECKED SL-012 {}", self.module),
+                    Err(crate::header::Error::Rejected(reason)) => {
+                        println!("{reason}");
+                        return Err(Failure(1));
+                    }
+                    Err(crate::header::Error::Invalid(reason)) => {
+                        eprintln!("DEPOSIT_HEADER_CHECK_INVALID {reason}");
+                        return Err(Failure(2));
+                    }
+                }
+            } else {
+                self.step("deposit-header-check", &mut header)?;
+            }
             {
                 let mut manifest = tempfile::Builder::new()
                     .prefix("deposit-scribe-paths.")

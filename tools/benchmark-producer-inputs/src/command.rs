@@ -185,6 +185,7 @@ const ENGINEERING_PROJECTS: &str = "Meta/engineering-projects.json";
 const ENGINEERING_INVENTORY: &str = "Meta/ReportProducers/engineering-project-inventory.json";
 const CHECKS: &str = "Meta/ci-checks.json";
 const INSPECTOR_PROFILE: &str = "Meta/inspector-manifests/mise.toml";
+const VERIFIER_PROFILE: &str = "Meta/scoped-report-verifier/mise.toml";
 
 #[derive(Deserialize)]
 struct CheckMaterials {
@@ -233,8 +234,11 @@ fn released_material_inputs(
         project(ENGINEERING_INVENTORY)?;
         project(ENGINEERING_PROJECTS)?;
     }
-    if current.contains_key(INSPECTOR_PROFILE) {
-        project(INSPECTOR_PROFILE)?;
+    // Admission resolves the scoped verifier from the paired checkout.
+    for profile in [INSPECTOR_PROFILE, VERIFIER_PROFILE] {
+        if current.contains_key(profile) {
+            project(profile)?;
+        }
     }
     if current.contains_key(CHECKS) {
         let identity = &current[CHECKS];
@@ -591,6 +595,31 @@ mod material_tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn paired_admission_uses_the_candidates_scoped_verifier_without_the_archive() {
+        let entry = |mode: &str, ch: char| format!("{mode} blob {}", ch.to_string().repeat(40));
+        let mut current = BTreeMap::new();
+        let mut old = BTreeMap::new();
+        let select = |candidate: &BTreeMap<String, String>,
+                      historical: &BTreeMap<String, String>| {
+            let mut paths = BTreeSet::new();
+            released_material_inputs("", "", candidate, historical, &mut paths).map(|_| paths)
+        };
+        assert!(select(&current, &old).unwrap().is_empty());
+        current.insert(VERIFIER_PROFILE.to_owned(), entry("100644", 'a'));
+        let expected = BTreeSet::from([VERIFIER_PROFILE.to_owned()]);
+        assert_eq!(select(&current, &old).unwrap(), expected);
+        assert!(select(&current, &current).unwrap().is_empty());
+        old.insert(VERIFIER_PROFILE.to_owned(), entry("100644", 'b'));
+        assert_eq!(select(&current, &old).unwrap(), expected);
+        current.insert(BOUND[0].to_owned(), entry("100644", 'c'));
+        assert!(select(&current, &old).unwrap().is_empty());
+        current.remove(BOUND[0]);
+        old.insert(VERIFIER_PROFILE.to_owned(), entry("120000", 'd'));
+        assert!(select(&current, &old).is_err());
+        assert!(select(&old, &current).is_err());
+    }
 
     #[test]
     fn pinned_tools_select_the_matching_engineering_registry() {

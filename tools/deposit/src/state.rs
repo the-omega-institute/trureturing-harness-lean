@@ -16,7 +16,19 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use reader::{apply_add, membership};
+pub use reader::{apply_add, apply_repin, membership};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (selected && registered && canonical && matches_previous)
+))]
+pub fn repin_allowed(
+    selected: bool,
+    registered: bool,
+    canonical: bool,
+    matches_previous: bool,
+) -> bool {
+    selected && registered && canonical && matches_previous
+}
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
 pub enum Action {
@@ -304,13 +316,7 @@ mod reader {
         }
     }
 
-    pub fn apply_add(root: &Path, module: &str, payload: &[u8]) -> io::Result<Action> {
-        use std::os::unix::fs::PermissionsExt;
-        let plan: Plan = serde_json::from_slice(payload)?;
-        let relative = relative_path(module)?;
-        let candidate = plan.candidate.as_bytes();
-        let previous = plan.previous.as_deref().map(str::as_bytes);
-        let authenticated = module == plan.module && valid(candidate) && previous.is_none_or(valid);
+    fn write_guard(root: &Path) -> io::Result<fs::File> {
         let lake = root.join(".lake");
         ensure_directory(&lake)?;
         let guard = lake.join("frozen-state-write.lock");
@@ -328,6 +334,26 @@ mod reader {
             .truncate(false)
             .open(guard)?;
         lock.try_lock().map_err(io::Error::other)?;
+        Ok(lock)
+    }
+
+    fn stage(directory: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(directory)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        Ok(temp)
+    }
+
+    pub fn apply_add(root: &Path, module: &str, payload: &[u8]) -> io::Result<Action> {
+        let plan: Plan = serde_json::from_slice(payload)?;
+        let relative = relative_path(module)?;
+        let candidate = plan.candidate.as_bytes();
+        let previous = plan.previous.as_deref().map(str::as_bytes);
+        let authenticated = module == plan.module && valid(candidate) && previous.is_none_or(valid);
+        let _lock = write_guard(root)?;
         let current = read(root, module)?;
         let action = write_action(
             authenticated,
@@ -349,11 +375,7 @@ mod reader {
             directory.push(part);
             ensure_directory(&directory)?;
         }
-        let mut temp = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o666))
-            .tempfile_in(directory)?;
-        temp.write_all(candidate)?;
-        temp.as_file().sync_all()?;
+        let temp = stage(&directory, candidate)?;
         let destination = root.join(relative);
         if matches!(action, Action::Add) {
             temp.persist_noclobber(destination)?;
@@ -361,6 +383,76 @@ mod reader {
             temp.persist(destination)?;
         }
         Ok(action)
+    }
+
+    pub fn apply_repin(root: &Path, modules: &[&str], payload: &[u8]) -> io::Result<usize> {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt;
+        let plans: Vec<Plan> = serde_json::from_slice(payload)?;
+        let selected: BTreeSet<_> = modules.iter().copied().collect();
+        if selected.is_empty() || selected.len() != modules.len() || plans.len() != modules.len() {
+            return Err(io::Error::other("invalid re-pin selection"));
+        }
+        let _lock = write_guard(root)?;
+        let mut files = BTreeSet::new();
+        let mut writes = Vec::new();
+        for (module, plan) in selected.into_iter().zip(plans) {
+            let current = read(root, module)?;
+            let previous = plan.previous.as_deref().map(str::as_bytes);
+            let candidate = plan.candidate.as_bytes();
+            if !super::repin_allowed(
+                module == plan.module,
+                current.is_some(),
+                previous.is_some_and(valid) && valid(candidate),
+                current.as_deref() == previous,
+            ) {
+                return Err(io::Error::other(format!(
+                    "invalid or stale re-pin for {module}"
+                )));
+            }
+            let path = root.join(relative_path(module)?);
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() || !files.insert((meta.dev(), meta.ino())) {
+                return Err(io::Error::other(format!(
+                    "invalid re-pin file for {module}"
+                )));
+            }
+            let prior = previous.unwrap();
+            if prior != candidate {
+                let dir = path.parent().unwrap();
+                writes.push((stage(dir, candidate)?, stage(dir, prior)?, path));
+            }
+        }
+        commit_repins(writes)
+    }
+
+    type RepinWrite = (
+        tempfile::NamedTempFile,
+        tempfile::NamedTempFile,
+        std::path::PathBuf,
+    );
+
+    // Both versions are staged before the first rename so rollback needs no new files.
+    fn commit_repins(writes: Vec<RepinWrite>) -> io::Result<usize> {
+        let mut written: Vec<(tempfile::NamedTempFile, std::path::PathBuf)> = Vec::new();
+        for (candidate, backup, path) in writes {
+            if let Err(error) = candidate.persist(&path) {
+                let mut message = format!("failed to update {}: {error}", path.display());
+                for (prior, destination) in written.into_iter().rev() {
+                    if let Err(failure) = prior.persist(&destination) {
+                        let retained = failure.file.into_temp_path().keep();
+                        message.push_str(&format!(
+                            "; restore {} failed: {}, backup {retained:?}",
+                            destination.display(),
+                            failure.error
+                        ));
+                    }
+                }
+                return Err(io::Error::other(message));
+            }
+            written.push((backup, path));
+        }
+        Ok(written.len())
     }
 
     pub fn membership(root: &Path, module: &str) -> Membership {
@@ -423,6 +515,68 @@ mod reader {
             assert!(apply(Some(&first), &first).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), second);
             assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn repin_validates_the_whole_selection_before_writing() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let a = "D5/A.lean";
+            let b = "D5/B.lean";
+            let first = record("");
+            let second = first.replace(&"a".repeat(64), &"b".repeat(64));
+            let item = |module: &str, old: &str, new: &str| serde_json::json!({"module":module,"previous":old,"candidate":new});
+            let change = item(a, &first, &second);
+            let keep = item(b, &first, &first);
+            let run = |modules: &[&str], entries: &[serde_json::Value]| {
+                apply_repin(root, modules, &serde_json::to_vec(entries).unwrap())
+            };
+            for module in [a, b] {
+                let path = root.join(relative_path(module).unwrap());
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, &first).unwrap();
+            }
+            let entries = [change.clone(), keep.clone()];
+            assert!(run(&[a, a], &entries).is_err());
+            assert!(run(&[a, b], &[change.clone()]).is_err());
+            for invalid in [
+                change.clone(),
+                item(b, &second, &first),
+                item(b, &first, "{}"),
+                item("D5/C.lean", &first, &first),
+            ] {
+                assert!(run(&[a, b], &[change.clone(), invalid]).is_err());
+                assert_eq!(read(root, a).unwrap().unwrap(), first.as_bytes());
+            }
+            let lock = write_guard(root).unwrap();
+            assert!(run(&[a, b], &entries).is_err());
+            drop(lock);
+            assert_eq!(run(&[b, a], &entries).unwrap(), 1);
+            assert_eq!(read(root, a).unwrap().unwrap(), second.as_bytes());
+            assert_eq!(read(root, b).unwrap().unwrap(), first.as_bytes());
+            assert_eq!(run(&[a, b], &[item(a, &second, &second), keep]).unwrap(), 0);
+            assert!(run(&[a, b], &entries).is_err());
+        }
+
+        #[test]
+        fn late_rename_failure_restores_prior_records() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let first = root.join("A");
+            fs::write(&first, b"old").unwrap();
+            let write = |path| {
+                (
+                    stage(root, b"new").unwrap(),
+                    stage(root, b"old").unwrap(),
+                    path,
+                )
+            };
+            let bad = root.join("B");
+            fs::create_dir(&bad).unwrap();
+            assert!(commit_repins(vec![write(first.clone()), write(bad.clone())]).is_err());
+            assert_eq!(fs::read(first).unwrap(), b"old");
+            assert!(bad.is_dir());
+            assert_eq!(fs::read_dir(root).unwrap().count(), 2);
         }
 
         #[test]

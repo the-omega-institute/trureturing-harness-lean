@@ -88,31 +88,46 @@ mod deposit {
         command
     }
 
-    fn apply_add(command: &mut Command, module: &str) -> Result<(), Failure> {
+    fn apply_plan(
+        command: &mut Command,
+        add: Option<&str>,
+        selectors: &[&str],
+    ) -> Result<(), Failure> {
         use crate::state::Action;
         let output = command
-            .arg("--prepare-add")
+            .arg(if add.is_some() {
+                "--prepare-add"
+            } else {
+                "--prepare-repin"
+            })
             .stderr(Stdio::inherit())
             .output()?;
         if !output.status.success() {
             io::stdout().write_all(&output.stdout)?;
             return Err(Failure(code(output.status)));
         }
-        let (changed, added, unchanged) =
-            match crate::state::apply_add(Path::new("."), module, &output.stdout) {
-                Ok(Action::Add) => (0, 1, 0),
-                Ok(Action::Update) => (1, 0, 0),
-                Ok(Action::Unchanged) => (0, 0, 1),
-                Ok(Action::Conflict) => unreachable!(),
-                Err(error) => {
-                    println!(
-                    "LEDGER_ALIGN selectors_considered=0 changed=0 added=0 unchanged=0 conflicts=1"
-                );
-                    eprintln!("LEDGER_ALIGN_FAILED {error}");
-                    return Err(Failure(2));
-                }
-            };
-        println!("LEDGER_ALIGN selectors_considered=1 changed={changed} added={added} unchanged={unchanged} conflicts=0");
+        let root = Path::new(".");
+        let counts = match add {
+            Some(module) => {
+                crate::state::apply_add(root, module, &output.stdout).map(|action| match action {
+                    Action::Add => (0, 1, 0),
+                    Action::Update => (1, 0, 0),
+                    Action::Unchanged => (0, 0, 1),
+                    Action::Conflict => unreachable!(),
+                })
+            }
+            None => crate::state::apply_repin(root, selectors, &output.stdout)
+                .map(|changed| (changed, 0, selectors.len() - changed)),
+        };
+        let (changed, added, unchanged) = counts.map_err(|error| {
+            println!(
+                "LEDGER_ALIGN selectors_considered=0 changed=0 added=0 unchanged=0 conflicts=1"
+            );
+            eprintln!("LEDGER_ALIGN_FAILED {error}");
+            Failure(2)
+        })?;
+        let considered = changed + added + unchanged;
+        println!("LEDGER_ALIGN selectors_considered={considered} changed={changed} added={added} unchanged={unchanged} conflicts=0");
         Ok(())
     }
 
@@ -279,9 +294,10 @@ mod deposit {
                     let label = format!("ledger-align --add {}", self.module);
                     if self.managed.is_some() {
                         eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
-                        apply_add(
+                        apply_plan(
                             add.env("STRATALINT_LEAN_REPORT", &self.report),
-                            &self.module,
+                            Some(&self.module),
+                            &[],
                         )?;
                     } else {
                         self.step(&label, &mut add)?;
@@ -306,9 +322,18 @@ mod deposit {
                 let managed = env::current_exe()?.with_file_name("managed");
                 let mut child = research_align(&managed, ledger_args)?;
                 if ledger_args[0] == "--add" {
-                    return apply_add(&mut child, ledger_args[1].to_str().ok_or(Failure(2))?);
+                    return apply_plan(
+                        &mut child,
+                        Some(ledger_args[1].to_str().ok_or(Failure(2))?),
+                        &[],
+                    );
                 }
-                return check(&mut child);
+                let modules = ledger_args
+                    .chunks_exact(2)
+                    .filter(|pair| pair[0] == "--selector")
+                    .map(|pair| pair[1].to_str().ok_or(Failure(2)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                return apply_plan(&mut child, None, &modules);
             }
         }
         let (required, args) = match args.as_slice() {

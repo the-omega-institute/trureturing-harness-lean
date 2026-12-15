@@ -155,14 +155,14 @@ def protected_rows():
     return rows
 
 
-def checked_scope_rows(report, current, *, protected):
+def checked_scope_rows(report, current, origins, *, protected):
     verifier = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
     identities = native.scoped_identities(current)
     if protected:
-        flag = '--verify-protected-identities'
+        flag = '--verify-protected-origins'
         request = dict(identities=identities, roots=current['scope']['roots'], trusted_rows=protected_rows())
     else:
-        flag, request = '--verify-identities', identities
+        flag, request = '--verify-origins', identities
     with subprocess.Popen([verifier, flag], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child:
         try:
@@ -171,12 +171,10 @@ def checked_scope_rows(report, current, *, protected):
 
             def check(row, missing=False):
                 identity = {key: row[key] for key in ('module', 'source_path', 'source_sha256', 'imports')}
-                if protected:
-                    digest = hashlib.sha256(materials.canonical_json(
-                        dict(schema=materials.REPORT_SCHEMA, modules=[row]))).hexdigest()
-                    message = dict(identity=identity, digest=digest, missing_material=missing)
-                else:
-                    message = identity
+                digest = hashlib.sha256(materials.canonical_json(
+                    dict(schema=materials.REPORT_SCHEMA, modules=[row]))).hexdigest()
+                message = dict(identity=identity, digest=digest, missing_material=missing,
+                               origin=origins.get(row['module']))
                 try:
                     child.stdin.write(materials.canonical_json(message))
                     child.stdin.flush()
@@ -224,9 +222,8 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     materials.require_keys(origins, {row['module'] for row in scope['modules']}, 'scoped production origins')
     obligations = {entry['modulePath']: entry for entry in current['utilities']}
     template_inputs = public.selection.Selection(repository)
-    with closing(checked_scope_rows(report, current, protected=protected)) as rows:
+    with closing(checked_scope_rows(report, current, origins, protected=protected)) as rows:
         for row in rows:
-            public.check_origin(origins[row['module']], row)
             public.validate_template_sources([row], repository, inputs=template_inputs)
             obligation = obligations.get(row['source_path'])
             evidence = row.get('utility_refutation')

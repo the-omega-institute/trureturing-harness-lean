@@ -1,3 +1,4 @@
+mod origin;
 mod policy;
 mod preparation;
 mod provenance;
@@ -47,7 +48,16 @@ struct ProtectedRow {
     missing_material: bool,
 }
 
-fn verify_rows(protected: bool) -> Result<(), Box<dyn Error>> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginRow {
+    identity: Identity,
+    digest: String,
+    missing_material: bool,
+    origin: origin::Origin,
+}
+
+fn verify_rows(protected: bool, with_origin: bool) -> Result<(), Box<dyn Error>> {
     let mut lines = io::stdin().lock().lines();
     let header = lines.next().ok_or("missing scoped request")??;
     let (request, roots, trusted_rows) = if protected {
@@ -70,7 +80,17 @@ fn verify_rows(protected: bool) -> Result<(), Box<dyn Error>> {
     let mut output = io::stdout().lock();
     for line in lines {
         let line = line?;
-        let (identity, material) = if protected {
+        let (identity, material) = if with_origin {
+            let row: OriginRow = serde_json::from_str(&line)?;
+            row.origin.check(&row.identity.module, &row.digest)?;
+            if !protected && row.missing_material {
+                return Err("missing ordinary report material".into());
+            }
+            (
+                row.identity,
+                protected.then_some((row.digest, row.missing_material)),
+            )
+        } else if protected {
             let row: ProtectedRow = serde_json::from_str(&line)?;
             (row.identity, Some((row.digest, row.missing_material)))
         } else {
@@ -166,8 +186,10 @@ fn main() {
         [flag, separator, report] if flag == "--verify-provenance" && separator == "--" => {
             provenance::verify(Path::new(report))
         }
-        [flag] if flag == "--verify-identities" => verify_rows(false),
-        [flag] if flag == "--verify-protected-identities" => verify_rows(true),
+        [flag] if flag == "--verify-identities" => verify_rows(false, false),
+        [flag] if flag == "--verify-protected-identities" => verify_rows(true, false),
+        [flag] if flag == "--verify-origins" => verify_rows(false, true),
+        [flag] if flag == "--verify-protected-origins" => verify_rows(true, true),
         [request, output] => assemble(Path::new(request), Path::new(output)),
         _ => Err("usage: trureturing-scoped-report REQUEST OUTPUT < canonical-rows.jsonl".into()),
     };

@@ -3732,6 +3732,14 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:tools/deposit/src/scope.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-policy"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-admission.rs"
         },
         {
@@ -3746,6 +3754,10 @@
       "verification": {
         "role": "program",
         "roots": [
+          {
+            "path": "tools/deposit/src/main.rs",
+            "operation": "verify.deposit-policy"
+          },
           {
             "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
             "operation": "verify.compiler-cache-publication"

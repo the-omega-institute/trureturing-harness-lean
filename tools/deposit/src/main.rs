@@ -1,4 +1,5 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+mod gid;
 mod header;
 mod policy;
 mod state;
@@ -262,6 +263,7 @@ mod deposit {
                 );
                 let facts = header
                     .arg("--prepare-header")
+                    .env("STRATALINT_DEPOSIT_HEADER_INPUT", "peers-v1")
                     .env("STRATALINT_LEAN_REPORT", &self.report)
                     .stderr(Stdio::inherit())
                     .output()?;

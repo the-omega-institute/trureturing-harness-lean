@@ -9,23 +9,14 @@ enum Decision {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {
-    Decision::Malformed => !(gid && generality && mirrors && anchors && digest),
-    Decision::Mismatch => gid && generality && mirrors && anchors && digest
+    Decision::Malformed => !canonical,
+    Decision::Mismatch => canonical
         && valid_gid && !other_owner && !matches_path,
-    Decision::Continue => gid && generality && mirrors && anchors && digest
+    Decision::Continue => canonical
         && (!valid_gid || other_owner || matches_path),
 }))]
-fn decide(
-    gid: bool,
-    generality: bool,
-    mirrors: bool,
-    anchors: bool,
-    digest: bool,
-    valid_gid: bool,
-    other_owner: bool,
-    matches_path: bool,
-) -> Decision {
-    if !(gid && generality && mirrors && anchors && digest) {
+fn decide(canonical: bool, valid_gid: bool, other_owner: bool, matches_path: bool) -> Decision {
+    if !canonical {
         Decision::Malformed
     } else if valid_gid && !other_owner && !matches_path {
         Decision::Mismatch
@@ -34,12 +25,26 @@ fn decide(
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (gid && generality && mirrors && anchors && digest)
+))]
+fn shape(gid: bool, generality: bool, mirrors: bool, anchors: bool, digest: bool) -> bool {
+    gid && generality && mirrors && anchors && digest
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{check, Error};
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (different_module && same_gid && canonical)
+))]
+fn owns_gid(different_module: bool, same_gid: bool, canonical: bool) -> bool {
+    different_module && same_gid && canonical
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{decide, Decision};
+    use super::{decide, owns_gid, shape, Decision};
     use serde::Deserialize;
 
     #[derive(Debug, PartialEq)]
@@ -49,13 +54,21 @@ mod runtime {
     }
 
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Peer {
+        path: String,
+        lines: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Facts {
         target: String,
         protected_base: String,
         lines: Vec<String>,
-        valid_gid: bool,
-        other_owner: bool,
+        peers: Option<Vec<Peer>>,
+        valid_gid: Option<bool>,
+        other_owner: Option<bool>,
         utility: String,
         detail: String,
     }
@@ -70,22 +83,36 @@ mod runtime {
                 .split('\n')
                 .take(7)
                 .eq(facts.lines.iter().map(String::as_str))
-            || (!facts.valid_gid && facts.other_owner)
         {
             return Err(Error::Invalid(format!(
                 "inconsistent header inputs: {target}"
             )));
         }
+        for peer in facts.peers.iter().flatten() {
+            if peer.path == target
+                || !peer.path.starts_with("D5/")
+                || !peer.path.ends_with(".lean")
+                || peer
+                    .path
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))
+                || !std::fs::read_to_string(&peer.path).is_ok_and(|text| {
+                    text.split('\n')
+                        .take(7)
+                        .eq(peer.lines.iter().map(String::as_str))
+                })
+            {
+                return Err(Error::Invalid(format!(
+                    "inconsistent peer inputs: {target}"
+                )));
+            }
+        }
         evaluate(&facts)
     }
 
-    fn evaluate(facts: &Facts) -> Result<(), Error> {
-        let target = &facts.target;
-        let expected = target
-            .strip_suffix(".lean")
-            .ok_or_else(|| Error::Invalid(target.clone()))?;
+    fn header(lines: &[String]) -> Option<&str> {
         // Preserve CR and BOM. Only the protected baseline permits wrapped anchors.
-        let line = |n: usize| facts.lines.get(n).map_or("", String::as_str);
+        let line = |n: usize| lines.get(n).map_or("", String::as_str);
         let gid = line(0).strip_prefix("/- GID: ").unwrap_or_default();
         let mirror = |n, prefix| line(n).strip_prefix(prefix).is_some_and(|s| !s.is_empty());
         let anchors = line(4)
@@ -99,7 +126,7 @@ mod runtime {
         .strip_prefix("   digest: ")
         .and_then(|s| s.rsplit_once(" -/"))
         .is_some_and(|(s, _)| !s.trim().is_empty());
-        let decision = decide(
+        let canonical = shape(
             !gid.is_empty(),
             matches!(
                 line(1),
@@ -108,13 +135,37 @@ mod runtime {
             mirror(2, "   mirror-B: ") && mirror(3, "   mirror-E: "),
             anchors,
             digest,
-            facts.valid_gid,
-            facts.other_owner,
-            gid.trim() == expected,
+        );
+        canonical.then(|| gid.trim())
+    }
+
+    fn evaluate(facts: &Facts) -> Result<(), Error> {
+        let target = &facts.target;
+        let expected = target
+            .strip_suffix(".lean")
+            .ok_or_else(|| Error::Invalid(target.clone()))?;
+        let gid = header(&facts.lines);
+        let address = gid.unwrap_or_default();
+        let candidates: &[Peer] = match (&facts.peers, facts.valid_gid, facts.other_owner) {
+            (Some(rows), None, None) => rows,
+            // Older fixtures supply flags. Their values cannot authorize a
+            // mismatched address, which always requires current peer lines.
+            (None, Some(_), Some(_)) if address == expected || gid.is_none() => &[],
+            _ => return Err(Error::Invalid(format!("missing peer inputs: {target}"))),
+        };
+        let other_owner = candidates.iter().any(|peer| {
+            let parsed = header(&peer.lines);
+            owns_gid(peer.path != *target, parsed == gid, parsed.is_some())
+        });
+        let decision = decide(
+            gid.is_some(),
+            crate::gid::canonical(address),
+            other_owner,
+            address == expected,
         );
         match decision {
             Decision::Malformed => return Err(Error::Rejected(format!("SL-012 {target}: expected the canonical Lean header at byte zero (six-line legacy header or seven-line header with utility)"))),
-            Decision::Mismatch => return Err(Error::Rejected(format!("SL-012 {target}: GID '{}' does not match '{expected}'", gid.trim()))),
+            Decision::Mismatch => return Err(Error::Rejected(format!("SL-012 {target}: GID '{address}' does not match '{expected}'"))),
             Decision::Continue => {}
         }
         let detail = facts.detail.strip_suffix('\n').unwrap_or(&facts.detail);
@@ -141,8 +192,9 @@ mod runtime {
                 target: "D5/S0/Carrier/Ring.lean".into(),
                 protected_base: "b".repeat(40),
                 lines: text.split('\n').take(7).map(str::to_owned).collect(),
-                valid_gid: true,
-                other_owner: false,
+                valid_gid: None,
+                other_owner: None,
+                peers: Some(Vec::new()),
                 utility: "accepted".into(),
                 detail: String::new(),
             }
@@ -188,11 +240,21 @@ mod runtime {
             assert_eq!(evaluate(&input), Err(Error::Rejected(
                 "SL-012 D5/S0/Carrier/Ring.lean: GID 'D5/S0/Carrier/Other' does not match 'D5/S0/Carrier/Ring'".into()
             )));
-            input.other_owner = true;
+            input.peers = Some(vec![Peer {
+                path: "D5/S0/Carrier/Other.lean".into(),
+                lines: input.lines.clone(),
+            }]);
             assert_eq!(evaluate(&input), Ok(()));
-            input.other_owner = false;
-            input.valid_gid = false;
-            assert_eq!(evaluate(&input), Ok(()));
+            input.peers.as_mut().unwrap()[0].lines[1].clear();
+            assert!(matches!(evaluate(&input), Err(Error::Rejected(_))));
+            input.peers = None;
+            input.valid_gid = Some(false);
+            input.other_owner = Some(true);
+            assert!(matches!(evaluate(&input), Err(Error::Invalid(_))));
+            assert_eq!(
+                evaluate(&facts(&HEADER.replace("Ring", "not-a-gid"))),
+                Ok(())
+            );
         }
     }
 }

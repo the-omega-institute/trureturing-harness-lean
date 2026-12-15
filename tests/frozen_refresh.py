@@ -275,13 +275,21 @@ if step == "align":
         request = self.root / "module names.json"
         request.write_text('["D5.Sample"]')
         self.env["REQUEST"] = str(request.resolve())
-        self.env["LAKE_BIN"] = "my Lake"
-        guard = self.root / "bin/bash"
+        profile = self.root / "Meta/frozen-membership/mise.toml"
+        profile.parent.mkdir(parents=True)
+        profile.touch()
+        guard = self.root / "bin/mise"
         guard.write_text(f"#!{sys.executable}\n" + """
 import os, sys
 from pathlib import Path
-assert sys.argv[1:-2] == ["tools/scripts/worktree/lean-cache-run.sh", "--prebuilt", "my Lake",
-                          "-d", "tools/lean-inspector-reg", "script", "run", "leanInspector/frozenDependencies"]
+host = Path.cwd()
+profile = host / "Meta/frozen-membership"
+if sys.argv[1:4] == ["--quiet", "config", "get"]:
+    assert sys.argv[4:] == ["--file", str(profile / "mise.toml"), 'tools."http:trureturing-compiled-judge-runtime".version']
+    print(os.environ.get("READER_VERSION", "0.1.0-beta.6.pr.465"))
+    sys.exit(0)
+assert sys.argv[1:-2] == ["-C", str(profile), "exec", "http:trureturing-compiled-judge-runtime@0.1.0-beta.6.pr.465",
+                          "--", "trureturing-compiled-judge-runtime", "--host-root", str(host), "read-frozen-dependencies"]
 assert sys.argv[-2] == os.environ["REQUEST"]
 Path(sys.argv[-1]).write_text(os.environ["MEASURED"])
 sys.exit(int(os.getenv("CHILD_EXIT", "0")))
@@ -313,6 +321,10 @@ sys.exit(int(os.getenv("CHILD_EXIT", "0")))
             self.call("measure-dependencies", request, output, code=expected)
             self.assertEqual(output.read_bytes(), b"previous")
         self.assertFalse(list(self.root.glob(".frozen-dependencies.*")))
+        self.env["READER_VERSION"] = ""
+        result = self.call("measure-dependencies", request, output, code=1)
+        self.assertIn("missing frozen measurement reader version", result.stderr)
+        self.assertEqual(output.read_bytes(), b"previous")
 
     def test_module_names(self):
         self.check_batches([self.select(f"D5/{name}") for name in VALID_SEGMENTS.split()])

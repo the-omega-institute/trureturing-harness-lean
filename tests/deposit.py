@@ -19,6 +19,22 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_measurement_batch_rejects_duplicate_fields_before_output(self):
+        (self.root / "official.json").write_text(
+            '[{"module":"D5.A","imports":[],"declarations":[]}]')
+        response = self.root / "response.json"
+        response.write_text('[{"module":"D5.A","module":"D5.A","strictEligible":false,"declarations":[]}]')
+        cmd = [PROGRAM, "check-measurements", self.root]
+        result = subprocess.run(cmd, capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"duplicate field", result.stderr)
+        output = self.root / "checked.json"
+        self.assertFalse(output.exists())
+        response.write_text('[{"module":"D5.A","strictEligible":false,"declarations":[]}]')
+        subprocess.run(cmd, check=True)
+        self.assertEqual(json.loads(output.read_text()), [
+            {"module": "D5.A", "mathlib_only": False, "declarations": []}])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="deposit fixture ")
         self.addCleanup(self.temp.cleanup)

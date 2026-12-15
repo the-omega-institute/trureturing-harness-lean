@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: 0bdb53f771bd7a406f794144270468857150e268
+          ref: e5a2bf01967e31eddc78039d7ed20c488df0462c
           path: pinned-tools-source
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: 61476393038fdd986968f0fbbaf2ce6be937afc8
+          ref: 32920a2dee2c572b252f2da65900f08f250004a4
           path: repin-tools-source
           persist-credentials: false
       - name: Build and exercise the binary
@@ -53,6 +53,14 @@ jobs:
           cargo +1.95.0 build --locked --release --manifest-path tools/deposit/Cargo.toml
           binary="$CARGO_TARGET_DIR/release/trureturing-lean-deposit"
           python3 -I -B tests/deposit.py "$binary"
+          for source in pinned-tools-source repin-tools-source; do
+            (
+              cd "$source"
+              TRURETURING_DEPOSIT_MEASUREMENTS="$binary" \
+                dotnet test tools/tests/StrataLint.Tests/StrataLint.Tests.csproj -c Release \
+                -p:RestoreLockedMode=true --filter FullyQualifiedName~LedgerAlignWriterTests
+            )
+          done
           asset="$RUNNER_TEMP/trureturing-lean-deposit-$PLATFORM"
           cp "$binary" "$asset"
           (

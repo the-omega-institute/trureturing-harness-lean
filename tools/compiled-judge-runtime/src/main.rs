@@ -2,6 +2,8 @@
 
 #[cfg(not(verus_keep_ghost))]
 mod frontier;
+#[cfg(not(verus_keep_ghost))]
+mod inputs;
 mod policy;
 mod runtime;
 

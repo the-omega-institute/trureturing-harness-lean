@@ -402,6 +402,10 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                     PathBuf::from(env::var_os("TRURETURING_REPORT_FRONTIER").unwrap()),
                     package.join(RUNTIME).canonicalize().unwrap()
                 );
+                assert_eq!(
+                    env::var_os("TRURETURING_REPORT_FACT_INPUTS"),
+                    env::var_os("TRURETURING_REPORT_FRONTIER")
+                );
                 let script = if retired {
                     assert_eq!(args[0], "-I");
                     assert_eq!(
@@ -1047,6 +1051,60 @@ sys.exit(17)
         }
     }
 
+    fn report_fact_inputs() {
+        use sha2::{Digest, Sha256};
+        let f = Fixture::new();
+        let run = |request: serde_json::Value| {
+            let mut child = Command::new(f.package.join(RUNTIME))
+                .arg("report-fact-inputs")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(request.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let own = "a".repeat(64);
+        let request = serde_json::json!([null,
+            {"A":["Compiler"],"Compiler":["B","external"],"B":[],"U":[],"V":[],"Bad":[],"Blocked":["Bad"]},
+            {"A":["A"],"B":[],"U":["V"],"V":["U"],"Bad":[],"Blocked":[]},
+            {"A":own,"B":own,"U":own,"V":own,"Bad":"X".repeat(64),"Blocked":own}
+        ]);
+        let result = run(request.clone());
+        assert!(result.status.success(), "{result:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let b = format!(
+            "{:x}",
+            Sha256::digest(format!(
+                r#"["lean-report-root-facts-v1",null,"B","{own}",[]]"#
+            ))
+        );
+        let a = format!(
+            "{:x}",
+            Sha256::digest(format!(
+                r#"["lean-report-root-facts-v1",null,"A","{own}",[["B","{b}"]]]"#
+            ))
+        );
+        assert_eq!(answer[0], serde_json::json!({"A":a,"B":b}));
+        assert_eq!(answer[1]["A"], serde_json::json!(["B"]));
+        let mut cyclic = request;
+        cyclic[1]["B"] = serde_json::json!(["A"]);
+        Fixture::assert_run(run(cyclic), 1, "cycle in compiler imports");
+        let escaped =
+            run(serde_json::json!([null,{"\u{1f600}":[]},{"\u{1f600}":[]},{"\u{1f600}":own}]));
+        let answer: serde_json::Value = serde_json::from_slice(&escaped.stdout).unwrap();
+        let digest = Sha256::digest(format!(
+            r#"["lean-report-root-facts-v1",null,"\ud83d\ude00","{own}",[]]"#
+        ));
+        assert_eq!(answer[0]["\u{1f600}"], format!("{digest:x}"));
+    }
+
     fn report_frontiers() {
         let f = Fixture::new();
         let invoke = |input: &str| {
@@ -1110,6 +1168,7 @@ sys.exit(17)
             isolated_report_reader,
             pr_report_selection,
             report_frontiers,
+            report_fact_inputs,
         ] {
             test();
         }

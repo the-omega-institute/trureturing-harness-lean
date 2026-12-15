@@ -101,3 +101,28 @@ pub fn request_report(member: bool, visited: bool, covered: bool) -> bool {
 pub fn report_hit(requested: bool, includes_self: bool) -> bool {
     requested && includes_self
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (key.len() == 64 && forall|i: int| 0 <= i < key.len() ==>
+        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub fn report_digest(key: &[u8]) -> bool {
+    if key.len() != 64 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= key.len(),
+            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] key@[j] <= 57 || 97 <= key@[j] <= 102),
+        decreases key.len() - i,
+    ))]
+    while i < key.len() {
+        let c = key[i];
+        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

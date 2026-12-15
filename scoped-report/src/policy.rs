@@ -100,10 +100,18 @@ pub fn exact_oid(revision: &[u8]) -> (valid: bool)
     ensures valid == (revision.len() == 40 && forall|i: int| 0 <= i < revision.len()
         ==> (48 <= #[trigger] revision@[i] <= 57 || 97 <= revision@[i] <= 102)),
 {
-    if revision.len() != 40 { return false; }
+    lower_hex(revision, 40)
+}
+
+#[allow(dead_code)]
+pub fn lower_hex(revision: &[u8], size: usize) -> (valid: bool)
+    ensures valid == (revision.len() == size && forall|i: int| 0 <= i < revision.len()
+        ==> (48 <= #[trigger] revision@[i] <= 57 || 97 <= revision@[i] <= 102)),
+{
+    if revision.len() != size { return false; }
     let mut i = 0;
     while i < revision.len()
-        invariant i <= revision.len(), revision.len() == 40,
+        invariant i <= revision.len(), revision.len() == size,
             forall|j: int| 0 <= j < i ==> (48 <= #[trigger] revision@[j] <= 57 || 97 <= revision@[j] <= 102),
         decreases revision.len() - i,
     {
@@ -112,6 +120,22 @@ pub fn exact_oid(revision: &[u8]) -> (valid: bool)
         i += 1;
     }
     true
+}
+
+#[allow(dead_code)]
+pub fn valid_binding(module: &[u8], owner: &[u8], name: &[u8], fresh: bool) -> (ok: bool)
+    ensures ok == (module@ == owner@ && name.len() > 0 && fresh),
+{
+    same_bytes(module, owner) && !name.is_empty() && fresh
+}
+
+#[allow(dead_code)]
+pub fn matches_origin(
+    module: &[u8], reported: &[u8], projected: &[u8], digest: &[u8], recorded: &[u8],
+) -> (ok: bool)
+    ensures ok == (module@ == reported@ && module@ == projected@ && digest@ == recorded@),
+{
+    same_bytes(module, reported) && same_bytes(module, projected) && same_bytes(digest, recorded)
 }
 
 /// Lake supplies the ordered, independently requested set. Accept exactly one matching row per entry.

@@ -5,6 +5,7 @@ mod header;
 mod material;
 mod policy;
 mod state;
+mod truth;
 mod utility;
 
 #[cfg(not(verus_keep_ghost))]
@@ -352,6 +353,14 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if matches!(args.as_slice(), [verb] if verb == "project-frozen") {
+            return crate::truth::project(io::stdin().lock(), io::stdout().lock()).map_err(
+                |reason| {
+                    eprintln!("LEDGER_PROJECTION_INVALID {reason}");
+                    Failure(2)
+                },
+            );
+        }
         if matches!(args.as_slice(), [verb] if verb == "check-scoped-closure") {
             let count = crate::closure::check(io::stdin().lock()).map_err(|reason| {
                 eprintln!("LEDGER_CLOSURE_INVALID {reason}");

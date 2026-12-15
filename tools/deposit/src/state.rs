@@ -19,7 +19,7 @@ mod measurement;
 #[cfg(not(verus_keep_ghost))]
 pub use measurement::check_batch;
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use reader::address;
+pub(crate) use reader::{address, standard_axiom};
 #[cfg(not(verus_keep_ghost))]
 pub use reader::{apply_add, apply_repin, membership};
 
@@ -171,11 +171,12 @@ mod reader {
                 .all(|pair| pair[0].encode_utf16().cmp(pair[1].encode_utf16()).is_lt())
     }
 
+    pub(crate) fn standard_axiom(name: &str) -> bool {
+        matches!(name, "Classical.choice" | "Quot.sound" | "propext")
+    }
+
     fn admitted(axioms: &[String]) -> bool {
-        ordered(axioms)
-            && axioms
-                .iter()
-                .all(|s| matches!(s.as_str(), "Classical.choice" | "Quot.sound" | "propext"))
+        ordered(axioms) && axioms.iter().all(|s| standard_axiom(s))
     }
 
     impl Declaration {

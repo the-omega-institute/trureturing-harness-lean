@@ -1,4 +1,4 @@
-use crate::{Identity, OriginRow, origin::Origin, utility::Evidence};
+use crate::{Identity, OriginRow, canonical, origin::Origin, utility::Evidence};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -12,7 +12,7 @@ struct Message<'a> {
     origin: Origin,
 }
 
-// Ignore declaration bodies during decoding. Their original bytes still bind the origin.
+// Declaration bodies contribute to the digest without becoming identity fields.
 #[derive(Deserialize)]
 struct Fields {
     module: String,
@@ -22,14 +22,21 @@ struct Fields {
     utility_refutation: Option<Evidence>,
 }
 
-pub(super) fn decode(line: &str) -> Result<OriginRow, serde_json::Error> {
+pub(super) fn decode(line: &str, captured: bool) -> Result<OriginRow, serde_json::Error> {
     let message: Message<'_> = serde_json::from_str(line)?;
     let row = message.row.get();
     let fields: Fields = serde_json::from_str(row)?;
-    // Preserve canonical spacing and escaped supplementary characters in the raw v4 report.
+    // Preserve the original exact-byte protocol for pre-encoded callers.
+    let encoded;
+    let bytes = if captured {
+        encoded = canonical::input(message.row)?;
+        encoded.as_slice()
+    } else {
+        row.as_bytes()
+    };
     let digest = Sha256::new()
         .chain_update(b"{\"modules\": [")
-        .chain_update(row.as_bytes())
+        .chain_update(bytes)
         .chain_update(b"], \"schema\": \"stratalint-raw-lean-report-v4\"}\n")
         .finalize();
     Ok(OriginRow {

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,8 +30,6 @@ import publication as public
 SCHEMA = 'stratalint-scoped-lean-report-v2'
 FACT_SCHEMA = 'stratalint-scoped-lean-report-facts-v1'
 FACT_SELECTION = 'lean-report-fact-selection-v1'
-PROVENANCE_SCHEMA = 'stratalint-scoped-lean-report-provenance-v1'
-ATTESTATION_SCHEMA = 'stratalint-scoped-lean-report-input-attestation-v1'
 MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
 
 
@@ -124,17 +121,17 @@ def capture(repository, scope, utilities=()):
             environment={name: os.environ.get(name, '') for name in execution['environment']}))
 
 
-def input_sha(inputs):
-    return hashlib.sha256(materials.canonical_json(inputs)).hexdigest()
+def transport(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
 def write_sidecars(report, inputs, origins):
-    sha = public.digest(report)
-    public.member(report, '.sha256').write_text(f'{sha}  {Path(report).name}\n', encoding='ascii')
-    public.member(report, '.input.attestation').write_text(
-        f'schema={ATTESTATION_SCHEMA}\ninput_sha256={input_sha(inputs)}\nreport_sha256={sha}\n', encoding='ascii')
-    public.member(report, '.provenance.json').write_bytes(materials.canonical_json(dict(
-        schema=PROVENANCE_SCHEMA, inputs=inputs, report_sha256=sha, module_origins=origins)))
+    writer = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
+    result = subprocess.run([writer, '--write-scoped-sidecars', '--', report],
+                            input=transport(dict(inputs=inputs, module_origins=origins)), capture_output=True)
+    if result.returncode or result.stdout != b'written\n':
+        raise ValueError(result.stderr.decode('utf-8', errors='replace').strip()
+                         or 'scoped sidecar generation failed')
 
 
 def protected_rows():
@@ -159,21 +156,21 @@ def checked_scope_rows(report, current, origins, *, protected):
     verifier = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
     identities = native.scoped_identities(current)
     if protected:
-        flag = '--verify-protected-report-rows'
+        flag = '--verify-protected-captured-rows'
         request = dict(identities=identities, roots=current['scope']['roots'], trusted_rows=protected_rows())
     else:
-        flag, request = '--verify-report-rows', identities
+        flag, request = '--verify-captured-rows', identities
     with subprocess.Popen([verifier, flag], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child:
         try:
-            child.stdin.write(materials.canonical_json(dict(utilities=current['utilities'])))
-            child.stdin.write(materials.canonical_json(request))
+            child.stdin.write(transport(dict(utilities=current['utilities'])))
+            child.stdin.write(transport(request))
             child.stdin.flush()
 
             def check(row, missing=False):
                 message = dict(row=row, missing_material=missing, origin=origins.get(row['module']))
                 try:
-                    child.stdin.write(materials.canonical_json(message))
+                    child.stdin.write(transport(message))
                     child.stdin.flush()
                 except BrokenPipeError as error:
                     raise ValueError('scoped verifier rejected its input') from error
@@ -211,8 +208,7 @@ def validate_bundle(report, repository, scope, *, utilities=(), expected=None):
     evidence = dict(schema=provenance['schema'], report_sha256=provenance['report_sha256'],
                     inputs=provenance['inputs'], current=current, expected=expected)
     result = subprocess.run([verifier, '--verify-captured-inputs', '--', report],
-                            input=json.dumps(evidence, ensure_ascii=False, allow_nan=False,
-                                             separators=(',', ':')).encode('utf-8'), capture_output=True)
+                            input=transport(evidence), capture_output=True)
     if result.returncode or result.stdout != b'accepted\n':
         raise ValueError(result.stderr.decode('utf-8', errors='replace').strip()
                          or 'scoped provenance verification failed')

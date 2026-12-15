@@ -16,7 +16,9 @@ The Inspector calls `trureturing-scoped-report --verify-captured-inputs -- REPOR
 
 The native reader hashes the file, checks its named checksum, compares the recorded inputs with the independently captured inputs and any expected snapshot, then checks the input attestation. Only an exit of zero with the line `accepted` authorizes further row checks. Verus covers the exact byte comparisons and the range and reconstruction of supplementary scalar pairs. File reads, JSON parsing, key sorting, string formatting and SHA-256 remain outside the proof.
 
-The Inspector streams each canonical module row, its origin and the archive lookup result to `--verify-report-rows` or `--verify-protected-report-rows`. Rust extracts the identity and utility evidence from the same bytes it hashes in the raw v4 report envelope. It rejects separately supplied digests or identities. The earlier identity, origin and bundle commands remain available for existing callers.
+During private aggregation, `--write-scoped-sidecars -- REPORT` reads the captured inputs and module origins, hashes the report and emits its named checksum, input attestation and provenance file. The input hash includes the final LF. Publication still validates the complete bundle before replacing public files.
+
+The Inspector streams each module row, its origin and the archive lookup result to `--verify-captured-rows` or `--verify-protected-captured-rows`. Rust extracts identity and utility evidence from the supplied row, encodes it in canonical form and hashes the raw v4 report envelope. It rejects separately supplied digests or identities. The earlier `--verify-report-rows` and `--verify-protected-report-rows` commands continue to bind the exact bytes of pre-encoded rows.
 
 Each source path selects at most one utility obligation. Its claim GID, source path, source digest and result GID must match the evidence. Protected rows also have independent root and material requirements.
 

@@ -71,14 +71,14 @@ enum Verification {
     Identity,
     Origin,
     Bundle,
-    ReportRows,
+    ReportRows { captured: bool },
 }
 
 fn verify_rows(protected: bool, verification: Verification) -> Result<(), Box<dyn Error>> {
     let mut lines = io::stdin().lock().lines();
     let utilities = if matches!(
         verification,
-        Verification::Bundle | Verification::ReportRows
+        Verification::Bundle | Verification::ReportRows { .. }
     ) {
         let inputs = lines.next().ok_or("missing scoped utility request")??;
         let request: UtilityRequest = serde_json::from_str(&inputs)?;
@@ -108,8 +108,8 @@ fn verify_rows(protected: bool, verification: Verification) -> Result<(), Box<dy
     for line in lines {
         let line = line?;
         let (identity, material) = if !matches!(verification, Verification::Identity) {
-            let row: OriginRow = if matches!(verification, Verification::ReportRows) {
-                report_row::decode(&line)?
+            let row: OriginRow = if let Verification::ReportRows { captured } = verification {
+                report_row::decode(&line, captured)?
             } else {
                 serde_json::from_str(&line)?
             };
@@ -225,6 +225,9 @@ fn main() {
         [flag, separator, report] if flag == "--verify-captured-inputs" && separator == "--" => {
             provenance::verify(Path::new(report), true)
         }
+        [flag, separator, report] if flag == "--write-scoped-sidecars" && separator == "--" => {
+            provenance::write(Path::new(report))
+        }
         [flag] if flag == "--verify-identities" => verify_rows(false, Verification::Identity),
         [flag] if flag == "--verify-protected-identities" => {
             verify_rows(true, Verification::Identity)
@@ -233,9 +236,24 @@ fn main() {
         [flag] if flag == "--verify-protected-origins" => verify_rows(true, Verification::Origin),
         [flag] if flag == "--verify-bundle" => verify_rows(false, Verification::Bundle),
         [flag] if flag == "--verify-protected-bundle" => verify_rows(true, Verification::Bundle),
-        [flag] if flag == "--verify-report-rows" => verify_rows(false, Verification::ReportRows),
-        [flag] if flag == "--verify-protected-report-rows" => {
-            verify_rows(true, Verification::ReportRows)
+        [flag] if flag == "--verify-report-rows" || flag == "--verify-captured-rows" => {
+            verify_rows(
+                false,
+                Verification::ReportRows {
+                    captured: flag == "--verify-captured-rows",
+                },
+            )
+        }
+        [flag]
+            if flag == "--verify-protected-report-rows"
+                || flag == "--verify-protected-captured-rows" =>
+        {
+            verify_rows(
+                true,
+                Verification::ReportRows {
+                    captured: flag == "--verify-protected-captured-rows",
+                },
+            )
         }
         [request, output] => assemble(Path::new(request), Path::new(output)),
         _ => Err("usage: trureturing-scoped-report REQUEST OUTPUT < canonical-rows.jsonl".into()),

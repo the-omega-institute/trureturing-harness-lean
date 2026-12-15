@@ -5,7 +5,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 
-// Only scoped input data uses this encoder. Keep the published UTF-16 escapes
+// Scoped inputs, origins and rows keep the published UTF-16 escapes
 // and spaces, even when the transport was compact or its keys were reordered.
 fn quoted(text: &str) -> String {
     let escaped = serde_json::to_string(text).expect("a string serializes as JSON");

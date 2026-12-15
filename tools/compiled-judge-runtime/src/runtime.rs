@@ -54,6 +54,7 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
+    const HOST_VERIFIER: &str = "tools/scripts/report/lean-report-input.sh";
     const USAGE: &str =
         "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | validate-inputs [--modules-json]]";
 
@@ -99,10 +100,13 @@ mod native {
         Ok(true)
     }
 
+    fn is_aggregate_host(root: &Path) -> Result<bool> {
+        Ok(directories(root, Path::new("Meta"), false)?
+            && kind(&root.join("Meta/tools-release.json"))?.is_some())
+    }
+
     fn check_aggregate(root: &Path) -> Result<()> {
-        if directories(root, Path::new("Meta"), false)?
-            && kind(&root.join("Meta/tools-release.json"))?.is_some()
-        {
+        if is_aggregate_host(root)? {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
         Ok(())
@@ -381,6 +385,13 @@ mod native {
         }
     }
 
+    fn driver_status(driver: &mut Command, name: &str) -> u8 {
+        match driver.status() {
+            Ok(status) => exit_status(status),
+            Err(error) => exec_error(name, error),
+        }
+    }
+
     fn make_proxy(args: &[OsString]) -> u8 {
         let nested_lean = matches!(args, [flag, host, target, targets]
         if flag == "-C" && Some(host.as_os_str()) == env::var_os(MAKE_ROOT).as_deref()
@@ -492,6 +503,28 @@ mod native {
         Ok(driver)
     }
 
+    fn scoped_verifier(
+        mut verifier: Command,
+        action: &str,
+        root: &Path,
+        operands: &[OsString],
+    ) -> Result<Command> {
+        let [report, roots] = operands else {
+            return Err("missing report or roots".into());
+        };
+        verifier
+            .current_dir(root)
+            .env("LC_ALL", "C")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .args([action, "--repository"])
+            .arg(root)
+            .arg("--report")
+            .arg(report)
+            .arg("--targets")
+            .arg(roots);
+        Ok(verifier)
+    }
+
     fn report_input_occupied(root: &Path, relative: &Path) -> Result<bool> {
         let mut path = root.to_owned();
         for part in relative.components() {
@@ -551,6 +584,15 @@ mod native {
 
     fn run(host: &OsStr, entry: Entry, operands: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
+        if matches!(entry, Entry::VerifyScoped) && is_aggregate_host(&root)? {
+            let mut verifier = scoped_verifier(
+                command(root.join(HOST_VERIFIER)),
+                "verify-scoped",
+                &root,
+                operands,
+            )?;
+            return Ok(driver_status(&mut verifier, HOST_VERIFIER));
+        }
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
         if matches!(entry, Entry::ValidateInputs | Entry::ValidateInputModules) {
@@ -624,27 +666,20 @@ mod native {
             Entry::ValidateInputs | Entry::ValidateInputModules => {
                 unreachable!("read-only validation returns before workspace activation")
             }
-            Entry::VerifyScoped => {
-                let [report, roots] = operands else {
-                    return Err("missing report or roots".into());
-                };
-                let mut verifier = pinned_driver(
+            Entry::VerifyScoped => (
+                scoped_verifier(
+                    pinned_driver(
+                        &root,
+                        "Meta/scoped-report-verifier",
+                        "http:trureturing-lean-report",
+                        "trureturing-lean-report",
+                    )?,
+                    "verify",
                     &root,
-                    "Meta/scoped-report-verifier",
-                    "http:trureturing-lean-report",
-                    "trureturing-lean-report",
-                )?;
-                verifier
-                    .env("LC_ALL", "C")
-                    .env("PYTHONDONTWRITEBYTECODE", "1")
-                    .args(["verify", "--repository"])
-                    .arg(&root)
-                    .arg("--report")
-                    .arg(report)
-                    .arg("--targets")
-                    .arg(roots);
-                (verifier, "scoped report provenance")
-            }
+                    operands,
+                )?,
+                "scoped report provenance",
+            ),
             Entry::Prepare => {
                 let mut prepare = pinned_driver(
                     &root,
@@ -680,10 +715,7 @@ mod native {
                 Ok(())
             });
         }
-        Ok(match driver.status() {
-            Ok(status) => exit_status(status),
-            Err(error) => exec_error(name, error),
-        })
+        Ok(driver_status(&mut driver, name))
     }
 
     pub fn main() -> u8 {

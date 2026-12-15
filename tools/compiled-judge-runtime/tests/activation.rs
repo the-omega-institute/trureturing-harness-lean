@@ -58,6 +58,7 @@ mod controls {
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const HOST_VERIFIER: &str = "tools/scripts/report/lean-report-input.sh";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
         "tools/lean-inspector-reg",
@@ -339,17 +340,16 @@ mod controls {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
         match name {
-            "trureturing-lean-report" => {
+            "trureturing-lean-report" | "lean-report-input.sh" => {
                 env_assert("LC_ALL", "C");
                 env_assert("PYTHONDONTWRITEBYTECODE", "1");
                 let host = host();
-                let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
-                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                 let report = host.join("result folder/report.json");
+                let aggregate = name == "lean-report-input.sh";
                 assert_eq!(
                     args,
                     [
-                        "verify",
+                        if aggregate { "verify-scoped" } else { "verify" },
                         "--repository",
                         host.to_str().unwrap(),
                         "--report",
@@ -359,6 +359,23 @@ mod controls {
                     ]
                 );
                 assert_eq!(env::current_dir().unwrap(), host);
+                if aggregate {
+                    assert_eq!(env::var_os("STRATALINT_LEAN_PRODUCER_DLL"), None);
+                    assert_eq!(env::var_os("TRURETURING_REG_MANIFEST"), None);
+                    assert!(!host.join(CACHE).exists());
+                    assert!(FILES
+                        .lines()
+                        .chain(FROZEN_INPUTS.lines())
+                        .all(|name| name == HOST_VERIFIER || !host.join(name).exists()));
+                    if env::var_os("REJECT_REPORT").is_some() {
+                        eprintln!("aggregate verifier rejected report");
+                        process::exit(37);
+                    }
+                    println!("aggregate verifier accepted report");
+                    return;
+                }
+                let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                 env_assert(
                     "STRATALINT_LEAN_PRODUCER_DLL",
                     package.join("managed/StrataLint.Lean.dll"),
@@ -883,6 +900,47 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(call(), 37, "scoped verification control");
     }
 
+    fn verify_scoped_aggregate_entry() {
+        let f = Fixture::new();
+        fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
+        fs::remove_dir_all(f.host.join("custom mise/config")).unwrap();
+        let verifier = f.host.join(HOST_VERIFIER);
+        fs::create_dir_all(verifier.parent().unwrap()).unwrap();
+        symlink(env::current_exe().unwrap(), &verifier).unwrap();
+
+        let call = || {
+            let mut cmd = f.runtime();
+            cmd.arg("verify-scoped")
+                .arg(f.host.join("result folder/report.json"))
+                .arg("D5.First Reg.Second")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            cmd
+        };
+        let accepted = call().output().unwrap();
+        assert_eq!(
+            accepted.stdout,
+            b"aggregate verifier accepted report\n",
+            "{}",
+            String::from_utf8_lossy(&accepted.stderr)
+        );
+        Fixture::assert_run(accepted, 0, "");
+        Fixture::assert_run(
+            call().env("REJECT_REPORT", "1").output().unwrap(),
+            37,
+            "aggregate verifier rejected report",
+        );
+        Fixture::assert_run(
+            f.runtime()
+                .args(["verify-scoped", "relative.json", "D5.First"])
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
+        Fixture::assert_run(f.invoke(), 1, "Meta/tools-release.json is present");
+        assert!(!f.host.join(CACHE).exists());
+    }
+
     fn prepare_entry() {
         let f = Fixture::new();
         let pin = f.host.join("Meta/report-prepare");
@@ -1040,6 +1098,7 @@ with tarfile.open(first) as archive:
             prepare_entry,
             report_entry,
             verify_scoped_entry,
+            verify_scoped_aggregate_entry,
             validate_inputs_entry,
         ] {
             test();

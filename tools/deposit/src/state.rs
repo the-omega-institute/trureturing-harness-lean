@@ -21,7 +21,44 @@ pub use measurement::{check_batch, measure};
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use reader::{address, standard_axiom};
 #[cfg(not(verus_keep_ghost))]
-pub use reader::{apply_add, apply_repin, membership};
+pub use reader::{apply_add, apply_repin, membership, prepare};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (!registered || (changed && (strict || (repin && shared))))
+))]
+fn needs_measurement(
+    registered: bool,
+    changed: bool,
+    strict: bool,
+    repin: bool,
+    shared: bool,
+) -> bool {
+    if !registered {
+        true
+    } else if !changed {
+        false
+    } else {
+        strict || (repin && shared)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn measurement_modes() {
+    for mask in 0..32 {
+        let [registered, changed, strict, repin, shared] =
+            [1, 2, 4, 8, 16].map(|bit| mask & bit != 0);
+        let expected = if repin {
+            !registered || changed && (strict || shared)
+        } else {
+            !registered || changed && strict
+        };
+        assert_eq!(
+            needs_measurement(registered, changed, strict, repin, shared),
+            expected
+        );
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (mathlib_only || !previously_measured || measured)
@@ -258,15 +295,17 @@ mod reader {
         {
             return None;
         }
+        (encode(&record).ok()? == bytes).then_some(record)
+    }
+
+    fn encode(record: &Record) -> Result<Vec<u8>, serde_json::Error> {
         let mut encoded = Vec::new();
-        record
-            .serialize(&mut serde_json::Serializer::with_formatter(
-                &mut encoded,
-                GoldenJson,
-            ))
-            .ok()?;
+        record.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut encoded,
+            GoldenJson,
+        ))?;
         encoded.push(b'\n');
-        (encoded == bytes).then_some(record)
+        Ok(encoded)
     }
 
     fn valid(bytes: &[u8]) -> bool {
@@ -307,7 +346,7 @@ mod reader {
         fs::read(path).map(Some)
     }
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Plan {
         module: String,
@@ -316,6 +355,9 @@ mod reader {
         previous: Option<String>,
         candidate: String,
     }
+
+    mod planning;
+    pub use planning::prepare;
 
     fn check_measurements(
         module: &str,

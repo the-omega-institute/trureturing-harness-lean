@@ -21,6 +21,61 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_prepare_frozen_reuses_pins_and_remeasures_shared_libraries_on_repin(self):
+        tool = self.root / "pinned measurement"
+        tool.write_text('#!/bin/bash\n[ "$1" = measure-dependencies ] || exit 9\ncp response.json "$3"\n')
+        tool.chmod(0o700)
+        env = dict(os.environ, STRATALINT_FROZEN_REFRESH_MEASURER=str(tool))
+        digest = "sha256:" + "a" * 64
+        other = "sha256:" + "b" * 64
+        key = "ns(n0,1:A)"
+        decl = dict(name_key=key, kind="def", include_in_statement=True, axioms=[],
+                    type_sha256=digest, statement_id=digest)
+        row = dict(path="D5/A.lean", source="", imports=[], declarations=[decl])
+        state = self.root / "Golden/Frozen/state/D5/A.lean.json"
+        measured = dict(nameKey=key, kind="def", includeInStatement=True, axioms=[],
+                        statementTypeAddress=digest, libraries=["Mathlib"])
+        response = self.root / "response.json"
+        response.write_text(json.dumps([dict(module="D5.A", strictEligible=False, declarations=[measured])]))
+
+        def prepare(rows, add=False, error=None):
+            result = subprocess.run([PROGRAM, "prepare-frozen", "--add" if add else "--repin"],
+                                    cwd=self.root, env=env, input=json.dumps(rows), text=True, capture_output=True)
+            if error is not None:
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+                self.assertIn(error, result.stderr)
+                return
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        prepare([row], error="not a registered frozen-state member")
+        first = prepare([row], add=True)
+        self.assertIsNone(first["previous"])
+        self.assertFalse(state.exists())
+        initial = first["candidate"]
+        self.assertEqual(json.loads(initial)["declarations"][0]["libraries"], ["Mathlib"])
+        state.parent.mkdir(parents=True)
+        state.write_text(initial)
+        changed = dict(row, declarations=[dict(decl, statement_id=other)])
+        plan = prepare([changed])[0]
+        self.assertEqual(plan["previous"], initial)
+        self.assertNotEqual(plan["candidate"], initial)
+        self.assertEqual(json.loads(plan["candidate"])["declarations"][0]["libraries"], ["Mathlib"])
+        response.unlink()
+        self.assertEqual(prepare([row])[0]["candidate"], initial)
+        self.assertNotIn("libraries", json.loads(prepare([changed], add=True)["candidate"])["declarations"][0])
+        prepare([row, row], error="duplicate")
+        prepare([dict(row, source="-- TASK D1-T1000")], error="TruthState=Open")
+        self.assertEqual(state.read_text(), initial)
+        record = json.loads(initial)
+        record["declarations"][0]["strict_omega"] = dict(declaration_name_key=key, kind="def",
+            statement_type_address=other, official_statement_type_address=digest, libraries=[], axioms=[])
+        strict = json.dumps(record, separators=(",", ":")) + "\n"
+        state.write_text(strict)
+        self.assertEqual(prepare([row])[0]["candidate"], strict)
+        prepare([dict(row, declarations=[dict(decl, type_sha256=other)])], error="official statement address")
+        self.assertEqual(state.read_text(), strict)
+
     def test_measure_frozen_bounds_request_and_returns_only_checked_rows(self):
         script = self.root / "tools/scripts/agent/frozen-dependencies.sh"
         script.parent.mkdir(parents=True, exist_ok=True)

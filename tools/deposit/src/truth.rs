@@ -33,6 +33,8 @@ fn classify(
 
 #[cfg(not(verus_keep_ghost))]
 pub use stream::project;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use stream::Module;
 
 #[cfg(not(verus_keep_ghost))]
 mod stream {
@@ -44,20 +46,24 @@ mod stream {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Module {
-        path: String,
+    pub(crate) struct Module {
+        pub path: String,
         source: String,
-        declarations: Vec<Declaration>,
+        #[serde(default)]
+        pub imports: Vec<String>,
+        pub declarations: Vec<Declaration>,
     }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Declaration {
-        name_key: String,
-        kind: String,
+    pub(crate) struct Declaration {
+        pub name_key: String,
+        pub kind: String,
         statement_id: String,
-        include_in_statement: bool,
-        axioms: Vec<String>,
+        pub include_in_statement: bool,
+        pub axioms: Vec<String>,
+        #[serde(default)]
+        pub type_sha256: String,
     }
 
     #[derive(Serialize)]
@@ -106,12 +112,29 @@ mod stream {
         })
     }
 
-    fn projection(mut row: Module) -> Result<Projection, String> {
-        let path = row.path;
+    impl Module {
+        pub(crate) fn closed_statement(&self) -> Result<String, String> {
+            let projected = projection(self)?;
+            match projected.state {
+                Truth::Closed => Ok(projected.statement_id),
+                Truth::Open => Err(format!(
+                    "module {} has TruthState=Open, expected Closed",
+                    self.path
+                )),
+                Truth::Tail => Err(format!(
+                    "module {} has TruthState=Tail, expected Closed",
+                    self.path
+                )),
+            }
+        }
+    }
+
+    fn projection(row: &Module) -> Result<Projection, String> {
+        let path = row.path.clone();
         if path != "Trureturing.lean" && !(path.starts_with("D5/") && path.ends_with(".lean")) {
             return Err(format!("not a managed Lean module: {path}"));
         }
-        let declarations = &mut row.declarations;
+        let declarations = &row.declarations;
         let state = classify(
             path.contains("/X_Frontier/"),
             task(&row.source),
@@ -124,7 +147,10 @@ mod stream {
                 .iter()
                 .any(|d| d.axioms.iter().any(|a| !crate::state::standard_axiom(a))),
         );
-        declarations.retain(|d| d.include_in_statement);
+        let mut declarations: Vec<_> = declarations
+            .iter()
+            .filter(|d| d.include_in_statement)
+            .collect();
         declarations.sort_by(|a, b| {
             a.name_key
                 .encode_utf16()
@@ -150,8 +176,8 @@ mod stream {
             hash.update(&d.statement_id);
             hash.update(br#""}"#);
             entries.push(Entry {
-                declaration_name_key: d.name_key,
-                kind: d.kind,
+                declaration_name_key: d.name_key.clone(),
+                kind: d.kind.clone(),
             });
         }
         hash.update(br#"], "module_path": ""#);
@@ -170,7 +196,7 @@ mod stream {
         for line in reader.lines() {
             let line = line.map_err(|e| e.to_string())?;
             let row = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-            records.push(projection(row)?);
+            records.push(projection(&row)?);
         }
         serde_json::to_writer(writer, &records).map_err(|e| e.to_string())
     }

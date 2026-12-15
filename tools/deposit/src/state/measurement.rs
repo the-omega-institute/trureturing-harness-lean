@@ -25,6 +25,8 @@ fn valid_request(modules: usize, unique: bool) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{check_batch, measure};
+#[cfg(not(verus_keep_ghost))]
+pub(super) use runtime::{run, Official, Report};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -38,20 +40,20 @@ mod runtime {
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Report {
-        module: String,
-        imports: Vec<String>,
-        declarations: Vec<Official>,
+    pub(crate) struct Report {
+        pub module: String,
+        pub imports: Vec<String>,
+        pub declarations: Vec<Official>,
     }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Official {
-        name_key: String,
-        kind: String,
-        include_in_statement: bool,
-        statement_type_address: String,
-        axioms: Vec<String>,
+    pub(crate) struct Official {
+        pub name_key: String,
+        pub kind: String,
+        pub include_in_statement: bool,
+        pub statement_type_address: String,
+        pub axioms: Vec<String>,
     }
 
     // Missing fields are distinct from explicitly supplied nulls in the compiled response.
@@ -94,10 +96,10 @@ mod runtime {
     }
 
     #[derive(Serialize)]
-    struct Checked {
-        module: String,
-        mathlib_only: bool,
-        declarations: Vec<Declaration>,
+    pub(in crate::state) struct Checked {
+        pub module: String,
+        pub mathlib_only: bool,
+        pub declarations: Vec<Declaration>,
     }
 
     fn selection_path(report: &Report, path: &[String]) -> bool {
@@ -231,6 +233,16 @@ mod runtime {
         pinned: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let reports: Vec<Report> = serde_json::from_reader(input)?;
+        let checked = run(reports, tool, pinned)?;
+        serde_json::to_writer(output, &checked)?;
+        Ok(())
+    }
+
+    pub(in crate::state) fn run(
+        reports: Vec<Report>,
+        tool: &Path,
+        pinned: bool,
+    ) -> Result<Vec<Checked>, Box<dyn std::error::Error>> {
         let modules: Vec<_> = reports.iter().map(|r| r.module.as_str()).collect();
         let unique = modules.iter().collect::<BTreeSet<_>>().len() == modules.len();
         if !super::valid_request(modules.len(), unique) {
@@ -266,9 +278,7 @@ mod runtime {
             .into());
         }
         let responses = serde_json::from_slice(&fs::read(response)?)?;
-        let checked = batch(reports, responses)?;
-        serde_json::to_writer(output, &checked)?;
-        Ok(())
+        Ok(batch(reports, responses)?)
     }
 
     pub fn check_batch(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {

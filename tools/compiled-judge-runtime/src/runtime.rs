@@ -489,12 +489,11 @@ mod native {
             }
             None => root.join(".github/scripts/restore_report_progress.py"),
         };
+        let runtime = env::current_exe()?.canonicalize()?;
         restore
             .current_dir(root)
-            .env(
-                "TRURETURING_REPORT_FRONTIER",
-                env::current_exe()?.canonicalize()?,
-            )
+            .env("TRURETURING_REPORT_FRONTIER", &runtime)
+            .env("TRURETURING_REPORT_FACT_INPUTS", &runtime)
             .arg("-B")
             .arg(script)
             .args(["--actions-only", "--report-selection"])
@@ -662,6 +661,12 @@ mod native {
             return make_proxy(&args);
         }
         match args.as_slice() {
+            [flag] if flag == "report-fact-inputs" => {
+                if let Err(error) = crate::inputs::run() {
+                    eprintln!("report-fact-inputs: {error}");
+                    return 1;
+                }
+            }
             [flag] if flag == "report-frontiers" => {
                 if let Err(error) = crate::frontier::run() {
                     eprintln!("report-frontiers: {error}");

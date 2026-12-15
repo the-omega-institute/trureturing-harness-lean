@@ -1,0 +1,118 @@
+use crate::policy;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::error::Error;
+use std::fmt::Write;
+use std::io;
+
+type Names = BTreeSet<String>;
+type Graph = BTreeMap<String, Names>;
+type Keys = BTreeMap<String, String>;
+
+// A reference to a compiler-only input outside the selected graph is a leaf.
+// Cyclic utility references leave only their downstream component unscheduled.
+fn order(graph: &Graph) -> Vec<&str> {
+    let mut counts = BTreeMap::new();
+    let mut next = BTreeMap::<&str, Vec<&str>>::new();
+    let mut ready = VecDeque::new();
+    for (name, deps) in graph {
+        let count = deps.iter().filter(|dep| graph.contains_key(*dep)).count();
+        counts.insert(name.as_str(), count);
+        if count == 0 {
+            ready.push_back(name.as_str());
+        }
+        for dep in deps {
+            next.entry(dep).or_default().push(name);
+        }
+    }
+    let mut order = Vec::new();
+    while let Some(name) = ready.pop_front() {
+        order.push(name);
+        for child in next.remove(name).unwrap_or_default() {
+            let count = counts.get_mut(child).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                ready.push_back(child);
+            }
+        }
+    }
+    order
+}
+
+fn parents(imports: &Graph, reports: &Graph) -> Result<Graph, Box<dyn Error>> {
+    let ordered = order(imports);
+    if ordered.len() != imports.len() {
+        return Err("cycle in compiler imports".into());
+    }
+    let mut nearest = Graph::new();
+    let mut result = Graph::new();
+    for name in ordered {
+        let mut deps = Names::new();
+        for dep in &imports[name] {
+            if let Some(found) = nearest.get(dep) {
+                deps.extend(found.iter().cloned());
+            }
+        }
+        if let Some(references) = reports.get(name) {
+            deps.extend(
+                references
+                    .iter()
+                    .filter(|other| *other != name && reports.contains_key(*other))
+                    .cloned(),
+            );
+            result.insert(name.to_owned(), deps);
+            nearest.insert(name.to_owned(), Names::from([name.to_owned()]));
+        } else {
+            nearest.insert(name.to_owned(), deps);
+        }
+    }
+    Ok(result)
+}
+
+// The publisher uses compact, ASCII-only JSON with lowercase UTF-16 escapes.
+fn fact_key(
+    producer: &Option<String>,
+    name: &str,
+    own: &str,
+    parents: Vec<(&str, &str)>,
+) -> String {
+    let raw = serde_json::to_string(&("lean-report-root-facts-v1", producer, name, own, parents))
+        .unwrap();
+    let mut bytes = String::with_capacity(raw.len());
+    for unit in raw.encode_utf16() {
+        if unit >= 127 {
+            write!(&mut bytes, "\\u{unit:04x}").unwrap();
+        } else {
+            bytes.push(unit as u8 as char);
+        }
+    }
+    format!("{:x}", Sha256::digest(bytes.as_bytes()))
+}
+
+pub fn run() -> Result<(), Box<dyn Error>> {
+    let (producer, imports, reports, inputs): (Option<String>, Graph, Graph, Keys) =
+        serde_json::from_reader(io::stdin().lock())?;
+    if !reports.keys().all(|name| imports.contains_key(name)) {
+        return Err("unknown report target".into());
+    }
+    let graph = parents(&imports, &reports)?;
+    let mut keys = Keys::new();
+    for name in order(&graph) {
+        let Some(own) = inputs
+            .get(name)
+            .filter(|key| policy::report_digest(key.as_bytes()))
+        else {
+            continue;
+        };
+        let bindings: Option<Vec<_>> = graph[name]
+            .iter()
+            .map(|parent| Some((parent.as_str(), keys.get(parent)?.as_str())))
+            .collect();
+        if let Some(bindings) = bindings {
+            let digest = fact_key(&producer, name, own, bindings);
+            keys.insert(name.to_owned(), digest);
+        }
+    }
+    serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
+    Ok(())
+}

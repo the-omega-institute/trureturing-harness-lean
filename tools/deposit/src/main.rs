@@ -14,6 +14,7 @@ mod policy;
 #[path = "../../../compiler-cache/src/report_glob.rs"]
 mod report_glob;
 mod scope;
+mod snapshot;
 mod state;
 mod truth;
 mod utility;
@@ -363,13 +364,16 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
-        if matches!(args.as_slice(), [verb] if verb == "inventory-frozen") {
-            return crate::git_inventory::inventory(&[], true)
-                .and_then(|paths| Ok(serde_json::to_writer(io::stdout().lock(), &paths)?))
-                .map_err(|reason| {
-                    eprintln!("LEDGER_INVENTORY_INVALID {reason}");
-                    Failure(2)
-                });
+        if matches!(args.as_slice(), [verb] if verb == "inventory-frozen" || verb == "inventory-frozen-all")
+        {
+            return crate::snapshot::snapshot(
+                args[0] == "inventory-frozen-all",
+                io::stdout().lock(),
+            )
+            .map_err(|reason| {
+                eprintln!("LEDGER_INVENTORY_INVALID {reason}");
+                Failure(2)
+            });
         }
         if matches!(args.as_slice(), [verb] if verb == "scope-frozen") {
             return crate::scope::select(io::stdin().lock(), io::stdout().lock()).map_err(

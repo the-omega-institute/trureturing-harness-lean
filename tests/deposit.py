@@ -1,4 +1,5 @@
 """Exercise deposit orchestration with mocked Git, Make and ledger executables."""
+import base64
 import hashlib
 import json
 import os
@@ -42,14 +43,43 @@ class DepositFixture(unittest.TestCase):
             (repo / "new body").write_bytes(b"\xff")
             call = [PROGRAM, "inventory-frozen"]
             result = subprocess.run(call, cwd=repo, capture_output=True, check=True)
-            self.assertEqual(json.loads(result.stdout),
+            files = {entry["path"]: entry for entry in json.loads(result.stdout)}
+            self.assertEqual({key: entry["index"] for key, entry in files.items()},
                              {"tracked": "100755", "alias": "120000", "absent": "100644",
                               ".gitignore": None, "new body": None})
+            self.assertIsNone(files["absent"]["mode"])
+            self.assertIsNone(files["new body"]["body"])
+            self.assertEqual(files["alias"]["mode"], "120000")
+            self.assertEqual(base64.b64decode(files["alias"]["body"]), b"tracked")
             oid = git("rev-parse", ":tracked")
             git("update-index", "--index-info", data=f"100644 {oid} 2\tconflict\n")
             bad = subprocess.run(call, cwd=repo, capture_output=True)
             self.assertEqual((bad.returncode, bad.stdout), (2, b""))
             self.assertIn(b"unsupported index entry: conflict", bad.stderr)
+
+    def test_frozen_snapshot_reads_only_declared_bodies_and_rejects_linked_ancestors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            keep = ["tools/lean-inspector-interface/M.lean", "Meta/FILEMAP.toml",
+                    "Meta/FILEMAP.part.a2.toml", "Golden/Frozen/state/A.json",
+                    "lean-report-inputs.json", "D5/X_Assumptions/REGISTRY.md"]
+            skip = ["Meta/FILEMAP.A.toml", "Meta/FILEMAP..toml", "D5/A.lean", "other.txt"]
+            for name in keep + skip:
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"\xff" + name.encode())
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            for verb in ["inventory-frozen", "inventory-frozen-all"]:
+                rows = json.loads(subprocess.check_output([PROGRAM, verb], cwd=repo))
+                bodies = {row["path"]: base64.b64decode(row["body"]) for row in rows if row["body"] is not None}
+                expect = keep + (["D5/A.lean"] if verb.endswith("-all") else [])
+                self.assertEqual(bodies, {name: (repo / name).read_bytes() for name in expect})
+            (repo / "D5").rename(repo / "old")
+            (repo / "D5").symlink_to("old", target_is_directory=True)
+            bad = subprocess.run([PROGRAM, "inventory-frozen"], cwd=repo, capture_output=True)
+            self.assertEqual((bad.returncode, bad.stdout), (2, b""))
+            self.assertIn(b"invalid ancestor", bad.stderr)
 
     def test_frozen_scope_follows_sources_and_omits_unreachable_bodies(self):
         (self.root / "D5").mkdir(exist_ok=True)

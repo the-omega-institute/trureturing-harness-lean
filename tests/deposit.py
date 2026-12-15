@@ -21,6 +21,45 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_measure_frozen_bounds_request_and_returns_only_checked_rows(self):
+        script = self.root / "tools/scripts/agent/frozen-dependencies.sh"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/bash\necho instrumented\ncp \"$1\" request.json\ncp measured.json \"$2\"\n")
+        pinned = self.root / "pinned tool"
+        pinned.write_text("#!/bin/bash\n[ \"$1\" = measure-dependencies ] || exit 4\n"
+                          "exec /bin/bash tools/scripts/agent/frozen-dependencies.sh \"$2\" \"$3\"\n")
+        pinned.chmod(0o700)
+        reports = [dict(module=f"D5.M{i}", imports=[], declarations=[]) for i in range(16)]
+        measured = [dict(module=r["module"], strictEligible=True, declarations=[]) for r in reports]
+        response = self.root / "measured.json"
+        response.write_text(json.dumps(measured))
+        request = self.root / "request.json"
+
+        def run(rows, mode="--agent-root"):
+            target = self.root if mode == "--agent-root" else pinned
+            return subprocess.run([PROGRAM, "measure-frozen", mode, target], cwd=self.root,
+                                  input=json.dumps(rows), text=True, capture_output=True)
+
+        for invalid in [[], reports + reports[:1], reports[:1] * 2]:
+            result = run(invalid)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(request.exists())
+            self.assertEqual(result.stdout, "")
+        for mode in ["--pinned", "--agent-root"]:
+            result = run(reports, mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(request.read_text()), [r["module"] for r in reports])
+            self.assertEqual([r["module"] for r in json.loads(result.stdout)], json.loads(request.read_text()))
+            self.assertIn("instrumented", result.stderr)
+        response.write_text(json.dumps(measured[:-1]))
+        result = run(reports)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("missing modules", result.stderr)
+        script.write_text("exit 7\n")
+        result = run(reports)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("measurement exited 7", result.stderr)
+
     def test_read_scoped_report_and_material_archive(self):
         def address(data):
             return "sha256:" + hashlib.sha256(b"trureturing:statement:v1\0" + data).hexdigest()

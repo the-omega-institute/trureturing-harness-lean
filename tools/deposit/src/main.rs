@@ -387,6 +387,20 @@ mod deposit {
             println!("accepted {count}");
             return Ok(());
         }
+        if let [verb, mode, tool] = args.as_slice() {
+            if verb == "measure-frozen" && (mode == "--pinned" || mode == "--agent-root") {
+                return crate::state::measure(
+                    io::stdin().lock(),
+                    io::stdout().lock(),
+                    Path::new(tool),
+                    mode == "--pinned",
+                )
+                .map_err(|reason| {
+                    eprintln!("LEDGER_MEASUREMENT_INVALID {reason}");
+                    Failure(2)
+                });
+            }
+        }
         if let [verb, directory] = args.as_slice() {
             if verb == "read-scoped-report" {
                 return crate::archive::read(

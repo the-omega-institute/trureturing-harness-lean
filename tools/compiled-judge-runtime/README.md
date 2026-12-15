@@ -71,6 +71,20 @@ activates the published workspace, then uses the cache reader to run
 `raw.json` in the same directory. A missing input, linked directory, or existing
 output fails the request. The caller owns the directory and checks completeness.
 
+## Measure frozen declarations
+
+After preparing the scoped report, run
+`trureturing-compiled-judge-runtime --host-root HOST read-frozen-dependencies REQUEST OUTPUT`.
+Resolve both paths relative to the host or pass absolute paths. The request
+contains the module names. The output must be absent. The caller validates
+the resulting Lake measurements against the declarations in the report.
+
+The reader takes the shared installation lock and uses the existing
+prebuilt cache checks. It runs `leanInspector/frozenDependencies` in a
+private sibling of the prepared Reg workspace, with the existing configuration
+oleans and traces. It never activates a different snapshot or fetches an
+archive. A failed Lake command leaves the requested output absent.
+
 ## Prepare the project cache
 
 The Actions cache producer calls `make lean-cache-prepare FULL_BUILD=1`. With the workspace release installed, the corresponding command is `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST prepare-cache`. Pass `--regenerate` to rebuild module reports. The runtime activates the shared workspace and the 162 registered report inputs, then runs its original `build_inputs.py prepare-cache` from the host root under the installation lock. It honors a supplied managed reader and otherwise selects the bundled reader. The host's input selection, sparse plan, report workspace and invocation-local build-work record govern the result.

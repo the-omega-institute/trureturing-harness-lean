@@ -30,7 +30,14 @@ fn classify(present: bool, read: bool, imports: bool, declarations: bool) -> Ver
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use stream::check;
+pub use stream::{check, report};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (module_order && import_order && error_order && declarations)
+))]
+fn ordered(module_order: bool, import_order: bool, error_order: bool, declarations: bool) -> bool {
+    module_order && import_order && error_order && declarations
+}
 
 #[cfg(not(verus_keep_ghost))]
 mod stream {
@@ -38,6 +45,101 @@ mod stream {
     use crate::state::address;
     use serde::Deserialize;
     use std::io::BufRead;
+
+    // The caller checks the canonical bytes (including duplicate keys) before
+    // sending this exact buffer. Source and archive binding happen separately.
+    // A flattened map forces object decoding. Positional arrays cannot stand in for records.
+    type Extra = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+    #[derive(Deserialize)]
+    struct Report {
+        #[serde(flatten)]
+        extra: Extra,
+        schema: String,
+        modules: Vec<ReportModule>,
+    }
+
+    #[derive(Deserialize)]
+    struct ReportModule {
+        #[serde(flatten)]
+        extra: Extra,
+        module: String,
+        #[serde(rename = "source_path")]
+        _path: String,
+        #[serde(rename = "source_sha256")]
+        _sha: String,
+        imports: Vec<String>,
+        declarations: Vec<ReportDeclaration>,
+        #[serde(default)]
+        information_registration_errors: Vec<String>,
+        #[serde(rename = "information_templates")]
+        _templates: Option<serde::de::IgnoredAny>,
+        #[serde(rename = "utility_refutation")]
+        _refutation: Option<serde::de::IgnoredAny>,
+    }
+
+    #[derive(Deserialize)]
+    struct ReportDeclaration {
+        #[serde(flatten)]
+        extra: Extra,
+        #[serde(rename = "name")]
+        _name: String,
+        #[serde(rename = "kind")]
+        _kind: String,
+        #[serde(rename = "include_in_statement")]
+        _included: bool,
+        name_key: String,
+        type_sha256: String,
+        statement_id: String,
+        axioms: Vec<String>,
+    }
+
+    fn before(left: &str, right: &str) -> bool {
+        left.encode_utf16().cmp(right.encode_utf16()).is_lt()
+    }
+
+    fn sorted(names: &[String]) -> bool {
+        names.windows(2).all(|pair| before(&pair[0], &pair[1]))
+    }
+
+    pub fn report(reader: impl BufRead) -> Result<usize, String> {
+        let report: Report = serde_json::from_reader(reader).map_err(|e| e.to_string())?;
+        if !report.extra.is_empty()
+            || !matches!(
+                report.schema.as_str(),
+                "stratalint-scoped-lean-report-v2" | "stratalint-scoped-lean-report-facts-v1"
+            )
+        {
+            return Err("invalid scoped report schema".into());
+        }
+        let mut previous = None;
+        for row in &report.modules {
+            let decls = &row.declarations;
+            let valid = decls
+                .windows(2)
+                .all(|d| before(&d[0].name_key, &d[1].name_key))
+                && decls.iter().all(|d| {
+                    d.extra.is_empty()
+                        && address(&d.statement_id)
+                        && address(&d.type_sha256)
+                        && sorted(&d.axioms)
+                });
+            if !row.extra.is_empty()
+                || !super::ordered(
+                    previous.is_none_or(|name| before(name, &row.module)),
+                    sorted(&row.imports),
+                    sorted(&row.information_registration_errors),
+                    valid,
+                )
+            {
+                return Err(format!(
+                    "invalid addresses or unordered scoped report entries for {}",
+                    row.module
+                ));
+            }
+            previous = Some(row.module.as_str());
+        }
+        Ok(report.modules.len())
+    }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

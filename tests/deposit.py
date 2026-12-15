@@ -32,6 +32,7 @@ class DepositFixture(unittest.TestCase):
 
         def run(rows, schema="stratalint-scoped-lean-report-v2"):
             data = json.dumps(dict(schema=schema, modules=rows), sort_keys=True) + "\n"
+            data = data.replace(r"\ud800\udc00", r"\uD800\uDC00").replace(r"\ue000", r"\uE000")
             return subprocess.run([PROGRAM, "check-scoped-report"], input=data, text=True, capture_output=True)
 
         for schema in ["stratalint-scoped-lean-report-v2", "stratalint-scoped-lean-report-facts-v1"]:
@@ -53,6 +54,32 @@ class DepositFixture(unittest.TestCase):
             result = run(rows)
             self.assertEqual(result.returncode, 2, rows)
             self.assertEqual(result.stdout, "")
+
+    def test_scoped_report_canonical_bytes(self):
+        row = dict(module="D5.A", source_path="D5/A.lean", source_sha256="sha256:" + "a" * 64,
+                   declarations=[], imports=[], information_templates="MARKER")
+        data = json.dumps(dict(modules=[row], schema="stratalint-scoped-lean-report-v2"),
+                          sort_keys=True).encode() + b"\n"
+
+        def check(raw, expected):
+            result = subprocess.run([PROGRAM, "check-scoped-report"], input=raw, capture_output=True)
+            self.assertEqual(result.returncode, expected, (raw, result.stderr))
+            self.assertEqual(result.stdout, b"" if expected else b"accepted 1\n")
+            if expected:
+                self.assertIn(b"not canonical JSON", result.stderr)
+
+        good = [b"0", b"-1", b"1.23", b"0.0001", b"1e-5", b"-1.2e-27", b"1e-28",
+                b"79228162514264337593543950335", br'{"a": [true, false, null], "z": "<&+"}',
+                br'{"\uD800\uDC00": "\uD83D\uDE00", "\uE000": "\u00A0"}',
+                '"\u4e2d\u6587"'.encode()]
+        bad = [b"-0", b"0.0", b"1.230", b"0.00001", b"1e-4", b"1e-05", b"1E-5",
+               b"1e-29", b"1.2e-28", b"79228162514264337593543950336",
+               br'{"a": 1, "a": 1}', br'{"z": 0, "a": 0}', br'{"x":1}',
+               br'"\ud83d\ude00"', br'"\u0061"', br'"\u000A"', br'"\uD800"', b'"\xff"']
+        for value in good + bad:
+            check(data.replace(b'"MARKER"', value), 0 if value in good else 2)
+        for value in [data[:-1], data + b"\n", b" " + data, data.replace(b", ", b",")]:
+            check(value, 2)
 
     def test_selected_truth_precedence_and_statement_projection(self):
         declaration = dict(name_key="z", kind="theorem", statement_id="sha256:" + "a" * 64,

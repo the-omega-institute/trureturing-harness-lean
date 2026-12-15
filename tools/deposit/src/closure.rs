@@ -46,8 +46,6 @@ mod stream {
     use serde::Deserialize;
     use std::io::BufRead;
 
-    // The caller checks the canonical bytes (including duplicate keys) before
-    // sending this exact buffer. Source and archive binding happen separately.
     // A flattened map forces object decoding. Positional arrays cannot stand in for records.
     type Extra = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
     #[derive(Deserialize)]
@@ -101,8 +99,14 @@ mod stream {
         names.windows(2).all(|pair| before(&pair[0], &pair[1]))
     }
 
-    pub fn report(reader: impl BufRead) -> Result<usize, String> {
-        let report: Report = serde_json::from_reader(reader).map_err(|e| e.to_string())?;
+    pub fn report(mut reader: impl BufRead) -> Result<usize, String> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if !crate::canonical::check(&bytes) {
+            return Err("Raw Lean report bytes are not canonical JSON.".into());
+        }
+        let report: Report = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        drop(bytes);
         if !report.extra.is_empty()
             || !matches!(
                 report.schema.as_str(),

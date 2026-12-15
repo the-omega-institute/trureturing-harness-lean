@@ -9,13 +9,6 @@ fn included(managed: bool, registration: bool, scoped: bool) -> bool {
     managed || (scoped && registration)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (regular && unmerged == false && duplicate == false)
-))]
-fn index_entry(regular: bool, unmerged: bool, duplicate: bool) -> bool {
-    regular && !unmerged && !duplicate
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -35,57 +28,17 @@ pub mod runtime {
         ffi::OsString,
         fs::File,
         io::Read,
-        process::{Command, ExitCode},
+        process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Sources = BTreeMap<String, String>;
 
-    fn inventory(scoped: bool) -> Result<BTreeSet<String>> {
-        let prefix = Command::new("git")
-            .args(["rev-parse", "--show-prefix"])
-            .output()?;
-        if !prefix.status.success() || prefix.stdout != b"\n" {
-            return Err("report workspace requires the Git checkout root".into());
+    fn inventory(scoped: bool) -> Result<impl Iterator<Item = String>> {
+        let mut patterns = vec!["D5", "Trureturing.lean", ":(glob)Meta/*"];
+        if scoped {
+            patterns.push("Reg");
         }
-        let mut paths = BTreeSet::new();
-        for tracked in [true, false] {
-            let mut git = Command::new("git");
-            git.args(["--no-optional-locks", "ls-files", "-z", "--full-name"]);
-            if tracked {
-                git.arg("--stage");
-            } else {
-                git.args(["--others", "--exclude-standard"]);
-            }
-            git.args(["--", "D5", "Trureturing.lean", ":(glob)Meta/*"]);
-            if scoped {
-                git.arg("Reg");
-            }
-            let output = git.output()?;
-            if !output.status.success() {
-                return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
-            }
-            for row in std::str::from_utf8(&output.stdout)?.split_terminator('\0') {
-                let path = if tracked {
-                    let (meta, path) = row.split_once('\t').ok_or("invalid Git entry")?;
-                    let mut fields = meta.split(' ');
-                    let regular = matches!(fields.next(), Some("100644" | "100755"));
-                    if !index_entry(regular, fields.nth(1) != Some("0"), paths.contains(path)) {
-                        return Err(format!("unsupported index entry: {path}").into());
-                    }
-                    path
-                } else {
-                    row
-                };
-                if path.contains('\\')
-                    || path.chars().any(char::is_control)
-                    || path.split('/').any(|s| matches!(s, "" | "." | ".."))
-                {
-                    return Err("invalid Git path".into());
-                }
-                paths.insert(path.to_owned());
-            }
-        }
-        Ok(paths)
+        Ok(crate::git_inventory::inventory(&patterns, false)?.into_keys())
     }
 
     fn capture(scoped: bool) -> Result<Sources> {

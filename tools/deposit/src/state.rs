@@ -15,23 +15,11 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
     }
 }
 
+mod measurement;
 #[cfg(not(verus_keep_ghost))]
-pub use reader::{apply_add, apply_repin, check_batch, membership};
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == (if derived {
-        eligible && included && !strict
-    } else {
-        strict == (eligible && included)
-    })
-))]
-pub fn eligible_measurement(eligible: bool, included: bool, derived: bool, strict: bool) -> bool {
-    if derived {
-        eligible && included && !strict
-    } else {
-        strict == (eligible && included)
-    }
-}
+pub use measurement::check_batch;
+#[cfg(not(verus_keep_ghost))]
+pub use reader::{apply_add, apply_repin, membership};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (mathlib_only || !previously_measured || measured)
@@ -85,9 +73,7 @@ pub fn write_action(
 
 #[cfg(not(verus_keep_ghost))]
 mod reader {
-    mod measurement;
     use super::{state_membership, write_action, Action, Membership};
-    pub use measurement::check_batch;
     use serde::{Deserialize, Serialize};
     use std::fs;
     use std::io::{self, Write};
@@ -102,24 +88,24 @@ mod reader {
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Declaration {
-        declaration_name_key: String,
-        kind: String,
+    pub(super) struct Declaration {
+        pub(super) declaration_name_key: String,
+        pub(super) kind: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        libraries: Option<Vec<String>>,
+        pub(super) libraries: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        axioms: Option<Vec<String>>,
+        pub(super) axioms: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        strict_omega: Option<Measurement>,
+        pub(super) strict_omega: Option<Measurement>,
     }
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Measurement {
+    pub(super) struct Measurement {
         declaration_name_key: String,
         kind: String,
         statement_type_address: String,
-        official_statement_type_address: String,
+        pub(super) official_statement_type_address: String,
         libraries: Vec<String>,
         axioms: Vec<String>,
     }
@@ -191,7 +177,7 @@ mod reader {
     }
 
     impl Declaration {
-        fn valid(&self) -> bool {
+        pub(super) fn valid(&self) -> bool {
             name(&self.declaration_name_key)
                 && matches!(
                     self.kind.as_str(),

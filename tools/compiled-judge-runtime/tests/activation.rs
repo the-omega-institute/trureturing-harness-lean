@@ -347,6 +347,57 @@ mod controls {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
         match name {
+            "dotnet" if env::var_os("FROZEN_CASE").is_some() => {
+                assert_eq!(&args[1..4], ["with-cache-reader", "--prebuilt", "--"]);
+                assert_eq!(
+                    args[4],
+                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
+                        .join(RUNTIME)
+                        .to_str()
+                        .unwrap()
+                );
+                assert_eq!(args[5], "--frozen-lake");
+                assert_eq!(args.len(), 8);
+                assert!(File::open(host().join(CACHE).join("install.lock"))
+                    .unwrap()
+                    .try_lock()
+                    .is_err());
+                process::exit(
+                    Command::new(&args[4])
+                        .args(&args[5..])
+                        .status()
+                        .unwrap()
+                        .code()
+                        .unwrap(),
+                );
+            }
+            "fake lake" => {
+                assert_eq!(args.len(), 7);
+                assert_eq!(args[0], "-d");
+                assert_eq!(
+                    &args[2..5],
+                    ["script", "run", "leanInspector/frozenDependencies"]
+                );
+                let view = Path::new(&args[1]);
+                let reg = host().join("tools/lean-inspector-reg");
+                assert_eq!(view.parent().unwrap(), reg.parent().unwrap());
+                assert_ne!(view, reg);
+                assert_eq!(
+                    fs::read(view.join("lake-manifest.json")).unwrap(),
+                    fs::read(reg.join("lake-manifest.json")).unwrap()
+                );
+                let config = view.join(".lake/config");
+                assert!(config.join("0/lakefile.olean.lock").is_dir());
+                assert_eq!(
+                    fs::read(config.join("0/lakefile.olean")).unwrap(),
+                    b"prebuilt"
+                );
+                assert!(config.join("1/Custom.olean.trace").is_dir());
+                assert!(config.join("2/Extra.olean.lock").is_dir());
+                assert_eq!(fs::read(&args[5]).unwrap(), b"request");
+                fs::write(&args[6], b"measured").unwrap();
+                process::exit(env::var("FROZEN_CASE").unwrap().parse().unwrap());
+            }
             "dotnet" => mock_ensure(&args),
             "git" => {
                 assert_eq!(&args[..2], ["-C", host().to_str().unwrap()]);
@@ -1064,6 +1115,76 @@ exit 72
         assert_eq!(fs::read(&material).unwrap(), b"edited input");
     }
 
+    fn frozen_dependency_reader() {
+        let f = Fixture::new();
+        fs::set_permissions(
+            f.package.join(GIT_ADAPTER),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        for name in ["dotnet", "fake lake"] {
+            symlink(env::current_exe().unwrap(), f.bin.join(name)).unwrap();
+        }
+        let reg = f.host.join("tools/lean-inspector-reg");
+        let config = reg.join(".lake/config/0");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("lakefile.olean"), "prebuilt").unwrap();
+        fs::write(
+            reg.join("lake-manifest.json"),
+            r#"{"packages":[{"type":"git","name":"Example","configFile":"Custom.lean"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            reg.join(".lake/package-overrides.json"),
+            r#"{"packages":[{"type":"path","dir":"../Example","configFile":"Extra"}]}"#,
+        )
+        .unwrap();
+        let input = f.host.join("module names.json");
+        let output = f.host.join("measured response.json");
+        fs::write(&input, "request").unwrap();
+        let read = |status: &str| {
+            f.runtime()
+                .arg("read-frozen-dependencies")
+                .arg(&input)
+                .arg(&output)
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .env("LAKE_BIN", "fake lake")
+                .env("FROZEN_CASE", status)
+                .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "unused")
+                .output()
+                .unwrap()
+        };
+        Fixture::assert_run(
+            f.runtime()
+                .arg("read-frozen-dependencies")
+                .arg(&input)
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
+        Fixture::assert_run(read("37"), 37, "");
+        assert!(!output.exists());
+        let writer = File::open(f.host.join(CACHE).join("install.lock")).unwrap();
+        writer.lock().unwrap();
+        Fixture::assert_run(read("0"), 1, "guard is busy");
+        writer.unlock().unwrap();
+        Fixture::assert_run(read("0"), 0, "");
+        assert_eq!(fs::read(&output).unwrap(), b"measured");
+        Fixture::assert_run(read("0"), 1, "already exists");
+        assert_eq!(fs::read(&output).unwrap(), b"measured");
+        assert_eq!(fs::read_dir(reg.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&config).unwrap().count(), 1);
+        fs::remove_file(&output).unwrap();
+        fs::write(reg.join("lake-manifest.json"), "{}").unwrap();
+        Fixture::assert_run(read("0"), 1, "missing package list");
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(reg.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_file(reg.join("lake-manifest.json")).unwrap();
+        Fixture::assert_run(read("0"), 1, "lake-manifest.json");
+        assert!(!output.exists());
+    }
+
     fn dependency_reader_entry() {
         let f = Fixture::new();
         fs::set_permissions(
@@ -1333,6 +1454,7 @@ exit 35
             frozen_entry,
             public_build_entry,
             dependency_reader_entry,
+            frozen_dependency_reader,
             cache_preparation_entry,
             cache_ensure_entries,
             installed_cache_ensure,

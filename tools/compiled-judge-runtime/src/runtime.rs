@@ -63,7 +63,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | read-dependencies REQUEST_DIR | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ...]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | read-dependencies REQUEST_DIR | read-frozen-dependencies REQUEST OUTPUT | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ...]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -570,7 +570,7 @@ mod native {
         Ok(run_driver(&mut reader, "dotnet", guard))
     }
 
-    fn lake_reader(root: &Path, package: &Path) -> Result<Command> {
+    fn managed_reader(root: &Path, package: &Path) -> Result<Command> {
         let adapter = package.join(GIT_ADAPTER);
         require_file(&adapter)?;
         if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
@@ -648,6 +648,11 @@ mod native {
             .env("GIT_CONFIG_COUNT", (index + 1).to_string())
             .arg(&dll)
             .arg("with-cache-reader");
+        Ok(reader)
+    }
+
+    fn lake_reader(root: &Path, package: &Path) -> Result<Command> {
+        let mut reader = managed_reader(root, package)?;
         if let Some(donor) =
             env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|path| !path.is_empty())
         {
@@ -656,6 +661,7 @@ mod native {
         Ok(reader)
     }
 
+    mod frozen;
     mod public_build;
 
     fn read_dependencies(root: &Path, package: &Path, request: &OsStr, guard: &File) -> Result<u8> {
@@ -727,6 +733,10 @@ mod native {
 
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
+        // Measurements consume the report's prepared workspace. Never activate a new one.
+        if matches!(entry, Entry::ReadFrozen) {
+            return frozen::read(&root, &targets[0], &targets[1]);
+        }
         if !accepts_archive(&entry) {
             check_host(&root, &entry)?;
         }
@@ -783,6 +793,7 @@ mod native {
         paths.extend(OVERRIDES.map(PathBuf::from));
 
         let (mut driver, name) = match entry {
+            Entry::ReadFrozen => unreachable!("measurement never stages a runtime snapshot"),
             Entry::Judge => {
                 directories(package, Path::new("managed"), false)?;
                 let managed = package.join("managed");
@@ -879,6 +890,12 @@ mod native {
             return make_proxy(&args);
         }
         match args.as_slice() {
+            [flag, input, output] if flag == "--frozen-lake" => {
+                return frozen::lake(input, output).unwrap_or_else(|error| {
+                    eprintln!("prebuilt Lake workspace: {error}");
+                    1
+                });
+            }
             [flag] if flag == "--help" => println!("{USAGE}"),
             [flag] if flag == "--version" => {
                 println!(
@@ -894,6 +911,7 @@ mod native {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
                     Some("read-dependencies") => Entry::ReadDependencies,
+                    Some("read-frozen-dependencies") => Entry::ReadFrozen,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,

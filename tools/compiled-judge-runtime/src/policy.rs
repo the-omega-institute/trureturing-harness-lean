@@ -36,6 +36,7 @@ pub enum Entry {
     Frozen,
     Build,
     ReadDependencies,
+    ReadFrozen,
     PrepareCache,
     EnsureCache,
     FetchMathlib,
@@ -113,6 +114,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
     (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
     (result == Some(Entry::ReadDependencies)) <==> (suffix_count == 2 && requested == Entry::ReadDependencies),
+    (result == Some(Entry::ReadFrozen)) <==> (suffix_count == 3 && requested == Entry::ReadFrozen),
     (result == Some(Entry::EnsureCache)) <==> (suffix_count == 1 && requested == Entry::EnsureCache),
     (result == Some(Entry::FetchMathlib)) <==> (suffix_count == 1 && requested == Entry::FetchMathlib),
     (result == Some(Entry::FetchMathlibRoots)) <==> (suffix_count >= 2 && requested == Entry::FetchMathlibRoots),
@@ -123,6 +125,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     (result == None::<Entry>) <==> (suffix_count > 0
         && requested != Entry::Build
         && !(suffix_count == 2 && requested == Entry::ReadDependencies)
+        && !(suffix_count == 3 && requested == Entry::ReadFrozen)
         && !(suffix_count >= 2 && requested == Entry::FetchMathlibRoots)
         && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen))
         && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
@@ -132,6 +135,7 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (0, _) => Some(Entry::Judge),
         (_, Entry::Build) => Some(Entry::Build),
         (2, Entry::ReadDependencies) => Some(Entry::ReadDependencies),
+        (3, Entry::ReadFrozen) => Some(Entry::ReadFrozen),
         (1, Entry::EnsureCache) => Some(Entry::EnsureCache),
         (1, Entry::FetchMathlib) => Some(Entry::FetchMathlib),
         (count, Entry::FetchMathlibRoots) if count >= 2 => Some(Entry::FetchMathlibRoots),
@@ -139,5 +143,27 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (1, Entry::PrepareCache) => Some(Entry::PrepareCache),
         (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,
+    }
+}
+
+pub enum ConfigAction {
+    Link,
+    Block,
+    Omit,
+}
+
+/// A missing trace or any lock path must reject Lake's attempt to write.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == ConfigAction::Link) <==> (present && !lock),
+    (result == ConfigAction::Block) <==> (lock || (!present && trace)),
+    (result == ConfigAction::Omit) <==> (!present && !trace && !lock),
+))]
+pub fn config_action(present: bool, trace: bool, lock: bool) -> ConfigAction {
+    if lock || (trace && !present) {
+        ConfigAction::Block
+    } else if present {
+        ConfigAction::Link
+    } else {
+        ConfigAction::Omit
     }
 }

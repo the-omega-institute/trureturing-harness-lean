@@ -16,49 +16,15 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
 }
 
 mod measurement;
+mod planning;
 #[cfg(not(verus_keep_ghost))]
 pub use measurement::{check_batch, measure};
 #[cfg(not(verus_keep_ghost))]
+pub use planning::prepare;
+#[cfg(not(verus_keep_ghost))]
 pub(crate) use reader::{address, standard_axiom};
 #[cfg(not(verus_keep_ghost))]
-pub use reader::{apply_add, apply_repin, membership, prepare};
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == (!registered || (changed && (strict || (repin && shared))))
-))]
-fn needs_measurement(
-    registered: bool,
-    changed: bool,
-    strict: bool,
-    repin: bool,
-    shared: bool,
-) -> bool {
-    if !registered {
-        true
-    } else if !changed {
-        false
-    } else {
-        strict || (repin && shared)
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn measurement_modes() {
-    for mask in 0..32 {
-        let [registered, changed, strict, repin, shared] =
-            [1, 2, 4, 8, 16].map(|bit| mask & bit != 0);
-        let expected = if repin {
-            !registered || changed && (strict || shared)
-        } else {
-            !registered || changed && strict
-        };
-        assert_eq!(
-            needs_measurement(registered, changed, strict, repin, shared),
-            expected
-        );
-    }
-}
+pub use reader::{apply_add, apply_repin, membership};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (mathlib_only || !previously_measured || measured)
@@ -120,9 +86,9 @@ mod reader {
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Record {
-        statement_id: String,
-        declarations: Vec<Declaration>,
+    pub(super) struct Record {
+        pub(super) statement_id: String,
+        pub(super) declarations: Vec<Declaration>,
     }
 
     #[derive(Deserialize, Serialize)]
@@ -280,7 +246,7 @@ mod reader {
         }
     }
 
-    fn decode(bytes: &[u8]) -> Option<Record> {
+    pub(super) fn decode(bytes: &[u8]) -> Option<Record> {
         let record = serde_json::from_slice::<Record>(bytes).ok()?;
         if !address(&record.statement_id)
             || !record.declarations.iter().all(Declaration::valid)
@@ -298,7 +264,7 @@ mod reader {
         (encode(&record).ok()? == bytes).then_some(record)
     }
 
-    fn encode(record: &Record) -> Result<Vec<u8>, serde_json::Error> {
+    pub(super) fn encode(record: &Record) -> Result<Vec<u8>, serde_json::Error> {
         let mut encoded = Vec::new();
         record.serialize(&mut serde_json::Serializer::with_formatter(
             &mut encoded,
@@ -325,7 +291,7 @@ mod reader {
         Ok(format!("Golden/Frozen/state/{module}.json"))
     }
 
-    fn read(root: &Path, module: &str) -> io::Result<Option<Vec<u8>>> {
+    pub(super) fn read(root: &Path, module: &str) -> io::Result<Option<Vec<u8>>> {
         let relative = relative_path(module)?;
         let mut path = root.to_path_buf();
         for part in Path::new(&relative).components() {
@@ -348,16 +314,13 @@ mod reader {
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Plan {
-        module: String,
+    pub(super) struct Plan {
+        pub(super) module: String,
         #[serde(default)]
-        mathlib_only: bool,
-        previous: Option<String>,
-        candidate: String,
+        pub(super) mathlib_only: bool,
+        pub(super) previous: Option<String>,
+        pub(super) candidate: String,
     }
-
-    mod planning;
-    pub use planning::prepare;
 
     fn check_measurements(
         module: &str,

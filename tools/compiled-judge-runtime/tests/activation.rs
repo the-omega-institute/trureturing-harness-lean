@@ -398,6 +398,10 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             "python3" if args.iter().any(|arg| arg == "--report-selection") => {
                 let retired = !host().join("Meta/tools-release.json").exists();
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                assert_eq!(
+                    PathBuf::from(env::var_os("TRURETURING_REPORT_FRONTIER").unwrap()),
+                    package.join(RUNTIME).canonicalize().unwrap()
+                );
                 let script = if retired {
                     assert_eq!(args[0], "-I");
                     assert_eq!(
@@ -1043,6 +1047,50 @@ sys.exit(17)
         }
     }
 
+    fn report_frontiers() {
+        let f = Fixture::new();
+        let invoke = |input: &str| {
+            let mut child = Command::new(f.package.join(RUNTIME))
+                .arg("report-frontiers")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let graph = r#"[["A"],["A","B","C","X","U","V"],{"A":["B","C"],"B":["X"],"C":["X"],"U":["V"],"V":["U"]}]"#;
+        let mixed = invoke(&format!(
+            "{graph}\n{{}}\n{{\"B\":[\"B\",\"X\"]}}\n{{}}\n{{}}\n"
+        ));
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&mixed.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(mixed, 0, "");
+        assert_eq!(
+            replies,
+            vec![
+                serde_json::json!({"request":["A"]}),
+                serde_json::json!({"request":["B","C"]}),
+                serde_json::json!({"request":["U"]}),
+                serde_json::json!({"request":["V"]}),
+                serde_json::json!({"visited":["A","B","C","U","V"],"covered":["B","X"]}),
+            ]
+        );
+        for bad in [r#"{"B":["B"]}"#, r#"{"A":["B"]}"#] {
+            let output = invoke(&format!("{graph}\n{bad}\n"));
+            assert_eq!(output.status.code(), Some(1));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("visited"));
+        }
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -1061,6 +1109,7 @@ sys.exit(17)
             cache_ensure_entries,
             isolated_report_reader,
             pr_report_selection,
+            report_frontiers,
         ] {
             test();
         }

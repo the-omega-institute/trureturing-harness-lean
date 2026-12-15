@@ -491,6 +491,10 @@ mod native {
         };
         restore
             .current_dir(root)
+            .env(
+                "TRURETURING_REPORT_FRONTIER",
+                env::current_exe()?.canonicalize()?,
+            )
             .arg("-B")
             .arg(script)
             .args(["--actions-only", "--report-selection"])
@@ -658,6 +662,12 @@ mod native {
             return make_proxy(&args);
         }
         match args.as_slice() {
+            [flag] if flag == "report-frontiers" => {
+                if let Err(error) = crate::frontier::run() {
+                    eprintln!("report-frontiers: {error}");
+                    return 1;
+                }
+            }
             [flag] if flag == "--help" => println!("{USAGE}"),
             [flag] if flag == "--version" => {
                 println!(

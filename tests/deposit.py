@@ -1,4 +1,5 @@
 """Exercise deposit orchestration with mocked Git, Make and ledger executables."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,32 @@ QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
 
 
 class DepositFixture(unittest.TestCase):
+    def test_material_stream_requires_both_digests_and_complete_utf8(self):
+        def address(data):
+            return "sha256:" + hashlib.sha256(b"trureturing:statement:v1\0" + data).hexdigest()
+
+        def frame(text):
+            data = text.encode()
+            doc = dict(declaration_name_key="x", kind="theorem", module_path="D5/A.lean",
+                       schema="declaration-statement-v1", statement_material=text)
+            body = json.dumps(doc, sort_keys=True, ensure_ascii=False).encode() + b"\n"
+            row = dict(path=doc["module_path"], kind=doc["kind"], name_key="x",
+                       length=len(data), address=address(data), statement_id=address(body))
+            return json.dumps(row).encode() + b"\n" + data
+
+        def run(data):
+            return subprocess.run([PROGRAM, "check-materials"], input=data, capture_output=True)
+
+        stream = frame("") + frame("a" * 65535 + "\u03b1\n\"\\") + frame("x")
+        good = run(stream)
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(good.stdout, b"accepted 3\n")
+        for broken in [stream[:-1], stream[:-1] + b"\xff", stream[:-1] + b"\xf0",
+                       stream[:-1] + b"y", stream.replace(b"D5/A", b"D5/B"), stream + b"{"]:
+            result = run(broken)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, b"")
+
     def test_measurement_batch_rejects_duplicate_fields_before_output(self):
         (self.root / "official.json").write_text(
             '[{"module":"D5.A","imports":[],"declarations":[]}]')

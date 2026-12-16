@@ -1303,6 +1303,76 @@ sys.exit(17)
         );
     }
 
+    fn report_sources() {
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_none() {
+            return;
+        }
+        let f = Fixture::new();
+        let script = r#"
+import hashlib, io, json, pathlib, subprocess, sys, zipfile
+root = pathlib.Path.cwd()
+source = root / 'A.lean'
+source.write_bytes(b'theorem')
+claim = root / 'C.lean'
+claim.write_bytes(b'claim')
+digest = lambda file: 'sha256:' + hashlib.sha256(file.read_bytes()).hexdigest()
+row = dict(module='A', source_path=source.name, source_sha256=digest(source), imports=[], declarations=[])
+utility = dict(resultModule='A', modulePath=source.name, resultGid='r', claimGid='c',
+               claimSourcePath=claim.name, claimSourceSha256=digest(claim))
+def bundle(bad=False):
+    raw = 'raw-lean-report.json'
+    data = (json.dumps(dict(schema='stratalint-raw-lean-report-v4', modules=[row]), sort_keys=True)+'\n').encode()
+    origin = dict(module='A', report_sha256='0'*64 if bad else hashlib.sha256(data).hexdigest(),
+                  input_projection=dict(schema='stratalint-judge-input-projection-v1',module='A',inputs=[]),
+                  producer_sources_sha256='a'*64, inspector_executable_sha256='b'*64)
+    materials = io.BytesIO()
+    with zipfile.ZipFile(materials, 'w'):
+        pass
+    with zipfile.ZipFile('A.zip', 'w') as out:
+        out.writestr(raw, data)
+        out.writestr(raw+'.materials.zip', materials.getvalue())
+        out.writestr(raw+'.provenance.json', json.dumps(origin))
+
+with subprocess.Popen([sys.argv[1], 'report-archive-checks'], text=True, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE) as worker:
+    def check(expected, obligation=None, module='A', path=source.name):
+        args = [str(root), str(root/'A.zip'), module, path, obligation]
+        print(json.dumps(['report-source', args]), file=worker.stdin, flush=True)
+        assert json.loads(worker.stdout.readline()) is expected, args
+    bundle(True)
+    check(False)
+    bundle()
+    check(True)
+    check(False, utility)
+    check(False, module='B')
+    check(False, path='../A.lean')
+    row['utility_refutation'] = dict(claim_gid='c', result_gid='r', claim_source_path=claim.name,
+                                   claim_source_sha256=digest(claim), is_closed_negation=True)
+    bundle()
+    check(False)
+    check(True, utility)
+    check(False, dict(utility, claimGid='other'))
+    claim.write_bytes(b'stale')
+    check(False, utility)
+    claim.write_bytes(b'claim')
+    source.write_bytes(b'changed')
+    check(False, utility)
+    source.write_bytes(b'theorem')
+    check(True, utility)
+    real = claim.rename('linked.lean')
+    claim.symlink_to(real)
+    check(False, utility)
+assert worker.returncode == 0
+"#;
+        let output = Command::new("python3")
+            .current_dir(&f.host)
+            .args(["-I", "-B", "-c", script])
+            .arg(f.package.join(RUNTIME))
+            .output()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+    }
+
     fn report_fingerprints() {
         use serde_json::json;
         use sha2::{Digest, Sha256};
@@ -1527,6 +1597,7 @@ sys.exit(17)
             report_fact_inputs,
             report_archives,
             report_fingerprints,
+            report_sources,
             report_traces,
             report_shards,
         ] {

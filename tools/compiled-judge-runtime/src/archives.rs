@@ -64,6 +64,20 @@ fn dispatch_lane(count: usize, overlap: bool) -> bool {
     count > 0 && !overlap
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (canonical && 0 < count <= 64),
+))]
+fn wave_layout(canonical: bool, count: usize) -> bool {
+    canonical && count > 0 && count <= 64
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (count > 0 && all_available && owners_unique),
+))]
+fn wave_lane(count: usize, all_available: bool, owners_unique: bool) -> bool {
+    count > 0 && all_available && owners_unique
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -115,6 +129,25 @@ mod native {
                 return Ok(json!("conflict"));
             }
             occupied.extend(names);
+        }
+        Ok(json!("admit"))
+    }
+
+    fn wave(request: Value) -> Result<Value, Box<dyn Error>> {
+        type Lane = (Vec<String>, Vec<String>);
+        let (canonical, mut available, lanes): (bool, BTreeSet<String>, Vec<Lane>) =
+            serde_json::from_value(request)?;
+        if !super::wave_layout(canonical, lanes.len()) {
+            return Ok(json!("layout"));
+        }
+        let mut claimed = BTreeSet::new();
+        for (names, owners) in lanes {
+            // Each known module and physical owner can be claimed only once per wave.
+            let modules_ok = names.iter().all(|name| available.remove(name));
+            let owners_ok = owners.into_iter().all(|owner| claimed.insert(owner));
+            if !super::wave_lane(names.len(), modules_ok, owners_ok) {
+                return Ok(json!("conflict"));
+            }
         }
         Ok(json!("admit"))
     }
@@ -318,6 +351,7 @@ mod native {
                 "report-unit-row" => crate::inputs::unit_row(request).unwrap_or(Value::Null),
                 "report-publication" => publication(request).unwrap_or(Value::Null),
                 "report-dispatch" => dispatch(request).unwrap_or(Value::Null),
+                "report-wave" => wave(request).unwrap_or(Value::Null),
                 "report-index" => published_reports(request).unwrap_or(Value::Null),
                 "report-owners" => compiler_owners(request).unwrap_or(Value::Null),
                 "report-hash-stream" => {

@@ -1876,6 +1876,41 @@ for line in sys.stdin:
                 expected
             );
         }
+        let names: Vec<_> = (0..65).map(|i| format!("A{i}")).collect();
+        let lanes: Vec<_> = names.iter().map(|name| json!([[name], []])).collect();
+        for (request, expected) in [
+            (json!([true, &names, &lanes[..64]]), json!("admit")),
+            (json!([true, names, lanes]), json!("layout")),
+            (json!([false, ["A"], [[["A"], []]]]), json!("layout")),
+            (json!([true, ["A"], [[[], []]]]), json!("conflict")),
+            (json!([true, ["A"], [[["B"], []]]]), json!("conflict")),
+            (json!([true, ["A"], [[["A", "A"], []]]]), json!("conflict")),
+            (
+                json!([true, ["A"], [[["A"], ["x", "x"]]]]),
+                json!("conflict"),
+            ),
+            (
+                json!([true, ["A"], [[["A"], []], [["A"], []]]]),
+                json!("conflict"),
+            ),
+            (
+                json!([true, ["A", "B"], [[["A"], ["x"]], [["B"], ["x"]]]]),
+                json!("conflict"),
+            ),
+            (json!([true, ["A"], [[["A"], [null]]]]), json!(null)),
+            (
+                json!([true, ["A", "B"], [[["A"], ["x"]], [["B"], []]]]),
+                json!("admit"),
+            ),
+        ] {
+            writeln!(input, "{}", json!(["report-wave", request])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                expected
+            );
+        }
         drop(input);
         assert!(child.wait().unwrap().success());
     }

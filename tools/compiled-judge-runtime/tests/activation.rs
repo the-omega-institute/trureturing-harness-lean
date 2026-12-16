@@ -1245,6 +1245,64 @@ sys.exit(17)
         assert!(!f.package.join("stage-0").join(&files[3]).exists());
     }
 
+    fn report_traces() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let stage = f.package.join("stage");
+        let live = f.package.join("live");
+        let base = "lean-inspector/modules";
+        fs::create_dir_all(stage.join(base)).unwrap();
+        fs::create_dir_all(live.join(base)).unwrap();
+        let key = "abc0123456789def";
+        let trace = json!({"schemaVersion":1,"depHash":key,"outputs":format!("{key}.zip")});
+        for name in ["A", "B", "C"] {
+            fs::write(
+                stage.join(base).join(format!("{name}.zip.trace")),
+                trace.to_string(),
+            )
+            .unwrap();
+            fs::write(stage.join(base).join(format!("{name}.zip.hash")), key).unwrap();
+        }
+        fs::write(
+            stage.join(base).join("B.zip.trace"),
+            r#"{"x":{"a":1,"a":2},"depHash":"abc0123456789def","outputs":"abc0123456789def.zip"}"#,
+        )
+        .unwrap();
+        fs::write(stage.join(base).join("C.zip.hash"), "ABC0123456789DEF").unwrap();
+        fs::write(live.join(base).join("A.zip.trace"), "{}").unwrap();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for request in [
+            json!(["report-traces", [stage, live, ["A"], false]]),
+            json!(["report-traces", [stage, live, ["B"], false]]),
+            json!(["report-traces", [stage, live, ["C"], false]]),
+            json!(["report-traces", [stage, live, ["A"], true]]),
+            json!(["report-readings",[{"A":key},["B"],[],[key,"valid"]]]),
+            json!(["report-readings",[{"A":key},["B"],[],[key,"invalid"]]]),
+            json!(["report-readings",[{"A":key},["B"],[],[key]]]),
+            json!(["report-readings",[{"A":key},[],[],["abc0123456789dee"]]]),
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(
+            json!(replies),
+            json!([[{"A":key},["A"],["A"]],null,null,[{},["A"],["A"]],[],["B"],null,null])
+        );
+    }
+
     fn report_archives() {
         use serde_json::json;
         let f = Fixture::new();
@@ -1422,6 +1480,7 @@ sys.exit(17)
             report_frontiers,
             report_fact_inputs,
             report_archives,
+            report_traces,
             report_shards,
         ] {
             test();

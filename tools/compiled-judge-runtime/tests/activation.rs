@@ -1054,9 +1054,9 @@ sys.exit(17)
     fn report_fact_inputs() {
         use sha2::{Digest, Sha256};
         let f = Fixture::new();
-        let run = |request: serde_json::Value| {
+        let invoke = |command: &str, request: serde_json::Value| {
             let mut child = Command::new(f.package.join(RUNTIME))
-                .arg("report-fact-inputs")
+                .arg(command)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1070,6 +1070,7 @@ sys.exit(17)
                 .unwrap();
             child.wait_with_output().unwrap()
         };
+        let run = |request| invoke("report-fact-inputs", request);
         let own = "a".repeat(64);
         let request = serde_json::json!([null,
             {"A":["Compiler"],"Compiler":["B","external"],"B":[],"U":[],"V":[],"Bad":[],"Blocked":["Bad"]},
@@ -1093,6 +1094,32 @@ sys.exit(17)
         );
         assert_eq!(answer[0], serde_json::json!({"A":a,"B":b}));
         assert_eq!(answer[1]["A"], serde_json::json!(["B"]));
+        let check = |request| invoke("report-assigned-facts", request);
+        let lane = serde_json::json!([null, {"A":a}, {"A":own}, {"A":{"B":b}}]);
+        let checked = check(lane.clone());
+        assert!(checked.status.success(), "{checked:?}");
+        let graph: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+        assert_eq!(graph, serde_json::json!([answer[0], {"A":["B"]}]));
+        let mut wrong_producer = lane.clone();
+        wrong_producer[0] = serde_json::json!(own);
+        Fixture::assert_run(check(wrong_producer), 1, "protected input");
+        let mut incomplete = lane.clone();
+        incomplete[3] = serde_json::json!({});
+        Fixture::assert_run(check(incomplete), 1, "incomplete");
+        let mut conflict =
+            serde_json::json!([null,{"A":a,"B":b},{"A":own,"B":own},{"A":{"B":b},"B":{}}]);
+        assert!(check(conflict.clone()).status.success());
+        conflict[3]["A"]["B"] = serde_json::json!(own);
+        Fixture::assert_run(check(conflict), 1, "inconsistent");
+        for parents in [
+            serde_json::json!({"A":a}),
+            serde_json::json!({"B..C":b}),
+            serde_json::json!({"B":"A".repeat(64)}),
+        ] {
+            let mut bad = lane.clone();
+            bad[3]["A"] = parents;
+            Fixture::assert_run(check(bad), 1, "invalid or inconsistent");
+        }
         let mut cyclic = request;
         cyclic[1]["B"] = serde_json::json!(["A"]);
         Fixture::assert_run(run(cyclic), 1, "cycle in compiler imports");

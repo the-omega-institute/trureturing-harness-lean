@@ -144,6 +144,13 @@ pub fn compose_report(raw: bool, ready: usize, parents: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (regular && size > 0 && size <= 134217728),
+))]
+pub fn report_manifest(regular: bool, size: u64) -> bool {
+    regular && size > 0 && size <= 134217728
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (header.len() == 75 && key.len() == 64 &&
         header@[0] == 31 && header@[1] == 139 && header@[2] == 8 && header@[3] == 8 &&
         header@[74] == 0 && (forall|i: int| 0 <= i < key.len() ==>

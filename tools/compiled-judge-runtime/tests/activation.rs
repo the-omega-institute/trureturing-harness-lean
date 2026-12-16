@@ -1132,6 +1132,99 @@ sys.exit(17)
         assert_eq!(answer[0]["\u{1f600}"], format!("{digest:x}"));
     }
 
+    fn report_shards() {
+        use flate2::{Compression, GzBuilder};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        let f = Fixture::new();
+        let key = "a".repeat(64);
+        let mut manifest = serde_json::Map::new();
+        let mut files = vec![];
+        for name in ["A", "B"] {
+            let paths: Vec<_> = [".zip", ".zip.hash", ".zip.trace"]
+                .iter()
+                .map(|s| format!("lean-inspector/modules/{name}{s}"))
+                .collect();
+            manifest.insert(
+                name.to_owned(),
+                json!({"build":".","report":true,"paths":paths}),
+            );
+            files.extend(paths);
+        }
+        let pack = |name: &str, n: usize| {
+            let path = f.package.join(name);
+            let compressed = GzBuilder::new()
+                .filename(key.as_bytes())
+                .write(Vec::new(), Compression::fast());
+            let mut tar = tar::Builder::new(compressed);
+            let mut add = |path: &str, bytes: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, path, bytes).unwrap();
+            };
+            add(
+                "shard-members.json",
+                &serde_json::to_vec(&manifest).unwrap(),
+            );
+            for path in &files[..n] {
+                add(path, b"report");
+            }
+            let raw = tar.into_inner().unwrap().finish().unwrap();
+            fs::write(&path, &raw).unwrap();
+            (path, raw.len(), format!("{:x}", Sha256::digest(raw)))
+        };
+        let (path, size, digest) = pack("one.tar.gz", files.len());
+        let (incomplete, short, short_key) = pack("two.tar.gz", files.len() - 1);
+        let link = f.package.join("link.tar.gz");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for (i, (source, length, sha, fp)) in [
+            (&path, size, &digest, &key),
+            (&path, size + 1, &digest, &key),
+            (&path, size, &key, &key),
+            (&path, size, &digest, &digest),
+            (&incomplete, short, &short_key, &key),
+            (&link, size, &digest, &key),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stage = f.package.join(format!("stage-{i}"));
+            writeln!(
+                input,
+                "{}",
+                json!([
+                    "report-shard",
+                    [source, length, sha, fp, ["A", "B"], ["A"], stage]
+                ])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(replies.len(), 6);
+        assert_eq!(replies[0]["members"]["A"], manifest["A"]["paths"]);
+        assert!(replies[1..].iter().all(|r| r.get("error").is_some()));
+        assert_eq!(
+            fs::read(f.package.join("stage-0").join(&files[0])).unwrap(),
+            b"report"
+        );
+        assert!(!f.package.join("stage-0").join(&files[3]).exists());
+    }
+
     fn report_archives() {
         use serde_json::json;
         let f = Fixture::new();
@@ -1309,6 +1402,7 @@ sys.exit(17)
             report_frontiers,
             report_fact_inputs,
             report_archives,
+            report_shards,
         ] {
             test();
         }

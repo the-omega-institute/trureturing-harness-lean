@@ -9,6 +9,8 @@ mod frontier;
 #[cfg(not(verus_keep_ghost))]
 mod inputs;
 mod policy;
+#[cfg(not(verus_keep_ghost))]
+mod report_shard;
 mod runtime;
 
 #[cfg(verus_keep_ghost)]

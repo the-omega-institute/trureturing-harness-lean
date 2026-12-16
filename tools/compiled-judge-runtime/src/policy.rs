@@ -178,6 +178,36 @@ pub fn report_key_length(characters: usize) -> bool {
     characters <= 512
 }
 
+pub enum PublishedReport {
+    Restore,
+    Candidate,
+    Skip,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == PublishedReport::Restore) <==> (current && (separate || reports) && matching),
+    (result == PublishedReport::Candidate) <==> (current && separate && !matching && capture),
+    (result == PublishedReport::Skip) <==> (!current || (!separate && !reports)
+        || (!matching && (!separate || !capture))),
+))]
+pub fn published_report(
+    current: bool,
+    separate: bool,
+    reports: bool,
+    matching: bool,
+    capture: bool,
+) -> PublishedReport {
+    if !current || (!separate && !reports) {
+        PublishedReport::Skip
+    } else if matching {
+        PublishedReport::Restore
+    } else if separate && capture {
+        PublishedReport::Candidate
+    } else {
+        PublishedReport::Skip
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (source && expected == present && (!expected || bound)),
 ))]

@@ -1482,6 +1482,53 @@ for line in sys.stdin:
         );
     }
 
+    fn published_report_selection() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let rows = json!({
+            "A":["x",["x","Z",true]],
+            "B":["y",["y","A",false]],
+            "C":["z",["old","Z",true]],
+            "D":[null,["old","A",true]],
+            "E":["k",null],
+            "F":["z",["z","Z",true]]
+        });
+        for (separate, capture) in [(true, true), (true, false), (false, true)] {
+            writeln!(
+                input,
+                "{}",
+                json!(["report-index", [separate, capture, rows]])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let mut misses =
+            json!({"C":"report-key-mismatch","D":"missing-key","E":"published-target-unavailable"});
+        assert_eq!(
+            replies[0],
+            json!([[["Z", ["A", "C", "F"]], ["A", ["B"]]], ["C"], misses])
+        );
+        assert_eq!(
+            replies[1],
+            json!([[["Z", ["A", "F"]], ["A", ["B"]]], [], misses])
+        );
+        misses["B"] = json!("missing-key");
+        assert_eq!(replies[2], json!([[["Z", ["A", "F"]]], [], misses]));
+    }
+
     fn report_fingerprints() {
         use serde_json::json;
         use sha2::{Digest, Sha256};
@@ -1708,6 +1755,7 @@ for line in sys.stdin:
             report_fingerprints,
             report_sources,
             report_rows_and_hash_stream,
+            published_report_selection,
             report_traces,
             report_shards,
         ] {

@@ -6,6 +6,43 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 
 type Candidate = (String, String, Value, Value, Value);
+type Indexed = BTreeMap<String, (Option<String>, Option<(String, String, bool)>)>;
+
+fn published_reports(request: Value) -> Result<Value, Box<dyn Error>> {
+    use policy::PublishedReport;
+    let (separate, capture, rows): (bool, bool, Indexed) = serde_json::from_value(request)?;
+    let mut reasons = BTreeMap::new();
+    let mut candidates = BTreeSet::new();
+    let mut groups = Vec::<(String, Vec<String>)>::new();
+    let mut positions = BTreeMap::new();
+    // Keep first-member shard order for bounded downloads and partial failures.
+    for (name, (current, published)) in rows {
+        let Some((key, owner, reports)) = published else {
+            reasons.insert(name, "published-target-unavailable");
+            continue;
+        };
+        let available = current.as_ref().is_some_and(|key| !key.is_empty());
+        let matching = current.as_ref() == Some(&key);
+        if !available || (!separate && !reports) {
+            reasons.insert(name.clone(), "missing-key");
+        } else if !matching {
+            reasons.insert(name.clone(), "report-key-mismatch");
+        }
+        match policy::published_report(available, separate, reports, matching, capture) {
+            PublishedReport::Skip => continue,
+            PublishedReport::Candidate => {
+                candidates.insert(name.clone());
+            }
+            PublishedReport::Restore => {}
+        }
+        let pos = positions.entry(owner.clone()).or_insert_with(|| {
+            groups.push((owner, Vec::new()));
+            groups.len() - 1
+        });
+        groups[*pos].1.push(name);
+    }
+    Ok(json!([groups, candidates, reasons]))
+}
 
 fn candidates(rows: Vec<Candidate>) -> Value {
     // Preserve Release priority for matching mirrors. Never select a group
@@ -55,6 +92,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             "report-traces" => crate::report_trace::inspect(request).unwrap_or(Value::Null),
             "report-row" => crate::inputs::shard_row(request).unwrap_or(Value::Null),
+            "report-index" => published_reports(request).unwrap_or(Value::Null),
             "report-hash-stream" => {
                 crate::report_trace::read(&mut reader, request).unwrap_or(Value::Null)
             }

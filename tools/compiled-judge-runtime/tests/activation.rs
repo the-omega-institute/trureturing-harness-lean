@@ -24,6 +24,11 @@ fn packager() -> &'static str {
     include_str!("../package.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn report_bootstrap() -> &'static str {
+    include_str!("../restore_pr_reports.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -44,8 +49,17 @@ mod controls {
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
+    const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
+    const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
+    const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
+    const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
+    const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
+    const PLANNER: &str = "trureturing-lake-build-plan";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
         "tools/lean-inspector-reg",
@@ -102,7 +116,12 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES.lines() {
+            for name in FILES
+                .lines()
+                .chain(FROZEN_INPUTS.lines())
+                .chain(ARCHIVE_INPUTS.lines())
+                .chain([CACHE_INPUTS, CACHE_NATIVE, PR_RESTORE, PR_FACETS])
+            {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -110,6 +129,32 @@ mod controls {
                 } else {
                     fs::write(&path, name).unwrap();
                 }
+            }
+            for name in [
+                "tools/scripts/worktree/lean_generation_facets.py",
+                "tools/scripts/worktree/lean_artifact_inventory.py",
+            ] {
+                let relative = Path::new("workspace").join(name);
+                let path = package.join(&relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if let Some(measured) = &measured {
+                    fs::copy(measured.join(relative), path).unwrap();
+                } else {
+                    fs::write(path, format!("shared {name}")).unwrap();
+                }
+            }
+            if let Some(measured) = &measured {
+                fs::copy(measured.join(BUILD), package.join(BUILD)).unwrap();
+            } else {
+                fs::write(
+                    package.join(BUILD),
+                    r#"
+[[ "$1" == "--build" ]] || exit 84
+shift
+exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
+"#,
+                )
+                .unwrap();
             }
             let archive_binary = measured
                 .as_ref()
@@ -135,6 +180,8 @@ mod controls {
                 "mise",
                 "trureturing-reg-workspace",
                 DRIVER,
+                PLANNER,
+                "trureturing-frozen-refresh",
                 "make",
                 "trureturing-interface-inventory",
                 "trureturing-reg-manifest",
@@ -192,11 +239,17 @@ mod controls {
 
     fn mock_mise(args: &[String]) {
         let host = host();
-        let config = host.join("custom mise/config");
+        let tool = args.last().unwrap();
+        let config = match tool.as_str() {
+            "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
+            "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
+            _ => host.join("custom mise/config"),
+        };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
         env_assert("MISE_CEILING_PATHS", config.parent().unwrap());
-        let tool = args.last().unwrap();
         let (pin, executable) = match tool.as_str() {
+            "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
+            "http:trureturing-lake-build-plan" => ("mise.toml", Some(PLANNER)),
             "http:trureturing-reg-workspace" => {
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
             }
@@ -326,6 +379,174 @@ mod controls {
             }
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
+            "trureturing-frozen-refresh" => {
+                assert!(args.is_empty());
+                assert_eq!(env::current_dir().unwrap(), host());
+                env_assert("PATH", env::var_os("FAKE_BIN").unwrap());
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", "old");
+                env_assert("STRATALINT_NATIVE_DOTNET_CLI", "old");
+                assert!(host().join(PROBE).is_file());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                for input in FROZEN_INPUTS.lines() {
+                    assert_eq!(
+                        fs::read(host().join(input)).unwrap(),
+                        fs::read(package.join(input)).unwrap()
+                    );
+                }
+                for workspace in SPACES {
+                    assert!(host()
+                        .join(workspace)
+                        .join(".lake/package-overrides.json")
+                        .is_file());
+                }
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(17);
+            }
+            "python3"
+                if args
+                    .iter()
+                    .any(|arg| arg == "--report-selection" || arg == "--with-published") =>
+            {
+                let retired = !host().join("Meta/tools-release.json").exists();
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                assert_eq!(
+                    PathBuf::from(env::var_os("TRURETURING_REPORT_FRONTIER").unwrap()),
+                    package.join(RUNTIME).canonicalize().unwrap()
+                );
+                assert_eq!(
+                    env::var_os("TRURETURING_REPORT_FACT_INPUTS"),
+                    env::var_os("TRURETURING_REPORT_FRONTIER")
+                );
+                let script = if retired {
+                    assert_eq!(args[0], "-I");
+                    assert_eq!(
+                        env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap(),
+                        package.join("managed/StrataLint.Lean.dll")
+                    );
+                    assert!(package.join(PR_FACETS).is_file());
+                    package.join(PR_RESTORE)
+                } else {
+                    host().join(".github/scripts/restore_report_progress.py")
+                };
+                let args = &args[usize::from(retired)..];
+                assert_eq!(args.len(), 5);
+                assert_eq!(args[0], "-B");
+                assert_eq!(Path::new(&args[1]), script);
+                if args[4] == "--with-published" {
+                    assert_eq!(args[2], "--targets-file");
+                    assert_eq!(Path::new(&args[3]), host().join("published targets"));
+                    assert_eq!(env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap(), "0");
+                    for name in [
+                        "ARCHIVE",
+                        "SHARD",
+                        "TRACE",
+                        "SOURCE",
+                        "INDEX",
+                        "PROJECTIONS",
+                        "HASH_STREAM",
+                        "INSTALL",
+                    ] {
+                        env_assert(&format!("TRURETURING_REPORT_{name}"), package.join(RUNTIME));
+                    }
+                } else {
+                    assert_eq!(&args[2..4], ["--actions-only", "--report-selection"]);
+                    assert_eq!(
+                        fs::read(&args[4]).unwrap(),
+                        fs::read(host().join("protected selection.json")).unwrap()
+                    );
+                    assert_ne!(Path::new(&args[4]), host().join("protected selection.json"));
+                }
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    host()
+                        .join("tools/scripts/worktree/lean_module_cache.py")
+                        .is_file(),
+                    retired
+                );
+                println!("consumed protected report selection");
+                process::exit(17);
+            }
+            "python3" => {
+                let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
+                    panic!("cache preparation argv")
+                };
+                let expected = if options.is_empty() {
+                    "tools/lean-inspector/build_inputs.py"
+                } else {
+                    env_assert(
+                        "STRATALINT_LEAN_REGENERATION_DRIVER",
+                        PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(CACHE_NATIVE),
+                    );
+                    CACHE_INPUTS
+                };
+                assert_eq!(
+                    (no_bytecode.as_str(), script.as_str(), action.as_str()),
+                    ("-B", expected, "prepare-cache")
+                );
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    fs::read(host().join(script)).unwrap(),
+                    fs::read(PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(script))
+                        .unwrap()
+                );
+                let expected_dll = if options.is_empty() {
+                    env_assert("FULL_BUILD", "0");
+                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
+                        .join("managed/StrataLint.Lean.dll")
+                } else {
+                    assert_eq!(options, ["--regenerate"]);
+                    env_assert("FULL_BUILD", "1");
+                    PathBuf::from("invalid-override")
+                };
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected_dll);
+                env_assert("STRATALINT_LEAN_BUILD_WORK_FILE", "selected work.json");
+                env_assert("GITHUB_RUN_ATTEMPT", "3");
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(41);
+            }
+            PLANNER => {
+                assert_eq!(env::current_dir().unwrap(), host());
+                let [root, separator, targets @ ..] = args.as_slice() else {
+                    panic!("planner argv")
+                };
+                assert_eq!(Path::new(root), host());
+                assert_eq!(separator, "--");
+                if targets.is_empty() {
+                    env_assert("FULL_BUILD", "1");
+                } else {
+                    assert_eq!(targets, ["Reg.Example", "argument with space"]);
+                    env_assert("FULL_BUILD", "0");
+                }
+                let expected = env::var_os("EXPECTED_DLL").unwrap_or_else(|| {
+                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
+                        .join("managed/StrataLint.Lean.dll")
+                        .into()
+                });
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(73);
+            }
             DRIVER => mock_driver(&args),
             "make" => {
                 let reader = File::options()
@@ -492,6 +713,397 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 0, "");
     }
 
+    fn frozen_entry() {
+        let f = Fixture::new();
+        let profile = f.host.join("Meta/frozen-refresh");
+        let call = || f.runtime().arg("frozen-refresh").output().unwrap();
+        Fixture::assert_run(f.runtime().arg("other").output().unwrap(), 2, "--host-root");
+        Fixture::assert_run(
+            f.runtime()
+                .args(["frozen-refresh", "extra"])
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
+        Fixture::assert_run(call(), 1, "mise.toml");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "frozen pin").unwrap();
+        Fixture::assert_run(f.invoke(), 0, "");
+        assert!(FROZEN_INPUTS
+            .lines()
+            .all(|input| !f.host.join(input).exists()));
+
+        let project = "tools/StrataLint.Engine/StrataLint.Engine.csproj";
+        let project_path = f.host.join(project);
+        fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+        fs::write(&project_path, "unrelated project edit").unwrap();
+        Fixture::assert_run(call(), 1, "runtime file collision");
+        assert_eq!(fs::read(&project_path).unwrap(), b"unrelated project edit");
+        assert!(!f
+            .host
+            .join("tools/StrataLint.Engine/packages.lock.json")
+            .exists());
+
+        fs::copy(f.package.join(project), &project_path).unwrap();
+        let inode = fs::metadata(&project_path).unwrap().ino();
+        for _ in 0..2 {
+            Fixture::assert_run(call(), 17, "");
+            assert_eq!(fs::metadata(&project_path).unwrap().ino(), inode);
+        }
+        Fixture::assert_run(f.invoke(), 0, "");
+        let path = f.host.join(PROBE);
+        fs::write(&path, "edited launcher").unwrap();
+        Fixture::assert_run(call(), 1, "runtime file collision");
+        assert_eq!(fs::read(path).unwrap(), b"edited launcher");
+    }
+
+    fn cache_ensure_entries() {
+        let f = Fixture::new();
+        for entry in ["ensure-cache", "fetch-mathlib"] {
+            Fixture::assert_run(
+                f.runtime().args([entry, "extra"]).output().unwrap(),
+                2,
+                "--host-root",
+            );
+        }
+        let ensure = "tools/scripts/worktree/lean-cache-ensure.sh";
+        let path = env::join_paths(
+            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "0")
+                    .output()
+                    .unwrap(),
+                2,
+                "requires explicit FULL_BUILD=1",
+            );
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "1")
+                    .env("LEAN_CACHE_RESTORE_DEPENDENCIES", "bad")
+                    .output()
+                    .unwrap(),
+                2,
+                "must be 0 or 1",
+            );
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "1")
+                    .output()
+                    .unwrap(),
+                2,
+                "must be an existing absolute path",
+            );
+        }
+        for (entry, file, shell) in [
+            (
+                "ensure-cache",
+                ensure,
+                "[[ $# == 0 && -f tools/scripts/maintenance_log.py && -f tools/scripts/worktree/lean-cache-publish.sh && -f tools/scripts/worktree/lean_module_cache.py ]] || exit 25\n[[ $TRURETURING_CACHE_RUNTIME_HOST == \"$FAKE_HOST\" && $TRURETURING_CACHE_RUNTIME_PACKAGE == \"$FAKE_PACKAGE\" && $TRURETURING_CACHE_RUNTIME_FILES == \"$(<\"$FAKE_PACKAGE/runtime-files.txt\")\"$'\\n' ]] || exit 27",
+            ),
+            (
+                "fetch-mathlib",
+                PROBE,
+                "[[ $# == 4 && $1 == lake && $2 == exe && $3 == cache && $4 == get ]] || exit 26",
+            ),
+        ] {
+            let target = f.package.join(file);
+            fs::write(&target,format!("set -eu\n{shell}\n[[ $PWD == \"$FAKE_HOST\" && $STRATALINT_LEAN_PRODUCER_DLL == \"$FAKE_PACKAGE/managed/StrataLint.Lean.dll\" ]] || exit 24\nexit 71\n")).unwrap();
+            let installed = f.host.join(file);
+            if installed.exists() {
+                fs::remove_file(installed).unwrap();
+            }
+            Fixture::assert_run(
+                f.runtime()
+                    .arg(entry)
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .output()
+                    .unwrap(),
+                71,
+                "",
+            );
+        }
+    }
+
+    fn cache_root_entries() {
+        let f = Fixture::new();
+        for roots in [
+            vec![],
+            vec![""],
+            vec!["--help"],
+            vec!["--repo=foo/bar"],
+            vec!["Mathlib.*"],
+            vec!["Mathlib/Init.lean"],
+            vec!["Mathlib."],
+            vec!["Mathlib.Init", "Mathlib. Data"],
+            vec!["Mathlib.Init", "--unsafe"],
+            vec!["extra"],
+        ] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("fetch-mathlib-roots")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .args(roots)
+                    .output()
+                    .unwrap(),
+                2,
+                "",
+            );
+        }
+        assert!(!f.host.join("tools").exists());
+        fs::write(f.package.join(PROBE), r#"set -eu
+[[ $PWD == "$FAKE_HOST" && $STRATALINT_LEAN_PRODUCER_DLL == "$FAKE_PACKAGE/managed/StrataLint.Lean.dll" ]] || exit 24
+[[ $1 == lake && $2 == exe && $3 == cache && $4 == get ]] || exit 25
+shift 4
+if [[ $# == 1 && $1 == Mathlib ]]; then exit 71; fi
+if [[ $# == 2 && $1 == Mathlib.Tactic && $2 == Mathlib.Analysis.Fourier.Inversion ]]; then exit 72; fi
+if [[ $# == 1 && $1 == Mathlib.NoSuchModule ]]; then exit 1; fi
+exit 26
+"#).unwrap();
+        for (roots, code) in [
+            (vec!["Mathlib"], 71),
+            (
+                vec!["Mathlib.Tactic", "Mathlib.Analysis.Fourier.Inversion"],
+                72,
+            ),
+            (vec!["Mathlib.NoSuchModule"], 1),
+        ] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("fetch-mathlib-roots")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .args(roots)
+                    .output()
+                    .unwrap(),
+                code,
+                "",
+            );
+        }
+    }
+
+    fn cache_roots_with_issuer() {
+        let f = Fixture::new();
+        let pin = f.host.join("Meta/tools-release.json");
+        let digest = "a".repeat(64);
+        fs::write(&pin, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+        let fetch = || {
+            f.runtime()
+                .env("FULL_BUILD", "1")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .args(["fetch-mathlib-roots", "Mathlib.Init"])
+                .output()
+                .unwrap()
+        };
+        for other in [
+            vec![],
+            vec!["fetch-mathlib"],
+            vec!["ensure-cache"],
+            vec!["build", "Reg"],
+            vec!["prepare-cache"],
+            vec!["frozen-refresh"],
+        ] {
+            Fixture::assert_run(
+                f.runtime().args(other).output().unwrap(),
+                1,
+                "Meta/tools-release.json is present",
+            );
+        }
+
+        let tools = f.host.join("tools");
+        fs::create_dir(&tools).unwrap();
+        let extra = tools.join("unrelated");
+        fs::write(&extra, "keep").unwrap();
+        let lock_path = f.host.join(CACHE).join("install.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock = File::options()
+            .create_new(true)
+            .append(true)
+            .open(lock_path)
+            .unwrap();
+        let installed = f.host.join(PROBE);
+        let shipped = f.package.join(PROBE);
+        fs::remove_file(&shipped).unwrap();
+        Fixture::assert_run(fetch(), 1, PROBE);
+        let launcher = r#"set -eu
+[[ $PWD == "$FAKE_HOST" && $FULL_BUILD == 0 ]] || exit 24
+[[ $# == 5 && $1 == lake && $2 == exe && $3 == cache && $4 == get && $5 == Mathlib.Init ]] || exit 25
+exit 71
+"#;
+        fs::write(&shipped, launcher).unwrap();
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(
+            fetch(),
+            1,
+            "tools installation guard is busy or unavailable",
+        );
+        assert!(!installed.exists());
+        lock.unlock().unwrap();
+        Fixture::assert_run(fetch(), 71, "");
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(fetch(), 71, "");
+        lock.unlock().unwrap();
+
+        let stamp = tools.join(".release-sha256");
+        fs::write(&stamp, "wrong").unwrap();
+        Fixture::assert_run(fetch(), 1, "does not match Meta/tools-release.json");
+        fs::write(&stamp, format!("{digest}\n")).unwrap();
+        fs::write(&installed, "exit 99\n").unwrap();
+        let adapter = f.package.join(GIT_ADAPTER);
+        fs::remove_file(&adapter).unwrap();
+        Fixture::assert_run(fetch(), 1, GIT_ADAPTER);
+        fs::write(&adapter, "pinned adapter").unwrap();
+        Fixture::assert_run(fetch(), 1, "reader Git adapter is not executable");
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
+        let dll = f.package.join("managed/StrataLint.Lean.dll");
+        let saved = fs::read(&dll).unwrap();
+        fs::remove_file(&dll).unwrap();
+        Fixture::assert_run(fetch(), 1, "StrataLint.Lean.dll");
+        fs::write(&dll, saved).unwrap();
+        let dotnet = f.bin.join("dotnet");
+        fs::write(&dotnet, r#"#!/bin/bash
+set -eu
+[[ $PWD == "$FAKE_HOST" && $FULL_BUILD == 0 ]] || exit 24
+[[ $1 == "$STRATALINT_LEAN_PRODUCER_DLL" && $1 == "$FAKE_PACKAGE/managed/StrataLint.Lean.dll" ]] || exit 25
+[[ $2 == with-cache-reader && $3 == -- && $4 == lake && $5 == exe && $6 == cache && $7 == get && $8 == Mathlib.Init && $# == 8 ]] || exit 26
+[[ $STRATALINT_LEAN_READER_GIT == "$FAKE_BIN/git" && $PATH == "$FAKE_PACKAGE/tools/scripts/worktree/lean-git:$FAKE_BIN" ]] || exit 27
+[[ $GIT_CONFIG_COUNT == 1 && $GIT_CONFIG_KEY_0 == diff.autoRefreshIndex && $GIT_CONFIG_VALUE_0 == false ]] || exit 28
+exit 72
+"#).unwrap();
+        fs::set_permissions(dotnet, fs::Permissions::from_mode(0o755)).unwrap();
+        lock.lock().unwrap();
+        Fixture::assert_run(
+            fetch(),
+            1,
+            "tools installation guard is busy or unavailable",
+        );
+        lock.unlock().unwrap();
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(fetch(), 72, "");
+        lock.unlock().unwrap();
+        assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
+    }
+
+    fn cache_preparation_entry() {
+        let f = Fixture::new();
+        symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+        for args in [vec!["--wrong"], vec!["--regenerate", "extra"]] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("prepare-cache")
+                    .args(args)
+                    .output()
+                    .unwrap(),
+                2,
+                "--host-root",
+            );
+        }
+        assert!(!f.host.join("tools").exists());
+        for regenerate in [false, true] {
+            let mut cmd = f.runtime();
+            cmd.arg("prepare-cache")
+                .env("GITHUB_RUN_ATTEMPT", "3")
+                .env("STRATALINT_LEAN_BUILD_WORK_FILE", "selected work.json");
+            if regenerate {
+                cmd.arg("--regenerate")
+                    .env("FULL_BUILD", "1")
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", "invalid-override");
+            } else {
+                cmd.env("FULL_BUILD", "0")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            }
+            Fixture::assert_run(cmd.output().unwrap(), 41, "");
+            assert!(!f.host.join(BUILD).exists());
+            for input in FROZEN_INPUTS.lines() {
+                assert_eq!(
+                    fs::read(f.host.join(input)).unwrap(),
+                    fs::read(f.package.join(input)).unwrap()
+                );
+            }
+        }
+        let material = f.host.join(FROZEN_INPUTS.lines().next().unwrap());
+        fs::write(&material, "edited input").unwrap();
+        Fixture::assert_run(
+            f.runtime().arg("prepare-cache").output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        assert_eq!(fs::read(&material).unwrap(), b"edited input");
+    }
+
+    fn public_build_entry() {
+        let f = Fixture::new();
+        let profile = f.host.join("Meta/lake-build-plan");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "planner pin").unwrap();
+        let path = env::join_paths(
+            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let build = || {
+            let mut cmd = f.runtime();
+            cmd.arg("build")
+                .env("PATH", &path)
+                .env("LEAN_SKIP_LOCK", "1")
+                .env("FULL_BUILD", "0")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            cmd
+        };
+        let args = ["Reg.Example", "argument with space"];
+        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        let launcher = f.host.join(BUILD);
+        let original = fs::metadata(&launcher).unwrap().ino();
+        let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();
+        Fixture::assert_run(f.invoke(), 0, "");
+        let dll = f.host.join("override.dll");
+        fs::write(&dll, "custom").unwrap();
+        Fixture::assert_run(
+            build()
+                .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+                .env("EXPECTED_DLL", &dll)
+                .env("FULL_BUILD", "1")
+                .output()
+                .unwrap(),
+            73,
+            "",
+        );
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            Fixture::assert_run(
+                build().output().unwrap(),
+                2,
+                "full build requires explicit FULL_BUILD=1",
+            );
+            Fixture::assert_run(
+                build()
+                    .args(args)
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", f.host.join("absent.dll"))
+                    .output()
+                    .unwrap(),
+                2,
+                "candidate producer DLL is absent",
+            );
+        }
+        assert_eq!(fs::metadata(&launcher).unwrap().ino(), original);
+        assert_eq!(fs::metadata(f.host.join(PROBE)).unwrap().ino(), probe);
+        fs::write(&launcher, "different contents").unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        assert_eq!(fs::read(&launcher).unwrap(), b"different contents");
+    }
+
     fn exits_and_shared_snapshot() {
         let f = Fixture::new();
         Fixture::assert_run(
@@ -542,6 +1154,957 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
+    fn isolated_report_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = temp.path().join("host");
+        let readers = temp.path().join("package");
+        let scripts = host.join(".github/scripts");
+        let shared = host.join("tools/scripts/worktree");
+        for path in [&readers, &scripts, &shared] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let bootstrap = readers.join("restore_pr_reports.py");
+        fs::write(&bootstrap, super::report_bootstrap()).unwrap();
+        fs::write(
+            shared.join("lean_generation_facets.py"),
+            "raise RuntimeError('loaded older shared reader')",
+        )
+        .unwrap();
+        fs::write(shared.join("activated.py"), "value = 42").unwrap();
+        fs::write(
+            readers.join("lean_generation_facets.py"),
+            "from activated import value",
+        )
+        .unwrap();
+        fs::write(scripts.join("restore_report_progress.py"), r#"
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path.cwd() / "tools/scripts/worktree"))
+from lean_generation_facets import value
+assert value == 42 and sys.argv[1:] == ["--actions-only", "--report-selection", "protected selection"]
+sys.exit(17)
+"#).unwrap();
+        let result = Command::new("python3")
+            .current_dir(host)
+            .args(["-I", "-B"])
+            .arg(bootstrap)
+            .args([
+                "--actions-only",
+                "--report-selection",
+                "protected selection",
+            ])
+            .output()
+            .unwrap();
+        Fixture::assert_run(result, 17, "");
+    }
+
+    fn published_report_restore() {
+        for aggregate in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if aggregate {
+                fs::write(
+                    f.host.join("Meta/tools-release.json"),
+                    "existing pinned tools",
+                )
+                .unwrap();
+            }
+            let targets = f.host.join("published targets");
+            fs::write(&targets, "D5.A\n").unwrap();
+            let invoke = |path: &Path| {
+                f.runtime()
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+                    .arg("restore-published-reports")
+                    .arg(path)
+                    .output()
+                    .unwrap()
+            };
+            for path in [targets.as_path(), Path::new("published targets")] {
+                Fixture::assert_run(invoke(path), 17, "");
+            }
+            if !aggregate {
+                fs::remove_file(f.package.join(PR_FACETS)).unwrap();
+                Fixture::assert_run(invoke(&targets), 1, "lean_generation_facets.py");
+            }
+        }
+    }
+
+    fn pr_report_selection() {
+        for aggregate in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if aggregate {
+                fs::write(
+                    f.host.join("Meta/tools-release.json"),
+                    "existing pinned tools",
+                )
+                .unwrap();
+            }
+            let selection = f.host.join("protected selection.json");
+            let invoke = || {
+                f.runtime()
+                    .arg("restore-pr-reports")
+                    .arg(&selection)
+                    .output()
+                    .unwrap()
+            };
+            for invalid in [
+                r#"{"roots":["D5.A"],"members":[]}"#,
+                r#"{"roots":["D5..A"],"members":["D5..A"]}"#,
+                r#"{"roots":4,"members":[]}"#,
+                r#"{"roots":[],"members":[false]}"#,
+            ] {
+                fs::write(&selection, invalid).unwrap();
+                Fixture::assert_run(invoke(), 1, "invalid PR Report selection");
+                assert!(!f
+                    .host
+                    .join("tools/scripts/worktree/lean_module_cache.py")
+                    .exists());
+            }
+            for valid in [
+                r#"{"roots":["D5.A","D5.A"],"members":["D5.A","Utility.One-2"]}"#,
+                r#"{"roots":[],"members":[]}"#,
+            ] {
+                fs::write(&selection, valid).unwrap();
+                let observed = invoke();
+                assert_eq!(observed.stdout, b"consumed protected report selection\n");
+                Fixture::assert_run(observed, 17, "");
+            }
+            if !aggregate {
+                fs::remove_file(f.package.join("managed/StrataLint.Lean.dll")).unwrap();
+                Fixture::assert_run(invoke(), 1, "managed/StrataLint.Lean.dll");
+            }
+        }
+    }
+
+    fn report_fact_inputs() {
+        use sha2::{Digest, Sha256};
+        let f = Fixture::new();
+        let invoke = |command: &str, request: serde_json::Value| {
+            let mut child = Command::new(f.package.join(RUNTIME))
+                .arg(command)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(request.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let run = |request| invoke("report-fact-inputs", request);
+        let own = "a".repeat(64);
+        let request = serde_json::json!([null,
+            {"A":["Compiler"],"Compiler":["B","external"],"B":[],"U":[],"V":[],"Bad":[],"Blocked":["Bad"]},
+            {"A":["A"],"B":[],"U":["V"],"V":["U"],"Bad":[],"Blocked":[]},
+            {"A":own,"B":own,"U":own,"V":own,"Bad":"X".repeat(64),"Blocked":own}
+        ]);
+        let result = run(request.clone());
+        assert!(result.status.success(), "{result:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let b = format!(
+            "{:x}",
+            Sha256::digest(format!(
+                r#"["lean-report-root-facts-v1",null,"B","{own}",[]]"#
+            ))
+        );
+        let a = format!(
+            "{:x}",
+            Sha256::digest(format!(
+                r#"["lean-report-root-facts-v1",null,"A","{own}",[["B","{b}"]]]"#
+            ))
+        );
+        assert_eq!(answer[0], serde_json::json!({"A":a,"B":b}));
+        assert_eq!(answer[1]["A"], serde_json::json!(["B"]));
+        let check = |request| invoke("report-assigned-facts", request);
+        let lane = serde_json::json!([null, {"A":a}, {"A":own}, {"A":{"B":b}}]);
+        let checked = check(lane.clone());
+        assert!(checked.status.success(), "{checked:?}");
+        let graph: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+        assert_eq!(graph, serde_json::json!([answer[0], {"A":["B"]}]));
+        let mut wrong_producer = lane.clone();
+        wrong_producer[0] = serde_json::json!(own);
+        Fixture::assert_run(check(wrong_producer), 1, "protected input");
+        let mut incomplete = lane.clone();
+        incomplete[3] = serde_json::json!({});
+        Fixture::assert_run(check(incomplete), 1, "incomplete");
+        let mut conflict =
+            serde_json::json!([null,{"A":a,"B":b},{"A":own,"B":own},{"A":{"B":b},"B":{}}]);
+        assert!(check(conflict.clone()).status.success());
+        conflict[3]["A"]["B"] = serde_json::json!(own);
+        Fixture::assert_run(check(conflict), 1, "inconsistent");
+        for parents in [
+            serde_json::json!({"A":a}),
+            serde_json::json!({"B..C":b}),
+            serde_json::json!({"B":"A".repeat(64)}),
+        ] {
+            let mut bad = lane.clone();
+            bad[3]["A"] = parents;
+            Fixture::assert_run(check(bad), 1, "invalid or inconsistent");
+        }
+        let mut cyclic = request;
+        cyclic[1]["B"] = serde_json::json!(["A"]);
+        Fixture::assert_run(run(cyclic), 1, "cycle in compiler imports");
+        let escaped =
+            run(serde_json::json!([null,{"\u{1f600}":[]},{"\u{1f600}":[]},{"\u{1f600}":own}]));
+        let answer: serde_json::Value = serde_json::from_slice(&escaped.stdout).unwrap();
+        let digest = Sha256::digest(format!(
+            r#"["lean-report-root-facts-v1",null,"\ud83d\ude00","{own}",[]]"#
+        ));
+        assert_eq!(answer[0]["\u{1f600}"], format!("{digest:x}"));
+    }
+
+    fn report_shards() {
+        use flate2::{Compression, GzBuilder};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        let f = Fixture::new();
+        let key = "a".repeat(64);
+        let mut manifest = serde_json::Map::new();
+        let mut files = vec![];
+        for name in ["A", "B"] {
+            let paths: Vec<_> = [".zip", ".zip.hash", ".zip.trace"]
+                .iter()
+                .map(|s| format!("lean-inspector/modules/{name}{s}"))
+                .collect();
+            manifest.insert(
+                name.to_owned(),
+                json!({"build":".","report":true,"paths":paths}),
+            );
+            files.extend(paths);
+        }
+        let pack = |name: &str, n: usize| {
+            let path = f.package.join(name);
+            let compressed = GzBuilder::new()
+                .filename(key.as_bytes())
+                .write(Vec::new(), Compression::fast());
+            let mut tar = tar::Builder::new(compressed);
+            let mut add = |path: &str, bytes: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, path, bytes).unwrap();
+            };
+            add(
+                "shard-members.json",
+                &serde_json::to_vec(&manifest).unwrap(),
+            );
+            for path in &files[..n] {
+                add(path, b"report");
+            }
+            let raw = tar.into_inner().unwrap().finish().unwrap();
+            fs::write(&path, &raw).unwrap();
+            (path, raw.len(), format!("{:x}", Sha256::digest(raw)))
+        };
+        let (path, size, digest) = pack("one.tar.gz", files.len());
+        let (incomplete, short, short_key) = pack("two.tar.gz", files.len() - 1);
+        let link = f.package.join("link.tar.gz");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for (i, (source, length, sha, fp)) in [
+            (&path, size, &digest, &key),
+            (&path, size + 1, &digest, &key),
+            (&path, size, &key, &key),
+            (&path, size, &digest, &digest),
+            (&incomplete, short, &short_key, &key),
+            (&link, size, &digest, &key),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stage = f.package.join(format!("stage-{i}"));
+            writeln!(
+                input,
+                "{}",
+                json!([
+                    "report-shard",
+                    [source, length, sha, fp, ["A", "B"], ["A"], stage]
+                ])
+            )
+            .unwrap();
+        }
+        let live = f.package.join("live");
+        let stage = f.package.join("stage-0");
+        fs::create_dir_all(live.join("lean-inspector/modules")).unwrap();
+        fs::write(live.join(&files[0]), b"wrong!").unwrap();
+        fs::write(live.join(&files[5]), b"trace").unwrap();
+        let groups = json!({"A":manifest["A"]["paths"],"B":manifest["B"]["paths"]});
+        let selected = json!({"A":manifest["A"]["paths"]});
+        let rollback = f.package.join("rollback");
+        let installed = f.package.join("installed");
+        let unsafe_stage = f.package.join("unsafe");
+        fs::create_dir_all(unsafe_stage.join("lean-inspector/modules")).unwrap();
+        fs::write(unsafe_stage.join(&files[0]), b"report").unwrap();
+        symlink(stage.join(&files[1]), unsafe_stage.join(&files[1])).unwrap();
+        let collision = f.package.join("collision");
+        fs::create_dir_all(collision.join("lean-inspector/modules")).unwrap();
+        fs::write(collision.join(&files[0]), b"report").unwrap();
+        fs::write(collision.join("preserve"), b"existing").unwrap();
+        let projected = f.package.join("projected");
+        let out = f.package.join("projected-build");
+        let unsafe_lock = f.package.join("unsafe-lock");
+        fs::create_dir_all(unsafe_lock.join("lean-inspector")).unwrap();
+        symlink(
+            collision.join("preserve"),
+            unsafe_lock.join("lean-inspector/report-candidates.lock"),
+        )
+        .unwrap();
+        let selection = json!([path, size, digest, key, ["A", "B"], ["A", "B"], projected]);
+        let proof = json!({"projection":{"inputs":[],"module":"B"}});
+        for request in [
+            json!(["report-members", path]),
+            json!(["report-members", link]),
+            json!(["report-conflicts", [live, stage, groups, []]]),
+            json!(["report-conflicts", [live, stage, groups, ["B"]]]),
+            json!(["report-conflicts",[f.package,stage,{"A":["link.tar.gz"]},[]]]),
+            json!(["report-install", [rollback, stage, groups, []]]),
+            json!(["report-install", [rollback, unsafe_stage, selected, []]]),
+            json!(["report-install", [rollback, stage, {"A":["outside"]}, []]]),
+            json!(["report-install", [collision, unsafe_stage, selected, []]]),
+            json!(["report-install", [live, stage, selected, []]]),
+            json!(["report-install", [installed, stage, selected, []]]),
+            json!(["report-install", [installed, stage, selected, []]]),
+            json!(["report-projection-shard", [selection, ["C"]]]),
+            json!(["report-projection-shard", [selection, ["B"]]]),
+            json!(["report-projections", [projected, out, ["../B"], {}]]),
+            json!(["report-projections", [projected, unsafe_lock, ["B"], {}]]),
+            json!(["report-projections", [projected, out, ["B"], {"B": proof}]]),
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(replies.len(), 23);
+        assert_eq!(replies[0]["members"]["A"], manifest["A"]["paths"]);
+        assert!(replies[1..6].iter().all(|r| r.get("error").is_some()));
+        assert_eq!(replies[6], json!(["A", "B"]));
+        assert!(replies[7].is_null());
+        assert_eq!(replies[8], json!([["B"], [files[3], files[4]]]));
+        assert_eq!(replies[9], json!([[], []]));
+        assert!(replies[10].is_null());
+        assert!(replies[11..15].iter().all(serde_json::Value::is_null));
+        assert!(!rollback.exists());
+        assert_eq!(fs::read(collision.join(&files[0])).unwrap(), b"report");
+        assert_eq!(fs::read(collision.join("preserve")).unwrap(), b"existing");
+        assert_eq!(replies[15], json!([]));
+        assert_eq!(fs::read(live.join(&files[0])).unwrap(), b"wrong!");
+        assert!(!live.join(&files[1]).exists());
+        assert_eq!(replies[16..18], [json!(["A"]), json!(["A"])]);
+        assert!(replies[18].get("error").is_some());
+        assert_eq!(replies[19]["members"], selected);
+        assert!(replies[20].is_null() && replies[21].is_null());
+        assert_eq!(replies[22], json!(true));
+        let area = out.join("lean-inspector/report-candidates");
+        for suffix in [".zip", ".zip.hash", ".zip.trace"] {
+            assert_eq!(
+                fs::read(area.join(format!("B{suffix}"))).unwrap(),
+                b"report"
+            );
+            assert!(projected
+                .join(format!("lean-inspector/modules/A{suffix}"))
+                .is_file());
+            assert!(!out
+                .join(format!("lean-inspector/modules/B{suffix}"))
+                .exists());
+        }
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(area.join("B.classification.json")).unwrap()).unwrap();
+        assert_eq!(stored, proof);
+        for path in &files[..3] {
+            assert_eq!(
+                fs::metadata(installed.join(path)).unwrap().ino(),
+                fs::metadata(stage.join(path)).unwrap().ino()
+            );
+        }
+        assert_eq!(
+            fs::read(f.package.join("stage-0").join(&files[0])).unwrap(),
+            b"report"
+        );
+        assert!(!f.package.join("stage-0").join(&files[3]).exists());
+    }
+
+    fn report_traces() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let stage = f.package.join("stage");
+        let live = f.package.join("live");
+        let base = "lean-inspector/modules";
+        fs::create_dir_all(stage.join(base)).unwrap();
+        fs::create_dir_all(live.join(base)).unwrap();
+        let key = "abc0123456789def";
+        let trace = json!({"schemaVersion":1,"depHash":key,"outputs":format!("{key}.zip")});
+        for name in ["A", "B", "C"] {
+            fs::write(
+                stage.join(base).join(format!("{name}.zip.trace")),
+                trace.to_string(),
+            )
+            .unwrap();
+            fs::write(stage.join(base).join(format!("{name}.zip.hash")), key).unwrap();
+        }
+        fs::write(
+            stage.join(base).join("B.zip.trace"),
+            r#"{"x":{"a":1,"a":2},"depHash":"abc0123456789def","outputs":"abc0123456789def.zip"}"#,
+        )
+        .unwrap();
+        fs::write(stage.join(base).join("C.zip.hash"), "ABC0123456789DEF").unwrap();
+        fs::write(live.join(base).join("A.zip.trace"), "{}").unwrap();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for request in [
+            json!(["report-traces", [stage, live, ["A"], false]]),
+            json!(["report-traces", [stage, live, ["B"], false]]),
+            json!(["report-traces", [stage, live, ["C"], false]]),
+            json!(["report-traces", [stage, live, ["A"], true]]),
+            json!(["report-readings",[{"A":key},["B"],[],[key,"valid"]]]),
+            json!(["report-readings",[{"A":key},["B"],[],[key,"invalid"]]]),
+            json!(["report-readings",[{"A":key},["B"],[],[key]]]),
+            json!(["report-readings",[{"A":key},[],[],["abc0123456789dee"]]]),
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(
+            json!(replies),
+            json!([[{"A":key},["A"],["A"]],null,null,[{},["A"],["A"]],[],["B"],null,null])
+        );
+    }
+
+    fn report_sources() {
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_none() {
+            return;
+        }
+        let f = Fixture::new();
+        let script = r#"
+import hashlib, io, json, pathlib, subprocess, sys, zipfile
+root = pathlib.Path.cwd()
+source = root / 'A.lean'
+source.write_bytes(b'theorem')
+claim = root / 'C.lean'
+claim.write_bytes(b'claim')
+digest = lambda file: 'sha256:' + hashlib.sha256(file.read_bytes()).hexdigest()
+row = dict(module='A', source_path=source.name, source_sha256=digest(source), imports=[], declarations=[])
+utility = dict(resultModule='A', modulePath=source.name, resultGid='r', claimGid='c',
+               claimSourcePath=claim.name, claimSourceSha256=digest(claim))
+def bundle(bad=False):
+    raw = 'raw-lean-report.json'
+    data = (json.dumps(dict(schema='stratalint-raw-lean-report-v4', modules=[row]), sort_keys=True)+'\n').encode()
+    origin = dict(module='A', report_sha256='0'*64 if bad else hashlib.sha256(data).hexdigest(),
+                  input_projection=dict(schema='stratalint-judge-input-projection-v1',module='A',inputs=[]),
+                  producer_sources_sha256='a'*64, inspector_executable_sha256='b'*64)
+    materials = io.BytesIO()
+    with zipfile.ZipFile(materials, 'w'):
+        pass
+    with zipfile.ZipFile('A.zip', 'w') as out:
+        out.writestr(raw, data)
+        out.writestr(raw+'.materials.zip', materials.getvalue())
+        out.writestr(raw+'.provenance.json', json.dumps(origin))
+
+with subprocess.Popen([sys.argv[1], 'report-archive-checks'], text=True, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE) as worker:
+    def check(expected, obligation=None, module='A', path=source.name):
+        args = [str(root), str(root/'A.zip'), module, path, obligation]
+        print(json.dumps(['report-source', args]), file=worker.stdin, flush=True)
+        assert json.loads(worker.stdout.readline()) is expected, args
+    bundle(True)
+    check(False)
+    bundle()
+    check(True)
+    check(False, utility)
+    check(False, module='B')
+    check(False, path='../A.lean')
+    row['utility_refutation'] = dict(claim_gid='c', result_gid='r', claim_source_path=claim.name,
+                                   claim_source_sha256=digest(claim), is_closed_negation=True)
+    bundle()
+    check(False)
+    check(True, utility)
+    check(False, dict(utility, claimGid='other'))
+    claim.write_bytes(b'stale')
+    check(False, utility)
+    claim.write_bytes(b'claim')
+    source.write_bytes(b'changed')
+    check(False, utility)
+    source.write_bytes(b'theorem')
+    check(True, utility)
+    real = claim.rename('linked.lean')
+    claim.symlink_to(real)
+    check(False, utility)
+assert worker.returncode == 0
+"#;
+        let output = Command::new("python3")
+            .current_dir(&f.host)
+            .args(["-I", "-B", "-c", script])
+            .arg(f.package.join(RUNTIME))
+            .output()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+    }
+
+    fn report_rows_and_hash_stream() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let lean = f.bin.join("lean");
+        fs::write(&lean, r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+assert sys.argv[1] == "--run" and sys.argv[3] == "--stream"
+assert sys.argv[2] == os.environ["PACKAGED_READER"]
+with open("starts", "a") as log:
+    print("start",file=log)
+for line in sys.stdin:
+    request = json.loads(line)
+    files = request["files"]
+    assert request["traces"] == [p+".trace" for p in files]
+    assert all(p.endswith(".zip.trace") for p in request["localTraces"])
+    if any(p.endswith("/Broken.zip") for p in files):
+        print('"malformed trace"', flush=True)
+    else:
+        print(json.dumps([Path(p).stem for p in files]+["invalid"]*len(request["localTraces"])),flush=True)
+"#).unwrap();
+        fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .env(
+                "PATH",
+                format!("{}:{}", f.bin.display(), env::var("PATH").unwrap()),
+            )
+            .env(
+                "PACKAGED_READER",
+                f.package
+                    .join("tools/scripts/worktree/ModuleArtifactHashes.lean"),
+            )
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let key = "a".repeat(64);
+        let prefix = "é".repeat(505);
+        let members = json!([["B", key], ["A", key]]);
+        for request in [
+            json!(["report-row", ["lib", prefix, members]]),
+            json!(["report-row", ["lib", format!("{prefix}x"), members]]),
+            json!(["report-fingerprint", ["lib", members]]),
+            json!(["report-hash-stream",[f.host,f.host,f.host,{"B":"B","A":"A"},["C"],["D"]]]),
+            json!(["report-hash-stream",[f.host,f.host,f.host,{"A":"wrong"},[],[]]]),
+            json!(["report-hash-stream",[f.package,f.host,f.host,{"Broken":"hash"},[],[]]]),
+            json!(["report-hash-stream",[f.package,f.host,f.host,{"A":"A"},[],[]]]),
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let expected = format!("{prefix}-report");
+        assert_eq!(
+            replies[0],
+            json!({"asset":expected,"key":expected,"members":["A","B"],
+                                       "fingerprint":replies[2],"artifact_kind":"report"})
+        );
+        assert!(replies[1].is_null());
+        assert_eq!(json!(&replies[3..]), json!([["C", "D"], null, null, []]));
+        assert_eq!(
+            fs::read_to_string(f.host.join("starts")).unwrap(),
+            "start\n"
+        );
+        assert_eq!(
+            fs::read_to_string(f.package.join("starts")).unwrap(),
+            "start\nstart\n"
+        );
+    }
+
+    fn published_report_selection() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let rows = json!({
+            "A":["x",["x","Z",true]],
+            "B":["y",["y","A",false]],
+            "C":["z",["old","Z",true]],
+            "D":[null,["old","A",true]],
+            "E":["k",null],
+            "F":["z",["z","Z",true]]
+        });
+        for (separate, capture) in [(true, true), (true, false), (false, true)] {
+            writeln!(
+                input,
+                "{}",
+                json!(["report-index", [separate, capture, rows]])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let mut misses =
+            json!({"C":"report-key-mismatch","D":"missing-key","E":"published-target-unavailable"});
+        assert_eq!(
+            replies[0],
+            json!([[["Z", ["A", "C", "F"]], ["A", ["B"]]], ["C"], misses])
+        );
+        assert_eq!(
+            replies[1],
+            json!([[["Z", ["A", "F"]], ["A", ["B"]]], [], misses])
+        );
+        misses["B"] = json!("missing-key");
+        assert_eq!(replies[2], json!([[["Z", ["A", "F"]]], [], misses]));
+    }
+
+    fn compiler_owner_selection() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let key = "b".repeat(64);
+        let keys = json!({"A.B.C":key,"D":key,"E":key});
+        let layout = json!({"Z":{"members":keys,"count":3}});
+        let current = json!({"A.B.C":key,"D":"old","F":key});
+        for (groups, wanted) in [
+            (layout.clone(), current.clone()),
+            (layout.clone(), json!({"D":null})),
+            (json!({"A.B.C":{"members":keys}}), current.clone()),
+            (
+                json!({"Z":{"members":keys},"Y":{"members":{"E":key}}}),
+                current.clone(),
+            ),
+            (json!({"Z":{"members":{"A..C":key}}}), current.clone()),
+            (json!({"../Z":{"members":{}}}), current.clone()),
+            (json!({"Z":{"members":{"E":"bad"}}}), current.clone()),
+            (json!({"Z":{}}), current),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!(["report-owners", ["commit", "v1", groups, wanted]])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let mut names = Vec::new();
+        for owner in ["A", "A.B", "A.B.C", "Z"] {
+            names.push(format!("commit-{owner}-report"));
+            names.push(format!("commit-{owner}.tar.gz-report"));
+            names.push(format!("v1-{owner}.tar.gz-report"));
+        }
+        names.sort();
+        assert_eq!(replies.len(), 8);
+        assert_eq!(replies[0], json!([keys, ["A.B.C"], names]));
+        assert_eq!(replies[1], json!([keys, [], []]));
+        names.retain(|name| !name.contains("-Z"));
+        assert_eq!(replies[2], json!([keys, ["A.B.C"], names]));
+        assert!(replies[3..].iter().all(|value| value.is_null()));
+    }
+
+    fn report_unit_rows() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let key = "a".repeat(64);
+        let origin = json!(["c".repeat(64), "d".repeat(64), 123]);
+        let members = json!([["B", "2".repeat(64)], ["A", "1".repeat(64)]]);
+        let partial = json!({"A":"e".repeat(64)});
+        let full = json!({"B":"f".repeat(64),"A":"e".repeat(64)});
+        let mut input = child.stdin.take().unwrap();
+        for (receipt, facts) in [
+            (origin.clone(), json!(null)),
+            (origin.clone(), partial.clone()),
+            (origin.clone(), full.clone()),
+            (origin.clone(), json!({})),
+            (origin.clone(), json!({"C":"a".repeat(64)})),
+            (origin.clone(), json!({"A":"bad"})),
+            (json!([key, key, 0]), json!(null)),
+            (json!([key, "bad", 1]), json!(null)),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!([
+                    "report-unit-row",
+                    [key, receipt, "v4.35-\u{1f603}", members, facts]
+                ])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(replies.len(), 8);
+        let mut row = json!({"members":["A","B"],"compiler_receipt":origin,
+            "fingerprint":"75cc226b18c11504c3b66eb1996d5d671d5646645a2adf8724aba08ab479a2dc",
+            "id":"5a81a590214eb54fec0d1f109d6f2b486ca78c7addea0bc0c13b01c310246500"});
+        assert_eq!(replies[0], row);
+        row["facts"] = partial;
+        row["id"] = json!("5feed5626e4061c97857ea3d4a2cee4dab61f996420b0af9a3665f6304b2ec4c");
+        assert_eq!(replies[1], row);
+        row["facts"] = full;
+        row["id"] = json!("56c994f77241a5901736f9f80fbf8c94bea13b9800b3d267e28ee03b0af77377");
+        assert_eq!(replies[2], row);
+        assert!(replies[3..].iter().all(|reply| reply.is_null()));
+    }
+
+    fn report_fingerprints() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        let f = Fixture::new();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for members in [
+            json!([["B", b], ["A", a]]),
+            json!([["A", a], ["B", b]]),
+            json!([["A", a], ["B", a]]),
+            json!([["A", a], ["A", a]]),
+            json!([["A", "BAD"]]),
+            json!([]),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!(["report-fingerprint", ["lib\u{1f600}", members]])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let digest = Sha256::digest(format!(
+            r#"[["lean-module-shards-v1","report"],"lib\ud83d\ude00",[["A","{a}"],["B","{b}"]]]"#
+        ));
+        assert_eq!(replies.len(), 6);
+        assert_eq!(replies[0], format!("{digest:x}"));
+        assert_eq!(replies[0], replies[1]);
+        assert_ne!(replies[0], replies[2]);
+        assert!(replies[3..].iter().all(|value| value.is_null()));
+    }
+
+    fn report_archives() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let key = "a".repeat(64);
+        let address = format!("sha256:{key}");
+        let candidate = json!([
+            "candidates",
+            [
+                ["A", "first", "uploaded", 75, address],
+                ["A", "second", "uploaded", 75, address],
+                ["B", "one", "uploaded", 75, address],
+                ["B", "two", "uploaded", 76, address],
+                ["C", "one", "uploaded", 75, address],
+                [
+                    "C",
+                    "two",
+                    "uploaded",
+                    75,
+                    format!("sha256:{}", "b".repeat(64))
+                ],
+                ["D", "one", "uploaded", 74, address],
+                ["E", "one", "uploaded", true, address],
+                ["F", "one", "draft", 80, address],
+                ["G", "one", "uploaded", 80, address.to_uppercase()]
+            ]
+        ]);
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{candidate}").unwrap();
+        let mut header = vec![31, 139, 8, 8, 0, 0, 0, 0, 0, 0];
+        header.extend_from_slice(key.as_bytes());
+        header.push(0);
+        let mut bad_flag = header.clone();
+        bad_flag[3] = 0;
+        let mut bad_end = header.clone();
+        bad_end[74] = 1;
+        let mut wrong = header.clone();
+        wrong[12] = b'b';
+        for (i, bytes) in [&header[..], &header[..74], &bad_flag, &bad_end, &wrong]
+            .iter()
+            .enumerate()
+        {
+            let path = f.package.join(format!("sample-{i}"));
+            fs::write(&path, bytes).unwrap();
+            writeln!(input, "{}", json!(["fingerprint", [path, key]])).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(
+            json!(replies),
+            json!([{"A":["first",75,key]},true,false,false,false,false])
+        );
+    }
+
+    fn report_frontiers() {
+        let f = Fixture::new();
+        let run = |command: &str, input: &str| {
+            let mut child = Command::new(f.package.join(RUNTIME))
+                .arg(command)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let invoke = |input: &str| run("report-frontiers", input);
+        let graph = r#"[["A"],["A","B","C","X","U","V"],{"A":["B","C"],"B":["X"],"C":["X"],"U":["V"],"V":["U"]}]"#;
+        let mixed = invoke(&format!(
+            "{graph}\n{{}}\n{{\"B\":[\"B\",\"X\"]}}\n{{}}\n{{}}\n"
+        ));
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&mixed.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(mixed, 0, "");
+        assert_eq!(
+            replies,
+            vec![
+                serde_json::json!({"request":["A"]}),
+                serde_json::json!({"request":["B","C"]}),
+                serde_json::json!({"request":["U"]}),
+                serde_json::json!({"request":["V"]}),
+                serde_json::json!({"visited":["A","B","C","U","V"],"covered":["B","X"]}),
+            ]
+        );
+        for bad in [r#"{"B":["B"]}"#, r#"{"A":["B"]}"#] {
+            let output = invoke(&format!("{graph}\n{bad}\n"));
+            assert_eq!(output.status.code(), Some(1));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("visited"));
+        }
+        let compose = |input: &str| run("report-compose-facts", input);
+        let graph = r#"[["A","B","C"],{"A":["Warm","X"],"B":["X"],"C":[],"Warm":["Cut"],"X":[],"Loose":[]},["A","B","C"],true,true]"#;
+        for (input, ready) in [
+            (r#"["C"]"#, r#"["C","Warm"]"#),
+            (
+                "[\"C\",\"X\"]\n[\"A\",\"B\"]",
+                r#"["A","B","C","Warm","X"]"#,
+            ),
+        ] {
+            let output = compose(&format!(
+                "{graph}\n[]\n[]\n[\"Warm\"]\n[\"Warm\"]\n[\"X\"]\n{input}\n"
+            ));
+            let rows = String::from_utf8(output.stdout.clone()).unwrap();
+            Fixture::assert_run(output, 0, "");
+            assert_eq!(
+                rows.lines().take(6).collect::<Vec<_>>(),
+                vec![
+                    r#"{"available":["A","B","C"]}"#,
+                    r#"{"available":["Warm","X"]}"#,
+                    r#"{"parents":["Warm","X"]}"#,
+                    r#"{"available":["Warm","X"]}"#,
+                    r#"{"raw":["X"]}"#,
+                    r#"{"compose":["C","X"]}"#
+                ]
+            );
+            assert!(rows.ends_with(&format!("{{\"ready\":{ready}}}\n")));
+        }
+        let lane = r#"[["A"],{"A":["External"]},["A"],false,false]"#;
+        let blocked = compose(&format!("{lane}\n[]\n[]\n"));
+        assert!(blocked.status.success());
+        assert!(blocked.stdout.ends_with(b"{\"ready\":[]}\n"));
+        Fixture::assert_run(
+            compose(&format!("{lane}\n[\"External\"]\n")),
+            1,
+            "unrequested report",
+        );
+        Fixture::assert_run(
+            compose(&format!("{lane}\n")),
+            1,
+            "missing composition reply",
+        );
+        Fixture::assert_run(
+            compose("[[\"A\"],{\"A\":[\"A\"]},[\"A\"],false,false]\n[]\n"),
+            1,
+            "cycle",
+        );
+    }
+
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
@@ -554,6 +2117,26 @@ with tarfile.open(first) as archive:
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,
+            frozen_entry,
+            public_build_entry,
+            cache_preparation_entry,
+            cache_ensure_entries,
+            cache_root_entries,
+            cache_roots_with_issuer,
+            isolated_report_reader,
+            pr_report_selection,
+            published_report_restore,
+            report_frontiers,
+            report_fact_inputs,
+            report_archives,
+            report_fingerprints,
+            report_sources,
+            report_rows_and_hash_stream,
+            published_report_selection,
+            compiler_owner_selection,
+            report_unit_rows,
+            report_traces,
+            report_shards,
         ] {
             test();
         }

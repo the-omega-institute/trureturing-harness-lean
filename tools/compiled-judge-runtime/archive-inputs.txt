@@ -1,0 +1,17 @@
+tools/scripts/maintenance_log.py
+tools/scripts/worktree/ModuleArtifactHashes.lean
+tools/scripts/worktree/lean_actions.py
+tools/scripts/worktree/lean_cache_generation.py
+tools/scripts/worktree/lean_generation_checkpoints.py
+tools/scripts/worktree/lean_generation_facets.py
+tools/scripts/worktree/lean_generation_index.py
+tools/scripts/worktree/lean_generation_objects.py
+tools/scripts/worktree/lean_generation_plan.py
+tools/scripts/worktree/lean_generation_remote.py
+tools/scripts/worktree/lean_module_cache.py
+tools/scripts/worktree/lean_module_dag.py
+tools/scripts/worktree/lean_module_remote.py
+tools/scripts/worktree/lean_release_sparse.py
+tools/scripts/worktree/lean_release_sparse_pack.py
+tools/scripts/worktree/lean_release_volume_remote.py
+tools/scripts/worktree/lean_release_volumes.py

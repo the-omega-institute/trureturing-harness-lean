@@ -1,9 +1,18 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod archives;
 mod bindonly;
+mod composition;
+mod frontier;
+mod inputs;
 mod oom_guard;
 mod policy;
+mod report_shard;
+mod report_source;
+mod report_trace;
 mod runtime;
+#[path = "../../shared/scoped_install.rs"]
+mod scoped_install;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

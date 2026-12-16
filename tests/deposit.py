@@ -460,6 +460,56 @@ class DepositFixture(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertEqual(result.stdout, b"")
 
+    def test_publication_report_reuses_only_selected_rows_and_preserves_encoding(self):
+        previous = self.root / "previous.json"
+        destination = self.root / "report.json"
+        command = [PROGRAM, "assemble-publication-report", destination, previous]
+
+        def encode(value):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True).encode() + b"\n"
+
+        def report(rows):
+            return encode(dict(modules=rows, schema="stratalint-raw-lean-report-v4"))
+
+        def assemble(modules, reuse, rows):
+            data = encode(dict(modules=modules, reuse=reuse)) + b"".join(map(encode, rows))
+            return subprocess.run(command, input=data, capture_output=True)
+
+        a = dict(module="A.\u89d2", nested=dict(module="other", text='"}\\' * 8192))
+        b = dict(module="B.Inserted")
+        c = dict(module="C.Changed", count=5)
+        z = dict(module="Z.Reused")
+        rows = [a, b, c, z]
+        names = [row["module"] for row in rows]
+        cold = assemble(names, [], rows)
+        self.assertEqual(cold.returncode, 0, cold.stderr)
+        self.assertEqual(destination.read_bytes(), report(rows))
+        destination.unlink()
+        previous.write_bytes(report([a, dict(module="B.Removed"), dict(c, count=2), z]))
+        reused = [z["module"], a["module"]]
+        incremental = assemble(names, reused, [b, c])
+        self.assertEqual(incremental.returncode, 0, incremental.stderr)
+        self.assertEqual(destination.read_bytes(), report(rows))
+        self.assertEqual(assemble(names, [], [a, b, dict(c, count=99), z]).returncode, 2)
+        self.assertEqual(destination.read_bytes(), report(rows))
+        destination.unlink()
+
+        for invalid in (report([a]), report([a, a, z]), report([a, z]) + b"x",
+                        report([a, z]).replace(b"-v4", b"-v3"), b"{}"):
+            previous.write_bytes(invalid)
+            self.assertEqual(assemble(names, reused, [b, c]).returncode, 2)
+            self.assertFalse(destination.exists())
+
+        previous.write_bytes(report([a, z]))
+        for modules, reuse, changed in [
+            (names, reused + reused, [b, c]), (names, ["Missing"], rows),
+            (names, reused, [c, b]), (names, reused, [b]),
+            (names, reused, [b, c, c]), (names + names, [], rows + rows),
+            ([], [], []),
+        ]:
+            self.assertEqual(assemble(modules, reuse, changed).returncode, 2)
+            self.assertFalse(destination.exists())
+
     def test_publication_closure_preserves_missing_rows_and_optional_ids(self):
         digest = "sha256:" + "a" * 64
         decl = dict(name="x", name_key="n0", kind="theorem", type_sha256=digest, axioms=[])

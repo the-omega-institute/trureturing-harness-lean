@@ -347,31 +347,31 @@ mod controls {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
         match name {
-            "dotnet" if env::var_os("FROZEN_CASE").is_some() => {
-                assert_eq!(&args[1..4], ["with-cache-reader", "--prebuilt", "--"]);
-                assert_eq!(
-                    args[4],
-                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
-                        .join(RUNTIME)
-                        .to_str()
-                        .unwrap()
-                );
-                assert_eq!(args[5], "--frozen-lake");
-                assert_eq!(args.len(), 8);
+            "trureturing-reg-manifest" if env::var_os("FROZEN_CASE").is_some() => {
+                let request: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
+                assert_eq!(request["reg_lakefile"], "fixture");
+            }
+            "trureturing-reg-workspace" if env::var_os("FROZEN_CASE").is_some() => {
+                assert_eq!(args, ["check", host().to_str().unwrap()]);
+                println!("{{}}");
+            }
+            "git" if env::var_os("FROZEN_CASE").is_some() => {
+                assert_eq!(args, ["rev-parse", "--verify", "HEAD"]);
+                println!("{}", fs::read_to_string(".git/HEAD").unwrap());
+            }
+            "fake lake" => {
                 assert!(File::open(host().join(CACHE).join("install.lock"))
                     .unwrap()
                     .try_lock()
                     .is_err());
-                process::exit(
-                    Command::new(&args[4])
-                        .args(&args[5..])
-                        .status()
-                        .unwrap()
-                        .code()
-                        .unwrap(),
-                );
-            }
-            "fake lake" => {
+                let lock = fs::read_dir(host().join(".cache/stratalint-lean-cache-guards"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                assert!(File::open(lock.path()).unwrap().try_lock().is_err());
+                env_assert("LAKE_NO_CACHE", "true");
+                env_assert("CURL", "false");
                 assert_eq!(args.len(), 7);
                 assert_eq!(args[0], "-d");
                 assert_eq!(
@@ -1122,16 +1122,47 @@ exit 72
             fs::Permissions::from_mode(0o755),
         )
         .unwrap();
-        for name in ["dotnet", "fake lake"] {
+        for name in ["fake lake"] {
             symlink(env::current_exe().unwrap(), f.bin.join(name)).unwrap();
         }
         let reg = f.host.join("tools/lean-inspector-reg");
         let config = reg.join(".lake/config/0");
         fs::create_dir_all(&config).unwrap();
         fs::write(config.join("lakefile.olean"), "prebuilt").unwrap();
+        fs::write(reg.join("lakefile.toml"), "fixture").unwrap();
+        fs::write(f.host.join("Reg/lakefile.toml"), "fixture").unwrap();
+        let package = serde_json::json!({"type":"git","name":"mathlib","url":"local","configFile":"Custom.lean",
+            "inputRev":null,"subDir":null,"manifestFile":"lake-manifest.json","rev":"a".repeat(40),"inherited":true});
+        let checkout = f.host.join(".lake/packages/mathlib/.git");
+        fs::create_dir_all(&checkout).unwrap();
+        let head = checkout.join("HEAD");
+        fs::write(&head, "a".repeat(40)).unwrap();
+        fs::write(
+            f.host.join("lake-manifest.json"),
+            serde_json::json!({"packages":[package]}).to_string(),
+        )
+        .unwrap();
+        let mut entries = vec![package];
+        for (name, dir, config, inherited) in [
+            ("reg", "../../Reg", "lakefile.toml", false),
+            ("leanInspector", "../lean-inspector", "lakefile.lean", false),
+            ("trureturing", "../..", "lakefile.toml", true),
+            (
+                "leanInspectorInterface",
+                "../lean-inspector-interface",
+                "lakefile.toml",
+                true,
+            ),
+        ] {
+            entries.push(
+                serde_json::json!({"type":"path","name":name,"dir":dir,"configFile":config,
+                "manifestFile":"lake-manifest.json","inherited":inherited}),
+            );
+        }
         fs::write(
             reg.join("lake-manifest.json"),
-            r#"{"packages":[{"type":"git","name":"Example","configFile":"Custom.lean"}]}"#,
+            serde_json::json!({"packagesDir":"../../.lake/packages","packages":entries})
+                .to_string(),
         )
         .unwrap();
         fs::write(
@@ -1150,6 +1181,7 @@ exit 72
                 .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
                 .env("LAKE_BIN", "fake lake")
                 .env("FROZEN_CASE", status)
+                .env("HOME", &f.host)
                 .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "unused")
                 .output()
                 .unwrap()
@@ -1165,6 +1197,19 @@ exit 72
         );
         Fixture::assert_run(read("37"), 37, "");
         assert!(!output.exists());
+        fs::write(&head, "b".repeat(40)).unwrap();
+        Fixture::assert_run(read("0"), 1, "not checked out");
+        fs::write(&head, "a".repeat(40)).unwrap();
+        let locked = fs::read_dir(f.host.join(".cache/stratalint-lean-cache-guards"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let cache = File::open(locked.path()).unwrap();
+        cache.lock_shared().unwrap();
+        Fixture::assert_run(read("0"), 1, "cache writer guard is busy");
+        cache.unlock().unwrap();
+        assert!(!output.exists());
         let writer = File::open(f.host.join(CACHE).join("install.lock")).unwrap();
         writer.lock().unwrap();
         Fixture::assert_run(read("0"), 1, "guard is busy");
@@ -1176,6 +1221,24 @@ exit 72
         assert_eq!(fs::read_dir(reg.parent().unwrap()).unwrap().count(), 1);
         assert_eq!(fs::read_dir(&config).unwrap().count(), 1);
         fs::remove_file(&output).unwrap();
+        let lock = reg.join("lake-manifest.json");
+        let good: serde_json::Value = serde_json::from_slice(&fs::read(&lock).unwrap()).unwrap();
+        for (index, key) in [
+            (0, "inherited"),
+            (0, "rev"),
+            (1, "dir"),
+            (1, "manifestFile"),
+        ] {
+            let mut wrong = good.clone();
+            wrong["packages"][index][key] = serde_json::json!(if key == "rev" {
+                "bad revision"
+            } else {
+                "other"
+            });
+            fs::write(&lock, wrong.to_string()).unwrap();
+            Fixture::assert_run(read("0"), 1, "inspector package agreement failed");
+            assert!(!output.exists());
+        }
         fs::write(reg.join("lake-manifest.json"), "{}").unwrap();
         Fixture::assert_run(read("0"), 1, "missing package list");
         assert!(!output.exists());

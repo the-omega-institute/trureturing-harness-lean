@@ -2303,7 +2303,7 @@ pub mod runtime {
         Ok(Some((transport, payload)))
     }
 
-    fn plugin_paths(name: &str, root: &str, portable: bool) -> BTreeSet<String> {
+    pub(crate) fn plugin_paths(name: &str, root: &str, portable: bool) -> BTreeSet<String> {
         let prefix = if root == "." {
             String::new()
         } else {

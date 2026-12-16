@@ -4145,7 +4145,9 @@ esac
                 let body: &[u8] = match path {
                     "lib/lean/A.trace" => br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#,
                     "lib/lean/B.trace" | "native/lib/lean/B.trace" => trace,
-                    "ir/B.c.o.export.trace" => br#"{"outputs":"2097dbbab075d7a5.o"}"#,
+                    "ir/B.c.o.export.trace" => {
+                        br#"{"depHash":"00000000000006bb","outputs":"2097dbbab075d7a5.o"}"#
+                    }
                     "native/ir/B.c.hash" if fault == "sidecar" => b"0000000000000000",
                     "native/ir/B.c" if fault == "content" => b"modified",
                     _ if path.ends_with(".hash") => b"2097dbbab075d7a5",
@@ -4637,7 +4639,11 @@ if [ -n "$REAL_LEAN" ]; then exec "$REAL_LEAN" "$@"; fi
 read -r request || :
 case "$CASE" in
     short) exit 0 ;;
-    plugin*) printf '%s\n' 2097dbbab075d7a5 "$STATUS" ;;
+    plugin*)
+        case "$request" in
+            *B.olean*) for i in 1 2 3; do echo 2097dbbab075d7a5; done ;;
+        esac
+        printf '%s\n' 2097dbbab075d7a5 "$PLUGIN_STATUS" ;;
     conditional) for i in 1 2 3; do echo 2097dbbab075d7a5; done ;;
     *) for i in 1 2 3 4 5 6; do echo "$HASH"; done ;;
 esac
@@ -4711,7 +4717,7 @@ esac
                 },
             )
             .env(
-                "STATUS",
+                "PLUGIN_STATUS",
                 if case == "plugin-invalid" {
                     "invalid"
                 } else {
@@ -4728,7 +4734,7 @@ esac
         assert_eq!(out.status.success(), expected, "{case} {out:?}");
         assert_eq!(dest.exists(), expected, "{case}");
         assert_eq!(out.stdout.is_empty(), !expected, "{case}");
-        if case == "conditional" {
+        if matches!(case, "conditional" | "plugin") {
             let mut restore = Command::new(command.get_program());
             restore
                 .env_clear()
@@ -4889,7 +4895,7 @@ exit "$STATUS"
 set -eu
 if test "$JOB" = drift && test "$*" = "tools/scripts/worktree/lean-cache-run.sh lake -d tools/lean-inspector-reg build @leanInspector/+A:olean"; then
     echo build >> events
-    printf '%s' '{"depHash":"changed","outputs":{}}' > .lake/build/lib/lean/B.trace
+    printf '%s' '{"depHash":"changed","outputs":{}}' > "$PIN"
     exit 0
 fi
 test "$*" = "tools/scripts/worktree/lean-cache-run.sh lake -d tools/lean-inspector-reg build @leanInspector/+B:olean"
@@ -4897,6 +4903,15 @@ echo build >> events
 if test "$JOB" = fail; then exit 17; fi
 echo lake-output
 "#);
+            let lake = dir.file(
+                "lake",
+                r#"#!/bin/sh
+set -eu
+test "$*" = "build +B:c.o.export"
+echo plugin >> events
+test "$JOB" != broken-plugin
+"#,
+            );
             let node = dir.file(
                 "node",
                 r#"#!/bin/sh
@@ -4912,18 +4927,34 @@ case "$2" in
 esac
 "#,
             );
-            for file in [node, bash] {
+            for file in [node, bash, lake] {
                 fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
             }
+            let is_plugin = case == "plugin";
+            let pin = build.join(if is_plugin {
+                "ir/B.c.o.export.trace"
+            } else {
+                "lib/lean/B.trace"
+            });
+            let original_pin = fs::read(&pin).unwrap();
             for (job, code, events) in [
                 ("complete", 0, ""),
                 ("strict", 5, ""),
                 ("missing", 1, ""),
                 ("hit", 0, "lookup\nget\n"),
                 ("fail", 1, "lookup\nbuild\n"),
+                ("broken-plugin", 1, "lookup\nbuild\nplugin\n"),
                 ("build", 0, "lookup\nbuild\nput\n"),
                 ("drift", 1, "lookup\nbuild\nput\nlookup\nbuild\n"),
             ] {
+                if job == "broken-plugin" && !is_plugin {
+                    continue;
+                }
+                let events = if is_plugin {
+                    events.replace("build\nput", "build\nplugin\nput")
+                } else {
+                    events.to_owned()
+                };
                 let mut worker = Command::new(command.get_program());
                 let mut input = assigned.clone();
                 if job == "strict" {
@@ -4974,6 +5005,7 @@ esac
                     .env("SIZE", data.len().to_string())
                     .env("SHA", row["sha256"].as_str().unwrap())
                     .env("LEAN_COMPILER_UNIT_LOOKUP", "1")
+                    .env("PIN", &pin)
                     .env("JOB", job)
                     .output()
                     .unwrap();
@@ -4986,7 +5018,7 @@ esac
                             .contains("Lake changed a pinned compiler prerequisite"),
                         "{result:?}"
                     );
-                    fs::write(build.join("lib/lean/B.trace"), trace).unwrap();
+                    fs::write(&pin, &original_pin).unwrap();
                 }
                 if code == 0 {
                     assert_eq!(
@@ -4996,6 +5028,7 @@ esac
                     fs::remove_file(target).unwrap();
                 }
             }
+            let replay_dir = format!("replayed-{case}");
             let mut readback = Command::new(command.get_program());
             readback.env_clear().current_dir(&dir.0).args([
                 "stage-compiler-archive",
@@ -5004,7 +5037,7 @@ esac
                 &key,
                 "unit.gz",
                 "query",
-                "replayed",
+                &replay_dir,
             ]);
             for (k, v) in command.get_envs() {
                 readback.env(k, v.unwrap());
@@ -5012,7 +5045,7 @@ esac
             let result = readback.output().unwrap();
             assert!(result.status.success(), "{result:?}");
             assert_eq!(
-                fs::read(dir.0.join("replayed/lib/lean/B.trace")).unwrap(),
+                fs::read(dir.0.join(&replay_dir).join("lib/lean/B.trace")).unwrap(),
                 trace
             );
             fs::remove_file(&output).unwrap();

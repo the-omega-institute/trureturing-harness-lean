@@ -1268,6 +1268,192 @@ esac
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn restore_published_compiler() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for case in [
+        "exact", "seed", "bitcode", "corrupt", "conflict", "unsafe", "changed", "miss",
+    ] {
+        let d = Fixture::new("restore-published");
+        source_key_fixture(&d);
+        let gh = d.file(
+            "gh",
+            r#"#!/bin/sh
+set -eu
+case "$3" in
+  */git/ref/tags/"$TAG") cat ref ;;
+  */releases/tags/"$TAG") cat catalog ;;
+  */releases/assets/12) cat data ;;
+  */releases/assets/13) cat plan ;;
+  */releases/assets/14)
+    if [ "$CASE" = changed ]; then echo changed >> src/Leaf.lean; fi
+    cat archive ;;
+  *) exit 66 ;;
+esac
+"#,
+        );
+        fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let source = "b".repeat(40);
+        let version = format!("lean-modules-{source}");
+        let run = |args: &[&str]| {
+            Command::new(
+                std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap_or_else(|| {
+                    env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()
+                }),
+            )
+            .current_dir(&d.0)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+            .env("HOME", &d.0)
+            .env("CASE", case)
+            .env("TAG", &version)
+            .args(args)
+            .output()
+            .unwrap()
+        };
+        let keys = run(&["compiler-source-keys"]);
+        assert!(keys.status.success(), "{keys:?}");
+        let current: Value = serde_json::from_slice(&keys.stdout).unwrap();
+        let mut manifest = json!({});
+        for name in ["Leaf", "D5.Root", "D5.Other"] {
+            let stem = name.replace('.', "/");
+            let mut paths = vec![format!("lib/lean/{stem}.trace")];
+            let mut files = vec![
+                format!("lib/lean/{stem}.olean"),
+                format!("lib/lean/{stem}.ilean"),
+                format!("ir/{stem}.c"),
+            ];
+            if name == "D5.Root" && case == "bitcode" {
+                files.push(format!("ir/{stem}.bc"));
+            }
+            for file in files {
+                paths.push(format!("{file}.hash"));
+                paths.push(file);
+            }
+            manifest[name] = json!({"build":".","paths":paths});
+        }
+        let bytes =
+            compiler_test_archive(&manifest, br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#, "");
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let mut targets = current["targets"].clone();
+        for row in targets.as_object_mut().unwrap().values_mut() {
+            row["shard"] = json!("one");
+        }
+        targets["D5.Root"]["key"] = json!("d".repeat(64));
+        if case == "miss" {
+            targets["Leaf"]["key"] = json!("e".repeat(64));
+        }
+        let index = json!({"schema":"lean-module-shards-v1","kind":"compiler","version":version,
+            "source":source,"mathlib":"a".repeat(40),"targets":targets,"shards":{"one":{
+            "version":version,"key":"one","asset":"one.tar.gz","sha256":sha,"bytes":bytes.len(),
+            "artifact_kind":"compiler","members":["D5.Other","D5.Root","Leaf"]}}});
+        let plan = json!({"schema":index["schema"],"kind":"compiler","version":version,"source":source,
+            "mathlib":index["mathlib"],"compiler_dag":{"environment":current["environment"]}});
+        let mut assets = vec![];
+        for (id, name, file, data) in [
+            (12, "index.json", "data", index.to_string().into_bytes()),
+            (
+                13,
+                "compiler-plan-v2.json",
+                "plan",
+                plan.to_string().into_bytes(),
+            ),
+            (14, "one.tar.gz", "archive", bytes),
+        ] {
+            assets.push(json!({"id":id,"name":name,"state":"uploaded","size":data.len(),
+                "label":if id==12 {"verified-compiler-index"}else{""},"digest":format!("sha256:{:x}",Sha256::digest(&data))}));
+            d.file(file, data);
+        }
+        d.file(
+            "catalog",
+            json!({"tag_name":version,"draft":false,"prerelease":false,"assets":assets})
+                .to_string(),
+        );
+        d.file(
+            "ref",
+            json!({"ref":format!("refs/tags/{version}"),"object":{"type":"commit","sha":source}})
+                .to_string(),
+        );
+        d.file("roots", "D5.Root\n");
+        d.file(".gitignore", ".lake/\n");
+        if case == "corrupt" {
+            d.file("archive", b"broken");
+        }
+        for args in [
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&d.0)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let lake = d.0.join(".lake");
+        let lib = lake.join("build/lib/lean");
+        if case == "unsafe" {
+            symlink(&d.0, &lake).unwrap();
+        } else {
+            fs::create_dir_all(&lib).unwrap();
+        }
+        if case == "conflict" {
+            fs::write(lib.join("Leaf.olean"), "keep").unwrap();
+        }
+        let mut args = vec!["restore-published-compiler", &version, "roots"];
+        if matches!(case, "seed" | "bitcode") {
+            args.push("--lake-seed");
+        }
+        let out = run(&args);
+        let ok = !matches!(case, "changed" | "corrupt" | "unsafe");
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{case} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!lib.join("D5/Other.olean").exists());
+        assert_eq!(lib.join("D5/Root.olean").exists(), case == "seed");
+        if !ok {
+            assert!(out.stdout.is_empty() && !lib.join("Leaf.olean").exists());
+            continue;
+        }
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let hit = !matches!(case, "conflict" | "miss");
+        assert_eq!(
+            result["restored"],
+            if hit { json!(["Leaf"]) } else { json!([]) },
+            "{case}"
+        );
+        assert_eq!(
+            result["seeded"],
+            if case == "seed" {
+                json!(["D5.Root"])
+            } else {
+                json!([])
+            },
+            "{case}"
+        );
+        assert_eq!(lib.join("Leaf.trace").exists(), hit);
+        if case == "conflict" {
+            assert_eq!(fs::read(lib.join("Leaf.olean")).unwrap(), b"keep");
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn check_source_keys(legacy: bool) {
     let d = Fixture::new(if legacy {
         "legacy-keys"
@@ -4254,6 +4440,45 @@ esac
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn compiler_test_archive(manifest: &Value, trace: &[u8], fault: &str) -> Vec<u8> {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let mut add = |name: &str, data: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o644);
+        if fault == "mode" && name == "ir/B.c" {
+            h.as_gnu_mut().unwrap().mode[0] = b'x';
+        }
+        h.set_size(data.len() as u64);
+        tar.append_data(&mut h, name, data).unwrap();
+    };
+    add("shard-members.json", manifest.to_string().as_bytes());
+    for member in manifest.as_object().unwrap().values() {
+        for path in member["paths"].as_array().unwrap() {
+            let path = path.as_str().unwrap();
+            let body: &[u8] = match path {
+                "lib/lean/A.trace" => br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#,
+                "lib/lean/B.trace" | "native/lib/lean/B.trace" => trace,
+                "lib/lean/Leaf.trace" | "lib/lean/D5/Root.trace" | "lib/lean/D5/Other.trace" => {
+                    trace
+                }
+                "ir/B.c.o.export.trace" => {
+                    br#"{"depHash":"00000000000006bb","outputs":"2097dbbab075d7a5.o"}"#
+                }
+                "native/ir/B.c.hash" if fault == "sidecar" => b"0000000000000000",
+                "native/ir/B.c" if fault == "content" => b"modified",
+                _ if path.ends_with(".hash") => b"2097dbbab075d7a5",
+                _ => b"example",
+            };
+            add(path, body);
+        }
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn select_compiler_archive() {
     use std::os::unix::fs::PermissionsExt;
@@ -4323,40 +4548,7 @@ esac
         "C":{"build":".","extra_builds":["native"],"plugin_input":true,"paths":["ir/C.c","native/ir/C.c"]},
         (plugin):{"build":".","paths":["lib/trureturing_OmegaChecks_InitCompiler.dll"],"plugin_input":true}
     });
-    let pack = |manifest: &Value, trace: &[u8], fault: &str| {
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        let mut add = |name: &str, data: &[u8]| {
-            let mut h = tar::Header::new_gnu();
-            h.set_mode(0o644);
-            if fault == "mode" && name == "ir/B.c" {
-                h.as_gnu_mut().unwrap().mode[0] = b'x';
-            }
-            h.set_size(data.len() as u64);
-            tar.append_data(&mut h, name, data).unwrap();
-        };
-        add("shard-members.json", manifest.to_string().as_bytes());
-        for member in manifest.as_object().unwrap().values() {
-            for path in member["paths"].as_array().unwrap() {
-                let path = path.as_str().unwrap();
-                let body: &[u8] = match path {
-                    "lib/lean/A.trace" => br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#,
-                    "lib/lean/B.trace" | "native/lib/lean/B.trace" => trace,
-                    "ir/B.c.o.export.trace" => {
-                        br#"{"depHash":"00000000000006bb","outputs":"2097dbbab075d7a5.o"}"#
-                    }
-                    "native/ir/B.c.hash" if fault == "sidecar" => b"0000000000000000",
-                    "native/ir/B.c" if fault == "content" => b"modified",
-                    _ if path.ends_with(".hash") => b"2097dbbab075d7a5",
-                    _ => b"example",
-                };
-                add(path, body);
-            }
-        }
-        tar.into_inner().unwrap().finish().unwrap()
-    };
+    let pack = compiler_test_archive;
     let bytes = pack(&manifest, b"", "");
     let sha = format!("{:x}", Sha256::digest(&bytes));
     let archive = dir.file("archive", &bytes);

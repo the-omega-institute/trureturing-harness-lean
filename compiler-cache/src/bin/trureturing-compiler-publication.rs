@@ -946,7 +946,13 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|cmd| cmd == "select-published-compiler")
     {
-        return module_promotion::runtime::select_published(&args[1..]);
+        return module_promotion::runtime::select_published(&args[1..], false);
+    }
+    if args
+        .first()
+        .is_some_and(|cmd| cmd == "restore-published-compiler")
+    {
+        return module_promotion::runtime::select_published(&args[1..], true);
     }
     if matches!(args.as_slice(),[arg, _] if arg == "recover-publication-layout") {
         return module_promotion::runtime::recover_layout(&args[1]);

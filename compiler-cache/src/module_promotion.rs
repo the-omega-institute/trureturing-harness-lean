@@ -504,6 +504,13 @@ fn seed_layout(local: bool, plugin: bool, conditional: bool, extra: usize, share
     local && !plugin && !conditional && extra == 0 && shared == 0
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (!seed || (!bitcode && !plugin && !extra))
+))]
+fn seed_payload(seed: bool, bitcode: bool, plugin: bool, extra: bool) -> bool {
+    !seed || (!bitcode && !plugin && !extra)
+}
+
 enum RestoreChoice {
     Use,
     Skip,
@@ -1184,7 +1191,7 @@ pub mod runtime {
         Ok(())
     }
 
-    fn published_selection(args: &[OsString]) -> Result<Option<Value>> {
+    fn published_selection(args: &[OsString], install: bool) -> Result<Option<Value>> {
         let (version, roots, seed) = match args {
             [v, r] => (v, r, false),
             [v, r, flag] if flag == "--lake-seed" => (v, r, true),
@@ -1207,6 +1214,18 @@ pub mod runtime {
         };
         let index: Value = serde_json::from_slice(&bytes)?;
         validate_base(&index, "compiler")?;
+        let source = if install {
+            let head = crate::git(
+                std::path::Path::new("."),
+                &["rev-parse", "--verify", "HEAD"],
+                &[],
+            )
+            .map_err(|_| "cannot resolve compiler checkout")?;
+            verify_checkout(&head)?;
+            Some(head)
+        } else {
+            None
+        };
         let checkout = crate::compiler_keys::runtime::targets(&roots)?;
         let compatible = seed
             && seed_environment(&index, &release, &checkout["environment"]).unwrap_or_else(|err| {
@@ -1247,13 +1266,16 @@ pub mod runtime {
             assignments.insert(name.as_str(), group);
         }
         check_selected(&index, &assignments)?;
+        if let Some(head) = source {
+            return install_published(head, &index, &checkout, &selected, &seeds).map(Some);
+        }
         Ok(Some(
             json!({"version":index["version"],"selected":selected,"exact":exact,"seeds":seeds}),
         ))
     }
 
-    pub fn select_published(args: &[OsString]) -> ExitCode {
-        match published_selection(args) {
+    pub fn select_published(args: &[OsString], install: bool) -> ExitCode {
+        match published_selection(args, install) {
             Ok(Some(selection)) => {
                 println!("{selection}");
                 ExitCode::SUCCESS
@@ -1264,6 +1286,89 @@ pub mod runtime {
                 ExitCode::FAILURE
             }
         }
+    }
+
+    fn install_published(
+        source: String,
+        index: &Value,
+        checkout: &Value,
+        selected: &BTreeMap<&str, Vec<&str>>,
+        seeds: &[&String],
+    ) -> Result<Value> {
+        let mut restored = BTreeSet::new();
+        let mut seeded = BTreeSet::new();
+        let mut conflicts = BTreeSet::new();
+        let lake = env::current_dir()?.join(".lake");
+        if !lake.try_exists()? {
+            fs::create_dir(&lake)?;
+        }
+        if !fs::symlink_metadata(&lake)?.is_dir() {
+            return Err("unsafe Lake directory".into());
+        }
+        let build = lake.join("build").into_os_string();
+        let mut targets = json!({});
+        let mut owners = json!({});
+        let mut rows = json!({});
+        for (group, names) in selected {
+            rows[*group] = index["shards"][*group].clone();
+            for name in names {
+                targets[*name] = checkout["targets"][*name].clone();
+                owners[*name] = json!(group);
+            }
+        }
+        let dag = crate::compiler_workers::runtime::capture(json!({
+            "schedule":{"units":{},"coherent":true},
+            "plan":{"kind":"compiler","targets":targets},
+            "modules":checkout["modules"]
+        }))?;
+        let plan = ArchivePlan {
+            source,
+            dag,
+            owners,
+            rows,
+            fallbacks: json!({}),
+        };
+        let seeds: BTreeSet<_> = seeds.iter().map(|n| n.as_str()).collect();
+        for (group, names) in selected {
+            let row = &plan.rows[*group];
+            let scratch = Scratch::named(&lake, "published-compiler")?;
+            check_space(
+                &scratch.0,
+                row["bytes"].as_u64().ok_or("missing published size")?,
+            )?;
+            let (_, archive) =
+                worker_archive(row, &scratch)?.ok_or("missing published compiler archive")?;
+            let request = RestoreRequest {
+                members: names.iter().map(|n| n.to_string()).collect(),
+                lake_seeds: names
+                    .iter()
+                    .copied()
+                    .filter(|n| seeds.contains(n))
+                    .map(str::to_owned)
+                    .collect(),
+                candidates: false,
+                verify_outputs: true,
+            };
+            let result = read_archive(&plan, group, &archive, Some(request), Some((&build, true)))?;
+            conflicts.extend(serde_json::from_value::<Vec<String>>(
+                result["conflicts"].clone(),
+            )?);
+            for name in result["restored"]
+                .as_object()
+                .ok_or("missing installed compiler members")?
+                .keys()
+            {
+                if seeds.contains(name.as_str()) {
+                    seeded.insert(name.clone());
+                } else {
+                    restored.insert(name.clone());
+                }
+            }
+        }
+        verify_checkout(&plan.source)?;
+        Ok(
+            json!({"version":index["version"],"restored":restored,"seeded":seeded,"conflicts":conflicts}),
+        )
     }
 
     fn check_index_identity(index: &Value, tag: &str, source: &str, kind: &str) -> Result<()> {
@@ -2661,6 +2766,8 @@ pub mod runtime {
     struct RestoreRequest {
         members: Vec<String>,
         candidates: bool,
+        #[serde(skip)]
+        lake_seeds: BTreeSet<String>,
         #[serde(default)]
         verify_outputs: bool,
     }
@@ -2757,6 +2864,8 @@ pub mod runtime {
         let mut selected = BTreeMap::new();
         let mut skipped = BTreeSet::new();
         for name in &request.members {
+            let seed = request.lake_seeds.contains(name);
+            let candidate = request.candidates || seed;
             if selected.contains_key(name) || skipped.contains(name) {
                 return Err("repeated restore member".into());
             }
@@ -2784,7 +2893,7 @@ pub mod runtime {
                 module["conditional_backends"] == true,
                 *extra == empty,
                 coherent,
-                request.candidates,
+                candidate,
             ) {
                 RestoreChoice::Use => (),
                 RestoreChoice::Skip => {
@@ -2806,6 +2915,15 @@ pub mod runtime {
                     paths.insert(path);
                 }
             }
+            if !seed_payload(
+                seed,
+                paths.iter().any(|p| p.ends_with(".bc")),
+                plugin,
+                *extra != empty,
+            ) {
+                skipped.insert(name);
+                continue;
+            }
             if coherent
                 && request.candidates
                 && plugin
@@ -2820,7 +2938,7 @@ pub mod runtime {
                 match output_choice(
                     complete_outputs(name, entry, &paths, traces),
                     coherent,
-                    request.candidates,
+                    candidate,
                 ) {
                     RestoreChoice::Use => (),
                     RestoreChoice::Skip => {
@@ -3628,6 +3746,7 @@ pub mod runtime {
                     Some(RestoreRequest {
                         members,
                         candidates: req.candidates,
+                        lake_seeds: BTreeSet::new(),
                         verify_outputs: true,
                     }),
                     Some((&destination, true)),

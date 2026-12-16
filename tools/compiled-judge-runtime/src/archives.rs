@@ -48,6 +48,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let (op, request): (String, Value) = serde_json::from_str(&line?)?;
         let result = match op.as_str() {
             "candidates" => candidates(serde_json::from_value(request)?),
+            "report-members" => crate::report_shard::members(request).unwrap_or(Value::Null),
+            "report-conflicts" => crate::report_shard::conflicts(request).unwrap_or(Value::Null),
             "report-shard" => match crate::report_shard::verify(request) {
                 Ok(result) => result,
                 Err(_) => json!({"error":"invalid report shard"}),

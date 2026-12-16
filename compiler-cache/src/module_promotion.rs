@@ -410,6 +410,20 @@ fn packable(regular: bool, unchanged: bool, bytes: u64, copied: u64) -> bool {
     regular && unchanged && bytes == copied
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (lane < count && assigned && unique)
+))]
+fn owns_shard(lane: usize, count: usize, assigned: bool, unique: bool) -> bool {
+    lane < count && assigned && unique
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
+    skip == (starter || (!exists && count >= 900))
+))]
+fn occupied_part(exists: bool, starter: bool, count: usize) -> bool {
+    starter || (!exists && count >= 900)
+}
+
 enum Unavailable {
     Retry,
     Rebuild,
@@ -1441,11 +1455,19 @@ pub mod runtime {
             tag.strip_prefix("lean-modules-")
                 .ok_or("invalid module tag")?
         );
+        cache_module(&key, digest, &file);
+        Ok(())
+    }
+
+    fn cache_module(key: &str, digest: &str, file: &std::path::Path) {
+        if env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() != Ok("1") {
+            return;
+        }
         let saved = Command::new("node")
             .args([
                 ".github/actions/lean-cache-shards/run.mjs",
                 "module-put",
-                &key,
+                key,
                 digest,
             ])
             .arg(file)
@@ -1454,7 +1476,6 @@ pub mod runtime {
         if !saved.is_ok_and(|s| s.success()) {
             eprintln!("Actions cache put unavailable for {key}");
         }
-        Ok(())
     }
 
     fn candidate_tags(plan: &Value, report: bool) -> Result<Vec<String>> {
@@ -3697,23 +3718,194 @@ pub mod runtime {
         Ok(row)
     }
 
-    fn pack_physical(args: &[OsString], measure: bool) -> Result<Value> {
+    struct ShardPublisher {
+        source: String,
+        version: String,
+        lane: usize,
+        count: usize,
+        stager: PathBuf,
+    }
+
+    impl ShardPublisher {
+        fn new(plan: &Value, group: &str, lane: &OsString) -> Result<Self> {
+            crate::module_publication::runtime::check_compiler_worker()?;
+            let lane = lane.to_str().ok_or("invalid lane")?.parse::<usize>()?;
+            let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
+            let mut owners = Vec::new();
+            for (index, names) in lanes.iter().enumerate() {
+                for name in names.as_array().ok_or("invalid lane")? {
+                    if name == group {
+                        owners.push(index);
+                    }
+                }
+            }
+            if !owns_shard(lane, lanes.len(), owners.contains(&lane), owners.len() == 1) {
+                return Err("compiler shard not assigned to this lane".into());
+            }
+            let stager = PathBuf::from(
+                env::var_os("TRURETURING_COMPILER_SHARD_STAGER")
+                    .ok_or("missing protected shard stager")?,
+            );
+            if !stager.is_absolute() || !stager.is_file() {
+                return Err("invalid compiler shard stager".into());
+            }
+            Ok(Self {
+                source: field(plan, "source")?.into(),
+                version: field(plan, "version")?.into(),
+                lane,
+                count: lanes.len(),
+                stager,
+            })
+        }
+
+        fn stage(
+            &self,
+            name: &str,
+            path: &std::path::Path,
+            digest: &str,
+            bytes: u64,
+        ) -> Result<String> {
+            if !verified_payload(path, bytes, digest)? {
+                return Err("local compiler asset changed".into());
+            }
+            let matches = |v: &Value| {
+                v["name"] == name
+                    && identifier(v).is_ok()
+                    && v["state"] == "uploaded"
+                    && v["size"] == bytes
+                    && v["digest"] == format!("sha256:{digest}")
+            };
+            // The planner owns part one. Each lane can create only its own overflow parts.
+            let extra = (2 + self.lane..10_000_000).step_by(self.count).take(9998);
+            for part in std::iter::once(1).chain(extra) {
+                let tag = if part == 1 {
+                    self.version.clone()
+                } else {
+                    format!("{}-part-{part}", self.version)
+                };
+                let endpoint = format!("releases/tags/{tag}");
+                let release = match optional(&endpoint)? {
+                    Some(r) => r,
+                    None if part == 1 => return Err("missing planner release".into()),
+                    None => create_release(&tag, &self.source, false)?,
+                };
+                check_source(&release, &tag, &self.source)?;
+                let catalog = assets(&release)?;
+                let existing = catalog.get(name);
+                if occupied_part(
+                    existing.is_some(),
+                    existing.is_some_and(|v| v["state"] == "starter"),
+                    catalog.len(),
+                ) {
+                    continue;
+                }
+                if let Some(row) = existing {
+                    if matches(row) {
+                        return Ok(tag);
+                    }
+                    return Err(format!("immutable compiler asset conflict: {name}").into());
+                }
+                let id = identifier(&release)?;
+                let out = Command::new(&self.stager)
+                    .args(["stage-release-asset", REPO, &id.to_string(), name, digest])
+                    .arg(path)
+                    .output()?;
+                if out.status.success() {
+                    if matches(&serde_json::from_slice(&out.stdout)?) {
+                        return Ok(tag);
+                    }
+                    return Err("unexpected compiler asset receipt".into());
+                }
+                // A concurrent worker may have filled the last slot during this upload.
+                let refreshed = get(&endpoint)?;
+                if !regular(&refreshed, &tag) || identifier(&refreshed)? != id {
+                    return Err("compiler release changed during upload".into());
+                }
+                let catalog = assets(&refreshed)?;
+                let current = catalog.get(name);
+                if current.is_some_and(|v| matches(v)) {
+                    return Ok(tag);
+                }
+                if !occupied_part(
+                    current.is_some(),
+                    current.is_some_and(|v| v["state"] == "starter"),
+                    catalog.len(),
+                ) {
+                    checked(out)?;
+                    return Err("unconfirmed compiler upload".into());
+                }
+            }
+            Err("compiler release capacity exhausted".into())
+        }
+
+        fn publish(
+            &self,
+            group: &str,
+            parent: &Value,
+            dir: &std::path::Path,
+            rows: &mut BTreeMap<String, Value>,
+        ) -> Result<()> {
+            use crate::staged_compiler::runtime::{fingerprint, wire_json};
+            if rows.len() > 1 {
+                let fp = field(parent, "fingerprint")?;
+                let assembly = field(parent, "assembly")?;
+                let layout = rows
+                    .iter()
+                    .map(|(name, row)| (name, &row["members"]))
+                    .collect::<BTreeMap<_, _>>();
+                let data = wire_json(
+                    &json!({"group":group,"fingerprint":fp,"assembly":assembly,"layout":layout}),
+                )?;
+                if data.len() as u64 > LIMIT {
+                    return Err("oversized compiler split".into());
+                }
+                let name = format!("split-{}.json", fingerprint(&json!([group, fp, assembly]))?);
+                let path = dir.join(&name);
+                fs::write(&path, &data)?;
+                self.stage(&name, &path, &sha(data.as_bytes()), data.len() as u64)?;
+            }
+            for (name, row) in rows {
+                let path = dir.join(format!("{name}.tar.gz"));
+                let digest = field(row, "sha256")?;
+                let bytes = row["bytes"].as_u64().ok_or("missing compiler shard size")?;
+                let tag = self.stage(field(row, "asset")?, &path, digest, bytes)?;
+                cache_module(field(row, "key")?, digest, &path);
+                row["version"] = json!(tag);
+                row.as_object_mut()
+                    .ok_or("invalid shard row")?
+                    .remove("split_required");
+            }
+            Ok(())
+        }
+    }
+
+    fn pack_physical(args: &[OsString]) -> Result<Value> {
         use crate::compiler_receipts::runtime::{
             Physical, Selected, assembly_rows, checked, origin, physical_row,
         };
-        let [path, receipts, group, destination] = args else {
-            return Err("expected pack-compiler-shard or measure-compiler-shards PLAN RECEIPTS GROUP DESTINATION".into());
+        let [command, path, receipts, group, destination] = args else {
+            return Err("expected shard command PLAN RECEIPTS GROUP DESTINATION or publish-compiler-shards PLAN RECEIPTS GROUP LANE".into());
         };
+        let measure = command != "pack-compiler-shard";
         let group = group.to_str().ok_or("invalid compiler group")?;
-        let dest = std::path::absolute(destination)?;
         let (source, mut plan) = checked_compiler_plan(path)?;
+        let publisher = if command == "publish-compiler-shards" {
+            Some(ShardPublisher::new(&plan, group, destination)?)
+        } else {
+            None
+        };
+        let dest = if publisher.is_some() {
+            env::current_dir()?.join(".lake")
+        } else {
+            std::path::absolute(destination)?
+        };
         let capacity = plan["capacity"]
             .as_u64()
             .filter(|n| *n > 0)
             .ok_or("invalid compiler capacity")?;
         if plan["compiler_dag"]["coherent"] != true
             || plan["inherited"].get(group).is_some()
-            || dest.try_exists()?
+            || (publisher.is_none() && dest.try_exists()?)
             || !fs::symlink_metadata(".lake")?.is_dir()
         {
             return Err("expected new coherent compiler shard and vacant destination".into());
@@ -3769,16 +3961,19 @@ pub mod runtime {
             .cloned()
             .collect::<BTreeSet<_>>();
         reserved.remove(group);
-        let scratch = Scratch::named(
-            dest.parent().ok_or("missing shard parent")?,
-            "lean-compiler-shard",
-        )?;
+        let parent = if publisher.is_some() {
+            dest.as_path()
+        } else {
+            dest.parent().ok_or("missing shard parent")?
+        };
+        let scratch = Scratch::named(parent, "lean-compiler-shard")?;
         let root = env::current_dir()?.join(".lake/build");
         // Reuse one validated snapshot even when a child overflows again.
         let snapshot = pack_manifest(&root, &scratch, &modules, members)?;
         let staging = scratch.0.join("archives");
         fs::create_dir(&staging)?;
         let mut outputs = BTreeMap::new();
+        let mut original = None;
         let mut pending = vec![(group.to_owned(), row)];
         while let Some((name, shard)) = pending.pop() {
             if plan["inherited"].get(&name).is_some() || reserved.contains(&name) {
@@ -3811,6 +4006,15 @@ pub mod runtime {
             plan["shards"] = json!({(name.clone()):shard});
             let rows = assembly_rows(&plan, &selected, false)?;
             let mut output = rows[&name].clone();
+            if original.is_none() {
+                if shard.get("assembly").is_some()
+                    && (shard["assembly"] != output["assembly"]
+                        || shard["asset"] != output["asset"])
+                {
+                    return Err("compiler shard assembly differs from selected outputs".into());
+                }
+                original = Some(output.clone());
+            }
             let fp = field(&output, "fingerprint")?;
             let mut sizes = BTreeMap::new();
             let archive = write_compiler_archive(&scratch, &manifest, fp, Some(&mut sizes))?;
@@ -3851,12 +4055,21 @@ pub mod runtime {
         }
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         verify_checkout(&source)?;
+        if let Some(publisher) = publisher {
+            publisher.publish(
+                group,
+                &original.ok_or("missing planned group")?,
+                &staging,
+                &mut outputs,
+            )?;
+            return Ok(json!(outputs));
+        }
         renameat_with(CWD, &staging, CWD, dest, RenameFlags::NOREPLACE)?;
         Ok(json!(outputs))
     }
 
-    pub fn pack_shard_command(args: &[OsString], measure: bool) -> ExitCode {
-        match pack_physical(args, measure) {
+    pub fn pack_shard_command(args: &[OsString]) -> ExitCode {
+        match pack_physical(args) {
             Ok(row) => {
                 println!("{row}");
                 ExitCode::SUCCESS

@@ -369,6 +369,20 @@ fn stage_complete(verified: bool, pending: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (plugin || variants || conditional)
+))]
+fn backend_required(plugin: bool, variants: bool, conditional: bool) -> bool {
+    plugin || variants || conditional
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (complete && matching && valid)
+))]
+fn backend_checked(complete: bool, matching: bool, valid: bool) -> bool {
+    complete && matching && valid
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (!facts && (!report || combined))
 ))]
 fn archive_flags(combined: bool, report: bool, facts: bool) -> bool {
@@ -2530,6 +2544,135 @@ pub mod runtime {
         Ok(json!({"sha256":digest,"selected":selected,"skipped":skipped}))
     }
 
+    #[derive(Default)]
+    struct BackendChecks {
+        hashes: BTreeMap<PathBuf, String>,
+        plugins: Vec<PathBuf>,
+    }
+
+    impl BackendChecks {
+        fn claim(
+            &mut self,
+            root: &std::path::Path,
+            file: &str,
+            suffix: &str,
+            value: &Value,
+        ) -> Result<()> {
+            let digest = value
+                .as_str()
+                .and_then(|s| s.strip_suffix(&format!(".{suffix}")))
+                .filter(|s| lowercase_hex(s.as_bytes(), 16))
+                .ok_or_else(|| format!("invalid Lake output descriptor for {file}"))?;
+            if fs::read(root.join(format!("{file}.hash")))? != digest.as_bytes() {
+                return Err(format!("Lake sidecar differs for {file}").into());
+            }
+            self.hashes.insert(root.join(file), digest.into());
+            Ok(())
+        }
+
+        fn collect(
+            &mut self,
+            root: &std::path::Path,
+            name: &str,
+            member: &Value,
+            conditional: bool,
+            paths: &Value,
+        ) -> Result<()> {
+            let plugin = member["plugin_input"] == true;
+            let extra = member["extra_builds"].as_array().filter(|v| !v.is_empty());
+            if !backend_required(plugin, extra.is_some(), conditional) {
+                return Ok(());
+            }
+            let primary = field(member, "build")?;
+            let mut remaining = paths
+                .as_array()
+                .ok_or("missing staged paths")?
+                .iter()
+                .map(|p| p.as_str().ok_or("invalid staged path"))
+                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+            if plugin {
+                for path in plugin_paths(name, primary, false) {
+                    if !remaining.remove(path.as_str()) {
+                        return Err(format!("missing native plugin output {path}").into());
+                    }
+                    if let Some(file) = path.strip_suffix(".trace") {
+                        let suffix = if file.ends_with(".c.o.export") {
+                            "o"
+                        } else {
+                            env::consts::DLL_EXTENSION
+                        };
+                        let trace = root.join(&path);
+                        let metadata: Value = serde_json::from_slice(&fs::read(&trace)?)?;
+                        self.claim(root, file, suffix, &metadata["outputs"])?;
+                        self.plugins.push(trace);
+                    }
+                }
+            }
+            if extra.is_none() && !conditional {
+                return Ok(());
+            }
+            let stem = name.replace('.', "/");
+            for build in std::iter::once(&member["build"]).chain(extra.into_iter().flatten()) {
+                let build = build.as_str().ok_or("invalid build")?;
+                let prefix = if build == "." {
+                    String::new()
+                } else {
+                    format!("{build}/")
+                };
+                let trace = format!("{prefix}lib/lean/{stem}.trace");
+                remaining.remove(trace.as_str());
+                let metadata: Value = serde_json::from_slice(&fs::read(root.join(&trace))?)?;
+                let outputs = &metadata["outputs"];
+                let libraries = outputs["o"].as_array().ok_or("missing olean outputs")?;
+                let descriptors = ["olean", "olean.server", "olean.private"]
+                    .into_iter()
+                    .zip(libraries)
+                    .chain([("ilean", &outputs["i"]), ("c", &outputs["c"])])
+                    .chain(
+                        [("rs", "ir.sig"), ("r", "ir"), ("b", "bc")]
+                            .into_iter()
+                            .filter_map(|(key, suffix)| outputs.get(key).map(|v| (suffix, v))),
+                    );
+                for (suffix, description) in descriptors {
+                    let dir = if matches!(suffix, "c" | "bc") {
+                        "ir"
+                    } else {
+                        "lib/lean"
+                    };
+                    let file = format!("{prefix}{dir}/{stem}.{suffix}");
+                    if !remaining.remove(file.as_str())
+                        || !remaining.remove(format!("{file}.hash").as_str())
+                    {
+                        return Err(format!("missing staged compiler output {file}").into());
+                    }
+                    self.claim(root, &file, suffix, description)?;
+                }
+            }
+            if !remaining.is_empty() {
+                return Err(format!("untraced compiler outputs for {name}").into());
+            }
+            Ok(())
+        }
+
+        fn verify(self, scratch: &std::path::Path) -> Result<()> {
+            if self.hashes.is_empty() {
+                return Ok(());
+            }
+            let files: Vec<_> = self.hashes.keys().collect();
+            let traces: Vec<_> = self.plugins.iter().collect();
+            let actual = crate::compiler_archive::runtime::readings(scratch, &files, &traces)?;
+            let (hashes, statuses) = actual.split_at(files.len());
+            if !backend_checked(
+                statuses.len() == traces.len(),
+                hashes.iter().eq(self.hashes.values()),
+                statuses.iter().all(|s| s == "valid"),
+            ) {
+                return Err("staged compiler output or plugin trace differs from Lake".into());
+            }
+            Ok(())
+        }
+    }
+
     fn stage_selected(
         copy: &std::path::Path,
         root: &std::path::Path,
@@ -2732,6 +2875,18 @@ pub mod runtime {
             use rustix::fs::{CWD, RenameFlags, renameat_with};
             let root = stage.0.join("selected");
             stage_selected(&copy, &root, &result, verify)?;
+            let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
+            let mut checks = BackendChecks::default();
+            for (name, files) in result["selected"].as_object().ok_or("missing selection")? {
+                checks.collect(
+                    &root,
+                    name,
+                    &manifest[name],
+                    modules[name]["conditional_backends"] == true,
+                    files,
+                )?;
+            }
+            checks.verify(&stage.0)?;
             verify_checkout(&resolved.source)?;
             renameat_with(CWD, &root, CWD, dest, RenameFlags::NOREPLACE)?;
             return Ok(result);

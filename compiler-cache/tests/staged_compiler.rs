@@ -4124,7 +4124,7 @@ esac
         "C":{"build":".","extra_builds":["native"],"plugin_input":true,"paths":["ir/C.c","native/ir/C.c"]},
         (plugin):{"build":".","paths":["lib/trureturing_OmegaChecks_InitCompiler.dll"],"plugin_input":true}
     });
-    let pack = |manifest: &Value, trace: &[u8], bad_mode: bool| {
+    let pack = |manifest: &Value, trace: &[u8], fault: &str| {
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
@@ -4132,7 +4132,7 @@ esac
         let mut add = |name: &str, data: &[u8]| {
             let mut h = tar::Header::new_gnu();
             h.set_mode(0o644);
-            if bad_mode && name == "ir/B.c" {
+            if fault == "mode" && name == "ir/B.c" {
                 h.as_gnu_mut().unwrap().mode[0] = b'x';
             }
             h.set_size(data.len() as u64);
@@ -4145,6 +4145,10 @@ esac
                 let body: &[u8] = match path {
                     "lib/lean/A.trace" => br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#,
                     "lib/lean/B.trace" | "native/lib/lean/B.trace" => trace,
+                    "ir/B.c.o.export.trace" => br#"{"outputs":"2097dbbab075d7a5.o"}"#,
+                    "native/ir/B.c.hash" if fault == "sidecar" => b"0000000000000000",
+                    "native/ir/B.c" if fault == "content" => b"modified",
+                    _ if path.ends_with(".hash") => b"2097dbbab075d7a5",
                     _ => b"example",
                 };
                 add(path, body);
@@ -4152,7 +4156,7 @@ esac
         }
         tar.into_inner().unwrap().finish().unwrap()
     };
-    let bytes = pack(&manifest, b"", false);
+    let bytes = pack(&manifest, b"", "");
     let sha = format!("{:x}", Sha256::digest(&bytes));
     let archive = dir.file("archive", &bytes);
     let row = json!({"key":"X.tar.gz","asset":"X.tar.gz","sha256":sha,"bytes":bytes.len(),"version":version,"members":["A","B","C",plugin]});
@@ -4312,7 +4316,7 @@ esac
         } else {
             serde_json::to_vec(&json!({"outputs":outputs})).unwrap()
         };
-        let bytes = pack(&files, &trace, false);
+        let bytes = pack(&files, &trace, "");
         let mut record = row.clone();
         record["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
         record["bytes"] = json!(bytes.len());
@@ -4367,6 +4371,11 @@ esac
                     .env("SOURCE", &source)
                     .env("PATH", &dir.0);
                 let staged = command.output().unwrap();
+                if case == "extra" {
+                    assert!(!staged.status.success(), "unverified variant was staged");
+                    assert!(!dest.exists());
+                    continue;
+                }
                 assert_eq!(
                     staged.status.success(),
                     result.status.success(),
@@ -4410,7 +4419,7 @@ esac
                     assert_eq!(fs::read(&dest).unwrap(), b"concurrent");
                     check_cleanup();
                     fs::remove_file(&dest).unwrap();
-                    let bad = pack(&files, &trace, true);
+                    let bad = pack(&files, &trace, "mode");
                     let mut broken = plan.clone();
                     let row = &mut broken["compiler_dag"]["seeds"]["rows"][&owner];
                     row["sha256"] = json!(format!("{:x}", Sha256::digest(&bad)));
@@ -4430,6 +4439,106 @@ esac
                 }
             }
         }
+    }
+
+    let reader = dir.file(
+        "lean",
+        r#"#!/bin/sh
+if [ -n "$REAL_LEAN" ]; then exec "$REAL_LEAN" "$@"; fi
+read -r request || :
+case "$CASE" in
+    short) exit 0 ;;
+    plugin*) printf '%s\n' 2097dbbab075d7a5 "$STATUS" ;;
+    conditional) for i in 1 2 3; do echo 2097dbbab075d7a5; done ;;
+    *) for i in 1 2 3 4 5 6; do echo "$HASH"; done ;;
+esac
+"#,
+    );
+    fs::set_permissions(reader, fs::Permissions::from_mode(0o755)).unwrap();
+    for case in [
+        "variants",
+        "conditional",
+        "untraced",
+        "sidecar",
+        "content",
+        "short",
+        "plugin",
+        "plugin-invalid",
+        "plugin-missing",
+    ] {
+        let mut dag = snapshot.clone();
+        let mut files = manifest.clone();
+        let paths = files["B"]["paths"].as_array_mut().unwrap();
+        if case.starts_with("plugin") {
+            dag["modules"]["B"][6] = json!(true);
+            if case != "plugin-missing" {
+                for suffix in ["", ".hash", ".trace"] {
+                    paths.push(json!(format!("ir/B.c.o.export{suffix}")));
+                }
+            }
+            files["B"]["plugin_input"] = json!(true);
+        } else if case == "conditional" {
+            dag["modules"]["B"][4] = json!(true);
+        } else {
+            let extra: Vec<_> = paths
+                .iter()
+                .map(|p| json!(format!("native/{}", p.as_str().unwrap())))
+                .collect();
+            paths.extend(extra);
+            if case == "untraced" {
+                paths.extend([json!("ir/B.bc"), json!("ir/B.bc.hash")]);
+            }
+            dag["modules"]["B"][3] = json!(["native"]);
+            files["B"]["extra_builds"] = json!(["native"]);
+        }
+        let trace = br#"{"outputs":{"o":["2097dbbab075d7a5.olean"],"i":"2097dbbab075d7a5.ilean","c":"2097dbbab075d7a5.c"}}"#;
+        let bytes = pack(&files, trace, case);
+        let mut record = row.clone();
+        record["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        record["bytes"] = json!(bytes.len());
+        dag["seeds"]["rows"][&owner] = record;
+        plan["compiler_dag"] = dag;
+        let dest = dir.0.join(format!("checked-{case}"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        command
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("stage-compiler-archive")
+            .arg(dir.file("plan", plan.to_string()))
+            .arg(dir.file("receipts", "{}"))
+            .arg(&owner)
+            .arg(dir.file("archive-checked", bytes))
+            .arg(dir.file("query", r#"{"members":["B"],"candidates":false}"#))
+            .arg(&dest)
+            .env("SOURCE", &source)
+            .env("PATH", &dir.0)
+            .env("CASE", case)
+            .env(
+                "HASH",
+                if case == "content" {
+                    "0000000000000000"
+                } else {
+                    "2097dbbab075d7a5"
+                },
+            )
+            .env(
+                "STATUS",
+                if case == "plugin-invalid" {
+                    "invalid"
+                } else {
+                    "valid"
+                },
+            );
+        if matches!(case, "variants" | "content" | "conditional") {
+            if let Some(lean) = std::env::var_os("TEST_COMPILER_LEAN") {
+                command.env("REAL_LEAN", lean);
+            }
+        }
+        let out = command.output().unwrap();
+        let expected = matches!(case, "variants" | "conditional" | "plugin");
+        assert_eq!(out.status.success(), expected, "{case} {out:?}");
+        assert_eq!(dest.exists(), expected, "{case}");
+        assert_eq!(out.stdout.is_empty(), !expected, "{case}");
     }
 }
 

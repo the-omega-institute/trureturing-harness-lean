@@ -457,6 +457,46 @@ pub(crate) mod runtime {
         Ok(fingerprint(&identity)?)
     }
 
+    fn checkpoint_id(unit: &Value, key: &str, rows: &Rows) -> Result<String> {
+        let mut deps = strings(&unit["deps"])?;
+        deps.sort_unstable();
+        let mut parents = Vec::new();
+        for dep in deps {
+            let parent = rows
+                .get(dep)
+                .ok_or("missing compiler prerequisite receipt")?;
+            parents.push(json!([
+                dep,
+                field(parent, "cache_id")?,
+                field(parent, "sha256")?
+            ]));
+        }
+        Ok(fingerprint(&json!([
+            "lean-compiler-checkpoint-v3",
+            key,
+            parents
+        ]))?)
+    }
+
+    pub(crate) fn pending_unit(plan: &Value, receipts: &Value, key: &str) -> Result<Value> {
+        let checked = checked(plan, receipts)?;
+        let entries = checked.as_object().ok_or("invalid compiler receipts")?;
+        let unit = units(plan)?.get(key).ok_or("unknown compiler unit")?;
+        if entries.contains_key(key)
+            || unit_identity(plan, unit)? != key
+            || strings(&unit["deps"])?
+                .iter()
+                .any(|name| !entries.contains_key(*name))
+        {
+            return Err("unit is complete or differs from the assignment".into());
+        }
+        let mut row = unit_row(key, unit)?;
+        if unit.get("context").is_some() {
+            row["cache_id"] = json!(checkpoint_id(unit, key, entries)?);
+        }
+        Ok(row)
+    }
+
     pub(crate) fn checked(plan: &Value, receipts: &Value) -> Result<Value> {
         let units = units(plan)?;
         let entries = receipts.as_object().ok_or("missing compiler receipts")?;
@@ -504,20 +544,7 @@ pub(crate) mod runtime {
         // Bind the selected bytes of every parent, independent of receipt order.
         for (key, row) in &rows {
             if let Some(id) = row.get("cache_id") {
-                let mut deps = strings(&units[key]["deps"])?;
-                deps.sort_unstable();
-                let mut parents = Vec::new();
-                for dep in deps {
-                    let parent = rows
-                        .get(dep)
-                        .ok_or("missing compiler prerequisite receipt")?;
-                    parents.push(json!([
-                        dep,
-                        field(parent, "cache_id")?,
-                        field(parent, "sha256")?
-                    ]));
-                }
-                if *id != fingerprint(&json!(["lean-compiler-checkpoint-v3", key, parents]))? {
+                if *id != checkpoint_id(&units[key], key, &rows)? {
                     return Err("compiler checkpoint differs from selected prerequisites".into());
                 }
             }

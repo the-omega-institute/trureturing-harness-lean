@@ -45,6 +45,10 @@ def observe(process, value, budget):
         if not line:
             raise ValueError(f'report admission exited {process.wait()} without a result')
         result = json.loads(line)
+        if 'error' in result and budget is not None:
+            # An error is the native reader's final frame. Reap it under the
+            # same deadline before owned-child cleanup tries to signal its group.
+            process.wait()
     if 'error' in result:
         if result['unsupported']:
             raise Unsupported(result['error'])

@@ -4436,6 +4436,52 @@ esac
                     assert!(!dest.exists());
                     check_cleanup();
                     fs::write(&archive, &bytes).unwrap();
+                    let live = dir.0.join("live");
+                    let mut restore =
+                        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+                    restore
+                        .env_clear()
+                        .current_dir(&dir.0)
+                        .arg("restore-compiler-archive")
+                        .arg(dir.file("plan", plan.to_string()))
+                        .arg(dir.file("receipts", "{}"))
+                        .arg(&owner)
+                        .arg(&archive)
+                        .arg(dir.file("query", stage_request.to_string()))
+                        .arg(&live)
+                        .env("SOURCE", &source)
+                        .env("PATH", &dir.0);
+                    fs::create_dir_all(live.join("lib/lean")).unwrap();
+                    let local = live.join("lib/lean/A.olean");
+                    fs::write(&local, b"local").unwrap();
+                    let mixed = restore.output().unwrap();
+                    assert!(mixed.status.success(), "{mixed:?}");
+                    let result: Value = serde_json::from_slice(&mixed.stdout).unwrap();
+                    assert_eq!(result["restored"], json!({"B":[]}));
+                    assert_eq!(result["conflicts"], json!(["A"]));
+                    assert!(!live.join("ir/A.c").exists());
+                    assert_eq!(fs::read(&local).unwrap(), b"local");
+                    assert_eq!(fs::read(live.join("ir/B.c")).unwrap(), b"example");
+                    fs::remove_file(&local).unwrap();
+                    std::os::unix::fs::symlink("B.olean", &local).unwrap();
+                    assert!(!restore.output().unwrap().status.success());
+                    fs::remove_file(&local).unwrap();
+                    let recovered = restore.output().unwrap();
+                    assert!(recovered.status.success(), "{recovered:?}");
+                    assert_eq!(fs::read(&local).unwrap(), b"example");
+                    assert_eq!(recovered.stdout, restore.output().unwrap().stdout);
+                    fs::remove_dir_all(live.join("ir")).unwrap();
+                    std::os::unix::fs::symlink("lib", live.join("ir")).unwrap();
+                    assert!(!restore.output().unwrap().status.success());
+                    assert!(!live.join("lib/B.c").exists());
+                    fs::remove_file(live.join("ir")).unwrap();
+                    fs::remove_file(&local).unwrap();
+                    let raced = restore.env("RACE", &local).output().unwrap();
+                    assert!(!raced.status.success());
+                    assert!(raced.stdout.is_empty());
+                    assert!(!live.join("ir").exists());
+                    assert_eq!(fs::read(&local).unwrap(), b"concurrent");
+                    check_cleanup();
                 }
             }
         }
@@ -4491,7 +4537,7 @@ esac
             dag["modules"]["B"][3] = json!(["native"]);
             files["B"]["extra_builds"] = json!(["native"]);
         }
-        let trace = br#"{"outputs":{"o":["2097dbbab075d7a5.olean"],"i":"2097dbbab075d7a5.ilean","c":"2097dbbab075d7a5.c"}}"#;
+        let trace = br#"{"depHash":"00000000000006bb","outputs":{"o":["2097dbbab075d7a5.olean"],"i":"2097dbbab075d7a5.ilean","c":"2097dbbab075d7a5.c"}}"#;
         let bytes = pack(&files, trace, case);
         let mut record = row.clone();
         record["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
@@ -4539,6 +4585,29 @@ esac
         assert_eq!(out.status.success(), expected, "{case} {out:?}");
         assert_eq!(dest.exists(), expected, "{case}");
         assert_eq!(out.stdout.is_empty(), !expected, "{case}");
+        if case == "conditional" {
+            let mut restore = Command::new(command.get_program());
+            restore
+                .env_clear()
+                .current_dir(&dir.0)
+                .arg("restore-compiler-archive")
+                .args(command.get_args().skip(1));
+            for (key, value) in command.get_envs() {
+                restore.env(key, value.unwrap());
+            }
+            let local = dest.join("lib/lean/B.trace");
+            let mut doc: Value = serde_json::from_slice(trace).unwrap();
+            for (changed, hash) in [(false, "00000000000006bb"), (true, "00000000000006bc")] {
+                doc["log"] = json!(["checkout diagnostic"]);
+                doc["depHash"] = json!(hash);
+                fs::write(&local, doc.to_string()).unwrap();
+                let checked = restore.output().unwrap();
+                assert!(checked.status.success(), "{checked:?}");
+                let result: Value = serde_json::from_slice(&checked.stdout).unwrap();
+                assert_eq!(result["restored"]["B"].is_array(), !changed);
+                assert_eq!(fs::read_to_string(&local).unwrap(), doc.to_string());
+            }
+        }
     }
 }
 

@@ -62,6 +62,8 @@ mod compiler_selection;
 mod compiler_workers;
 #[path = "../compiler_writer.rs"]
 mod compiler_writer;
+#[path = "../../../tools/shared/scoped_install.rs"]
+mod scoped_install;
 
 #[path = "../module_page.rs"]
 mod module_page;
@@ -785,11 +787,12 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(),[cmd,_,_,_,_,_] if cmd=="select-compiler-archive") {
         return module_promotion::runtime::inventory_command(&args[1..5], Some(&args[5]), None);
     }
-    if matches!(args.as_slice(),[cmd,_,_,_,_,_,_] if cmd=="stage-compiler-archive") {
+    if matches!(args.as_slice(),[cmd,_,_,_,_,_,_] if cmd=="stage-compiler-archive" || cmd=="restore-compiler-archive")
+    {
         return module_promotion::runtime::inventory_command(
             &args[1..5],
             Some(&args[5]),
-            Some(&args[6]),
+            Some((&args[6], args[0] == "restore-compiler-archive")),
         );
     }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-lane-layout") {

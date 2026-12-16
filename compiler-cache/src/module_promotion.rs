@@ -383,6 +383,20 @@ fn backend_checked(complete: bool, matching: bool, valid: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (trace && (has_extra || conditional || plugin))
+))]
+fn compare_trace(trace: bool, has_extra: bool, conditional: bool, plugin: bool) -> bool {
+    trace && (has_extra || conditional || plugin)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (conflicts == 0)
+))]
+fn restore_module(conflicts: usize) -> bool {
+    conflicts == 0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (!facts && (!report || combined))
 ))]
 fn archive_flags(combined: bool, report: bool, facts: bool) -> bool {
@@ -2717,10 +2731,121 @@ pub mod runtime {
         Ok(())
     }
 
+    fn local_match(
+        dest: &std::path::Path,
+        stage: &std::path::Path,
+        path: &str,
+        trace: bool,
+    ) -> Result<Option<bool>> {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+        use rustix::io::Errno;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let mut dir = match open(dest, flags | OFlags::DIRECTORY, Mode::empty()) {
+            Err(Errno::NOENT) => return Ok(None),
+            other => other?,
+        };
+        let relative = std::path::Path::new(path);
+        for component in relative.parent().ok_or("missing local parent")?.iter() {
+            dir = match openat(&dir, component, flags | OFlags::DIRECTORY, Mode::empty()) {
+                Err(Errno::NOENT) => return Ok(None),
+                other => other?,
+            };
+        }
+        let base = relative.file_name().ok_or("invalid local file")?;
+        let info = match statat(&dir, base, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => return Ok(None),
+            other => other?,
+        };
+        match FileType::from_raw_mode(info.st_mode) {
+            FileType::Symlink => return Err("unsafe local compiler link".into()),
+            FileType::RegularFile => (),
+            _ => return Ok(Some(false)),
+        }
+        let local = fs::File::from(openat(&dir, base, flags | OFlags::NONBLOCK, Mode::empty())?);
+        if !local.metadata()?.is_file() {
+            return Err("changed local compiler output".into());
+        }
+        let staged = fs::File::open(stage.join(relative))?;
+        if trace {
+            let Ok(existing) = serde_json::from_reader::<_, Value>(std::io::BufReader::new(local))
+            else {
+                return Ok(Some(false));
+            };
+            let published: Value = serde_json::from_reader(std::io::BufReader::new(staged))?;
+            return Ok(Some(
+                published["depHash"].is_string()
+                    && ["schemaVersion", "depHash", "outputs"]
+                        .iter()
+                        .all(|key| existing[*key] == published[*key]),
+            ));
+        }
+        let digest = |mut file: fs::File| -> Result<_> {
+            let mut hash = Sha256::new();
+            std::io::copy(&mut file, &mut hash)?;
+            Ok(hash.finalize())
+        };
+        Ok(Some(
+            local.metadata()?.len() == staged.metadata()?.len()
+                && digest(local)? == digest(staged)?,
+        ))
+    }
+
+    fn install_selected(
+        dest: &std::path::Path,
+        stage: &std::path::Path,
+        mut result: Value,
+        manifest: &BTreeMap<String, Value>,
+        modules: &Value,
+        source: &str,
+    ) -> Result<Value> {
+        let mut install = BTreeSet::new();
+        let mut restored = BTreeMap::new();
+        let mut conflicts = BTreeSet::new();
+        for (name, files) in result["selected"]
+            .as_object()
+            .ok_or("missing staged selection")?
+        {
+            let module = &modules[name];
+            let extra = manifest[name]
+                .get("extra_builds")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let mut missing = BTreeSet::new();
+            let mut blocked = 0;
+            for item in files.as_array().ok_or("missing staged paths")? {
+                let path = item.as_str().ok_or("invalid staged path")?;
+                let trace = compare_trace(
+                    path.ends_with(".trace"),
+                    extra.as_array().is_some_and(|v| !v.is_empty()),
+                    module["conditional_backends"] == true,
+                    module["plugin_input"] == true,
+                );
+                match local_match(dest, stage, path, trace)? {
+                    None => {
+                        missing.insert(path.to_owned());
+                    }
+                    Some(false) => blocked += 1,
+                    Some(true) => (),
+                }
+            }
+            if restore_module(blocked) {
+                install.extend(missing);
+                restored.insert(name.clone(), extra);
+            } else {
+                conflicts.insert(name.clone());
+            }
+        }
+        result["restored"] = json!(restored);
+        result["conflicts"] = json!(conflicts);
+        verify_checkout(source)?;
+        crate::scoped_install::install(dest, stage, &install)?;
+        Ok(result)
+    }
+
     fn inventory_archive(
         args: &[OsString],
         request: Option<&OsString>,
-        destination: Option<&OsString>,
+        destination: Option<(&OsString, bool)>,
     ) -> Result<Value> {
         use std::io::Read;
         let [path, receipts, key, archive] = args else {
@@ -2744,10 +2869,13 @@ pub mod runtime {
             return Err("invalid compiler archive metadata".into());
         }
         // Only parse the private copy whose complete compressed digest was checked.
-        let destination = destination.map(std::path::absolute).transpose()?;
+        let restore = destination.is_some_and(|(_, restore)| restore);
+        let destination = destination
+            .map(|(path, _)| std::path::absolute(path))
+            .transpose()?;
         let stage = match destination.as_deref() {
             Some(dest) => {
-                if dest.try_exists()? {
+                if !restore && dest.try_exists()? {
                     return Err("compiler staging destination exists".into());
                 }
                 Scratch::in_directory(dest.parent().ok_or("missing compiler staging parent")?)?
@@ -2887,6 +3015,16 @@ pub mod runtime {
                 )?;
             }
             checks.verify(&stage.0)?;
+            if restore {
+                return install_selected(
+                    &dest,
+                    &root,
+                    result,
+                    &manifest,
+                    &modules,
+                    &resolved.source,
+                );
+            }
             verify_checkout(&resolved.source)?;
             renameat_with(CWD, &root, CWD, dest, RenameFlags::NOREPLACE)?;
             return Ok(result);
@@ -2898,7 +3036,7 @@ pub mod runtime {
     pub fn inventory_command(
         args: &[OsString],
         request: Option<&OsString>,
-        destination: Option<&OsString>,
+        destination: Option<(&OsString, bool)>,
     ) -> ExitCode {
         match inventory_archive(args, request, destination) {
             Ok(v) => {

@@ -46,6 +46,99 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compose_compiler_matrix() {
+    let d = Fixture::new("compose-matrix");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let path = d.0.join("bundle");
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let row = json!({"version":"\u{3b1}","bytes":10});
+    let units = json!([8,"units",[a],{&b:row}]);
+    let shards = json!([3,"shards",[0],{&b:row}]);
+    let run = |data: &Value| {
+        Command::new(&executable)
+            .env_clear()
+            .arg("compose-compiler-matrix")
+            .arg(d.file("groups", data.to_string()))
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    for invalid in [
+        json!([]),
+        json!([units, units]),
+        json!([units,[9,"units",[a],{&b:{"bytes":9}}]]),
+        json!([[0, "units", [a], {}]]),
+        json!([[1, "other", [0], {}]]),
+        json!([[1, "shards", [], {}]]),
+        json!([[1, "units", [a, a], {}]]),
+        json!([[1, "units", [0], {}]]),
+        json!([[1, "shards", [-1], {}]]),
+    ] {
+        let out = run(&invalid);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && !path.exists(),
+            "{out:?}"
+        );
+    }
+    let mut group = (1..=257)
+        .map(|i| json!([i,"shards",[i],{&b:row}]))
+        .collect::<Vec<_>>();
+    assert!(!run(&json!(group)).status.success() && !path.exists());
+    group.pop();
+    assert!(run(&json!(group)).status.success());
+    let data = fs::read_to_string(&path).unwrap();
+    assert_eq!(data.matches(r"\u03b1").count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&data).unwrap()["batches"]
+            .as_object()
+            .unwrap()
+            .len(),
+        256
+    );
+    fs::remove_file(&path).unwrap();
+    let out = run(&json!([units, shards]));
+    assert!(out.status.success(), "{out:?}");
+    let jobs = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        jobs.trim(),
+        r#"[{"batch":8,"phase":"units"},{"batch":3,"phase":"shards"}]"#
+    );
+    let source = "a".repeat(40);
+    let plan = d.file(
+        "plan",
+        json!({"source":source,"kind":"compiler","compiler_dag":{"units":{&a:{}}},"lanes":[[]]})
+            .to_string(),
+    );
+    for (id, phase, assignment) in [("8", "units", json!([a])), ("3", "shards", json!([0]))] {
+        let receipts = d.0.join(id);
+        let selected = Command::new(&executable)
+            .env_clear()
+            .env("COMPILER_SOURCE", &source)
+            .env("COMPILER_BATCH", id)
+            .env("COMPILER_BATCH_PHASE", phase)
+            .env("COMPILER_ASSIGNMENT", jobs.trim())
+            .arg("select-compiler-matrix")
+            .arg(&plan)
+            .arg(&path)
+            .arg(&receipts)
+            .output()
+            .unwrap();
+        assert!(selected.status.success(), "{selected:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&selected.stdout).unwrap(),
+            json!({"phase":phase,"assignment":assignment})
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(receipts).unwrap()).unwrap(),
+            json!({&b:row})
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn select_compiler_matrix() {
     let dir = Fixture::new("compiler-matrix");
     let source = "a".repeat(40);

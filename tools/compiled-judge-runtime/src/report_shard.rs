@@ -52,6 +52,13 @@ fn snapshot(path: &PathBuf, length: u64, digest: &str, fingerprint: &str) -> Res
     Ok(data)
 }
 
+fn required_files(name: &str) -> Names {
+    [".zip", ".zip.hash", ".zip.trace"]
+        .iter()
+        .map(|s| format!("lean-inspector/modules/{name}{s}"))
+        .collect()
+}
+
 fn paths(name: &str, row: &Value) -> Result<Names> {
     if !inputs::report_name(name)
         || row.get("report") != Some(&json!(true))
@@ -61,10 +68,7 @@ fn paths(name: &str, row: &Value) -> Result<Names> {
     {
         return Err("invalid report member".into());
     }
-    let mut paths: Names = [".zip", ".zip.hash", ".zip.trace"]
-        .iter()
-        .map(|s| format!("lean-inspector/modules/{name}{s}"))
-        .collect();
+    let mut paths = required_files(name);
     if let Some(facts) = row.get("report_facts") {
         if facts != true {
             return Err("invalid report facts".into());
@@ -132,7 +136,7 @@ fn same_bytes(left: &Path, right: &Path) -> Result<bool> {
 
 type Inventory = BTreeMap<String, Names>;
 
-pub fn conflicts(request: Value) -> Result<Value> {
+pub fn conflicts(request: Value, apply: bool) -> Result<Value> {
     let (root, stage, groups, invalid): (PathBuf, PathBuf, Inventory, Names) =
         serde_json::from_value(request)?;
     let mut restored = Names::new();
@@ -140,6 +144,15 @@ pub fn conflicts(request: Value) -> Result<Value> {
     for (name, files) in groups {
         if !inputs::report_name(&name) {
             return Err("invalid report module".into());
+        }
+        if apply
+            && !policy::report_installable(
+                required_files(&name).is_subset(&files),
+                files.contains(&format!("lean-inspector/report-facts/{name}.json.gz")),
+                files.len(),
+            )
+        {
+            return Err("unexpected installation path".into());
         }
         let mut missing = Names::new();
         let mut occupied = false;
@@ -175,7 +188,12 @@ pub fn conflicts(request: Value) -> Result<Value> {
             install.extend(missing);
         }
     }
-    Ok(json!([restored, install]))
+    if apply {
+        crate::scoped_install::install(&root, &stage, &install)?;
+        Ok(json!(restored))
+    } else {
+        Ok(json!([restored, install]))
+    }
 }
 
 pub fn verify(request: Value) -> Result<Value> {

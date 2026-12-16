@@ -1214,12 +1214,30 @@ sys.exit(17)
         fs::write(live.join(&files[0]), b"wrong!").unwrap();
         fs::write(live.join(&files[5]), b"trace").unwrap();
         let groups = json!({"A":manifest["A"]["paths"],"B":manifest["B"]["paths"]});
+        let selected = json!({"A":manifest["A"]["paths"]});
+        let rollback = f.package.join("rollback");
+        let installed = f.package.join("installed");
+        let unsafe_stage = f.package.join("unsafe");
+        fs::create_dir_all(unsafe_stage.join("lean-inspector/modules")).unwrap();
+        fs::write(unsafe_stage.join(&files[0]), b"report").unwrap();
+        symlink(stage.join(&files[1]), unsafe_stage.join(&files[1])).unwrap();
+        let collision = f.package.join("collision");
+        fs::create_dir_all(collision.join("lean-inspector/modules")).unwrap();
+        fs::write(collision.join(&files[0]), b"report").unwrap();
+        fs::write(collision.join("preserve"), b"existing").unwrap();
         for request in [
             json!(["report-members", path]),
             json!(["report-members", link]),
             json!(["report-conflicts", [live, stage, groups, []]]),
             json!(["report-conflicts", [live, stage, groups, ["B"]]]),
             json!(["report-conflicts",[f.package,stage,{"A":["link.tar.gz"]},[]]]),
+            json!(["report-install", [rollback, stage, groups, []]]),
+            json!(["report-install", [rollback, unsafe_stage, selected, []]]),
+            json!(["report-install", [rollback, stage, {"A":["outside"]}, []]]),
+            json!(["report-install", [collision, unsafe_stage, selected, []]]),
+            json!(["report-install", [live, stage, selected, []]]),
+            json!(["report-install", [installed, stage, selected, []]]),
+            json!(["report-install", [installed, stage, selected, []]]),
         ] {
             writeln!(input, "{request}").unwrap();
         }
@@ -1230,7 +1248,7 @@ sys.exit(17)
             .collect::<Result<_, _>>()
             .unwrap();
         Fixture::assert_run(output, 0, "");
-        assert_eq!(replies.len(), 11);
+        assert_eq!(replies.len(), 18);
         assert_eq!(replies[0]["members"]["A"], manifest["A"]["paths"]);
         assert!(replies[1..6].iter().all(|r| r.get("error").is_some()));
         assert_eq!(replies[6], json!(["A", "B"]));
@@ -1238,6 +1256,20 @@ sys.exit(17)
         assert_eq!(replies[8], json!([["B"], [files[3], files[4]]]));
         assert_eq!(replies[9], json!([[], []]));
         assert!(replies[10].is_null());
+        assert!(replies[11..15].iter().all(serde_json::Value::is_null));
+        assert!(!rollback.exists());
+        assert_eq!(fs::read(collision.join(&files[0])).unwrap(), b"report");
+        assert_eq!(fs::read(collision.join("preserve")).unwrap(), b"existing");
+        assert_eq!(replies[15], json!([]));
+        assert_eq!(fs::read(live.join(&files[0])).unwrap(), b"wrong!");
+        assert!(!live.join(&files[1]).exists());
+        assert_eq!(replies[16..], [json!(["A"]), json!(["A"])]);
+        for path in &files[..3] {
+            assert_eq!(
+                fs::metadata(installed.join(path)).unwrap().ino(),
+                fs::metadata(stage.join(path)).unwrap().ino()
+            );
+        }
         assert_eq!(
             fs::read(f.package.join("stage-0").join(&files[0])).unwrap(),
             b"report"

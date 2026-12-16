@@ -301,6 +301,7 @@ version = "0.1.0-alpha.8"
 dependencies = [
  "flate2",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

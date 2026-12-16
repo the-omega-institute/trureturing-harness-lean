@@ -112,7 +112,44 @@ mod refresh {
         }
         let repository = env::current_dir()?;
         let mut command = Command::new("mise");
-        command.args(["exec", "http:trureturing-lean-report", "--"]);
+        let mut reporter = std::path::PathBuf::from("trureturing-lean-report");
+        if cfg!(feature = "packaged-runtime") {
+            let profile = repository.join("Meta/frozen-membership");
+            let inspector = pin(
+                &profile,
+                "trureturing-lean-report",
+                "missing frozen report inspector version",
+            )?;
+            // A nested slot profile may put another package's inspector on PATH.
+            let selected = Command::new("mise")
+                .args(["--quiet", "-C"])
+                .arg(&profile)
+                .arg("exec")
+                .arg(&inspector)
+                .args(["--", "mise", "--quiet", "which", "--tool"])
+                .arg(&inspector)
+                .arg("trureturing-lean-report")
+                .output()?;
+            reporter = std::str::from_utf8(&selected.stdout)
+                .map_err(io::Error::other)?
+                .trim()
+                .into();
+            if !selected.status.success() || !reporter.is_absolute() || !reporter.is_file() {
+                return Err(io::Error::other(
+                    "cannot resolve pinned frozen report inspector",
+                ));
+            }
+            command
+                .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                .arg("-C")
+                .arg(&profile)
+                .arg("exec")
+                .arg(inspector)
+                .args(["--", "/usr/bin/env", "-C"])
+                .arg(&repository);
+        } else {
+            command.args(["exec", "http:trureturing-lean-report", "--"]);
+        }
         if Path::new("Meta/lean-report-slot/mise.toml").is_file() {
             command
                 .args([
@@ -135,10 +172,9 @@ mod refresh {
                 "lean-producer",
                 "--lean-slot",
                 "--",
-                "trureturing-lean-report",
-                "produce",
-                "--repository",
             ])
+            .arg(reporter)
+            .args(["produce", "--repository"])
             .arg(repository)
             .args(["--targets", targets, "--report"])
             .arg(report);
@@ -147,6 +183,21 @@ mod refresh {
             command.arg("--log-dir").arg(logs);
         }
         execute(command.env("STRATALINT_LEAN_PRODUCER_DLL", producer))
+    }
+
+    fn pin(profile: &Path, tool: &str, missing: &str) -> io::Result<String> {
+        let result = Command::new("mise")
+            .args(["--quiet", "config", "get", "--file"])
+            .arg(profile.join("mise.toml"))
+            .arg(format!(r#"tools."http:{tool}".version"#))
+            .output()?;
+        let version = std::str::from_utf8(&result.stdout)
+            .map_err(io::Error::other)?
+            .trim();
+        if !result.status.success() || version.is_empty() {
+            return Err(io::Error::other(missing.to_owned()));
+        }
+        Ok(format!("http:{tool}@{version}"))
     }
 
     /// The ledger reads the response only after the cache guard and every module succeed.
@@ -164,19 +215,22 @@ mod refresh {
                     .ok_or_else(|| io::Error::other("missing output directory"))?,
             )?;
         let measured = directory.path().join("response.json");
-        let lake = env::var_os("LAKE_BIN")
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "lake".into());
-        let status = Command::new("bash")
-            .args(["tools/scripts/worktree/lean-cache-run.sh", "--prebuilt"])
-            .arg(lake)
-            .args([
-                "-d",
-                "tools/lean-inspector-reg",
-                "script",
-                "run",
-                "leanInspector/frozenDependencies",
-            ])
+        let root = env::current_dir()?;
+        let profile = root.join("Meta/frozen-membership");
+        let reader = pin(
+            &profile,
+            "trureturing-compiled-judge-runtime",
+            "missing frozen measurement reader version",
+        )?;
+        let status = Command::new("mise")
+            .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+            .arg("-C")
+            .arg(profile)
+            .arg("exec")
+            .arg(reader)
+            .args(["--", "trureturing-compiled-judge-runtime", "--host-root"])
+            .arg(root)
+            .arg("read-frozen-dependencies")
             .arg(request)
             .arg(&measured)
             .status()?;
@@ -222,13 +276,11 @@ mod refresh {
 
     pub fn membership(module: &std::ffi::OsStr) -> io::Result<std::process::ExitCode> {
         use std::io::Write;
-        let ledger = env::current_exe()?
-            .with_file_name("managed")
-            .join("StrataLint.dll");
-        let ledger = fs::canonicalize(ledger)?;
-        let output = Command::new("dotnet")
-            .arg(ledger)
-            .args(["ledger-frozen", "--target"])
+        let reader = env::current_exe()?
+            .with_file_name("libexec")
+            .join("trureturing-lean-deposit");
+        let output = Command::new(reader)
+            .arg("membership")
             .arg(module)
             .output()?;
         let status = output.status.code().unwrap_or(-1);
@@ -273,15 +325,22 @@ mod refresh {
             ]))?;
         }
         if !paths.is_empty() {
-            let (ledger, default_producer) = if packaged {
-                let managed = env::current_exe()?.with_file_name("managed");
-                let ledger = fs::canonicalize(managed.join("StrataLint.dll"))?;
-                (ledger, managed.join("StrataLint.Lean.dll"))
-            } else {
+            let root = env::current_dir()?;
+            let profile = root.join("Meta/research-deposit-ledger");
+            let (writer, default_producer) = if packaged {
+                let writer = pin(
+                    &profile,
+                    "trureturing-lean-deposit",
+                    "missing frozen annotation writer version",
+                )?;
                 (
-                    std::path::PathBuf::from(CLI),
-                    env::current_dir()?.join(PRODUCER),
+                    Some(writer),
+                    env::current_exe()?
+                        .with_file_name("managed")
+                        .join("StrataLint.Lean.dll"),
                 )
+            } else {
+                (None, root.join(PRODUCER))
             };
             let producer = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
                 .unwrap_or_else(|| default_producer.into_os_string());
@@ -309,16 +368,31 @@ mod refresh {
                 );
                 prepare(&targets, &producer)?;
                 produce_report(&targets, &report, &producer)?;
-                let mut align = Command::new("dotnet");
+                let mut align = if let Some(writer) = &writer {
+                    let mut mise = Command::new("mise");
+                    mise.env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                        .arg("-C")
+                        .arg(&profile)
+                        .arg("exec")
+                        .arg(writer)
+                        .args(["--", "/usr/bin/env", "-C"])
+                        .arg(&root)
+                        .arg("trureturing-lean-deposit");
+                    mise
+                } else {
+                    let mut dotnet = Command::new("dotnet");
+                    dotnet
+                        .arg(CLI)
+                        .env("STRATALINT_LEAN_PRODUCER_DLL", &producer);
+                    dotnet
+                };
                 align
-                    .arg(&ledger)
                     .args([
                         "ledger-align",
                         "--refresh-annotations",
                         "--candidate-lean-report",
                     ])
                     .arg(&report)
-                    .env("STRATALINT_LEAN_PRODUCER_DLL", &producer)
                     .env("STRATALINT_FROZEN_REFRESH_MEASURER", env::current_exe()?);
                 for source in batch {
                     align.args(["--selector", source]);
@@ -382,7 +456,7 @@ fn package_script() -> &'static str {
 #[cfg(test)]
 mod admission_tests {
     #[test]
-    fn package_carries_both_managed_entrypoints() {
+    fn package_carries_native_membership_and_lean_producer() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("package.py");
         std::fs::write(&script, super::package_script()).unwrap();
@@ -405,12 +479,14 @@ driver.write_bytes(b"native")
 for name in packager["MANAGED_FILES"]:
     (inputs / name).write_bytes(name.encode())
 archive = root / "frozen.tar.gz"
-packager["write_bundle"](archive, driver, inputs)
+packager["write_bundle"](archive, driver, inputs, driver)
 with tarfile.open(archive) as bundle:
     native = bundle.getmember("trureturing-frozen-refresh")
     assert native.mode == 0o755 and bundle.extractfile(native).read() == b"native"
-    for name in ("StrataLint.dll", "StrataLint.deps.json", "StrataLint.runtimeconfig.json",
-                 "StrataLint.Lean.dll", "StrataLint.Lean.runtimeconfig.json"):
+    reader = bundle.getmember("libexec/trureturing-lean-deposit")
+    assert reader.mode == 0o755 and bundle.extractfile(reader).read() == b"native"
+    assert "managed/StrataLint.dll" not in bundle.getnames()
+    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.runtimeconfig.json", "StrataLint.Lean.deps.json"):
         member = bundle.getmember("managed/" + name)
         assert member.mode == 0o644 and bundle.extractfile(member).read() == name.encode()
 "#,

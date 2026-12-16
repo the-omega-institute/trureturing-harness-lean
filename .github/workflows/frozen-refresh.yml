@@ -14,10 +14,13 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
+            reader_sha256: 15c50d1d912e043320673d14f589cce87e12239b2c9768067817a262f424b92c
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
+            reader_sha256: def49af4cd65d88674b566de19fc32c5a6335a91724adf0ff894089fff97c338
           - runner: macos-15
             platform: macos-aarch64
+            reader_sha256: cbcf056b177323b8b1b260b85c632acf18a8b2ed0be62db7b8d6994b6d53dd8b
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -27,7 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: 07939e56258585611268a9ee08edfe9712f94b92
+          ref: 772d17098db953c833342dc3216ef0a42bebe043
           path: pinned-tools-source
           persist-credentials: false
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
@@ -42,6 +45,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/refresh-target
           PLATFORM: ${{ matrix.platform }}
+          READER_SHA256: ${{ matrix.reader_sha256 }}
         run: |
           set -euo pipefail
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
@@ -53,28 +57,55 @@ jobs:
           cargo +1.95.0 build --locked --release --features packaged-runtime --manifest-path tools/frozen-refresh/Cargo.toml
           asset="$RUNNER_TEMP/trureturing-frozen-refresh-$PLATFORM.tar.gz"
           revision=$(git -C pinned-tools-source rev-parse HEAD)
-          python3 -I -B tools/frozen-refresh/package.py pinned-tools-source "$revision" "$binary" "$asset"
+          reader="$RUNNER_TEMP/trureturing-lean-deposit-$PLATFORM"
+          curl --fail --location --retry 3 --output "$reader" \
+            "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/deposit-v0.1.0-alpha.39.pr.512/trureturing-lean-deposit-$PLATFORM"
+          printf '%s  %s\n' "$READER_SHA256" "$reader" | shasum -a 256 -c -
+          python3 -I -B tools/frozen-refresh/package.py pinned-tools-source "$revision" "$binary" "$asset" --reader "$reader"
           mkdir "$RUNNER_TEMP/installed"
           tar -xzf "$asset" -C "$RUNNER_TEMP/installed"
           FROZEN_TEST_PACKAGED="$RUNNER_TEMP/installed/trureturing-frozen-refresh" python3 -I -B tests/frozen_refresh.py "$raw"
-          python3 - "$RUNNER_TEMP/installed/managed" <<'PYTHON'
+          test ! -e "$RUNNER_TEMP/installed/managed/StrataLint.dll"
+          test -x "$RUNNER_TEMP/installed/libexec/trureturing-lean-deposit"
+          cmp "$reader" "$RUNNER_TEMP/installed/libexec/trureturing-lean-deposit"
+          python3 - "$RUNNER_TEMP/installed" <<'PYTHON'
           from pathlib import Path
+          import json
           import subprocess
           import sys
+          import tempfile
 
-          managed = Path(sys.argv[1])
-          driver = managed.parent / "trureturing-frozen-refresh"
-          usage = subprocess.run([driver, "membership", "D5/notcanonical.lean"],
-                                 capture_output=True, text=True)
-          if usage.returncode != 2 or "USAGE: StrataLint ledger-frozen" not in usage.stderr:
-              raise SystemExit(f"packaged membership query: {usage.returncode} {usage.stderr}")
-          for dll, args, diagnostic in [
-              ("StrataLint.dll", ["ledger-align", "--unknown"], "LEDGER_ALIGN_FAILED USAGE"),
-              ("StrataLint.Lean.dll", ["--unknown"], "LEAN_PRODUCER_FAILED expected lean-utility-input"),
-          ]:
-              result = subprocess.run(["dotnet", managed / dll, *args], capture_output=True, text=True)
-              if result.returncode != 2 or diagnostic not in result.stderr:
-                  raise SystemExit(f"{dll}: exit {result.returncode}\n{result.stdout}{result.stderr}")
+          installed = Path(sys.argv[1])
+          driver = installed / "trureturing-frozen-refresh"
+          producer = installed / "managed/StrataLint.Lean.dll"
+          with tempfile.TemporaryDirectory() as root:
+              subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+              state = Path(root) / "Golden/Frozen/state/D5/Selected.lean.json"
+              state.parent.mkdir(parents=True)
+              record = '{"statement_id":"sha256:' + "a" * 64 + '","declarations":[]}'
+              for contents, status in [(None, 1), (record + "\n", 0), (record, 2), ("{}\n", 2)]:
+                  if contents is not None:
+                      state.write_text(contents)
+                  result = subprocess.run([driver, "membership", "D5/Selected.lean"], cwd=root, capture_output=True)
+                  if (result.returncode, result.stdout, bool(result.stderr)) != (status, b"", status == 2):
+                      raise SystemExit(f"packaged membership query: {result}")
+              module = Path(root) / "D5/S0/Automata/Example.lean"
+              module.parent.mkdir(parents=True)
+              module.write_text("""/- GID: D5/S0/Automata/Example
+             generality: I
+             mirror-B: D5/B/S0/Automata/Example
+             mirror-E: none(waiver:algebraically-proved)
+             anchors: []
+             utility: kind=bounded-enumeration; basis=refutes=gid:D5/S0/Automata/Example.claim; result=D5/S0/Automata/Example.result; claim=D5/S0/Automata/Example.claim
+             digest: Example. -/
+          """)
+              result = subprocess.run(["dotnet", producer, "lean-utility-input", "--targets", "D5.S0.Automata.Example"],
+                                      cwd=root, check=True, capture_output=True, text=True)
+              if [row["claimSelector"] for row in json.loads(result.stdout)] != ["claim"]:
+                  raise SystemExit(f"packaged utility reader: {result}")
+          result = subprocess.run(["dotnet", producer, "--unknown"], capture_output=True, text=True)
+          if result.returncode != 2 or "LEAN_PRODUCER_FAILED expected lean-utility-input" not in result.stderr:
+              raise SystemExit(f"packaged producer: {result}")
           PYTHON
       - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         if: matrix.platform != 'linux-aarch64'

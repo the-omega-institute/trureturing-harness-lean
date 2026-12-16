@@ -47,6 +47,26 @@ args = sys.argv[1:]
 if command == "python3" and args == ["-B", "-"]:
     os.execv(sys.executable, [sys.executable, *args])
 step = {"python3": "prepare", "bash": "report", "mise": "report"}.get(command)
+if command == "mise" and args[:4] == ["--quiet", "config", "get", "--file"]:
+    if args[5] == 'tools."http:trureturing-lean-report".version':
+        assert Path(args[4]) == Path.cwd() / "Meta/frozen-membership/mise.toml"
+    else:
+        assert Path(args[4]) == Path.cwd() / "Meta/research-deposit-ledger/mise.toml"
+        assert args[5] == 'tools."http:trureturing-lean-deposit".version'
+    print(Path(args[4]).read_text().strip())
+    sys.exit(0)
+if command == "mise" and "which" in args:
+    tool = "http:trureturing-lean-report@scoped-version"
+    assert args == ["--quiet", "-C", str(Path.cwd() / "Meta/frozen-membership"), "exec", tool,
+                    "--", "mise", "--quiet", "which", "--tool", tool, "trureturing-lean-report"]
+    print(Path.cwd() / "pinned inspector")
+    sys.exit(0)
+if command == "mise" and "trureturing-lean-deposit" in args:
+    assert args[:9] == ["-C", str(Path.cwd() / "Meta/research-deposit-ledger"),
+                        "exec", "http:trureturing-lean-deposit@candidate", "--",
+                        "/usr/bin/env", "-C", str(Path.cwd()), "trureturing-lean-deposit"]
+    assert Path(os.environ["STRATALINT_FROZEN_REFRESH_MEASURER"]).name == "trureturing-frozen-refresh"
+    step = "align"
 if command == "mise" and "http:trureturing-report-prepare" in args:
     assert os.environ["MISE_ACTIVATE_AGGRESSIVE"] == "1"
     step = "pinned-prepare"
@@ -61,7 +81,7 @@ if step == "report":
     Path(args[args.index(destination) + 1]).write_text(args[args.index("--targets") + 1])
 if step == "align":
     report = Path(args[args.index("--candidate-lean-report") + 1]).read_text()
-    modules = [p.removesuffix(".lean").replace("/", ".") for p in args[6::2]]
+    modules = [p.removesuffix(".lean").replace("/", ".") for p in args[args.index("--selector")+1::2]]
     assert report == " ".join(modules)
 """)
             shim.chmod(0o755)
@@ -92,26 +112,23 @@ if step == "align":
 
     def test_membership_preserves_silent_answers_and_rejects_launcher_failures(self):
         dist = self.root / "membership install"
-        managed = dist / "managed"
-        managed.mkdir(parents=True)
+        (dist / "libexec").mkdir(parents=True)
         program = dist / "trureturing-frozen-refresh"
         shutil.copy2(PROGRAM, program)
         command = [program, "membership", "D5/Example.lean"]
         unavailable = subprocess.run(command, cwd=self.root, env=self.env, capture_output=True)
         self.assertEqual(unavailable.returncode, 2)
         self.assertIn(b"LEDGER_FROZEN_INVALID", unavailable.stderr)
-        (managed / "StrataLint.dll").touch()
-        dotnet = self.root / "bin/dotnet"
-        dotnet.write_text(
+        reader = dist / "libexec/trureturing-lean-deposit"
+        reader.write_text(
             f"#!{sys.executable}\nimport os,sys\n"
-            "assert sys.argv[1:] == [os.environ['LEDGER'], 'ledger-frozen', '--target', 'D5/Example.lean']\n"
+            "assert sys.argv[1:] == ['membership', 'D5/Example.lean']\n"
             "sys.stderr.write(os.environ['DIAGNOSTIC'])\nsys.exit(int(os.environ['STATUS']))\n"
         )
-        dotnet.chmod(0o755)
+        reader.chmod(0o755)
         for status, diagnostic, expected in [(0, "", 0), (1, "", 1), (1, "runtime failure", 2),
                                               (2, "LEDGER_FROZEN_INVALID record", 2), (0, "noise", 2), (17, "", 2)]:
-            env = self.env | {"STATUS": str(status), "DIAGNOSTIC": diagnostic,
-                              "LEDGER": str((managed / "StrataLint.dll").resolve())}
+            env = self.env | {"STATUS": str(status), "DIAGNOSTIC": diagnostic}
             result = subprocess.run(command, cwd=self.root, env=env, capture_output=True)
             self.assertEqual(result.returncode, expected)
             self.assertEqual(result.stdout, b"")
@@ -229,10 +246,23 @@ if step == "align":
         self.select("D5/Selected")
         self.assertEqual(run().returncode, 1)
         self.assertFalse(self.trace.exists())
-        ledger = managed / "StrataLint.dll"
-        ledger.touch()
+        profile = self.root / "Meta/research-deposit-ledger/mise.toml"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("candidate\n")
         producer = managed / "StrataLint.Lean.dll"
         producer.touch()
+        self.assertIn("missing frozen report inspector version", run().stderr)
+        self.trace.unlink()
+        inspector = self.root / "Meta/frozen-membership/mise.toml"
+        inspector.parent.mkdir(parents=True)
+        inspector.write_text("scoped-version\n")
+        self.assertIn("cannot resolve pinned frozen report inspector", run().stderr)
+        self.trace.unlink()
+        pinned = self.root.resolve() / "pinned inspector"
+        pinned.touch()
+        slot = self.root / "Meta/lean-report-slot/mise.toml"
+        slot.parent.mkdir()
+        slot.touch()
         for selected_producer in (producer, self.root / "explicit producer.dll"):
             if selected_producer != producer:
                 self.env["STRATALINT_LEAN_PRODUCER_DLL"] = str(selected_producer)
@@ -241,12 +271,23 @@ if step == "align":
             self.assertEqual(result.returncode, 0, result)
             calls = self.calls()
             self.assertEqual([call[0] for call in calls], ["prepare", "report", "align"])
-            observed = [Path(call[2]).resolve() for call in calls]
-            self.assertEqual(observed, [selected_producer.resolve()] * len(calls), calls)
+            self.assertEqual(calls[1][1][:8], ["-C", str(self.root.resolve() / "Meta/frozen-membership"),
+                             "exec", "http:trureturing-lean-report@scoped-version", "--",
+                             "/usr/bin/env", "-C", str(self.root.resolve())])
+            report_args = calls[1][1]
+            self.assertIn("trureturing-lean-slot", report_args)
+            self.assertEqual(report_args[report_args.index("produce") - 1], str(pinned))
+            observed = [Path(call[2]).resolve() for call in calls[:2]]
+            self.assertEqual(observed, [selected_producer.resolve()] * 2, calls)
             if selected_producer != producer:
                 self.assertEqual(calls[0][2], str(selected_producer))
-            self.assertEqual(calls[-1][1][0], str(ledger.resolve()))
+            self.assertEqual(calls[-1][1][9:12], ["ledger-align", "--refresh-annotations", "--candidate-lean-report"])
             self.assertEqual(calls[-1][1][-2:], ["--selector", "D5/Selected.lean"])
+        self.trace.unlink()
+        self.env["FAIL_STEP"] = "align"
+        rejected = run()
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("FROZEN_REFRESH_FAILED exit=19", rejected.stderr)
 
     def test_shared_slot_wraps_only_the_default_native_report(self):
         path = self.select("D5/A")
@@ -275,13 +316,21 @@ if step == "align":
         request = self.root / "module names.json"
         request.write_text('["D5.Sample"]')
         self.env["REQUEST"] = str(request.resolve())
-        self.env["LAKE_BIN"] = "my Lake"
-        guard = self.root / "bin/bash"
+        profile = self.root / "Meta/frozen-membership/mise.toml"
+        profile.parent.mkdir(parents=True)
+        profile.touch()
+        guard = self.root / "bin/mise"
         guard.write_text(f"#!{sys.executable}\n" + """
 import os, sys
 from pathlib import Path
-assert sys.argv[1:-2] == ["tools/scripts/worktree/lean-cache-run.sh", "--prebuilt", "my Lake",
-                          "-d", "tools/lean-inspector-reg", "script", "run", "leanInspector/frozenDependencies"]
+host = Path.cwd()
+profile = host / "Meta/frozen-membership"
+if sys.argv[1:4] == ["--quiet", "config", "get"]:
+    assert sys.argv[4:] == ["--file", str(profile / "mise.toml"), 'tools."http:trureturing-compiled-judge-runtime".version']
+    print(os.environ.get("READER_VERSION", "0.1.0-beta.6.pr.465"))
+    sys.exit(0)
+assert sys.argv[1:-2] == ["-C", str(profile), "exec", "http:trureturing-compiled-judge-runtime@0.1.0-beta.6.pr.465",
+                          "--", "trureturing-compiled-judge-runtime", "--host-root", str(host), "read-frozen-dependencies"]
 assert sys.argv[-2] == os.environ["REQUEST"]
 Path(sys.argv[-1]).write_text(os.environ["MEASURED"])
 sys.exit(int(os.getenv("CHILD_EXIT", "0")))
@@ -313,6 +362,10 @@ sys.exit(int(os.getenv("CHILD_EXIT", "0")))
             self.call("measure-dependencies", request, output, code=expected)
             self.assertEqual(output.read_bytes(), b"previous")
         self.assertFalse(list(self.root.glob(".frozen-dependencies.*")))
+        self.env["READER_VERSION"] = ""
+        result = self.call("measure-dependencies", request, output, code=1)
+        self.assertIn("missing frozen measurement reader version", result.stderr)
+        self.assertEqual(output.read_bytes(), b"previous")
 
     def test_module_names(self):
         self.check_batches([self.select(f"D5/{name}") for name in VALID_SEGMENTS.split()])

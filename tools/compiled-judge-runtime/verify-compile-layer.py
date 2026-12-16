@@ -1,7 +1,7 @@
-"""Verify recovered compiler roots in the installed Inspector Reg workspace."""
+"""Read the installed Inspector Reg workspace for the native layer verifier."""
 
 import argparse
-from functools import partial
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +15,7 @@ from lean_artifact_inventory import (
     INSPECTOR, PROJECT_BUILD, REG_INSPECTOR, Module, interface_binding,
     library_globs, library_roots, matches_module_glob, release_roots,
 )
-from lean_compile_layers import STAGES, checkout, compile_roots, lake_build, partition, scoped_imports
+from lean_compile_layers import STAGES, checkout, scoped_imports
 
 
 def workspace_modules(root, *, complete):
@@ -92,15 +92,18 @@ def main():
         source = checkout(root)
         modules = workspace_modules(root, complete=not args.target)
         targets = args.target or release_roots(modules)
-        layers = partition(scoped_imports(root, modules, targets), targets)
-        selection = [layers[args.stage]] if args.stage else layers.values()
-        roots = sorted({name for layer in selection for name in layer.roots})
-        compile_roots(root, modules, roots, no_build=True, build=partial(lake_build, writer_owned=True))
+        graph = scoped_imports(root, modules, targets)
+        json.dump({
+            "source": source, "stage": args.stage,
+            "modules": {
+                name: {"package": modules[name].package, "imports": sorted(imports)}
+                for name, imports in graph.items()
+            },
+        }, sys.stdout, ensure_ascii=False)
     except subprocess.CalledProcessError as error:
         return error.returncode if error.returncode >= 0 else 128 - error.returncode
     except (OSError, ValueError) as error:
         parser.exit(1, f"verify-compile-layer: {error}\n")
-    print(f"LEAN_COMPILE_LAYER verified={args.stage or 'all'} source={source} roots={len(roots)}")
     return 0
 
 

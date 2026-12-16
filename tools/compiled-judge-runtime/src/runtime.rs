@@ -794,8 +794,8 @@ mod native {
                 .args(["run", "--"]);
         }
         reader
-            .args(["python3", "-I", "-B"])
-            .arg(verifier)
+            .arg(env::current_exe()?.canonicalize()?)
+            .arg("--verify-layer-worker")
             .args(args);
         Ok(reader)
     }
@@ -1024,6 +1024,20 @@ mod native {
             return make_proxy(&args);
         }
         if let [flag, rest @ ..] = args.as_slice() {
+            if flag == "--verify-layer-worker" {
+                let result = env::current_exe()
+                    .and_then(|path| path.canonicalize())
+                    .map_err(Into::into)
+                    .and_then(|exe| build_layer::verify(exe.parent().unwrap(), rest));
+                return match result {
+                    Ok(None) => 0,
+                    Ok(Some(status)) => exit_status(status),
+                    Err(error) => {
+                        eprintln!("verify-compile-layer: {error}");
+                        1
+                    }
+                };
+            }
             if flag == "--compile-layer-worker" {
                 let result = env::current_exe()
                     .and_then(|path| path.canonicalize())

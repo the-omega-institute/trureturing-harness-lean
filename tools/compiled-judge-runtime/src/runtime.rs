@@ -656,6 +656,12 @@ mod native {
             return make_proxy(&args);
         }
         match args.as_slice() {
+            [flag] if flag == "report-compose-facts" => {
+                if let Err(error) = crate::composition::run() {
+                    eprintln!("report-compose-facts: {error}");
+                    return 1;
+                }
+            }
             [flag] if flag == "report-assigned-facts" => {
                 if let Err(error) = crate::inputs::assigned() {
                     eprintln!("report-assigned-facts: {error}");
@@ -675,7 +681,7 @@ mod native {
                 }
             }
             [flag] if flag == "--help" => println!(
-                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers"
+                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts"
             ),
             [flag] if flag == "--version" => {
                 println!(

@@ -124,6 +124,110 @@ fn pending_compiler_schedule() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_job_outcomes() {
+    let d = Fixture::new("compiler-jobs");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let call = |command: &str, data: Value| {
+        let output = Command::new(&executable)
+            .env_clear()
+            .arg(command)
+            .arg(d.file("request", data.to_string()))
+            .output()
+            .unwrap();
+        if output.status.success() {
+            Some(serde_json::from_slice::<Value>(&output.stdout).unwrap())
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            None
+        }
+    };
+    let dispatch =
+        json!({"workflow_id":74,"title":"Compiler release 1/1/2 matrix","repo":"owner/project"});
+    let mut row = json!({"id":91,"workflow_id":74,"display_title":dispatch["title"],
+        "actor":{"login":"github-actions[bot]"},"event":"workflow_dispatch","head_branch":"dev",
+        "repository":{"full_name":"owner/project"},"head_repository":{"full_name":"owner/project"},
+        "status":"in_progress"});
+    let mut rows = vec![row.clone()];
+    for key in [
+        "workflow_id",
+        "display_title",
+        "actor",
+        "event",
+        "head_branch",
+        "repository",
+        "head_repository",
+    ] {
+        let mut bad = row.clone();
+        bad[key] = Value::Null;
+        rows.push(bad);
+    }
+    assert_eq!(
+        call(
+            "select-compiler-runs",
+            json!({"dispatch":dispatch,"rows":rows})
+        ),
+        Some(json!([91]))
+    );
+    let poll = |req: Value| call("compiler-job-results", req);
+    let mut request =
+        json!({"identifier":91,"matrix":true,"batches":[2,3],"dispatch":dispatch,"row":null});
+    assert_eq!(poll(request.clone()), Some(json!({"fetch":"run"})));
+    request["row"] = row.clone();
+    assert_eq!(poll(request.clone()), Some(json!({"fetch":"jobs"})));
+    let job =
+        json!({"name":"compiler batch 2","run_id":91,"status":"completed","conclusion":"success"});
+    request["jobs"] = json!([{"name":"other"},job,{"name":"compiler batch 3","run_id":91,"status":"in_progress"}]);
+    assert_eq!(
+        poll(request.clone()),
+        Some(json!({"results":[[2,"success"]]}))
+    );
+    row["status"] = json!("completed");
+    row["conclusion"] = json!("failure");
+    request["row"] = row.clone();
+    assert_eq!(
+        poll(request.clone()),
+        Some(json!({"results":[[2,"success"],[3,"missing completed job in failure matrix"]]}))
+    );
+    for (field, bad) in [
+        ("run_id", json!(92)),
+        ("run_attempt", json!(2)),
+        ("conclusion", Value::Null),
+    ] {
+        let mut changed = request.clone();
+        changed["jobs"][1][field] = bad;
+        assert!(poll(changed).is_none());
+    }
+    request["jobs"] = json!([job, job]);
+    assert!(poll(request.clone()).is_none());
+    request["jobs"] = json!([]);
+    for (field, bad) in [
+        ("id", json!(92)),
+        ("run_attempt", json!(2)),
+        ("actor", Value::Null),
+    ] {
+        let mut changed = request.clone();
+        changed["exact"] = json!(true);
+        changed["row"][field] = bad;
+        assert!(poll(changed).is_none());
+    }
+    request["matrix"] = json!(false);
+    request["batches"] = json!([2]);
+    assert_eq!(
+        poll(request.clone()),
+        Some(json!({"results":[[2,"failure"]]}))
+    );
+    request["row"]["display_title"] = Value::Null;
+    assert_eq!(poll(request.clone()), Some(json!({"fetch":"run"})));
+    request["exact"] = json!(true);
+    assert!(poll(request.clone()).is_none());
+    request["row"]["status"] = json!("queued");
+    assert_eq!(poll(request), Some(json!({"results":[]})));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn assigned_compiler_results() {
     let d = Fixture::new("assigned-results");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")

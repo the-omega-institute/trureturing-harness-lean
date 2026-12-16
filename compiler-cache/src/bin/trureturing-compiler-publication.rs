@@ -40,6 +40,8 @@ mod lean_imports;
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 
+#[path = "../compiler_jobs.rs"]
+mod compiler_jobs;
 #[path = "../compiler_matrix.rs"]
 mod compiler_matrix;
 #[path = "../compiler_pending.rs"]
@@ -833,6 +835,10 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(),[cmd,_] if cmd=="ready-compiler-batches") {
         return compiler_ready::runtime::run(&args[1]);
+    }
+    if matches!(args.as_slice(),[cmd,_] if cmd=="select-compiler-runs" || cmd=="compiler-job-results")
+    {
+        return compiler_jobs::runtime::run(&args[1], args[0] == "select-compiler-runs");
     }
     if matches!(args.as_slice(),[cmd,_,_] if cmd=="compose-compiler-matrix") {
         return compiler_matrix::runtime::build(&args[1], &args[2]);

@@ -35,7 +35,9 @@ class FixtureArchive(io.BytesIO):
 
 class PublicationWrites(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
         self.build = self.root / ".lake/build"
         self.build.mkdir(parents=True)
         (self.build / "module").write_bytes(b"module")

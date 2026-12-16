@@ -1847,6 +1847,39 @@ for line in sys.stdin:
         assert!(replies[3..].iter().all(|value| value.is_null()));
     }
 
+    fn report_dispatch() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        for (request, expected) in [
+            (json!([2, ["X"], [["A"], ["B"]]]), json!("admit")),
+            (json!([1, [], [["A"], ["B"]]]), json!("capacity")),
+            (json!([65, [], [["A"]]]), json!("capacity")),
+            (json!([1, [], [[]]]), json!("conflict")),
+            (json!([1, ["X"], [["A", "X"]]]), json!("conflict")),
+            (json!([2, [], [["A"], ["B", "A"]]]), json!("conflict")),
+            (json!([1, [], [[null]]]), json!(null)),
+            (json!([64, [], [["A"]]]), json!("admit")),
+        ] {
+            writeln!(input, "{}", json!(["report-dispatch", request])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                expected
+            );
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
     fn report_publication() {
         use serde_json::json;
         let f = Fixture::new();
@@ -2211,6 +2244,7 @@ for line in sys.stdin:
             published_report_selection,
             compiler_owner_selection,
             report_unit_rows,
+            report_dispatch,
             report_publication,
             report_traces,
             report_shards,

@@ -4784,6 +4784,99 @@ esac
             assert_eq!(fs::read(&output).unwrap(), data);
             let mut receipt = row.clone();
             receipt["version"] = json!("actions-cache");
+            let node = dir.file(
+                "node",
+                r#"#!/bin/sh
+set -eu
+echo touched > published
+test "$1" = .github/actions/lean-cache-shards/run.mjs
+test "$2" = compiler-cache-put
+test "$3" = unit
+test "$4" = "$ADDRESS"
+test "$5" = "$SHA"
+test "$6" = "$SIZE"
+/usr/bin/cmp unit.gz "$7"
+echo transport
+exit "$STATUS"
+"#,
+            );
+            fs::set_permissions(node, fs::Permissions::from_mode(0o755)).unwrap();
+            let repo = "the-omega-institute/trureturing";
+            for (workflow, event, writes, status, allowed) in [
+                ("ci-lean-generation-compile", "push", "true", "0", false),
+                (
+                    "ci-lean-generation-compile",
+                    "workflow_dispatch",
+                    "false",
+                    "0",
+                    false,
+                ),
+                (
+                    "report-release-publish",
+                    "workflow_dispatch",
+                    "true",
+                    "0",
+                    false,
+                ),
+                ("cache-release-publish", "push", "true", "0", true),
+                (
+                    "ci-lean-generation-compile",
+                    "workflow_dispatch",
+                    "true",
+                    "7",
+                    true,
+                ),
+                (
+                    "ci-lean-generation-compile",
+                    "workflow_dispatch",
+                    "true",
+                    "0",
+                    true,
+                ),
+            ] {
+                let mut put = Command::new(command.get_program());
+                put.env_clear().current_dir(&dir.0).args([
+                    "publish-compiler-unit",
+                    "pack-plan",
+                    "receipts",
+                    &key,
+                ]);
+                for (k, v) in command.get_envs() {
+                    put.env(k, v.unwrap());
+                }
+                let out = put
+                    .env("GITHUB_REPOSITORY", repo)
+                    .env("GITHUB_REF", "refs/heads/dev")
+                    .env("GITHUB_REF_PROTECTED", "true")
+                    .env(
+                        "GITHUB_WORKFLOW_REF",
+                        format!("{repo}/.github/workflows/{workflow}.yml@refs/heads/dev"),
+                    )
+                    .env("GITHUB_EVENT_NAME", event)
+                    .env("STRATALINT_CACHE_WRITES", writes)
+                    .env("GITHUB_RUN_ID", "123")
+                    .env("GITHUB_RUN_ATTEMPT", "1")
+                    .env("SIZE", data.len().to_string())
+                    .env("STATUS", status)
+                    .env("SHA", row["sha256"].as_str().unwrap())
+                    .env("ADDRESS", row["cache_id"].as_str().unwrap())
+                    .output()
+                    .unwrap();
+                let marker = dir.0.join("published");
+                assert_eq!(marker.exists(), allowed, "{out:?}");
+                if allowed {
+                    fs::remove_file(marker).unwrap();
+                }
+                assert_eq!(out.status.success(), allowed && status == "0", "{out:?}");
+                if out.status.success() {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                        receipt
+                    );
+                } else {
+                    assert!(out.stdout.is_empty());
+                }
+            }
             dir.file("pack-rows", json!({(key.clone()):receipt}).to_string());
             let mut readback = Command::new(command.get_program());
             readback.env_clear().current_dir(&dir.0).args([

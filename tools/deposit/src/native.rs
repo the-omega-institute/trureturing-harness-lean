@@ -10,7 +10,7 @@ fn bound(header: bool, claim_path: bool, digest: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::prepare;
+pub(crate) use runtime::{folded, header_report, prepare};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -34,7 +34,7 @@ mod runtime {
     }
 
     // OrdinalIgnoreCase uses simple uppercase mapping, without expansions.
-    fn folded(path: &str) -> String {
+    pub(crate) fn folded(path: &str) -> String {
         path.chars()
             .map(|c| {
                 let mut upper = c.to_uppercase();
@@ -78,7 +78,7 @@ mod runtime {
         Ok(())
     }
 
-    fn collect(targets: Vec<String>) -> Result<scope::Scope> {
+    fn collect(targets: Vec<String>, captured: Option<&Sources>) -> Result<scope::Scope> {
         let tool =
             std::env::var_os("TRURETURING_FROZEN_INTERFACE_INVENTORY").filter(|v| !v.is_empty());
         let mut request = scope::Inventory {
@@ -116,6 +116,11 @@ mod runtime {
             };
             for row in interface::sources(inputs, Path::new(&tool))? {
                 insert(&mut request, &mut seen, row.path, Some(row.bytes))?;
+            }
+        }
+        if let Some(captured) = captured {
+            for (path, text) in captured.iter().filter(|(path, _)| path.ends_with(".lean")) {
+                request.supplied.insert(path.clone(), text.clone());
             }
         }
         let mut supplied = request.supplied.clone();
@@ -223,6 +228,13 @@ mod runtime {
         Ok(())
     }
 
+    pub fn header_report(path: &Path, target: &str, captured: &Sources) -> Result<closure::Report> {
+        let scope = collect(vec![target.to_owned()], Some(captured))?;
+        let (report, _) = archive::verified(path, &HashSet::from([target.to_owned()]))?;
+        verify(&scope, &report)?;
+        Ok(report)
+    }
+
     pub fn prepare(path: &Path, targets: &[&str], repin: bool) -> Result<Vec<u8>> {
         if !std::env::current_exe()?
             .with_file_name("trureturing-scoped-report")
@@ -230,7 +242,7 @@ mod runtime {
         {
             return Err("missing installed Golden report verifier".into());
         }
-        let mut scope = collect(targets.iter().map(|s| s.to_string()).collect())?;
+        let mut scope = collect(targets.iter().map(|s| s.to_string()).collect(), None)?;
         let targets = scope.targets.iter().cloned().collect();
         let (report, _) = archive::verified(path, &targets)?;
         verify(&scope, &report)?;

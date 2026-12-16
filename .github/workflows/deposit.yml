@@ -15,15 +15,15 @@ jobs:
           - runner: ubuntu-24.04
             platform: linux-x86_64
             inspector_sha256: 5b929e8f0e3cb2bcc0fab2594510ed640acb41a41248bef75b4ee5bff3b532e1
-            checker_sha256: 5d061a9e9bb62a57f2b8dbdaf4d4bc0dbc4db2146407239d511abc967974ae8a
+            checker_sha256: 85f282a8343718e18235c8441bdf462b1907a07f541957d974bf68c19d929117
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
             inspector_sha256: 0d66978e8f6efd6630944761237d860cb070bf6478867345a3f3a849c6cdec0e
-            checker_sha256: e693bded971b6261568d2146d6ff5a86da3adc797574bd673bdfde7ec191db57
+            checker_sha256: 5a2c5cd1dd24c3430c4b84b22775423b79f8a2a0cdc6c30cff918c127452ac20
           - runner: macos-15
             platform: macos-aarch64
             inspector_sha256: a851697fca2e74ba3ad0a157e309000355e2639a37878c94968d4f5c93827e8b
-            checker_sha256: 7fca5460804aa3db7e7bc61056acc24d12d627a1239ab6e0033dee7a534afcda
+            checker_sha256: bdfee2214857f8beaad05058e49d7a785d1a804d2076628fd547a3c4649e462d
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -35,11 +35,6 @@ jobs:
           ref: 0e7fd31c6e1f99f97d461255a6b744f2a61d4a65
           path: pinned-tools-source
           persist-credentials: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
-        env:
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}/deposit-dotnet
-        with:
-          global-json-file: pinned-tools-source/global.json
       - name: Build and exercise the binary
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/deposit-target
@@ -65,20 +60,14 @@ jobs:
           test -x "$verifier"
           checker="$RUNNER_TEMP/trureturing-ci-check"
           curl --fail --location --retry 3 --output "$checker.tar.gz" \
-            "https://github.com/the-omega-institute/trureturing-harness-ci/releases/download/ci-check-v0.1.0-alpha.119.pr.467/trureturing-ci-check-$PLATFORM.tar.gz"
+            "https://github.com/the-omega-institute/trureturing-harness-ci/releases/download/ci-check-v0.1.0-alpha.120.pr.473/trureturing-ci-check-$PLATFORM.tar.gz"
           printf '%s  %s\n' "$CHECKER_SHA256" "$checker.tar.gz" | shasum -a 256 -c -
           tar -xzf "$checker.tar.gz" -C "$RUNNER_TEMP" trureturing-ci-check
           test -x "$checker"
           asset="$RUNNER_TEMP/trureturing-lean-deposit-$PLATFORM"
           cp "$binary" "$asset"
-          (
-            cd pinned-tools-source
-            dotnet publish tools/StrataLint.Cli/StrataLint.Cli.csproj -c Release --self-contained false \
-              -p:UseAppHost=false -p:RestoreLockedMode=true "-p:PathMap=$PWD=/trureturing-tools" \
-              --output "$RUNNER_TEMP/deposit-managed"
-          )
           for archive in "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"; do
-            python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$archive" \
+            python3 -I -B tools/deposit/package.py "$binary" "$archive" \
               --checker "$checker" \
               --verifier "$verifier" --source-root pinned-tools-source
           done
@@ -87,6 +76,7 @@ jobs:
           tar -xzf "$asset.tar.gz" -C "$RUNNER_TEMP/issued-deposit"
           cmp "$binary" "$RUNNER_TEMP/issued-deposit/trureturing-lean-deposit"
           test ! -e "$RUNNER_TEMP/issued-deposit/repin-managed"
+          test ! -e "$RUNNER_TEMP/issued-deposit/managed"
           cmp "$verifier" "$RUNNER_TEMP/issued-deposit/trureturing-scoped-report"
           test -x "$RUNNER_TEMP/issued-deposit/trureturing-scoped-report"
           cmp "$checker" "$RUNNER_TEMP/issued-deposit/trureturing-ci-check"
@@ -96,11 +86,11 @@ jobs:
           cd pinned-tools-source
           writer=tools/StrataLint.Cli/Commands/Ledger/DagLedgerAlignWriter.cs
           cmp "$writer" "$RUNNER_TEMP/issued-deposit/sources/$writer"
-          ledger="$RUNNER_TEMP/issued-deposit/managed/StrataLint.dll"
           rc=0
-          dotnet "$ledger" deposit-header-check > "$RUNNER_TEMP/header.log" 2>&1 || rc=$?
+          printf '%s' '{"documents":[]}' | "$RUNNER_TEMP/issued-deposit/trureturing-ci-check" \
+            filemap-snapshot-policy > "$RUNNER_TEMP/header.log" 2>&1 || rc=$?
           test "$rc" -eq 2
-          grep -F 'USAGE: StrataLint deposit-header-check' "$RUNNER_TEMP/header.log"
+          grep -F 'FILEMAP_SNAPSHOT_INVALID missing Meta/domains.yaml' "$RUNNER_TEMP/header.log"
           rc=0
           "$RUNNER_TEMP/issued-deposit/trureturing-lean-deposit" ledger-align \
             --selector D5/AbsentA.lean --selector D5/AbsentB.lean \

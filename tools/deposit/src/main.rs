@@ -65,39 +65,25 @@ mod deposit {
         command: &'a str,
         module: String,
         report: PathBuf,
-        managed: Option<PathBuf>,
+        packaged: bool,
     }
 
-    fn cli(managed: Option<&Path>, verb: &str) -> Command {
+    fn cli(verb: &str) -> Command {
         let mut command = Command::new("dotnet");
-        if let Some(managed) = managed {
-            command.arg(managed.join("StrataLint.dll"));
-            if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty()) {
-                command.env(
-                    "STRATALINT_LEAN_PRODUCER_DLL",
-                    managed.join("StrataLint.Lean.dll"),
-                );
-            }
-        } else {
-            command.args([
-                "run",
-                "--project",
-                PROJECT,
-                "--configuration",
-                "Release",
-                "--",
-            ]);
-        }
-        command.arg(verb);
+        command.args([
+            "run",
+            "--project",
+            PROJECT,
+            "--configuration",
+            "Release",
+            "--",
+            verb,
+        ]);
         command
     }
 
-    fn add_module(
-        managed: Option<&Path>,
-        module: &std::ffi::OsStr,
-        report: &std::ffi::OsStr,
-    ) -> Command {
-        let mut command = cli(managed, "ledger-align");
+    fn add_module(module: &std::ffi::OsStr, report: &std::ffi::OsStr) -> Command {
+        let mut command = cli("ledger-align");
         command
             .arg("--add")
             .arg(module)
@@ -180,13 +166,13 @@ mod deposit {
         }
 
         fn frozen(&self) -> Result<Membership, Failure> {
-            if self.managed.is_some() {
+            if self.packaged {
                 return Ok(crate::state::membership(Path::new("."), &self.module));
             }
             // The ledger returns a silent status 1 only for absent membership.
             // Capture both streams in their write order, including launcher diagnostics.
             let mut output = tempfile::tempfile()?;
-            let status = cli(self.managed.as_deref(), "ledger-frozen")
+            let status = cli("ledger-frozen")
                 .args(["--target", &self.module])
                 .env("STRATALINT_LEAN_REPORT", &self.report)
                 .stdout(output.try_clone()?)
@@ -247,7 +233,7 @@ mod deposit {
                     .arg(format!("LEAN_REPORT={}", self.report.display())),
             )?;
             if cache_historical_tools(
-                self.managed.is_some(),
+                self.packaged,
                 Path::new("Meta/tools-release.json").is_file(),
             ) {
                 check(
@@ -256,24 +242,12 @@ mod deposit {
                         .env("STRATALINT_LEAN_REPORT", &self.report),
                 )?;
             }
-            let mut header = cli(self.managed.as_deref(), "deposit-header-check");
-            header.args(["--target", &self.module, "--protected-base", sha]);
-            if self.managed.is_some() {
+            if self.packaged {
                 eprintln!(
                     "PLAYBOOK_STEP command={} detail=deposit-header-check",
                     self.command
                 );
-                let facts = header
-                    .arg("--prepare-header")
-                    .env("STRATALINT_DEPOSIT_HEADER_INPUT", "utility-v1")
-                    .env("STRATALINT_LEAN_REPORT", &self.report)
-                    .stderr(Stdio::inherit())
-                    .output()?;
-                if !facts.status.success() {
-                    io::stdout().write_all(&facts.stdout)?;
-                    return Err(Failure(code(facts.status)));
-                }
-                match crate::header::check(&self.module, sha, &facts.stdout) {
+                match crate::header::check(&self.module, sha, &self.report) {
                     Ok(()) => println!("DEPOSIT_HEADER_CHECKED SL-012 {}", self.module),
                     Err(crate::header::Error::Rejected(reason)) => {
                         println!("{reason}");
@@ -285,6 +259,8 @@ mod deposit {
                     }
                 }
             } else {
+                let mut header = cli("deposit-header-check");
+                header.args(["--target", &self.module, "--protected-base", sha]);
                 self.step("deposit-header-check", &mut header)?;
             }
             {
@@ -313,11 +289,11 @@ mod deposit {
                 }
                 Membership::Absent => {
                     let label = format!("ledger-align --add {}", self.module);
-                    if self.managed.is_some() {
+                    if self.packaged {
                         eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
                         apply_plan(&self.report, &[&self.module], false)?;
                     } else {
-                        let mut add = add_module(None, self.module.as_ref(), REPORT.as_ref());
+                        let mut add = add_module(self.module.as_ref(), REPORT.as_ref());
                         self.step(&label, &mut add)?;
                     }
                     if self.frozen()? != Membership::Present {
@@ -479,20 +455,17 @@ mod deposit {
             eprintln!("PLAYBOOK_INVALID GID does not resolve to a Lean module: {gid}");
             return Err(Failure(2));
         };
-        let managed = env::current_exe()?.with_file_name("managed");
-        // Only the standalone executable supports a host project. A historical
-        // Tools pin must not select the implementation of the current writer.
-        let managed = if use_packaged_ledger(required, managed.try_exists()?) {
-            if !managed.join("StrataLint.dll").is_file() {
-                eprintln!("PLAYBOOK_INVALID missing packaged frozen state writer");
-                return Err(Failure(2));
-            }
-            Some(managed)
-        } else {
-            None
-        };
+        let exe = env::current_exe()?;
+        let checker = exe.with_file_name("trureturing-ci-check");
+        let verifier = exe.with_file_name("trureturing-scoped-report");
+        let packaged =
+            use_packaged_ledger(required, checker.try_exists()? || verifier.try_exists()?);
+        if packaged && (!checker.is_file() || !verifier.is_file()) {
+            eprintln!("PLAYBOOK_INVALID missing packaged policy checker or report verifier");
+            return Err(Failure(2));
+        }
         let job = Deposit {
-            managed,
+            packaged,
             command: action,
             module,
             report: env::current_dir()?.join(REPORT),

@@ -83,8 +83,7 @@ mod stream {
         pub result_gid: String,
         pub claim_source_path: String,
         pub claim_source_sha256: String,
-        #[serde(rename = "is_closed_negation")]
-        _closed: bool,
+        pub is_closed_negation: bool,
     }
 
     #[derive(Deserialize)]

@@ -29,8 +29,13 @@ fn valid_evidence(claim: bool, result_gid: bool, closed: bool) -> bool {
     claim && result_gid && closed
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(load => ensures load == (!frozen && parsed)))]
+fn needs_report(frozen: bool, parsed: bool) -> bool {
+    !frozen && parsed
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{first_freeze, refutation, scope_references, validate, Inputs};
+pub use runtime::{check_header, first_freeze, refutation, scope_references};
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
 enum Reachability {
@@ -371,6 +376,86 @@ mod runtime {
             .all(|a| matches!(a.as_str(), "propext" | "Classical.choice" | "Quot.sound"))
     }
 
+    fn task_codes(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.match_indices("TASK D5-T")
+            .filter_map(move |(start, prefix)| {
+                let digits = text.get(start + prefix.len()..)?.get(..4)?;
+                digits
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| format!("D5-T{digits}"))
+            })
+    }
+
+    pub fn check_header(
+        path: &str,
+        source: &str,
+        frozen: bool,
+        previous: Option<String>,
+        sources: &std::collections::BTreeMap<String, String>,
+        report_path: &std::path::Path,
+    ) -> Result<(), Error> {
+        let parsed = utility_and_body(source).and_then(|(line, _)| parse(line));
+        let mut tasks = Vec::new();
+        let report = if super::needs_report(frozen, parsed.is_some()) {
+            parsed
+        } else {
+            None
+        }
+        .and_then(|utility| {
+            let report = crate::native::header_report(report_path, path, sources).ok()?;
+            if utility.external == Some("task") {
+                for (owner, text) in sources
+                    .iter()
+                    .filter(|(p, _)| p.starts_with("D5/") && p.ends_with(".lean"))
+                {
+                    tasks.extend(task_codes(text).map(|code| Task {
+                        path: owner.clone(),
+                        code,
+                    }));
+                }
+            }
+            let referenced = scope_references(source, true);
+            Some(
+                report
+                    .modules
+                    .into_iter()
+                    .filter(|m| m.source_path == path || referenced.contains(&m.source_path))
+                    .map(|m| Module {
+                        path: m.source_path,
+                        error: false,
+                        declarations: m
+                            .declarations
+                            .into_iter()
+                            .map(|d| Declaration {
+                                name: d.name,
+                                kind: d.kind,
+                                included: d.include_in_statement,
+                                axioms: d.axioms,
+                            })
+                            .collect(),
+                        refutation: m.utility_refutation.map(|e| Evidence {
+                            claim: e.claim_gid,
+                            result: e.result_gid,
+                            closed: e.is_closed_negation,
+                        }),
+                    })
+                    .collect(),
+            )
+        });
+        validate(
+            path,
+            source,
+            &Inputs {
+                frozen,
+                current: (!frozen).then(|| source.to_owned()),
+                previous,
+                tasks,
+                report,
+            },
+        )
+    }
+
     pub fn validate(path: &str, source: &str, inputs: &Inputs) -> Result<(), Error> {
         if inputs.frozen {
             if inputs.current.is_some()
@@ -633,6 +718,13 @@ mod runtime {
             let err = classify(MODULE, &source(text), inputs).unwrap_err();
             let expected = format!("DEPOSIT_HEADER_UTILITY_{code} module={MODULE} {reason}");
             assert_eq!(err, Error::Rejected(expected.trim_end().to_owned()));
+        }
+
+        #[test]
+        fn task_codes_are_four_ascii_digits_from_the_formal_text() {
+            let codes = task_codes("TASK D5-T0001x TASK D5-T123 TASK D5-Tabcd TASK D5-T11111")
+                .collect::<Vec<_>>();
+            assert_eq!(codes, ["D5-T0001", "D5-T1111"]);
         }
 
         #[test]

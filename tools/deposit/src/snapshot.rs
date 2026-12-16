@@ -17,7 +17,7 @@ fn stable(regular: bool, same_device: bool, same_inode: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{capture, snapshot};
+pub use runtime::{capture, header_sources, snapshot, validate_policy};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -94,6 +94,7 @@ mod runtime {
         name: &str,
         path: &str,
         all: bool,
+        header: bool,
     ) -> Result<(Option<&'static str>, Option<String>)> {
         let stat = match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(value) => value,
@@ -112,7 +113,7 @@ mod runtime {
                 } else {
                     "100644"
                 };
-                if !selected(path, all) {
+                if !header && !selected(path, all) {
                     return Ok((Some(mode), None));
                 }
                 let mut file = File::from(fs::openat(dir, name, READ, Mode::empty())?);
@@ -153,36 +154,87 @@ mod runtime {
                 }
             }
         }
+        run_checker(
+            "filemap-snapshot-links",
+            &serde_json::json!({
+                "regular": regular, "links": links, "documents": documents
+            }),
+        )
+    }
+
+    pub fn validate_policy(sources: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        let documents: Vec<_> = sources
+            .iter()
+            .filter(|(path, _)| policy(path) || *path == "Meta/domains.yaml")
+            .collect();
+        run_checker(
+            "filemap-snapshot-policy",
+            &serde_json::json!({"documents": documents}),
+        )
+    }
+
+    fn run_checker(verb: &str, payload: &serde_json::Value) -> Result<()> {
         let checker = std::env::current_exe()?.with_file_name("trureturing-ci-check");
         let mut child = Command::new(checker)
-            .arg("filemap-snapshot-links")
+            .arg(verb)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
+            .stderr(if verb == "filemap-snapshot-links" {
+                Stdio::inherit()
+            } else {
+                Stdio::piped()
+            })
             .spawn()?;
         let sent = {
             let mut input = std::io::BufWriter::new(child.stdin.take().unwrap());
-            serde_json::to_writer(
-                &mut input,
-                &serde_json::json!({
-                    "regular": regular, "links": links, "documents": documents
-                }),
-            )
-            .map_err(std::io::Error::from)
-            .and_then(|_| input.flush())
+            serde_json::to_writer(&mut input, payload)
+                .map_err(std::io::Error::from)
+                .and_then(|_| input.flush())
         };
-        let status = child.wait()?;
+        let output = child.wait_with_output()?;
         sent?;
-        if !status.success() {
-            return Err(format!("FILEMAP link validation failed: {status}").into());
+        if !output.status.success() {
+            if verb == "filemap-snapshot-links" {
+                return Err(format!("FILEMAP link validation failed: {}", output.status).into());
+            }
+            let reason = String::from_utf8_lossy(&output.stderr);
+            let message = reason
+                .trim()
+                .strip_prefix("FILEMAP_SNAPSHOT_INVALID ")
+                .unwrap_or(reason.trim());
+            return Err(if message.is_empty() {
+                format!("{verb} failed: {}", output.status)
+            } else {
+                message.to_owned()
+            }
+            .into());
         }
         Ok(())
     }
 
+    pub fn header_sources() -> Result<Vec<Entry>> {
+        capture_paths(
+            true,
+            &[
+                ":(glob)D5/**/*.lean",
+                ":(glob)Reg/**/*.lean",
+                "Trureturing.lean",
+                "Meta/FILEMAP.toml",
+                ":(glob)Meta/FILEMAP.*.toml",
+                "Meta/domains.yaml",
+            ],
+        )
+    }
+
     pub fn capture(all: bool) -> Result<Vec<Entry>> {
+        capture_paths(all, &[])
+    }
+
+    fn capture_paths(all: bool, patterns: &[&str]) -> Result<Vec<Entry>> {
         let root = File::open(".")?;
         let mut entries = Vec::new();
         let mut last: Option<(String, Option<File>)> = None;
-        for (path, index) in crate::git_inventory::inventory(&[], true)? {
+        for (path, index) in crate::git_inventory::inventory(patterns, true)? {
             let (prefix, name) = path.rsplit_once('/').unwrap_or(("", &path));
             if last.as_ref().is_none_or(|(p, _)| p != prefix) {
                 let dir = directory(&root, prefix)
@@ -190,9 +242,8 @@ mod runtime {
                 last = Some((prefix.to_owned(), dir));
             }
             let (mode, body) = match &last {
-                Some((_, Some(dir))) => {
-                    inspect(dir, name, &path, all).map_err(|error| format!("{path}: {error}"))?
-                }
+                Some((_, Some(dir))) => inspect(dir, name, &path, all, !patterns.is_empty())
+                    .map_err(|error| format!("{path}: {error}"))?,
                 _ => (None, None),
             };
             entries.push(Entry {

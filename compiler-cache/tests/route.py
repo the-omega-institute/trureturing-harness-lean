@@ -1,14 +1,10 @@
 """Compare route outcomes through the installed fetch executable."""
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
-import subprocess
 import sys
-import tempfile
 import time
 
 COMPATIBILITY_SOURCES = ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "0000000000000000000000000000000000000000"]
@@ -71,6 +67,12 @@ def mock_command():
 
 
 def exercise_route(fetch):
+    # This file doubles as the mock executables inside the measured fetch budget.
+    import fcntl
+    import shutil
+    import subprocess
+    import tempfile
+
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
         component = root / 'bin'
@@ -142,10 +144,16 @@ def exercise_route(fetch):
 
         def timeout(delays, last_request, *, seconds='00001', **settings):
             requests.write_text('')
-            result = run(arguments, REQUEST_DELAYS=json.dumps(delays), **{TIMEOUT: seconds}, **settings)
+            # Allow the preceding mock processes to start under load. Scale both
+            # sides so the two individually short waits still exceed one budget.
+            scale = 3
+            delayed = {route: delay * scale for route, delay in delays.items()}
+            budget = str(int(seconds) * scale).zfill(len(seconds))
+            result = run(arguments, REQUEST_DELAYS=json.dumps(delayed), **{TIMEOUT: budget}, **settings)
             outcome = receipt(result, 1)
             assert outcome == dict(status='miss', reason='Release operation deadline exhausted'), outcome
-            assert requests.read_text().splitlines()[-1] == last_request
+            observed = requests.read_text().splitlines()
+            assert observed and observed[-1] == last_request, (observed, last_request)
             assert_cleanup()
 
         # The legacy snapshot transport pauses its budget, while this module

@@ -397,6 +397,13 @@ fn restore_module(conflicts: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (reserve as int + needed as int <= available as int)
+))]
+fn restore_space(available: u64, reserve: u64, needed: u64) -> bool {
+    available >= reserve && available - reserve >= needed
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (!facts && (!report || combined))
 ))]
 fn archive_flags(combined: bool, report: bool, facts: bool) -> bool {
@@ -2687,6 +2694,33 @@ pub mod runtime {
         }
     }
 
+    fn check_space(dir: &std::path::Path, bytes: u64) -> Result<()> {
+        check_allocation(rustix::fs::statvfs(dir)?, bytes)
+    }
+
+    fn check_allocation(stat: rustix::fs::StatVfs, bytes: u64) -> Result<()> {
+        let reserve = match env::var("LEAN_CACHE_COMPILER_RESTORE_MIN_FREE_MIB") {
+            Ok(v) => v.parse::<u64>()?,
+            Err(env::VarError::NotPresent) => 512,
+            Err(err) => return Err(err.into()),
+        }
+        .checked_mul(1024 * 1024)
+        .ok_or("compiler reserve overflow")?;
+        let block = stat.f_frsize;
+        if block == 0 {
+            return Err("invalid compiler filesystem block size".into());
+        }
+        let needed = bytes
+            .div_ceil(block)
+            .checked_mul(block)
+            .ok_or("compiler allocation overflow")?;
+        let free = stat.f_bavail.saturating_mul(block);
+        if !restore_space(free, reserve, needed) {
+            return Err(std::io::Error::from(rustix::io::Errno::NOSPC).into());
+        }
+        Ok(())
+    }
+
     fn stage_selected(
         copy: &std::path::Path,
         root: &std::path::Path,
@@ -2714,6 +2748,7 @@ pub mod runtime {
                 continue;
             };
             let target = root.join(path);
+            check_space(root, entry.size())?;
             fs::create_dir_all(target.parent().ok_or("missing output parent")?)?;
             let mut output = fs::File::create_new(&target)?;
             let count = std::io::copy(&mut entry, &mut output)?;
@@ -2790,6 +2825,76 @@ pub mod runtime {
         ))
     }
 
+    fn copy_overlay(
+        dest: &std::path::Path,
+        source: &std::path::Path,
+        target: &std::path::Path,
+    ) -> Result<()> {
+        use rustix::fs::{
+            AtFlags, FileType, Mode, OFlags, mkdirat, open, openat, renameat, statat, unlinkat,
+        };
+        use rustix::io::Errno;
+        let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let parent = |path: &std::path::Path, create: bool| -> Result<_> {
+            let mut dir = open(dest, flags, Mode::empty())?;
+            for part in path.parent().ok_or("invalid compiler path")?.iter() {
+                dir = match openat(&dir, part, flags, Mode::empty()) {
+                    Err(Errno::NOENT) if create => {
+                        match mkdirat(&dir, part, Mode::from_raw_mode(0o777)) {
+                            Ok(()) | Err(Errno::EXIST) => (),
+                            Err(e) => return Err(e.into()),
+                        }
+                        openat(&dir, part, flags, Mode::empty())?
+                    }
+                    other => other?,
+                };
+            }
+            Ok(dir)
+        };
+        let mut input = fs::File::from(openat(
+            parent(source, false)?,
+            source.file_name().ok_or("missing source name")?,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        let meta = input.metadata()?;
+        if !meta.is_file() {
+            return Err("invalid ordinary compiler output".into());
+        }
+        let dir = parent(target, true)?;
+        let name = target.file_name().ok_or("missing overlay name")?;
+        match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile => (),
+            Err(Errno::NOENT) => (),
+            _ => return Err("unsafe shared compiler output".into()),
+        }
+        check_allocation(rustix::fs::fstatvfs(&dir)?, meta.len())?;
+        let temp = format!(".shared-compiler-{}", std::process::id());
+        let mut out = fs::File::from(openat(
+            &dir,
+            temp.as_str(),
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?);
+        let copied = (|| -> Result<()> {
+            if std::io::copy(&mut input, &mut out)? != meta.len() {
+                return Err("ordinary compiler output changed".into());
+            }
+            out.set_permissions(meta.permissions())?;
+            out.set_times(
+                fs::FileTimes::new()
+                    .set_accessed(meta.accessed()?)
+                    .set_modified(meta.modified()?),
+            )?;
+            renameat(&dir, temp.as_str(), &dir, name)?;
+            Ok(())
+        })();
+        if copied.is_err() {
+            let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
+        }
+        copied
+    }
+
     fn install_selected(
         dest: &std::path::Path,
         stage: &std::path::Path,
@@ -2801,6 +2906,7 @@ pub mod runtime {
         let mut install = BTreeSet::new();
         let mut restored = BTreeMap::new();
         let mut conflicts = BTreeSet::new();
+        let mut overlays = BTreeMap::new();
         for (name, files) in result["selected"]
             .as_object()
             .ok_or("missing staged selection")?
@@ -2829,16 +2935,53 @@ pub mod runtime {
                 }
             }
             if restore_module(blocked) {
+                let primary = std::path::Path::new(field(module, "build")?);
+                for overlay in module["shared_builds"]
+                    .as_array()
+                    .ok_or("missing shared builds")?
+                {
+                    let overlay =
+                        std::path::Path::new(overlay.as_str().ok_or("invalid shared build")?);
+                    if overlay == primary || overlay == std::path::Path::new(".") {
+                        return Err("shared compiler output overlaps ordinary build".into());
+                    }
+                    for item in files.as_array().ok_or("missing staged paths")? {
+                        let path =
+                            std::path::Path::new(item.as_str().ok_or("invalid staged path")?);
+                        let relative = if primary == std::path::Path::new(".") {
+                            path
+                        } else {
+                            path.strip_prefix(primary)?
+                        };
+                        let target = overlay.join(relative);
+                        if target == path || overlays.insert(target, path.to_owned()).is_some() {
+                            return Err("overlapping shared compiler outputs".into());
+                        }
+                    }
+                }
                 install.extend(missing);
                 restored.insert(name.clone(), extra);
             } else {
                 conflicts.insert(name.clone());
             }
         }
+        if !overlays.is_empty() {
+            for member in manifest.values() {
+                for file in member["paths"].as_array().ok_or("missing compiler paths")? {
+                    let path = std::path::Path::new(file.as_str().ok_or("invalid compiler path")?);
+                    if overlays.contains_key(path) {
+                        return Err("shared target is an ordinary compiler output".into());
+                    }
+                }
+            }
+        }
         result["restored"] = json!(restored);
         result["conflicts"] = json!(conflicts);
         verify_checkout(source)?;
         crate::scoped_install::install(dest, stage, &install)?;
+        for (target, source) in overlays {
+            copy_overlay(dest, &source, &target)?;
+        }
         Ok(result)
     }
 
@@ -2882,6 +3025,9 @@ pub mod runtime {
             }
             None => Scratch::new()?,
         };
+        if destination.is_some() {
+            check_space(&stage.0, size)?;
+        }
         let copy = stage.0.join("archive");
         let mut output = fs::File::create_new(&copy)?;
         std::io::copy(

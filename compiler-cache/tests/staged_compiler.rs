@@ -1272,6 +1272,7 @@ esac
 fn restore_published_compiler() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     for case in [
+        "paired",
         "exact",
         "seed",
         "bitcode",
@@ -1282,7 +1283,6 @@ fn restore_published_compiler() {
         "miss",
         "report",
         "bad-registration",
-        "paired",
         "projection",
         "bad-source",
         "bad-report",
@@ -1433,10 +1433,10 @@ test "$1" = report-archive-checks
 while IFS= read -r line; do
   echo "$line" >> .lake/calls
   case "$line" in
-    *'"report-shard"'*) echo '{"members":{"D5.S0.Foo.Other":["lean-inspector/modules/D5/S0/Foo/Other.zip"]},"proofs":{}}' ;;
+    *'"report-shard"'*) echo '{"members":{"D5.S0.Foo.Other":["lean-inspector/modules/D5.S0.Foo.Other.zip"]},"proofs":{}}' ;;
     *'"report-projection-shard"'*) echo '{"members":{},"proofs":{}}' ;;
     *'"report-traces"'*) echo '[{"D5.S0.Foo.Other":"hash"},{},[]]' ;;
-    *'"report-source"'*) if [ "$CASE" = bad-source ]; then echo false; else echo true; fi ;;
+    *'"report-source"'*'/lean-inspector/modules/D5.S0.Foo.Other.zip"'*) if [ "$CASE" = bad-source ]; then echo false; else echo true; fi ;;
     *'"report-hash-stream"'*) echo '[]' ;;
     *'"report-install"'*) echo '["D5.S0.Foo.Other"]' ;;
     *'"report-projections"'*) echo true ;;

@@ -1501,7 +1501,7 @@ pub mod runtime {
                         let module = &checkout["modules"][*name];
                         let zip = stage
                             .join("lean-inspector/modules")
-                            .join(format!("{}.zip", name.replace('.', "/")));
+                            .join(format!("{name}.zip"));
                         if check(
                             "report-source",
                             json!([root, zip, name, module["source"], module["report_utility"]]),

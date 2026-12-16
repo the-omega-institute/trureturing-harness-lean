@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+base64 = "0.22"
 flate2 = "1"
 rawzip = "0.5.3"
 rustix = { version = "1", features = ["fs"] }

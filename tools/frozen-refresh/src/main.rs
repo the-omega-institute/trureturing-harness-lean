@@ -112,7 +112,24 @@ mod refresh {
         }
         let repository = env::current_dir()?;
         let mut command = Command::new("mise");
-        command.args(["exec", "http:trureturing-lean-report", "--"]);
+        if cfg!(feature = "packaged-runtime") {
+            let profile = repository.join("Meta/frozen-membership");
+            let inspector = pin(
+                &profile,
+                "trureturing-lean-report",
+                "missing frozen report inspector version",
+            )?;
+            command
+                .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                .arg("-C")
+                .arg(&profile)
+                .arg("exec")
+                .arg(inspector)
+                .args(["--", "/usr/bin/env", "-C"])
+                .arg(&repository);
+        } else {
+            command.args(["exec", "http:trureturing-lean-report", "--"]);
+        }
         if Path::new("Meta/lean-report-slot/mise.toml").is_file() {
             command
                 .args([

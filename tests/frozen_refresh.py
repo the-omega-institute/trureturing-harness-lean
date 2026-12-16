@@ -103,26 +103,23 @@ if step == "align":
 
     def test_membership_preserves_silent_answers_and_rejects_launcher_failures(self):
         dist = self.root / "membership install"
-        managed = dist / "managed"
-        managed.mkdir(parents=True)
+        (dist / "libexec").mkdir(parents=True)
         program = dist / "trureturing-frozen-refresh"
         shutil.copy2(PROGRAM, program)
         command = [program, "membership", "D5/Example.lean"]
         unavailable = subprocess.run(command, cwd=self.root, env=self.env, capture_output=True)
         self.assertEqual(unavailable.returncode, 2)
         self.assertIn(b"LEDGER_FROZEN_INVALID", unavailable.stderr)
-        (managed / "StrataLint.dll").touch()
-        dotnet = self.root / "bin/dotnet"
-        dotnet.write_text(
+        reader = dist / "libexec/trureturing-lean-deposit"
+        reader.write_text(
             f"#!{sys.executable}\nimport os,sys\n"
-            "assert sys.argv[1:] == [os.environ['LEDGER'], 'ledger-frozen', '--target', 'D5/Example.lean']\n"
+            "assert sys.argv[1:] == ['membership', 'D5/Example.lean']\n"
             "sys.stderr.write(os.environ['DIAGNOSTIC'])\nsys.exit(int(os.environ['STATUS']))\n"
         )
-        dotnet.chmod(0o755)
+        reader.chmod(0o755)
         for status, diagnostic, expected in [(0, "", 0), (1, "", 1), (1, "runtime failure", 2),
                                               (2, "LEDGER_FROZEN_INVALID record", 2), (0, "noise", 2), (17, "", 2)]:
-            env = self.env | {"STATUS": str(status), "DIAGNOSTIC": diagnostic,
-                              "LEDGER": str((managed / "StrataLint.dll").resolve())}
+            env = self.env | {"STATUS": str(status), "DIAGNOSTIC": diagnostic}
             result = subprocess.run(command, cwd=self.root, env=env, capture_output=True)
             self.assertEqual(result.returncode, expected)
             self.assertEqual(result.stdout, b"")

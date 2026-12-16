@@ -2,6 +2,29 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok ==> planned && fresh && id@.len() == 64,
+    ok ==> forall|i:int| 0 <= i < 64 ==>
+        (('0' as u8) <= (#[trigger] id@[i]) <= ('9' as u8) || ('a' as u8) <= id@[i] <= ('f' as u8))
+))]
+fn pending_key(id: &[u8], planned: bool, fresh: bool) -> bool {
+    planned && fresh && crate::publication_policy::lowercase_hex(id, 64)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (index < count && fresh && mapped)
+))]
+fn physical_lane(index: u64, count: u64, fresh: bool, mapped: bool) -> bool {
+    index < count && fresh && mapped
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (fresh && (scheduled || received))
+))]
+fn covered_dependency(fresh: bool, scheduled: bool, received: bool) -> bool {
+    fresh && (scheduled || received)
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
     yes == (resume && !coherent && members > 0 && recovered == members)
 ))]
@@ -81,7 +104,9 @@ fn worker_layout(
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
-    use crate::compiler_receipts::runtime::{Selected, assembly_rows, complete_rows};
+    use crate::compiler_receipts::runtime::{
+        Selected, assembly_rows, checked_results, complete_rows,
+    };
     use crate::module_promotion::runtime::{
         checked_compiler_plan, coherent_units, expand, load_splits, recover_rows, unit_entries,
         verify_checkout,
@@ -511,6 +536,68 @@ pub(crate) mod runtime {
 
     pub fn run(args: &[OsString]) -> ExitCode {
         write_result(execute(args))
+    }
+
+    fn check_schedule(input: &Value) -> Result<()> {
+        let (units, receipts) = checked_results(input)?;
+        let pending = &input["pending"];
+        let mut keys = BTreeSet::new();
+        for key in names(&pending["units"])? {
+            if !pending_key(key.as_bytes(), units.contains_key(key), keys.insert(key)) {
+                return Err("unknown or duplicate pending compiler unit".into());
+            }
+        }
+        let count = input["lane_count"]
+            .as_u64()
+            .ok_or("invalid physical lane count")?;
+        let lane_units = rows(&pending["lane_units"])?;
+        let lanes = pending["lanes"]
+            .as_array()
+            .ok_or("expected pending lanes")?;
+        // Check canonical decimal keys before using cardinality to exclude extra rows.
+        let mut seen = BTreeSet::new();
+        for lane in lanes {
+            let index = lane.as_u64().ok_or("invalid physical lane")?;
+            if !physical_lane(
+                index,
+                count,
+                seen.insert(index),
+                lane_units.contains_key(&index.to_string()),
+            ) {
+                return Err("unknown, duplicate or unmapped pending physical lane".into());
+            }
+        }
+        if lanes.len() != lane_units.len() {
+            return Err("missing or unexpected physical lane dependency list".into());
+        }
+        for deps in keys
+            .iter()
+            .map(|&key| &units[key]["deps"])
+            .chain(lane_units.values())
+        {
+            let mut distinct = BTreeSet::new();
+            for dep in names(deps)? {
+                if !covered_dependency(
+                    distinct.insert(dep),
+                    keys.contains(dep),
+                    receipts.contains_key(dep),
+                ) {
+                    return Err("physical plan omits a compiler prerequisite".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn schedule_command(path: &OsString) -> ExitCode {
+        let check = || check_schedule(&serde_json::from_slice(&std::fs::read(path)?)?);
+        match check() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn receipt_scopes(input: &Value) -> Result<Value> {

@@ -10,7 +10,7 @@ fn available(protected: bool, target: bool, present: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use reader::read;
+pub use reader::{read, verified};
 
 #[cfg(not(verus_keep_ghost))]
 mod reader {
@@ -100,6 +100,25 @@ mod reader {
         mut output: impl Write,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let targets: HashSet<String> = serde_json::from_reader(input)?;
+        let (report, bytes) = verified(path, &targets)?;
+        let count: usize = report
+            .modules
+            .iter()
+            .map(|row| row.declarations.len())
+            .sum();
+        writeln!(
+            output,
+            "accepted {}\naccepted {count}",
+            report.modules.len()
+        )?;
+        output.write_all(&bytes)?;
+        Ok(())
+    }
+
+    pub fn verified(
+        path: &Path,
+        targets: &HashSet<String>,
+    ) -> Result<(crate::closure::Report, Vec<u8>), Box<dyn std::error::Error>> {
         let bytes = fs::read(path)?;
         let report = crate::closure::parse(&bytes)?;
         let verified = if report.schema == "stratalint-scoped-lean-report-facts-v1" {
@@ -141,13 +160,10 @@ mod reader {
         }
         let mut buffer = vec![0; 64 * 1024];
         let mut seen = HashSet::new();
-        let mut count = 0usize;
-        let modules = report.modules.len();
-        for row in report.modules {
+        for row in &report.modules {
             let protected = verified.contains(&row.module);
             let target = targets.contains(&row.source_path);
-            for d in row.declarations {
-                count += 1;
+            for d in &row.declarations {
                 let entry = index.get(&d.type_sha256);
                 if !super::available(protected, target, entry.is_some()) {
                     return Err(format!("missing statement material {}", d.type_sha256).into());
@@ -179,10 +195,10 @@ mod reader {
                     &mut checked,
                     Header {
                         path: row.source_path.clone(),
-                        kind: d.kind,
-                        name_key: d.name_key,
-                        address: d.type_sha256,
-                        statement_id: d.statement_id,
+                        kind: d.kind.clone(),
+                        name_key: d.name_key.clone(),
+                        address: d.type_sha256.clone(),
+                        statement_id: d.statement_id.clone(),
                         length: size.try_into()?,
                     },
                     &mut buffer,
@@ -195,8 +211,6 @@ mod reader {
         if index.len() != seen.len() {
             return Err("unreferenced statement material".into());
         }
-        writeln!(output, "accepted {modules}\naccepted {count}")?;
-        output.write_all(&bytes)?;
-        Ok(())
+        Ok((report, bytes))
     }
 }

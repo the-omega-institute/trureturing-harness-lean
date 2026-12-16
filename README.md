@@ -21,7 +21,7 @@ Lean 宿主可调用 Rust 命令列出四个 Lake 目标并运行编译判官和
 
 ## Re-pin selected research ledger owners
 
-Run from the consumer repository root as its ledger writer. Use the deposit archive for your platform and keep the executable beside its managed directories.
+Run from the consumer repository root. Keep the archive's executables together. The packaged deposit header step also requires the managed directory.
 
 ```bash
 set -e
@@ -45,4 +45,4 @@ make lean-report-scoped LEAN_TARGETS="${targets[*]}" LEAN_REPORT="$report"
 trureturing-lean-deposit ledger-align "${selectors[@]}" --candidate-lean-report "$report"
 ```
 
-The report roots must match the selected owners exactly. The managed writer checks their import closure and existing registrations. Changed pins that require measurement use the consumer's `tools/scripts/agent/frozen-dependencies.sh` and the prepared Lean artifacts. Read the `LEDGER_ALIGN` summary and check the exit status before proceeding. First freeze uses `ledger-align --add MODULE.lean --candidate-lean-report REPORT` with a report rooted at that module.
+The report roots must match the selected owners exactly. The Rust writer checks their import closure and existing registrations before writing. Use the host's `TRURETURING_FROZEN_INTERFACE_INVENTORY` and `STRATALINT_FROZEN_REFRESH_MEASURER` with prepared Lean artifacts. Read the `LEDGER_ALIGN` summary and check the exit status before proceeding. First freeze uses `ledger-align --add MODULE.lean --candidate-lean-report REPORT` with a report rooted at that module.

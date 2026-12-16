@@ -30,7 +30,7 @@ fn valid_evidence(claim: bool, result_gid: bool, closed: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{first_freeze, scope_references, validate, Inputs};
+pub use runtime::{first_freeze, refutation, scope_references, validate, Inputs};
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
 enum Reachability {
@@ -328,6 +328,12 @@ mod runtime {
         let end = digest.split('\n').next()?.rfind(" -/")? + 3;
         let body = &digest[end..];
         Some((utility, body.strip_prefix('\n').unwrap_or(body)))
+    }
+
+    pub fn refutation(source: &str) -> Option<(&str, &str)> {
+        let (line, _) = utility_and_body(source)?;
+        let utility = parse(line)?;
+        (utility.basis == "refutes").then_some((utility.claim?, utility.result?))
     }
 
     pub fn scope_references(source: &str, root: bool) -> Vec<String> {

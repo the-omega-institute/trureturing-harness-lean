@@ -520,6 +520,8 @@ import json, os, sys
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if name == "git":
+    if "REAL_GIT" in os.environ and (args == ["rev-parse", "--show-prefix"] or args[0] == "--no-optional-locks"):
+        os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"], *args])
     log = Path("git-calls.jsonl")
     index = len(log.read_text().splitlines()) if log.exists() else 0
     with log.open("a") as file:
@@ -569,22 +571,8 @@ if step == "ledger-frozen":
         sys.exit(int(status))
     sys.exit(0 if Path("frozen").exists() else 1)
 if step == "ledger-align" and not os.getenv("DROP_WRITE"):
-    if args[:1] != ["run"]:
-        assert Path(os.environ["TRURETURING_DEPOSIT_IDENTITIES"]) == Path(args[0]).parents[1] / "trureturing-scoped-report"
+    assert args[:1] == ["run"]
     Path("frozen").touch()
-    if "--selector" in args:
-        assert args[-1] == "--prepare-repin"
-        modules = sorted(args[i+1] for i, key in enumerate(args) if key == "--selector")
-        print(json.dumps([{"module": module,
-                           "previous": (Path("Golden/Frozen/state") / (module + ".json")).read_text(),
-                           "candidate": '{"statement_id":"sha256:' + "b"*64 + '","declarations":[]}\n'}
-                          for module in modules]))
-    if args[:1] != ["run"] and "--add" in args:
-        state = Path("Golden/Frozen/state") / (args[args.index("--add")+1] + ".json")
-        assert "--prepare-add" in args
-        print(json.dumps({"module": args[args.index("--add")+1],
-                          "previous": state.read_text() if state.exists() else None,
-                          "candidate": '{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n'}))
 """)
             shim.chmod(0o755)
         self.program = PROGRAM
@@ -592,6 +580,45 @@ if step == "ledger-align" and not os.getenv("DROP_WRITE"):
             self.program = self.root / "tools/scripts/workflow/playbook-workflows.sh"
             self.program.parent.mkdir(parents=True)
             shutil.copyfile(PROGRAM, self.program)
+
+    def native_fixture(self, paths, report):
+        subprocess.run(["git", "init", "--quiet"], cwd=self.root, check=True)
+        self.env["REAL_GIT"] = shutil.which("git")
+        self.env.pop("TRURETURING_FROZEN_INTERFACE_INVENTORY", None)
+        verifier = self.program.parent / "trureturing-scoped-report"
+        verifier.write_text(f"#!{sys.executable}\n" + r"""
+import json, os, sys
+assert sys.argv[1:] == ["--verify-identities"]
+rows = json.loads(sys.stdin.readline())
+assert [json.loads(line) for line in sys.stdin] == rows
+if not os.getenv("DROP_WRITE"):
+    print("accepted\n" * len(rows), end="")
+""")
+        verifier.chmod(0o755)
+        tool = self.bin / "measure"
+        tool.write_text(f"#!{sys.executable}\n" + r"""
+import json, sys
+assert sys.argv[1] == "measure-dependencies"
+with open(sys.argv[3], "w") as out:
+    json.dump([dict(module="D5.S0.Example", strictEligible=False, declarations=[])], out)
+""")
+        tool.chmod(0o755)
+        self.env["STRATALINT_FROZEN_REFRESH_MEASURER"] = str(tool)
+        self.report_fixture(paths, report)
+
+    def report_fixture(self, paths, report):
+        rows = []
+        for path in paths:
+            data = (self.root / path).read_bytes()
+            rows.append(dict(module=path[:-5].replace("/", "."), source_path=path,
+                             source_sha256="sha256:" + hashlib.sha256(data).hexdigest(),
+                             imports=["Init"], declarations=[]))
+        report = self.root / report
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(dict(modules=rows, schema="stratalint-scoped-lean-report-v2"),
+                                     sort_keys=True) + "\n")
+        with zipfile.ZipFile(str(report) + ".materials.zip", "w"):
+            pass
 
     def read_calls(self, name):
         file = self.root / name
@@ -700,7 +727,7 @@ class DepositCommand(DepositFixture):
         (managed / "StrataLint.dll").touch()
         self.program = package / "trureturing-lean-deposit"
         shutil.copy2(PROGRAM, self.program)
-        shutil.copy2(PROGRAM, package / "trureturing-scoped-report")
+        self.native_fixture([MODULE + ".lean"], ".lake/build/stratalint/delivery-lean-report.json")
         self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
         self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
         self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
@@ -746,6 +773,7 @@ class DepositCommand(DepositFixture):
                             (HEADER.replace("   digest:", "   utility: none\n   digest:"), {})]:
             path.write_text(text)
             self.env["HEADER_OVERRIDE"] = json.dumps(facts)
+            self.report_fixture([MODULE + ".lean"], ".lake/build/stratalint/delivery-lean-report.json")
             _, calls = self.run_deposit(packaged=True)
             self.assertIn("DEPOSIT_HEADER_CHECKED SL-012 " + MODULE + ".lean\n", self.stdout)
             self.assertIn("emit", [row[0] for row in calls])
@@ -755,7 +783,8 @@ class DepositCommand(DepositFixture):
         package, managed = self.install_package()
         _, calls = self.run_deposit()
         ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
-        self.assertEqual([row[0] for row in ledger], ["deposit-header-check", "ledger-align"])
+        self.assertEqual([row[0] for row in ledger], ["deposit-header-check"])
+        self.assertIn("added=1", self.stdout)
         self.assertTrue(all(row[1][:2] == [self.env["EXPECTED_LEDGER"], row[0]] for row in ledger))
         self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "override.dll")
         _, calls = self.run_deposit("deposit-uncovered")
@@ -770,7 +799,8 @@ class DepositCommand(DepositFixture):
             self.assertNotIn("historic-tools", [row[0] for row in calls])
             ledger = [row for row in calls if row[0] in ("deposit-header-check", "ledger-frozen", "ledger-align")]
             self.assertEqual([row[0] for row in ledger],
-                             ["deposit-header-check", "ledger-align"])
+                             ["deposit-header-check"])
+            self.assertIn("added=1", self.stdout)
             self.assertTrue(all(row[1][0] == self.env["EXPECTED_LEDGER"] for row in ledger))
             _, again = self.run_deposit(action)
             self.assertNotIn("historic-tools", [row[0] for row in again])
@@ -848,51 +878,53 @@ class DepositCommand(DepositFixture):
 
 @unittest.skipIf(PROGRAM.suffix == ".sh", "the standalone writer belongs to the issued deposit package")
 class ResearchLedgerCommand(DepositFixture):
-    def test_repin_uses_owner_measurer_and_writes_the_verified_selection(self):
-        package = self.root / "installed writer"
-        managed = package / "repin-managed"
-        managed.mkdir(parents=True)
-        self.program = package / PROGRAM.name
+    def setUp(self):
+        super().setUp()
+        self.program = self.bin / PROGRAM.name
         shutil.copy2(PROGRAM, self.program)
-        shutil.copy2(PROGRAM, package / "trureturing-scoped-report")
-        self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
-        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "selected.dll")
+
+    def test_repin_writes_the_verified_selection_without_dotnet(self):
+        paths = ["D5/A.lean", "D5/B.lean"]
+        (self.root / "D5").mkdir()
+        for path in paths:
+            (self.root / path).touch()
+        self.native_fixture(paths, "scoped report.json")
         old = '{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n'
-        new = old.replace("a"*64, "b"*64)
         root = self.root / "Golden/Frozen/state/D5"
         root.mkdir(parents=True)
         first, second = root / "A.lean.json", root / "B.lean.json"
         first.write_text(old)
-        second.write_text(new)
-        inode = second.stat().st_ino
-        args = ["ledger-align", "--selector", "D5/B.lean", "--selector", "D5/A.lean",
+        args = ["ledger-align", "--selector", paths[1], "--selector", paths[0],
                 "--candidate-lean-report", "scoped report.json"]
-        _, calls = self.run_command(*args)
-        self.assertEqual(calls, [["ledger-align", [self.env["EXPECTED_LEDGER"], *args, "--prepare-repin"], None]])
-        self.assertEqual(first.read_text(), new)
+        self.assertIn("not a registered", self.run_command(*args, status=2)[0])
+        self.assertEqual(first.read_text(), old)
+        second.write_text(old)
+        self.assertEqual(self.run_command(*args)[1], [])
+        self.assertIn("changed=2", self.stdout)
+        self.assertNotEqual(first.read_text(), old)
+        inode = second.stat().st_ino
+        self.assertEqual(self.run_command(*args)[1], [])
+        self.assertIn("unchanged=2", self.stdout)
         self.assertEqual(second.stat().st_ino, inode)
 
-    def test_research_first_freeze_uses_issued_ledger_and_explicit_report(self):
-        package = self.root / "installed writer"
-        managed = package / "managed"
-        managed.mkdir(parents=True)
-        self.program = package / PROGRAM.name
-        shutil.copy2(PROGRAM, self.program)
-        shutil.copy2(PROGRAM, package / "trureturing-scoped-report")
-        (self.root / "Meta").mkdir()
-        (self.root / "Meta/tools-release.json").touch()
-        self.env.pop("STRATALINT_LEAN_PRODUCER_DLL", None)
-        self.env["EXPECTED_LEDGER"] = str(managed / "StrataLint.dll")
-        self.env["EXPECTED_PRODUCER"] = str(managed / "StrataLint.Lean.dll")
-        args = ["ledger-align", "--add", MODULE + ".lean", "--candidate-lean-report", "scoped report.json"]
-        _, calls = self.run_command(*args)
-        expected = [["ledger-align", [self.env["EXPECTED_LEDGER"], *args, "--prepare-add"], None]]
-        self.assertEqual(calls, expected)
-        state = self.root / "Golden/Frozen/state" / (MODULE + ".lean.json")
-        self.assertEqual(state.read_bytes(), ('{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n').encode())
-        self.env["FAIL_STEP"] = "ledger-align"
-        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = self.env["EXPECTED_PRODUCER"] = str(package / "selected.dll")
-        self.assertEqual(self.run_command(*args, status=17)[1], expected)
+    def test_research_first_freeze_uses_explicit_report_without_dotnet(self):
+        path = MODULE + ".lean"
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_text(HEADER)
+        self.native_fixture([path], "scoped report.json")
+        args = ["ledger-align", "--add", path, "--candidate-lean-report", "scoped report.json"]
+        state = self.root / "Golden/Frozen/state" / (path + ".json")
+        self.env["DROP_WRITE"] = "1"
+        self.assertIn("verification failed", self.run_command(*args, status=2)[0])
+        self.assertFalse(state.exists())
+        del self.env["DROP_WRITE"]
+        self.assertEqual(self.run_command(*args)[1], [])
+        self.assertIn("added=1", self.stdout)
+        self.assertEqual(json.loads(state.read_bytes())["declarations"], [])
+        original = state.read_bytes()
+        (self.root / path).write_text("prelude\n")
+        self.assertIn("verification failed", self.run_command(*args, status=2)[0])
+        self.assertEqual(state.read_bytes(), original)
         self.assertEqual(self.run_command(*args[:-1], status=2)[1], [])
         self.assertEqual(self.run_command("ledger-align", "--refresh-annotations", status=2)[1], [])
 

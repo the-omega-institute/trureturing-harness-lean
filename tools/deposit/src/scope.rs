@@ -31,7 +31,7 @@ fn readable(lean: bool, unavailable: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::select;
+pub(crate) use runtime::{collect, select, Inventory, Scope};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -48,20 +48,20 @@ mod runtime {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Inventory {
-        targets: Vec<String>,
-        paths: BTreeSet<String>,
-        manifest: Option<String>,
-        unavailable: BTreeSet<String>,
-        supplied: BTreeMap<String, String>,
+    pub(crate) struct Inventory {
+        pub targets: Vec<String>,
+        pub paths: BTreeSet<String>,
+        pub manifest: Option<String>,
+        pub unavailable: BTreeSet<String>,
+        pub supplied: BTreeMap<String, String>,
     }
 
     #[derive(Serialize)]
-    struct Scope {
-        targets: Vec<String>,
-        paths: BTreeSet<String>,
+    pub(crate) struct Scope {
+        pub targets: Vec<String>,
+        pub paths: BTreeSet<String>,
         dependencies: BTreeSet<String>,
-        loaded: BTreeMap<String, String>,
+        pub loaded: BTreeMap<String, String>,
     }
 
     // A derived struct also accepts positional arrays. Require JSON objects
@@ -206,7 +206,7 @@ mod runtime {
         Ok(text)
     }
 
-    fn collect(root: &File, request: Inventory) -> Result<Scope> {
+    pub(crate) fn collect(root: &File, request: Inventory) -> Result<Scope> {
         let dependencies = dependencies(&request)
             .map_err(|err| format!("invalid lean-report-inputs.json dependency_sources: {err}"))?;
         let Inventory {

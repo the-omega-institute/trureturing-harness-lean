@@ -30,16 +30,16 @@ mod runtime {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Request {
-        aggregate: bool,
-        listed: bool,
-        installed: Vec<Source>,
+    pub(crate) struct Request {
+        pub aggregate: bool,
+        pub listed: bool,
+        pub installed: Vec<Source>,
     }
 
-    #[derive(Deserialize)]
-    struct Source {
-        path: String,
-        bytes: Vec<u8>,
+    #[derive(Clone, Deserialize)]
+    pub(crate) struct Source {
+        pub path: String,
+        pub bytes: Vec<u8>,
     }
 
     fn index(rows: Vec<Source>) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -104,6 +104,14 @@ mod runtime {
             return Err("the frozen interface inventory returned no sources".into());
         }
         Ok(use_issued(request.aggregate, present, local == issued).then_some(bytes))
+    }
+
+    pub(crate) fn sources(request: Request, tool: &Path) -> Result<Vec<Source>> {
+        let local = request.installed.clone();
+        match select(request, || inventory(tool))? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(local),
+        }
     }
 
     pub fn snapshot(reader: impl Read, mut output: impl Write, tool: &Path) -> Result<()> {
@@ -183,4 +191,4 @@ mod runtime {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::snapshot;
+pub(crate) use runtime::{snapshot, sources, Request, Source};

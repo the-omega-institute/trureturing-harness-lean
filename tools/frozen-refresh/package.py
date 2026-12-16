@@ -1,4 +1,4 @@
-"""Publish the managed entry points used by the packaged frozen refresh."""
+"""Package the refresh driver, native state reader and scoped Lean producer."""
 import argparse
 import gzip
 import io
@@ -9,11 +9,9 @@ import subprocess
 import tarfile
 import tempfile
 
-PROJECT = "tools/StrataLint.Cli/StrataLint.Cli.csproj"
+PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
 MANAGED_FILES = (
-    "StrataLint.dll",
-    "StrataLint.deps.json",
-    "StrataLint.runtimeconfig.json",
+    "StrataLint.Lean.deps.json",
     "StrataLint.Engine.dll",
     "StrataLint.Engineering.dll",
     "StrataLint.Lean.dll",
@@ -31,15 +29,16 @@ def add(archive, name, data, mode):
     archive.addfile(entry, io.BytesIO(data))
 
 
-def write_bundle(bundle, driver, managed):
+def write_bundle(bundle, driver, managed, reader):
     with bundle.open("wb") as raw, gzip.GzipFile(fileobj=raw, filename="", mode="wb", mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w") as archive:
             add(archive, "trureturing-frozen-refresh", driver.read_bytes(), 0o755)
+            add(archive, "libexec/trureturing-lean-deposit", reader.read_bytes(), 0o755)
             for name in MANAGED_FILES:
                 add(archive, "managed/" + name, (managed / name).read_bytes(), 0o644)
 
 
-def package(tools, revision, driver, output):
+def package(tools, revision, driver, output, reader):
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
         stage = Path(temporary)
         source = stage / "source"
@@ -61,7 +60,7 @@ def package(tools, revision, driver, output):
             cwd=source, check=True,
         )
         bundle = stage / "frozen-refresh.tar.gz"
-        write_bundle(bundle, driver, managed)
+        write_bundle(bundle, driver, managed, reader)
         os.link(bundle, output)
 
 
@@ -71,5 +70,6 @@ if __name__ == "__main__":
     parser.add_argument("revision")
     parser.add_argument("driver", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--reader", type=Path, required=True)
     args = parser.parse_args()
-    package(args.tools_git.resolve(), args.revision, args.driver, args.output.resolve())
+    package(args.tools_git.resolve(), args.revision, args.driver, args.output.resolve(), args.reader)

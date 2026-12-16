@@ -240,13 +240,11 @@ mod refresh {
 
     pub fn membership(module: &std::ffi::OsStr) -> io::Result<std::process::ExitCode> {
         use std::io::Write;
-        let ledger = env::current_exe()?
-            .with_file_name("managed")
-            .join("StrataLint.dll");
-        let ledger = fs::canonicalize(ledger)?;
-        let output = Command::new("dotnet")
-            .arg(ledger)
-            .args(["ledger-frozen", "--target"])
+        let reader = env::current_exe()?
+            .with_file_name("libexec")
+            .join("trureturing-lean-deposit");
+        let output = Command::new(reader)
+            .arg("membership")
             .arg(module)
             .output()?;
         let status = output.status.code().unwrap_or(-1);
@@ -422,7 +420,7 @@ fn package_script() -> &'static str {
 #[cfg(test)]
 mod admission_tests {
     #[test]
-    fn package_carries_both_managed_entrypoints() {
+    fn package_carries_native_membership_and_lean_producer() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("package.py");
         std::fs::write(&script, super::package_script()).unwrap();
@@ -445,12 +443,14 @@ driver.write_bytes(b"native")
 for name in packager["MANAGED_FILES"]:
     (inputs / name).write_bytes(name.encode())
 archive = root / "frozen.tar.gz"
-packager["write_bundle"](archive, driver, inputs)
+packager["write_bundle"](archive, driver, inputs, driver)
 with tarfile.open(archive) as bundle:
     native = bundle.getmember("trureturing-frozen-refresh")
     assert native.mode == 0o755 and bundle.extractfile(native).read() == b"native"
-    for name in ("StrataLint.dll", "StrataLint.deps.json", "StrataLint.runtimeconfig.json",
-                 "StrataLint.Lean.dll", "StrataLint.Lean.runtimeconfig.json"):
+    reader = bundle.getmember("libexec/trureturing-lean-deposit")
+    assert reader.mode == 0o755 and bundle.extractfile(reader).read() == b"native"
+    assert "managed/StrataLint.dll" not in bundle.getnames()
+    for name in ("StrataLint.Lean.dll", "StrataLint.Lean.runtimeconfig.json", "StrataLint.Lean.deps.json"):
         member = bundle.getmember("managed/" + name)
         assert member.mode == 0o644 and bundle.extractfile(member).read() == name.encode()
 "#,

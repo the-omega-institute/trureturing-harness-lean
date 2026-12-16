@@ -396,6 +396,13 @@ fn restore_module(conflicts: usize) -> bool {
     conflicts == 0
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (regular && unchanged && bytes == copied)
+))]
+fn packable(regular: bool, unchanged: bool, bytes: u64, copied: u64) -> bool {
+    regular && unchanged && bytes == copied
+}
+
 enum Unavailable {
     Retry,
     Rebuild,
@@ -3370,6 +3377,221 @@ pub mod runtime {
         Ok(Some(
             json!({"installed":installed, "restored":restored, "skipped":skipped, "rebuild":rebuild}),
         ))
+    }
+
+    fn snapshot_output(
+        root: &std::path::Path,
+        private: &std::path::Path,
+        path: &str,
+    ) -> Result<bool> {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        use rustix::io::Errno;
+        use std::os::unix::fs::MetadataExt;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let mut dir = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+        let relative = std::path::Path::new(path);
+        for part in relative.parent().ok_or("invalid output path")?.iter() {
+            dir = match openat(&dir, part, flags | OFlags::DIRECTORY, Mode::empty()) {
+                Err(Errno::NOENT) => return Ok(false),
+                other => other?,
+            };
+        }
+        let name = relative.file_name().ok_or("invalid output file")?;
+        let mut file = match openat(&dir, name, flags | OFlags::NONBLOCK, Mode::empty()) {
+            Err(Errno::NOENT) => return Ok(false),
+            other => fs::File::from(other?),
+        };
+        let before = file.metadata()?;
+        if !before.is_file() {
+            return Err("invalid local compiler output".into());
+        }
+        let target = private.join(relative);
+        fs::create_dir_all(target.parent().ok_or("missing temporary directory")?)?;
+        check_space(private, before.len())?;
+        let mut output = fs::File::create_new(target)?;
+        let copied = std::io::copy(&mut file, &mut output)?;
+        let after = fs::symlink_metadata(root.join(relative))?;
+        let identity = |m: &fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        if !packable(
+            after.is_file(),
+            identity(&before) == identity(&after),
+            before.len(),
+            copied,
+        ) {
+            return Err("compiler output changed during snapshot".into());
+        }
+        output.set_permissions(before.permissions())?;
+        Ok(true)
+    }
+
+    fn pack_manifest(
+        root: &std::path::Path,
+        scratch: &Scratch,
+        modules: &Value,
+        members: &[Value],
+    ) -> Result<BTreeMap<String, Value>> {
+        let private = scratch.0.join("files");
+        fs::create_dir(&private)?;
+        let mut manifest = BTreeMap::new();
+        let mut checks = BackendChecks::default();
+        for member in members {
+            let name = member.as_str().ok_or("invalid unit member")?;
+            if !name.split('.').all(|p| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }) || manifest.contains_key(name)
+            {
+                return Err("invalid or repeated compiler module".into());
+            }
+            let module = modules.get(name).ok_or("missing compiler module")?;
+            let mut entry = json!({"build":module["build"]});
+            if module["plugin_input"] == true {
+                entry["plugin_input"] = json!(true);
+            }
+            if module["extra_builds"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+            {
+                entry["extra_builds"] = module["extra_builds"].clone();
+            }
+            let mut files = BTreeSet::new();
+            let mut traces = BTreeMap::new();
+            for path in declared_paths(name, &entry, false, false)? {
+                if snapshot_output(root, &private, &path)? {
+                    if path.ends_with(".trace") {
+                        if let Some(trace) =
+                            TraceOutputs::read(fs::File::open(private.join(&path))?)
+                        {
+                            traces.insert(path.as_bytes().to_vec(), trace);
+                        }
+                    }
+                    files.insert(path);
+                }
+            }
+            if !complete_outputs(
+                name,
+                &entry,
+                &files.iter().map(String::as_str).collect(),
+                &traces,
+            ) {
+                return Err(format!("incomplete compiler outputs for {name}").into());
+            }
+            entry["paths"] = json!(files);
+            // Compiler checkpoints verify every ordinary output as well as variants.
+            checks.collect(&private, name, &entry, true, &entry["paths"])?;
+            manifest.insert(name.to_string(), entry);
+        }
+        if manifest.is_empty() {
+            return Err("empty compiler archive".into());
+        }
+        checks.verify(&scratch.0)?;
+        Ok(manifest)
+    }
+
+    fn write_compiler_archive(
+        scratch: &Scratch,
+        manifest: &BTreeMap<String, Value>,
+        key: &str,
+    ) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch.0.join("outputs.gz");
+        let writer = flate2::GzBuilder::new()
+            .filename(key)
+            .mtime(0)
+            .write(fs::File::create_new(&path)?, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(writer);
+        let header = |size, mode| {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(mode);
+            h.set_size(size);
+            h.set_mtime(0);
+            h
+        };
+        let data = serde_json::to_vec(manifest)?;
+        if !crate::compiler_receipts::manifest_allowed(true, true, data.len() as u64) {
+            return Err("compiler manifest exceeds limit".into());
+        }
+        tar.append_data(
+            &mut header(data.len() as u64, 0o644),
+            "shard-members.json",
+            data.as_slice(),
+        )?;
+        for entry in manifest.values() {
+            for path in entry["paths"].as_array().ok_or("missing paths")? {
+                let name = path.as_str().ok_or("invalid file name")?;
+                let file = fs::File::open(scratch.0.join("files").join(name))?;
+                let info = file.metadata()?;
+                tar.append_data(
+                    &mut header(info.len(), info.permissions().mode() & 0o777),
+                    name,
+                    file,
+                )?;
+            }
+        }
+        tar.into_inner()?.finish()?;
+        Ok(path)
+    }
+
+    fn pack_unit(args: &[OsString]) -> Result<Value> {
+        let [path, receipts, key, dest] = args else {
+            return Err("usage: pack-compiler-unit PLAN RECEIPTS UNIT DESTINATION".into());
+        };
+        let (source, plan) = checked_compiler_plan(path)?;
+        let key = key.to_str().ok_or("invalid compiler unit")?;
+        let mut row = crate::compiler_receipts::runtime::pending_unit(
+            &plan,
+            &serde_json::from_slice(&fs::read(receipts)?)?,
+            key,
+        )?;
+        let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
+        let dest = std::path::absolute(dest)?;
+        if dest.try_exists()? || !fs::symlink_metadata(".lake")?.is_dir() {
+            return Err("occupied destination or invalid Lake directory".into());
+        }
+        let scratch = Scratch::named(
+            dest.parent().ok_or("missing archive parent")?,
+            "lean-compiler-pack",
+        )?;
+        let root = env::current_dir()?.join(".lake/build");
+        let manifest = pack_manifest(
+            &root,
+            &scratch,
+            &modules,
+            row["members"].as_array().ok_or("missing unit members")?,
+        )?;
+        let archive = write_compiler_archive(&scratch, &manifest, key)?;
+        let mut digest = Sha256::new();
+        let bytes = std::io::copy(&mut fs::File::open(&archive)?, &mut digest)?;
+        row["bytes"] = json!(bytes);
+        row["sha256"] = json!(format!("{:x}", digest.finalize()));
+        row["version"] = plan["version"].clone();
+        verify_checkout(&source)?;
+        fs::hard_link(archive, dest)?;
+        Ok(row)
+    }
+
+    pub fn pack_unit_command(args: &[OsString]) -> ExitCode {
+        match pack_unit(args) {
+            Ok(v) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     pub fn restore_command(args: &[OsString]) -> ExitCode {

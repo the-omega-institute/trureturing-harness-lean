@@ -4739,6 +4739,85 @@ esac
                 restore.env(key, value.unwrap());
             }
             let local = dest.join("lib/lean/B.trace");
+            let key = format!(
+                "{:x}",
+                Sha256::digest(br#"["lean-compiler-unit-v3","mathlib",[["B","b"]],"context"]"#)
+            );
+            let mut pack_plan = plan.clone();
+            pack_plan["compiler_dag"]["units"][&key] =
+                json!({"members":["B"],"deps":[],"context":"context"});
+            dir.file("pack-plan", pack_plan.to_string());
+            dir.file("receipts", "{}");
+            let build = dir.0.join(".lake/build");
+            fs::create_dir_all(build.parent().unwrap()).unwrap();
+            let previous = dir.0.join("previous-build");
+            if build.exists() {
+                fs::rename(&build, &previous).unwrap();
+            }
+            fs::rename(&dest, &build).unwrap();
+            let mut pack = Command::new(command.get_program());
+            pack.env_clear().current_dir(&dir.0).args([
+                "pack-compiler-unit",
+                "pack-plan",
+                "receipts",
+                &key,
+                "unit.gz",
+            ]);
+            for (k, v) in command.get_envs() {
+                pack.env(k, v.unwrap());
+            }
+            let packed = pack.output().unwrap();
+            assert!(packed.status.success(), "{packed:?}");
+            let row: Value = serde_json::from_slice(&packed.stdout).unwrap();
+            let output = dir.0.join("unit.gz");
+            let data = fs::read(&output).unwrap();
+            assert_eq!(row["bytes"], data.len());
+            assert_eq!(row["sha256"], format!("{:x}", Sha256::digest(&data)));
+            assert_eq!(
+                row["cache_id"],
+                format!(
+                    "{:x}",
+                    Sha256::digest(format!(r#"["lean-compiler-checkpoint-v3","{key}",[]]"#))
+                )
+            );
+            assert!(!pack.output().unwrap().status.success());
+            assert_eq!(fs::read(&output).unwrap(), data);
+            let mut receipt = row.clone();
+            receipt["version"] = json!("actions-cache");
+            dir.file("pack-rows", json!({(key.clone()):receipt}).to_string());
+            let mut readback = Command::new(command.get_program());
+            readback.env_clear().current_dir(&dir.0).args([
+                "stage-compiler-archive",
+                "pack-plan",
+                "pack-rows",
+                &key,
+                "unit.gz",
+                "query",
+                "replayed",
+            ]);
+            for (k, v) in command.get_envs() {
+                readback.env(k, v.unwrap());
+            }
+            let result = readback.output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(
+                fs::read(dir.0.join("replayed/lib/lean/B.trace")).unwrap(),
+                trace
+            );
+            fs::remove_file(&output).unwrap();
+            let link = build.join("ir/B.bc");
+            std::os::unix::fs::symlink("B.c", &link).unwrap();
+            assert!(!pack.output().unwrap().status.success());
+            assert!(!output.exists());
+            fs::remove_file(link).unwrap();
+            pack_plan["compiler_dag"]["units"][&key]["deps"] = json!(["missing"]);
+            dir.file("pack-plan", pack_plan.to_string());
+            assert!(!pack.output().unwrap().status.success());
+            assert!(!output.exists());
+            fs::rename(&build, &dest).unwrap();
+            if previous.exists() {
+                fs::rename(&previous, &build).unwrap();
+            }
             let mut doc: Value = serde_json::from_slice(trace).unwrap();
             for (changed, hash) in [(false, "00000000000006bb"), (true, "00000000000006bc")] {
                 doc["log"] = json!(["checkout diagnostic"]);

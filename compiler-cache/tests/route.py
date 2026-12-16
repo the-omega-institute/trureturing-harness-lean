@@ -144,10 +144,16 @@ def exercise_route(fetch):
 
         def timeout(delays, last_request, *, seconds='00001', **settings):
             requests.write_text('')
-            result = run(arguments, REQUEST_DELAYS=json.dumps(delays), **{TIMEOUT: seconds}, **settings)
+            # Allow the preceding mock processes to start under load. Scale both
+            # sides so the two individually short waits still exceed one budget.
+            scale = 3
+            delayed = {route: delay * scale for route, delay in delays.items()}
+            budget = str(int(seconds) * scale).zfill(len(seconds))
+            result = run(arguments, REQUEST_DELAYS=json.dumps(delayed), **{TIMEOUT: budget}, **settings)
             outcome = receipt(result, 1)
             assert outcome == dict(status='miss', reason='Release operation deadline exhausted'), outcome
-            assert requests.read_text().splitlines()[-1] == last_request
+            observed = requests.read_text().splitlines()
+            assert observed and observed[-1] == last_request, (observed, last_request)
             assert_cleanup()
 
         # The legacy snapshot transport pauses its budget, while this module

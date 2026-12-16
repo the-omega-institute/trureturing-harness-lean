@@ -44,8 +44,15 @@ mod controls {
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
+    const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
+    const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
+    const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
+    const PLANNER: &str = "trureturing-lake-build-plan";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
         "tools/lean-inspector-reg",
@@ -102,7 +109,12 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES.lines() {
+            for name in FILES
+                .lines()
+                .chain(FROZEN_INPUTS.lines())
+                .chain(ARCHIVE_INPUTS.lines())
+                .chain([CACHE_INPUTS, CACHE_NATIVE])
+            {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -110,6 +122,32 @@ mod controls {
                 } else {
                     fs::write(&path, name).unwrap();
                 }
+            }
+            for name in [
+                "tools/scripts/worktree/lean_generation_facets.py",
+                "tools/scripts/worktree/lean_artifact_inventory.py",
+            ] {
+                let relative = Path::new("workspace").join(name);
+                let path = package.join(&relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if let Some(measured) = &measured {
+                    fs::copy(measured.join(relative), path).unwrap();
+                } else {
+                    fs::write(path, format!("shared {name}")).unwrap();
+                }
+            }
+            if let Some(measured) = &measured {
+                fs::copy(measured.join(BUILD), package.join(BUILD)).unwrap();
+            } else {
+                fs::write(
+                    package.join(BUILD),
+                    r#"
+[[ "$1" == "--build" ]] || exit 84
+shift
+exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
+"#,
+                )
+                .unwrap();
             }
             let archive_binary = measured
                 .as_ref()
@@ -135,6 +173,8 @@ mod controls {
                 "mise",
                 "trureturing-reg-workspace",
                 DRIVER,
+                PLANNER,
+                "trureturing-frozen-refresh",
                 "make",
                 "trureturing-interface-inventory",
                 "trureturing-reg-manifest",
@@ -192,11 +232,17 @@ mod controls {
 
     fn mock_mise(args: &[String]) {
         let host = host();
-        let config = host.join("custom mise/config");
+        let tool = args.last().unwrap();
+        let config = match tool.as_str() {
+            "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
+            "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
+            _ => host.join("custom mise/config"),
+        };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
         env_assert("MISE_CEILING_PATHS", config.parent().unwrap());
-        let tool = args.last().unwrap();
         let (pin, executable) = match tool.as_str() {
+            "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
+            "http:trureturing-lake-build-plan" => ("mise.toml", Some(PLANNER)),
             "http:trureturing-reg-workspace" => {
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
             }
@@ -326,6 +372,110 @@ mod controls {
             }
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
+            "trureturing-frozen-refresh" => {
+                assert!(args.is_empty());
+                assert_eq!(env::current_dir().unwrap(), host());
+                env_assert("PATH", env::var_os("FAKE_BIN").unwrap());
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", "old");
+                env_assert("STRATALINT_NATIVE_DOTNET_CLI", "old");
+                assert!(host().join(PROBE).is_file());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                for input in FROZEN_INPUTS.lines() {
+                    assert_eq!(
+                        fs::read(host().join(input)).unwrap(),
+                        fs::read(package.join(input)).unwrap()
+                    );
+                }
+                for workspace in SPACES {
+                    assert!(host()
+                        .join(workspace)
+                        .join(".lake/package-overrides.json")
+                        .is_file());
+                }
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(17);
+            }
+            "python3" => {
+                let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
+                    panic!("cache preparation argv")
+                };
+                let expected = if options.is_empty() {
+                    "tools/lean-inspector/build_inputs.py"
+                } else {
+                    env_assert(
+                        "STRATALINT_LEAN_REGENERATION_DRIVER",
+                        PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(CACHE_NATIVE),
+                    );
+                    CACHE_INPUTS
+                };
+                assert_eq!(
+                    (no_bytecode.as_str(), script.as_str(), action.as_str()),
+                    ("-B", expected, "prepare-cache")
+                );
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    fs::read(host().join(script)).unwrap(),
+                    fs::read(PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(script))
+                        .unwrap()
+                );
+                let expected_dll = if options.is_empty() {
+                    env_assert("FULL_BUILD", "0");
+                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
+                        .join("managed/StrataLint.Lean.dll")
+                } else {
+                    assert_eq!(options, ["--regenerate"]);
+                    env_assert("FULL_BUILD", "1");
+                    PathBuf::from("invalid-override")
+                };
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected_dll);
+                env_assert("STRATALINT_LEAN_BUILD_WORK_FILE", "selected work.json");
+                env_assert("GITHUB_RUN_ATTEMPT", "3");
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(41);
+            }
+            PLANNER => {
+                assert_eq!(env::current_dir().unwrap(), host());
+                let [root, separator, targets @ ..] = args.as_slice() else {
+                    panic!("planner argv")
+                };
+                assert_eq!(Path::new(root), host());
+                assert_eq!(separator, "--");
+                if targets.is_empty() {
+                    env_assert("FULL_BUILD", "1");
+                } else {
+                    assert_eq!(targets, ["Reg.Example", "argument with space"]);
+                    env_assert("FULL_BUILD", "0");
+                }
+                let expected = env::var_os("EXPECTED_DLL").unwrap_or_else(|| {
+                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
+                        .join("managed/StrataLint.Lean.dll")
+                        .into()
+                });
+                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
+                let writer = File::options()
+                    .append(true)
+                    .open(host().join(CACHE).join("install.lock"))
+                    .unwrap();
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                process::exit(73);
+            }
             DRIVER => mock_driver(&args),
             "make" => {
                 let reader = File::options()
@@ -492,6 +642,397 @@ with tarfile.open(first) as archive:
         Fixture::assert_run(f.invoke(), 0, "");
     }
 
+    fn frozen_entry() {
+        let f = Fixture::new();
+        let profile = f.host.join("Meta/frozen-refresh");
+        let call = || f.runtime().arg("frozen-refresh").output().unwrap();
+        Fixture::assert_run(f.runtime().arg("other").output().unwrap(), 2, "--host-root");
+        Fixture::assert_run(
+            f.runtime()
+                .args(["frozen-refresh", "extra"])
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
+        Fixture::assert_run(call(), 1, "mise.toml");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "frozen pin").unwrap();
+        Fixture::assert_run(f.invoke(), 0, "");
+        assert!(FROZEN_INPUTS
+            .lines()
+            .all(|input| !f.host.join(input).exists()));
+
+        let project = "tools/StrataLint.Engine/StrataLint.Engine.csproj";
+        let project_path = f.host.join(project);
+        fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+        fs::write(&project_path, "unrelated project edit").unwrap();
+        Fixture::assert_run(call(), 1, "runtime file collision");
+        assert_eq!(fs::read(&project_path).unwrap(), b"unrelated project edit");
+        assert!(!f
+            .host
+            .join("tools/StrataLint.Engine/packages.lock.json")
+            .exists());
+
+        fs::copy(f.package.join(project), &project_path).unwrap();
+        let inode = fs::metadata(&project_path).unwrap().ino();
+        for _ in 0..2 {
+            Fixture::assert_run(call(), 17, "");
+            assert_eq!(fs::metadata(&project_path).unwrap().ino(), inode);
+        }
+        Fixture::assert_run(f.invoke(), 0, "");
+        let path = f.host.join(PROBE);
+        fs::write(&path, "edited launcher").unwrap();
+        Fixture::assert_run(call(), 1, "runtime file collision");
+        assert_eq!(fs::read(path).unwrap(), b"edited launcher");
+    }
+
+    fn cache_ensure_entries() {
+        let f = Fixture::new();
+        for entry in ["ensure-cache", "fetch-mathlib"] {
+            Fixture::assert_run(
+                f.runtime().args([entry, "extra"]).output().unwrap(),
+                2,
+                "--host-root",
+            );
+        }
+        let ensure = "tools/scripts/worktree/lean-cache-ensure.sh";
+        let path = env::join_paths(
+            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "0")
+                    .output()
+                    .unwrap(),
+                2,
+                "requires explicit FULL_BUILD=1",
+            );
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "1")
+                    .env("LEAN_CACHE_RESTORE_DEPENDENCIES", "bad")
+                    .output()
+                    .unwrap(),
+                2,
+                "must be 0 or 1",
+            );
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("ensure-cache")
+                    .env("PATH", &path)
+                    .env("FULL_BUILD", "1")
+                    .output()
+                    .unwrap(),
+                2,
+                "must be an existing absolute path",
+            );
+        }
+        for (entry, file, shell) in [
+            (
+                "ensure-cache",
+                ensure,
+                "[[ $# == 0 && -f tools/scripts/maintenance_log.py && -f tools/scripts/worktree/lean-cache-publish.sh && -f tools/scripts/worktree/lean_module_cache.py ]] || exit 25\n[[ $TRURETURING_CACHE_RUNTIME_HOST == \"$FAKE_HOST\" && $TRURETURING_CACHE_RUNTIME_PACKAGE == \"$FAKE_PACKAGE\" && $TRURETURING_CACHE_RUNTIME_FILES == \"$(<\"$FAKE_PACKAGE/runtime-files.txt\")\"$'\\n' ]] || exit 27",
+            ),
+            (
+                "fetch-mathlib",
+                PROBE,
+                "[[ $# == 4 && $1 == lake && $2 == exe && $3 == cache && $4 == get ]] || exit 26",
+            ),
+        ] {
+            let target = f.package.join(file);
+            fs::write(&target,format!("set -eu\n{shell}\n[[ $PWD == \"$FAKE_HOST\" && $STRATALINT_LEAN_PRODUCER_DLL == \"$FAKE_PACKAGE/managed/StrataLint.Lean.dll\" ]] || exit 24\nexit 71\n")).unwrap();
+            let installed = f.host.join(file);
+            if installed.exists() {
+                fs::remove_file(installed).unwrap();
+            }
+            Fixture::assert_run(
+                f.runtime()
+                    .arg(entry)
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .output()
+                    .unwrap(),
+                71,
+                "",
+            );
+        }
+    }
+
+    fn cache_root_entries() {
+        let f = Fixture::new();
+        for roots in [
+            vec![],
+            vec![""],
+            vec!["--help"],
+            vec!["--repo=foo/bar"],
+            vec!["Mathlib.*"],
+            vec!["Mathlib/Init.lean"],
+            vec!["Mathlib."],
+            vec!["Mathlib.Init", "Mathlib. Data"],
+            vec!["Mathlib.Init", "--unsafe"],
+            vec!["extra"],
+        ] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("fetch-mathlib-roots")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .args(roots)
+                    .output()
+                    .unwrap(),
+                2,
+                "",
+            );
+        }
+        assert!(!f.host.join("tools").exists());
+        fs::write(f.package.join(PROBE), r#"set -eu
+[[ $PWD == "$FAKE_HOST" && $STRATALINT_LEAN_PRODUCER_DLL == "$FAKE_PACKAGE/managed/StrataLint.Lean.dll" ]] || exit 24
+[[ $1 == lake && $2 == exe && $3 == cache && $4 == get ]] || exit 25
+shift 4
+if [[ $# == 1 && $1 == Mathlib ]]; then exit 71; fi
+if [[ $# == 2 && $1 == Mathlib.Tactic && $2 == Mathlib.Analysis.Fourier.Inversion ]]; then exit 72; fi
+if [[ $# == 1 && $1 == Mathlib.NoSuchModule ]]; then exit 1; fi
+exit 26
+"#).unwrap();
+        for (roots, code) in [
+            (vec!["Mathlib"], 71),
+            (
+                vec!["Mathlib.Tactic", "Mathlib.Analysis.Fourier.Inversion"],
+                72,
+            ),
+            (vec!["Mathlib.NoSuchModule"], 1),
+        ] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("fetch-mathlib-roots")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .args(roots)
+                    .output()
+                    .unwrap(),
+                code,
+                "",
+            );
+        }
+    }
+
+    fn cache_roots_with_issuer() {
+        let f = Fixture::new();
+        let pin = f.host.join("Meta/tools-release.json");
+        let digest = "a".repeat(64);
+        fs::write(&pin, format!(r#"{{"sha256":"{digest}"}}"#)).unwrap();
+        let fetch = || {
+            f.runtime()
+                .env("FULL_BUILD", "1")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .args(["fetch-mathlib-roots", "Mathlib.Init"])
+                .output()
+                .unwrap()
+        };
+        for other in [
+            vec![],
+            vec!["fetch-mathlib"],
+            vec!["ensure-cache"],
+            vec!["build", "Reg"],
+            vec!["prepare-cache"],
+            vec!["frozen-refresh"],
+        ] {
+            Fixture::assert_run(
+                f.runtime().args(other).output().unwrap(),
+                1,
+                "Meta/tools-release.json is present",
+            );
+        }
+
+        let tools = f.host.join("tools");
+        fs::create_dir(&tools).unwrap();
+        let extra = tools.join("unrelated");
+        fs::write(&extra, "keep").unwrap();
+        let lock_path = f.host.join(CACHE).join("install.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock = File::options()
+            .create_new(true)
+            .append(true)
+            .open(lock_path)
+            .unwrap();
+        let installed = f.host.join(PROBE);
+        let shipped = f.package.join(PROBE);
+        fs::remove_file(&shipped).unwrap();
+        Fixture::assert_run(fetch(), 1, PROBE);
+        let launcher = r#"set -eu
+[[ $PWD == "$FAKE_HOST" && $FULL_BUILD == 0 ]] || exit 24
+[[ $# == 5 && $1 == lake && $2 == exe && $3 == cache && $4 == get && $5 == Mathlib.Init ]] || exit 25
+exit 71
+"#;
+        fs::write(&shipped, launcher).unwrap();
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(
+            fetch(),
+            1,
+            "tools installation guard is busy or unavailable",
+        );
+        assert!(!installed.exists());
+        lock.unlock().unwrap();
+        Fixture::assert_run(fetch(), 71, "");
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(fetch(), 71, "");
+        lock.unlock().unwrap();
+
+        let stamp = tools.join(".release-sha256");
+        fs::write(&stamp, "wrong").unwrap();
+        Fixture::assert_run(fetch(), 1, "does not match Meta/tools-release.json");
+        fs::write(&stamp, format!("{digest}\n")).unwrap();
+        fs::write(&installed, "exit 99\n").unwrap();
+        let adapter = f.package.join(GIT_ADAPTER);
+        fs::remove_file(&adapter).unwrap();
+        Fixture::assert_run(fetch(), 1, GIT_ADAPTER);
+        fs::write(&adapter, "pinned adapter").unwrap();
+        Fixture::assert_run(fetch(), 1, "reader Git adapter is not executable");
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
+        let dll = f.package.join("managed/StrataLint.Lean.dll");
+        let saved = fs::read(&dll).unwrap();
+        fs::remove_file(&dll).unwrap();
+        Fixture::assert_run(fetch(), 1, "StrataLint.Lean.dll");
+        fs::write(&dll, saved).unwrap();
+        let dotnet = f.bin.join("dotnet");
+        fs::write(&dotnet, r#"#!/bin/bash
+set -eu
+[[ $PWD == "$FAKE_HOST" && $FULL_BUILD == 0 ]] || exit 24
+[[ $1 == "$STRATALINT_LEAN_PRODUCER_DLL" && $1 == "$FAKE_PACKAGE/managed/StrataLint.Lean.dll" ]] || exit 25
+[[ $2 == with-cache-reader && $3 == -- && $4 == lake && $5 == exe && $6 == cache && $7 == get && $8 == Mathlib.Init && $# == 8 ]] || exit 26
+[[ $STRATALINT_LEAN_READER_GIT == "$FAKE_BIN/git" && $PATH == "$FAKE_PACKAGE/tools/scripts/worktree/lean-git:$FAKE_BIN" ]] || exit 27
+[[ $GIT_CONFIG_COUNT == 1 && $GIT_CONFIG_KEY_0 == diff.autoRefreshIndex && $GIT_CONFIG_VALUE_0 == false ]] || exit 28
+exit 72
+"#).unwrap();
+        fs::set_permissions(dotnet, fs::Permissions::from_mode(0o755)).unwrap();
+        lock.lock().unwrap();
+        Fixture::assert_run(
+            fetch(),
+            1,
+            "tools installation guard is busy or unavailable",
+        );
+        lock.unlock().unwrap();
+        lock.lock_shared().unwrap();
+        Fixture::assert_run(fetch(), 72, "");
+        lock.unlock().unwrap();
+        assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
+    }
+
+    fn cache_preparation_entry() {
+        let f = Fixture::new();
+        symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+        for args in [vec!["--wrong"], vec!["--regenerate", "extra"]] {
+            Fixture::assert_run(
+                f.runtime()
+                    .arg("prepare-cache")
+                    .args(args)
+                    .output()
+                    .unwrap(),
+                2,
+                "--host-root",
+            );
+        }
+        assert!(!f.host.join("tools").exists());
+        for regenerate in [false, true] {
+            let mut cmd = f.runtime();
+            cmd.arg("prepare-cache")
+                .env("GITHUB_RUN_ATTEMPT", "3")
+                .env("STRATALINT_LEAN_BUILD_WORK_FILE", "selected work.json");
+            if regenerate {
+                cmd.arg("--regenerate")
+                    .env("FULL_BUILD", "1")
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", "invalid-override");
+            } else {
+                cmd.env("FULL_BUILD", "0")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            }
+            Fixture::assert_run(cmd.output().unwrap(), 41, "");
+            assert!(!f.host.join(BUILD).exists());
+            for input in FROZEN_INPUTS.lines() {
+                assert_eq!(
+                    fs::read(f.host.join(input)).unwrap(),
+                    fs::read(f.package.join(input)).unwrap()
+                );
+            }
+        }
+        let material = f.host.join(FROZEN_INPUTS.lines().next().unwrap());
+        fs::write(&material, "edited input").unwrap();
+        Fixture::assert_run(
+            f.runtime().arg("prepare-cache").output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        assert_eq!(fs::read(&material).unwrap(), b"edited input");
+    }
+
+    fn public_build_entry() {
+        let f = Fixture::new();
+        let profile = f.host.join("Meta/lake-build-plan");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "planner pin").unwrap();
+        let path = env::join_paths(
+            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let build = || {
+            let mut cmd = f.runtime();
+            cmd.arg("build")
+                .env("PATH", &path)
+                .env("LEAN_SKIP_LOCK", "1")
+                .env("FULL_BUILD", "0")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            cmd
+        };
+        let args = ["Reg.Example", "argument with space"];
+        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
+        let launcher = f.host.join(BUILD);
+        let original = fs::metadata(&launcher).unwrap().ino();
+        let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();
+        Fixture::assert_run(f.invoke(), 0, "");
+        let dll = f.host.join("override.dll");
+        fs::write(&dll, "custom").unwrap();
+        Fixture::assert_run(
+            build()
+                .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+                .env("EXPECTED_DLL", &dll)
+                .env("FULL_BUILD", "1")
+                .output()
+                .unwrap(),
+            73,
+            "",
+        );
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            Fixture::assert_run(
+                build().output().unwrap(),
+                2,
+                "full build requires explicit FULL_BUILD=1",
+            );
+            Fixture::assert_run(
+                build()
+                    .args(args)
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", f.host.join("absent.dll"))
+                    .output()
+                    .unwrap(),
+                2,
+                "candidate producer DLL is absent",
+            );
+        }
+        assert_eq!(fs::metadata(&launcher).unwrap().ino(), original);
+        assert_eq!(fs::metadata(f.host.join(PROBE)).unwrap().ino(), probe);
+        fs::write(&launcher, "different contents").unwrap();
+        Fixture::assert_run(
+            build().args(args).output().unwrap(),
+            1,
+            "runtime file collision",
+        );
+        assert_eq!(fs::read(&launcher).unwrap(), b"different contents");
+    }
+
     fn exits_and_shared_snapshot() {
         let f = Fixture::new();
         Fixture::assert_run(
@@ -554,6 +1095,12 @@ with tarfile.open(first) as archive:
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,
+            frozen_entry,
+            public_build_entry,
+            cache_preparation_entry,
+            cache_ensure_entries,
+            cache_root_entries,
+            cache_roots_with_issuer,
         ] {
             test();
         }

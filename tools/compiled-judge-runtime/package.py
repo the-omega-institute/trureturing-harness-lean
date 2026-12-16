@@ -15,7 +15,18 @@ import tempfile
 
 SOURCE = "https://github.com/the-omega-institute/trureturing-tools.git"
 REVISION = "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
+BUILD_REVISION = "beac0d256a8e748a1ec0ea8e37c4840190463162"
+PREPARE_REVISION = "50ebb299a24d9f9b46ba2c280def6783ae619cb4"
+PREPARE_ROOT = Path("tools/lean-inspector")
+PREPARE_DRIVERS = {"build_inputs.py": "cache_prepare_inputs.py", "native.py": "cache_prepare_native.py"}
+LAUNCHER = Path("tools/scripts/worktree/lean-cache-run.sh")
+BUILD_LAUNCHER = LAUNCHER.with_name("lean-cache-public-build.sh")
+REPORT_REVISION = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d"
+REPORT_SOURCES = ["tools/scripts/worktree/lean_artifact_inventory.py", "tools/scripts/worktree/lean_generation_facets.py"]
+MANAGED_FETCH = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs"
 RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
+FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
+ARCHIVE_INPUTS = Path(__file__).with_name("archive-inputs.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 39
 SOURCE_COUNT = 181
@@ -36,13 +47,13 @@ MANAGED_INPUTS = (
 )
 
 
-def extract(source, destination, paths):
+def extract(source, destination, paths, revision=REVISION):
     git = ["git", "-C", source]
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
     for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         env.pop(variable, None)
     tree = subprocess.check_output(
-        [*git, "--literal-pathspecs", "ls-tree", "-rz", "--full-tree", REVISION, "--", *paths],
+        [*git, "--literal-pathspecs", "ls-tree", "-rz", "--full-tree", revision, "--", *paths],
         env=env,
     )
     entries = []
@@ -53,10 +64,10 @@ def extract(source, destination, paths):
         if (kind != b"blob" or mode not in {b"100644", b"100755"} or path.is_absolute()
                 or ".." in path.parts or ".git" in path.parts
                 or not any(path == Path(selected) or Path(selected) in path.parents for selected in paths)):
-            raise ValueError(f"invalid source entry at {REVISION}: {path}")
+            raise ValueError(f"invalid source entry at {revision}: {path}")
         entries.append((path, mode, oid))
     if len({path for path, _, _ in entries}) != len(entries):
-        raise ValueError(f"duplicate source entry at {REVISION}")
+        raise ValueError(f"duplicate source entry at {revision}")
     blobs = subprocess.check_output(
         [*git, "cat-file", "--batch"], env=env,
         input=b"".join(oid + b"\n" for _, _, oid in entries),
@@ -66,11 +77,11 @@ def extract(source, destination, paths):
         end = blobs.index(b"\n", offset)
         header = blobs[offset:end].split()
         if len(header) != 3 or header[:2] != [oid, b"blob"]:
-            raise ValueError(f"missing Git blob for {path} at {REVISION}")
+            raise ValueError(f"missing Git blob for {path} at {revision}")
         offset = end + 1
         end = offset + int(header[2])
         if blobs[end:end + 1] != b"\n":
-            raise ValueError(f"truncated Git blob for {path} at {REVISION}")
+            raise ValueError(f"truncated Git blob for {path} at {revision}")
         target = destination / path
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:
@@ -81,7 +92,7 @@ def extract(source, destination, paths):
         raise ValueError("unexpected data after the last Git blob")
     for path in paths:
         if not (destination / path).exists():
-            raise ValueError(f"missing source input at {REVISION}: {path}")
+            raise ValueError(f"missing source input at {revision}: {path}")
 
 
 def publish(root, payload):
@@ -144,6 +155,16 @@ def main():
                 or not all(name == "LICENSE" or name.startswith("tools/") for name in runtime_files)
                 or "LICENSE" not in runtime_files):
             raise ValueError("invalid runtime source manifest")
+        frozen_files = FROZEN_INPUTS.read_text().splitlines()
+        if (not frozen_files or frozen_files != sorted(set(frozen_files))
+                or set(frozen_files).intersection(runtime_files)
+                or not all(name.startswith("tools/") for name in frozen_files)):
+            raise ValueError("invalid frozen report source manifest")
+        archive_files = ARCHIVE_INPUTS.read_text().splitlines()
+        if (not archive_files or archive_files != sorted(set(archive_files))
+                or set(archive_files).intersection(runtime_files + frozen_files)
+                or not all(name.startswith("tools/scripts/") for name in archive_files)):
+            raise ValueError("invalid archive reader source manifest")
         executable = args.runtime_binary.resolve(strict=True)
         if not executable.is_file() or not executable.stat().st_mode & 0o111:
             raise ValueError(f"expected a native executable at {executable}")
@@ -153,10 +174,33 @@ def main():
             stage = Path(temporary).resolve()
             payload = stage / "payload"
             managed_source = stage / "source"
-            extract(args.tools_git.resolve(), payload, runtime_files)
+            extract(args.tools_git.resolve(), payload, runtime_files + frozen_files + archive_files)
             extract(args.tools_git.resolve(), managed_source, MANAGED_INPUTS)
+            # Keep earlier runtimes' exact inputs at the shared host paths.
+            # The selected archive reader imports its own private package files.
+            for path in REPORT_SOURCES:
+                shared = payload / "workspace" / path
+                shared.parent.mkdir(parents=True, exist_ok=True)
+                (payload / path).rename(shared)
+            extract(args.tools_git.resolve(), payload, REPORT_SOURCES, revision=REPORT_REVISION)
+            (managed_source / MANAGED_FETCH).unlink()
+            extract(args.tools_git.resolve(), managed_source, [MANAGED_FETCH], revision=REPORT_REVISION)
+            launcher_source = stage / "launcher"
+            extract(args.tools_git.resolve(), launcher_source, [LAUNCHER], revision=BUILD_REVISION)
+            (launcher_source / LAUNCHER).rename(payload / BUILD_LAUNCHER)
+            prepare_source = stage / "prepare"
+            extract(args.tools_git.resolve(), prepare_source, [PREPARE_ROOT / name for name in PREPARE_DRIVERS],
+                    revision=PREPARE_REVISION)
+            for source, name in PREPARE_DRIVERS.items():
+                (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
+            provenance["archive_report_reader"] = {"revision": REPORT_REVISION, "sources": [MANAGED_FETCH, *REPORT_SOURCES],
+                                                    "shared_workspace_revision": REVISION}
+            provenance["build_launcher"] = {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
+                                            "installed_path": str(BUILD_LAUNCHER)}
+            provenance["cache_regeneration"] = {"revision": PREPARE_REVISION, "directory": str(PREPARE_ROOT),
+                                                "drivers": PREPARE_DRIVERS}
             shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")

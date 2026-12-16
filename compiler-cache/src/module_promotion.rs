@@ -355,6 +355,20 @@ fn inventory_entry(regular: bool, listed_once: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (regular && expected == written)
+))]
+fn staged_output(regular: bool, expected: u64, written: u64) -> bool {
+    regular && expected == written
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (verified && pending == 0)
+))]
+fn stage_complete(verified: bool, pending: usize) -> bool {
+    verified && pending == 0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (!facts && (!report || combined))
 ))]
 fn archive_flags(combined: bool, report: bool, facts: bool) -> bool {
@@ -750,8 +764,9 @@ pub mod runtime {
             Self::in_directory(&env::temp_dir())
         }
         fn in_directory(parent: &std::path::Path) -> Result<Self> {
+            use std::os::unix::fs::DirBuilderExt;
             let path = parent.join(format!("lean-module-promotion-{}", std::process::id()));
-            fs::create_dir(&path)?;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
             Ok(Self(path))
         }
         fn git(&self, args: &[&str]) -> Result<String> {
@@ -2515,7 +2530,55 @@ pub mod runtime {
         Ok(json!({"sha256":digest,"selected":selected,"skipped":skipped}))
     }
 
-    fn inventory_archive(args: &[OsString], request: Option<&OsString>) -> Result<Value> {
+    fn stage_selected(
+        copy: &std::path::Path,
+        root: &std::path::Path,
+        result: &Value,
+        verified: bool,
+    ) -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut pending = BTreeSet::new();
+        for files in result["selected"]
+            .as_object()
+            .ok_or("missing compiler selection")?
+            .values()
+        {
+            for file in files.as_array().ok_or("invalid selected files")? {
+                pending.insert(file.as_str().ok_or("invalid selected file")?);
+            }
+        }
+        // Reopen the private copy only after all traces and the inventory have passed.
+        fs::DirBuilder::new().mode(0o700).create(root)?;
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(copy)?));
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let name = entry.path_bytes();
+            let Some(path) = pending.take(std::str::from_utf8(&name)?) else {
+                continue;
+            };
+            let target = root.join(path);
+            fs::create_dir_all(target.parent().ok_or("missing output parent")?)?;
+            let mut output = fs::File::create_new(&target)?;
+            let count = std::io::copy(&mut entry, &mut output)?;
+            if !staged_output(entry.header().entry_type().is_file(), entry.size(), count) {
+                return Err("invalid staged compiler output".into());
+            }
+            output.set_permissions(fs::Permissions::from_mode(entry.header().mode()? & 0o777))?;
+            if pending.is_empty() {
+                break;
+            }
+        }
+        if !stage_complete(verified, pending.len()) {
+            return Err("missing or unchecked staged compiler output".into());
+        }
+        Ok(())
+    }
+
+    fn inventory_archive(
+        args: &[OsString],
+        request: Option<&OsString>,
+        destination: Option<&OsString>,
+    ) -> Result<Value> {
         use std::io::Read;
         let [path, receipts, key, archive] = args else {
             return Err("usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE".into());
@@ -2538,7 +2601,16 @@ pub mod runtime {
             return Err("invalid compiler archive metadata".into());
         }
         // Only parse the private copy whose complete compressed digest was checked.
-        let stage = Scratch::new()?;
+        let destination = destination.map(std::path::absolute).transpose()?;
+        let stage = match destination.as_deref() {
+            Some(dest) => {
+                if dest.try_exists()? {
+                    return Err("compiler staging destination exists".into());
+                }
+                Scratch::in_directory(dest.parent().ok_or("missing compiler staging parent")?)?
+            }
+            None => Scratch::new()?,
+        };
         let copy = stage.0.join("archive");
         let mut output = fs::File::create_new(&copy)?;
         std::io::copy(
@@ -2552,7 +2624,7 @@ pub mod runtime {
         if let Some(fp) = archive_unit(row)? {
             check_unit_header(&copy, fp)?;
         }
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(copy)?));
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&copy)?));
         let mut entries = tar.entries()?;
         let mut first = entries.next().ok_or("missing shard manifest")??;
         if !crate::compiler_receipts::manifest_allowed(
@@ -2609,9 +2681,15 @@ pub mod runtime {
                 }
             }
         }
-        let request = request
+        let mut request = request
             .map(|file| -> Result<RestoreRequest> { Ok(serde_json::from_slice(&fs::read(file)?)?) })
             .transpose()?;
+        if destination.is_some() {
+            request
+                .as_mut()
+                .ok_or("missing stage request")?
+                .verify_outputs = true;
+        }
         let verify = request.as_ref().is_some_and(|r| r.verify_outputs);
         let mut traces = BTreeMap::new();
         for entry in entries {
@@ -2650,12 +2728,24 @@ pub mod runtime {
             )?,
             None => json!({"sha256":digest,"members":manifest}),
         };
+        if let Some(dest) = destination {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            let root = stage.0.join("selected");
+            stage_selected(&copy, &root, &result, verify)?;
+            verify_checkout(&resolved.source)?;
+            renameat_with(CWD, &root, CWD, dest, RenameFlags::NOREPLACE)?;
+            return Ok(result);
+        }
         verify_checkout(&resolved.source)?;
         Ok(result)
     }
 
-    pub fn inventory_command(args: &[OsString], request: Option<&OsString>) -> ExitCode {
-        match inventory_archive(args, request) {
+    pub fn inventory_command(
+        args: &[OsString],
+        request: Option<&OsString>,
+        destination: Option<&OsString>,
+    ) -> ExitCode {
+        match inventory_archive(args, request, destination) {
             Ok(v) => {
                 println!("{v}");
                 ExitCode::SUCCESS

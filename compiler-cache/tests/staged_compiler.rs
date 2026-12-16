@@ -1272,6 +1272,7 @@ esac
 fn restore_published_compiler() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     for case in [
+        "paired",
         "exact",
         "seed",
         "bitcode",
@@ -1282,12 +1283,16 @@ fn restore_published_compiler() {
         "miss",
         "report",
         "bad-registration",
+        "projection",
+        "bad-source",
+        "bad-report",
     ] {
         let d = Fixture::new("restore-published");
         source_key_fixture(&d);
         fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
         fs::rename(d.0.join("D5/Other.lean"), d.0.join("D5/S0/Foo/Other.lean")).unwrap();
-        if matches!(case, "report" | "bad-registration") {
+        let paired = matches!(case, "paired" | "projection" | "bad-source" | "bad-report");
+        if matches!(case, "report" | "bad-registration") || paired {
             let empty = json!({"include":[],"exclude":[]});
             let manifest = "lean-report-inputs.json";
             d.file(manifest,json!({
@@ -1312,6 +1317,10 @@ case "$3" in
   */releases/assets/14)
     if [ "$CASE" = changed ]; then echo changed >> src/Leaf.lean; fi
     cat archive ;;
+  */git/ref/tags/"$TAG"-report) cat report-ref ;;
+  */releases/tags/"$TAG"-report) cat report-catalog ;;
+  */releases/assets/15) cat report-index ;;
+  */releases/assets/16) cat report-data ;;
   *) exit 66 ;;
 esac
 "#,
@@ -1371,6 +1380,72 @@ esac
             "source":source,"mathlib":"a".repeat(40),"targets":targets,"shards":{"one":{
             "version":version,"key":"one","asset":"one.tar.gz","sha256":sha,"bytes":bytes.len(),
             "artifact_kind":"compiler","members":["D5.S0.Foo.Other","D5.Root","Leaf"]}}});
+        if paired {
+            let other = "D5.S0.Foo.Other";
+            d.file("scope",json!({"targets":current["targets"],"requested":["D5.Root"],"scope_roots":["D5.Root"],"restore_only":true}).to_string());
+            let observed = run(&["checkout-report-targets", "scope"]);
+            assert!(observed.status.success(), "{observed:?}");
+            let projected: Value = serde_json::from_slice(&observed.stdout).unwrap();
+            let mut target = projected["targets"][other].clone();
+            target["shard"] = json!("one");
+            if case == "projection" {
+                target["key"] = json!("f".repeat(64));
+            }
+            let fingerprint = format!(
+                "{:x}",
+                Sha256::digest(
+                    json!([
+                        ["lean-module-shards-v1", "report"],
+                        index["mathlib"],
+                        [[other, target["key"]]]
+                    ])
+                    .to_string()
+                    .as_bytes()
+                )
+            );
+            let tag = format!("{version}-report");
+            let digest = format!("{:x}", Sha256::digest(b"report"));
+            let report=json!({"schema":index["schema"],"source":source,"mathlib":index["mathlib"],"version":tag,"kind":"report",
+                "compiler_version":version,"targets":{(other):target},"shards":{"one":{
+                    "key":"one-report","asset":"one-report","version":tag,"members":[other],"fingerprint":fingerprint,
+                    "artifact_kind":"report","bytes":6,"sha256":digest}}}).to_string();
+            d.file("report-index", &report);
+            d.file(
+                "report-ref",
+                json!({"ref":format!("refs/tags/{tag}"),"object":{"type":"commit","sha":source}})
+                    .to_string(),
+            );
+            d.file(
+                "report-data",
+                if case == "bad-report" {
+                    "damage"
+                } else {
+                    "report"
+                },
+            );
+            d.file("report-catalog",json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[
+                {"id":15,"name":"index.json","label":"verified-report-index","state":"uploaded","size":report.len(),"digest":format!("sha256:{:x}",Sha256::digest(report.as_bytes()))},
+                {"id":16,"name":"one-report","state":"uploaded","size":6,"digest":format!("sha256:{digest}")}
+            ]}).to_string());
+            let runtime=d.file("judge",r#"#!/bin/sh
+set -eu
+test "$1" = report-archive-checks
+while IFS= read -r line; do
+  echo "$line" >> .lake/calls
+  case "$line" in
+    *'"report-shard"'*) echo '{"members":{"D5.S0.Foo.Other":["lean-inspector/modules/D5.S0.Foo.Other.zip"]},"proofs":{}}' ;;
+    *'"report-projection-shard"'*) echo '{"members":{},"proofs":{}}' ;;
+    *'"report-traces"'*) echo '[{"D5.S0.Foo.Other":"hash"},{},[]]' ;;
+    *'"report-source"'*'/lean-inspector/modules/D5.S0.Foo.Other.zip"'*) if [ "$CASE" = bad-source ]; then echo false; else echo true; fi ;;
+    *'"report-hash-stream"'*) echo '[]' ;;
+    *'"report-install"'*) echo '["D5.S0.Foo.Other"]' ;;
+    *'"report-projections"'*) echo true ;;
+    *) exit 68 ;;
+  esac
+done
+"#);
+            fs::set_permissions(runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let plan = json!({"schema":index["schema"],"kind":"compiler","version":version,"source":source,
             "mathlib":index["mathlib"],"compiler_dag":{"environment":current["environment"]}});
         let mut assets = vec![];
@@ -1437,6 +1512,9 @@ esac
             fs::write(lib.join("Leaf.olean"), "keep").unwrap();
         }
         let mut args = vec!["restore-published-compiler", &version, "roots"];
+        if paired {
+            args.extend(["--reports", "./judge"]);
+        }
         if matches!(case, "seed" | "bitcode") {
             args.push("--lake-seed");
         }
@@ -1450,7 +1528,7 @@ esac
         );
         assert_eq!(
             lib.join("D5/S0/Foo/Other.olean").exists(),
-            case == "report",
+            case == "report" || paired,
             "{case} {}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -1461,9 +1539,33 @@ esac
         }
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
         let hit = !matches!(case, "conflict" | "miss");
+        if paired {
+            let calls = fs::read_to_string(lake.join("calls")).unwrap_or_default();
+            assert_eq!(
+                calls.contains("report-install"),
+                case == "paired",
+                "{case} {result} {calls}"
+            );
+            assert_eq!(
+                calls.contains("report-projections"),
+                case == "projection",
+                "{case} {result} {calls}"
+            );
+            assert_eq!(
+                result["report_error"].is_string(),
+                case.starts_with("bad-"),
+                "{case} {result}"
+            );
+            if case == "paired" {
+                assert_eq!(result["reports"], json!(["D5.S0.Foo.Other"]));
+            }
+            if case == "bad-report" {
+                assert!(calls.is_empty());
+            }
+        }
         assert_eq!(
             result["restored"],
-            if case == "report" {
+            if case == "report" || paired {
                 json!(["D5.S0.Foo.Other", "Leaf"])
             } else if hit {
                 json!(["Leaf"])

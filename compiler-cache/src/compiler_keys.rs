@@ -604,6 +604,14 @@ pub mod runtime {
             let wanted: BTreeSet<String> = serde_json::from_value(projection["wanted"].clone())?;
             let supporting: BTreeSet<String> =
                 serde_json::from_value(projection["supporting"].clone())?;
+            for (name, path) in projection["selected"]
+                .as_object()
+                .ok_or("invalid report scope")?
+            {
+                data["reports"][name] = projection["targets"][name].clone();
+                data["modules"][name]["report_utility"] =
+                    projection["utilities"][path.as_str().ok_or("invalid report path")?].clone();
+            }
             // Keep the original compiler keys. Projected keys also bind the report inputs.
             data["targets"]
                 .as_object_mut()

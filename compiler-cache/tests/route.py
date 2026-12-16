@@ -1,14 +1,10 @@
 """Compare route outcomes through the installed fetch executable."""
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
-import subprocess
 import sys
-import tempfile
 import time
 
 COMPATIBILITY_SOURCES = ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "0000000000000000000000000000000000000000"]
@@ -71,6 +67,12 @@ def mock_command():
 
 
 def exercise_route(fetch):
+    # This file doubles as the mock executables inside the measured fetch budget.
+    import fcntl
+    import shutil
+    import subprocess
+    import tempfile
+
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
         component = root / 'bin'

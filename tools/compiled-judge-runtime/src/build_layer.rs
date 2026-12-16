@@ -25,6 +25,13 @@ fn split_batch(nonempty: bool, count: usize, bytes: usize, next: usize) -> bool 
     nonempty && (count >= 512 || bytes > 48 * 1024 || next > (48 * 1024usize).saturating_sub(bytes))
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (selected == None::<usize> || selected == Some(index))
+))]
+fn verify_stage(selected: Option<usize>, index: usize) -> bool {
+    selected.is_none() || selected == Some(index)
+}
+
 // The worker loop visits workers in index order, so exact ties retain the first.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (union < best_union || (union == best_union && added < best_added))
@@ -34,11 +41,11 @@ fn prefer_worker(union: u32, added: u32, best_union: u32, best_added: u32) -> bo
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::{parse, worker};
+pub use native::{parse, verify, worker};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{admit_frame, prefer_worker, publish_layer, split_batch, STAGES};
+    use super::{admit_frame, prefer_worker, publish_layer, split_batch, verify_stage, STAGES};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -46,7 +53,7 @@ mod native {
     use std::fs::{self, File};
     use std::io::{self, Write};
     use std::path::{Component, Path};
-    use std::process::{Command, Stdio};
+    use std::process::{Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -198,31 +205,36 @@ mod native {
             .collect()
     }
 
-    fn compile(rows: &[(&String, &Value)], layer: &Layer) -> Result<()> {
+    fn lake_command(no_build: bool) -> Command {
+        let mut command = Command::new("lake");
+        command.args(["--log-level=error", "-d", "tools/lean-inspector-reg"]);
+        if no_build {
+            command.arg("--no-build");
+        }
+        command.arg("build");
+        command
+    }
+
+    fn compile(
+        rows: &[(&String, &Value)],
+        roots: &[usize],
+        no_build: bool,
+    ) -> Result<Option<ExitStatus>> {
         let mut batch = Vec::new();
         let mut bytes = 0;
-        let build = |batch: &[String]| -> Result<()> {
-            let status = Command::new("lake")
-                .args([
-                    "--log-level=error",
-                    "-d",
-                    "tools/lean-inspector-reg",
-                    "build",
-                ])
-                .args(batch)
-                .status()?;
-            if !status.success() {
-                return Err(format!("Lake stage build exited {status}").into());
-            }
-            Ok(())
+        let build = |batch: &[String]| -> Result<Option<ExitStatus>> {
+            let status = lake_command(no_build).args(batch).status()?;
+            Ok((!status.success()).then_some(status))
         };
-        for &index in &layer.roots {
+        for &index in roots {
             let (name, row) = rows[index];
             let package = row["package"].as_str().ok_or("expected a Lake package")?;
             let target = format!("@{package}/+{name}:olean");
             let next = target.len() + 1;
             if split_batch(!batch.is_empty(), batch.len(), bytes, next) {
-                build(&batch)?;
+                if let Some(status) = build(&batch)? {
+                    return Ok(Some(status));
+                }
                 batch.clear();
                 bytes = 0;
             }
@@ -230,9 +242,92 @@ mod native {
             bytes += next;
         }
         if !batch.is_empty() {
-            build(&batch)?;
+            return build(&batch);
         }
-        Ok(())
+        Ok(None)
+    }
+
+    pub fn verify(package: &Path, args: &[OsString]) -> Result<Option<ExitStatus>> {
+        let output = Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(package.join("verify-compile-layer.py"))
+            .args(args)
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !output.status.success() {
+            return Ok(Some(output.status));
+        }
+        let mut observed: Value = serde_json::from_slice(&output.stdout)?;
+        let source = observed["source"]
+            .as_str()
+            .ok_or("expected a source commit")?
+            .to_owned();
+        let rows: BTreeMap<String, Value> = serde_json::from_value(observed["modules"].take())?;
+        let layers = partition(&rows)?;
+        let stage = match observed.get("stage").ok_or("missing compiler stage")? {
+            Value::Null => None,
+            Value::String(name) => Some(
+                STAGES
+                    .iter()
+                    .position(|s| s == name)
+                    .ok_or("unknown compiler stage")?,
+            ),
+            _ => return Err("invalid compiler stage".into()),
+        };
+        let mut roots = Vec::new();
+        for (index, layer) in layers.iter().enumerate() {
+            if verify_stage(stage, index) {
+                roots.extend_from_slice(&layer.roots);
+            }
+        }
+        roots.sort_unstable();
+        let rows: Vec<_> = rows.iter().collect();
+        if let Some(status) = compile(&rows, &roots, true)? {
+            return Ok(Some(status));
+        }
+        let label = stage.map_or("all", |i| STAGES[i]);
+        println!(
+            "LEAN_COMPILE_LAYER verified={label} source={source} roots={}",
+            roots.len()
+        );
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn verification_keeps_errors_and_forbids_rebuilding() {
+            let verify = lake_command(true);
+            assert_eq!(verify.get_program(), "lake");
+            assert!(verify.get_args().eq([
+                "--log-level=error",
+                "-d",
+                "tools/lean-inspector-reg",
+                "--no-build",
+                "build"
+            ]));
+            let build = lake_command(false);
+            assert!(build.get_args().eq([
+                "--log-level=error",
+                "-d",
+                "tools/lean-inspector-reg",
+                "build"
+            ]));
+        }
+
+        #[test]
+        fn verification_covers_selected_layers_and_preserves_batch_limits() {
+            for index in 0..STAGES.len() {
+                assert!(verify_stage(None, index));
+                assert!(verify_stage(Some(index), index));
+                assert!(!verify_stage(Some((index + 1) % STAGES.len()), index));
+            }
+            assert!(!split_batch(true, 511, 49151, 1));
+            assert!(split_batch(true, 512, 1024, 1));
+            assert!(split_batch(true, 511, 49151, 2));
+        }
     }
 
     fn regular(build: &Path, path: &Path) -> Result<bool> {
@@ -423,7 +518,9 @@ mod native {
             layer.roots.len()
         );
         io::stdout().flush()?;
-        compile(&rows, layer)?;
+        if let Some(status) = compile(&rows, &layer.roots, false)? {
+            return Err(format!("Lake stage build exited {status}").into());
+        }
         let paths = members(&rows, layer)?;
         let identity = json!({
             "schema": 1, "source": source, "config": observed["config"], "platform": observed["platform"],

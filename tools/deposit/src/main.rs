@@ -1,5 +1,6 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 mod archive;
+mod assembly;
 mod canonical;
 mod closure;
 mod gid;
@@ -365,6 +366,19 @@ mod deposit {
                     Failure(2)
                 },
             );
+        }
+        if let [verb, destination, previous] = args.as_slice() {
+            if verb == "assemble-publication-report" {
+                return crate::assembly::assemble(
+                    io::stdin().lock(),
+                    Path::new(destination),
+                    Path::new(previous),
+                )
+                .map_err(|reason| {
+                    eprintln!("PUBLICATION_REPORT_INVALID {reason}");
+                    Failure(2)
+                });
+            }
         }
         if matches!(args.as_slice(), [verb] if verb == "check-scoped-report") {
             let count = crate::closure::report(io::stdin().lock()).map_err(|reason| {

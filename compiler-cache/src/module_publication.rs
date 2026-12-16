@@ -23,6 +23,13 @@ fn publisher(
         && (scheduled || manual || if report { completed } else { push })
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (owner && (parent || (child && manual)))
+))]
+fn unit_writer(owner: bool, parent: bool, child: bool, manual: bool) -> bool {
+    owner && (parent || (child && manual))
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(bytes => ensures
     (bytes is Some) == (1 <= mib < 2048),
     bytes is Some ==> bytes->Some_0 == mib * 1048576 && bytes->Some_0 < 2147483648
@@ -128,17 +135,39 @@ pub mod runtime {
     }
 
     pub(crate) fn check_publisher(report: bool) -> Result<()> {
+        check_writer(report, false)
+    }
+
+    pub(crate) fn check_compiler_worker() -> Result<()> {
+        check_writer(false, true)
+    }
+
+    fn check_writer(report: bool, worker: bool) -> Result<()> {
         let repo = input("GITHUB_REPOSITORY")?;
         let name = if report { "report" } else { "cache" };
         let workflow =
             format!("{repo}/.github/workflows/{name}-release-publish.yml@refs/heads/dev");
         let event = input("GITHUB_EVENT_NAME")?;
+        let current = input("GITHUB_WORKFLOW_REF")?;
+        let matching = if worker {
+            unit_writer(
+                repo == "the-omega-institute/trureturing",
+                current == workflow,
+                current
+                    == format!(
+                        "{repo}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/dev"
+                    ),
+                event == "workflow_dispatch",
+            )
+        } else {
+            !repo.is_empty() && current == workflow
+        };
         if !publisher(
             report,
             input("GITHUB_REF")? == "refs/heads/dev",
             input("GITHUB_REF_PROTECTED")? == "true",
             input("STRATALINT_CACHE_WRITES")? == "true",
-            !repo.is_empty() && input("GITHUB_WORKFLOW_REF")? == workflow,
+            matching,
             event == "schedule",
             event == "workflow_dispatch",
             event == "workflow_run",

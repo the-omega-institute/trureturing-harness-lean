@@ -3543,9 +3543,14 @@ pub mod runtime {
         Ok(path)
     }
 
-    fn pack_unit(args: &[OsString]) -> Result<Value> {
-        let [path, receipts, key, dest] = args else {
-            return Err("usage: pack-compiler-unit PLAN RECEIPTS UNIT DESTINATION".into());
+    fn pack_unit(args: &[OsString], publish: bool) -> Result<Value> {
+        let (path,receipts,key,dest) = match (publish,args) {
+            (true,[path,receipts,key]) => {
+                crate::module_publication::runtime::check_compiler_worker()?;
+                (path,receipts,key,None)
+            }
+            (false,[path,receipts,key,dest]) => (path,receipts,key,Some(std::path::absolute(dest)?)),
+            _ => return Err("expected pack-compiler-unit PLAN RECEIPTS UNIT DESTINATION or publish-compiler-unit PLAN RECEIPTS UNIT".into()),
         };
         let (source, plan) = checked_compiler_plan(path)?;
         let key = key.to_str().ok_or("invalid compiler unit")?;
@@ -3555,14 +3560,20 @@ pub mod runtime {
             key,
         )?;
         let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
-        let dest = std::path::absolute(dest)?;
-        if dest.try_exists()? || !fs::symlink_metadata(".lake")?.is_dir() {
+        if dest
+            .as_ref()
+            .map(|p| p.try_exists())
+            .transpose()?
+            .unwrap_or(false)
+            || !fs::symlink_metadata(".lake")?.is_dir()
+        {
             return Err("occupied destination or invalid Lake directory".into());
         }
-        let scratch = Scratch::named(
-            dest.parent().ok_or("missing archive parent")?,
-            "lean-compiler-pack",
-        )?;
+        let parent = match &dest {
+            Some(path) => path.parent().ok_or("missing archive parent")?.to_path_buf(),
+            None => env::current_dir()?.join(".lake"),
+        };
+        let scratch = Scratch::named(&parent, "lean-compiler-pack")?;
         let root = env::current_dir()?.join(".lake/build");
         let manifest = pack_manifest(
             &root,
@@ -3577,12 +3588,30 @@ pub mod runtime {
         row["sha256"] = json!(format!("{:x}", digest.finalize()));
         row["version"] = plan["version"].clone();
         verify_checkout(&source)?;
-        fs::hard_link(archive, dest)?;
+        if let Some(dest) = dest {
+            fs::hard_link(archive, dest)?;
+        } else {
+            let id = row["cache_id"].as_str().unwrap_or(key);
+            checked(
+                Command::new("node")
+                    .args([
+                        ".github/actions/lean-cache-shards/run.mjs",
+                        "compiler-cache-put",
+                        "unit",
+                        id,
+                        field(&row, "sha256")?,
+                        &bytes.to_string(),
+                    ])
+                    .arg(archive)
+                    .output()?,
+            )?;
+            row["version"] = json!("actions-cache");
+        }
         Ok(row)
     }
 
-    pub fn pack_unit_command(args: &[OsString]) -> ExitCode {
-        match pack_unit(args) {
+    pub fn pack_unit_command(args: &[OsString], publish: bool) -> ExitCode {
+        match pack_unit(args, publish) {
             Ok(v) => {
                 println!("{v}");
                 ExitCode::SUCCESS

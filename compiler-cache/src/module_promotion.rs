@@ -470,6 +470,13 @@ fn archive_owner(owned: bool, unique: bool) -> bool {
     owned && unique
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (version && source && mathlib && layout)
+))]
+fn paired_publication(version: bool, source: bool, mathlib: bool, layout: bool) -> bool {
+    version && source && mathlib && layout
+}
+
 enum PublishedChoice {
     Exact,
     Seed,
@@ -1095,6 +1102,71 @@ pub mod runtime {
         let index: Value = serde_json::from_slice(&bytes)?;
         check_index_identity(&index, tag, &source, kind)?;
         Ok(Some((bytes, release)))
+    }
+
+    fn report_companion(compiler: &Value) -> Result<Option<Value>> {
+        validate_base(compiler, "compiler")?;
+        let tag = format!("{}-report", field(compiler, "version")?);
+        let Some(bytes) = baseline(&["report".into(), tag.into()])? else {
+            return Ok(None);
+        };
+        let report: Value = serde_json::from_slice(&bytes)?;
+        validate_base(&report, "report")?;
+        // Recover the immutable physical layout from the same planner as the writer.
+        // The group map is fixed, so no scheduling or capacity decisions are consumed.
+        let mut groups = BTreeMap::<&str, Vec<&str>>::new();
+        for (name, row) in report["targets"]
+            .as_object()
+            .ok_or("missing report targets")?
+        {
+            groups.entry(field(row, "shard")?).or_default().push(name);
+        }
+        let bound = crate::shard_plan::runtime::bind_report(json!({
+            "source":report["source"],"compiler_index":compiler,"kind":"report",
+            "targets":report["targets"],"groups":groups,"mathlib":report["mathlib"],
+            "mathlib_version":report["mathlib"],"capacity":u64::MAX,"workers":1
+        }))?;
+        let rows = report["shards"]
+            .as_object()
+            .ok_or("missing report shards")?;
+        let layout = bound["shards"].as_object().ok_or("missing report layout")?;
+        let matches = layout.len() == rows.len()
+            && layout.iter().all(|(group, expected)| {
+                rows.get(group).is_some_and(|row| {
+                    ["key", "asset", "artifact_kind", "members", "fingerprint"]
+                        .iter()
+                        .all(|k| row[*k] == expected[*k])
+                })
+            });
+        if !paired_publication(
+            report["compiler_version"] == compiler["version"],
+            report["source"] == compiler["source"],
+            report["mathlib"] == compiler["mathlib"],
+            matches,
+        ) {
+            return Err("report publication differs from paired compiler release".into());
+        }
+        Ok(Some(report))
+    }
+
+    pub fn read_report_pair(version: &OsString) -> ExitCode {
+        let read = || -> Result<Option<Value>> {
+            let Some(bytes) = baseline(&["compiler".into(), version.clone()])? else {
+                return Ok(None);
+            };
+            report_companion(&serde_json::from_slice(&bytes)?)
+        };
+        match read() {
+            Ok(Some(report)) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Ok(None) => ExitCode::from(2),
+            Err(error) => {
+                eprintln!("published report companion: {error}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn seed_environment(index: &Value, release: &Value, environment: &Value) -> Result<bool> {

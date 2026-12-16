@@ -954,6 +954,9 @@ fn main() -> ExitCode {
     {
         return module_promotion::runtime::select_published(&args[1..], true);
     }
+    if matches!(args.as_slice(),[arg, _] if arg=="read-published-report-pair") {
+        return module_promotion::runtime::read_report_pair(&args[1]);
+    }
     if matches!(args.as_slice(),[arg, _] if arg == "recover-publication-layout") {
         return module_promotion::runtime::recover_layout(&args[1]);
     }

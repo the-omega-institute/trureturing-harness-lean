@@ -904,6 +904,12 @@ mod native {
         if Path::new(&name).file_name() == Some(OsStr::new("make")) {
             return make_proxy(&args);
         }
+        if Path::new(&name).file_name() == Some(OsStr::new("git")) {
+            return inventory::git(&args).unwrap_or_else(|error| {
+                eprintln!("prebuilt interface Git: {error}");
+                2
+            });
+        }
         if Path::new(&name).file_name() == Some(OsStr::new("lake")) {
             return inventory::lake(&args).unwrap_or_else(|error| {
                 eprintln!("prebuilt interface Lake: {error}");

@@ -596,6 +596,64 @@ with tarfile.open(first) as archive:
         assert!(status.success());
     }
 
+    fn private_interface_git() {
+        let f = Fixture::new();
+        let git = env::split_paths(&env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("git"))
+            .find(|path| path.is_absolute() && path.is_file())
+            .unwrap();
+        let proxy = f.host.join("git");
+        symlink(f.package.join(RUNTIME), &proxy).unwrap();
+        let run = |program: &Path, args: &[&str]| {
+            Command::new(program)
+                .env("STRATALINT_LEAN_READER_GIT", &git)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .arg("-C")
+                .arg(&f.host)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "Makefile"],
+            vec![
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            Fixture::assert_run(run(&git, &args), 0, "");
+        }
+        let index = f.host.join(".git/index");
+        let bytes = fs::read(&index).unwrap();
+        let inode = fs::metadata(&index).unwrap().ino();
+        let diff = ["diff", "--exit-code", "HEAD"];
+        Fixture::assert_run(run(&proxy, &["rev-parse", "HEAD"]), 0, "");
+        Fixture::assert_run(run(&proxy, &diff), 0, "");
+        fs::write(f.host.join("Makefile"), "changed").unwrap();
+        Fixture::assert_run(run(&proxy, &diff), 1, "");
+        for args in [
+            vec!["checkout", "HEAD", "--", "Makefile"],
+            vec!["fetch"],
+            vec!["diff", "--output=bad", "HEAD"],
+            vec!["remote", "prune", "origin"],
+        ] {
+            Fixture::assert_run(run(&proxy, &args), 2, "requires read-only Git");
+        }
+        assert_eq!(fs::read(f.host.join("Makefile")).unwrap(), b"changed");
+        assert_eq!(fs::read(&index).unwrap(), bytes);
+        assert_eq!(fs::metadata(index).unwrap().ino(), inode);
+    }
+
     fn private_interface_lake() {
         let f = Fixture::new();
         let reg = f.host.join("Reg");
@@ -1567,6 +1625,7 @@ exit 35
         for test in [
             packed_layout,
             private_interface_lake,
+            private_interface_git,
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,

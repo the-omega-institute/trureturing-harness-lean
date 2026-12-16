@@ -323,6 +323,30 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
+        if let [verb, module] = args.as_slice() {
+            if verb == "membership" {
+                let Some((module, path)) = module
+                    .to_str()
+                    .and_then(|m| crate::state::relative_path(m).ok().map(|path| (m, path)))
+                else {
+                    eprintln!("USAGE: StrataLint ledger-frozen --target D5/.../*.lean");
+                    return Err(Failure(2));
+                };
+                let literal = format!(":(literal){path}");
+                let entries = crate::git_inventory::inventory(&[&literal], false).map_err(|e| {
+                    eprintln!("LEDGER_FROZEN_INVALID {e}");
+                    Failure(2)
+                })?;
+                if !entries.contains_key(&path) {
+                    return Err(Failure(1));
+                }
+                return match crate::state::membership(Path::new("."), module) {
+                    Membership::Present => Ok(()),
+                    Membership::Absent => Err(Failure(1)),
+                    Membership::Failed(code) => Err(Failure(code)),
+                };
+            }
+        }
         if matches!(args.as_slice(), [verb] if verb == "inventory-frozen" || verb == "inventory-frozen-all")
         {
             return crate::snapshot::snapshot(

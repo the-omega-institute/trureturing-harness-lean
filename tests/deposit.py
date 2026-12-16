@@ -887,6 +887,35 @@ class ResearchLedgerCommand(DepositFixture):
         self.program = self.bin / PROGRAM.name
         shutil.copy2(PROGRAM, self.program)
 
+    def test_membership_follows_git_visibility_and_decodes_the_selected_record(self):
+        def check(code, module="D5/Selected.lean"):
+            result = subprocess.run([self.program, "membership", module], cwd=self.root,
+                                    capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout), (code, ""), result)
+            if code == 2:
+                self.assertTrue(result.stderr)
+            else:
+                self.assertEqual(result.stderr, "")
+        check(2)
+        subprocess.run(["git", "init", "--quiet"], cwd=self.root, check=True)
+        check(2, "D5/notcanonical.lean")
+        check(2, "D5/../Selected.lean")
+        check(1)
+        state = self.root / "Golden/Frozen/state/D5/Selected.lean.json"
+        state.parent.mkdir(parents=True)
+        state.write_text('{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n')
+        check(0)
+        (self.root / ".gitignore").write_text("Golden/\n")
+        check(1)
+        subprocess.run(["git", "add", "-f", str(state)], cwd=self.root, check=True)
+        check(0)
+        state.write_text("{}\n")
+        check(2)
+        state.unlink()
+        check(1)
+        state.symlink_to(self.root / ".gitignore")
+        check(2)
+
     def test_repin_writes_the_verified_selection_without_dotnet(self):
         paths = ["D5/A.lean", "D5/B.lean"]
         (self.root / "D5").mkdir()

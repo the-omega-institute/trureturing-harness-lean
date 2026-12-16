@@ -5071,6 +5071,12 @@ exit "$STATUS"
                                 fs::read(&archive_path).unwrap()
                             );
                         }
+                        if split {
+                            let mut publication = pair.clone();
+                            publication["lanes"] = json!([[], ["part-1"]]);
+                            dir.file("physical-plan", publication.to_string());
+                            exercise_shard_publication(&dir, &measure, &rows, &meta, &version);
+                        }
                         fs::remove_dir_all(&output).unwrap();
                         pair["capacity"] = meta["bytes"].clone();
                         fs::remove_file(&archive_path).unwrap();
@@ -5300,6 +5306,148 @@ esac
             }
         }
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn exercise_shard_publication(
+    dir: &Fixture,
+    measure: &Command,
+    rows: &Value,
+    parent: &Value,
+    version: &str,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = "the-omega-institute/trureturing";
+    let split = json!({"group":"part-1","fingerprint":parent["fingerprint"],"assembly":parent["assembly"],"layout":{"A":["A"],"B":["B"]}});
+    let identity = serde_json::to_vec(&json!([
+        "part-1",
+        parent["fingerprint"],
+        parent["assembly"]
+    ]))
+    .unwrap();
+    let filename = format!("split-{:x}.json", Sha256::digest(identity));
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&split).unwrap()));
+    let gh = dir.file("gh",r#"#!/bin/sh
+set -eu
+case "$3" in
+    */git/ref/tags/*)
+        printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "${3##*/}" "$SOURCE" ;;
+    */releases/tags/*)
+        tag=${3##*/}
+        case "$tag" in
+            "$VERSION") id=1 ;;
+            "$VERSION-part-3") id=3 ;;
+            *) exit 9 ;;
+        esac
+        assets='[]'
+        if test "$id" = 1; then
+            case "$FAULT" in
+                missing) echo '(HTTP 404)' >&2; exit 1 ;;
+                reuse) assets="$EXISTING" ;;
+                busy) assets="[{\"name\":\"$SPLIT\",\"state\":\"starter\"}]" ;;
+                conflict) assets="[{\"name\":\"$SPLIT\",\"state\":\"uploaded\",\"size\":2,\"digest\":\"sha256:bad\"}]" ;;
+            esac
+        fi
+        printf '{"tag_name":"%s","draft":false,"prerelease":false,"id":%s,"assets":%s}' "$tag" "$id" "$assets" ;;
+    *) exit 10 ;;
+esac
+"#);
+    let stager = dir.file(
+        "stager",
+        r#"#!/bin/sh
+set -eu
+test "$1" = stage-release-asset
+test "$2" = the-omega-institute/trureturing
+echo "$3 $4 $5" >> uploads
+case "$4" in
+    split-*) /bin/cp "$6" saved-split ;;
+esac
+size=$(/usr/bin/wc -c < "$6")
+printf '{"name":"%s","id":21,"state":"uploaded","size":%s,"digest":"sha256:%s"}' "$4" "$size" "$5"
+"#,
+    );
+    for file in [&gh, &stager] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut existing = vec![
+        json!({"name":filename,"id":21,"state":"uploaded","size":serde_json::to_vec(&split).unwrap().len(),"digest":format!("sha256:{digest}")}),
+    ];
+    for name in ["A", "B"] {
+        let row = &rows[name];
+        existing.push(json!({"id":existing.len()+21,"name":row["asset"],"state":"uploaded","size":row["bytes"],"digest":format!("sha256:{}",row["sha256"].as_str().unwrap())}));
+    }
+    for fault in [
+        "denied",
+        "wrong-lane",
+        "missing",
+        "conflict",
+        "busy",
+        "ok",
+        "reuse",
+    ] {
+        let mut publish = Command::new(measure.get_program());
+        publish.env_clear().current_dir(&dir.0).args([
+            "publish-compiler-shards",
+            "physical-plan",
+            "pack-rows",
+            "part-1",
+            if fault == "wrong-lane" { "0" } else { "1" },
+        ]);
+        for (k, v) in measure.get_envs() {
+            publish.env(k, v.unwrap());
+        }
+        let result = publish
+            .env("GITHUB_REPOSITORY", repo)
+            .env("GITHUB_REF", "refs/heads/dev")
+            .env("GITHUB_REF_PROTECTED", "true")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{repo}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/dev"),
+            )
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env(
+                "STRATALINT_CACHE_WRITES",
+                if fault == "denied" { "false" } else { "true" },
+            )
+            .env("TRURETURING_COMPILER_SHARD_STAGER", &stager)
+            .env("SPLIT", &filename)
+            .env("EXISTING", json!(existing).to_string())
+            .env("FAULT", fault)
+            .env("VERSION", version)
+            .output()
+            .unwrap();
+        let uploads = dir.0.join("uploads");
+        let success = matches!(fault, "busy" | "ok" | "reuse");
+        assert_eq!(result.status.success(), success, "{fault} {result:?}");
+        if !success {
+            assert!(result.stdout.is_empty() && !uploads.exists(), "{fault}");
+            continue;
+        }
+        let saved: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let part = if fault == "busy" { 3 } else { 1 };
+        let mut expected = format!("{part} {filename} {digest}\n");
+        for name in ["A", "B"] {
+            let row = &rows[name];
+            assert_eq!(saved[name]["version"], version);
+            assert_eq!(saved[name]["sha256"], row["sha256"]);
+            expected.push_str(&format!(
+                "1 {} {}\n",
+                row["asset"].as_str().unwrap(),
+                row["sha256"].as_str().unwrap()
+            ));
+        }
+        if fault == "reuse" {
+            assert!(!uploads.exists());
+            continue;
+        }
+        assert_eq!(fs::read_to_string(&uploads).unwrap(), expected);
+        assert_eq!(
+            fs::read(dir.0.join("saved-split")).unwrap(),
+            serde_json::to_vec(&split).unwrap()
+        );
+        fs::remove_file(uploads).unwrap();
+    }
+    fs::remove_file(gh).unwrap();
 }
 
 #[cfg(not(verus_keep_ghost))]

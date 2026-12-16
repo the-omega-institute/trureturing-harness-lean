@@ -83,7 +83,7 @@
           "tool": "sh",
           "argv": [
             "-c",
-            "export MISE_TRUSTED_CONFIG_PATHS=\"$PWD/.chrono-harness/compiler-cache/mise.toml\"\nexec mise -C .chrono-harness/compiler-cache exec http:chrono-cache -c 'planner=$(mise which chrono-cache) && exec python3 -B ../../compiler-cache/tests/admission.py \"$planner\" ../state/compiler-cache/cargo/release/trureturing-compiler-cache'"
+            "export MISE_ACTIVATE_AGGRESSIVE=1 MISE_TRUSTED_CONFIG_PATHS=\"$PWD/.chrono-harness/compiler-cache/mise.toml\"\nexec mise -C .chrono-harness/compiler-cache exec http:chrono-cache python@3.12 -c 'planner=$(mise which chrono-cache) && exec python3 -B ../../compiler-cache/tests/admission.py \"$planner\" ../state/compiler-cache/cargo/release/trureturing-compiler-cache'"
           ]
         },
         "prove-policy": {

@@ -47,7 +47,11 @@ fn owns_gid(different_module: bool, same_gid: bool, canonical: bool) -> bool {
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::{decide, owns_gid, shape, Decision};
-    use serde::Deserialize;
+    use crate::{native, snapshot, state};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::collections::{BTreeMap, HashSet};
+    use std::path::Path;
+    use std::process::Command;
 
     #[derive(Debug, PartialEq)]
     pub enum Error {
@@ -55,80 +59,95 @@ mod runtime {
         Invalid(String),
     }
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Peer {
-        path: String,
-        lines: Vec<String>,
+    type Sources = BTreeMap<String, String>;
+    type ReadResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    fn protected(base: &str, target: &str, state: &str) -> ReadResult<Sources> {
+        if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid protected revision".into());
+        }
+        let tree = Command::new("git")
+            .args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                base,
+                "--",
+                target,
+                state,
+            ])
+            .output()?;
+        if !tree.status.success() {
+            return Err(String::from_utf8_lossy(&tree.stderr).into_owned().into());
+        }
+        let mut files = Sources::new();
+        for entry in std::str::from_utf8(&tree.stdout)?.split_terminator('\0') {
+            let (meta, path) = entry.split_once('\t').ok_or("invalid protected entry")?;
+            let mut parts = meta.split(' ');
+            if !matches!(parts.next(), Some("100644" | "100755"))
+                || parts.next() != Some("blob")
+                || (path != target && path != state)
+            {
+                return Err(format!("invalid protected source: {path}").into());
+            }
+            let oid = parts.next().ok_or("missing protected object")?;
+            let blob = Command::new("git")
+                .args(["cat-file", "blob", oid])
+                .output()?;
+            if !blob.status.success() {
+                return Err(String::from_utf8_lossy(&blob.stderr).into_owned().into());
+            }
+            files.insert(path.to_owned(), String::from_utf8(blob.stdout)?);
+        }
+        Ok(files)
     }
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Facts {
-        target: String,
-        protected_base: String,
-        lines: Vec<String>,
-        peers: Option<Vec<Peer>>,
-        valid_gid: Option<bool>,
-        other_owner: Option<bool>,
-        inputs: Option<crate::utility::Inputs>,
-        utility: Option<String>,
-        detail: Option<String>,
+    fn current() -> ReadResult<Sources> {
+        let mut sources = Sources::new();
+        let mut seen = HashSet::new();
+        for row in snapshot::header_sources()? {
+            if row.mode.is_none() {
+                continue;
+            }
+            let path = row.path;
+            if row.mode == Some("120000") || !seen.insert(native::folded(&path)) {
+                return Err(format!("invalid or case-colliding header source: {path}").into());
+            }
+            let text = String::from_utf8(STANDARD.decode(row.body.ok_or("missing header bytes")?)?)
+                .map_err(|_| format!("Repository file must be strict UTF-8: {path}."))?;
+            sources.insert(path, text);
+        }
+        Ok(sources)
     }
 
-    pub fn check(target: &str, base: &str, data: &[u8]) -> Result<(), Error> {
-        let facts: Facts = serde_json::from_slice(data)
-            .map_err(|e| Error::Invalid(format!("invalid header inputs: {e}")))?;
-        let text = std::fs::read_to_string(target).map_err(|e| Error::Invalid(e.to_string()))?;
-        if facts.target != target
-            || facts.protected_base != base
-            || !text
-                .split('\n')
-                .take(7)
-                .eq(facts.lines.iter().map(String::as_str))
+    pub fn check(target: &str, base: &str, report: &Path) -> Result<(), Error> {
+        let invalid = |e: Box<dyn std::error::Error>| Error::Invalid(e.to_string());
+        let state = state::relative_path(target).map_err(|e| Error::Invalid(e.to_string()))?;
+        let mut baseline = protected(base, target, &state).map_err(invalid)?;
+        let sources = current().map_err(invalid)?;
+        let text = sources
+            .get(target)
+            .ok_or_else(|| Error::Invalid(format!("deposit target does not exist: {target}")))?;
+        if !sources.contains_key("Meta/FILEMAP.toml") || !sources.contains_key("Meta/domains.yaml")
         {
+            return Err(Error::Invalid(
+                "current snapshot lacks Meta/FILEMAP.toml or Meta/domains.yaml".into(),
+            ));
+        }
+        snapshot::validate_policy(&sources).map_err(invalid)?;
+        if !target.starts_with("D5/") || !target.ends_with(".lean") {
             return Err(Error::Invalid(format!(
-                "inconsistent header inputs: {target}"
+                "deposit target is outside the registered SL-012 scope: {target}"
             )));
         }
-        for peer in facts.peers.iter().flatten() {
-            if peer.path == target
-                || !peer.path.starts_with("D5/")
-                || !peer.path.ends_with(".lean")
-                || peer
-                    .path
-                    .split('/')
-                    .any(|part| matches!(part, "" | "." | ".."))
-                || !std::fs::read_to_string(&peer.path).is_ok_and(|text| {
-                    text.split('\n')
-                        .take(7)
-                        .eq(peer.lines.iter().map(String::as_str))
-                })
-            {
-                return Err(Error::Invalid(format!(
-                    "inconsistent peer inputs: {target}"
-                )));
-            }
-        }
-        evaluate(&facts)?;
-        match (
-            &facts.inputs,
-            facts.utility.as_deref(),
-            facts.detail.as_deref(),
-        ) {
-            (Some(inputs), None, None) if facts.peers.is_some() => {
-                crate::utility::validate(target, &text, inputs)
-            }
-            // A standalone legacy harness may supply its original header response.
-            (None, Some("accepted"), Some(""))
-                if facts.peers.is_none()
-                    && facts.valid_gid.is_some()
-                    && facts.other_owner.is_some() =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::Invalid(format!("invalid utility inputs: {target}"))),
-        }
+        evaluate(target, text, &sources)?;
+        let frozen = baseline.contains_key(&state);
+        let previous = if frozen {
+            None
+        } else {
+            baseline.remove(target)
+        };
+        crate::utility::check_header(target, text, frozen, previous, &sources, report)
     }
 
     pub(crate) fn header(lines: &[String]) -> Option<&str> {
@@ -160,24 +179,36 @@ mod runtime {
         canonical.then(|| gid.trim())
     }
 
-    fn evaluate(facts: &Facts) -> Result<(), Error> {
-        let target = &facts.target;
+    fn evaluate(target: &str, text: &str, sources: &Sources) -> Result<(), Error> {
         let expected = target
             .strip_suffix(".lean")
-            .ok_or_else(|| Error::Invalid(target.clone()))?;
-        let gid = header(&facts.lines);
-        let address = gid.unwrap_or_default();
-        let candidates: &[Peer] = match (&facts.peers, facts.valid_gid, facts.other_owner) {
-            (Some(rows), None, None) => rows,
-            // Older fixtures supply flags. Their values cannot authorize a
-            // mismatched address, which always requires current peer lines.
-            (None, Some(_), Some(_)) if address == expected || gid.is_none() => &[],
-            _ => return Err(Error::Invalid(format!("missing peer inputs: {target}"))),
+            .ok_or_else(|| Error::Invalid(target.into()))?;
+        let lines = |text: &str| {
+            text.split('\n')
+                .take(7)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
         };
-        let other_owner = candidates.iter().any(|peer| {
-            let parsed = header(&peer.lines);
-            owns_gid(peer.path != *target, parsed == gid, parsed.is_some())
-        });
+        let own_lines = lines(text);
+        let gid = header(&own_lines);
+        let address = gid.unwrap_or_default();
+        let other_owner = address != expected
+            && !address.is_empty()
+            && sources.iter().any(|(path, source)| {
+                if !path.starts_with("D5/")
+                    || !path.ends_with(".lean")
+                    || source
+                        .split_once('\n')
+                        .and_then(|(line, _)| line.strip_prefix("/- GID: "))
+                        .map(str::trim)
+                        != gid
+                {
+                    return false;
+                }
+                let peer = lines(source);
+                let parsed = header(&peer);
+                owns_gid(path != target, parsed == gid, parsed.is_some())
+            });
         let decision = decide(
             gid.is_some(),
             crate::gid::canonical(address),
@@ -198,19 +229,7 @@ mod runtime {
 
         const HEADER: &str = "/- GID: D5/S0/Carrier/Ring\n   generality: G\n   mirror-B: B\n   mirror-E: E\n   anchors: []\n   digest: test -/";
 
-        fn facts(text: &str) -> Facts {
-            Facts {
-                target: "D5/S0/Carrier/Ring.lean".into(),
-                protected_base: "b".repeat(40),
-                lines: text.split('\n').take(7).map(str::to_owned).collect(),
-                valid_gid: None,
-                other_owner: None,
-                peers: Some(Vec::new()),
-                inputs: None,
-                utility: None,
-                detail: None,
-            }
-        }
+        const PATH: &str = "D5/S0/Carrier/Ring.lean";
 
         #[test]
         fn current_headers_preserve_byte_zero_whitespace_and_legacy_grammar() {
@@ -224,7 +243,7 @@ mod runtime {
                     .replace("test", "test -/ suffix"),
                 HEADER.replace("Ring", "Ring  "),
             ] {
-                assert_eq!(evaluate(&facts(&text)), Ok(()), "{text}");
+                assert_eq!(evaluate(PATH, &text, &Sources::new()), Ok(()), "{text}");
             }
             for text in [
                 format!("\u{feff}{HEADER}"),
@@ -239,7 +258,7 @@ mod runtime {
                 HEADER.replace("test", "test\n   wrapped"),
             ] {
                 assert!(
-                    matches!(evaluate(&facts(&text)), Err(Error::Rejected(reason))
+                    matches!(evaluate(PATH, &text, &Sources::new()), Err(Error::Rejected(reason))
                     if reason.contains("canonical Lean header")),
                     "{text}"
                 );
@@ -248,23 +267,27 @@ mod runtime {
 
         #[test]
         fn only_a_unique_parseable_gid_can_trigger_the_path_diagnostic() {
-            let mut input = facts(&HEADER.replace("Ring", "Other"));
-            assert_eq!(evaluate(&input), Err(Error::Rejected(
+            let wrong = HEADER.replace("Ring", "Other");
+            let mut sources = Sources::new();
+            assert_eq!(evaluate(PATH, &wrong, &sources), Err(Error::Rejected(
                 "SL-012 D5/S0/Carrier/Ring.lean: GID 'D5/S0/Carrier/Other' does not match 'D5/S0/Carrier/Ring'".into()
             )));
-            input.peers = Some(vec![Peer {
-                path: "D5/S0/Carrier/Other.lean".into(),
-                lines: input.lines.clone(),
-            }]);
-            assert_eq!(evaluate(&input), Ok(()));
-            input.peers.as_mut().unwrap()[0].lines[1].clear();
-            assert!(matches!(evaluate(&input), Err(Error::Rejected(_))));
-            input.peers = None;
-            input.valid_gid = Some(false);
-            input.other_owner = Some(true);
-            assert!(matches!(evaluate(&input), Err(Error::Invalid(_))));
+            sources.insert("Reg/Other.lean".into(), wrong.clone());
+            sources.insert(PATH.into(), wrong.clone());
+            assert!(matches!(
+                evaluate(PATH, &wrong, &sources),
+                Err(Error::Rejected(_))
+            ));
+            let peer = "D5/S0/Carrier/Other.lean".to_string();
+            sources.insert(peer.clone(), wrong.clone());
+            assert_eq!(evaluate(PATH, &wrong, &sources), Ok(()));
+            sources.insert(peer, wrong.replace("generality: G", "generality: Z"));
+            assert!(matches!(
+                evaluate(PATH, &wrong, &sources),
+                Err(Error::Rejected(_))
+            ));
             assert_eq!(
-                evaluate(&facts(&HEADER.replace("Ring", "not-a-gid"))),
+                evaluate(PATH, &HEADER.replace("Ring", "not-a-gid"), &sources),
                 Ok(())
             );
         }

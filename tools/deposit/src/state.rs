@@ -22,7 +22,7 @@ pub use measurement::{check_batch, measure};
 #[cfg(not(verus_keep_ghost))]
 pub use planning::{plans, prepare};
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use reader::{address, standard_axiom};
+pub(crate) use reader::{address, relative_path, standard_axiom};
 #[cfg(not(verus_keep_ghost))]
 pub use reader::{apply_add, apply_repin, membership};
 
@@ -278,7 +278,7 @@ mod reader {
         decode(bytes).is_some()
     }
 
-    fn relative_path(module: &str) -> io::Result<String> {
+    pub(crate) fn relative_path(module: &str) -> io::Result<String> {
         let Some(stem) = module.strip_suffix(".lean") else {
             return Err(io::Error::other("expected Lean module"));
         };

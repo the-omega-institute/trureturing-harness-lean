@@ -23,6 +23,27 @@ fn assigned_lane(lane: usize, count: usize, groups: usize, distinct: usize) -> b
     lane < count && groups > 0 && groups == distinct
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (count > 0 && count == distinct && last < lanes)
+))]
+fn assigned_batch(count: usize, distinct: usize, last: usize, lanes: usize) -> bool {
+    count > 0 && count == distinct && last < lanes
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (!coherent && valid_digest && installed)
+))]
+fn historical_worker(coherent: bool, valid_digest: bool, installed: bool) -> bool {
+    !coherent && valid_digest && installed
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (requested > 0 && completed == requested)
+))]
+fn complete_batch(requested: usize, completed: usize) -> bool {
+    requested > 0 && completed == requested
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
     yes == (!complete && (!coherent || assembled))
 ))]
@@ -473,6 +494,100 @@ pub(crate) mod runtime {
 
     pub fn worker_command(args: &[OsString]) -> ExitCode {
         write_result(lane_layout(args, true))
+    }
+
+    fn batch(args: &[OsString]) -> Result<Value> {
+        use crate::module_promotion::runtime::Scratch;
+        use std::{fs, path::Path, process::Command};
+        let [path, assignment, receipts, result] = args else {
+            return Err("usage: run-compiler-shard-batch PLAN ASSIGNMENT RECEIPTS RESULT".into());
+        };
+        let (source, plan) = checked_compiler_plan(path)?;
+        let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
+        let requested: Vec<usize> = serde_json::from_slice(&fs::read(assignment)?)?;
+        let unique: BTreeSet<_> = requested.iter().copied().collect();
+        if !assigned_batch(
+            requested.len(),
+            unique.len(),
+            unique.last().copied().unwrap_or(0),
+            lanes.len(),
+        ) {
+            return Err("invalid assigned compiler batch".into());
+        }
+        let coherent = match plan["compiler_dag"].get("coherent") {
+            Some(Value::Bool(value)) => *value,
+            None => false,
+            _ => return Err("invalid compiler assembly mode".into()),
+        };
+        let script = "tools/scripts/worktree/lean_module_cache.py";
+        if !coherent {
+            let pin = "Meta/tools-release.json";
+            let stamp = "tools/.release-sha256";
+            for folder in ["Meta", "tools", "tools/scripts", "tools/scripts/worktree"] {
+                if !fs::symlink_metadata(folder)?.is_dir() {
+                    return Err("invalid historical compiler directory".into());
+                }
+            }
+            for file in [pin, stamp, script] {
+                if !fs::symlink_metadata(file)?.is_file() {
+                    return Err("invalid historical compiler input".into());
+                }
+            }
+            let manifest: Value = serde_json::from_slice(&fs::read(pin)?)?;
+            let digest = text(&manifest["sha256"])?;
+            let valid = digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !historical_worker(coherent, valid, fs::read_to_string(stamp)?.trim() == digest) {
+                return Err("unmatched historical compiler worker".into());
+            }
+        }
+        let result = std::path::absolute(result)?;
+        if result.try_exists()? {
+            return Err("compiler batch receipt already exists".into());
+        }
+        let scratch = Scratch::named(result.parent().ok_or("missing receipt parent")?, "batch")?;
+        let mut completed = Vec::new();
+        for lane in &requested {
+            if coherent {
+                lane_layout(
+                    &[path.clone(), lane.to_string().into(), receipts.clone()],
+                    true,
+                )?;
+            } else {
+                let directory = Path::new(path)
+                    .parent()
+                    .ok_or("missing compiler plan parent")?;
+                let status = Command::new("python3")
+                    .args(["-B", script, "worker", "--plan"])
+                    .arg(path)
+                    .arg("--lane")
+                    .arg(lane.to_string())
+                    .arg("--receipts")
+                    .arg(receipts)
+                    .arg("--output")
+                    .arg(directory.join(format!("compiler-shards-{lane}")))
+                    .status()?;
+                if !status.success() {
+                    return Err("historical compiler worker failed".into());
+                }
+            }
+            completed.push(*lane);
+        }
+        verify_checkout(&source)?;
+        if !complete_batch(requested.len(), completed.len()) {
+            return Err("incomplete compiler batch".into());
+        }
+        let receipt = json!({"lanes":completed});
+        let temporary = scratch.0.join("result.json");
+        fs::write(&temporary, serde_json::to_vec(&receipt)?)?;
+        fs::hard_link(temporary, result)?;
+        Ok(receipt)
+    }
+
+    pub fn batch_command(args: &[OsString]) -> ExitCode {
+        write_result(batch(args))
     }
 
     fn write_result(result: Result<Value>) -> ExitCode {

@@ -821,6 +821,9 @@ fn main() -> ExitCode {
     if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-lane") {
         return compiler_pending::runtime::worker_command(&args[1..]);
     }
+    if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-batch") {
+        return compiler_pending::runtime::batch_command(&args[1..]);
+    }
     if matches!(args.as_slice(),[cmd,_,_,_] if cmd=="compiler-restore-inputs") {
         return compiler_receipts::runtime::check_command(&args[1], &args[3], Some(&args[2]));
     }

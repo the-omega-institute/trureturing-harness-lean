@@ -19,6 +19,9 @@ mod module_publication;
 #[path = "../module_promotion.rs"]
 mod module_promotion;
 
+#[path = "../assigned_units.rs"]
+mod assigned_units;
+
 #[path = "../operation_budget.rs"]
 mod operation_budget;
 
@@ -778,6 +781,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.first(), Some(cmd) if cmd=="run-compiler-units") {
+        return assigned_units::runtime::assignment_command(&args[1..]);
+    }
     if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-unit" || cmd=="publish-compiler-unit")
     {
         return module_promotion::runtime::pack_unit_command(

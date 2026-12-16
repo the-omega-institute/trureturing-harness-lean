@@ -63,6 +63,13 @@ fn needs_workspace(checkout: bool, selected: usize) -> bool {
     checkout && selected > 0
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(keep => ensures
+    keep == (wanted || supporting)
+))]
+fn restore_target(wanted: bool, supporting: bool) -> bool {
+    wanted || supporting
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -562,6 +569,56 @@ pub mod runtime {
 
     pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
         checkout_targets(args).map(|(data, _)| data)
+    }
+
+    pub(crate) fn restore_targets(args: &[OsString]) -> Result<Value> {
+        let with_reports = || -> Result<Option<Value>> {
+            let Some(reported) = crate::report_selection::runtime::modules()? else {
+                return Ok(None);
+            };
+            if reported.is_empty() {
+                return Ok(None);
+            }
+            let roots: BTreeSet<String> = args
+                .iter()
+                .map(|s| s.to_str().map(str::to_owned).ok_or("invalid root"))
+                .collect::<std::result::Result<_, _>>()?;
+            // Utility claims can point outside the compiler imports of the requested roots.
+            let mut data = targets(&[])?;
+            if !roots.iter().all(|root| data["targets"].get(root).is_some()) {
+                return Ok(None);
+            }
+            let projection = resolve_scope(
+                Scope {
+                    targets: serde_json::from_value(data["targets"].clone())?,
+                    reported: Some(reported),
+                    requested: Some(roots.clone()),
+                    scope_roots: Some(roots),
+                    restore_only: true,
+                    scope_inputs: BTreeMap::new(),
+                    utilities: None,
+                    utility_error: false,
+                },
+                true,
+            )?;
+            let wanted: BTreeSet<String> = serde_json::from_value(projection["wanted"].clone())?;
+            let supporting: BTreeSet<String> =
+                serde_json::from_value(projection["supporting"].clone())?;
+            // Keep the original compiler keys. Projected keys also bind the report inputs.
+            data["targets"]
+                .as_object_mut()
+                .ok_or("missing compiler targets")?
+                .retain(|name, _| restore_target(wanted.contains(name), supporting.contains(name)));
+            Ok(Some(data))
+        };
+        match with_reports() {
+            Ok(Some(targets)) => Ok(targets),
+            Ok(None) => targets(args),
+            Err(error) => {
+                eprintln!("Report scope unavailable; restoring compiler imports: {error}");
+                targets(args)
+            }
+        }
     }
 
     pub(crate) fn checkout_targets(args: &[OsString]) -> Result<(Value, std::path::PathBuf)> {

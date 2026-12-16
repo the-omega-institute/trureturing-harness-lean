@@ -52,7 +52,11 @@ with tempfile.TemporaryDirectory() as name:
     timer.write_text("7")
     invoke(env, False)
     assert destination.read_bytes() == original
-    timer.write_text("1")
+    timer.write_text("8999.75")
+    limit.write_text("9000")
+    invoke(env, True)
+    assert json.loads(destination.read_bytes()) == dict(
+        origin, attempt=2, plan_attempt=1, batch="0-1", limit=9000, remaining=8999)
     destination.unlink()
 
     # Simulate an independently versioned component failing its output contract.
@@ -60,7 +64,7 @@ with tempfile.TemporaryDirectory() as name:
     shim.write_text("#!/bin/sh\nprintf '%s' \"$OMEGA_TEST_CHARGE\"\n")
     shim.chmod(0o755)
     for output in ['{"remaining":7,"limit":6}', '{"remaining":0,"limit":0}',
-                   '{"remaining":0,"limit":7201}', '{"remaining":0}', '{}{}',
+                   '{"remaining":0,"limit":9001}', '{"remaining":0}', '{}{}',
                    '{"remaining":5,"remaining":0,"limit":6}']:
         invoke(env | {"PATH": str(root) + os.pathsep + env["PATH"], "OMEGA_TEST_CHARGE": output}, False)
         assert not destination.exists()

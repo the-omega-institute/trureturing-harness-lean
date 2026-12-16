@@ -112,7 +112,7 @@ fn replay(
     let mut balance = workers
         .values()
         .try_fold(0u32, |sum, w| sum.checked_add(w.seconds))
-        .filter(|total| (1..=7200).contains(total))
+        .filter(|total| (1..=policy::max_allowance_seconds()).contains(total))
         .ok_or("invalid Omega plan compute allowance")?;
     let earlier: BTreeMap<_, _> = workers
         .iter()

@@ -40,7 +40,7 @@ fn measurement_modes() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::prepare;
+pub use runtime::{plans, prepare};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -151,6 +151,33 @@ mod runtime {
 
     pub fn prepare(input: impl Read, output: impl Write, repin: bool) -> Result<()> {
         let rows: Vec<Module> = serde_json::from_reader(input)?;
+        write(output, &batch(rows, repin)?, repin)
+    }
+
+    pub fn plans(rows: Vec<Module>, repin: bool) -> Result<Vec<u8>> {
+        let mut all = Vec::new();
+        let mut input = rows.into_iter();
+        while input.len() != 0 {
+            all.extend(batch(input.by_ref().take(16).collect(), repin)?);
+        }
+        if all.is_empty() || !repin && all.len() != 1 {
+            return Err("invalid frozen plan size".into());
+        }
+        let mut output = Vec::new();
+        write(&mut output, &all, repin)?;
+        Ok(output)
+    }
+
+    fn write(output: impl Write, plans: &[Plan], repin: bool) -> Result<()> {
+        if repin {
+            serde_json::to_writer(output, plans)?;
+        } else {
+            serde_json::to_writer(output, &plans[0])?;
+        }
+        Ok(())
+    }
+
+    fn batch(rows: Vec<Module>, repin: bool) -> Result<Vec<Plan>> {
         if rows.is_empty() || rows.len() > 16 || !repin && rows.len() != 1 {
             return Err("invalid frozen plan batch size".into());
         }
@@ -207,11 +234,6 @@ mod runtime {
             return Err("unexpected measurement result".into());
         }
         plans.sort_by(|a, b| a.module.cmp(&b.module));
-        if repin {
-            serde_json::to_writer(output, &plans)?;
-        } else {
-            serde_json::to_writer(output, &plans[0])?;
-        }
-        Ok(())
+        Ok(plans)
     }
 }

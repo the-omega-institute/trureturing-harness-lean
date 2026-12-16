@@ -17,7 +17,7 @@ fn stable(regular: bool, same_device: bool, same_inode: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::snapshot;
+pub use runtime::{capture, snapshot};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -38,11 +38,11 @@ mod runtime {
         .union(OFlags::CLOEXEC);
 
     #[derive(Serialize)]
-    struct Entry {
-        path: String,
+    pub(crate) struct Entry {
+        pub path: String,
         index: Option<String>,
-        mode: Option<&'static str>,
-        body: Option<String>,
+        pub mode: Option<&'static str>,
+        pub body: Option<String>,
     }
 
     fn policy(path: &str) -> bool {
@@ -178,7 +178,7 @@ mod runtime {
         Ok(())
     }
 
-    pub fn snapshot(all: bool, output: impl Write) -> Result<()> {
+    pub fn capture(all: bool) -> Result<Vec<Entry>> {
         let root = File::open(".")?;
         let mut entries = Vec::new();
         let mut last: Option<(String, Option<File>)> = None;
@@ -203,7 +203,11 @@ mod runtime {
             });
         }
         check_links(&entries)?;
-        serde_json::to_writer(output, &entries)?;
+        Ok(entries)
+    }
+
+    pub fn snapshot(all: bool, output: impl Write) -> Result<()> {
+        serde_json::to_writer(output, &capture(all)?)?;
         Ok(())
     }
 }

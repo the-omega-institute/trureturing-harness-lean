@@ -10,7 +10,7 @@ pub fn resolved(present: bool, owned: bool, reference: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::imports;
+pub use runtime::{imports, report_imports};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -121,14 +121,26 @@ mod runtime {
         result
     }
 
-    pub fn imports(mut src: &str) -> Result<Vec<String>> {
+    pub fn imports(src: &str) -> Result<Vec<String>> {
+        parse(src, false)
+    }
+
+    pub fn report_imports(src: &str) -> Result<Vec<String>> {
+        parse(src, true)
+    }
+
+    fn parse(mut src: &str, implicit_init: bool) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let mut seen = BTreeSet::new();
         let mut word = token(&mut src)?;
-        for prefix in ["module", "prelude"] {
-            if word == prefix {
-                word = token(&mut src)?
-            }
+        if word == "module" {
+            word = token(&mut src)?;
+        }
+        if word == "prelude" {
+            word = token(&mut src)?;
+        } else if implicit_init {
+            seen.insert(String::from("Init"));
+            names.push(String::from("Init"));
         }
         loop {
             for modifier in ["public", "meta"] {

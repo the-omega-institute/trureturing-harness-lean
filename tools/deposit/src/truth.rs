@@ -34,7 +34,7 @@ fn classify(
 #[cfg(not(verus_keep_ghost))]
 pub use stream::project;
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use stream::Module;
+pub(crate) use stream::{Declaration, Module};
 
 #[cfg(not(verus_keep_ghost))]
 mod stream {
@@ -48,7 +48,7 @@ mod stream {
     #[serde(deny_unknown_fields)]
     pub(crate) struct Module {
         pub path: String,
-        source: String,
+        pub source: String,
         #[serde(default)]
         pub imports: Vec<String>,
         pub declarations: Vec<Declaration>,
@@ -59,7 +59,7 @@ mod stream {
     pub(crate) struct Declaration {
         pub name_key: String,
         pub kind: String,
-        statement_id: String,
+        pub statement_id: String,
         pub include_in_statement: bool,
         pub axioms: Vec<String>,
         #[serde(default)]

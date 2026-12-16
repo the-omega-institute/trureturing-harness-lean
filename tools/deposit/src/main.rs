@@ -10,6 +10,7 @@ mod interface;
 #[path = "../../../compiler-cache/src/lean_imports.rs"]
 mod lean_imports;
 mod material;
+mod native;
 mod policy;
 #[path = "../../../compiler-cache/src/report_glob.rs"]
 mod report_glob;
@@ -105,45 +106,22 @@ mod deposit {
         command
     }
 
-    fn apply_plan(
-        command: &mut Command,
-        add: Option<&str>,
-        selectors: &[&str],
-    ) -> Result<(), Failure> {
+    fn apply_plan(report: &Path, modules: &[&str], repin: bool) -> Result<(), Failure> {
         use crate::state::Action;
-        let writer = env::current_exe()?;
-        let verifier = writer.with_file_name("trureturing-scoped-report");
-        if !verifier.is_file() {
-            eprintln!("LEDGER_ALIGN_FAILED missing installed Golden report verifier");
-            return Err(Failure(2));
-        }
-        let output = command
-            .env("TRURETURING_DEPOSIT_MEASUREMENTS", writer)
-            .env("TRURETURING_DEPOSIT_IDENTITIES", verifier)
-            .arg(if add.is_some() {
-                "--prepare-add"
-            } else {
-                "--prepare-repin"
-            })
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !output.status.success() {
-            io::stdout().write_all(&output.stdout)?;
-            return Err(Failure(code(output.status)));
-        }
         let root = Path::new(".");
-        let counts = match add {
-            Some(module) => {
-                crate::state::apply_add(root, module, &output.stdout).map(|action| match action {
+        let counts = crate::native::prepare(report, modules, repin).and_then(|plans| {
+            if repin {
+                let changed = crate::state::apply_repin(root, modules, &plans)?;
+                Ok((changed, 0, modules.len() - changed))
+            } else {
+                Ok(match crate::state::apply_add(root, modules[0], &plans)? {
                     Action::Add => (0, 1, 0),
                     Action::Update => (1, 0, 0),
                     Action::Unchanged => (0, 0, 1),
                     Action::Conflict => unreachable!(),
                 })
             }
-            None => crate::state::apply_repin(root, selectors, &output.stdout)
-                .map(|changed| (changed, 0, selectors.len() - changed)),
-        };
+        });
         let (changed, added, unchanged) = counts.map_err(|error| {
             println!(
                 "LEDGER_ALIGN selectors_considered=0 changed=0 added=0 unchanged=0 conflicts=1"
@@ -175,23 +153,24 @@ mod deposit {
         selectors > 0 && report
     }
 
-    fn research_align(managed: &Path, args: &[OsString]) -> Result<Command, Failure> {
-        let first_freeze = matches!(args, [add, _, candidate, _]
-            if add == "--add" && candidate == "--candidate-lean-report");
+    fn research_align(args: &[OsString]) -> Result<(&Path, Vec<&str>, bool), Failure> {
+        let first_freeze = matches!(args, [add, module, candidate, report]
+            if add == "--add" && candidate == "--candidate-lean-report"
+            && !module.is_empty() && !report.is_empty() && !report.as_encoded_bytes().starts_with(b"--"));
         if !first_freeze && !valid_repin(args) {
             eprintln!("usage: trureturing-lean-deposit ledger-align (--add MODULE | --selector MODULE [--selector MODULE ...]) --candidate-lean-report REPORT");
             return Err(Failure(2));
         }
-        // The first-freeze writer honors the host's standalone measurement tool.
-        // The re-pin writer remeasures surviving declarations with recorded libraries.
-        let managed = if first_freeze {
-            managed.to_path_buf()
-        } else {
-            managed.with_file_name("repin-managed")
-        };
-        let mut command = cli(Some(&managed), "ledger-align");
-        command.args(args);
-        Ok(command)
+        let mut modules = Vec::new();
+        let mut report = None;
+        for pair in args.chunks_exact(2) {
+            if pair[0] == "--candidate-lean-report" {
+                report = Some(Path::new(&pair[1]));
+            } else {
+                modules.push(pair[1].to_str().ok_or(Failure(2))?);
+            }
+        }
+        Ok((report.ok_or(Failure(2))?, modules, !first_freeze))
     }
 
     impl Deposit<'_> {
@@ -333,20 +312,12 @@ mod deposit {
                     }
                 }
                 Membership::Absent => {
-                    let mut add = add_module(
-                        self.managed.as_deref(),
-                        self.module.as_ref(),
-                        REPORT.as_ref(),
-                    );
                     let label = format!("ledger-align --add {}", self.module);
                     if self.managed.is_some() {
                         eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
-                        apply_plan(
-                            add.env("STRATALINT_LEAN_REPORT", &self.report),
-                            Some(&self.module),
-                            &[],
-                        )?;
+                        apply_plan(&self.report, &[&self.module], false)?;
                     } else {
+                        let mut add = add_module(None, self.module.as_ref(), REPORT.as_ref());
                         self.step(&label, &mut add)?;
                     }
                     if self.frozen()? != Membership::Present {
@@ -478,21 +449,8 @@ mod deposit {
         }
         if let [verb, ledger_args @ ..] = args.as_slice() {
             if verb == "ledger-align" {
-                let managed = env::current_exe()?.with_file_name("managed");
-                let mut child = research_align(&managed, ledger_args)?;
-                if ledger_args[0] == "--add" {
-                    return apply_plan(
-                        &mut child,
-                        Some(ledger_args[1].to_str().ok_or(Failure(2))?),
-                        &[],
-                    );
-                }
-                let modules = ledger_args
-                    .chunks_exact(2)
-                    .filter(|pair| pair[0] == "--selector")
-                    .map(|pair| pair[1].to_str().ok_or(Failure(2)))
-                    .collect::<Result<Vec<_>, _>>()?;
-                return apply_plan(&mut child, None, &modules);
+                let (report, modules, repin) = research_align(ledger_args)?;
+                return apply_plan(report, &modules, repin);
             }
         }
         let (required, args) = match args.as_slice() {
@@ -548,16 +506,20 @@ mod deposit {
     mod tests {
         use super::*;
 
-        fn command(args: &[&str]) -> Result<Command, Failure> {
+        fn command(args: &[&str]) -> Result<(PathBuf, Vec<String>, bool), Failure> {
             let args: Vec<_> = args.iter().map(OsString::from).collect();
-            research_align(Path::new("installed package/managed"), &args)
+            let (report, modules, repin) = research_align(&args)?;
+            Ok((
+                report.into(),
+                modules.into_iter().map(str::to_owned).collect(),
+                repin,
+            ))
         }
 
         #[test]
-        fn research_ledger_forwards_repin_and_first_freeze_arguments() {
-            for (directory, args) in [
+        fn research_ledger_preserves_repin_and_first_freeze_arguments() {
+            for (args, modules, repin) in [
                 (
-                    "repin-managed",
                     &[
                         "--selector",
                         "D5/Z.lean",
@@ -566,34 +528,35 @@ mod deposit {
                         "--candidate-lean-report",
                         "scoped report.json",
                     ][..],
+                    vec!["D5/Z.lean", "D5/A.lean"],
+                    true,
                 ),
                 (
-                    "repin-managed",
                     &[
                         "--candidate-lean-report",
-                        "report.json",
+                        "scoped report.json",
                         "--selector",
                         "D5/A.lean",
                     ],
+                    vec!["D5/A.lean"],
+                    true,
                 ),
                 (
-                    "managed",
                     &[
                         "--add",
                         "D5/A.lean",
                         "--candidate-lean-report",
-                        "report.json",
+                        "scoped report.json",
                     ],
+                    vec!["D5/A.lean"],
+                    false,
                 ),
             ] {
-                let child = command(args).unwrap_or_else(|_| panic!("rejected {args:?}"));
-                assert_eq!(child.get_program(), "dotnet");
-                assert!(child.get_args().eq([
-                    format!("installed package/{directory}/StrataLint.dll").as_str(),
-                    "ledger-align"
-                ]
-                .into_iter()
-                .chain(args.iter().copied())));
+                let (file, selected, refresh) =
+                    command(args).unwrap_or_else(|_| panic!("rejected {args:?}"));
+                assert_eq!(file, Path::new("scoped report.json"));
+                assert_eq!(selected, modules);
+                assert_eq!(refresh, repin);
             }
         }
 

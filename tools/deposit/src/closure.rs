@@ -33,7 +33,7 @@ fn classify(present: bool, read: bool, imports: bool, declarations: bool) -> Ver
 pub use stream::{check, report};
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use stream::parse;
+pub(crate) use stream::{parse, Report, ReportModule};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (module_order && import_order && error_order && declarations)
@@ -65,31 +65,39 @@ mod stream {
         extra: Extra,
         pub module: String,
         pub source_path: String,
-        #[serde(rename = "source_sha256")]
-        _sha: String,
-        imports: Vec<String>,
+        pub source_sha256: String,
+        pub imports: Vec<String>,
         pub declarations: Vec<ReportDeclaration>,
         #[serde(default)]
         information_registration_errors: Vec<String>,
         #[serde(rename = "information_templates")]
         _templates: Option<serde::de::IgnoredAny>,
-        #[serde(rename = "utility_refutation")]
-        _refutation: Option<serde::de::IgnoredAny>,
+        pub utility_refutation: Option<Refutation>,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct Refutation {
+        #[serde(flatten)]
+        pub extra: Extra,
+        pub claim_gid: String,
+        pub result_gid: String,
+        pub claim_source_path: String,
+        pub claim_source_sha256: String,
+        #[serde(rename = "is_closed_negation")]
+        _closed: bool,
     }
 
     #[derive(Deserialize)]
     pub(crate) struct ReportDeclaration {
         #[serde(flatten)]
         extra: Extra,
-        #[serde(rename = "name")]
-        _name: String,
+        pub name: String,
         pub kind: String,
-        #[serde(rename = "include_in_statement")]
-        _included: bool,
+        pub include_in_statement: bool,
         pub name_key: String,
         pub type_sha256: String,
         pub statement_id: String,
-        axioms: Vec<String>,
+        pub axioms: Vec<String>,
     }
 
     fn before(left: &str, right: &str) -> bool {
@@ -168,6 +176,30 @@ mod stream {
         read: bool,
         imports: Vec<String>,
         declarations: Vec<Declaration>,
+    }
+
+    impl ReportModule {
+        pub(crate) fn validate_closure(&self) -> Result<(), String> {
+            let valid = self.declarations.iter().all(|d| {
+                populated(&d.name)
+                    && populated(&d.name_key)
+                    && populated(&d.kind)
+                    && d.axioms.iter().all(|name| populated(name))
+            });
+            if classify(
+                true,
+                true,
+                self.imports.iter().all(|name| populated(name)),
+                valid,
+            ) != Verdict::Accepted
+            {
+                return Err(format!(
+                    "Lean environment report is malformed for {}.",
+                    self.source_path
+                ));
+            }
+            Ok(())
+        }
     }
 
     fn populated(value: &str) -> bool {

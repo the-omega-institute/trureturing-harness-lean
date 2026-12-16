@@ -40,12 +40,6 @@ jobs:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/deposit-dotnet
         with:
           global-json-file: pinned-tools-source/global.json
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing-tools
-          ref: a6401f1fa71fcf44ead56926dd0638da556bac37
-          path: repin-tools-source
-          persist-credentials: false
       - name: Build and exercise the binary
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/deposit-target
@@ -75,15 +69,6 @@ jobs:
           printf '%s  %s\n' "$CHECKER_SHA256" "$checker.tar.gz" | shasum -a 256 -c -
           tar -xzf "$checker.tar.gz" -C "$RUNNER_TEMP" trureturing-ci-check
           test -x "$checker"
-          for source in pinned-tools-source repin-tools-source; do
-            (
-              cd "$source"
-              TRURETURING_DEPOSIT_IDENTITIES="$verifier" \
-              TRURETURING_DEPOSIT_MEASUREMENTS="$binary" \
-                dotnet test tools/tests/StrataLint.Tests/StrataLint.Tests.csproj -c Release \
-                -p:RestoreLockedMode=true --filter FullyQualifiedName~LedgerAlignWriterTests
-            )
-          done
           asset="$RUNNER_TEMP/trureturing-lean-deposit-$PLATFORM"
           cp "$binary" "$asset"
           (
@@ -92,21 +77,16 @@ jobs:
               -p:UseAppHost=false -p:RestoreLockedMode=true "-p:PathMap=$PWD=/trureturing-tools" \
               --output "$RUNNER_TEMP/deposit-managed"
           )
-          (
-            cd repin-tools-source
-            dotnet publish tools/StrataLint.Cli/StrataLint.Cli.csproj -c Release --self-contained false \
-              -p:UseAppHost=false -p:RestoreLockedMode=true "-p:PathMap=$PWD=/trureturing-tools" \
-              --output "$RUNNER_TEMP/repin-managed"
-          )
           for archive in "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"; do
             python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$archive" \
               --checker "$checker" \
-              --verifier "$verifier" --source-root pinned-tools-source --repin-managed "$RUNNER_TEMP/repin-managed"
+              --verifier "$verifier" --source-root pinned-tools-source
           done
           cmp "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"
           mkdir "$RUNNER_TEMP/issued-deposit"
           tar -xzf "$asset.tar.gz" -C "$RUNNER_TEMP/issued-deposit"
           cmp "$binary" "$RUNNER_TEMP/issued-deposit/trureturing-lean-deposit"
+          test ! -e "$RUNNER_TEMP/issued-deposit/repin-managed"
           cmp "$verifier" "$RUNNER_TEMP/issued-deposit/trureturing-scoped-report"
           test -x "$RUNNER_TEMP/issued-deposit/trureturing-scoped-report"
           cmp "$checker" "$RUNNER_TEMP/issued-deposit/trureturing-ci-check"

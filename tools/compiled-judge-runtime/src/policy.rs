@@ -126,3 +126,12 @@ pub fn report_digest(key: &[u8]) -> bool {
     }
     true
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (!same && named && consistent && key.len() == 64 &&
+        forall|i: int| 0 <= i < key.len() ==>
+            (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub fn accepts_report_parent(same: bool, named: bool, key: &[u8], consistent: bool) -> bool {
+    !same && named && consistent && report_digest(key)
+}

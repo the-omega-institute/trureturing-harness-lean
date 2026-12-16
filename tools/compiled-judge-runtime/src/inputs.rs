@@ -9,6 +9,15 @@ type Names = BTreeSet<String>;
 type Graph = BTreeMap<String, Names>;
 type Keys = BTreeMap<String, String>;
 
+pub fn report_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    })
+}
+
 // A reference to a compiler-only input outside the selected graph is a leaf.
 // Cyclic utility references leave only their downstream component unscheduled.
 fn order(graph: &Graph) -> Vec<&str> {
@@ -112,6 +121,42 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let digest = fact_key(&producer, name, own, bindings);
             keys.insert(name.to_owned(), digest);
         }
+    }
+    serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
+    Ok(())
+}
+
+// A worker owns only some reports. Parents on another lane have no local
+// inputs, but every use of a given parent must agree on its protected key.
+pub fn assigned() -> Result<(), Box<dyn Error>> {
+    let (producer, writes, inputs, assigned): (Option<String>, Keys, Keys, BTreeMap<String, Keys>) =
+        serde_json::from_reader(io::stdin().lock())?;
+    if !writes.keys().eq(inputs.keys()) || !writes.keys().eq(assigned.keys()) {
+        return Err("incomplete report assignment".into());
+    }
+    let mut keys = writes.clone();
+    let mut graph = Graph::new();
+    for (name, deps) in assigned {
+        let own = &inputs[&name];
+        if !report_name(&name) || !policy::report_digest(own.as_bytes()) {
+            return Err("invalid report input".into());
+        }
+        for (parent, value) in &deps {
+            if !policy::accepts_report_parent(
+                name == *parent,
+                report_name(parent),
+                value.as_bytes(),
+                keys.get(parent).is_none_or(|key| key == value),
+            ) {
+                return Err("invalid or inconsistent report parent input".into());
+            }
+            keys.insert(parent.clone(), value.clone());
+        }
+        let bindings = deps.iter().map(|(p, k)| (p.as_str(), k.as_str())).collect();
+        if fact_key(&producer, &name, own, bindings) != writes[&name] {
+            return Err("report fact differs from its protected input".into());
+        }
+        graph.insert(name, deps.into_keys().collect());
     }
     serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
     Ok(())

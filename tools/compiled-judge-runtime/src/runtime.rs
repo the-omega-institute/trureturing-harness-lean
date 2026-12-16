@@ -454,14 +454,9 @@ mod native {
         };
         let roots = read_names("roots").ok_or("invalid PR Report selection")?;
         let members = read_names("members").ok_or("invalid PR Report selection")?;
-        let names_valid = roots.union(&members).all(|name| {
-            name.split('.').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            })
-        });
+        let names_valid = roots
+            .union(&members)
+            .all(|name| crate::inputs::report_name(name));
         if !crate::policy::accepts_report_selection(names_valid, roots.difference(&members).count())
         {
             return Err("invalid PR Report selection".into());
@@ -661,6 +656,12 @@ mod native {
             return make_proxy(&args);
         }
         match args.as_slice() {
+            [flag] if flag == "report-assigned-facts" => {
+                if let Err(error) = crate::inputs::assigned() {
+                    eprintln!("report-assigned-facts: {error}");
+                    return 1;
+                }
+            }
             [flag] if flag == "report-fact-inputs" => {
                 if let Err(error) = crate::inputs::run() {
                     eprintln!("report-fact-inputs: {error}");
@@ -673,7 +674,9 @@ mod native {
                     return 1;
                 }
             }
-            [flag] if flag == "--help" => println!("{USAGE}"),
+            [flag] if flag == "--help" => println!(
+                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers"
+            ),
             [flag] if flag == "--version" => {
                 println!(
                     "trureturing-compiled-judge-runtime {}",

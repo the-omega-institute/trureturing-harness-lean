@@ -4071,7 +4071,15 @@ fn select_compiler_archive() {
         "git",
         r#"#!/bin/sh
 case "$*" in
-  "--no-optional-locks -C . status "*) exit 0 ;;
+  "--no-optional-locks -C . status "*)
+    if [ -n "$RACE" ]; then
+      for file in lean-module-promotion-*/selected/ir/B.c; do
+        if [ -f "$file" ]; then
+          printf concurrent > "$RACE"
+        fi
+      done
+    fi
+    exit 0 ;;
   "--no-optional-locks -C . rev-parse --verify HEAD") echo "$SOURCE" ;;
   *) exit 1 ;;
 esac
@@ -4116,7 +4124,7 @@ esac
         "C":{"build":".","extra_builds":["native"],"plugin_input":true,"paths":["ir/C.c","native/ir/C.c"]},
         (plugin):{"build":".","paths":["lib/trureturing_OmegaChecks_InitCompiler.dll"],"plugin_input":true}
     });
-    let pack = |manifest: &Value, trace: &[u8]| {
+    let pack = |manifest: &Value, trace: &[u8], bad_mode: bool| {
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
@@ -4124,6 +4132,9 @@ esac
         let mut add = |name: &str, data: &[u8]| {
             let mut h = tar::Header::new_gnu();
             h.set_mode(0o644);
+            if bad_mode && name == "ir/B.c" {
+                h.as_gnu_mut().unwrap().mode[0] = b'x';
+            }
             h.set_size(data.len() as u64);
             tar.append_data(&mut h, name, data).unwrap();
         };
@@ -4141,7 +4152,7 @@ esac
         }
         tar.into_inner().unwrap().finish().unwrap()
     };
-    let bytes = pack(&manifest, b"");
+    let bytes = pack(&manifest, b"", false);
     let sha = format!("{:x}", Sha256::digest(&bytes));
     let archive = dir.file("archive", &bytes);
     let row = json!({"key":"X.tar.gz","asset":"X.tar.gz","sha256":sha,"bytes":bytes.len(),"version":version,"members":["A","B","C",plugin]});
@@ -4301,7 +4312,7 @@ esac
         } else {
             serde_json::to_vec(&json!({"outputs":outputs})).unwrap()
         };
-        let bytes = pack(&files, &trace);
+        let bytes = pack(&files, &trace, false);
         let mut record = row.clone();
         record["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
         record["bytes"] = json!(bytes.len());
@@ -4337,6 +4348,86 @@ esac
                 assert_eq!(v["skipped"], if valid { json!([]) } else { json!(["B"]) });
             } else {
                 assert!(result.stdout.is_empty());
+            }
+            if coherent && matches!(case, "complete" | "missing-hash" | "extra") {
+                let dest = dir.0.join(format!("stage-{case}-{candidates}"));
+                let stage_request = json!({"members":["A","B"],"candidates":candidates});
+                let mut command =
+                    Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+                command
+                    .env_clear()
+                    .current_dir(&dir.0)
+                    .arg("stage-compiler-archive")
+                    .arg(dir.file("plan", plan.to_string()))
+                    .arg(dir.file("receipts", "{}"))
+                    .arg(&owner)
+                    .arg(&archive)
+                    .arg(dir.file("stage-request", stage_request.to_string()))
+                    .arg(&dest)
+                    .env("SOURCE", &source)
+                    .env("PATH", &dir.0);
+                let staged = command.output().unwrap();
+                assert_eq!(
+                    staged.status.success(),
+                    result.status.success(),
+                    "{case} {staged:?}"
+                );
+                assert_eq!(staged.stdout, result.stdout);
+                if !staged.status.success() {
+                    assert!(!dest.exists());
+                    continue;
+                }
+                let artifact = dest.join("lib/lean/A.olean");
+                assert_eq!(fs::read(&artifact).unwrap(), b"example");
+                assert_eq!(
+                    fs::metadata(&artifact).unwrap().permissions().mode() & 0o777,
+                    0o644
+                );
+                assert_eq!(
+                    fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_eq!(dest.join("ir/B.c").is_file(), valid);
+                assert_eq!(dest.join("native/ir/B.c").is_file(), case == "extra");
+                assert!(!dest.join("ir/C.c").exists());
+                fs::write(&artifact, b"local").unwrap();
+                assert!(!command.output().unwrap().status.success());
+                assert_eq!(fs::read(&artifact).unwrap(), b"local");
+                if case == "complete" && !candidates {
+                    let check_cleanup = || {
+                        assert!(fs::read_dir(&dir.0).unwrap().all(|item| {
+                            !item
+                                .unwrap()
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("lean-module-promotion-")
+                        }));
+                    };
+                    fs::remove_dir_all(&dest).unwrap();
+                    let raced = command.env("RACE", &dest).output().unwrap();
+                    assert!(!raced.status.success());
+                    assert!(raced.stdout.is_empty());
+                    assert_eq!(fs::read(&dest).unwrap(), b"concurrent");
+                    check_cleanup();
+                    fs::remove_file(&dest).unwrap();
+                    let bad = pack(&files, &trace, true);
+                    let mut broken = plan.clone();
+                    let row = &mut broken["compiler_dag"]["seeds"]["rows"][&owner];
+                    row["sha256"] = json!(format!("{:x}", Sha256::digest(&bad)));
+                    row["bytes"] = json!(bad.len());
+                    dir.file("plan", broken.to_string());
+                    fs::write(&archive, bad).unwrap();
+                    let failed = command.env_remove("RACE").output().unwrap();
+                    assert!(!failed.status.success());
+                    assert!(failed.stdout.is_empty());
+                    assert!(
+                        String::from_utf8_lossy(&failed.stderr).contains("mode"),
+                        "{failed:?}"
+                    );
+                    assert!(!dest.exists());
+                    check_cleanup();
+                    fs::write(&archive, &bytes).unwrap();
+                }
             }
         }
     }

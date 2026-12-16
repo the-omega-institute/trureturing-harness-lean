@@ -780,10 +780,17 @@ fn main() -> ExitCode {
         return module_promotion::runtime::fetch_command(&args[1..]);
     }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-archive-inventory") {
-        return module_promotion::runtime::inventory_command(&args[1..], None);
+        return module_promotion::runtime::inventory_command(&args[1..], None, None);
     }
     if matches!(args.as_slice(),[cmd,_,_,_,_,_] if cmd=="select-compiler-archive") {
-        return module_promotion::runtime::inventory_command(&args[1..5], Some(&args[5]));
+        return module_promotion::runtime::inventory_command(&args[1..5], Some(&args[5]), None);
+    }
+    if matches!(args.as_slice(),[cmd,_,_,_,_,_,_] if cmd=="stage-compiler-archive") {
+        return module_promotion::runtime::inventory_command(
+            &args[1..5],
+            Some(&args[5]),
+            Some(&args[6]),
+        );
     }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-lane-layout") {
         return compiler_pending::runtime::lane_command(&args[1..]);

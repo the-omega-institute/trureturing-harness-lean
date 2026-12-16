@@ -30,7 +30,7 @@ pub mod runtime {
         receipt_metadata,
         runtime::{
             ArchivePlan, MemberRequest, Scratch, apply_restore, checked_compiler_plan, field,
-            plugin_paths, save_unit, verify_checkout,
+            plugin_paths, save_unit, share_snapshot, verify_checkout,
         },
     };
     use serde_json::{Value, json};
@@ -52,10 +52,7 @@ pub mod runtime {
         let extra = module["extra_builds"]
             .as_array()
             .ok_or("invalid backend list")?;
-        let shared = module["shared_builds"]
-            .as_array()
-            .ok_or("invalid shared list")?;
-        Ok(extra.is_empty() && shared.is_empty())
+        Ok(extra.is_empty())
     }
 
     fn valid_name(name: &str) -> bool {
@@ -71,11 +68,12 @@ pub mod runtime {
         let mut traces = BTreeMap::new();
         for name in scope {
             let root = field(&modules[name], "build")?;
-            let mut paths = vec![
-                PathBuf::from(root)
-                    .join("lib/lean")
-                    .join(name.replace('.', "/") + ".trace"),
-            ];
+            let shared = names(&modules[name]["shared_builds"])?;
+            let stem = name.replace('.', "/") + ".trace";
+            let mut paths: Vec<_> = std::iter::once(root)
+                .chain(shared.iter().map(String::as_str))
+                .map(|dir| PathBuf::from(dir).join("lib/lean").join(&stem))
+                .collect();
             if modules[name]["plugin_input"] == true {
                 paths.extend(
                     plugin_paths(name, root, false)
@@ -384,8 +382,20 @@ pub mod runtime {
             build_roots(&modules, &names(&unit["roots"])?)?;
             build_plugins(&modules, &members)?;
             check()?;
-            pinned.extend(trace_identities(&modules, &members)?);
-            let saved = save_unit(&source, &plan, &modules, row, key, None)?;
+            let saved = save_unit(
+                &source,
+                &plan,
+                &modules,
+                row,
+                key,
+                None,
+                |root, files, manifest| {
+                    share_snapshot(root, files, &modules, manifest)?;
+                    check()?;
+                    pinned.extend(trace_identities(&modules, &members)?);
+                    Ok(())
+                },
+            )?;
             select_row(&mut selected, key, &saved, &members);
             for name in members {
                 if !installed.contains(&name) {

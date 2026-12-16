@@ -4937,6 +4937,7 @@ esac
                 "lib/lean/B.trace"
             });
             let original_pin = fs::read(&pin).unwrap();
+            let shared = build.join("shared/lib/lean/B.trace");
             for (job, code, events) in [
                 ("complete", 0, ""),
                 ("strict", 5, ""),
@@ -4945,9 +4946,15 @@ esac
                 ("fail", 1, "lookup\nbuild\n"),
                 ("broken-plugin", 1, "lookup\nbuild\nplugin\n"),
                 ("build", 0, "lookup\nbuild\nput\n"),
+                ("overlap", 1, "lookup\nbuild\n"),
+                ("shared-full", 1, "lookup\nbuild\n"),
+                ("shared", 0, "lookup\nbuild\nput\n"),
+                ("shared-drift", 1, "lookup\nbuild\nput\nlookup\nbuild\n"),
                 ("drift", 1, "lookup\nbuild\nput\nlookup\nbuild\n"),
             ] {
-                if job == "broken-plugin" && !is_plugin {
+                if (job == "broken-plugin" && !is_plugin)
+                    || (matches!(job, "overlap" | "shared-full") && is_plugin)
+                {
                     continue;
                 }
                 let events = if is_plugin {
@@ -4957,13 +4964,22 @@ esac
                 };
                 let mut worker = Command::new(command.get_program());
                 let mut input = assigned.clone();
+                dir.file("assignment", json!([key]).to_string());
+                if job.starts_with("shared") {
+                    input["compiler_dag"]["modules"]["B"][5] = json!(["shared"]);
+                    fs::create_dir_all(shared.parent().unwrap()).unwrap();
+                    fs::write(&shared, "stale").unwrap();
+                }
+                if job == "overlap" {
+                    input["compiler_dag"]["modules"]["B"][5] = json!(["."]);
+                }
                 if job == "strict" {
                     input["compiler_dag"]["modules"]["B"][3] = json!(["native"]);
                 }
                 if job == "missing" {
                     input["compiler_dag"]["units"][&key]["deps"] = json!(["unknown"]);
                 }
-                if job == "drift" {
+                if job.ends_with("drift") {
                     let next = format!(
                         "{:x}",
                         Sha256::digest(
@@ -4992,6 +5008,14 @@ esac
                 }
                 let result = worker
                     .env("GITHUB_REPOSITORY", repo)
+                    .env(
+                        "LEAN_CACHE_COMPILER_RESTORE_MIN_FREE_MIB",
+                        if job == "shared-full" {
+                            "1000000000"
+                        } else {
+                            "512"
+                        },
+                    )
                     .env("GITHUB_REF", "refs/heads/dev")
                     .env("GITHUB_REF_PROTECTED", "true")
                     .env(
@@ -5005,14 +5029,28 @@ esac
                     .env("SIZE", data.len().to_string())
                     .env("SHA", row["sha256"].as_str().unwrap())
                     .env("LEAN_COMPILER_UNIT_LOOKUP", "1")
-                    .env("PIN", &pin)
-                    .env("JOB", job)
+                    .env("PIN", if job == "shared-drift" { &shared } else { &pin })
+                    .env("JOB", if job == "shared-drift" { "drift" } else { job })
                     .output()
                     .unwrap();
                 assert_eq!(result.status.code(), Some(code), "{job} {result:?}");
                 assert_eq!(fs::read_to_string(marker).unwrap(), events, "{job}");
                 assert_eq!(target.exists(), code == 0);
-                if job == "drift" {
+                if job == "shared-full" {
+                    assert_eq!(fs::read(&shared).unwrap(), b"stale");
+                    assert!(
+                        String::from_utf8_lossy(&result.stderr).contains("No space left"),
+                        "{result:?}"
+                    );
+                }
+                if job == "shared" {
+                    assert_eq!(fs::read(&shared).unwrap(), trace);
+                    assert_eq!(
+                        fs::read(build.join("shared/ir/B.c")).unwrap(),
+                        fs::read(build.join("ir/B.c")).unwrap()
+                    );
+                }
+                if job.ends_with("drift") {
                     assert!(
                         String::from_utf8_lossy(&result.stderr)
                             .contains("Lake changed a pinned compiler prerequisite"),

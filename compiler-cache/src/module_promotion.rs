@@ -397,6 +397,13 @@ fn restore_module(conflicts: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (!primary && !root)
+))]
+fn distinct_overlay(primary: bool, root: bool) -> bool {
+    !primary && !root
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (regular && unchanged && bytes == copied)
 ))]
 fn packable(regular: bool, unchanged: bool, bytes: u64, copied: u64) -> bool {
@@ -2856,6 +2863,7 @@ pub mod runtime {
     }
 
     fn copy_overlay(
+        source_root: &std::path::Path,
         dest: &std::path::Path,
         source: &std::path::Path,
         target: &std::path::Path,
@@ -2866,7 +2874,11 @@ pub mod runtime {
         use rustix::io::Errno;
         let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let parent = |path: &std::path::Path, create: bool| -> Result<_> {
-            let mut dir = open(dest, flags, Mode::empty())?;
+            let mut dir = open(
+                if create { dest } else { source_root },
+                flags,
+                Mode::empty(),
+            )?;
             for part in path.parent().ok_or("invalid compiler path")?.iter() {
                 dir = match openat(&dir, part, flags, Mode::empty()) {
                     Err(Errno::NOENT) if create => {
@@ -2925,6 +2937,70 @@ pub mod runtime {
         copied
     }
 
+    fn add_overlays(
+        overlays: &mut BTreeMap<PathBuf, PathBuf>,
+        module: &Value,
+        files: &Value,
+    ) -> Result<()> {
+        let primary = std::path::Path::new(field(module, "build")?);
+        for overlay in module["shared_builds"]
+            .as_array()
+            .ok_or("missing shared builds")?
+        {
+            let overlay = std::path::Path::new(overlay.as_str().ok_or("invalid shared build")?);
+            if !distinct_overlay(overlay == primary, overlay == std::path::Path::new(".")) {
+                return Err("shared compiler output overlaps ordinary build".into());
+            }
+            for item in files.as_array().ok_or("missing staged paths")? {
+                let path = std::path::Path::new(item.as_str().ok_or("invalid staged path")?);
+                let relative = if primary == std::path::Path::new(".") {
+                    path
+                } else {
+                    path.strip_prefix(primary)?
+                };
+                let target = overlay.join(relative);
+                if target == path || overlays.insert(target, path.to_owned()).is_some() {
+                    return Err("overlapping shared compiler outputs".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_overlays(
+        overlays: &BTreeMap<PathBuf, PathBuf>,
+        manifest: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        if !overlays.is_empty() {
+            for member in manifest.values() {
+                for file in member["paths"].as_array().ok_or("missing compiler paths")? {
+                    let path = std::path::Path::new(file.as_str().ok_or("invalid compiler path")?);
+                    if overlays.contains_key(path) {
+                        return Err("shared target is an ordinary compiler output".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn share_snapshot(
+        root: &std::path::Path,
+        files: &std::path::Path,
+        modules: &Value,
+        manifest: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        let mut overlays = BTreeMap::new();
+        for (name, member) in manifest {
+            add_overlays(&mut overlays, &modules[name], &member["paths"])?;
+        }
+        check_overlays(&overlays, manifest)?;
+        for (target, source) in overlays {
+            copy_overlay(files, root, &source, &target)?;
+        }
+        Ok(())
+    }
+
     fn install_selected(
         dest: &std::path::Path,
         stage: &std::path::Path,
@@ -2965,52 +3041,20 @@ pub mod runtime {
                 }
             }
             if restore_module(blocked) {
-                let primary = std::path::Path::new(field(module, "build")?);
-                for overlay in module["shared_builds"]
-                    .as_array()
-                    .ok_or("missing shared builds")?
-                {
-                    let overlay =
-                        std::path::Path::new(overlay.as_str().ok_or("invalid shared build")?);
-                    if overlay == primary || overlay == std::path::Path::new(".") {
-                        return Err("shared compiler output overlaps ordinary build".into());
-                    }
-                    for item in files.as_array().ok_or("missing staged paths")? {
-                        let path =
-                            std::path::Path::new(item.as_str().ok_or("invalid staged path")?);
-                        let relative = if primary == std::path::Path::new(".") {
-                            path
-                        } else {
-                            path.strip_prefix(primary)?
-                        };
-                        let target = overlay.join(relative);
-                        if target == path || overlays.insert(target, path.to_owned()).is_some() {
-                            return Err("overlapping shared compiler outputs".into());
-                        }
-                    }
-                }
+                add_overlays(&mut overlays, module, files)?;
                 install.extend(missing);
                 restored.insert(name.clone(), extra);
             } else {
                 conflicts.insert(name.clone());
             }
         }
-        if !overlays.is_empty() {
-            for member in manifest.values() {
-                for file in member["paths"].as_array().ok_or("missing compiler paths")? {
-                    let path = std::path::Path::new(file.as_str().ok_or("invalid compiler path")?);
-                    if overlays.contains_key(path) {
-                        return Err("shared target is an ordinary compiler output".into());
-                    }
-                }
-            }
-        }
+        check_overlays(&overlays, manifest)?;
         result["restored"] = json!(restored);
         result["conflicts"] = json!(conflicts);
         verify_checkout(source)?;
         crate::scoped_install::install(dest, stage, &install)?;
         for (target, source) in overlays {
-            copy_overlay(dest, &source, &target)?;
+            copy_overlay(dest, dest, &source, &target)?;
         }
         Ok(result)
     }
@@ -3568,7 +3612,7 @@ pub mod runtime {
             key,
         )?;
         let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
-        save_unit(&source, &plan, &modules, row, key, dest)
+        save_unit(&source, &plan, &modules, row, key, dest, |_, _, _| Ok(()))
     }
 
     pub(crate) fn save_unit(
@@ -3578,6 +3622,11 @@ pub mod runtime {
         mut row: Value,
         key: &str,
         dest: Option<PathBuf>,
+        before_save: impl FnOnce(
+            &std::path::Path,
+            &std::path::Path,
+            &BTreeMap<String, Value>,
+        ) -> Result<()>,
     ) -> Result<Value> {
         if dest
             .as_ref()
@@ -3607,6 +3656,7 @@ pub mod runtime {
         row["sha256"] = json!(format!("{:x}", digest.finalize()));
         row["version"] = plan["version"].clone();
         verify_checkout(source)?;
+        before_save(&root, &scratch.0.join("files"), &manifest)?;
         if let Some(dest) = dest {
             fs::hard_link(archive, dest)?;
         } else {

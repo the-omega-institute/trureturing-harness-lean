@@ -142,3 +142,38 @@ pub fn accepts_report_parent(same: bool, named: bool, key: &[u8], consistent: bo
 pub fn compose_report(raw: bool, ready: usize, parents: usize) -> bool {
     raw && ready == parents
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (header.len() == 75 && key.len() == 64 &&
+        header@[0] == 31 && header@[1] == 139 && header@[2] == 8 && header@[3] == 8 &&
+        header@[74] == 0 && (forall|i: int| 0 <= i < key.len() ==>
+            (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102) && header@[10+i] == key@[i])),
+))]
+pub fn report_header(header: &[u8], key: &[u8]) -> bool {
+    if header.len() != 75
+        || !report_digest(key)
+        || header[0] != 31
+        || header[1] != 139
+        || header[2] != 8
+        || header[3] != 8
+        || header[74] != 0
+    {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            header.len() == 75,
+            key.len() == 64,
+            i <= key.len(),
+            forall|j: int| 0 <= j < i ==> header@[10+j] == #[trigger] key@[j],
+        decreases key.len() - i,
+    ))]
+    while i < key.len() {
+        if header[10 + i] != key[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

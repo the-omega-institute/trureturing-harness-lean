@@ -1132,6 +1132,71 @@ sys.exit(17)
         assert_eq!(answer[0]["\u{1f600}"], format!("{digest:x}"));
     }
 
+    fn report_archives() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let key = "a".repeat(64);
+        let address = format!("sha256:{key}");
+        let candidate = json!([
+            "candidates",
+            [
+                ["A", "first", "uploaded", 75, address],
+                ["A", "second", "uploaded", 75, address],
+                ["B", "one", "uploaded", 75, address],
+                ["B", "two", "uploaded", 76, address],
+                ["C", "one", "uploaded", 75, address],
+                [
+                    "C",
+                    "two",
+                    "uploaded",
+                    75,
+                    format!("sha256:{}", "b".repeat(64))
+                ],
+                ["D", "one", "uploaded", 74, address],
+                ["E", "one", "uploaded", true, address],
+                ["F", "one", "draft", 80, address],
+                ["G", "one", "uploaded", 80, address.to_uppercase()]
+            ]
+        ]);
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{candidate}").unwrap();
+        let mut header = vec![31, 139, 8, 8, 0, 0, 0, 0, 0, 0];
+        header.extend_from_slice(key.as_bytes());
+        header.push(0);
+        let mut bad_flag = header.clone();
+        bad_flag[3] = 0;
+        let mut bad_end = header.clone();
+        bad_end[74] = 1;
+        let mut wrong = header.clone();
+        wrong[12] = b'b';
+        for (i, bytes) in [&header[..], &header[..74], &bad_flag, &bad_end, &wrong]
+            .iter()
+            .enumerate()
+        {
+            let path = f.package.join(format!("sample-{i}"));
+            fs::write(&path, bytes).unwrap();
+            writeln!(input, "{}", json!(["fingerprint", [path, key]])).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(
+            json!(replies),
+            json!([{"A":["first",75,key]},true,false,false,false,false])
+        );
+    }
+
     fn report_frontiers() {
         let f = Fixture::new();
         let run = |command: &str, input: &str| {
@@ -1243,6 +1308,7 @@ sys.exit(17)
             pr_report_selection,
             report_frontiers,
             report_fact_inputs,
+            report_archives,
         ] {
             test();
         }

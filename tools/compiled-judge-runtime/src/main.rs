@@ -1,6 +1,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 #[cfg(not(verus_keep_ghost))]
+mod archives;
+#[cfg(not(verus_keep_ghost))]
 mod composition;
 #[cfg(not(verus_keep_ghost))]
 mod frontier;

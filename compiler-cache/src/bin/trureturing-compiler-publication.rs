@@ -823,6 +823,9 @@ fn main() -> ExitCode {
     if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-lane") {
         return compiler_pending::runtime::worker_command(&args[1..]);
     }
+    if matches!(args.as_slice(),[cmd,_,_] if cmd=="compose-compiler-matrix") {
+        return compiler_matrix::runtime::build(&args[1], &args[2]);
+    }
     if matches!(args.as_slice(),[cmd,_,_,_] if cmd=="select-compiler-matrix") {
         return compiler_matrix::runtime::run(&args[1], &args[2], &args[3]);
     }

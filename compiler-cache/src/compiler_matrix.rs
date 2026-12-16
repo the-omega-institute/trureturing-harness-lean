@@ -1,12 +1,33 @@
-//! Project one protected compiler dispatch onto a worker's inputs.
+//! Build one shared compiler dispatch and project it onto each worker's inputs.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (id > 0 && id <= 9007199254740991 && (units || shards) && !(units && shards))
+))]
+fn valid_job(id: u64, units: bool, shards: bool) -> bool {
+    id > 0 && id <= 9_007_199_254_740_991 && units != shards
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (!known || same)
+))]
+fn compatible_receipt(known: bool, same: bool) -> bool {
+    !known || same
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (jobs > 0 && jobs <= 256 && jobs == distinct)
+))]
+fn manifest(jobs: usize, distinct: usize) -> bool {
+    jobs > 0 && jobs <= 256 && jobs == distinct
+}
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (jobs > 0 && jobs <= 256 && jobs == distinct && jobs == bundled && selected && exclusive)
 ))]
 fn dispatch(jobs: usize, distinct: usize, bundled: usize, selected: bool, exclusive: bool) -> bool {
-    jobs > 0 && jobs <= 256 && jobs == distinct && jobs == bundled && selected && exclusive
+    manifest(jobs, distinct) && jobs == bundled && selected && exclusive
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
@@ -51,6 +72,67 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+    type Group = (u64, String, Vec<Value>, BTreeMap<String, Value>);
+
+    fn compose(input: &OsStr, output: &OsStr) -> Result<Value> {
+        let groups: Vec<Group> = serde_json::from_slice(&fs::read(input)?)?;
+        let mut jobs = Vec::new();
+        let mut batches = BTreeMap::new();
+        let mut shared = BTreeMap::<String, Value>::new();
+        for (id, phase, values, receipts) in groups {
+            if !valid_job(id, phase == "units", phase == "shards")
+                || batches.contains_key(&id.to_string())
+            {
+                return Err("invalid compiler matrix batch numbers or phase".into());
+            }
+            let mut seen = BTreeSet::new();
+            for value in &values {
+                let valid = if phase == "units" {
+                    value
+                        .as_str()
+                        .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
+                } else {
+                    value.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991)
+                };
+                if !valid || !seen.insert(value.to_string()) {
+                    return Err("invalid compiler matrix assignment".into());
+                }
+            }
+            if values.is_empty() {
+                return Err("empty compiler matrix assignment".into());
+            }
+            let mut keys = Vec::new();
+            for (key, row) in receipts {
+                if !lowercase_hex(key.as_bytes(), 64) || !row.is_object() {
+                    return Err("invalid matrix prerequisite receipts".into());
+                }
+                let previous = shared.get(&key);
+                if !compatible_receipt(previous.is_some(), previous == Some(&row)) {
+                    return Err(format!("conflicting compiler receipts for {key}").into());
+                }
+                keys.push(key.clone());
+                shared.entry(key).or_insert(row);
+            }
+            jobs.push(json!({"batch":id,"phase":phase}));
+            batches.insert(
+                id.to_string(),
+                json!({"phase":phase,"assignment":values,"receipts":keys}),
+            );
+        }
+        if !manifest(jobs.len(), batches.len()) {
+            return Err("a compiler matrix requires 1 to 256 distinct batches".into());
+        }
+        let data = crate::staged_compiler::runtime::wire_json(
+            &json!({"batches":batches,"receipts":shared}),
+        )?;
+        fs::write(output, data)?;
+        Ok(Value::Array(jobs))
+    }
+
+    pub fn build(input: &OsStr, output: &OsStr) -> ExitCode {
+        print_result(compose(input, output))
+    }
+
     fn select(plan: &OsStr, bundle: &OsStr, receipts: &OsStr) -> Result<Value> {
         let jobs: Vec<Job> = serde_json::from_str(&env::var("COMPILER_ASSIGNMENT")?)?;
         let id = env::var("COMPILER_BATCH")?;
@@ -61,9 +143,7 @@ pub(crate) mod runtime {
         let mut ids = BTreeSet::new();
         let mut selected = false;
         for job in &jobs {
-            if !(1..=9_007_199_254_740_991).contains(&job.batch)
-                || !matches!(job.phase.as_str(), "units" | "shards")
-            {
+            if !valid_job(job.batch, job.phase == "units", job.phase == "shards") {
                 return Err("invalid compiler matrix dispatch".into());
             }
             let key = job.batch.to_string();
@@ -143,13 +223,17 @@ pub(crate) mod runtime {
     }
 
     pub fn run(plan: &OsStr, bundle: &OsStr, receipts: &OsStr) -> ExitCode {
-        match select(plan, bundle, receipts) {
+        print_result(select(plan, bundle, receipts))
+    }
+
+    fn print_result(result: Result<Value>) -> ExitCode {
+        match result {
             Ok(result) => {
                 println!("{result}");
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("select compiler matrix: {err}");
+                eprintln!("compiler matrix: {err}");
                 ExitCode::FAILURE
             }
         }

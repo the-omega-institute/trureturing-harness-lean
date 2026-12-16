@@ -128,6 +128,45 @@ pub fn shard_row(request: serde_json::Value) -> Result<serde_json::Value, Box<dy
                            "artifact_kind":"report", "fingerprint":digest}))
 }
 
+pub fn unit_row(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+    use serde_json::json;
+    type Receipt = (String, String, u64);
+    type Unit = (String, Receipt, String, Vec<(String, String)>, Option<Keys>);
+    let (key, receipt, mathlib, mut members, facts): Unit = serde_json::from_value(request)?;
+    let digest = fingerprint(&mathlib, &mut members)?;
+    let names: Vec<_> = members.into_iter().map(|(name, _)| name).collect();
+    let valid_receipt = [&key, &receipt.0, &receipt.1]
+        .iter()
+        .all(|value| policy::report_digest(value.as_bytes()));
+    let bound = facts.as_ref().is_none_or(|values| {
+        values.iter().all(|(name, digest)| {
+            names.binary_search(name).is_ok() && policy::report_digest(digest.as_bytes())
+        })
+    });
+    if !policy::report_unit_inputs(
+        valid_receipt,
+        receipt.2,
+        facts.as_ref().map(Keys::len),
+        bound,
+    ) {
+        return Err("invalid report unit inputs".into());
+    }
+    let mut identity = vec![
+        json!("lean-report-unit-v1"),
+        json!(key),
+        json!(receipt),
+        json!(digest),
+    ];
+    let mut row = json!({"members":names,"compiler_receipt":receipt,"fingerprint":digest});
+    // Omitting facts preserves the identity of units published before fact composition.
+    if let Some(facts) = facts {
+        identity.push(json!(facts));
+        row["facts"] = json!(facts);
+    }
+    row["id"] = json!(ascii_digest(&serde_json::to_string(&identity)?));
+    Ok(row)
+}
+
 fn ascii_digest(raw: &str) -> String {
     let mut bytes = String::with_capacity(raw.len());
     for unit in raw.encode_utf16() {

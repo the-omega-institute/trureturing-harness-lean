@@ -6868,6 +6868,87 @@ echo '[]' > "$4"
     };
     let empty = run_lane(&task);
     assert!(empty.status.success(), "{empty:?}");
+    let batch = |input: &Value, assignment: Value, expected: bool| {
+        let receipt = dir.0.join("batch-result.json");
+        let prior = fs::read(&receipt).ok();
+        let out = Command::new(
+            std::env::var_os("STAGED_PUBLICATION_BINARY")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()),
+        )
+        .env_clear()
+        .current_dir(&dir.0)
+        .arg("run-compiler-shard-batch")
+        .arg(dir.file("batch-plan", input.to_string()))
+        .arg(dir.file("batch-assignment", assignment.to_string()))
+        .arg(dir.file("receipts", "{}"))
+        .arg(&receipt)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+        .env("SOURCE", &source)
+        .output()
+        .unwrap();
+        assert_eq!(out.status.success(), expected, "{out:?}");
+        if let Some(bytes) = prior {
+            assert!(!expected);
+            assert_eq!(fs::read(&receipt).unwrap(), bytes);
+            return;
+        }
+        assert_eq!(receipt.exists(), expected);
+        if expected {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(&receipt).unwrap()).unwrap(),
+                json!({"lanes":assignment})
+            );
+            fs::remove_file(receipt).unwrap();
+        }
+    };
+    batch(&task, json!([0]), true);
+    batch(&task, json!([0, 1]), false);
+    for invalid in [
+        json!([]),
+        json!([0, 0]),
+        json!([0, 2]),
+        json!([-1]),
+        json!(["0"]),
+    ] {
+        batch(&task, invalid, false);
+    }
+    batch(&plan, json!([0]), false);
+    fs::create_dir_all(dir.0.join("tools/scripts/worktree")).unwrap();
+    fs::create_dir_all(dir.0.join("Meta")).unwrap();
+    dir.file(
+        "Meta/tools-release.json",
+        json!({"sha256":"d".repeat(64)}).to_string(),
+    );
+    dir.file(
+        "tools/scripts/worktree/lean_module_cache.py",
+        r#"import sys
+from pathlib import Path
+assert sys.argv[1] == "worker"
+lane = sys.argv[sys.argv.index("--lane") + 1]
+assert Path(sys.argv[sys.argv.index("--output") + 1]).name == "compiler-shards-" + lane
+with open("lanes", "a") as log:
+    print(lane, file=log)
+sys.exit(1 if lane == "2" else 0)
+"#,
+    );
+    dir.file("tools/.release-sha256", "e".repeat(64));
+    batch(&plan, json!([0]), false);
+    dir.file("tools/.release-sha256", format!("{}\n", "d".repeat(64)));
+    batch(&plan, json!([0, 3]), false);
+    let mut malformed = plan.clone();
+    malformed["compiler_dag"]["coherent"] = json!("false");
+    batch(&malformed, json!([0]), false);
+    let existing = dir.file("batch-result.json", "original");
+    batch(&plan, json!([1]), false);
+    fs::remove_file(existing).unwrap();
+    batch(&task, json!([0]), true);
+    assert!(!dir.0.join("lanes").exists());
+    batch(&plan, json!([1, 0]), true);
+    batch(&plan, json!([0, 2, 1]), false);
+    assert_eq!(
+        fs::read_to_string(dir.0.join("lanes")).unwrap(),
+        "1\n0\n0\n2\n"
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
         json!({"compiled_modules":0,"saved_shards":0})

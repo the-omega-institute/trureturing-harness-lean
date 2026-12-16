@@ -31,13 +31,6 @@ pub fn select(wanted: bool, observed: Observed, indexed: bool) -> Action {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (directory && git && inherited && paths)
-))]
-pub fn matches_workspace(directory: bool, git: bool, inherited: bool, paths: bool) -> bool {
-    directory && git && inherited && paths
-}
-
 pub enum Entry {
     Judge,
     Frozen,

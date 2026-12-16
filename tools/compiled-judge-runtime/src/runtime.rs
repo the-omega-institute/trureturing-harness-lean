@@ -8,6 +8,12 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
 }
 
 #[cfg(verus_keep_ghost)]
+#[path = "runtime/native/frozen.rs"]
+mod frozen;
+#[cfg(verus_keep_ghost)]
+#[path = "runtime/native/prebuilt.rs"]
+mod prebuilt;
+#[cfg(verus_keep_ghost)]
 #[path = "runtime/native/public_build.rs"]
 mod public_build;
 

@@ -48,8 +48,11 @@ if command == "python3" and args == ["-B", "-"]:
     os.execv(sys.executable, [sys.executable, *args])
 step = {"python3": "prepare", "bash": "report", "mise": "report"}.get(command)
 if command == "mise" and args[:4] == ["--quiet", "config", "get", "--file"]:
-    assert Path(args[4]) == Path.cwd() / "Meta/research-deposit-ledger/mise.toml"
-    assert args[5] == 'tools."http:trureturing-lean-deposit".version'
+    if args[5] == 'tools."http:trureturing-lean-report".version':
+        assert Path(args[4]) == Path.cwd() / "Meta/frozen-membership/mise.toml"
+    else:
+        assert Path(args[4]) == Path.cwd() / "Meta/research-deposit-ledger/mise.toml"
+        assert args[5] == 'tools."http:trureturing-lean-deposit".version'
     print(Path(args[4]).read_text().strip())
     sys.exit(0)
 if command == "mise" and "trureturing-lean-deposit" in args:
@@ -242,6 +245,11 @@ if step == "align":
         profile.write_text("candidate\n")
         producer = managed / "StrataLint.Lean.dll"
         producer.touch()
+        self.assertIn("missing frozen report inspector version", run().stderr)
+        self.trace.unlink()
+        inspector = self.root / "Meta/frozen-membership/mise.toml"
+        inspector.parent.mkdir(parents=True)
+        inspector.write_text("scoped-version\n")
         for selected_producer in (producer, self.root / "explicit producer.dll"):
             if selected_producer != producer:
                 self.env["STRATALINT_LEAN_PRODUCER_DLL"] = str(selected_producer)
@@ -250,6 +258,9 @@ if step == "align":
             self.assertEqual(result.returncode, 0, result)
             calls = self.calls()
             self.assertEqual([call[0] for call in calls], ["prepare", "report", "align"])
+            self.assertEqual(calls[1][1][:8], ["-C", str(self.root.resolve() / "Meta/frozen-membership"),
+                             "exec", "http:trureturing-lean-report@scoped-version", "--",
+                             "/usr/bin/env", "-C", str(self.root.resolve())])
             observed = [Path(call[2]).resolve() for call in calls[:2]]
             self.assertEqual(observed, [selected_producer.resolve()] * 2, calls)
             if selected_producer != producer:

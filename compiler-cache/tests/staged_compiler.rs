@@ -46,6 +46,102 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn select_compiler_matrix() {
+    let dir = Fixture::new("compiler-matrix");
+    let source = "a".repeat(40);
+    let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+    let jobs = json!([{"batch":5,"phase":"units"},{"batch":7,"phase":"shards"}]);
+    let plan = dir.file("plan",json!({"kind":"compiler","source":source,"compiler_dag":{"units":{&a:{},&b:{}}},"lanes":[[],[]]}).to_string());
+    let bundle = json!({"batches":{
+        "5":{"phase":"units","assignment":[b,a],"receipts":[c]},
+        "7":{"phase":"shards","assignment":[1,0],"receipts":[]}},
+        "receipts":{&c:{"version":"verified"},&a:{"version":"unrelated"}}});
+    let path = dir.0.join("receipts");
+    let run = |batch: &str,
+               phase: &str,
+               list: &Value,
+               data: &Value,
+               extra: (&str, &str),
+               expected: Option<Value>| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .env("COMPILER_SOURCE", &source)
+            .env("COMPILER_BATCH", batch)
+            .env("COMPILER_BATCH_PHASE", phase)
+            .env("COMPILER_ASSIGNMENT", list.to_string())
+            .env(extra.0, extra.1)
+            .arg("select-compiler-matrix")
+            .arg(&plan)
+            .arg(dir.file("bundle", data.to_string()))
+            .arg(&path)
+            .output()
+            .unwrap();
+        if let Some(receipts) = expected {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                json!({"phase":phase,"assignment":data["batches"][batch]["assignment"]})
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+                receipts
+            );
+            fs::remove_file(&path).unwrap();
+        } else {
+            assert!(
+                !out.status.success() && out.stdout.is_empty() && !path.exists(),
+                "{out:?}"
+            );
+        }
+    };
+    let empty = ("COMPILER_RECEIPTS", "");
+    run(
+        "5",
+        "units",
+        &jobs,
+        &bundle,
+        empty,
+        Some(json!({&c:{"version":"verified"}})),
+    );
+    run("7", "shards", &jobs, &bundle, empty, Some(json!({})));
+    for (batch, phase) in [("05", "units"), ("5", "shards"), ("8", "units")] {
+        run(batch, phase, &jobs, &bundle, empty, None);
+    }
+    for extra in [
+        ("COMPILER_SOURCE", "wrong"),
+        ("COMPILER_RECEIPTS", "other"),
+        ("COMPILER_RECEIPT_DIGEST", "other"),
+    ] {
+        run("5", "units", &jobs, &bundle, extra, None);
+    }
+    for list in [
+        json!([jobs[0], jobs[0]]),
+        json!([jobs[0]]),
+        json!(Vec::from_iter(
+            (1..=257).map(|batch| json!({"batch":batch,"phase":"units"}))
+        )),
+    ] {
+        run("5", "units", &list, &bundle, empty, None);
+    }
+    for (field, value) in [
+        ("receipts", json!([c, c])),
+        ("receipts", json!([b])),
+        ("assignment", json!([])),
+        ("assignment", json!([a, a])),
+        ("assignment", json!([c])),
+        ("phase", json!("shards")),
+    ] {
+        let mut bad = bundle.clone();
+        bad["batches"]["5"][field] = value;
+        run("5", "units", &jobs, &bad, empty, None);
+    }
+    let mut bad = bundle;
+    bad["batches"]["7"]["assignment"] = json!([2]);
+    run("7", "shards", &jobs, &bad, empty, None);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn assemble_resolved_module_index() {
     let dir = Fixture::new("assemble");
     let source = "a".repeat(40);

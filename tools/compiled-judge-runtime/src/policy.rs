@@ -129,20 +129,6 @@ pub fn accepts_report_selection(names_valid: bool, missing_roots: usize) -> bool
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (member && !visited && !covered),
-))]
-pub fn request_report(member: bool, visited: bool, covered: bool) -> bool {
-    member && !visited && !covered
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (requested && includes_self),
-))]
-pub fn report_hit(requested: bool, includes_self: bool) -> bool {
-    requested && includes_self
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (key.len() == 64 && forall|i: int| 0 <= i < key.len() ==>
         (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
 ))]
@@ -192,131 +178,10 @@ pub fn accepts_report_parent(same: bool, named: bool, key: &[u8], consistent: bo
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (raw && ready == parents),
-))]
-pub fn compose_report(raw: bool, ready: usize, parents: usize) -> bool {
-    raw && ready == parents
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (regular && size > 0 && size <= 134217728),
-))]
-pub fn report_manifest(regular: bool, size: u64) -> bool {
-    regular && size > 0 && size <= 134217728
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (!occupied && !invalid_trace && !different),
-))]
-pub fn restore_member(occupied: bool, invalid_trace: bool, different: bool) -> bool {
-    !occupied && !invalid_trace && !different
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (complete && ((facts && paths == 4) || (!facts && paths == 3))),
-))]
-pub fn report_installable(complete: bool, facts: bool, paths: usize) -> bool {
-    complete && paths == if facts { 4 } else { 3 }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (members > 0 && !duplicate && valid),
-))]
-pub fn report_shard_inputs(members: usize, duplicate: bool, valid: bool) -> bool {
-    members > 0 && !duplicate && valid
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (valid_receipt && bytes > 0 && (facts.is_none() || (facts != Some(0usize) && bound))),
-))]
-pub fn report_unit_inputs(
-    valid_receipt: bool,
-    bytes: u64,
-    facts: Option<usize>,
-    bound: bool,
-) -> bool {
-    valid_receipt
-        && bytes > 0
-        && match facts {
-            None => true,
-            Some(count) => count > 0 && bound,
-        }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (characters <= 512),
-))]
-pub fn report_key_length(characters: usize) -> bool {
-    characters <= 512
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (requested && !candidate),
 ))]
 pub fn exact_report(requested: bool, candidate: bool) -> bool {
     requested && !candidate
-}
-
-pub enum PublishedReport {
-    Restore,
-    Candidate,
-    Skip,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == PublishedReport::Restore) <==> (current && (separate || reports) && matching),
-    (result == PublishedReport::Candidate) <==> (current && separate && !matching && capture),
-    (result == PublishedReport::Skip) <==> (!current || (!separate && !reports)
-        || (!matching && (!separate || !capture))),
-))]
-pub fn published_report(
-    current: bool,
-    separate: bool,
-    reports: bool,
-    matching: bool,
-    capture: bool,
-) -> PublishedReport {
-    if !current || (!separate && !reports) {
-        PublishedReport::Skip
-    } else if matching {
-        PublishedReport::Restore
-    } else if separate && capture {
-        PublishedReport::Candidate
-    } else {
-        PublishedReport::Skip
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (source && expected == present && (!expected || bound)),
-))]
-pub fn report_source(source: bool, expected: bool, present: bool, bound: bool) -> bool {
-    source && expected == present && (!expected || bound)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == (key.len() == 16 && forall|i: int| 0 <= i < key.len() ==>
-        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
-))]
-pub fn lake_hash(key: &[u8]) -> bool {
-    if key.len() != 16 {
-        return false;
-    }
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            i <= key.len(),
-            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] key@[j] <= 57 || 97 <= key@[j] <= 102),
-        decreases key.len() - i,
-    ))]
-    while i < key.len() {
-        let c = key[i];
-        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures

@@ -1,244 +1,295 @@
-use crate::policy;
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::error::Error;
-use std::fmt::Write;
-use std::io;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
-type Names = BTreeSet<String>;
-type Graph = BTreeMap<String, Names>;
-type Keys = BTreeMap<String, String>;
-
-pub fn report_name(name: &str) -> bool {
-    name.split('.').all(|part| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-    })
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (members > 0 && !duplicate && valid),
+))]
+pub fn report_shard_inputs(members: usize, duplicate: bool, valid: bool) -> bool {
+    members > 0 && !duplicate && valid
 }
 
-// A reference to a compiler-only input outside the selected graph is a leaf.
-// Cyclic utility references leave only their downstream component unscheduled.
-pub(crate) fn order(graph: &Graph) -> Vec<&str> {
-    let mut counts = BTreeMap::new();
-    let mut next = BTreeMap::<&str, Vec<&str>>::new();
-    let mut ready = VecDeque::new();
-    for (name, deps) in graph {
-        let count = deps.iter().filter(|dep| graph.contains_key(*dep)).count();
-        counts.insert(name.as_str(), count);
-        if count == 0 {
-            ready.push_back(name.as_str());
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (valid_receipt && bytes > 0 && (facts.is_none() || (facts != Some(0usize) && bound))),
+))]
+pub fn report_unit_inputs(
+    valid_receipt: bool,
+    bytes: u64,
+    facts: Option<usize>,
+    bound: bool,
+) -> bool {
+    valid_receipt
+        && bytes > 0
+        && match facts {
+            None => true,
+            Some(count) => count > 0 && bound,
         }
-        for dep in deps {
-            next.entry(dep).or_default().push(name);
-        }
-    }
-    let mut order = Vec::new();
-    while let Some(name) = ready.pop_front() {
-        order.push(name);
-        for child in next.remove(name).unwrap_or_default() {
-            let count = counts.get_mut(child).unwrap();
-            *count -= 1;
-            if *count == 0 {
-                ready.push_back(child);
-            }
-        }
-    }
-    order
 }
 
-fn parents(imports: &Graph, reports: &Graph) -> Result<Graph, Box<dyn Error>> {
-    let ordered = order(imports);
-    if ordered.len() != imports.len() {
-        return Err("cycle in compiler imports".into());
-    }
-    let mut nearest = Graph::new();
-    let mut result = Graph::new();
-    for name in ordered {
-        let mut deps = Names::new();
-        for dep in &imports[name] {
-            if let Some(found) = nearest.get(dep) {
-                deps.extend(found.iter().cloned());
-            }
-        }
-        if let Some(references) = reports.get(name) {
-            deps.extend(
-                references
-                    .iter()
-                    .filter(|other| *other != name && reports.contains_key(*other))
-                    .cloned(),
-            );
-            result.insert(name.to_owned(), deps);
-            nearest.insert(name.to_owned(), Names::from([name.to_owned()]));
-        } else {
-            nearest.insert(name.to_owned(), deps);
-        }
-    }
-    Ok(result)
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (characters <= 512),
+))]
+pub fn report_key_length(characters: usize) -> bool {
+    characters <= 512
 }
 
-// The publisher uses compact, ASCII-only JSON with lowercase UTF-16 escapes.
-fn fact_key(
-    producer: &Option<String>,
-    name: &str,
-    own: &str,
-    parents: Vec<(&str, &str)>,
-) -> String {
-    let raw = serde_json::to_string(&("lean-report-root-facts-v1", producer, name, own, parents))
-        .unwrap();
-    ascii_digest(&raw)
-}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::*;
 
-// A physical Report shard binds every archived member, including siblings
-// that the current consumer does not plan to install.
-fn fingerprint(mathlib: &str, members: &mut [(String, String)]) -> Result<String, Box<dyn Error>> {
-    members.sort_by(|a, b| a.0.cmp(&b.0));
-    if !policy::report_shard_inputs(
-        members.len(),
-        members.windows(2).any(|pair| pair[0].0 == pair[1].0),
-        members
-            .iter()
-            .all(|(_, key)| policy::report_digest(key.as_bytes())),
-    ) {
-        return Err("invalid report fingerprint inputs".into());
-    }
-    let raw = serde_json::to_string(&(["lean-module-shards-v1", "report"], mathlib, members))?;
-    Ok(ascii_digest(&raw))
-}
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use crate::policy;
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::error::Error;
+    use std::fmt::Write;
+    use std::io;
 
-pub fn shard_fingerprint(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
-    let (mathlib, mut members): (String, Vec<(String, String)>) = serde_json::from_value(request)?;
-    Ok(serde_json::Value::String(fingerprint(
-        &mathlib,
-        &mut members,
-    )?))
-}
+    type Names = BTreeSet<String>;
+    type Graph = BTreeMap<String, Names>;
+    type Keys = BTreeMap<String, String>;
 
-pub fn shard_row(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
-    let (mathlib, compiler, mut members): (String, String, Vec<(String, String)>) =
-        serde_json::from_value(request)?;
-    let key = format!("{compiler}-report");
-    if !policy::report_key_length(key.chars().count()) {
-        return Err("Actions key exceeds 512 characters".into());
-    }
-    let digest = fingerprint(&mathlib, &mut members)?;
-    let names: Vec<_> = members.into_iter().map(|(name, _)| name).collect();
-    Ok(serde_json::json!({"members":names, "key":key, "asset":key,
-                           "artifact_kind":"report", "fingerprint":digest}))
-}
-
-pub fn unit_row(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
-    use serde_json::json;
-    type Receipt = (String, String, u64);
-    type Unit = (String, Receipt, String, Vec<(String, String)>, Option<Keys>);
-    let (key, receipt, mathlib, mut members, facts): Unit = serde_json::from_value(request)?;
-    let digest = fingerprint(&mathlib, &mut members)?;
-    let names: Vec<_> = members.into_iter().map(|(name, _)| name).collect();
-    let valid_receipt = [&key, &receipt.0, &receipt.1]
-        .iter()
-        .all(|value| policy::report_digest(value.as_bytes()));
-    let bound = facts.as_ref().is_none_or(|values| {
-        values.iter().all(|(name, digest)| {
-            names.binary_search(name).is_ok() && policy::report_digest(digest.as_bytes())
+    pub fn report_name(name: &str) -> bool {
+        name.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         })
-    });
-    if !policy::report_unit_inputs(
-        valid_receipt,
-        receipt.2,
-        facts.as_ref().map(Keys::len),
-        bound,
-    ) {
-        return Err("invalid report unit inputs".into());
     }
-    let mut identity = vec![
-        json!("lean-report-unit-v1"),
-        json!(key),
-        json!(receipt),
-        json!(digest),
-    ];
-    let mut row = json!({"members":names,"compiler_receipt":receipt,"fingerprint":digest});
-    // Omitting facts preserves the identity of units published before fact composition.
-    if let Some(facts) = facts {
-        identity.push(json!(facts));
-        row["facts"] = json!(facts);
-    }
-    row["id"] = json!(ascii_digest(&serde_json::to_string(&identity)?));
-    Ok(row)
-}
 
-fn ascii_digest(raw: &str) -> String {
-    let mut bytes = String::with_capacity(raw.len());
-    for unit in raw.encode_utf16() {
-        if unit >= 127 {
-            write!(&mut bytes, "\\u{unit:04x}").unwrap();
-        } else {
-            bytes.push(unit as u8 as char);
-        }
-    }
-    format!("{:x}", Sha256::digest(bytes.as_bytes()))
-}
-
-pub fn run() -> Result<(), Box<dyn Error>> {
-    let (producer, imports, reports, inputs): (Option<String>, Graph, Graph, Keys) =
-        serde_json::from_reader(io::stdin().lock())?;
-    if !reports.keys().all(|name| imports.contains_key(name)) {
-        return Err("unknown report target".into());
-    }
-    let graph = parents(&imports, &reports)?;
-    let mut keys = Keys::new();
-    for name in order(&graph) {
-        let Some(own) = inputs
-            .get(name)
-            .filter(|key| policy::report_digest(key.as_bytes()))
-        else {
-            continue;
-        };
-        let bindings: Option<Vec<_>> = graph[name]
-            .iter()
-            .map(|parent| Some((parent.as_str(), keys.get(parent)?.as_str())))
-            .collect();
-        if let Some(bindings) = bindings {
-            let digest = fact_key(&producer, name, own, bindings);
-            keys.insert(name.to_owned(), digest);
-        }
-    }
-    serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
-    Ok(())
-}
-
-// A worker owns only some reports. Parents on another lane have no local
-// inputs, but every use of a given parent must agree on its protected key.
-pub fn assigned() -> Result<(), Box<dyn Error>> {
-    let (producer, writes, inputs, assigned): (Option<String>, Keys, Keys, BTreeMap<String, Keys>) =
-        serde_json::from_reader(io::stdin().lock())?;
-    if !writes.keys().eq(inputs.keys()) || !writes.keys().eq(assigned.keys()) {
-        return Err("incomplete report assignment".into());
-    }
-    let mut keys = writes.clone();
-    let mut graph = Graph::new();
-    for (name, deps) in assigned {
-        let own = &inputs[&name];
-        if !report_name(&name) || !policy::report_digest(own.as_bytes()) {
-            return Err("invalid report input".into());
-        }
-        for (parent, value) in &deps {
-            if !policy::accepts_report_parent(
-                name == *parent,
-                report_name(parent),
-                value.as_bytes(),
-                keys.get(parent).is_none_or(|key| key == value),
-            ) {
-                return Err("invalid or inconsistent report parent input".into());
+    // A reference to a compiler-only input outside the selected graph is a leaf.
+    // Cyclic utility references leave only their downstream component unscheduled.
+    pub(crate) fn order(graph: &Graph) -> Vec<&str> {
+        let mut counts = BTreeMap::new();
+        let mut next = BTreeMap::<&str, Vec<&str>>::new();
+        let mut ready = VecDeque::new();
+        for (name, deps) in graph {
+            let count = deps.iter().filter(|dep| graph.contains_key(*dep)).count();
+            counts.insert(name.as_str(), count);
+            if count == 0 {
+                ready.push_back(name.as_str());
             }
-            keys.insert(parent.clone(), value.clone());
+            for dep in deps {
+                next.entry(dep).or_default().push(name);
+            }
         }
-        let bindings = deps.iter().map(|(p, k)| (p.as_str(), k.as_str())).collect();
-        if fact_key(&producer, &name, own, bindings) != writes[&name] {
-            return Err("report fact differs from its protected input".into());
+        let mut order = Vec::new();
+        while let Some(name) = ready.pop_front() {
+            order.push(name);
+            for child in next.remove(name).unwrap_or_default() {
+                let count = counts.get_mut(child).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    ready.push_back(child);
+                }
+            }
         }
-        graph.insert(name, deps.into_keys().collect());
+        order
     }
-    serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
-    Ok(())
+
+    fn parents(imports: &Graph, reports: &Graph) -> Result<Graph, Box<dyn Error>> {
+        let ordered = order(imports);
+        if ordered.len() != imports.len() {
+            return Err("cycle in compiler imports".into());
+        }
+        let mut nearest = Graph::new();
+        let mut result = Graph::new();
+        for name in ordered {
+            let mut deps = Names::new();
+            for dep in &imports[name] {
+                if let Some(found) = nearest.get(dep) {
+                    deps.extend(found.iter().cloned());
+                }
+            }
+            if let Some(references) = reports.get(name) {
+                deps.extend(
+                    references
+                        .iter()
+                        .filter(|other| *other != name && reports.contains_key(*other))
+                        .cloned(),
+                );
+                result.insert(name.to_owned(), deps);
+                nearest.insert(name.to_owned(), Names::from([name.to_owned()]));
+            } else {
+                nearest.insert(name.to_owned(), deps);
+            }
+        }
+        Ok(result)
+    }
+
+    // The publisher uses compact, ASCII-only JSON with lowercase UTF-16 escapes.
+    fn fact_key(
+        producer: &Option<String>,
+        name: &str,
+        own: &str,
+        parents: Vec<(&str, &str)>,
+    ) -> String {
+        let raw =
+            serde_json::to_string(&("lean-report-root-facts-v1", producer, name, own, parents))
+                .unwrap();
+        ascii_digest(&raw)
+    }
+
+    // A physical Report shard binds every archived member, including siblings
+    // that the current consumer does not plan to install.
+    fn fingerprint(
+        mathlib: &str,
+        members: &mut [(String, String)],
+    ) -> Result<String, Box<dyn Error>> {
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        if !super::report_shard_inputs(
+            members.len(),
+            members.windows(2).any(|pair| pair[0].0 == pair[1].0),
+            members
+                .iter()
+                .all(|(_, key)| policy::report_digest(key.as_bytes())),
+        ) {
+            return Err("invalid report fingerprint inputs".into());
+        }
+        let raw = serde_json::to_string(&(["lean-module-shards-v1", "report"], mathlib, members))?;
+        Ok(ascii_digest(&raw))
+    }
+
+    pub fn shard_fingerprint(
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn Error>> {
+        let (mathlib, mut members): (String, Vec<(String, String)>) =
+            serde_json::from_value(request)?;
+        Ok(serde_json::Value::String(fingerprint(
+            &mathlib,
+            &mut members,
+        )?))
+    }
+
+    pub fn shard_row(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+        let (mathlib, compiler, mut members): (String, String, Vec<(String, String)>) =
+            serde_json::from_value(request)?;
+        let key = format!("{compiler}-report");
+        if !super::report_key_length(key.chars().count()) {
+            return Err("Actions key exceeds 512 characters".into());
+        }
+        let digest = fingerprint(&mathlib, &mut members)?;
+        let names: Vec<_> = members.into_iter().map(|(name, _)| name).collect();
+        Ok(serde_json::json!({"members":names, "key":key, "asset":key,
+                               "artifact_kind":"report", "fingerprint":digest}))
+    }
+
+    pub fn unit_row(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+        use serde_json::json;
+        type Receipt = (String, String, u64);
+        type Unit = (String, Receipt, String, Vec<(String, String)>, Option<Keys>);
+        let (key, receipt, mathlib, mut members, facts): Unit = serde_json::from_value(request)?;
+        let digest = fingerprint(&mathlib, &mut members)?;
+        let names: Vec<_> = members.into_iter().map(|(name, _)| name).collect();
+        let valid_receipt = [&key, &receipt.0, &receipt.1]
+            .iter()
+            .all(|value| policy::report_digest(value.as_bytes()));
+        let bound = facts.as_ref().is_none_or(|values| {
+            values.iter().all(|(name, digest)| {
+                names.binary_search(name).is_ok() && policy::report_digest(digest.as_bytes())
+            })
+        });
+        if !super::report_unit_inputs(
+            valid_receipt,
+            receipt.2,
+            facts.as_ref().map(Keys::len),
+            bound,
+        ) {
+            return Err("invalid report unit inputs".into());
+        }
+        let mut identity = vec![
+            json!("lean-report-unit-v1"),
+            json!(key),
+            json!(receipt),
+            json!(digest),
+        ];
+        let mut row = json!({"members":names,"compiler_receipt":receipt,"fingerprint":digest});
+        // Omitting facts preserves the identity of units published before fact composition.
+        if let Some(facts) = facts {
+            identity.push(json!(facts));
+            row["facts"] = json!(facts);
+        }
+        row["id"] = json!(ascii_digest(&serde_json::to_string(&identity)?));
+        Ok(row)
+    }
+
+    fn ascii_digest(raw: &str) -> String {
+        let mut bytes = String::with_capacity(raw.len());
+        for unit in raw.encode_utf16() {
+            if unit >= 127 {
+                write!(&mut bytes, "\\u{unit:04x}").unwrap();
+            } else {
+                bytes.push(unit as u8 as char);
+            }
+        }
+        format!("{:x}", Sha256::digest(bytes.as_bytes()))
+    }
+
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let (producer, imports, reports, inputs): (Option<String>, Graph, Graph, Keys) =
+            serde_json::from_reader(io::stdin().lock())?;
+        if !reports.keys().all(|name| imports.contains_key(name)) {
+            return Err("unknown report target".into());
+        }
+        let graph = parents(&imports, &reports)?;
+        let mut keys = Keys::new();
+        for name in order(&graph) {
+            let Some(own) = inputs
+                .get(name)
+                .filter(|key| policy::report_digest(key.as_bytes()))
+            else {
+                continue;
+            };
+            let bindings: Option<Vec<_>> = graph[name]
+                .iter()
+                .map(|parent| Some((parent.as_str(), keys.get(parent)?.as_str())))
+                .collect();
+            if let Some(bindings) = bindings {
+                let digest = fact_key(&producer, name, own, bindings);
+                keys.insert(name.to_owned(), digest);
+            }
+        }
+        serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
+        Ok(())
+    }
+
+    // A worker owns only some reports. Parents on another lane have no local
+    // inputs, but every use of a given parent must agree on its protected key.
+    pub fn assigned() -> Result<(), Box<dyn Error>> {
+        let (producer, writes, inputs, assigned): (
+            Option<String>,
+            Keys,
+            Keys,
+            BTreeMap<String, Keys>,
+        ) = serde_json::from_reader(io::stdin().lock())?;
+        if !writes.keys().eq(inputs.keys()) || !writes.keys().eq(assigned.keys()) {
+            return Err("incomplete report assignment".into());
+        }
+        let mut keys = writes.clone();
+        let mut graph = Graph::new();
+        for (name, deps) in assigned {
+            let own = &inputs[&name];
+            if !report_name(&name) || !policy::report_digest(own.as_bytes()) {
+                return Err("invalid report input".into());
+            }
+            for (parent, value) in &deps {
+                if !policy::accepts_report_parent(
+                    name == *parent,
+                    report_name(parent),
+                    value.as_bytes(),
+                    keys.get(parent).is_none_or(|key| key == value),
+                ) {
+                    return Err("invalid or inconsistent report parent input".into());
+                }
+                keys.insert(parent.clone(), value.clone());
+            }
+            let bindings = deps.iter().map(|(p, k)| (p.as_str(), k.as_str())).collect();
+            if fact_key(&producer, &name, own, bindings) != writes[&name] {
+                return Err("report fact differs from its protected input".into());
+            }
+            graph.insert(name, deps.into_keys().collect());
+        }
+        serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
+        Ok(())
+    }
 }

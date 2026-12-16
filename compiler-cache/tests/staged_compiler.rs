@@ -46,6 +46,65 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_receipt_scopes() {
+    let d = Fixture::new("receipt-scopes");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let run = |data: &Value| {
+        Command::new(&executable)
+            .env_clear()
+            .arg("compiler-receipt-scopes")
+            .arg(d.file("request", data.to_string()))
+            .output()
+            .unwrap()
+    };
+    let req = json!({
+        "units":{"a":{"members":["A"],"deps":[]},"b":{"members":["B"],"deps":["a"]},
+                 "c":{"members":["C"],"deps":["a"]},"d":{"members":["D"],"deps":["b","c"]}},
+        "lanes":[["left"],["right"]],"shards":{"left":{"members":["Seed","B"]},"right":{"members":["C"]}},
+        "received":["a","b","c","other"],
+        "groups":[["units",["d"]],["shards",[0]],["units",["a"]],["shards",[1,0]]]
+    });
+    let output = run(&req);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([["a", "b", "c"], ["a", "b"], ["a"], ["a", "b", "c"]])
+    );
+    let mut partial = req.clone();
+    partial["received"] = json!(["a", "c"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&run(&partial).stdout).unwrap(),
+        json!([["a", "c"], ["a"], ["a"], ["a", "c"]])
+    );
+    for group in [
+        json!(["shards", [2]]),
+        json!(["units", ["missing"]]),
+        json!(["units", ["a", "a"]]),
+        json!(["shards", [0, 0]]),
+        json!(["other", ["a"]]),
+    ] {
+        let mut bad = req.clone();
+        bad["groups"][1] = group;
+        let output = run(&bad);
+        assert!(!output.status.success() && output.stdout.is_empty());
+    }
+    for (key, field, value) in [
+        ("b", "deps", json!(["missing"])),
+        ("c", "members", json!(["B"])),
+    ] {
+        let mut bad = req.clone();
+        bad["units"][key][field] = value;
+        assert!(!run(&bad).status.success());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn ready_compiler_batches() {
     let d = Fixture::new("ready-batches");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")

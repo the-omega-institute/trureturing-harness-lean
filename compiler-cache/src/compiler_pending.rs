@@ -17,6 +17,20 @@ fn pending_lane(missing: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (count > 0 && count == distinct && units != shards)
+))]
+fn valid_scope(count: usize, distinct: usize, units: bool, shards: bool) -> bool {
+    count > 0 && count == distinct && units != shards
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (groups > 0 && groups <= 256 && received == distinct)
+))]
+fn scope_request(groups: usize, received: usize, distinct: usize) -> bool {
+    groups > 0 && groups <= 256 && received == distinct
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (lane < count && groups > 0 && groups == distinct)
 ))]
 fn assigned_lane(lane: usize, count: usize, groups: usize, distinct: usize) -> bool {
@@ -248,7 +262,7 @@ pub(crate) mod runtime {
         Ok(kept)
     }
 
-    fn schedule(plan: &Value, remaining: &Rows, splits: &Splits, complete: &Rows) -> Result<Value> {
+    fn member_owners(remaining: &Rows) -> Result<BTreeMap<&str, &str>> {
         let mut owners = BTreeMap::new();
         for (key, row) in remaining {
             for name in names(&row["members"])? {
@@ -257,6 +271,22 @@ pub(crate) mod runtime {
                 }
             }
         }
+        Ok(owners)
+    }
+
+    fn ancestors<'a>(units: &'a Rows, mut stack: Vec<&'a str>) -> Result<BTreeSet<&'a str>> {
+        let mut needed = BTreeSet::new();
+        while let Some(unit) = stack.pop() {
+            if needed.insert(unit) {
+                let row = units.get(unit).ok_or("unknown compiler prerequisite")?;
+                stack.extend(names(&row["deps"])?);
+            }
+        }
+        Ok(needed)
+    }
+
+    fn schedule(plan: &Value, remaining: &Rows, splits: &Splits, complete: &Rows) -> Result<Value> {
+        let owners = member_owners(remaining)?;
         let mut lanes = Vec::new();
         let mut units = BTreeSet::new();
         let mut lane_units = Rows::new();
@@ -286,12 +316,7 @@ pub(crate) mod runtime {
                 }
             }
             if pending_lane(missing) {
-                let mut needed = BTreeSet::new();
-                while let Some(unit) = stack.pop() {
-                    if needed.insert(unit) {
-                        stack.extend(names(&remaining[unit]["deps"])?)
-                    }
-                }
+                let needed = ancestors(remaining, stack)?;
                 lanes.push(i);
                 lane_units.insert(i.to_string(), json!(needed));
                 units.extend(needed);
@@ -486,6 +511,67 @@ pub(crate) mod runtime {
 
     pub fn run(args: &[OsString]) -> ExitCode {
         write_result(execute(args))
+    }
+
+    fn receipt_scopes(input: &Value) -> Result<Value> {
+        let units = rows(&input["units"])?;
+        let receipts = names(&input["received"])?;
+        let received: BTreeSet<_> = receipts.iter().copied().collect();
+        let groups = input["groups"]
+            .as_array()
+            .ok_or("missing compiler groups")?;
+        if !scope_request(groups.len(), receipts.len(), received.len()) {
+            return Err("invalid compiler scope request".into());
+        }
+        let mut owners = None;
+        let mut scopes = Vec::new();
+        for group in groups {
+            let [phase, values] = group.as_array().ok_or("invalid compiler group")?.as_slice()
+            else {
+                return Err("expected phase and assignment".into());
+            };
+            let assignment = values.as_array().ok_or("missing assignment")?;
+            let mut roots = Vec::new();
+            let mut distinct = BTreeSet::new();
+            for value in assignment {
+                if phase == "units" {
+                    let key = text(value)?;
+                    distinct.insert(key.to_owned());
+                    roots.push(key);
+                } else if phase == "shards" {
+                    let lane = usize::try_from(value.as_u64().ok_or("invalid compiler lane")?)?;
+                    distinct.insert(lane.to_string());
+                    if owners.is_none() {
+                        owners = Some(member_owners(units)?);
+                    }
+                    let by_name = owners.as_ref().ok_or("missing compiler owners")?;
+                    // Include assembled pieces: their receipts identify physical splits on retry.
+                    for shard in names(&input["lanes"][lane])? {
+                        for name in names(&input["shards"][shard]["members"])? {
+                            if let Some(&key) = by_name.get(name) {
+                                roots.push(key);
+                            }
+                        }
+                    }
+                }
+            }
+            if !valid_scope(
+                assignment.len(),
+                distinct.len(),
+                phase == "units",
+                phase == "shards",
+            ) {
+                return Err("invalid receipt assignment".into());
+            }
+            let needed = ancestors(units, roots)?;
+            scopes.push(needed.intersection(&received).copied().collect::<Vec<_>>());
+        }
+        Ok(json!(scopes))
+    }
+
+    pub fn scope_command(path: &OsString) -> ExitCode {
+        let select = || receipt_scopes(&serde_json::from_slice(&std::fs::read(path)?)?);
+        write_result(select())
     }
 
     pub fn lane_command(args: &[OsString]) -> ExitCode {

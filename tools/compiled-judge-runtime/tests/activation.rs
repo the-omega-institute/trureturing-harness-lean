@@ -1225,6 +1225,17 @@ sys.exit(17)
         fs::create_dir_all(collision.join("lean-inspector/modules")).unwrap();
         fs::write(collision.join(&files[0]), b"report").unwrap();
         fs::write(collision.join("preserve"), b"existing").unwrap();
+        let projected = f.package.join("projected");
+        let out = f.package.join("projected-build");
+        let unsafe_lock = f.package.join("unsafe-lock");
+        fs::create_dir_all(unsafe_lock.join("lean-inspector")).unwrap();
+        symlink(
+            collision.join("preserve"),
+            unsafe_lock.join("lean-inspector/report-candidates.lock"),
+        )
+        .unwrap();
+        let selection = json!([path, size, digest, key, ["A", "B"], ["A", "B"], projected]);
+        let proof = json!({"projection":{"inputs":[],"module":"B"}});
         for request in [
             json!(["report-members", path]),
             json!(["report-members", link]),
@@ -1238,6 +1249,11 @@ sys.exit(17)
             json!(["report-install", [live, stage, selected, []]]),
             json!(["report-install", [installed, stage, selected, []]]),
             json!(["report-install", [installed, stage, selected, []]]),
+            json!(["report-projection-shard", [selection, ["C"]]]),
+            json!(["report-projection-shard", [selection, ["B"]]]),
+            json!(["report-projections", [projected, out, ["../B"], {}]]),
+            json!(["report-projections", [projected, unsafe_lock, ["B"], {}]]),
+            json!(["report-projections", [projected, out, ["B"], {"B": proof}]]),
         ] {
             writeln!(input, "{request}").unwrap();
         }
@@ -1248,7 +1264,7 @@ sys.exit(17)
             .collect::<Result<_, _>>()
             .unwrap();
         Fixture::assert_run(output, 0, "");
-        assert_eq!(replies.len(), 18);
+        assert_eq!(replies.len(), 23);
         assert_eq!(replies[0]["members"]["A"], manifest["A"]["paths"]);
         assert!(replies[1..6].iter().all(|r| r.get("error").is_some()));
         assert_eq!(replies[6], json!(["A", "B"]));
@@ -1263,7 +1279,27 @@ sys.exit(17)
         assert_eq!(replies[15], json!([]));
         assert_eq!(fs::read(live.join(&files[0])).unwrap(), b"wrong!");
         assert!(!live.join(&files[1]).exists());
-        assert_eq!(replies[16..], [json!(["A"]), json!(["A"])]);
+        assert_eq!(replies[16..18], [json!(["A"]), json!(["A"])]);
+        assert!(replies[18].get("error").is_some());
+        assert_eq!(replies[19]["members"], selected);
+        assert!(replies[20].is_null() && replies[21].is_null());
+        assert_eq!(replies[22], json!(true));
+        let area = out.join("lean-inspector/report-candidates");
+        for suffix in [".zip", ".zip.hash", ".zip.trace"] {
+            assert_eq!(
+                fs::read(area.join(format!("B{suffix}"))).unwrap(),
+                b"report"
+            );
+            assert!(projected
+                .join(format!("lean-inspector/modules/A{suffix}"))
+                .is_file());
+            assert!(!out
+                .join(format!("lean-inspector/modules/B{suffix}"))
+                .exists());
+        }
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(area.join("B.classification.json")).unwrap()).unwrap();
+        assert_eq!(stored, proof);
         for path in &files[..3] {
             assert_eq!(
                 fs::metadata(installed.join(path)).unwrap().ino(),

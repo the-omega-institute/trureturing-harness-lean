@@ -92,8 +92,7 @@ fn fact_key(
 
 // A physical Report shard binds every archived member, including siblings
 // that the current consumer does not plan to install.
-pub fn shard_fingerprint(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
-    let (mathlib, mut members): (String, Vec<(String, String)>) = serde_json::from_value(request)?;
+fn fingerprint(mathlib: &str, members: &mut [(String, String)]) -> Result<String, Box<dyn Error>> {
     members.sort_by(|a, b| a.0.cmp(&b.0));
     if !policy::report_shard_inputs(
         members.len(),
@@ -105,7 +104,28 @@ pub fn shard_fingerprint(request: serde_json::Value) -> Result<serde_json::Value
         return Err("invalid report fingerprint inputs".into());
     }
     let raw = serde_json::to_string(&(["lean-module-shards-v1", "report"], mathlib, members))?;
-    Ok(serde_json::Value::String(ascii_digest(&raw)))
+    Ok(ascii_digest(&raw))
+}
+
+pub fn shard_fingerprint(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+    let (mathlib, mut members): (String, Vec<(String, String)>) = serde_json::from_value(request)?;
+    Ok(serde_json::Value::String(fingerprint(
+        &mathlib,
+        &mut members,
+    )?))
+}
+
+pub fn shard_row(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+    let (mathlib, compiler, mut members): (String, String, Vec<(String, String)>) =
+        serde_json::from_value(request)?;
+    let key = format!("{compiler}-report");
+    if !policy::report_key_length(key.chars().count()) {
+        return Err("Actions key exceeds 512 characters".into());
+    }
+    let digest = fingerprint(&mathlib, &mut members)?;
+    let names: Vec<_> = members.into_iter().map(|(name, _)| name).collect();
+    Ok(serde_json::json!({"members":names, "key":key, "asset":key,
+                           "artifact_kind":"report", "fingerprint":digest}))
 }
 
 fn ascii_digest(raw: &str) -> String {

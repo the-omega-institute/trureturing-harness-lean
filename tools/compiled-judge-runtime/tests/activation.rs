@@ -1405,6 +1405,83 @@ assert worker.returncode == 0
         Fixture::assert_run(output, 0, "");
     }
 
+    fn report_rows_and_hash_stream() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let lean = f.bin.join("lean");
+        fs::write(&lean, r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+assert sys.argv[1] == "--run" and sys.argv[3] == "--stream"
+assert sys.argv[2] == os.environ["PACKAGED_READER"]
+with open("starts", "a") as log:
+    print("start",file=log)
+for line in sys.stdin:
+    request = json.loads(line)
+    files = request["files"]
+    assert request["traces"] == [p+".trace" for p in files]
+    assert all(p.endswith(".zip.trace") for p in request["localTraces"])
+    if any(p.endswith("/Broken.zip") for p in files):
+        print('"malformed trace"', flush=True)
+    else:
+        print(json.dumps([Path(p).stem for p in files]+["invalid"]*len(request["localTraces"])),flush=True)
+"#).unwrap();
+        fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .env(
+                "PATH",
+                format!("{}:{}", f.bin.display(), env::var("PATH").unwrap()),
+            )
+            .env(
+                "PACKAGED_READER",
+                f.package
+                    .join("tools/scripts/worktree/ModuleArtifactHashes.lean"),
+            )
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let key = "a".repeat(64);
+        let prefix = "é".repeat(505);
+        let members = json!([["B", key], ["A", key]]);
+        for request in [
+            json!(["report-row", ["lib", prefix, members]]),
+            json!(["report-row", ["lib", format!("{prefix}x"), members]]),
+            json!(["report-fingerprint", ["lib", members]]),
+            json!(["report-hash-stream",[f.host,f.host,f.host,{"B":"B","A":"A"},["C"],["D"]]]),
+            json!(["report-hash-stream",[f.host,f.host,f.host,{"A":"wrong"},[],[]]]),
+            json!(["report-hash-stream",[f.package,f.host,f.host,{"Broken":"hash"},[],[]]]),
+            json!(["report-hash-stream",[f.package,f.host,f.host,{"A":"A"},[],[]]]),
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let expected = format!("{prefix}-report");
+        assert_eq!(
+            replies[0],
+            json!({"asset":expected,"key":expected,"members":["A","B"],
+                                       "fingerprint":replies[2],"artifact_kind":"report"})
+        );
+        assert!(replies[1].is_null());
+        assert_eq!(json!(&replies[3..]), json!([["C", "D"], null, null, []]));
+        assert_eq!(
+            fs::read_to_string(f.host.join("starts")).unwrap(),
+            "start\n"
+        );
+        assert_eq!(
+            fs::read_to_string(f.package.join("starts")).unwrap(),
+            "start\nstart\n"
+        );
+    }
+
     fn report_fingerprints() {
         use serde_json::json;
         use sha2::{Digest, Sha256};
@@ -1630,6 +1707,7 @@ assert worker.returncode == 0
             report_archives,
             report_fingerprints,
             report_sources,
+            report_rows_and_hash_stream,
             report_traces,
             report_shards,
         ] {

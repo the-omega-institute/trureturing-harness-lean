@@ -495,6 +495,8 @@ mod native {
             .env("TRURETURING_REPORT_FINGERPRINT", &runtime)
             .env("TRURETURING_REPORT_SOURCE", &runtime)
             .env("TRURETURING_REPORT_INSTALL", &runtime)
+            .env("TRURETURING_REPORT_ROW", &runtime)
+            .env("TRURETURING_REPORT_HASH_STREAM", &runtime)
             .env("TRURETURING_REPORT_FACT_INPUTS", &runtime)
             .arg("-B")
             .arg(script)
@@ -694,7 +696,7 @@ mod native {
                 }
             }
             [flag] if flag == "--help" => println!(
-                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts report-archive-checks report-shard report-conflicts report-traces report-fingerprint report-source report-install"
+                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts report-archive-checks report-shard report-conflicts report-traces report-fingerprint report-source report-install report-row report-hash-stream"
             ),
             [flag] if flag == "--version" => {
                 println!(

@@ -45,6 +45,7 @@ fn fingerprint(path: &str, key: &str) -> bool {
 pub fn run() -> Result<(), Box<dyn Error>> {
     let mut output = io::stdout().lock();
     let mut inspector = None;
+    let mut reader = None;
     for line in io::stdin().lock().lines() {
         let (op, request): (String, Value) = serde_json::from_str(&line?)?;
         let result = match op.as_str() {
@@ -53,6 +54,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 crate::inputs::shard_fingerprint(request).unwrap_or(Value::Null)
             }
             "report-traces" => crate::report_trace::inspect(request).unwrap_or(Value::Null),
+            "report-row" => crate::inputs::shard_row(request).unwrap_or(Value::Null),
+            "report-hash-stream" => {
+                crate::report_trace::read(&mut reader, request).unwrap_or(Value::Null)
+            }
             "report-source" => {
                 json!(crate::report_source::verify(&mut inspector, request).unwrap_or(false))
             }

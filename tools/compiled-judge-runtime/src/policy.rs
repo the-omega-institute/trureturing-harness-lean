@@ -172,6 +172,13 @@ pub fn report_shard_inputs(members: usize, duplicate: bool, valid: bool) -> bool
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (characters <= 512),
+))]
+pub fn report_key_length(characters: usize) -> bool {
+    characters <= 512
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (source && expected == present && (!expected || bound)),
 ))]
 pub fn report_source(source: bool, expected: bool, present: bool, bound: bool) -> bool {

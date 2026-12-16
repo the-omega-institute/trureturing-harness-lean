@@ -843,6 +843,9 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(),[cmd,_,_,_] if cmd=="compiler-restore-inputs") {
         return compiler_receipts::runtime::check_command(&args[1], &args[3], Some(&args[2]));
     }
+    if matches!(args.as_slice(),[cmd,_] if cmd=="check-compiler-results") {
+        return compiler_receipts::runtime::results_command(&args[1]);
+    }
     if matches!(args.as_slice(),[cmd,_,_] if cmd=="check-compiler-receipts") {
         return compiler_receipts::runtime::check_command(&args[1], &args[2], None);
     }

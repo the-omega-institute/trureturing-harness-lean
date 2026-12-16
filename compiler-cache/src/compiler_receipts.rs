@@ -15,6 +15,13 @@ fn address(id: &[u8], digest: &[u8], size: u64) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (matches_plan && addressed && version_len > 0)
+))]
+fn valid_result(matches_plan: bool, addressed: bool, version_len: usize) -> bool {
+    matches_plan && addressed && version_len > 0
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (expected@ == actual@ && complete && members>0)
 ))]
 fn usable_origin(expected: &[u8], actual: &[u8], complete: bool, members: usize) -> bool {
@@ -496,6 +503,56 @@ pub(crate) mod runtime {
         Ok(row)
     }
 
+    fn result_identity<'a>(
+        key: &str,
+        expected: &Value,
+        receipt: &'a Value,
+    ) -> Result<(&'a str, u64, &'a str)> {
+        let sha = field(receipt, "sha256")?;
+        let size = receipt["bytes"].as_u64().unwrap_or(0);
+        let version = field(receipt, "version")?;
+        let matches_plan = ["key", "asset", "fingerprint", "members", "artifact_kind"]
+            .iter()
+            .all(|&name| {
+                expected
+                    .get(name)
+                    .is_some_and(|v| !v.is_null() && receipt.get(name) == Some(v))
+            });
+        if !valid_result(
+            matches_plan,
+            address(key.as_bytes(), sha.as_bytes(), size),
+            version.len(),
+        ) {
+            return Err("compiler receipt differs from planned inputs".into());
+        }
+        Ok((sha, size, version))
+    }
+
+    // Individual jobs return only their own outputs. Full restore also binds every parent below.
+    pub fn results_command(path: &std::ffi::OsStr) -> std::process::ExitCode {
+        let run = || -> Result<()> {
+            let request: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            let units = request["units"]
+                .as_object()
+                .ok_or("invalid compiler units")?;
+            let entries = request["receipts"]
+                .as_object()
+                .ok_or("missing compiler receipts")?;
+            for (key, receipt) in entries {
+                let unit = units.get(key).ok_or("unknown compiler receipt")?;
+                result_identity(key, unit, receipt)?;
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+
     pub(crate) fn checked(plan: &Value, receipts: &Value) -> Result<Value> {
         let units = units(plan)?;
         let entries = receipts.as_object().ok_or("missing compiler receipts")?;
@@ -503,19 +560,10 @@ pub(crate) mod runtime {
         for (key, r) in entries {
             let unit = units.get(key).ok_or("unknown compiler receipt")?;
             let mut row = unit_row(key, unit)?;
-            let sha = field(r, "sha256")?;
-            let size = r["bytes"].as_u64().unwrap_or(0);
-            if unit_identity(plan, unit)? != *key
-                || !address(key.as_bytes(), sha.as_bytes(), size)
-                || row
-                    .as_object()
-                    .ok_or("invalid unit")?
-                    .iter()
-                    .any(|(k, v)| r[k] != *v)
-            {
+            let (sha, size, version) = result_identity(key, &row, r)?;
+            if unit_identity(plan, unit)? != *key {
                 return Err("compiler receipt differs from planned inputs".into());
             }
-            let version = field(r, "version")?;
             if version != "actions-cache"
                 && !reserved(
                     unit["part"].as_u64().ok_or("missing compiler part")?,

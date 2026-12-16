@@ -46,6 +46,60 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn partial_compiler_receipts() {
+    let d = Fixture::new("partial-receipts");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let run = |data: &Value| {
+        Command::new(&executable)
+            .env_clear()
+            .arg("check-compiler-results")
+            .arg(d.file("request", data.to_string()))
+            .output()
+            .unwrap()
+    };
+    let k = "a".repeat(64);
+    let unit = json!({"key":"joined","asset":"output","members":["A","B"],"deps":["parent"],
+                      "artifact_kind":"compiler","fingerprint":k});
+    let mut row = unit.clone();
+    row["sha256"] = json!("c".repeat(64));
+    row["bytes"] = json!(14);
+    row["version"] = json!("actions-cache");
+    let req = json!({"units":{(k.clone()):unit},"receipts":{(k.clone()):row}});
+    for request in [&req, &json!({"units":{},"receipts":{}})] {
+        let result = run(request);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stdout.is_empty());
+    }
+    for (field, value) in [
+        ("key", json!("other")),
+        ("members", json!(["B", "A"])),
+        ("fingerprint", json!("b".repeat(64))),
+        ("asset", json!("other")),
+        ("artifact_kind", json!("report")),
+        ("bytes", json!(true)),
+        ("bytes", json!(0)),
+        ("sha256", json!("C".repeat(64))),
+        ("version", json!("")),
+    ] {
+        let mut bad = req.clone();
+        bad["receipts"][&k][field] = value;
+        assert!(!run(&bad).status.success(), "{field}");
+    }
+    for bad in [
+        json!({"units":{}, "receipts":req["receipts"]}),
+        json!({"units":req["units"], "receipts":[]}),
+    ] {
+        assert!(!run(&bad).status.success());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_receipt_scopes() {
     let d = Fixture::new("receipt-scopes");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")

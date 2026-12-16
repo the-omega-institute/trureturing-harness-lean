@@ -15,12 +15,15 @@ jobs:
           - runner: ubuntu-24.04
             platform: linux-x86_64
             inspector_sha256: 5b929e8f0e3cb2bcc0fab2594510ed640acb41a41248bef75b4ee5bff3b532e1
+            checker_sha256: 5d061a9e9bb62a57f2b8dbdaf4d4bc0dbc4db2146407239d511abc967974ae8a
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
             inspector_sha256: 0d66978e8f6efd6630944761237d860cb070bf6478867345a3f3a849c6cdec0e
+            checker_sha256: e693bded971b6261568d2146d6ff5a86da3adc797574bd673bdfde7ec191db57
           - runner: macos-15
             platform: macos-aarch64
             inspector_sha256: a851697fca2e74ba3ad0a157e309000355e2639a37878c94968d4f5c93827e8b
+            checker_sha256: 7fca5460804aa3db7e7bc61056acc24d12d627a1239ab6e0033dee7a534afcda
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -29,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: 05a4142b971b7354c67ac3a2684f35a54cfc7965
+          ref: 0e7fd31c6e1f99f97d461255a6b744f2a61d4a65
           path: pinned-tools-source
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
@@ -40,7 +43,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: the-omega-institute/trureturing-tools
-          ref: c51e0c64a1e4ca13e5321bb5c6fd9d4bede6f08f
+          ref: a6401f1fa71fcf44ead56926dd0638da556bac37
           path: repin-tools-source
           persist-credentials: false
       - name: Build and exercise the binary
@@ -49,6 +52,7 @@ jobs:
           CARGO_BUILD_JOBS: 1
           PLATFORM: ${{ matrix.platform }}
           INSPECTOR_SHA256: ${{ matrix.inspector_sha256 }}
+          CHECKER_SHA256: ${{ matrix.checker_sha256 }}
         run: |
           set -euo pipefail
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
@@ -65,6 +69,12 @@ jobs:
           tar -xzf "$inspector" -C "$RUNNER_TEMP" "$member"
           verifier="$RUNNER_TEMP/$member"
           test -x "$verifier"
+          checker="$RUNNER_TEMP/trureturing-ci-check"
+          curl --fail --location --retry 3 --output "$checker.tar.gz" \
+            "https://github.com/the-omega-institute/trureturing-harness-ci/releases/download/ci-check-v0.1.0-alpha.119.pr.467/trureturing-ci-check-$PLATFORM.tar.gz"
+          printf '%s  %s\n' "$CHECKER_SHA256" "$checker.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$checker.tar.gz" -C "$RUNNER_TEMP" trureturing-ci-check
+          test -x "$checker"
           for source in pinned-tools-source repin-tools-source; do
             (
               cd "$source"
@@ -90,6 +100,7 @@ jobs:
           )
           for archive in "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"; do
             python3 -I -B tools/deposit/package.py "$binary" "$RUNNER_TEMP/deposit-managed" "$archive" \
+              --checker "$checker" \
               --verifier "$verifier" --source-root pinned-tools-source --repin-managed "$RUNNER_TEMP/repin-managed"
           done
           cmp "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"
@@ -98,6 +109,10 @@ jobs:
           cmp "$binary" "$RUNNER_TEMP/issued-deposit/trureturing-lean-deposit"
           cmp "$verifier" "$RUNNER_TEMP/issued-deposit/trureturing-scoped-report"
           test -x "$RUNNER_TEMP/issued-deposit/trureturing-scoped-report"
+          cmp "$checker" "$RUNNER_TEMP/issued-deposit/trureturing-ci-check"
+          test -x "$RUNNER_TEMP/issued-deposit/trureturing-ci-check"
+          printf '%s' '{"regular":[],"links":[],"documents":[]}' | \
+            "$RUNNER_TEMP/issued-deposit/trureturing-ci-check" filemap-snapshot-links
           cd pinned-tools-source
           writer=tools/StrataLint.Cli/Commands/Ledger/DagLedgerAlignWriter.cs
           cmp "$writer" "$RUNNER_TEMP/issued-deposit/sources/$writer"

@@ -41,8 +41,20 @@ class DepositFixture(unittest.TestCase):
             (repo / "ignored").mkdir()
             (repo / "ignored/body").write_text("x")
             (repo / "new body").write_bytes(b"\xff")
-            call = [PROGRAM, "inventory-frozen"]
+            installed = self.root / "snapshot-reader"
+            shutil.copy2(PROGRAM, installed)
+            checker = installed.with_name("trureturing-ci-check")
+            checker.write_text('#!/bin/sh\n[ "$1" = filemap-snapshot-links ] || exit 3\ncat > "$0.json"\n')
+            checker.chmod(0o700)
+            call = [installed, "inventory-frozen"]
             result = subprocess.run(call, cwd=repo, capture_output=True, check=True)
+            captured = json.loads(checker.with_name(checker.name + ".json").read_text())
+            self.assertEqual(captured["links"], [["alias", "tracked"]])
+            self.assertEqual(set(captured["regular"]), {".gitignore", "tracked", "new body"})
+            checker.write_text("#!/bin/sh\ncat >/dev/null\nexit 2\n")
+            rejected = subprocess.run(call, cwd=repo, capture_output=True)
+            self.assertEqual((rejected.returncode, rejected.stdout), (2, b""))
+            self.assertIn(b"FILEMAP link validation failed", rejected.stderr)
             files = {entry["path"]: entry for entry in json.loads(result.stdout)}
             self.assertEqual({key: entry["index"] for key, entry in files.items()},
                              {"tracked": "100755", "alias": "120000", "absent": "100644",

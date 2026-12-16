@@ -25,8 +25,9 @@ MANAGED_FILES = (
 LEDGER_WRITER = Path("tools/StrataLint.Cli/Commands/Ledger/DagLedgerAlignWriter.cs")
 
 
-def package(driver, managed, output, verifier, source_root=None, repin_managed=None):
+def package(driver, managed, output, verifier, checker, source_root=None, repin_managed=None):
     entries = [("trureturing-lean-deposit", driver, 0o755),
+               ("trureturing-ci-check", checker, 0o755),
                ("trureturing-scoped-report", verifier, 0o755)]
     entries.extend(("managed/" + name, managed / name, 0o644) for name in MANAGED_FILES)
     if repin_managed is not None:
@@ -49,7 +50,8 @@ if __name__ == "__main__":
     parser.add_argument("managed", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--verifier", type=Path, required=True)
+    parser.add_argument("--checker", type=Path, required=True)
     parser.add_argument("--source-root", type=Path, help="source checkout used to compile the ledger")
     parser.add_argument("--repin-managed", type=Path, help="published managed writer for owner re-pins")
     args = parser.parse_args()
-    package(args.driver, args.managed, args.output, args.verifier, args.source_root, args.repin_managed)
+    package(args.driver, args.managed, args.output, args.verifier, args.checker, args.source_root, args.repin_managed)

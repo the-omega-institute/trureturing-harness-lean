@@ -87,6 +87,28 @@ fn fact_key(
 ) -> String {
     let raw = serde_json::to_string(&("lean-report-root-facts-v1", producer, name, own, parents))
         .unwrap();
+    ascii_digest(&raw)
+}
+
+// A physical Report shard binds every archived member, including siblings
+// that the current consumer does not plan to install.
+pub fn shard_fingerprint(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+    let (mathlib, mut members): (String, Vec<(String, String)>) = serde_json::from_value(request)?;
+    members.sort_by(|a, b| a.0.cmp(&b.0));
+    if !policy::report_shard_inputs(
+        members.len(),
+        members.windows(2).any(|pair| pair[0].0 == pair[1].0),
+        members
+            .iter()
+            .all(|(_, key)| policy::report_digest(key.as_bytes())),
+    ) {
+        return Err("invalid report fingerprint inputs".into());
+    }
+    let raw = serde_json::to_string(&(["lean-module-shards-v1", "report"], mathlib, members))?;
+    Ok(serde_json::Value::String(ascii_digest(&raw)))
+}
+
+fn ascii_digest(raw: &str) -> String {
     let mut bytes = String::with_capacity(raw.len());
     for unit in raw.encode_utf16() {
         if unit >= 127 {

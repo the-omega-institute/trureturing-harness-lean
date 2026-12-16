@@ -4072,6 +4072,11 @@ fn select_compiler_archive() {
         r#"#!/bin/sh
 case "$*" in
   "--no-optional-locks -C . status "*)
+    if [ -n "$SHARD_DRIFT" ]; then
+      for file in lean-compiler-shard-*/archives/*.tar.gz; do
+        if [ -f "$file" ]; then echo changed; fi
+      done
+    fi
     if [ -n "$RACE" ]; then
       for file in lean-module-promotion-*/selected/ir/B.c; do
         if [ -f "$file" ]; then
@@ -4986,6 +4991,87 @@ exit "$STATUS"
                                 .iter()
                                 .all(|name| meta["module_sizes"][name].as_u64().unwrap() > 0)
                         );
+                        let output = dir.0.join("measured");
+                        let mut measure = Command::new(cli.get_program());
+                        measure.env_clear().current_dir(&dir.0).args([
+                            "measure-compiler-shards",
+                            "physical-plan",
+                            "pack-rows",
+                            "part-1",
+                            "measured",
+                        ]);
+                        for (k, v) in cli.get_envs() {
+                            measure.env(k, v.unwrap());
+                        }
+                        if split {
+                            for conflict in ["shards", "inherited"] {
+                                let mut collision = pair.clone();
+                                collision[conflict]["B"] = json!({});
+                                dir.file("physical-plan", collision.to_string());
+                                let result = measure.output().unwrap();
+                                assert!(!result.status.success() && result.stdout.is_empty());
+                                assert!(!output.exists());
+                            }
+                            dir.file("physical-plan", pair.to_string());
+                            let result = measure.env("SHARD_DRIFT", "1").output().unwrap();
+                            assert!(!result.status.success() && result.stdout.is_empty());
+                            assert!(
+                                String::from_utf8_lossy(&result.stderr)
+                                    .contains("compiler inputs differ")
+                            );
+                            assert!(!output.exists());
+                            measure.env_remove("SHARD_DRIFT");
+                        }
+                        let result = measure.output().unwrap();
+                        assert!(result.status.success(), "{result:?}");
+                        let rows: Value = serde_json::from_slice(&result.stdout).unwrap();
+                        assert!(!measure.output().unwrap().status.success());
+                        if split {
+                            assert_eq!(rows.as_object().unwrap().len(), 2);
+                            assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+                            for name in ["A", "B"] {
+                                let child = &rows[name];
+                                assert_eq!(child["members"], json!([name]));
+                                assert_eq!(child["key"], format!("v4-{name}.tar.gz"));
+                                assert_ne!(child["asset"], meta["asset"]);
+                                assert_ne!(child["fingerprint"], meta["fingerprint"]);
+                                assert_eq!(child["split_required"], false);
+                                assert!(child["bytes"].as_u64().unwrap() > 1);
+                                assert!(child["module_sizes"][name].as_u64().unwrap() > 0);
+                                let data = fs::read(output.join(format!("{name}.tar.gz"))).unwrap();
+                                assert_eq!(child["bytes"], data.len());
+                                assert_eq!(child["sha256"], format!("{:x}", Sha256::digest(&data)));
+                                assert_eq!(
+                                    &data[10..74],
+                                    child["fingerprint"].as_str().unwrap().as_bytes()
+                                );
+                                let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(
+                                    data.as_slice(),
+                                ));
+                                let manifest: Value = serde_json::from_reader(
+                                    tar.entries().unwrap().next().unwrap().unwrap(),
+                                )
+                                .unwrap();
+                                assert_eq!(manifest.as_object().unwrap().len(), 1);
+                                let assembly = &manifest[name]["compiler_assembly"];
+                                assert_eq!(assembly["group"], name);
+                                if name == "A" {
+                                    assert_eq!(assembly["origins"], json!({}));
+                                } else {
+                                    assert_eq!(
+                                        assembly["origins"],
+                                        json!({(key.clone()):[row["cache_id"],row["sha256"],row["bytes"]]})
+                                    );
+                                }
+                            }
+                        } else {
+                            assert_eq!(rows, json!({"part-1":meta}));
+                            assert_eq!(
+                                fs::read(output.join("part-1.tar.gz")).unwrap(),
+                                fs::read(&archive_path).unwrap()
+                            );
+                        }
+                        fs::remove_dir_all(&output).unwrap();
                         pair["capacity"] = meta["bytes"].clone();
                         fs::remove_file(&archive_path).unwrap();
                     }

@@ -3,6 +3,7 @@
 set -euo pipefail
 binary=${1:?expected the release assembler}
 output=${2:?expected the archive path}
+reader=${3:?expected the utility workspace reader}
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
@@ -16,6 +17,7 @@ for module in build_work compiled_scope materials native program_inputs publicat
 done
 install -m 644 "$root/tools/scripts/report/lean-report-selection.py" "$package/tools/scripts/report/"
 install -m 755 "$binary" "$inspector/bin/trureturing-scoped-report"
+install -m 755 "$reader" "$inspector/bin/trureturing-compiler-publication"
 install -m 755 "$(dirname "$binary")/trureturing-interface-inventory" "$inspector/"
 install -m 755 "$(dirname "$binary")/trureturing-reg-manifest" "$inspector/"
 PYTHONDONTWRITEBYTECODE=1 "$inspector/trureturing-lean-report" --help >/dev/null

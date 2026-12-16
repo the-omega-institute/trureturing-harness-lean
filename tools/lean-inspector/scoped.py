@@ -256,20 +256,27 @@ class Entry:
         inputs.validate('lean-report')
         if not set(roots) <= inputs.modules().keys():
             raise ValueError('scoped roots must be registered report modules')
-        utility_file = self.phase('utility', ['dotnet', self.producer, 'lean-utility-input',
-            '--targets', ' '.join(roots)])
-        utilities = public.read_json(utility_file.read_bytes())
-        if not isinstance(utilities, list):
-            raise ValueError('utility input must be an array')
+        reader = Path(__file__).resolve().with_name('bin') / 'trureturing-compiler-publication'
+        output = self.phase('utility-workspace', [str(reader), 'report-utility-workspace',
+                                                  '--targets', ' '.join(roots)])
+        workspace = public.read_json(output.read_bytes())
+        materials.require_keys(workspace, {'modules', 'utilities', 'scope_inputs'}, 'utility workspace')
+        modules = materials.require_sorted_strings(workspace['modules'], 'utility modules')
+        if not set(roots) <= set(modules):
+            raise ValueError('utility workspace omitted a root')
+        if not isinstance(workspace['utilities'], dict) or not isinstance(workspace['scope_inputs'], dict):
+            raise ValueError('utility workspace requires path maps')
+        utilities = []
+        for path, entry in sorted(workspace['utilities'].items()):
+            if not isinstance(entry, dict) or entry.get('modulePath') != path:
+                raise ValueError('utility workspace declaration path mismatch')
+            utilities.append(entry)
         for entry in utilities:
             materials.require_keys(entry, native.UTILITY_FIELDS, 'authoritative utility input')
             if any(not isinstance(value, str) or not value for value in entry.values()):
                 raise ValueError('incomplete authoritative utility input')
-        input_file = self.phase('utility-scope', ['dotnet', self.producer, 'lean-utility-input', '--scope',
-            '--targets', ' '.join(roots)])
-        utility_inputs = public.read_json(input_file.read_bytes())
-        if not isinstance(utility_inputs, list):
-            raise ValueError('utility scope input must be an array')
+        utility_inputs = [dict(modulePath=path, inputModules=refs)
+                          for path, refs in sorted(workspace['scope_inputs'].items())]
         for entry in utility_inputs:
             materials.require_keys(entry, {'modulePath', 'inputModules'}, 'authoritative utility scope input')
             if not isinstance(entry['modulePath'], str) or not entry['modulePath']:
@@ -288,6 +295,8 @@ class Entry:
             scope = discover_scope(self.root, data, module_sources=prepared.module_sources)
         check_scope(self.root, scope, roots)
         self.environment['STRATALINT_INSPECTOR_SCOPE_FILE'] = str(output)
+        utility_file = self.temporary / 'utility-input.json'
+        utility_file.write_bytes(materials.canonical_json(utilities))
         self.environment['STRATALINT_INSPECTOR_UTILITY_INPUT'] = str(utility_file)
         return scope, utilities
 

@@ -46,6 +46,72 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn ready_compiler_batches() {
+    let d = Fixture::new("ready-batches");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let run = |data: &Value| {
+        Command::new(&executable)
+            .env_clear()
+            .arg("ready-compiler-batches")
+            .arg(d.file("request", data.to_string()))
+            .output()
+            .unwrap()
+    };
+    let select = |data: &Value| {
+        let output = run(data);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let mut req = json!({
+        "units":{"a":{"rank":4,"deps":[]},"b":{"rank":1,"deps":["a"]},
+                 "c":{"rank":2,"deps":["a"]},"d":{"rank":0,"deps":["b","c"]}},
+        "waiting":["d","c","b","a"],"received":[],"lanes":{"9":["d"],"3":[]},
+        "mode":"dispatch","unit_size":8,"shard_size":1,"slots":2,"limit":256
+    });
+    assert_eq!(
+        select(&req),
+        json!([["shards", [3]], ["units", ["a", "c", "b", "d"]]])
+    );
+    req["lanes"] = json!({"4":["a"]});
+    assert_eq!(select(&req), json!([["units", ["a"]]]));
+    req["lanes"] = json!({});
+    req["mode"] = json!("omega");
+    req["slots"] = json!(1);
+    assert_eq!(
+        select(&req),
+        json!([["units", ["a"]], ["units", ["c", "b", "d"]]])
+    );
+    req["waiting"] = json!(["b", "c", "d"]);
+    assert!(!run(&req).status.success());
+    req["mode"] = json!("dispatch");
+    assert_eq!(select(&req), json!([]));
+    req["received"] = json!(["a"]);
+    req["unit_size"] = json!(1);
+    assert_eq!(select(&req), json!([["units", ["c"]]]));
+    req["slots"] = json!(2);
+    assert_eq!(select(&req), json!([["units", ["c"]], ["units", ["b"]]]));
+    for (key, value) in [
+        ("waiting", json!(["b", "b"])),
+        ("waiting", json!(["a"])),
+        ("slots", json!(0)),
+        ("limit", json!(257)),
+        ("unit_size", json!(0)),
+        ("shard_size", json!(0)),
+    ] {
+        let mut bad = req.clone();
+        bad[key] = value;
+        let output = run(&bad);
+        assert!(!output.status.success() && output.stdout.is_empty());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compose_compiler_matrix() {
     let d = Fixture::new("compose-matrix");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")

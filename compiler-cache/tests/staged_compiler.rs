@@ -124,6 +124,75 @@ fn pending_compiler_schedule() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn assigned_compiler_results() {
+    let d = Fixture::new("assigned-results");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let unit = |k: &str| {
+        json!({"key":k,"asset":"out","members":["A"],
+                          "artifact_kind":"compiler","fingerprint":k})
+    };
+    let row = |k: &str| {
+        let mut value = unit(k);
+        value["sha256"] = json!("d".repeat(64));
+        value["bytes"] = json!(18);
+        value["version"] = json!("actions-cache");
+        value
+    };
+    let check = |phase: &str, assignment: Value, receipts: Value, ok: bool| {
+        let req = json!({"phase":phase,"assignment":assignment,"receipts":receipts,
+                         "units":{(a.clone()):unit(&a),(b.clone()):unit(&b)}});
+        let output = Command::new(&executable)
+            .env_clear()
+            .arg("check-compiler-batch")
+            .arg(d.file("request", req.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if ok { 0 } else { 1 }),
+            "{req}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+    };
+    let both = json!({(a.clone()):row(&a),(b.clone()):row(&b)});
+    let one = json!({(a.clone()):row(&a)});
+    check("units", json!([b, a]), both.clone(), true);
+    check("units", json!([a]), one.clone(), true);
+    check("units", json!([b]), one.clone(), false);
+    check("units", json!([a, b]), one.clone(), false);
+    check("units", json!([a, a]), both.clone(), false);
+    check("units", json!([a]), both, false);
+    check("units", json!([a]), json!({(a.clone()):row(&b)}), false);
+    check("units", json!([]), json!({}), false);
+    check("other", json!([a]), one, false);
+    check("shards", json!([0, 2]), json!({"lanes":[0,2]}), true);
+    for lanes in [
+        json!([]),
+        json!([1, 1]),
+        json!([false]),
+        json!([-1]),
+        json!([1.0]),
+    ] {
+        check("shards", lanes.clone(), json!({"lanes":lanes}), false);
+    }
+    for result in [
+        json!({"lanes":[2,0]}),
+        json!({"lanes":[false,2]}),
+        json!({"lanes":[0]}),
+        json!({"lanes":[0,2],"other":true}),
+        json!([]),
+        json!({}),
+    ] {
+        check("shards", json!([0, 2]), result, false);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn partial_compiler_receipts() {
     let d = Fixture::new("partial-receipts");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")

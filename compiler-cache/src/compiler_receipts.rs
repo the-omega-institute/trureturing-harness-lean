@@ -22,6 +22,13 @@ fn valid_result(matches_plan: bool, addressed: bool, version_len: usize) -> bool
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (assigned > 0 && distinct == assigned && returned == assigned && matched)
+))]
+fn exact_batch(assigned: usize, distinct: usize, returned: usize, matched: bool) -> bool {
+    assigned > 0 && distinct == assigned && returned == assigned && matched
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (expected@ == actual@ && complete && members>0)
 ))]
 fn usable_origin(expected: &[u8], actual: &[u8], complete: bool, members: usize) -> bool {
@@ -543,9 +550,56 @@ pub(crate) mod runtime {
         Ok((units, entries))
     }
 
-    pub fn results_command(path: &std::ffi::OsStr) -> std::process::ExitCode {
+    fn assigned_results(request: &Value) -> Result<()> {
+        let assigned = request["assignment"]
+            .as_array()
+            .ok_or("invalid assignment")?;
+        let valid = match field(request, "phase")? {
+            "units" => {
+                let (_, receipts) = checked_results(request)?;
+                let keys = strings(&request["assignment"])?;
+                let distinct = keys.iter().collect::<BTreeSet<_>>();
+                exact_batch(
+                    assigned.len(),
+                    distinct.len(),
+                    receipts.len(),
+                    keys.iter().all(|key| receipts.contains_key(*key)),
+                )
+            }
+            "shards" => {
+                let result = request["receipts"]
+                    .as_object()
+                    .ok_or("invalid shard result")?;
+                let lanes = result
+                    .get("lanes")
+                    .and_then(Value::as_array)
+                    .ok_or("missing lanes")?;
+                let ids = assigned
+                    .iter()
+                    .map(Value::as_u64)
+                    .collect::<Option<BTreeSet<_>>>()
+                    .ok_or("invalid lane assignment")?;
+                exact_batch(
+                    assigned.len(),
+                    ids.len(),
+                    lanes.len(),
+                    result.len() == 1 && lanes == assigned,
+                )
+            }
+            _ => return Err("unknown compiler phase".into()),
+        };
+        if !valid {
+            return Err("compiler result differs from assigned batch".into());
+        }
+        Ok(())
+    }
+
+    pub fn results_command(path: &std::ffi::OsStr, assigned: bool) -> std::process::ExitCode {
         let run = || -> Result<()> {
             let request: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            if assigned {
+                return assigned_results(&request);
+            }
             checked_results(&request).map(|_| ())
         };
         match run() {

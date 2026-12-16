@@ -112,6 +112,7 @@ mod refresh {
         }
         let repository = env::current_dir()?;
         let mut command = Command::new("mise");
+        let mut reporter = std::path::PathBuf::from("trureturing-lean-report");
         if cfg!(feature = "packaged-runtime") {
             let profile = repository.join("Meta/frozen-membership");
             let inspector = pin(
@@ -119,6 +120,25 @@ mod refresh {
                 "trureturing-lean-report",
                 "missing frozen report inspector version",
             )?;
+            // A nested slot profile may put another package's inspector on PATH.
+            let selected = Command::new("mise")
+                .args(["--quiet", "-C"])
+                .arg(&profile)
+                .arg("exec")
+                .arg(&inspector)
+                .args(["--", "mise", "--quiet", "which", "--tool"])
+                .arg(&inspector)
+                .arg("trureturing-lean-report")
+                .output()?;
+            reporter = std::str::from_utf8(&selected.stdout)
+                .map_err(io::Error::other)?
+                .trim()
+                .into();
+            if !selected.status.success() || !reporter.is_absolute() || !reporter.is_file() {
+                return Err(io::Error::other(
+                    "cannot resolve pinned frozen report inspector",
+                ));
+            }
             command
                 .env("MISE_ACTIVATE_AGGRESSIVE", "1")
                 .arg("-C")
@@ -152,10 +172,9 @@ mod refresh {
                 "lean-producer",
                 "--lean-slot",
                 "--",
-                "trureturing-lean-report",
-                "produce",
-                "--repository",
             ])
+            .arg(reporter)
+            .args(["produce", "--repository"])
             .arg(repository)
             .args(["--targets", targets, "--report"])
             .arg(report);

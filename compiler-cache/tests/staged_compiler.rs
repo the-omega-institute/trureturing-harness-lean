@@ -5075,7 +5075,9 @@ exit "$STATUS"
                             let mut publication = pair.clone();
                             publication["lanes"] = json!([[], ["part-1"]]);
                             dir.file("physical-plan", publication.to_string());
-                            exercise_shard_publication(&dir, &measure, &rows, &meta, &version);
+                            exercise_shard_publication(
+                                &dir, &measure, &rows, &meta, &version, &input,
+                            );
                         }
                         fs::remove_dir_all(&output).unwrap();
                         pair["capacity"] = meta["bytes"].clone();
@@ -5315,6 +5317,7 @@ fn exercise_shard_publication(
     rows: &Value,
     parent: &Value,
     version: &str,
+    physical: &Value,
 ) {
     use std::os::unix::fs::PermissionsExt;
     let repo = "the-omega-institute/trureturing";
@@ -5330,6 +5333,8 @@ fn exercise_shard_publication(
     let gh = dir.file("gh",r#"#!/bin/sh
 set -eu
 case "$3" in
+    */git/matching-refs/tags/*) echo '[]' ;;
+    */releases/assets/21) /bin/cat saved-split ;;
     */git/ref/tags/*)
         printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "${3##*/}" "$SOURCE" ;;
     */releases/tags/*)
@@ -5344,6 +5349,7 @@ case "$3" in
             case "$FAULT" in
                 missing) echo '(HTTP 404)' >&2; exit 1 ;;
                 reuse) assets="$EXISTING" ;;
+                resume) assets="$LAYOUT" ;;
                 busy) assets="[{\"name\":\"$SPLIT\",\"state\":\"starter\"}]" ;;
                 conflict) assets="[{\"name\":\"$SPLIT\",\"state\":\"uploaded\",\"size\":2,\"digest\":\"sha256:bad\"}]" ;;
             esac
@@ -5445,6 +5451,67 @@ printf '{"name":"%s","id":21,"state":"uploaded","size":%s,"digest":"sha256:%s"}'
             fs::read(dir.0.join("saved-split")).unwrap(),
             serde_json::to_vec(&split).unwrap()
         );
+        fs::remove_file(uploads).unwrap();
+    }
+    let node = dir.file(
+        "node",
+        r#"#!/bin/sh
+set -eu
+test "$2" = compiler-cache-get
+test "$3" = unit
+/bin/cp unit.gz "$7"
+"#,
+    );
+    fs::set_permissions(node, fs::Permissions::from_mode(0o755)).unwrap();
+    for resume in [false, true] {
+        let mut value = physical.clone();
+        value["lanes"] = json!([["part-1"]]);
+        value["targets"]["B"]["shard"] = json!("part-1");
+        let mut worker = Command::new(measure.get_program());
+        worker
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("run-compiler-shard-lane")
+            .arg(dir.file("physical-plan", value.to_string()))
+            .args(["0", "pack-rows"]);
+        for (k, v) in measure.get_envs() {
+            worker.env(k, v.unwrap());
+        }
+        if resume {
+            let split = json!({"group":"part-1","assembly":rows["B"]["assembly"],"fingerprint":rows["B"]["fingerprint"],"layout":{"B":["B"]}});
+            let identity =
+                serde_json::to_vec(&json!(["part-1", split["fingerprint"], split["assembly"]]))
+                    .unwrap();
+            let bytes = serde_json::to_vec(&split).unwrap();
+            dir.file("saved-split", &bytes);
+            worker.env("LAYOUT",json!([{"id":21,"state":"uploaded","name":format!("split-{:x}.json",Sha256::digest(identity)),"size":bytes.len(),"digest":format!("sha256:{:x}",Sha256::digest(&bytes))}]).to_string());
+        }
+        let result = worker
+            .env("GITHUB_REPOSITORY", repo)
+            .env("GITHUB_REF", "refs/heads/dev")
+            .env("GITHUB_REF_PROTECTED", "true")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{repo}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/dev"),
+            )
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .env("TRURETURING_COMPILER_SHARD_STAGER", &stager)
+            .env("FAULT", if resume { "resume" } else { "ok" })
+            .env("VERSION", version)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{resume} {result:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            json!({"compiled_modules":0,"saved_shards":1})
+        );
+        let uploads = dir.0.join("uploads");
+        let log = fs::read_to_string(&uploads).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        if resume {
+            assert!(log.contains(rows["B"]["asset"].as_str().unwrap()), "{log}");
+        }
         fs::remove_file(uploads).unwrap();
     }
     fs::remove_file(gh).unwrap();
@@ -6096,6 +6163,34 @@ echo '[]' > "$4"
     let done = layout(&task, "0", json!({}), true);
     assert_eq!(done["pending"], json!([]));
     assert_eq!(done["shards"], json!({"B":warm}));
+    let run_lane = |plan: &Value| {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&dir.0)
+            .arg("run-compiler-shard-lane")
+            .arg(dir.file("lane-plan", plan.to_string()))
+            .arg("0")
+            .arg(dir.file("receipts", "{}"))
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("SOURCE", &source)
+            .output()
+            .unwrap()
+    };
+    let empty = run_lane(&task);
+    assert!(empty.status.success(), "{empty:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
+        json!({"compiled_modules":0,"saved_shards":0})
+    );
+    for lanes in [json!([["B"], ["B"]]), json!([["C"]]), json!([["B", "C"]])] {
+        let mut invalid = task.clone();
+        invalid["lanes"] = lanes;
+        let result = run_lane(&invalid);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+    }
     let pending =
         json!({"lanes":[0,2],"units":["A","B","C"],"lane_units":{"0":["A"],"2":["A","B","C"]}});
     assert_eq!(run(&plan, false, true), pending);

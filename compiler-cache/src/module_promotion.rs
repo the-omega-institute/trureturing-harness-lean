@@ -3880,15 +3880,16 @@ pub mod runtime {
     }
 
     fn pack_physical(args: &[OsString]) -> Result<Value> {
-        use crate::compiler_receipts::runtime::{
-            Physical, Selected, assembly_rows, checked, origin, physical_row,
-        };
         let [command, path, receipts, group, destination] = args else {
             return Err("expected shard command PLAN RECEIPTS GROUP DESTINATION or publish-compiler-shards PLAN RECEIPTS GROUP LANE".into());
         };
-        let measure = command != "pack-compiler-shard";
         let group = group.to_str().ok_or("invalid compiler group")?;
-        let (source, mut plan) = checked_compiler_plan(path)?;
+        let (source, plan) = checked_compiler_plan(path)?;
+        let received = crate::compiler_receipts::runtime::checked(
+            &plan,
+            &serde_json::from_slice(&fs::read(receipts)?)?,
+        )?;
+        let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
         let publisher = if command == "publish-compiler-shards" {
             Some(ShardPublisher::new(&plan, group, destination)?)
         } else {
@@ -3898,6 +3899,51 @@ pub mod runtime {
             env::current_dir()?.join(".lake")
         } else {
             std::path::absolute(destination)?
+        };
+        pack_group(
+            &source,
+            plan,
+            &received,
+            &modules,
+            group,
+            dest,
+            command != "pack-compiler-shard",
+            publisher,
+        )
+    }
+
+    pub(crate) fn publish_group(
+        plan: &Value,
+        received: &Value,
+        modules: &Value,
+        group: &str,
+        lane: &OsString,
+    ) -> Result<Value> {
+        let publisher = ShardPublisher::new(plan, group, lane)?;
+        pack_group(
+            field(plan, "source")?,
+            plan.clone(),
+            received,
+            modules,
+            group,
+            env::current_dir()?.join(".lake"),
+            true,
+            Some(publisher),
+        )
+    }
+
+    fn pack_group(
+        source: &str,
+        mut plan: Value,
+        received: &Value,
+        modules: &Value,
+        group: &str,
+        dest: PathBuf,
+        measure: bool,
+        publisher: Option<ShardPublisher>,
+    ) -> Result<Value> {
+        use crate::compiler_receipts::runtime::{
+            Physical, Selected, assembly_rows, origin, physical_row,
         };
         let capacity = plan["capacity"]
             .as_u64()
@@ -3917,8 +3963,6 @@ pub mod runtime {
         let members = row["members"]
             .as_array()
             .ok_or("missing compiler members")?;
-        let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
-        let received = checked(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
         let mut selected = Selected::new();
         let mut owners = BTreeMap::new();
         let names = members

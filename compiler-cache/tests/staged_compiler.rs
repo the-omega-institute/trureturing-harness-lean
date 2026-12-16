@@ -4878,6 +4878,124 @@ exit "$STATUS"
                 }
             }
             dir.file("pack-rows", json!({(key.clone()):receipt}).to_string());
+            let mut assigned = pack_plan.clone();
+            assigned["compiler_dag"]["names"] = json!(["B"]);
+            assigned["compiler_dag"]["coherent"] = json!(true);
+            assigned["compiler_dag"]["seeds"]["owners"] = json!({});
+            assigned["compiler_dag"]["units"][&key]["roots"] = json!(["B"]);
+            assigned["compiler_dag"]["units"][&key]["restore"] = json!("eAEDAAAAAAE=");
+            dir.file("assignment", json!([key]).to_string());
+            let bash = dir.file("bash",r#"#!/bin/sh
+set -eu
+if test "$JOB" = drift && test "$*" = "tools/scripts/worktree/lean-cache-run.sh lake -d tools/lean-inspector-reg build @leanInspector/+A:olean"; then
+    echo build >> events
+    printf '%s' '{"depHash":"changed","outputs":{}}' > .lake/build/lib/lean/B.trace
+    exit 0
+fi
+test "$*" = "tools/scripts/worktree/lean-cache-run.sh lake -d tools/lean-inspector-reg build @leanInspector/+B:olean"
+echo build >> events
+if test "$JOB" = fail; then exit 17; fi
+echo lake-output
+"#);
+            let node = dir.file(
+                "node",
+                r#"#!/bin/sh
+set -eu
+case "$2" in
+    compiler-cache-lookup)
+        echo lookup >> events
+        test "$JOB" = hit || exit 4
+        printf '{"bytes":%s,"sha256":"%s"}' "$SIZE" "$SHA" > "$5" ;;
+    compiler-cache-get) echo get >> events; /bin/cp unit.gz "$7" ;;
+    compiler-cache-put) echo put >> events; /usr/bin/cmp unit.gz "$7" ;;
+    *) exit 9 ;;
+esac
+"#,
+            );
+            for file in [node, bash] {
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for (job, code, events) in [
+                ("complete", 0, ""),
+                ("strict", 5, ""),
+                ("missing", 1, ""),
+                ("hit", 0, "lookup\nget\n"),
+                ("fail", 1, "lookup\nbuild\n"),
+                ("build", 0, "lookup\nbuild\nput\n"),
+                ("drift", 1, "lookup\nbuild\nput\nlookup\nbuild\n"),
+            ] {
+                let mut worker = Command::new(command.get_program());
+                let mut input = assigned.clone();
+                if job == "strict" {
+                    input["compiler_dag"]["modules"]["B"][3] = json!(["native"]);
+                }
+                if job == "missing" {
+                    input["compiler_dag"]["units"][&key]["deps"] = json!(["unknown"]);
+                }
+                if job == "drift" {
+                    let next = format!(
+                        "{:x}",
+                        Sha256::digest(
+                            br#"["lean-compiler-unit-v3","mathlib",[["A","a"]],"next"]"#
+                        )
+                    );
+                    input["compiler_dag"]["units"][&next] = json!({"members":["A"],"roots":["A"],"context":"next","deps":[key],"restore":"eAFjBAAAAgAC"});
+                    dir.file("assignment", json!([key, next]).to_string());
+                }
+                dir.file("worker-plan", input.to_string());
+                let marker = dir.file("events", "");
+                let target = dir.0.join("unit-result");
+                worker.env_clear().current_dir(&dir.0).args([
+                    "run-compiler-units",
+                    "worker-plan",
+                    "assignment",
+                    if job == "complete" {
+                        "pack-rows"
+                    } else {
+                        "receipts"
+                    },
+                    "unit-result",
+                ]);
+                for (k, v) in command.get_envs() {
+                    worker.env(k, v.unwrap());
+                }
+                let result = worker
+                    .env("GITHUB_REPOSITORY", repo)
+                    .env("GITHUB_REF", "refs/heads/dev")
+                    .env("GITHUB_REF_PROTECTED", "true")
+                    .env(
+                        "GITHUB_WORKFLOW_REF",
+                        format!(
+                            "{repo}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/dev"
+                        ),
+                    )
+                    .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+                    .env("STRATALINT_CACHE_WRITES", "true")
+                    .env("SIZE", data.len().to_string())
+                    .env("SHA", row["sha256"].as_str().unwrap())
+                    .env("LEAN_COMPILER_UNIT_LOOKUP", "1")
+                    .env("JOB", job)
+                    .output()
+                    .unwrap();
+                assert_eq!(result.status.code(), Some(code), "{job} {result:?}");
+                assert_eq!(fs::read_to_string(marker).unwrap(), events, "{job}");
+                assert_eq!(target.exists(), code == 0);
+                if job == "drift" {
+                    assert!(
+                        String::from_utf8_lossy(&result.stderr)
+                            .contains("Lake changed a pinned compiler prerequisite"),
+                        "{result:?}"
+                    );
+                    fs::write(build.join("lib/lean/B.trace"), trace).unwrap();
+                }
+                if code == 0 {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&fs::read(&target).unwrap()).unwrap(),
+                        json!({(key.clone()):receipt})
+                    );
+                    fs::remove_file(target).unwrap();
+                }
+            }
             let mut readback = Command::new(command.get_program());
             readback.env_clear().current_dir(&dir.0).args([
                 "stage-compiler-archive",

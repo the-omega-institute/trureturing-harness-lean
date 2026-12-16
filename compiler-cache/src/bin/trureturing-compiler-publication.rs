@@ -778,6 +778,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.first(), Some(cmd) if cmd=="run-compiler-units") {
+        return module_promotion::runtime::assignment_command(&args[1..]);
+    }
     if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-unit" || cmd=="publish-compiler-unit")
     {
         return module_promotion::runtime::pack_unit_command(

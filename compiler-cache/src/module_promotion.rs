@@ -397,6 +397,20 @@ fn restore_module(conflicts: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (coherent && !legacy && !special)
+))]
+fn ordinary_assignment(coherent: bool, legacy: bool, special: bool) -> bool {
+    coherent && !legacy && !special
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (count < 512 && used as int + bytes as int <= 49152)
+))]
+fn fits_lake_batch(count: usize, used: usize, bytes: usize) -> bool {
+    count < 512 && used <= 49152 && bytes <= 49152 - used
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (regular && unchanged && bytes == copied)
 ))]
 fn packable(regular: bool, unchanged: bool, bytes: u64, copied: u64) -> bool {
@@ -3270,6 +3284,14 @@ pub mod runtime {
         let req: MemberRequest = serde_json::from_slice(&fs::read(request)?)?;
         let plan = archive_plan(path, receipts)?;
         let modules = crate::compiler_workers::runtime::checked_modules(&plan.dag)?;
+        apply_restore(&plan, &modules, req)
+    }
+
+    fn apply_restore(
+        plan: &ArchivePlan,
+        modules: &Value,
+        req: MemberRequest,
+    ) -> Result<Option<Value>> {
         let coherent = plan
             .dag
             .get("coherent")
@@ -3335,7 +3357,7 @@ pub mod runtime {
             };
             let install = |members| {
                 read_archive(
-                    &plan,
+                    plan,
                     owner,
                     &archive,
                     Some(RestoreRequest {
@@ -3356,7 +3378,7 @@ pub mod runtime {
             let conflicts: Vec<String> = serde_json::from_value(result["conflicts"].take())?;
             if !conflicts.is_empty() {
                 verify_checkout(&plan.source)?;
-                clear_conflicts(&build, &conflicts, &modules)?;
+                clear_conflicts(&build, &conflicts, modules)?;
                 match unavailable(coherent, true, req.candidates) {
                     Unavailable::Rebuild => rebuild.extend(conflicts),
                     Unavailable::Retry => {
@@ -3554,12 +3576,23 @@ pub mod runtime {
         };
         let (source, plan) = checked_compiler_plan(path)?;
         let key = key.to_str().ok_or("invalid compiler unit")?;
-        let mut row = crate::compiler_receipts::runtime::pending_unit(
+        let row = crate::compiler_receipts::runtime::pending_unit(
             &plan,
             &serde_json::from_slice(&fs::read(receipts)?)?,
             key,
         )?;
         let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
+        save_unit(&source, &plan, &modules, row, key, dest)
+    }
+
+    fn save_unit(
+        source: &str,
+        plan: &Value,
+        modules: &Value,
+        mut row: Value,
+        key: &str,
+        dest: Option<PathBuf>,
+    ) -> Result<Value> {
         if dest
             .as_ref()
             .map(|p| p.try_exists())
@@ -3578,7 +3611,7 @@ pub mod runtime {
         let manifest = pack_manifest(
             &root,
             &scratch,
-            &modules,
+            modules,
             row["members"].as_array().ok_or("missing unit members")?,
         )?;
         let archive = write_compiler_archive(&scratch, &manifest, key)?;
@@ -3587,7 +3620,7 @@ pub mod runtime {
         row["bytes"] = json!(bytes);
         row["sha256"] = json!(format!("{:x}", digest.finalize()));
         row["version"] = plan["version"].clone();
-        verify_checkout(&source)?;
+        verify_checkout(source)?;
         if let Some(dest) = dest {
             fs::hard_link(archive, dest)?;
         } else {
@@ -3609,6 +3642,11 @@ pub mod runtime {
         }
         Ok(row)
     }
+
+    mod assigned {
+        include!("assigned_units.rs");
+    }
+    pub use assigned::assignment_command;
 
     pub fn pack_unit_command(args: &[OsString], publish: bool) -> ExitCode {
         match pack_unit(args, publish) {

@@ -178,6 +178,13 @@ pub fn report_key_length(characters: usize) -> bool {
     characters <= 512
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (requested && !candidate),
+))]
+pub fn exact_report(requested: bool, candidate: bool) -> bool {
+    requested && !candidate
+}
+
 pub enum PublishedReport {
     Restore,
     Candidate,

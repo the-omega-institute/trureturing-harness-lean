@@ -107,10 +107,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "report-install" => {
                 crate::report_shard::conflicts(request, true).unwrap_or(Value::Null)
             }
-            "report-shard" => match crate::report_shard::verify(request) {
-                Ok(result) => result,
-                Err(_) => json!({"error":"invalid report shard"}),
-            },
+            "report-projections" => crate::report_shard::project(request).unwrap_or(Value::Null),
+            "report-shard" | "report-projection-shard" => {
+                match crate::report_shard::verify(request, op == "report-projection-shard") {
+                    Ok(result) => result,
+                    Err(_) => json!({"error":"invalid report shard"}),
+                }
+            }
             "fingerprint" => {
                 let (path, key): (String, String) = serde_json::from_value(request)?;
                 json!(fingerprint(&path, &key))

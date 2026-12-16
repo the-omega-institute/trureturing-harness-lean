@@ -196,10 +196,15 @@ pub fn conflicts(request: Value, apply: bool) -> Result<Value> {
     }
 }
 
-pub fn verify(request: Value) -> Result<Value> {
+pub fn verify(request: Value, projections: bool) -> Result<Value> {
+    let (request, candidates): (Value, Names) = if projections {
+        serde_json::from_value(request)?
+    } else {
+        (request, Names::new())
+    };
     let (path, length, digest, key, indexed, wanted, stage): Request =
         serde_json::from_value(request)?;
-    if wanted.is_empty() || !wanted.is_subset(&indexed) {
+    if wanted.is_empty() || !wanted.is_subset(&indexed) || !candidates.is_subset(&wanted) {
         return Err("invalid requested reports".into());
     }
     let data = snapshot(&path, length, &digest, &key)?;
@@ -224,7 +229,9 @@ pub fn verify(request: Value) -> Result<Value> {
             if let Some(classification) = row.get("classification") {
                 proofs.insert(name.clone(), classification.clone());
             }
-            selected.insert(name, files);
+            if policy::exact_report(keep, candidates.contains(&name)) {
+                selected.insert(name, files);
+            }
         }
     }
     // This fresh directory belongs to the caller's private staging area.
@@ -252,4 +259,94 @@ pub fn verify(request: Value) -> Result<Value> {
     }
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     Ok(json!({"members":selected,"proofs":proofs}))
+}
+
+pub fn project(request: Value) -> Result<Value> {
+    use rustix::fs::{
+        mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
+    };
+    use rustix::io::Errno;
+    let (stage, live, names, proofs): (PathBuf, PathBuf, Names, BTreeMap<String, Value>) =
+        serde_json::from_value(request)?;
+    if !stage.is_absolute()
+        || !live.is_absolute()
+        || !names
+            .iter()
+            .chain(proofs.keys())
+            .all(|n| inputs::report_name(n))
+    {
+        return Err("invalid report candidate request".into());
+    }
+    let directory = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let child = |parent: &File, name: &str| -> Result<File> {
+        match mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(openat(parent, name, directory, Mode::empty())?.into())
+    };
+    let staging = open(&stage, directory, Mode::empty())?;
+    let src = openat(&staging, "lean-inspector", directory, Mode::empty())?;
+    let modules = openat(&src, "modules", directory, Mode::empty())?;
+    for name in &names {
+        for suffix in [".zip", ".zip.hash", ".zip.trace"] {
+            let stat = statat(
+                &modules,
+                format!("{name}{suffix}"),
+                AtFlags::SYMLINK_NOFOLLOW,
+            )?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err("unsafe candidate file".into());
+            }
+        }
+    }
+    let parent: File = open(
+        live.parent().ok_or("missing destination parent")?,
+        directory,
+        Mode::empty(),
+    )?
+    .into();
+    let root = child(
+        &parent,
+        live.file_name()
+            .and_then(|p| p.to_str())
+            .ok_or("invalid destination")?,
+    )?;
+    let inspector = child(&root, "lean-inspector")?;
+    let area = child(&inspector, "report-candidates")?;
+    let lock: File = openat(
+        &inspector,
+        "report-candidates.lock",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?
+    .into();
+    if !lock.metadata()?.is_file() {
+        return Err("unsafe candidate lock".into());
+    }
+    lock.lock()?;
+    for name in &names {
+        // Readers hold a shared lock. A missing ZIP signals an interrupted update.
+        match unlinkat(&area, format!("{name}.zip"), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        for suffix in [".zip.trace", ".zip.hash", ".zip"] {
+            let file = format!("{name}{suffix}");
+            renameat(&modules, file.as_str(), &area, file.as_str())?;
+        }
+    }
+    for (name, proof) in proofs {
+        let file = format!("{name}.classification.json");
+        let mut temp: File = openat(
+            &staging,
+            file.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )?
+        .into();
+        serde_json::to_writer(&mut temp, &proof)?;
+        renameat(&staging, file.as_str(), &area, file.as_str())?;
+    }
+    Ok(json!(true))
 }

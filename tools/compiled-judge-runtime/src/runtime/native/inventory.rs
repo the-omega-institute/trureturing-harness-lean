@@ -8,8 +8,15 @@ fn allowed(script: bool, run: bool, inventory: bool) -> bool {
     script && run && inventory
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (query || (diff && private_index))
+))]
+fn read_only(query: bool, diff: bool, private_index: bool) -> bool {
+    query || (diff && private_index)
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(super) use implementation::{lake, prepare};
+pub(super) use implementation::{git, lake, prepare};
 
 #[cfg(not(verus_keep_ghost))]
 mod implementation {
@@ -33,22 +40,80 @@ mod implementation {
             Some(path) => root.join(path),
             None => executable("git")?,
         };
-        let adapter = exe.with_file_name(GIT_ADAPTER);
-        require_file(&adapter)?;
-        if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
-            return Err("inventory Git adapter is not executable".into());
-        }
-        symlink(adapter, bin.join("git"))?;
+        symlink(exe, bin.join("git"))?;
         symlink(exe, bin.join("lake"))?;
         let search =
             env::join_paths(std::iter::once(bin.to_owned()).chain(env::split_paths(&path)))?;
         check
             .env("PATH", search)
             .env(LAKE, executable("lake")?)
-            .env(READER_GIT, git)
-            .env("STRATALINT_LEAN_INVENTORY_READ_ONLY", "1")
-            .env("PYTHONDONTWRITEBYTECODE", "1");
+            .env(READER_GIT, git);
         Ok(())
+    }
+
+    pub(crate) fn git(args: &[OsString]) -> Result<u8> {
+        let git = PathBuf::from(env::var_os(READER_GIT).ok_or("missing reader Git")?);
+        if !git.is_absolute() || git.canonicalize()? == env::current_exe()?.canonicalize()? {
+            return Err("expected an absolute native Git executable".into());
+        }
+        let mut tail = args;
+        while let [flag, _, rest @ ..] = tail {
+            if flag != "-C" {
+                break;
+            }
+            tail = rest;
+        }
+        let prefix = &args[..args.len() - tail.len()];
+        let query = matches!(
+            tail.first().and_then(|s| s.to_str()),
+            Some("rev-parse" | "ls-tree" | "ls-files" | "cat-file")
+        ) || matches!(tail, [remote, get, ..] if remote == "remote" && get == "get-url");
+        let diff = tail == ["diff", "--exit-code", "HEAD"];
+        let mut child = command(&git);
+        child
+            .args(prefix)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        // Lake refreshes stat data during diff. Keep even split-index updates private.
+        let index = if diff {
+            let bytes = checked_output(
+                command(&git).args(prefix).args([
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "index",
+                ]),
+                "interface Git index",
+            )?;
+            let source = Path::new(OsStr::from_bytes(
+                bytes.strip_suffix(b"\n").unwrap_or(&bytes),
+            ));
+            if !source.is_absolute() {
+                return Err("expected an absolute Git index path".into());
+            }
+            let dir = tempfile::Builder::new()
+                .prefix("lean-git-index-")
+                .tempdir()?;
+            let copy = dir.path().join("index");
+            match fs::copy(source, &copy) {
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+            child.env("GIT_INDEX_FILE", copy).args([
+                "-c",
+                "diff.autoRefreshIndex=true",
+                "-c",
+                "core.splitIndex=false",
+            ]);
+            Some(dir)
+        } else {
+            None
+        };
+        if !super::read_only(query, diff, index.is_some()) {
+            return Err("prebuilt interface inventory requires read-only Git".into());
+        }
+        Ok(exit_status(child.args(tail).status()?))
     }
 
     pub(crate) fn lake(args: &[OsString]) -> Result<u8> {

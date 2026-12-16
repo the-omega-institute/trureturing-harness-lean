@@ -149,6 +149,21 @@ mod refresh {
         execute(command.env("STRATALINT_LEAN_PRODUCER_DLL", producer))
     }
 
+    fn pin(profile: &Path, tool: &str, missing: &str) -> io::Result<String> {
+        let result = Command::new("mise")
+            .args(["--quiet", "config", "get", "--file"])
+            .arg(profile.join("mise.toml"))
+            .arg(format!(r#"tools."http:{tool}".version"#))
+            .output()?;
+        let version = std::str::from_utf8(&result.stdout)
+            .map_err(io::Error::other)?
+            .trim();
+        if !result.status.success() || version.is_empty() {
+            return Err(io::Error::other(missing.to_owned()));
+        }
+        Ok(format!("http:{tool}@{version}"))
+    }
+
     /// The ledger reads the response only after the cache guard and every module succeed.
     pub fn measure(request: &Path, output: &Path) -> io::Result<std::process::ExitCode> {
         use serde_json::Value;
@@ -166,25 +181,17 @@ mod refresh {
         let measured = directory.path().join("response.json");
         let root = env::current_dir()?;
         let profile = root.join("Meta/frozen-membership");
-        let pin = Command::new("mise")
-            .args(["--quiet", "config", "get", "--file"])
-            .arg(profile.join("mise.toml"))
-            .arg(r#"tools."http:trureturing-compiled-judge-runtime".version"#)
-            .output()?;
-        let version = std::str::from_utf8(&pin.stdout)
-            .map_err(io::Error::other)?
-            .trim();
-        if !pin.status.success() || version.is_empty() {
-            return Err(io::Error::other(
-                "missing frozen measurement reader version",
-            ));
-        }
+        let reader = pin(
+            &profile,
+            "trureturing-compiled-judge-runtime",
+            "missing frozen measurement reader version",
+        )?;
         let status = Command::new("mise")
             .env("MISE_ACTIVATE_AGGRESSIVE", "1")
             .arg("-C")
             .arg(profile)
             .arg("exec")
-            .arg(format!("http:trureturing-compiled-judge-runtime@{version}"))
+            .arg(reader)
             .args(["--", "trureturing-compiled-judge-runtime", "--host-root"])
             .arg(root)
             .arg("read-frozen-dependencies")
@@ -284,15 +291,22 @@ mod refresh {
             ]))?;
         }
         if !paths.is_empty() {
-            let (ledger, default_producer) = if packaged {
-                let managed = env::current_exe()?.with_file_name("managed");
-                let ledger = fs::canonicalize(managed.join("StrataLint.dll"))?;
-                (ledger, managed.join("StrataLint.Lean.dll"))
-            } else {
+            let root = env::current_dir()?;
+            let profile = root.join("Meta/research-deposit-ledger");
+            let (writer, default_producer) = if packaged {
+                let writer = pin(
+                    &profile,
+                    "trureturing-lean-deposit",
+                    "missing frozen annotation writer version",
+                )?;
                 (
-                    std::path::PathBuf::from(CLI),
-                    env::current_dir()?.join(PRODUCER),
+                    Some(writer),
+                    env::current_exe()?
+                        .with_file_name("managed")
+                        .join("StrataLint.Lean.dll"),
                 )
+            } else {
+                (None, root.join(PRODUCER))
             };
             let producer = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
                 .unwrap_or_else(|| default_producer.into_os_string());
@@ -320,16 +334,31 @@ mod refresh {
                 );
                 prepare(&targets, &producer)?;
                 produce_report(&targets, &report, &producer)?;
-                let mut align = Command::new("dotnet");
+                let mut align = if let Some(writer) = &writer {
+                    let mut mise = Command::new("mise");
+                    mise.env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                        .arg("-C")
+                        .arg(&profile)
+                        .arg("exec")
+                        .arg(writer)
+                        .args(["--", "/usr/bin/env", "-C"])
+                        .arg(&root)
+                        .arg("trureturing-lean-deposit");
+                    mise
+                } else {
+                    let mut dotnet = Command::new("dotnet");
+                    dotnet
+                        .arg(CLI)
+                        .env("STRATALINT_LEAN_PRODUCER_DLL", &producer);
+                    dotnet
+                };
                 align
-                    .arg(&ledger)
                     .args([
                         "ledger-align",
                         "--refresh-annotations",
                         "--candidate-lean-report",
                     ])
                     .arg(&report)
-                    .env("STRATALINT_LEAN_PRODUCER_DLL", &producer)
                     .env("STRATALINT_FROZEN_REFRESH_MEASURER", env::current_exe()?);
                 for source in batch {
                     align.args(["--selector", source]);

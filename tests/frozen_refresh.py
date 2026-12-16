@@ -47,6 +47,17 @@ args = sys.argv[1:]
 if command == "python3" and args == ["-B", "-"]:
     os.execv(sys.executable, [sys.executable, *args])
 step = {"python3": "prepare", "bash": "report", "mise": "report"}.get(command)
+if command == "mise" and args[:4] == ["--quiet", "config", "get", "--file"]:
+    assert Path(args[4]) == Path.cwd() / "Meta/research-deposit-ledger/mise.toml"
+    assert args[5] == 'tools."http:trureturing-lean-deposit".version'
+    print(Path(args[4]).read_text().strip())
+    sys.exit(0)
+if command == "mise" and "trureturing-lean-deposit" in args:
+    assert args[:9] == ["-C", str(Path.cwd() / "Meta/research-deposit-ledger"),
+                        "exec", "http:trureturing-lean-deposit@candidate", "--",
+                        "/usr/bin/env", "-C", str(Path.cwd()), "trureturing-lean-deposit"]
+    assert Path(os.environ["STRATALINT_FROZEN_REFRESH_MEASURER"]).name == "trureturing-frozen-refresh"
+    step = "align"
 if command == "mise" and "http:trureturing-report-prepare" in args:
     assert os.environ["MISE_ACTIVATE_AGGRESSIVE"] == "1"
     step = "pinned-prepare"
@@ -61,7 +72,7 @@ if step == "report":
     Path(args[args.index(destination) + 1]).write_text(args[args.index("--targets") + 1])
 if step == "align":
     report = Path(args[args.index("--candidate-lean-report") + 1]).read_text()
-    modules = [p.removesuffix(".lean").replace("/", ".") for p in args[6::2]]
+    modules = [p.removesuffix(".lean").replace("/", ".") for p in args[args.index("--selector")+1::2]]
     assert report == " ".join(modules)
 """)
             shim.chmod(0o755)
@@ -229,8 +240,9 @@ if step == "align":
         self.select("D5/Selected")
         self.assertEqual(run().returncode, 1)
         self.assertFalse(self.trace.exists())
-        ledger = managed / "StrataLint.dll"
-        ledger.touch()
+        profile = self.root / "Meta/research-deposit-ledger/mise.toml"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("candidate\n")
         producer = managed / "StrataLint.Lean.dll"
         producer.touch()
         for selected_producer in (producer, self.root / "explicit producer.dll"):
@@ -241,12 +253,17 @@ if step == "align":
             self.assertEqual(result.returncode, 0, result)
             calls = self.calls()
             self.assertEqual([call[0] for call in calls], ["prepare", "report", "align"])
-            observed = [Path(call[2]).resolve() for call in calls]
-            self.assertEqual(observed, [selected_producer.resolve()] * len(calls), calls)
+            observed = [Path(call[2]).resolve() for call in calls[:2]]
+            self.assertEqual(observed, [selected_producer.resolve()] * 2, calls)
             if selected_producer != producer:
                 self.assertEqual(calls[0][2], str(selected_producer))
-            self.assertEqual(calls[-1][1][0], str(ledger.resolve()))
+            self.assertEqual(calls[-1][1][9:12], ["ledger-align", "--refresh-annotations", "--candidate-lean-report"])
             self.assertEqual(calls[-1][1][-2:], ["--selector", "D5/Selected.lean"])
+        self.trace.unlink()
+        self.env["FAIL_STEP"] = "align"
+        rejected = run()
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("FROZEN_REFRESH_FAILED exit=19", rejected.stderr)
 
     def test_shared_slot_wraps_only_the_default_native_report(self):
         path = self.select("D5/A")

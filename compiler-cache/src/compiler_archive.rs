@@ -244,7 +244,11 @@ pub mod runtime {
         Ok(files)
     }
 
-    fn readings(dir: &Path, files: &[&PathBuf], traces: &[&PathBuf]) -> Result<Vec<String>> {
+    pub(crate) fn readings(
+        dir: &Path,
+        files: &[&PathBuf],
+        traces: &[&PathBuf],
+    ) -> Result<Vec<String>> {
         let reader = dir.join("ModuleArtifactHashes.lean");
         fs::write(&reader, include_bytes!("../ModuleArtifactHashes.lean"))?;
         let request = serde_json::to_vec(&json!({"files":files,"localTraces":traces,"traces":[]}))?;

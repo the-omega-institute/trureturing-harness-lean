@@ -76,7 +76,10 @@ with tempfile.TemporaryDirectory() as folder:
     }, assignments
     empty = allocate([[], [], []], 0.5)
     assert empty.returncode == 0 and json.loads(empty.stdout) == {}, empty
-    for rejected in (allocate(waves, 0.5), allocate(waves, 7201), allocate([], -0.0),
+    extended = allocate(waves, 9000)
+    assert extended.returncode == 0, extended.stderr
+    assert sum(row["seconds"] for row in json.loads(extended.stdout).values()) == 9000
+    for rejected in (allocate(waves, 0.5), allocate(waves, 9000.5), allocate([], -0.0),
                      allocate([], "NaN"), allocate([[], [], [["missing"]]], 600)):
         assert rejected.returncode == 2 and not rejected.stdout, rejected
 

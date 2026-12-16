@@ -25,13 +25,18 @@ pub fn audit_stage(hosted: usize, paired: usize, mixed: bool) -> u8 {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == 9_000))]
+pub fn max_allowance_seconds() -> u32 {
+    9_000
+}
+
 // Positive finite binary64 encodings have the same unsigned ordering as their values.
-// 0x40bc200000000000 is 7,200 seconds.
+// 0x40c1940000000000 is the binary64 encoding of 9,000.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == (0 < bits && bits <= 0x40bc200000000000u64),
+    result == (0 < bits && bits <= 0x40c1940000000000),
 ))]
 pub fn admitted_allowance(bits: u64) -> bool {
-    bits > 0 && bits <= 0x40bc200000000000u64
+    bits > 0 && bits <= 0x40c1940000000000
 }
 
 // Each accepted share is taken from the unassigned part of the same plan allowance.
@@ -74,14 +79,14 @@ pub fn admit_charge_origin(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == (0 < limit <= 7200 && remaining <= limit),
+    result == (0 < limit <= 9_000 && remaining <= limit),
 ))]
 pub fn admit_usage_balance(remaining: u32, limit: u32) -> bool {
-    limit > 0 && limit <= 7200 && remaining <= limit
+    limit > 0 && limit <= max_allowance_seconds() && remaining <= limit
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result.is_some() == (0 < limit <= 7200 && unused <= limit && limit as int - unused <= balance),
+    result.is_some() == (0 < limit <= 9_000 && unused <= limit && limit as int - unused <= balance),
     match result {
         Some(after) => after <= balance && after as int + limit == balance as int + unused,
         None => true,

@@ -8,6 +8,13 @@ fn ordinary_assignment(coherent: bool, legacy: bool, special: bool) -> bool {
     coherent && !legacy && !special
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(shared => ensures
+    shared == (plugin && initializer)
+))]
+fn shared_plugin(plugin: bool, initializer: bool) -> bool {
+    plugin && initializer
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (count < 512 && used as int + bytes as int <= 49152)
 ))]
@@ -23,7 +30,7 @@ pub mod runtime {
         receipt_metadata,
         runtime::{
             ArchivePlan, MemberRequest, Scratch, apply_restore, checked_compiler_plan, field,
-            save_unit, verify_checkout,
+            plugin_paths, save_unit, verify_checkout,
         },
     };
     use serde_json::{Value, json};
@@ -48,7 +55,7 @@ pub mod runtime {
         let shared = module["shared_builds"]
             .as_array()
             .ok_or("invalid shared list")?;
-        Ok(extra.is_empty() && shared.is_empty() && module["plugin_input"] == false)
+        Ok(extra.is_empty() && shared.is_empty())
     }
 
     fn valid_name(name: &str) -> bool {
@@ -64,20 +71,91 @@ pub mod runtime {
         let mut traces = BTreeMap::new();
         for name in scope {
             let root = field(&modules[name], "build")?;
-            let path = PathBuf::from(".lake/build")
-                .join(root)
-                .join("lib/lean")
-                .join(name.replace('.', "/") + ".trace");
-            let data: Value = serde_json::from_reader(fs::File::open(&path)?)?;
-            traces.insert(
-                path,
-                json!([
-                    data.get("depHash").ok_or("missing dependency hash")?,
-                    data.get("outputs").ok_or("missing trace outputs")?
-                ]),
-            );
+            let mut paths = vec![
+                PathBuf::from(root)
+                    .join("lib/lean")
+                    .join(name.replace('.', "/") + ".trace"),
+            ];
+            if modules[name]["plugin_input"] == true {
+                paths.extend(
+                    plugin_paths(name, root, false)
+                        .into_iter()
+                        .filter(|p| p.ends_with(".trace"))
+                        .map(PathBuf::from),
+                );
+            }
+            for relative in paths {
+                let path = PathBuf::from(".lake/build").join(relative);
+                let data: Value = serde_json::from_reader(fs::File::open(&path)?)?;
+                traces.insert(
+                    path,
+                    json!([
+                        data.get("depHash").ok_or("missing dependency hash")?,
+                        data.get("outputs").ok_or("missing trace outputs")?
+                    ]),
+                );
+            }
         }
         Ok(traces)
+    }
+
+    fn plugin_targets(modules: &Value, members: &[String]) -> Vec<String> {
+        let mut plugins = Vec::new();
+        let mut shared = false;
+        for name in members {
+            let plugin = modules[name]["plugin_input"] == true;
+            shared |= shared_plugin(plugin, name == "OmegaChecks.InitCompiler");
+            if plugin {
+                plugins.push(name);
+            }
+        }
+        plugins.sort_unstable();
+        let mut targets: Vec<_> = plugins
+            .into_iter()
+            .map(|name| format!("+{name}:c.o.export"))
+            .collect();
+        if shared {
+            targets.push("OmegaChecks.InitCompiler:shared".to_owned());
+        }
+        targets
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn plugin_facets_follow_module_order_and_append_initializer_once() {
+        let init = "OmegaChecks.InitCompiler";
+        let mut modules = json!({"A":{"plugin_input":true},"A.B":{"plugin_input":true},(init):{"plugin_input":false}});
+        let names = ["A.B", init, "A"].map(str::to_owned);
+        assert_eq!(
+            plugin_targets(&modules, &names),
+            ["+A:c.o.export", "+A.B:c.o.export"]
+        );
+        modules[init]["plugin_input"] = json!(true);
+        assert_eq!(
+            plugin_targets(&modules, &names),
+            [
+                "+A:c.o.export",
+                "+A.B:c.o.export",
+                "+OmegaChecks.InitCompiler:c.o.export",
+                "OmegaChecks.InitCompiler:shared"
+            ]
+        );
+    }
+
+    fn build_plugins(modules: &Value, members: &[String]) -> Result<()> {
+        let targets = plugin_targets(modules, members);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let status = Command::new("lake")
+            .arg("build")
+            .args(targets)
+            .stdout(Stdio::from(std::io::stderr()))
+            .status()?;
+        if !status.success() {
+            return Err(format!("assigned plugin build failed: {status}").into());
+        }
+        Ok(())
     }
 
     fn build_roots(modules: &Value, roots: &[String]) -> Result<()> {
@@ -304,6 +382,7 @@ pub mod runtime {
             install(&selected, &modules, &mut installed, &members, true, true)?;
             check()?;
             build_roots(&modules, &names(&unit["roots"])?)?;
+            build_plugins(&modules, &members)?;
             check()?;
             pinned.extend(trace_identities(&modules, &members)?);
             let saved = save_unit(&source, &plan, &modules, row, key, None)?;

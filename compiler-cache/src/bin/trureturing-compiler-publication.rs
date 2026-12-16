@@ -784,6 +784,9 @@ fn main() -> ExitCode {
     if matches!(args.first(), Some(cmd) if cmd=="run-compiler-units") {
         return assigned_units::runtime::assignment_command(&args[1..]);
     }
+    if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-shard") {
+        return module_promotion::runtime::pack_shard_command(&args[1..]);
+    }
     if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-unit" || cmd=="publish-compiler-unit")
     {
         return module_promotion::runtime::pack_unit_command(

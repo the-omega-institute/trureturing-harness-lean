@@ -4644,7 +4644,11 @@ case "$CASE" in
             *B.olean*) for i in 1 2 3; do echo 2097dbbab075d7a5; done ;;
         esac
         printf '%s\n' 2097dbbab075d7a5 "$PLUGIN_STATUS" ;;
-    conditional) for i in 1 2 3; do echo 2097dbbab075d7a5; done ;;
+    conditional)
+        case "$request" in
+            *A.olean*) for i in 1 2 3; do echo 2097dbbab075d7a5; done ;;
+        esac
+        for i in 1 2 3; do echo 2097dbbab075d7a5; done ;;
     *) for i in 1 2 3 4 5 6; do echo "$HASH"; done ;;
 esac
 "#,
@@ -4890,6 +4894,103 @@ exit "$STATUS"
             assigned["compiler_dag"]["seeds"]["owners"] = json!({});
             assigned["compiler_dag"]["units"][&key]["roots"] = json!(["B"]);
             assigned["compiler_dag"]["units"][&key]["restore"] = json!("eAEDAAAAAAE=");
+            let mut physical = assigned.clone();
+            let fp = format!(
+                "{:x}",
+                Sha256::digest(br#"[["lean-module-shards-v1","compiler"],"mathlib",[["B","b"]]]"#)
+            );
+            physical["mathlib_version"] = json!("v4");
+            physical["capacity"] = json!(1);
+            physical["shards"] = json!({"part-1":{"members":["B"],"fingerprint":fp,"key":"v4-part-1.tar.gz","artifact_kind":"compiler","asset":"v4-part-1.tar.gz"}});
+            physical["inherited"] = json!({});
+            let archive_path = dir.0.join("physical.gz");
+            for fault in ["missing", "fingerprint", "unplanned", "ok"] {
+                let mut input = physical.clone();
+                if fault == "fingerprint" {
+                    input["shards"]["part-1"]["fingerprint"] = json!("0".repeat(64));
+                }
+                if fault == "unplanned" {
+                    input["shards"]["part-1"]["members"] = json!(["A"]);
+                }
+                dir.file("physical-plan", input.to_string());
+                let mut cli = Command::new(command.get_program());
+                cli.env_clear().current_dir(&dir.0).args([
+                    "pack-compiler-shard",
+                    "physical-plan",
+                    if fault == "missing" {
+                        "receipts"
+                    } else {
+                        "pack-rows"
+                    },
+                    "part-1",
+                    "physical.gz",
+                ]);
+                for (k, v) in command.get_envs() {
+                    cli.env(k, v.unwrap());
+                }
+                let result = cli.output().unwrap();
+                assert_eq!(
+                    result.status.success(),
+                    fault == "ok",
+                    "{fault}: {result:?}"
+                );
+                if fault != "ok" {
+                    assert!(!archive_path.exists() && result.stdout.is_empty());
+                    continue;
+                }
+                let saved: Value = serde_json::from_slice(&result.stdout).unwrap();
+                let data = fs::read(&archive_path).unwrap();
+                assert_eq!(saved["bytes"], data.len());
+                assert_eq!(saved["sha256"], format!("{:x}", Sha256::digest(&data)));
+                assert_eq!(saved["fingerprint"], fp);
+                assert_eq!(&data[10..74], fp.as_bytes());
+                assert_eq!(saved["split_required"], false);
+                let size = saved["module_sizes"]["B"].as_u64().unwrap();
+                assert!(size > 0 && size < data.len() as u64);
+                let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data.as_slice()));
+                let mut entries = archive.entries().unwrap();
+                let first = entries.next().unwrap().unwrap();
+                assert_eq!(first.path().unwrap().to_str(), Some("shard-members.json"));
+                let manifest: Value = serde_json::from_reader(first).unwrap();
+                assert_eq!(
+                    manifest["B"]["compiler_assembly"],
+                    json!({"group":"part-1","origins":{(key.clone()):[row["cache_id"],row["sha256"],row["bytes"]]}})
+                );
+                assert!(!cli.output().unwrap().status.success());
+                assert_eq!(fs::read(&archive_path).unwrap(), data);
+                fs::remove_file(&archive_path).unwrap();
+                if case == "conditional" {
+                    for path in [
+                        "lib/lean/B.trace",
+                        "lib/lean/B.olean",
+                        "lib/lean/B.ilean",
+                        "ir/B.c",
+                        "lib/lean/B.olean.hash",
+                        "lib/lean/B.ilean.hash",
+                        "ir/B.c.hash",
+                    ] {
+                        fs::copy(build.join(path), build.join(path.replace("/B.", "/A."))).unwrap();
+                    }
+                    let mut pair = input.clone();
+                    pair["compiler_dag"]["seeds"]["owners"]["A"] = json!(owner);
+                    pair["shards"]["part-1"]["members"] = json!(["A", "B"]);
+                    pair["shards"]["part-1"]["fingerprint"]=json!(format!("{:x}",Sha256::digest(br#"[["lean-module-shards-v1","compiler"],"mathlib",[["A","a"],["B","b"]]]"#)));
+                    for split in [true, false] {
+                        dir.file("physical-plan", pair.to_string());
+                        let result = cli.output().unwrap();
+                        assert!(result.status.success(), "{result:?}");
+                        let meta: Value = serde_json::from_slice(&result.stdout).unwrap();
+                        assert_eq!(meta["split_required"], split);
+                        assert!(
+                            ["A", "B"]
+                                .iter()
+                                .all(|name| meta["module_sizes"][name].as_u64().unwrap() > 0)
+                        );
+                        pair["capacity"] = meta["bytes"].clone();
+                        fs::remove_file(&archive_path).unwrap();
+                    }
+                }
+            }
             dir.file("assignment", json!([key]).to_string());
             let bash = dir.file("bash",r#"#!/bin/sh
 set -eu

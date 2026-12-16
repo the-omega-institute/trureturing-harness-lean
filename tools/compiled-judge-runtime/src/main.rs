@@ -12,6 +12,8 @@ mod policy;
 #[cfg(not(verus_keep_ghost))]
 mod report_shard;
 #[cfg(not(verus_keep_ghost))]
+mod report_source;
+#[cfg(not(verus_keep_ghost))]
 mod report_trace;
 mod runtime;
 

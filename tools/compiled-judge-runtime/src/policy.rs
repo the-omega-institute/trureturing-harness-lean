@@ -165,6 +165,13 @@ pub fn report_shard_inputs(members: usize, duplicate: bool, valid: bool) -> bool
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (source && expected == present && (!expected || bound)),
+))]
+pub fn report_source(source: bool, expected: bool, present: bool, bound: bool) -> bool {
+    source && expected == present && (!expected || bound)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (key.len() == 16 && forall|i: int| 0 <= i < key.len() ==>
         (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
 ))]

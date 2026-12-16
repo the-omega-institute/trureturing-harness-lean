@@ -484,6 +484,13 @@ fn report_selected(matching: bool, direct: bool, separate: bool) -> bool {
     matching || (direct && separate)
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (untyped && inputs && matches && !installed)
+))]
+fn combined_report(untyped: bool, inputs: bool, matches: bool, installed: bool) -> bool {
+    untyped && inputs && matches && !installed
+}
+
 enum PublishedChoice {
     Exact,
     Seed,
@@ -1394,13 +1401,30 @@ pub mod runtime {
         checkout: &Value,
         runtime: &OsString,
     ) -> Result<BTreeSet<String>> {
-        use std::io::{BufRead, BufReader, Write};
         let mut installed = BTreeSet::new();
+        if !checkout["reports"].is_object() {
+            return Ok(installed);
+        }
+        if let Some(report) = report_companion(compiler)? {
+            install_reports(head, &report, checkout, runtime, &mut installed)?;
+        }
+        if compiler.get("kind").is_none() {
+            install_reports(head, compiler, checkout, runtime, &mut installed)?;
+        }
+        Ok(installed)
+    }
+
+    fn install_reports(
+        head: &str,
+        report: &Value,
+        checkout: &Value,
+        runtime: &OsString,
+        installed: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        let mixed = report.get("kind").is_none();
         let Some(expected) = checkout["reports"].as_object() else {
-            return Ok(installed);
-        };
-        let Some(report) = report_companion(compiler)? else {
-            return Ok(installed);
+            return Ok(());
         };
         let direct = env::var("STRATALINT_SCOPED_REPORT_DRIVER").map_or(true, |v| v == "direct");
         let mut groups = BTreeMap::<&str, BTreeSet<&str>>::new();
@@ -1412,6 +1436,16 @@ pub mod runtime {
             let Some(key) = current["key"].as_str().filter(|s| !s.is_empty()) else {
                 continue;
             };
+            if mixed
+                && !combined_report(
+                    mixed,
+                    row.get("report_inputs").is_some(),
+                    row["key"] == key,
+                    installed.contains(name),
+                )
+            {
+                continue;
+            }
             let equal = key == field(row, "key")?;
             if report_selected(equal, direct, report["kind"] == "report") {
                 groups.entry(field(row, "shard")?).or_default().insert(name);
@@ -1421,7 +1455,14 @@ pub mod runtime {
             }
         }
         if groups.is_empty() {
-            return Ok(installed);
+            return Ok(());
+        }
+        if mixed {
+            let assignments = groups
+                .iter()
+                .flat_map(|(&group, names)| names.iter().map(move |&name| (name, group)))
+                .collect();
+            check_selected(report, &assignments)?;
         }
         let root = env::current_dir()?;
         let lake = root.join(".lake");
@@ -1459,7 +1500,7 @@ pub mod runtime {
                 let archive = scratch.0.join("report");
                 let stage = scratch.0.join("verified");
                 check_space(&scratch.0, size)?;
-                catalog.fetch_shard(row, &archive, true)?;
+                catalog.fetch_shard(row, &archive, !mixed)?;
                 if !verified_payload(&archive, size, digest)? {
                     return Err("report archive digest mismatch".into());
                 }
@@ -1474,7 +1515,16 @@ pub mod runtime {
                     names,
                     stage
                 ]);
-                let result = if staged.is_empty() {
+                let result = if mixed {
+                    let plan = ArchivePlan {
+                        source: head.to_owned(),
+                        rows: json!({(group):row}),
+                        dag: Value::Null,
+                        owners: Value::Null,
+                        fallbacks: Value::Null,
+                    };
+                    inspect_archive(&plan, group, &archive, None, None, Some((&exact, &stage)))?
+                } else if staged.is_empty() {
                     check("report-shard", request)?
                 } else {
                     check("report-projection-shard", json!([request, staged]))?
@@ -1545,7 +1595,7 @@ pub mod runtime {
         if !status.success() {
             return Err("report checks exited unsuccessfully".into());
         }
-        Ok(installed)
+        Ok(())
     }
 
     fn install_published(
@@ -3706,8 +3756,19 @@ pub mod runtime {
         resolved: &ArchivePlan,
         key: &str,
         archive: &std::path::Path,
+        request: Option<RestoreRequest>,
+        destination: Option<(&OsString, bool)>,
+    ) -> Result<Value> {
+        inspect_archive(resolved, key, archive, request, destination, None)
+    }
+
+    fn inspect_archive(
+        resolved: &ArchivePlan,
+        key: &str,
+        archive: &std::path::Path,
         mut request: Option<RestoreRequest>,
         destination: Option<(&OsString, bool)>,
+        reports: Option<(&BTreeSet<&str>, &std::path::Path)>,
     ) -> Result<Value> {
         use std::io::Read;
         let row = resolved.rows.get(key).ok_or("unknown archive owner")?;
@@ -3846,6 +3907,25 @@ pub mod runtime {
             return Err("missing compiler archive entries".into());
         }
         std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
+        if let Some((names, root)) = reports {
+            let mut files = BTreeMap::new();
+            for &name in names {
+                // declared_paths already required the report triplet for this member.
+                if kind != Some("combined")
+                    || manifest.get(name).is_none_or(|m| m["report"] != true)
+                {
+                    return Err("missing combined report member".into());
+                }
+                files.insert(
+                    name,
+                    ["zip", "zip.hash", "zip.trace"]
+                        .map(|ext| format!("lean-inspector/modules/{name}.{ext}")),
+                );
+            }
+            stage_selected(&copy, root, &json!({"selected": files}), true)?;
+            verify_checkout(&resolved.source)?;
+            return Ok(json!({"members":files,"proofs":{}}));
+        }
         let result = match request {
             Some(request) => selected_files(&request, &traces, resolved, key, &manifest, digest)?,
             None => json!({"sha256":digest,"members":manifest}),

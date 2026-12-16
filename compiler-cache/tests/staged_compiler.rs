@@ -1272,6 +1272,11 @@ esac
 fn restore_published_compiler() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     for case in [
+        "mixed",
+        "mixed-wrong-key",
+        "mixed-no-inputs",
+        "mixed-paired",
+        "mixed-missing",
         "paired",
         "exact",
         "seed",
@@ -1291,7 +1296,8 @@ fn restore_published_compiler() {
         source_key_fixture(&d);
         fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
         fs::rename(d.0.join("D5/Other.lean"), d.0.join("D5/S0/Foo/Other.lean")).unwrap();
-        let paired = matches!(case, "paired" | "projection" | "bad-source" | "bad-report");
+        let mixed = case.starts_with("mixed");
+        let paired = mixed || matches!(case, "paired" | "projection" | "bad-source" | "bad-report");
         if matches!(case, "report" | "bad-registration") || paired {
             let empty = json!({"include":[],"exclude":[]});
             let manifest = "lean-report-inputs.json";
@@ -1318,7 +1324,12 @@ case "$3" in
     if [ "$CASE" = changed ]; then echo changed >> src/Leaf.lean; fi
     cat archive ;;
   */git/ref/tags/"$TAG"-report) cat report-ref ;;
-  */releases/tags/"$TAG"-report) cat report-catalog ;;
+  */releases/tags/"$TAG"-report)
+    case "$CASE" in
+      mixed-paired) cat report-catalog ;;
+      mixed*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+      *) cat report-catalog ;;
+    esac ;;
   */releases/assets/15) cat report-index ;;
   */releases/assets/16) cat report-data ;;
   *) exit 66 ;;
@@ -1364,6 +1375,15 @@ esac
                 paths.push(file);
             }
             manifest[name] = json!({"build":".","paths":paths});
+            if mixed && name == "D5.S0.Foo.Other" && case != "mixed-missing" {
+                manifest[name]["report"] = json!(true);
+                for ext in ["zip", "zip.hash", "zip.trace"] {
+                    manifest[name]["paths"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(format!("lean-inspector/modules/{name}.{ext}")));
+                }
+            }
         }
         let bytes =
             compiler_test_archive(&manifest, br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#, "");
@@ -1376,7 +1396,7 @@ esac
         if case == "miss" {
             targets["Leaf"]["key"] = json!("e".repeat(64));
         }
-        let index = json!({"schema":"lean-module-shards-v1","kind":"compiler","version":version,
+        let mut index = json!({"schema":"lean-module-shards-v1","kind":"compiler","version":version,
             "source":source,"mathlib":"a".repeat(40),"targets":targets,"shards":{"one":{
             "version":version,"key":"one","asset":"one.tar.gz","sha256":sha,"bytes":bytes.len(),
             "artifact_kind":"compiler","members":["D5.S0.Foo.Other","D5.Root","Leaf"]}}});
@@ -1388,6 +1408,23 @@ esac
             let projected: Value = serde_json::from_slice(&observed.stdout).unwrap();
             let mut target = projected["targets"][other].clone();
             target["shard"] = json!("one");
+            if mixed {
+                index.as_object_mut().unwrap().remove("kind");
+                index["shards"]["one"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("artifact_kind");
+                index["targets"][other] = target.clone();
+                if case == "mixed-wrong-key" {
+                    index["targets"][other]["key"] = json!("f".repeat(64));
+                }
+                if case == "mixed-no-inputs" {
+                    index["targets"][other]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("report_inputs");
+                }
+            }
             if case == "projection" {
                 target["key"] = json!("f".repeat(64));
             }
@@ -1542,10 +1579,17 @@ done
         if paired {
             let calls = fs::read_to_string(lake.join("calls")).unwrap_or_default();
             assert_eq!(
-                calls.contains("report-install"),
-                case == "paired",
+                calls.matches("report-install").count(),
+                usize::from(matches!(case, "paired" | "mixed" | "mixed-paired")),
                 "{case} {result} {calls}"
             );
+            if mixed {
+                assert_eq!(calls.contains("report-shard"), case == "mixed-paired");
+                assert_eq!(
+                    calls.contains("report-source"),
+                    matches!(case, "mixed" | "mixed-paired")
+                );
+            }
             assert_eq!(
                 calls.contains("report-projections"),
                 case == "projection",
@@ -1553,10 +1597,10 @@ done
             );
             assert_eq!(
                 result["report_error"].is_string(),
-                case.starts_with("bad-"),
+                case.starts_with("bad-") || case == "mixed-missing",
                 "{case} {result}"
             );
-            if case == "paired" {
+            if matches!(case, "paired" | "mixed" | "mixed-paired") {
                 assert_eq!(result["reports"], json!(["D5.S0.Foo.Other"]));
             }
             if case == "bad-report" {

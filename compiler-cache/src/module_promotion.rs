@@ -477,6 +477,13 @@ fn paired_publication(version: bool, source: bool, mathlib: bool, layout: bool) 
     version && source && mathlib && layout
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (matching || (direct && separate))
+))]
+fn report_selected(matching: bool, direct: bool, separate: bool) -> bool {
+    matching || (direct && separate)
+}
+
 enum PublishedChoice {
     Exact,
     Seed,
@@ -1264,6 +1271,12 @@ pub mod runtime {
     }
 
     fn published_selection(args: &[OsString], install: bool) -> Result<Option<Value>> {
+        let (args, judge) = match args {
+            [prefix @ .., flag, runtime] if install && flag == "--reports" => {
+                (prefix, Some(runtime))
+            }
+            _ => (args, None),
+        };
         let (version, roots, seed) = match args {
             [v, r] => (v, r, false),
             [v, r, flag] if flag == "--lake-seed" => (v, r, true),
@@ -1343,7 +1356,18 @@ pub mod runtime {
         }
         check_selected(&index, &assignments)?;
         if let Some(head) = source {
-            return install_published(head, &index, &checkout, &selected, &seeds).map(Some);
+            let mut result = install_published(head.clone(), &index, &checkout, &selected, &seeds)?;
+            if let Some(runtime) = judge {
+                match restore_reports(&head, &index, &checkout, runtime) {
+                    Ok(reports) => result["reports"] = json!(reports),
+                    Err(e) => {
+                        eprintln!("Module report restore failed: {e}");
+                        result["report_error"] = json!(e.to_string());
+                    }
+                }
+                verify_checkout(&head)?;
+            }
+            return Ok(Some(result));
         }
         Ok(Some(
             json!({"version":index["version"],"selected":selected,"exact":exact,"seeds":seeds}),
@@ -1362,6 +1386,166 @@ pub mod runtime {
                 ExitCode::FAILURE
             }
         }
+    }
+
+    fn restore_reports(
+        head: &str,
+        compiler: &Value,
+        checkout: &Value,
+        runtime: &OsString,
+    ) -> Result<BTreeSet<String>> {
+        use std::io::{BufRead, BufReader, Write};
+        let mut installed = BTreeSet::new();
+        let Some(expected) = checkout["reports"].as_object() else {
+            return Ok(installed);
+        };
+        let Some(report) = report_companion(compiler)? else {
+            return Ok(installed);
+        };
+        let direct = env::var("STRATALINT_SCOPED_REPORT_DRIVER").map_or(true, |v| v == "direct");
+        let mut groups = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let mut candidates = BTreeSet::new();
+        for (name, current) in expected {
+            let Some(row) = report["targets"].get(name) else {
+                continue;
+            };
+            let Some(key) = current["key"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let equal = key == field(row, "key")?;
+            if report_selected(equal, direct, report["kind"] == "report") {
+                groups.entry(field(row, "shard")?).or_default().insert(name);
+                if !equal {
+                    candidates.insert(name.as_str());
+                }
+            }
+        }
+        if groups.is_empty() {
+            return Ok(installed);
+        }
+        let root = env::current_dir()?;
+        let lake = root.join(".lake");
+        let dest = lake.join("build");
+        let mut catalog = Catalogs::default();
+        let mut child = Command::new(runtime)
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let outcome = (|| -> Result<()> {
+            let mut input = child.stdin.take().ok_or("missing report input")?;
+            let mut reader = BufReader::new(child.stdout.take().ok_or("missing report response")?);
+            let mut check = |op: &str, args: Value| -> Result<Value> {
+                writeln!(input, "{}", json!([op, args]))?;
+                input.flush()?;
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                let result: Value = serde_json::from_str(&line)?;
+                if result.is_null() || result.get("error").is_some() {
+                    return Err(format!("report check failed: {op}").into());
+                }
+                Ok(result)
+            };
+            for (group, names) in groups {
+                let row = &report["shards"][group];
+                let size = row["bytes"].as_u64().ok_or("missing report archive size")?;
+                let digest = field(row, "sha256")?;
+                if !receipt_metadata(true, size, digest.as_bytes())
+                    || !fs::symlink_metadata(&lake)?.is_dir()
+                {
+                    return Err("invalid report download".into());
+                }
+                let scratch = Scratch::named(&lake, "published-reports")?;
+                let archive = scratch.0.join("report");
+                let stage = scratch.0.join("verified");
+                check_space(&scratch.0, size)?;
+                catalog.fetch_shard(row, &archive, true)?;
+                if !verified_payload(&archive, size, digest)? {
+                    return Err("report archive digest mismatch".into());
+                }
+                let staged: BTreeSet<_> = names.intersection(&candidates).copied().collect();
+                let exact: BTreeSet<_> = names.difference(&candidates).copied().collect();
+                let request = json!([
+                    archive,
+                    size,
+                    digest,
+                    row["fingerprint"],
+                    row["members"],
+                    names,
+                    stage
+                ]);
+                let result = if staged.is_empty() {
+                    check("report-shard", request)?
+                } else {
+                    check("report-projection-shard", json!([request, staged]))?
+                };
+                let files = result["members"]
+                    .as_object()
+                    .ok_or("missing report files")?;
+                if !files.keys().map(String::as_str).eq(exact.iter().copied()) {
+                    return Err("report selection differs from request".into());
+                }
+                if !exact.is_empty() {
+                    let traces = check("report-traces", json!([stage, dest, exact, false]))?;
+                    let [hashes, local, invalid]: [Value; 3] = serde_json::from_value(traces)?;
+                    if !hashes
+                        .as_object()
+                        .ok_or("missing report hashes")?
+                        .keys()
+                        .map(String::as_str)
+                        .eq(exact.iter().copied())
+                    {
+                        return Err("incomplete report trace plan".into());
+                    }
+                    for name in &exact {
+                        let module = &checkout["modules"][*name];
+                        let zip = stage
+                            .join("lean-inspector/modules")
+                            .join(format!("{}.zip", name.replace('.', "/")));
+                        if check(
+                            "report-source",
+                            json!([root, zip, name, module["source"], module["report_utility"]]),
+                        )? != true
+                        {
+                            return Err("report source differs from checkout".into());
+                        }
+                    }
+                    let bad = check(
+                        "report-hash-stream",
+                        json!([root, stage, dest, hashes, local, invalid]),
+                    )?;
+                    if !bad.is_array() {
+                        return Err("invalid report trace findings".into());
+                    }
+                    verify_checkout(head)?;
+                    let restored: Vec<String> = serde_json::from_value(check(
+                        "report-install",
+                        json!([dest, stage, files, bad]),
+                    )?)?;
+                    for name in restored {
+                        if !exact.contains(name.as_str()) || !installed.insert(name) {
+                            return Err("unexpected installed report".into());
+                        }
+                    }
+                }
+                let proofs = result["proofs"]
+                    .as_object()
+                    .ok_or("missing report proofs")?;
+                if !staged.is_empty() || !proofs.is_empty() {
+                    verify_checkout(head)?;
+                    if check("report-projections", json!([stage, dest, staged, proofs]))? != true {
+                        return Err("cannot stage report evidence".into());
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let status = child.wait()?;
+        outcome?;
+        if !status.success() {
+            return Err("report checks exited unsuccessfully".into());
+        }
+        Ok(installed)
     }
 
     fn install_published(
@@ -2038,9 +2222,18 @@ pub mod runtime {
             row: &Value,
             destination: &std::path::Path,
         ) -> Result<()> {
+            self.fetch_shard(row, destination, false)
+        }
+
+        fn fetch_shard(
+            &mut self,
+            row: &Value,
+            destination: &std::path::Path,
+            report: bool,
+        ) -> Result<()> {
             let owner = field(row, "version")?;
-            if !shard_owner(owner, false) {
-                return Err("invalid compiler owner".into());
+            if !shard_owner(owner, report) {
+                return Err("invalid publication owner".into());
             }
             let catalog = self.lookup(owner)?.ok_or("missing compiler release")?;
             let asset = catalog

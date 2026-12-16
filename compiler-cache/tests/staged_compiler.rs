@@ -4164,6 +4164,129 @@ fn compose_report_matrix() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn read_published_report_pair() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("published-report-pair");
+    let source = "b".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let companion = format!("{version}-report");
+    let mathlib = "c".repeat(40);
+    let input = "d".repeat(64);
+    let key = "e".repeat(64);
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(
+            json!([["lean-module-shards-v1", "report"], mathlib, [["A", key]]])
+                .to_string()
+                .as_bytes()
+        )
+    );
+    let gh = d.file(
+        "gh",
+        r#"#!/bin/sh
+set -eu
+case "$3" in
+    */git/ref/tags/"$TAG") cat compiler-ref ;;
+    */git/ref/tags/"$TAG"-report) cat report-ref ;;
+    */releases/tags/"$TAG") cat compiler-catalog ;;
+    */releases/tags/"$TAG"-report)
+        if [ "$CASE" = absent ]; then echo '(HTTP 404)' >&2; exit 1; fi
+        cat report-catalog ;;
+    */releases/assets/12) cat compiler ;;
+    */releases/assets/13) cat report ;;
+    *) echo "unexpected request" >&2; exit 71 ;;
+esac
+"#,
+    );
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    for case in [
+        "valid",
+        "combined",
+        "absent",
+        "version",
+        "mathlib",
+        "input",
+        "group",
+        "key",
+        "asset",
+        "kind",
+        "members",
+        "fingerprint",
+        "extra",
+        "duplicate",
+    ] {
+        let mut compiler = json!({"schema":"lean-module-shards-v1","version":version,"kind":"compiler","source":source,
+            "mathlib":mathlib,"targets":{"A":{"key":input,"shard":"x"}},"shards":{"x":{"key":"x.tar.gz","members":["A"]}}});
+        let mut report = json!({"schema":"lean-module-shards-v1","kind":"report","version":companion,
+            "source":source,"mathlib":mathlib,"compiler_version":version,
+            "targets":{"A":{"key":key,"compiler_input":input,"shard":"x"}},
+            "shards":{"x":{"key":"x.tar.gz-report","asset":"x.tar.gz-report","artifact_kind":"report",
+                "members":["A"],"fingerprint":fingerprint}}});
+        match case {
+            "combined" => {
+                compiler.as_object_mut().unwrap().remove("kind");
+                compiler["targets"]["A"]["compiler_input"] = json!(input);
+                compiler["targets"]["A"]["key"] = json!(key);
+            }
+            "version" => report["compiler_version"] = json!("wrong"),
+            "mathlib" => report["mathlib"] = json!("wrong"),
+            "input" => report["targets"]["A"]["compiler_input"] = json!("wrong"),
+            "group" => report["targets"]["A"]["shard"] = json!("other"),
+            "key" | "asset" | "fingerprint" => report["shards"]["x"][case] = json!("wrong"),
+            "kind" => report["shards"]["x"]["artifact_kind"] = json!("combined"),
+            "members" => report["shards"]["x"]["members"] = json!(["A", "B"]),
+            "extra" => report["shards"]["other"] = report["shards"]["x"].clone(),
+            "duplicate" => compiler["shards"]["x"]["members"] = json!(["A", "A"]),
+            _ => {}
+        }
+        for (kind, tag, index, id) in [
+            ("compiler", &version, &compiler, 12),
+            ("report", &companion, &report, 13),
+        ] {
+            let bytes = index.to_string();
+            d.file(kind, &bytes);
+            d.file(
+                &format!("{kind}-ref"),
+                json!({"ref":format!("refs/tags/{tag}"),"object":{"type":"commit","sha":source}})
+                    .to_string(),
+            );
+            d.file(&format!("{kind}-catalog"),json!({"tag_name":tag,"draft":false,"prerelease":false,
+                "assets":[{"name":"index.json","id":id,"state":"uploaded","label":format!("verified-{kind}-index"),"size":bytes.len(),
+                "digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes()))}]}).to_string());
+        }
+        let out = Command::new(
+            std::env::var_os("STAGED_PUBLICATION_BINARY")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()),
+        )
+        .current_dir(&d.0)
+        .env_clear()
+        .env("TAG", &version)
+        .env("CASE", case)
+        .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+        .args(["read-published-report-pair", &version])
+        .output()
+        .unwrap();
+        let expected = match case {
+            "valid" | "combined" => 0,
+            "absent" => 2,
+            _ => 1,
+        };
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(expected), "{case} {err}");
+        assert!(!err.contains("unexpected request"));
+        if expected == 0 {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                report
+            );
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn bind_report_shards_to_compiler() {
     let d = Fixture::new("report-binding");
     let source = "a".repeat(40);

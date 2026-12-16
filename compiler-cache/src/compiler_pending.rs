@@ -30,6 +30,19 @@ fn needs_assembly(complete: bool, coherent: bool, assembled: bool) -> bool {
     !complete && (!coherent || assembled)
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (coherent && unique && assigned == completed + pending)
+))]
+fn worker_layout(
+    coherent: bool,
+    unique: bool,
+    assigned: usize,
+    completed: usize,
+    pending: usize,
+) -> bool {
+    coherent && unique && completed <= assigned && assigned - completed == pending
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -266,7 +279,7 @@ pub(crate) mod runtime {
         Ok(json!({"lanes":lanes,"units":units,"lane_units":lane_units}))
     }
 
-    fn lane_layout(args: &[OsString]) -> Result<Value> {
+    fn lane_layout(args: &[OsString], run: bool) -> Result<Value> {
         let [path, lane, receipts] = args else {
             return Err("usage: compiler-lane-layout PLAN LANE RECEIPTS".into());
         };
@@ -301,7 +314,7 @@ pub(crate) mod runtime {
                 );
             }
         }
-        plan["shards"] = Value::Object(scoped);
+        let all = std::mem::replace(&mut plan["shards"], Value::Object(scoped));
         let (splits, complete) = recover(&mut plan, coherent.then_some(&selected))?;
         let mut assigned = Vec::new();
         for group in &groups {
@@ -325,6 +338,74 @@ pub(crate) mod runtime {
             }
         }
         verify_checkout(&source)?;
+        if run {
+            let mut seen = BTreeSet::new();
+            let mut unique = true;
+            for entry in plan["lanes"].as_array().ok_or("missing compiler lanes")? {
+                for group in names(entry)? {
+                    unique &= seen.insert(group);
+                }
+            }
+            if !worker_layout(
+                coherent,
+                unique,
+                assigned.len(),
+                complete.len(),
+                pending.len(),
+            ) {
+                return Err("invalid coherent compiler lane".into());
+            }
+            let mut saved = 0;
+            if !pending.is_empty() {
+                crate::module_publication::runtime::check_compiler_worker()?;
+                let scoped = std::mem::replace(&mut plan["shards"], all);
+                // Recovery already expanded the selected targets. Keep other lanes reserved.
+                let remaining = plan["shards"].as_object_mut().ok_or("missing shards")?;
+                for group in &groups {
+                    remaining.remove(group);
+                }
+                for (group, row) in rows(&scoped)? {
+                    if remaining.insert(group.clone(), row.clone()).is_some() {
+                        return Err("recovered shard collides with another lane".into());
+                    }
+                }
+                plan["lanes"][lane] = json!(assigned);
+                let mut inputs = crate::compiler_receipts::runtime::restore_inputs(
+                    &plan,
+                    &json!([]),
+                    checked.clone(),
+                )?;
+                let dag = &plan["compiler_dag"];
+                let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
+                let archive = crate::module_promotion::runtime::ArchivePlan {
+                    source: source.clone(),
+                    dag: dag.clone(),
+                    rows: inputs["rows"].take(),
+                    owners: inputs["owners"].take(),
+                    fallbacks: inputs["fallbacks"].take(),
+                };
+                let mut installed = Vec::new();
+                for group in pending {
+                    let members: Vec<String> =
+                        serde_json::from_value(plan["shards"][group]["members"].clone())?;
+                    if !crate::assigned_units::runtime::install(
+                        &archive,
+                        &modules,
+                        &mut installed,
+                        &members,
+                        false,
+                        false,
+                    )? {
+                        return Err("missing compiler shard input".into());
+                    }
+                    let published = crate::module_promotion::runtime::publish_group(
+                        &plan, &checked, &modules, group, &args[1],
+                    )?;
+                    saved += rows(&published)?.len();
+                }
+            }
+            return Ok(json!({"compiled_modules":0,"saved_shards":saved}));
+        }
         Ok(
             json!({"lane":lane,"assigned":assigned,"pending":pending,"shards":plan["shards"],"complete":complete,"splits":splits}),
         )
@@ -387,7 +468,11 @@ pub(crate) mod runtime {
     }
 
     pub fn lane_command(args: &[OsString]) -> ExitCode {
-        write_result(lane_layout(args))
+        write_result(lane_layout(args, false))
+    }
+
+    pub fn worker_command(args: &[OsString]) -> ExitCode {
+        write_result(lane_layout(args, true))
     }
 
     fn write_result(result: Result<Value>) -> ExitCode {

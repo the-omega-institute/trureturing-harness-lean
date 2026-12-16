@@ -237,7 +237,7 @@ pub mod runtime {
         }
     }
 
-    fn install(
+    pub(crate) fn install(
         plan: &ArchivePlan,
         modules: &Value,
         installed: &mut Vec<String>,

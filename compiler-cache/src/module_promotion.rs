@@ -1226,7 +1226,11 @@ pub mod runtime {
         } else {
             None
         };
-        let checkout = crate::compiler_keys::runtime::targets(&roots)?;
+        let checkout = if install {
+            crate::compiler_keys::runtime::restore_targets(&roots)?
+        } else {
+            crate::compiler_keys::runtime::targets(&roots)?
+        };
         let compatible = seed
             && seed_environment(&index, &release, &checkout["environment"]).unwrap_or_else(|err| {
                 eprintln!("Lake seed environment unavailable: {err}");

@@ -1272,10 +1272,34 @@ esac
 fn restore_published_compiler() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     for case in [
-        "exact", "seed", "bitcode", "corrupt", "conflict", "unsafe", "changed", "miss",
+        "exact",
+        "seed",
+        "bitcode",
+        "corrupt",
+        "conflict",
+        "unsafe",
+        "changed",
+        "miss",
+        "report",
+        "bad-registration",
     ] {
         let d = Fixture::new("restore-published");
         source_key_fixture(&d);
+        fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
+        fs::rename(d.0.join("D5/Other.lean"), d.0.join("D5/S0/Foo/Other.lean")).unwrap();
+        if matches!(case, "report" | "bad-registration") {
+            let empty = json!({"include":[],"exclude":[]});
+            let manifest = "lean-report-inputs.json";
+            d.file(manifest,json!({
+                "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+                "report_modules":{"include":[{"pattern":"D5/**/*.lean","optional":false}],"exclude":[]},
+                "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+                {"pattern":manifest,"optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
+            d.file("D5/Root.lean","/- GID: D5/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=consumer=D5/S0/Foo/Other.u\n   digest: bound -/\nimport Leaf\n");
+            if case == "bad-registration" {
+                d.file(manifest, "{}");
+            }
+        }
         let gh = d.file(
             "gh",
             r#"#!/bin/sh
@@ -1315,7 +1339,7 @@ esac
         assert!(keys.status.success(), "{keys:?}");
         let current: Value = serde_json::from_slice(&keys.stdout).unwrap();
         let mut manifest = json!({});
-        for name in ["Leaf", "D5.Root", "D5.Other"] {
+        for name in ["Leaf", "D5.Root", "D5.S0.Foo.Other"] {
             let stem = name.replace('.', "/");
             let mut paths = vec![format!("lib/lean/{stem}.trace")];
             let mut files = vec![
@@ -1346,7 +1370,7 @@ esac
         let index = json!({"schema":"lean-module-shards-v1","kind":"compiler","version":version,
             "source":source,"mathlib":"a".repeat(40),"targets":targets,"shards":{"one":{
             "version":version,"key":"one","asset":"one.tar.gz","sha256":sha,"bytes":bytes.len(),
-            "artifact_kind":"compiler","members":["D5.Other","D5.Root","Leaf"]}}});
+            "artifact_kind":"compiler","members":["D5.S0.Foo.Other","D5.Root","Leaf"]}}});
         let plan = json!({"schema":index["schema"],"kind":"compiler","version":version,"source":source,
             "mathlib":index["mathlib"],"compiler_dag":{"environment":current["environment"]}});
         let mut assets = vec![];
@@ -1424,7 +1448,12 @@ esac
             "{case} {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(!lib.join("D5/Other.olean").exists());
+        assert_eq!(
+            lib.join("D5/S0/Foo/Other.olean").exists(),
+            case == "report",
+            "{case} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(lib.join("D5/Root.olean").exists(), case == "seed");
         if !ok {
             assert!(out.stdout.is_empty() && !lib.join("Leaf.olean").exists());
@@ -1434,7 +1463,13 @@ esac
         let hit = !matches!(case, "conflict" | "miss");
         assert_eq!(
             result["restored"],
-            if hit { json!(["Leaf"]) } else { json!([]) },
+            if case == "report" {
+                json!(["D5.S0.Foo.Other", "Leaf"])
+            } else if hit {
+                json!(["Leaf"])
+            } else {
+                json!([])
+            },
             "{case}"
         );
         assert_eq!(
@@ -4461,9 +4496,9 @@ fn compiler_test_archive(manifest: &Value, trace: &[u8], fault: &str) -> Vec<u8>
             let body: &[u8] = match path {
                 "lib/lean/A.trace" => br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#,
                 "lib/lean/B.trace" | "native/lib/lean/B.trace" => trace,
-                "lib/lean/Leaf.trace" | "lib/lean/D5/Root.trace" | "lib/lean/D5/Other.trace" => {
-                    trace
-                }
+                "lib/lean/Leaf.trace"
+                | "lib/lean/D5/Root.trace"
+                | "lib/lean/D5/S0/Foo/Other.trace" => trace,
                 "ir/B.c.o.export.trace" => {
                     br#"{"depHash":"00000000000006bb","outputs":"2097dbbab075d7a5.o"}"#
                 }

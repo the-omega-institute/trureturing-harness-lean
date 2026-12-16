@@ -403,6 +403,13 @@ fn distinct_overlay(primary: bool, root: bool) -> bool {
     !primary && !root
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(split => ensures
+    split == (bytes > capacity && count > 1)
+))]
+fn split_physical(bytes: u64, capacity: u64, count: usize) -> bool {
+    bytes > capacity && count > 1
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (regular && unchanged && bytes == copied)
 ))]
@@ -3555,7 +3562,9 @@ pub mod runtime {
         scratch: &Scratch,
         manifest: &BTreeMap<String, Value>,
         key: &str,
+        mut sizes: Option<&mut BTreeMap<String, u64>>,
     ) -> Result<PathBuf> {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let path = scratch.0.join("outputs.gz");
         let writer = flate2::GzBuilder::new()
@@ -3579,7 +3588,12 @@ pub mod runtime {
             "shard-members.json",
             data.as_slice(),
         )?;
-        for entry in manifest.values() {
+        let mut previous = 0;
+        if sizes.is_some() {
+            tar.get_mut().flush()?;
+            previous = tar.get_mut().get_ref().metadata()?.len();
+        }
+        for (module, entry) in manifest {
             for path in entry["paths"].as_array().ok_or("missing paths")? {
                 let name = path.as_str().ok_or("invalid file name")?;
                 let file = fs::File::open(scratch.0.join("files").join(name))?;
@@ -3589,6 +3603,17 @@ pub mod runtime {
                     name,
                     file,
                 )?;
+            }
+            if let Some(sizes) = sizes.as_deref_mut() {
+                tar.get_mut().flush()?;
+                let current = tar.get_mut().get_ref().metadata()?.len();
+                sizes.insert(
+                    module.clone(),
+                    current
+                        .checked_sub(previous)
+                        .ok_or("compiler archive shrank")?,
+                );
+                previous = current;
             }
         }
         tar.into_inner()?.finish()?;
@@ -3649,7 +3674,7 @@ pub mod runtime {
             modules,
             row["members"].as_array().ok_or("missing unit members")?,
         )?;
-        let archive = write_compiler_archive(&scratch, &manifest, key)?;
+        let archive = write_compiler_archive(&scratch, &manifest, key, None)?;
         let mut digest = Sha256::new();
         let bytes = std::io::copy(&mut fs::File::open(&archive)?, &mut digest)?;
         row["bytes"] = json!(bytes);
@@ -3677,6 +3702,111 @@ pub mod runtime {
             row["version"] = json!("actions-cache");
         }
         Ok(row)
+    }
+
+    fn pack_physical(args: &[OsString]) -> Result<Value> {
+        use crate::compiler_receipts::runtime::{
+            Physical, Selected, assembly_rows, checked, origin,
+        };
+        let [path, receipts, group, destination] = args else {
+            return Err("expected pack-compiler-shard PLAN RECEIPTS GROUP DESTINATION".into());
+        };
+        let group = group.to_str().ok_or("invalid compiler group")?;
+        let dest = std::path::absolute(destination)?;
+        let (source, mut plan) = checked_compiler_plan(path)?;
+        let capacity = plan["capacity"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("invalid compiler capacity")?;
+        if plan["compiler_dag"]["coherent"] != true
+            || plan["inherited"].get(group).is_some()
+            || dest.try_exists()?
+            || !fs::symlink_metadata(".lake")?.is_dir()
+        {
+            return Err("expected new coherent compiler shard and vacant destination".into());
+        }
+        let row = plan["shards"]
+            .get(group)
+            .ok_or("unknown compiler group")?
+            .clone();
+        let members = row["members"]
+            .as_array()
+            .ok_or("missing compiler members")?;
+        let fp = field(&row, "fingerprint")?;
+        let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
+        let received = checked(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
+        let mut selected = Selected::new();
+        let mut origins = BTreeMap::new();
+        let names = members
+            .iter()
+            .map(|v| v.as_str().ok_or("invalid member"))
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        if names.len() != members.len() || names.is_empty() || row["artifact_kind"] != "compiler" {
+            return Err("invalid physical compiler members".into());
+        }
+        for (key, unit) in plan["compiler_dag"]["units"]
+            .as_object()
+            .ok_or("missing compiler units")?
+        {
+            if !unit["members"]
+                .as_array()
+                .ok_or("missing unit members")?
+                .iter()
+                .any(|name| name.as_str().is_some_and(|n| names.contains(n)))
+            {
+                continue;
+            }
+            let receipt = &received[key];
+            let id = field(receipt, "cache_id")?;
+            let sha = field(receipt, "sha256")?;
+            selected.insert(key.clone(), (id.to_owned(), sha.to_owned()));
+            origins.insert(key, json!([id, sha, receipt["bytes"]]));
+        }
+        let assembly = json!({"group":group,"origins":origins});
+        plan["shards"] = json!({(group):row});
+        let rows = assembly_rows(&plan, &selected, false)?;
+        let asset = field(&rows[group], "asset")?;
+        let mut expected = assembly.clone();
+        expected["members"] = row["members"].clone();
+        let descriptor = Physical::default().add(&plan, &expected, asset)?;
+        if descriptor["fingerprint"] != fp || descriptor["key"] != row["key"] {
+            return Err("compiler shard differs from planned input keys".into());
+        }
+        let scratch = Scratch::named(
+            dest.parent().ok_or("missing shard parent")?,
+            "lean-compiler-shard",
+        )?;
+        let root = env::current_dir()?.join(".lake/build");
+        let mut manifest = pack_manifest(&root, &scratch, &modules, members)?;
+        manifest.first_entry().ok_or("empty shard")?.get_mut()["compiler_assembly"] = assembly;
+        let mut sizes = BTreeMap::new();
+        let archive = write_compiler_archive(&scratch, &manifest, fp, Some(&mut sizes))?;
+        if origin(fs::File::open(&archive)?)? != expected {
+            return Err("physical compiler origins changed during packing".into());
+        }
+        let mut digest = Sha256::new();
+        let bytes = std::io::copy(&mut fs::File::open(&archive)?, &mut digest)?;
+        let mut output = rows[group].clone();
+        output["bytes"] = json!(bytes);
+        output["sha256"] = json!(format!("{:x}", digest.finalize()));
+        output["module_sizes"] = json!(sizes);
+        output["split_required"] = json!(split_physical(bytes, capacity, members.len()));
+        verify_checkout(&source)?;
+        fs::hard_link(archive, dest)?;
+        Ok(output)
+    }
+
+    pub fn pack_shard_command(args: &[OsString]) -> ExitCode {
+        match pack_physical(args) {
+            Ok(row) => {
+                println!("{row}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     pub fn pack_unit_command(args: &[OsString], publish: bool) -> ExitCode {

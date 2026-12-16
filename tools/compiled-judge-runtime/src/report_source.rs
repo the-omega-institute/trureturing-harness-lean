@@ -28,22 +28,22 @@ mod native {
     // Keep the pinned Inspector's canonical row, declaration and origin checks.
     // Only the binding fields leave its process. Never import from the checkout.
     const READER: &str = r#"
-    import json, sys, tempfile, zipfile
-    sys.path.insert(0, sys.argv[1])
-    import publication as public
+import json, sys, tempfile, zipfile
+sys.path.insert(0, sys.argv[1])
+import publication as public
 
-    for line in sys.stdin:
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                report = public.unpack(json.loads(line), directory, ('', '.materials.zip', '.provenance.json'))
-                rows = public.validate_rows(report, public.member(report, '.materials.zip'))
-                public.validate_origin(report, rows)
-                row, = rows
-                binding = [row['module'], row['source_path'], row['source_sha256'], row.get('utility_refutation')]
-        except (KeyError, TypeError, ValueError, OSError, RuntimeError, zipfile.BadZipFile):
-            binding = None
-        print(json.dumps(binding), flush=True)
-    "#;
+for line in sys.stdin:
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            report = public.unpack(json.loads(line), directory, ('', '.materials.zip', '.provenance.json'))
+            rows = public.validate_rows(report, public.member(report, '.materials.zip'))
+            public.validate_origin(report, rows)
+            row, = rows
+            binding = [row['module'], row['source_path'], row['source_sha256'], row.get('utility_refutation')]
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, zipfile.BadZipFile):
+        binding = None
+    print(json.dumps(binding), flush=True)
+"#;
 
     pub struct Inspector {
         child: Child,

@@ -1618,6 +1618,62 @@ for line in sys.stdin:
         assert_eq!(replies[2], json!([[["Z", ["A", "F"]]], [], misses]));
     }
 
+    fn compiler_owner_selection() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let key = "b".repeat(64);
+        let keys = json!({"A.B.C":key,"D":key,"E":key});
+        let layout = json!({"Z":{"members":keys,"count":3}});
+        let current = json!({"A.B.C":key,"D":"old","F":key});
+        for (groups, wanted) in [
+            (layout.clone(), current.clone()),
+            (layout.clone(), json!({"D":null})),
+            (json!({"A.B.C":{"members":keys}}), current.clone()),
+            (
+                json!({"Z":{"members":keys},"Y":{"members":{"E":key}}}),
+                current.clone(),
+            ),
+            (json!({"Z":{"members":{"A..C":key}}}), current.clone()),
+            (json!({"../Z":{"members":{}}}), current.clone()),
+            (json!({"Z":{"members":{"E":"bad"}}}), current.clone()),
+            (json!({"Z":{}}), current),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!(["report-owners", ["commit", "v1", groups, wanted]])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let mut names = Vec::new();
+        for owner in ["A", "A.B", "A.B.C", "Z"] {
+            names.push(format!("commit-{owner}-report"));
+            names.push(format!("commit-{owner}.tar.gz-report"));
+            names.push(format!("v1-{owner}.tar.gz-report"));
+        }
+        names.sort();
+        assert_eq!(replies.len(), 8);
+        assert_eq!(replies[0], json!([keys, ["A.B.C"], names]));
+        assert_eq!(replies[1], json!([keys, [], []]));
+        names.retain(|name| !name.contains("-Z"));
+        assert_eq!(replies[2], json!([keys, ["A.B.C"], names]));
+        assert!(replies[3..].iter().all(|value| value.is_null()));
+    }
+
     fn report_fingerprints() {
         use serde_json::json;
         use sha2::{Digest, Sha256};
@@ -1846,6 +1902,7 @@ for line in sys.stdin:
             report_sources,
             report_rows_and_hash_stream,
             published_report_selection,
+            compiler_owner_selection,
             report_traces,
             report_shards,
         ] {

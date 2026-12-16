@@ -135,6 +135,21 @@ pub fn report_digest(key: &[u8]) -> bool {
     true
 }
 
+/// Validate all published members, even if the request covers only a subset.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() <==> (named && unique && key.len() == 64 &&
+        forall|i: int| 0 <= i < key.len() ==>
+            (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+    result == Some(true) <==> result.is_some() && matching,
+))]
+pub fn owner_member(named: bool, unique: bool, key: &[u8], matching: bool) -> Option<bool> {
+    if named && unique && report_digest(key) {
+        Some(matching)
+    } else {
+        None
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (!same && named && consistent && key.len() == 64 &&
         forall|i: int| 0 <= i < key.len() ==>

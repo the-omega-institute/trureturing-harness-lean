@@ -1,0 +1,117 @@
+//! Install authenticated files from a private stage on the destination filesystem.
+use rustix::fs::{
+    linkat, mkdirat, open, openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags, Stat,
+};
+use rustix::io::Errno;
+use std::collections::BTreeSet;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW);
+
+struct Created {
+    relative: PathBuf,
+    identity: Stat,
+    directory: bool,
+}
+
+// Reopen one parent chain at a time so wide compiler shards do not exhaust descriptors.
+fn parent(
+    anchor: &OwnedFd,
+    relative: &Path,
+    mut journal: Option<&mut Vec<Created>>,
+) -> io::Result<OwnedFd> {
+    let mut dir = anchor.try_clone()?;
+    let mut prefix = PathBuf::new();
+    for part in relative.parent().unwrap().iter() {
+        prefix.push(part);
+        dir = match openat(&dir, part, DIRECTORY, Mode::empty()) {
+            Err(Errno::NOENT) if journal.is_some() => {
+                let created = match mkdirat(&dir, part, Mode::from_raw_mode(0o777)) {
+                    Ok(()) => true,
+                    Err(Errno::EXIST) => false,
+                    Err(e) => return Err(e.into()),
+                };
+                let child = openat(&dir, part, DIRECTORY, Mode::empty())?;
+                if created {
+                    journal.as_deref_mut().unwrap().push(Created {
+                        relative: prefix.clone(),
+                        identity: rustix::fs::fstat(&child)?,
+                        directory: true,
+                    });
+                }
+                child
+            }
+            result => result?,
+        };
+    }
+    Ok(dir)
+}
+
+fn rollback(anchor: &OwnedFd, entry: Created) -> io::Result<()> {
+    let dir = parent(anchor, &entry.relative, None)?;
+    let name = entry.relative.file_name().unwrap();
+    let current = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if current.st_dev == entry.identity.st_dev && current.st_ino == entry.identity.st_ino {
+        let flags = if entry.directory {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        unlinkat(&dir, name, flags)?;
+    }
+    Ok(())
+}
+
+/// The caller owns the private stage and supplies verified, normalized relative names.
+/// The root may be absent, but its parent must exist. Hard links never overwrite.
+pub fn install(root: &Path, stage: &Path, files: &BTreeSet<String>) -> io::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let Some(base) = root.file_name() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if files
+        .iter()
+        .any(|s| s.split('/').any(|p| matches!(p, "" | "." | "..")))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let base_parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let anchor = open(base_parent, DIRECTORY, Mode::empty())?;
+    let staged = open(stage, DIRECTORY, Mode::empty())?;
+    let mut journal = Vec::new();
+    let result = files.iter().try_for_each(|file| -> io::Result<()> {
+        let source = Path::new(file);
+        let dir = parent(&staged, source, None)?;
+        let name = source.file_name().unwrap();
+        let identity = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(identity.st_mode) != FileType::RegularFile {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let relative = Path::new(base).join(source);
+        let target = parent(&anchor, &relative, Some(&mut journal))?;
+        linkat(&dir, name, &target, name, AtFlags::empty())?;
+        journal.push(Created {
+            relative,
+            identity,
+            directory: false,
+        });
+        Ok(())
+    });
+    if result.is_err() {
+        for entry in journal.into_iter().rev() {
+            // Preserve the installation error and keep rolling back independent paths.
+            let _ = rollback(&anchor, entry);
+        }
+    }
+    result
+}

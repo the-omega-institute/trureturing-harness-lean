@@ -99,10 +99,12 @@ def preparation_targets(scope):
         [selector, '--preparation-targets'], input=json.dumps(scope).encode()))
 
 
-def selected_utilities(scope, utilities):
-    paths = {row['source_path'] for row in scope['modules']}
-    return sorted((entry for entry in utilities if entry['modulePath'] in paths),
-                  key=lambda entry: entry['modulePath'])
+def native_json(*args, payload=None):
+    command = Path(__file__).with_name('bin') / 'trureturing-scoped-report'
+    result = subprocess.run([command, *args], input=payload, capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode('utf-8', errors='replace').strip() or 'scoped input error')
+    return public.read_json(result.stdout)
 
 
 def capture(repository, scope, utilities=()):
@@ -111,14 +113,10 @@ def capture(repository, scope, utilities=()):
     execution = inputs.data.get('report_execution')
     if execution is None:
         raise ValueError('scoped report execution inputs must be registered')
-    paths = sorted({row['source_path'] for row in scope['dependencies']}
-                   | set(inputs.expand('config_inputs')))
-    files = {path: public.digest(inputs.safe_file(path)) for path in paths}
-    return dict(schema=SCHEMA, report_format=public.selection.REPORT_FORMAT,
-        scope=scope, files=files, utilities=selected_utilities(scope, utilities),
-        execution=dict(toolchain=execution['toolchain'], tools=execution['tools'],
-            platform={name: getattr(platform, name)() for name in execution['platform']},
-            environment={name: os.environ.get(name, '') for name in execution['environment']}))
+    request = dict(scope=scope, config_inputs=inputs.expand('config_inputs'),
+                   utilities=list(utilities), execution=execution,
+                   platform={name: getattr(platform, name)() for name in execution['platform']})
+    return native_json('--capture-inputs', '--', inputs.root, payload=transport(request))
 
 
 def transport(value):
@@ -135,21 +133,7 @@ def write_sidecars(report, inputs, origins):
 
 
 def protected_rows():
-    path = os.environ.get('STRATALINT_REPORT_FACT_SELECTION')
-    if not path:
-        return {}
-    selection = public.read_json(Path(path).read_bytes())
-    if not isinstance(selection, dict) or 'schema' not in selection:
-        raise ValueError('invalid protected report selection')
-    if selection['schema'] != FACT_SELECTION:
-        return {}
-    # The restore producer uses keys to select archives. Report readers consume row digests.
-    rows = selection.get('rows', {})
-    if not isinstance(rows, dict) or any(
-            not MODULE.fullmatch(name) or not isinstance(digest, str) or not public.HEX.fullmatch(digest)
-            for name, digest in rows.items()):
-        raise ValueError('invalid protected report selection rows')
-    return rows
+    return native_json('--protected-rows')
 
 
 def checked_scope_rows(report, current, origins, *, protected):
@@ -272,20 +256,27 @@ class Entry:
         inputs.validate('lean-report')
         if not set(roots) <= inputs.modules().keys():
             raise ValueError('scoped roots must be registered report modules')
-        utility_file = self.phase('utility', ['dotnet', self.producer, 'lean-utility-input',
-            '--targets', ' '.join(roots)])
-        utilities = public.read_json(utility_file.read_bytes())
-        if not isinstance(utilities, list):
-            raise ValueError('utility input must be an array')
+        reader = Path(__file__).resolve().with_name('bin') / 'trureturing-compiler-publication'
+        output = self.phase('utility-workspace', [str(reader), 'report-utility-workspace',
+                                                  '--targets', ' '.join(roots)])
+        workspace = public.read_json(output.read_bytes())
+        materials.require_keys(workspace, {'modules', 'utilities', 'scope_inputs'}, 'utility workspace')
+        modules = materials.require_sorted_strings(workspace['modules'], 'utility modules')
+        if not set(roots) <= set(modules):
+            raise ValueError('utility workspace omitted a root')
+        if not isinstance(workspace['utilities'], dict) or not isinstance(workspace['scope_inputs'], dict):
+            raise ValueError('utility workspace requires path maps')
+        utilities = []
+        for path, entry in sorted(workspace['utilities'].items()):
+            if not isinstance(entry, dict) or entry.get('modulePath') != path:
+                raise ValueError('utility workspace declaration path mismatch')
+            utilities.append(entry)
         for entry in utilities:
             materials.require_keys(entry, native.UTILITY_FIELDS, 'authoritative utility input')
             if any(not isinstance(value, str) or not value for value in entry.values()):
                 raise ValueError('incomplete authoritative utility input')
-        input_file = self.phase('utility-scope', ['dotnet', self.producer, 'lean-utility-input', '--scope',
-            '--targets', ' '.join(roots)])
-        utility_inputs = public.read_json(input_file.read_bytes())
-        if not isinstance(utility_inputs, list):
-            raise ValueError('utility scope input must be an array')
+        utility_inputs = [dict(modulePath=path, inputModules=refs)
+                          for path, refs in sorted(workspace['scope_inputs'].items())]
         for entry in utility_inputs:
             materials.require_keys(entry, {'modulePath', 'inputModules'}, 'authoritative utility scope input')
             if not isinstance(entry['modulePath'], str) or not entry['modulePath']:
@@ -304,6 +295,8 @@ class Entry:
             scope = discover_scope(self.root, data, module_sources=prepared.module_sources)
         check_scope(self.root, scope, roots)
         self.environment['STRATALINT_INSPECTOR_SCOPE_FILE'] = str(output)
+        utility_file = self.temporary / 'utility-input.json'
+        utility_file.write_bytes(materials.canonical_json(utilities))
         self.environment['STRATALINT_INSPECTOR_UTILITY_INPUT'] = str(utility_file)
         return scope, utilities
 

@@ -22,7 +22,11 @@ The Inspector streams each module row, its origin and the archive lookup result 
 
 Each source path selects at most one utility obligation. Its claim GID, source path, source digest and result GID must match the evidence. Protected rows also have independent root and material requirements.
 
-Verus checks the lowercase hexadecimal format, module, digest, owner and name comparisons, and presence and byte equality of the encoded utility bindings. Deserialization, path lookup, string tuple encoding, the contract type list, set insertion and row hashing supply external inputs. The standalone publication paths still use their existing readers.
+Verus checks the lowercase hexadecimal format, module, digest, owner and name comparisons, and presence and byte equality of the encoded utility bindings. Deserialization, path lookup, string tuple encoding, the contract type list, set insertion and row hashing supply external inputs.
+
+The adapter checks scope membership against the registered manifest and supplies the platform observations. `--capture-inputs -- ROOT` hashes the selected dependencies and configuration files, selects utilities and captures the registered Lean environment. `--protected-rows` reads the independent fact selection and validates the selected module names and digests.
+
+The publication reader `--read-canonical-report -- REPORT SCHEMA` checks the exact envelope and each canonical module before streaming that module to the archive validator. Callers must consume every row and require a successful exit because the schema and final LF follow the last row. The private statement spool uses its existing JSON reader.
 
 In the consuming workspace, `make lean-report-scoped LEAN_TARGETS='<module>'` runs Lake scope discovery and extraction. The Inspector streams each canonical module row to the Rust assembler. The independently captured request fixes its module name, source path, SHA-256 and ordered imports. The assembler requires exactly one matching row per requested module before replacing the output. It preserves declaration bytes. The Inspector validates provenance, material archives, templates and the input attestation before publication.
 

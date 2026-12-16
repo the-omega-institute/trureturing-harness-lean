@@ -964,6 +964,46 @@ raise SystemExit(37)
         self.assertFalse(latest[-1]['success'])
 
 class EntryPointTests(unittest.TestCase):
+    def test_utility_workspace_reads_registered_refutation_without_managed_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            subprocess.run(['git', 'init', '--quiet'], cwd=root, check=True)
+            stem = 'D5/S0/Automata/Example'
+            module = stem.replace('/', '.')
+            path = root / (stem + '.lean')
+            path.parent.mkdir(parents=True)
+            path.write_text(f"""/- GID: {stem}
+   generality: I
+   mirror-B: D5/B/S0/Automata/Example
+   mirror-E: none(waiver:algebraically-proved)
+   anchors: []
+   utility: kind=bounded-enumeration; basis=refutes=gid:{stem}.claim; result={stem}.result; claim={stem}.claim
+   digest: Example. -/
+""")
+            entry = scoped.Entry(root, root, root)
+            workspace = Mock()
+            workspace.module_sources.scoped.return_value = [(module, (path, []))]
+            with patch.object(publication.selection, 'Selection') as selection:
+                selection.return_value.modules.return_value = {module: stem + '.lean'}
+                selection.return_value.dependency_sources.return_value = [stem + '.lean']
+                scope, utilities = entry.discover([module], prepared=workspace)
+            self.assertEqual(scope['roots'], [module])
+            self.assertEqual([row['claimSelector'] for row in utilities], ['claim'])
+            self.assertEqual(utilities[0]['claimSourceSha256'], 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(json.loads(Path(entry.environment['STRATALINT_INSPECTOR_UTILITY_INPUT']).read_bytes()), utilities)
+
+    def test_utility_workspace_rejects_misbound_declaration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / 'workspace.json'
+            output.write_text(json.dumps(dict(modules=['Trureturing'], scope_inputs={},
+                utilities={'Trureturing.lean': {'modulePath': 'Other.lean'}})))
+            entry = scoped.Entry(root, root, root)
+            with patch.object(publication.selection, 'Selection') as selection, patch.object(entry, 'phase', return_value=output):
+                selection.return_value.modules.return_value = {'Trureturing': 'Trureturing.lean'}
+                with self.assertRaisesRegex(ValueError, 'declaration path mismatch'):
+                    entry.discover(['Trureturing'])
+
     def test_prebuilt_utility_producer_is_required_and_its_failure_stops_preparation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

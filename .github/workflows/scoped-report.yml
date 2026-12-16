@@ -12,10 +12,13 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
+            reader_sha256: f10a24d959bc71a81fe9aacd2eaa21b597c9451068fcbba6b893209739f0ced2
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
+            reader_sha256: 069590f57cdfff8b821e4dba12eee14bcbb1b982f15e3103b0899189b83ffb0d
           - runner: macos-15
             platform: macos-aarch64
+            reader_sha256: bd77d6c1cc6c5fa70dec5d9b14d98b64c92c67d2a8fd3d344c2e5d84ac7dae9f
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -28,6 +31,20 @@ jobs:
           version: 2026.11.12
           install: false
           cache: false
+      - name: Install the pinned utility workspace reader
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          READER_SHA256: ${{ matrix.reader_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/compiler-cache.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiler-cache-v0.1.0-alpha.67.pr.373/trureturing-compiler-cache-$PLATFORM.tar.gz"
+          printf '%s  %s\n' "$READER_SHA256" "$archive" | shasum -a 256 -c -
+          reader=trureturing-compiler-publication
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "trureturing-compiler-cache/bin/$reader"
+          install -d tools/lean-inspector/bin
+          install -m 755 "$RUNNER_TEMP/trureturing-compiler-cache/bin/$reader" tools/lean-inspector/bin/
       - name: Build and test the report assembler
         run: |
           cargo fmt --manifest-path scoped-report/Cargo.toml --check
@@ -35,7 +52,7 @@ jobs:
           cargo build --release --locked --manifest-path scoped-report/Cargo.toml
           install -d tools/lean-inspector/bin
           install -m 755 scoped-report/target/release/trureturing-scoped-report tools/lean-inspector/bin/
-          python3 -m unittest discover -s tools/lean-inspector/tests -p test_streaming.py -k test_rejected_complete_bundle -k test_verify -k test_protected_bundle -k test_reg_package_build_dir
+          python3 -m unittest discover -s tools/lean-inspector/tests -p test_streaming.py -k test_rejected_complete_bundle -k test_verify -k test_protected_bundle -k test_reg_package_build_dir -k test_utility_workspace
           python3 scoped-report/tests/interface_inventory.py scoped-report/target/release/trureturing-interface-inventory
           python3 scoped-report/tests/reg_manifest.py scoped-report/target/release/trureturing-reg-manifest
       - name: Verify the production scope policy
@@ -50,7 +67,8 @@ jobs:
       - name: Package the host-facing scoped report command
         run: |
           bash scoped-report/package.sh scoped-report/target/release/trureturing-scoped-report \
-            "$RUNNER_TEMP/trureturing-lean-report-${{ matrix.platform }}.tar.gz"
+            "$RUNNER_TEMP/trureturing-lean-report-${{ matrix.platform }}.tar.gz" \
+            tools/lean-inspector/bin/trureturing-compiler-publication
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-lean-report-${{ matrix.platform }}

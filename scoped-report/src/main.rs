@@ -1,8 +1,10 @@
 mod canonical;
+mod capture;
 mod origin;
 mod policy;
 mod preparation;
 mod provenance;
+mod publication;
 mod report_row;
 mod utility;
 
@@ -217,6 +219,18 @@ fn verify_native_captions() -> Result<(), Box<dyn Error>> {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
+        [flag, separator, root] if flag == "--capture-inputs" && separator == "--" => {
+            capture::capture(Path::new(root))
+        }
+        [flag] if flag == "--protected-rows" => capture::protected_rows(),
+        [flag, separator, report, schema]
+            if flag == "--read-canonical-report" && separator == "--" =>
+        {
+            match schema.to_str() {
+                Some(schema) => publication::read(Path::new(report), schema),
+                None => Err("invalid report schema".into()),
+            }
+        }
         [flag] if flag == "--preparation-targets" => preparation::print_targets(),
         [flag] if flag == "--verify-native-captions" => verify_native_captions(),
         [flag, separator, report] if flag == "--verify-provenance" && separator == "--" => {

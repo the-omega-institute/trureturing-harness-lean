@@ -488,6 +488,7 @@ mod native {
         restore
             .current_dir(root)
             .env("TRURETURING_REPORT_FRONTIER", &runtime)
+            .env("TRURETURING_REPORT_ARCHIVE", &runtime)
             .env("TRURETURING_REPORT_FACT_INPUTS", &runtime)
             .arg("-B")
             .arg(script)
@@ -656,6 +657,12 @@ mod native {
             return make_proxy(&args);
         }
         match args.as_slice() {
+            [flag] if flag == "report-archive-checks" => {
+                if let Err(error) = crate::archives::run() {
+                    eprintln!("report-archive-checks: {error}");
+                    return 1;
+                }
+            }
             [flag] if flag == "report-compose-facts" => {
                 if let Err(error) = crate::composition::run() {
                     eprintln!("report-compose-facts: {error}");
@@ -681,7 +688,7 @@ mod native {
                 }
             }
             [flag] if flag == "--help" => println!(
-                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts"
+                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts report-archive-checks"
             ),
             [flag] if flag == "--version" => {
                 println!(

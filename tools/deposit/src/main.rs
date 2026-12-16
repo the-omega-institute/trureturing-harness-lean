@@ -382,11 +382,14 @@ mod deposit {
                 },
             );
         }
-        if matches!(args.as_slice(), [verb] if verb == "check-scoped-closure") {
-            let count = crate::closure::check(io::stdin().lock()).map_err(|reason| {
-                eprintln!("LEDGER_CLOSURE_INVALID {reason}");
-                Failure(2)
-            })?;
+        if matches!(args.as_slice(), [verb] if verb == "check-scoped-closure" || verb == "check-publication-closure")
+        {
+            let count =
+                crate::closure::check(io::stdin().lock(), args[0] == "check-publication-closure")
+                    .map_err(|reason| {
+                    eprintln!("LEDGER_CLOSURE_INVALID {reason}");
+                    Failure(2)
+                })?;
             println!("accepted {count}");
             return Ok(());
         }

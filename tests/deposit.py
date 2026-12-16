@@ -460,6 +460,37 @@ class DepositFixture(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertEqual(result.stdout, b"")
 
+    def test_publication_closure_preserves_missing_rows_and_optional_ids(self):
+        digest = "sha256:" + "a" * 64
+        decl = dict(name="x", name_key="n0", kind="theorem", type_sha256=digest, axioms=[])
+        report = dict(imports=["Init"], declarations=[decl, dict(decl, statement_id=None)])
+        row = dict(path="Reg/D5/B.lean", present=True, read=True, report=report)
+
+        def run(second):
+            data = (json.dumps(row) + "\n" + json.dumps(second) + "\n").encode()
+            return subprocess.run([PROGRAM, "check-publication-closure"], input=data, capture_output=True)
+
+        good = run(dict(row, report=dict(report, declarations=[dict(decl, statement_id=digest)])))
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(good.stdout, b"accepted 2\n")
+        for change, message in [
+            (dict(present=False, read=False, report=None), b"report source is missing"),
+            (dict(read=False, report=None), b"report is missing"),
+            (dict(read=False), b"source bytes are unavailable"),
+            (dict(report=dict(report, declarations=[dict(decl, statement_id="")])), b"malformed"),
+            (dict(report=dict(report, declarations=[dict(decl, type_sha256="")])), b"malformed"),
+            (dict(report=dict(report, imports=["\u00a0"])), b"malformed"),
+        ]:
+            result = run(dict(row, **change))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(message, result.stderr)
+
+        scoped = dict(path=row["path"], present=True, read=True, **report)
+        rejected = subprocess.run([PROGRAM, "check-scoped-closure"],
+                                  input=json.dumps(scoped).encode(), capture_output=True)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+
     def test_material_stream_requires_both_digests_and_complete_utf8(self):
         def address(data):
             return "sha256:" + hashlib.sha256(b"trureturing:statement:v1\0" + data).hexdigest()

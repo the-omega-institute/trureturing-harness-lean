@@ -6,6 +6,7 @@ use vstd::prelude::*;
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
 enum Verdict {
     Missing,
+    MissingReport,
     Unread,
     Malformed,
     Accepted,
@@ -13,13 +14,22 @@ enum Verdict {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {
     Verdict::Missing => !present,
-    Verdict::Unread => present && !read,
-    Verdict::Malformed => present && read && (!imports || !declarations),
-    Verdict::Accepted => present && read && imports && declarations,
+    Verdict::MissingReport => present && !reported,
+    Verdict::Unread => present && reported && !read,
+    Verdict::Malformed => present && reported && read && (!imports || !declarations),
+    Verdict::Accepted => present && reported && read && imports && declarations,
 }))]
-fn classify(present: bool, read: bool, imports: bool, declarations: bool) -> Verdict {
+fn classify(
+    present: bool,
+    reported: bool,
+    read: bool,
+    imports: bool,
+    declarations: bool,
+) -> Verdict {
     if !present {
         Verdict::Missing
+    } else if !reported {
+        Verdict::MissingReport
     } else if !read {
         Verdict::Unread
     } else if !imports || !declarations {
@@ -158,12 +168,12 @@ mod stream {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Declaration {
+    struct Declaration<Id> {
         name: String,
         name_key: String,
         kind: String,
         type_sha256: String,
-        statement_id: String,
+        statement_id: Id,
         axioms: Vec<String>,
     }
 
@@ -174,7 +184,24 @@ mod stream {
         present: bool,
         read: bool,
         imports: Vec<String>,
-        declarations: Vec<Declaration>,
+        declarations: Vec<Declaration<String>>,
+    }
+
+    // A full publication iterates source paths, including ones with no report row.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Publication {
+        path: String,
+        present: bool,
+        read: bool,
+        report: Option<PublicationReport>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PublicationReport {
+        imports: Vec<String>,
+        declarations: Vec<Declaration<Option<String>>>,
     }
 
     impl ReportModule {
@@ -186,6 +213,7 @@ mod stream {
                     && d.axioms.iter().all(|name| populated(name))
             });
             if classify(
+                true,
                 true,
                 true,
                 self.imports.iter().all(|name| populated(name)),
@@ -205,32 +233,59 @@ mod stream {
         !value.trim().is_empty()
     }
 
-    fn valid(row: &Declaration) -> bool {
+    fn valid<Id>(row: &Declaration<Id>, statement: Option<&str>) -> bool {
         populated(&row.name)
             && populated(&row.name_key)
             && populated(&row.kind)
             && address(&row.type_sha256)
-            && address(&row.statement_id)
+            && statement.is_none_or(address)
             && row.axioms.iter().all(|name| populated(name))
     }
 
-    pub fn check(reader: impl BufRead) -> Result<usize, String> {
+    pub fn check(reader: impl BufRead, publication: bool) -> Result<usize, String> {
         let mut count = 0;
         for line in reader.lines() {
             let line = line.map_err(|e| e.to_string())?;
-            let row: Module = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-            let path = row.path;
-            let verdict = classify(
-                row.present,
-                row.read,
-                row.imports.iter().all(|name| populated(name)),
-                row.declarations.iter().all(valid),
-            );
+            let (path, verdict) = if publication {
+                let row: Publication = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                let report = row.report.as_ref();
+                (
+                    row.path,
+                    classify(
+                        row.present,
+                        report.is_some(),
+                        row.read,
+                        report.is_some_and(|r| r.imports.iter().all(|name| populated(name))),
+                        report.is_some_and(|r| {
+                            r.declarations
+                                .iter()
+                                .all(|d| valid(d, d.statement_id.as_deref()))
+                        }),
+                    ),
+                )
+            } else {
+                let row: Module = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                (
+                    row.path,
+                    classify(
+                        row.present,
+                        true,
+                        row.read,
+                        row.imports.iter().all(|name| populated(name)),
+                        row.declarations
+                            .iter()
+                            .all(|d| valid(d, Some(&d.statement_id))),
+                    ),
+                )
+            };
             match verdict {
                 Verdict::Missing => {
                     return Err(format!(
                         "Lean environment report source is missing for {path}."
                     ))
+                }
+                Verdict::MissingReport => {
+                    return Err(format!("Lean environment report is missing for {path}."))
                 }
                 Verdict::Unread => {
                     return Err(format!("Lean source bytes are unavailable for {path}."))

@@ -63,7 +63,9 @@ fn select_compiler_matrix() {
                data: &Value,
                extra: (&str, &str),
                expected: Option<Value>| {
-        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+        let out = Command::new(executable)
             .env_clear()
             .env("COMPILER_SOURCE", &source)
             .env("COMPILER_BATCH", batch)

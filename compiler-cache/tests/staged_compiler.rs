@@ -4437,13 +4437,15 @@ esac
                     check_cleanup();
                     fs::write(&archive, &bytes).unwrap();
                     let live = dir.0.join("live");
+                    let mut shared = plan.clone();
+                    shared["compiler_dag"]["modules"]["B"][5] = json!(["shared"]);
                     let mut restore =
                         Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
                     restore
                         .env_clear()
                         .current_dir(&dir.0)
                         .arg("restore-compiler-archive")
-                        .arg(dir.file("plan", plan.to_string()))
+                        .arg(dir.file("plan", shared.to_string()))
                         .arg(dir.file("receipts", "{}"))
                         .arg(&owner)
                         .arg(&archive)
@@ -4454,6 +4456,14 @@ esac
                     fs::create_dir_all(live.join("lib/lean")).unwrap();
                     let local = live.join("lib/lean/A.olean");
                     fs::write(&local, b"local").unwrap();
+                    let reserve = "LEAN_CACHE_COMPILER_RESTORE_MIN_FREE_MIB";
+                    for limit in ["-1", "invalid", "18446744073709551615", "1000000000"] {
+                        let denied = restore.env(reserve, limit).output().unwrap();
+                        assert!(!denied.status.success(), "{limit} {denied:?}");
+                        assert!(denied.stdout.is_empty());
+                        assert!(!live.join("ir").exists());
+                    }
+                    restore.env_remove(reserve);
                     let mixed = restore.output().unwrap();
                     assert!(mixed.status.success(), "{mixed:?}");
                     let result: Value = serde_json::from_slice(&mixed.stdout).unwrap();
@@ -4462,6 +4472,26 @@ esac
                     assert!(!live.join("ir/A.c").exists());
                     assert_eq!(fs::read(&local).unwrap(), b"local");
                     assert_eq!(fs::read(live.join("ir/B.c")).unwrap(), b"example");
+                    let overlay = live.join("shared/ir/B.c");
+                    assert_eq!(fs::read(&overlay).unwrap(), b"example");
+                    let ordinary = fs::metadata(live.join("ir/B.c")).unwrap();
+                    let replica = fs::metadata(&overlay).unwrap();
+                    assert_eq!(ordinary.modified().unwrap(), replica.modified().unwrap());
+                    assert_eq!(ordinary.permissions(), replica.permissions());
+                    let mut overlapping = shared.clone();
+                    overlapping["compiler_dag"]["modules"]["B"][5] = json!(["."]);
+                    dir.file("plan", overlapping.to_string());
+                    assert!(!restore.output().unwrap().status.success());
+                    dir.file("plan", shared.to_string());
+                    fs::write(&overlay, b"stale").unwrap();
+                    assert_eq!(fs::read(live.join("ir/B.c")).unwrap(), b"example");
+                    assert!(restore.output().unwrap().status.success());
+                    assert_eq!(fs::read(&overlay).unwrap(), b"example");
+                    fs::remove_file(&overlay).unwrap();
+                    std::os::unix::fs::symlink("../../ir/B.c", &overlay).unwrap();
+                    assert!(!restore.output().unwrap().status.success());
+                    assert!(overlay.is_symlink());
+                    fs::remove_file(&overlay).unwrap();
                     fs::remove_file(&local).unwrap();
                     std::os::unix::fs::symlink("B.olean", &local).unwrap();
                     assert!(!restore.output().unwrap().status.success());

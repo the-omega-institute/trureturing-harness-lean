@@ -29,6 +29,7 @@ mod runtime {
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const READ: OFlags = OFlags::RDONLY
@@ -131,6 +132,52 @@ mod runtime {
         }
     }
 
+    fn check_links(entries: &[Entry]) -> Result<()> {
+        if !entries.iter().any(|row| row.mode == Some("120000")) {
+            return Ok(());
+        }
+        let mut regular = Vec::new();
+        let mut links = Vec::new();
+        let mut documents = Vec::new();
+        for row in entries.iter().filter(|row| row.mode.is_some()) {
+            let pair = || -> Result<_> {
+                let body = row.body.as_ref().ok_or("missing link or FILEMAP bytes")?;
+                Ok((&row.path, String::from_utf8(STANDARD.decode(body)?)?))
+            };
+            if row.mode == Some("120000") {
+                links.push(pair()?);
+            } else {
+                regular.push(&row.path);
+                if policy(&row.path) {
+                    documents.push(pair()?);
+                }
+            }
+        }
+        let checker = std::env::current_exe()?.with_file_name("trureturing-ci-check");
+        let mut child = Command::new(checker)
+            .arg("filemap-snapshot-links")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let sent = {
+            let mut input = std::io::BufWriter::new(child.stdin.take().unwrap());
+            serde_json::to_writer(
+                &mut input,
+                &serde_json::json!({
+                    "regular": regular, "links": links, "documents": documents
+                }),
+            )
+            .map_err(std::io::Error::from)
+            .and_then(|_| input.flush())
+        };
+        let status = child.wait()?;
+        sent?;
+        if !status.success() {
+            return Err(format!("FILEMAP link validation failed: {status}").into());
+        }
+        Ok(())
+    }
+
     pub fn snapshot(all: bool, output: impl Write) -> Result<()> {
         let root = File::open(".")?;
         let mut entries = Vec::new();
@@ -155,6 +202,7 @@ mod runtime {
                 body,
             });
         }
+        check_links(&entries)?;
         serde_json::to_writer(output, &entries)?;
         Ok(())
     }

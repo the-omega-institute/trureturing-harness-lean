@@ -11,6 +11,9 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
 #[path = "runtime/native/frozen.rs"]
 mod frozen;
 #[cfg(verus_keep_ghost)]
+#[path = "runtime/native/inventory.rs"]
+mod inventory;
+#[cfg(verus_keep_ghost)]
 #[path = "runtime/native/prebuilt.rs"]
 mod prebuilt;
 #[cfg(verus_keep_ghost)]
@@ -668,6 +671,7 @@ mod native {
     }
 
     mod frozen;
+    mod inventory;
     mod prebuilt;
     mod public_build;
 
@@ -899,6 +903,12 @@ mod native {
         let args: Vec<_> = args.collect();
         if Path::new(&name).file_name() == Some(OsStr::new("make")) {
             return make_proxy(&args);
+        }
+        if Path::new(&name).file_name() == Some(OsStr::new("lake")) {
+            return inventory::lake(&args).unwrap_or_else(|error| {
+                eprintln!("prebuilt interface Lake: {error}");
+                1
+            });
         }
         match args.as_slice() {
             [flag, input, output] if flag == "--frozen-lake" => {

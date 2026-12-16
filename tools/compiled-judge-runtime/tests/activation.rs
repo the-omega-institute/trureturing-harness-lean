@@ -596,6 +596,61 @@ with tarfile.open(first) as archive:
         assert!(status.success());
     }
 
+    fn private_interface_lake() {
+        let f = Fixture::new();
+        let reg = f.host.join("Reg");
+        let manifest = r#"{"packagesDir":"../deps","packages":[]}"#;
+        fs::write(reg.join("lake-manifest.json"), manifest).unwrap();
+        fs::write(reg.join("lakefile.toml"), "fixture").unwrap();
+        fs::create_dir(reg.join(".lake")).unwrap();
+        fs::create_dir_all(f.host.join("deps/interface")).unwrap();
+        fs::write(reg.join(".lake/package-overrides.json"), "override").unwrap();
+        let proxy = f.host.join("lake");
+        symlink(f.package.join(RUNTIME), &proxy).unwrap();
+        let actual = f.host.join("test lake");
+        fs::write(
+            &actual,
+            r#"#!/bin/sh
+set -eu
+test "$1" = -d
+test "$2" != "$PWD"
+test "$6" = "Module Name"
+test "$2/lakefile.toml" -ef "$PWD/lakefile.toml"
+test "$2/.lake/package-overrides.json" -ef "$PWD/.lake/package-overrides.json"
+test "$2/.lake/packages/interface" -ef "$PWD/../deps/interface"
+grep -q '"packagesDir":".lake/packages"' "$2/lake-manifest.json"
+printf temporary > "$2/.lake/trace"
+printf '%s' "$2"
+exit 42
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0o755)).unwrap();
+        let invoke = |target: &str| {
+            Command::new(&proxy)
+                .current_dir(&reg)
+                .env("STRATALINT_LEAN_INVENTORY_LAKE", &actual)
+                .args(["script", "run", target, "Module Name"])
+                .output()
+                .unwrap()
+        };
+        let result = invoke("leanInspectorInterface/interfacePaths");
+        assert_eq!(result.status.code(), Some(42), "{result:?}");
+        let view = PathBuf::from(String::from_utf8(result.stdout).unwrap());
+        assert_eq!(view.parent(), Some(f.host.as_path()));
+        assert!(!view.exists());
+        assert!(!reg.join(".lake/trace").exists());
+        assert_eq!(
+            fs::read_to_string(reg.join("lake-manifest.json")).unwrap(),
+            manifest
+        );
+        Fixture::assert_run(
+            invoke("other"),
+            1,
+            "expected the interface inventory Lake script",
+        );
+    }
+
     fn cold_warm_clean() {
         let f = Fixture::new();
         fs::create_dir_all(f.host.join("tools/local")).unwrap();
@@ -1511,6 +1566,7 @@ exit 35
         }
         for test in [
             packed_layout,
+            private_interface_lake,
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,

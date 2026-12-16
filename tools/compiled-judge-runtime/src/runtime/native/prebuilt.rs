@@ -97,15 +97,13 @@ mod implementation {
             return Err("unexpected workspace Omega revision".into());
         }
         if let Some(rev) = selected.get("leanInspectorInterface") {
-            let result = checked_output(
-                local(command("python3").current_dir(root))
-                    .arg("-B")
-                    .arg(root.join("tools/lean-inspector/native.py"))
-                    .arg("prebuilt-interface-inventory")
-                    .arg(tool(&config, 0)?)
-                    .arg(root),
-                "prebuilt interface inventory",
-            )?;
+            let bin = tempfile::Builder::new()
+                .prefix("lean-interface-bin-")
+                .tempdir()?;
+            let mut check = command(tool(&config, 0)?);
+            local(&mut check).current_dir(root).arg(root);
+            inventory::prepare(&mut check, root, exe, bin.path())?;
+            let result = checked_output(&mut check, "prebuilt interface inventory")?;
             let inventory: Value = serde_json::from_slice(&result)?;
             if inventory["revision"].as_str() != Some(rev.as_str()) {
                 return Err("interface revision mismatch".into());

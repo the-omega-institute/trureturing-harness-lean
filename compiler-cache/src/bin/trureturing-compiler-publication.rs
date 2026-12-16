@@ -40,6 +40,8 @@ mod lean_imports;
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 
+#[path = "../compiler_matrix.rs"]
+mod compiler_matrix;
 #[path = "../compiler_pending.rs"]
 mod compiler_pending;
 #[path = "../compiler_receipts.rs"]
@@ -820,6 +822,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-lane") {
         return compiler_pending::runtime::worker_command(&args[1..]);
+    }
+    if matches!(args.as_slice(),[cmd,_,_,_] if cmd=="select-compiler-matrix") {
+        return compiler_matrix::runtime::run(&args[1], &args[2], &args[3]);
     }
     if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-batch") {
         return compiler_pending::runtime::batch_command(&args[1..]);

@@ -31,6 +31,31 @@ fn resolved(finished: bool, terminal: bool) -> bool {
     finished || terminal
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (unique && live && artifact > 0 && expected > 0 && owner == expected)
+))]
+fn result_artifact(unique: bool, live: bool, artifact: u64, expected: u64, owner: u64) -> bool {
+    unique && live && artifact > 0 && expected > 0 && owner == expected
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (unique && !encrypted && consistent && central@ == name@ && local@ == name@)
+))]
+fn result_member(
+    central: &[u8],
+    local: &[u8],
+    name: &[u8],
+    unique: bool,
+    encrypted: bool,
+    consistent: bool,
+) -> bool {
+    unique
+        && !encrypted
+        && consistent
+        && crate::publication_policy::equal_bytes(central, name)
+        && crate::publication_policy::equal_bytes(local, name)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -191,8 +216,100 @@ pub(crate) mod runtime {
         }
     }
 
+    #[derive(Deserialize)]
+    struct ArtifactRequest {
+        identifier: u64,
+        attempt: u64,
+        batch: u64,
+        artifacts: Vec<Value>,
+    }
+
+    fn read_archive(raw: &[u8], digest: &str) -> Result<Value> {
+        use rawzip::{CompressionMethod, ZipArchive};
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let observed = format!("sha256:{:x}", Sha256::digest(raw));
+        if !crate::publication_policy::equal_bytes(observed.as_bytes(), digest.as_bytes()) {
+            return Err("child result archive digest differs".into());
+        }
+        let archive = ZipArchive::from_slice(raw)?;
+        let mut entries = archive.entries();
+        let entry = entries.next_entry()?.ok_or("empty child result archive")?;
+        let member = archive.get_entry(entry.wayfinder())?;
+        let local = member.local_header();
+        let method = entry.compression_method();
+        if !result_member(
+            entry.file_path().as_bytes(),
+            local.file_path().as_bytes(),
+            b"result.json",
+            entries.next_entry()?.is_none(),
+            entry.flags().is_encrypted() || local.flags().is_encrypted(),
+            method == local.compression_method(),
+        ) {
+            return Err("unexpected child result archive contents".into());
+        }
+        let reader: Box<dyn Read + '_> = match method {
+            CompressionMethod::STORE => Box::new(member.data()),
+            CompressionMethod::DEFLATE => {
+                Box::new(flate2::bufread::DeflateDecoder::new(member.data()))
+            }
+            _ => return Err("unsupported child result compression".into()),
+        };
+        // Parse to EOF so the reader checks both size and CRC before returning any JSON.
+        Ok(serde_json::from_reader(member.verifying_reader(reader))?)
+    }
+
+    fn artifact(path: &OsStr, archive: Option<&OsStr>) -> Result<Value> {
+        let request: ArtifactRequest = serde_json::from_slice(&fs::read(path)?)?;
+        let name = format!("compiler-result-{}-{}", request.attempt, request.batch);
+        let mut matches = request.artifacts.iter().filter(|row| row["name"] == name);
+        let Some(row) = matches.next() else {
+            // Absence is retryable only while listing the child's artifacts.
+            return if archive.is_none() {
+                Ok(Value::Null)
+            } else {
+                Err("missing child result artifact".into())
+            };
+        };
+        let id = row["id"].as_u64().unwrap_or(0);
+        let owner = row
+            .get("workflow_run")
+            .map_or(request.identifier, |run| run["id"].as_u64().unwrap_or(0));
+        if !result_artifact(
+            matches.next().is_none(),
+            row["expired"] == false,
+            id,
+            request.identifier,
+            owner,
+        ) {
+            return Err(format!(
+                "child {} has no unique live result artifact",
+                request.identifier
+            )
+            .into());
+        }
+        match archive {
+            None => Ok(json!(id)),
+            Some(zip) => read_archive(
+                &fs::read(zip)?,
+                row["digest"]
+                    .as_str()
+                    .ok_or("missing child result digest")?,
+            ),
+        }
+    }
+
+    pub fn artifact_command(path: &OsStr, archive: Option<&OsStr>) -> ExitCode {
+        write_result(artifact(path, archive))
+    }
+
     pub fn run(path: &OsStr, select: bool) -> ExitCode {
-        match execute(path, select) {
+        write_result(execute(path, select))
+    }
+
+    fn write_result(result: Result<Value>) -> ExitCode {
+        match result {
             Ok(value) => {
                 println!("{value}");
                 ExitCode::SUCCESS

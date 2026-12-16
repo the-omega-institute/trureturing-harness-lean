@@ -12,6 +12,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 base64 = "0.22.1"
 rustix = { version = "1", features = ["fs"] }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
+rawzip = "0.5.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

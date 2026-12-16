@@ -46,6 +46,129 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_result_artifact() {
+    use rawzip::{CompressionMethod, ZipArchiveWriter};
+    use std::io::Write;
+
+    fn archive(names: &[&str], data: &[u8], deflate: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut zip = ZipArchiveWriter::new(&mut bytes);
+        for &name in names {
+            let method = if deflate {
+                CompressionMethod::DEFLATE
+            } else {
+                CompressionMethod::STORE
+            };
+            let (mut entry, config) = zip
+                .new_file(name)
+                .compression_method(method)
+                .start()
+                .unwrap();
+            let descriptor = if deflate {
+                let encoder =
+                    flate2::write::DeflateEncoder::new(&mut entry, flate2::Compression::default());
+                let mut writer = config.wrap(encoder);
+                writer.write_all(data).unwrap();
+                let (encoder, descriptor) = writer.finish().unwrap();
+                encoder.finish().unwrap();
+                descriptor
+            } else {
+                let mut writer = config.wrap(&mut entry);
+                writer.write_all(data).unwrap();
+                writer.finish().unwrap().1
+            };
+            entry.finish(descriptor).unwrap();
+        }
+        zip.finish().unwrap();
+        bytes
+    }
+
+    let d = Fixture::new("result-artifact");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let run = |rows: Value, contents: Option<&[u8]>, expected: Option<Value>| {
+        let request = json!({"identifier":91,"attempt":2,"batch":1,"artifacts":rows});
+        let mut command = Command::new(&executable);
+        command
+            .env_clear()
+            .arg("compiler-result-artifact")
+            .arg(d.file("request", request.to_string()));
+        if let Some(bytes) = contents {
+            command.arg(d.file("archive", bytes));
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            expected.is_some(),
+            "{request}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Some(expected) = expected {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                expected
+            );
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+    };
+    let row = |data: &[u8]| {
+        json!({"id":133,"name":"compiler-result-2-1","expired":false,
+        "digest":format!("sha256:{:x}",Sha256::digest(data))})
+    };
+    let json = br#"{"lanes":[0]}"#;
+    let member = ["result.json"];
+    let other = json!({"name":"compiler-result-1-1"});
+    run(json!([other]), None, Some(Value::Null));
+    for deflate in [true, false] {
+        let bytes = archive(&member, json, deflate);
+        let mut artifact = row(&bytes);
+        run(json!([other, artifact]), None, Some(json!(133)));
+        run(json!([artifact]), Some(&bytes), Some(json!({"lanes":[0]})));
+        artifact["workflow_run"] = json!({"id":91});
+        run(json!([artifact]), Some(&bytes), Some(json!({"lanes":[0]})));
+        run(json!([artifact, artifact]), None, None);
+        for (name, value) in [
+            ("expired", json!(true)),
+            ("workflow_run", json!({"id":92})),
+            ("id", json!(0)),
+        ] {
+            let mut invalid = artifact.clone();
+            invalid[name] = value;
+            run(json!([invalid]), None, None);
+        }
+        run(json!([artifact]), Some(b"different bytes"), None);
+        if !deflate {
+            // Keep the outer digest valid while breaking the local header or the member CRC.
+            for needle in [b"result.json".as_slice(), b"0".as_slice()] {
+                let mut damaged = bytes.clone();
+                let index = if needle == b"0" {
+                    bytes.windows(json.len()).position(|w| w == json).unwrap() + json.len() - 3
+                } else {
+                    bytes
+                        .windows(needle.len())
+                        .position(|w| w == needle)
+                        .unwrap()
+                };
+                assert_eq!(damaged[index], needle[0]);
+                damaged[index] += 1;
+                run(json!([row(&damaged)]), Some(&damaged), None);
+            }
+        }
+    }
+    for bytes in [
+        archive(&["other"], json, false),
+        archive(&["result.json", "extra"], json, false),
+        archive(&["result.json", "result.json"], json, false),
+        archive(&member, b"invalid json", true),
+        b"invalid zip".to_vec(),
+    ] {
+        run(json!([row(&bytes)]), Some(&bytes), None);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn pending_compiler_schedule() {
     let d = Fixture::new("schedule");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")

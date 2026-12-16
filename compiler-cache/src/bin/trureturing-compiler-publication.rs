@@ -836,6 +836,12 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(),[cmd,_] if cmd=="ready-compiler-batches") {
         return compiler_ready::runtime::run(&args[1]);
     }
+    if matches!(args.as_slice(), [cmd,_] | [cmd,_,_] if cmd=="compiler-result-artifact") {
+        return compiler_jobs::runtime::artifact_command(
+            &args[1],
+            args.get(2).map(|arg| arg.as_os_str()),
+        );
+    }
     if matches!(args.as_slice(),[cmd,_] if cmd=="select-compiler-runs" || cmd=="compiler-job-results")
     {
         return compiler_jobs::runtime::run(&args[1], args[0] == "select-compiler-runs");

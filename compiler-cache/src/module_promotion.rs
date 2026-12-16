@@ -470,6 +470,40 @@ fn archive_owner(owned: bool, unique: bool) -> bool {
     owned && unique
 }
 
+enum PublishedChoice {
+    Exact,
+    Seed,
+    Skip,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(choice => ensures
+    (choice is Exact) == (current@ == previous@),
+    (choice is Seed) == (current@ != previous@ && requested && compatible && ordinary),
+    (choice is Skip) == (current@ != previous@ && !(requested && compatible && ordinary))
+))]
+fn published_choice(
+    current: &[u8],
+    previous: &[u8],
+    requested: bool,
+    compatible: bool,
+    ordinary: bool,
+) -> PublishedChoice {
+    if equal_bytes(current, previous) {
+        PublishedChoice::Exact
+    } else if requested && compatible && ordinary {
+        PublishedChoice::Seed
+    } else {
+        PublishedChoice::Skip
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (local && !plugin && !conditional && extra == 0 && shared == 0)
+))]
+fn seed_layout(local: bool, plugin: bool, conditional: bool, extra: usize, shared: usize) -> bool {
+    local && !plugin && !conditional && extra == 0 && shared == 0
+}
+
 enum RestoreChoice {
     Use,
     Skip,
@@ -1018,6 +1052,10 @@ pub mod runtime {
     }
 
     pub(crate) fn baseline(args: &[OsString]) -> Result<Option<Vec<u8>>> {
+        Ok(published_baseline(args)?.map(|(bytes, _)| bytes))
+    }
+
+    fn published_baseline(args: &[OsString]) -> Result<Option<(Vec<u8>, Value)>> {
         let (kind, version) = match args {
             [kind] => (kind, None),
             [kind, version] => (kind, Some(version)),
@@ -1049,7 +1087,183 @@ pub mod runtime {
         let bytes = read_bytes(catalog.get(FINAL).ok_or("missing published index")?)?;
         let index: Value = serde_json::from_slice(&bytes)?;
         check_index_identity(&index, tag, &source, kind)?;
-        Ok(Some(bytes))
+        Ok(Some((bytes, release)))
+    }
+
+    fn seed_environment(index: &Value, release: &Value, environment: &Value) -> Result<bool> {
+        let catalog = assets(release)?;
+        let legacy = matches!(
+            index.get("compiler_imports_verified"),
+            None | Some(Value::Null | Value::Bool(false))
+        ) || index["compiler_imports_verified"] == 0;
+        let Some(asset) = catalog.get("compiler-plan-v2.json").or_else(|| {
+            if legacy {
+                catalog.get("compiler-plan-v1.json")
+            } else {
+                None
+            }
+        }) else {
+            return Ok(false);
+        };
+        let plan: Value = serde_json::from_slice(&read_bytes(asset)?)?;
+        let mathlib = field(index, "mathlib")?;
+        Ok(["schema", "kind", "source", "version", "mathlib"]
+            .iter()
+            .all(|k| plan[*k] == index[*k])
+            && plan["compiler_dag"]["environment"] == *environment
+            && environment[1].as_array().is_some_and(|parts| {
+                !parts.is_empty()
+                    && parts.iter().all(|p| {
+                        p.as_str()
+                            .and_then(|s| s.split_once('/'))
+                            .is_some_and(|(rev, _)| rev == mathlib)
+                    })
+            }))
+    }
+
+    fn ordinary_seed(module: &Value) -> bool {
+        seed_layout(
+            matches!(module["package"].as_str(), Some("trureturing" | "reg")),
+            module["plugin_input"] != false,
+            module["conditional_backends"] != false,
+            module["extra_builds"]
+                .as_array()
+                .map_or(usize::MAX, Vec::len),
+            module["shared_builds"]
+                .as_array()
+                .map_or(usize::MAX, Vec::len),
+        )
+    }
+
+    fn check_selected(index: &Value, assignments: &BTreeMap<&str, &str>) -> Result<()> {
+        use crate::shard_plan::runtime::valid_name;
+        let mut found = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        let groups: BTreeSet<_> = assignments.values().copied().collect();
+        for (group, row) in index["shards"]
+            .as_object()
+            .ok_or("missing published shards")?
+        {
+            let selected = groups.contains(group.as_str());
+            if selected {
+                let owner = field(row, "version")?;
+                let asset = field(row, "asset")?;
+                if !valid_name(group)
+                    || !valid_name(asset)
+                    || !asset.ends_with(".tar.gz")
+                    || !shard_owner(owner, false)
+                    || !addresses.insert((owner, asset))
+                    || !lowercase_hex(field(row, "sha256")?.as_bytes(), 64)
+                    || row["bytes"].as_u64().unwrap_or(0) == 0
+                {
+                    return Err("invalid selected shard metadata".into());
+                }
+            }
+            let mut members = BTreeSet::new();
+            for member in row["members"].as_array().into_iter().flatten() {
+                if selected && !member.is_string() {
+                    return Err("malformed selected compiler member".into());
+                }
+                let Some(name) = member.as_str() else {
+                    continue;
+                };
+                if selected && (!members.insert(name) || index["targets"][name]["shard"] != *group)
+                {
+                    return Err("inconsistent selected shard members".into());
+                }
+                if let Some(expected) = assignments.get(name) {
+                    if !archive_owner(*expected == group, found.insert(name)) {
+                        return Err("conflicting published compiler member".into());
+                    }
+                }
+            }
+        }
+        if found.len() != assignments.len() {
+            return Err("missing published compiler member".into());
+        }
+        Ok(())
+    }
+
+    fn published_selection(args: &[OsString]) -> Result<Option<Value>> {
+        let (version, roots, seed) = match args {
+            [v, r] => (v, r, false),
+            [v, r, flag] if flag == "--lake-seed" => (v, r, true),
+            _ => {
+                return Err(
+                    "usage: select-published-compiler VERSION TARGETS_FILE [--lake-seed]".into(),
+                );
+            }
+        };
+        let roots: Vec<_> = fs::read_to_string(roots)?
+            .split_whitespace()
+            .map(OsString::from)
+            .collect();
+        if roots.is_empty() {
+            return Err("missing requested compiler targets".into());
+        }
+        let Some((bytes, release)) = published_baseline(&["compiler".into(), version.clone()])?
+        else {
+            return Ok(None);
+        };
+        let index: Value = serde_json::from_slice(&bytes)?;
+        validate_base(&index, "compiler")?;
+        let checkout = crate::compiler_keys::runtime::targets(&roots)?;
+        let compatible = seed
+            && seed_environment(&index, &release, &checkout["environment"]).unwrap_or_else(|err| {
+                eprintln!("Lake seed environment unavailable: {err}");
+                false
+            });
+        let mut selected = BTreeMap::<&str, Vec<&str>>::new();
+        let mut assignments = BTreeMap::new();
+        let mut exact = Vec::new();
+        let mut seeds = Vec::new();
+        // The checkout graph is restricted to the roots and their transitive imports.
+        for (name, row) in checkout["targets"]
+            .as_object()
+            .ok_or("missing checkout targets")?
+        {
+            let Some(previous) = index["targets"].get(name) else {
+                continue;
+            };
+            let key = previous
+                .get("compiler_input")
+                .unwrap_or(&previous["key"])
+                .as_str()
+                .filter(|key| lowercase_hex(key.as_bytes(), 64))
+                .ok_or("invalid published compiler key")?;
+            match published_choice(
+                field(row, "key")?.as_bytes(),
+                key.as_bytes(),
+                seed,
+                compatible,
+                ordinary_seed(&checkout["modules"][name]),
+            ) {
+                PublishedChoice::Exact => exact.push(name),
+                PublishedChoice::Seed => seeds.push(name),
+                PublishedChoice::Skip => continue,
+            }
+            let group = field(previous, "shard")?;
+            selected.entry(group).or_default().push(name);
+            assignments.insert(name.as_str(), group);
+        }
+        check_selected(&index, &assignments)?;
+        Ok(Some(
+            json!({"version":index["version"],"selected":selected,"exact":exact,"seeds":seeds}),
+        ))
+    }
+
+    pub fn select_published(args: &[OsString]) -> ExitCode {
+        match published_selection(args) {
+            Ok(Some(selection)) => {
+                println!("{selection}");
+                ExitCode::SUCCESS
+            }
+            Ok(None) => ExitCode::from(2),
+            Err(e) => {
+                eprintln!("published compiler selection: {e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn check_index_identity(index: &Value, tag: &str, source: &str, kind: &str) -> Result<()> {

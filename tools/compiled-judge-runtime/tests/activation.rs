@@ -1915,6 +1915,65 @@ for line in sys.stdin:
         assert!(child.wait().unwrap().success());
     }
 
+    fn report_plan() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let plan = json!(["publish / plan", 12, 1, "success", null]);
+        let active = json!(["publish / coordinate", 12, 2, null, "in_progress"]);
+        let nested = json!(["writer / publish / coordinate", 12, 2, null, "in_progress"]);
+        let failure = json!(["publish / plan", 12, 2, "failure", null]);
+        for (request, expected) in [
+            (json!([12, 1, false, [plan]]), json!(0)),
+            (json!([12, 2, false, [plan]]), json!("wait")),
+            (json!([12, 2, false, [plan, nested]]), json!("wait")),
+            (json!([12, 2, false, [active, plan]]), json!(1)),
+            (json!([12, 2, true, [plan, active, failure]]), json!("wait")),
+            (
+                json!([12, 2, true, [plan, active, failure, failure]]),
+                json!("ambiguous"),
+            ),
+            (json!([12, 2, false, [plan, plan]]), json!("ambiguous")),
+            (json!([12, 1, true, [plan, active]]), json!("invalid")),
+            (json!([13, 2, false, [plan]]), json!("invalid")),
+            (json!([12, 2, false, [null]]), json!(null)),
+            (json!([12, 2, true, [plan, active]]), json!(0)),
+        ] {
+            writeln!(input, "{}", json!(["report-plan-job", request])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                expected
+            );
+        }
+        let source = "a".repeat(40);
+        let version = format!("lean-modules-{source}");
+        let schema = "lean-module-shards-v1";
+        for (actual, tag, kind, dag, expected) in [
+            (&source, &version, "compiler", true, true),
+            (&"b".repeat(40), &version, "compiler", true, false),
+            (&source, &source, "compiler", true, false),
+            (&source, &version, "report", true, false),
+            (&source, &version, "compiler", false, false),
+        ] {
+            let request = json!([source, schema, actual, tag, kind, dag]);
+            writeln!(input, "{}", json!(["report-plan-source", request])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<bool>(&line).unwrap(), expected);
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
     fn report_publication() {
         use serde_json::json;
         let f = Fixture::new();
@@ -2280,6 +2339,7 @@ for line in sys.stdin:
             compiler_owner_selection,
             report_unit_rows,
             report_dispatch,
+            report_plan,
             report_publication,
             report_traces,
             report_shards,

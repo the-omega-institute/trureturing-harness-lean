@@ -78,6 +78,27 @@ fn wave_lane(count: usize, all_available: bool, owners_unique: bool) -> bool {
     count > 0 && all_available && owners_unique
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (run > 0 && run == observed && 0 < produced <= current),
+))]
+fn plan_attempt(run: u64, current: u64, observed: u64, produced: u64) -> bool {
+    run != 0 && run == observed && produced > 0 && produced <= current
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (0 < produced <= current && (produced == current || active)),
+))]
+fn plan_consumed(current: u64, produced: u64, active: bool) -> bool {
+    produced > 0 && (produced == current || (produced < current && active))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (schema && source && version && compiler && dag),
+))]
+fn plan_bound(schema: bool, source: bool, version: bool, compiler: bool, dag: bool) -> bool {
+    schema && source && version && compiler && dag
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -150,6 +171,73 @@ mod native {
             }
         }
         Ok(json!("admit"))
+    }
+
+    fn plan_job(request: Value) -> Result<Value, Box<dyn Error>> {
+        type Job = (String, u64, u64, Option<String>, Option<String>);
+        let (run, attempt, history, jobs): (u64, u64, bool, Vec<Job>) =
+            serde_json::from_value(request)?;
+        // The all-jobs fallback needs the latest attempt per name. A tie
+        // must remain visible so it cannot conceal an ambiguous plan.
+        let mut newest = BTreeMap::new();
+        if history {
+            for (name, id, produced, ..) in &jobs {
+                if !super::plan_attempt(run, attempt, *id, *produced) {
+                    return Ok(json!("invalid"));
+                }
+                let latest = newest.entry(name).or_insert(0);
+                *latest = (*latest).max(*produced);
+            }
+        }
+        let mut plans = jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _, produced, ..))| {
+                matches!(name.as_str(), "publish / plan" | "writer / publish / plan")
+                    && (!history || newest.get(name) == Some(produced))
+            });
+        let Some((index, (name, id, produced, conclusion, _))) = plans.next() else {
+            return Ok(json!("wait"));
+        };
+        if plans.next().is_some() {
+            return Ok(json!("ambiguous"));
+        }
+        if conclusion.as_deref() != Some("success") {
+            return Ok(json!("wait"));
+        }
+        if !super::plan_attempt(run, attempt, *id, *produced) {
+            return Ok(json!("invalid"));
+        }
+        let consumer = format!("{}coordinate", name.trim_end_matches("plan"));
+        let active = jobs.iter().any(|(job, id, current, _, status)| {
+            job == &consumer
+                && *id == run
+                && *current == attempt
+                && status.as_deref() == Some("in_progress")
+        });
+        if super::plan_consumed(attempt, *produced, active) {
+            Ok(json!(index))
+        } else {
+            Ok(json!("wait"))
+        }
+    }
+
+    fn plan_source(request: Value) -> Result<Value, Box<dyn Error>> {
+        let (expected, schema, source, version, kind, dag): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            bool,
+        ) = serde_json::from_value(request)?;
+        Ok(json!(super::plan_bound(
+            schema == "lean-module-shards-v1",
+            source == expected,
+            version == format!("lean-modules-{expected}"),
+            kind == "compiler",
+            dag,
+        )))
     }
 
     fn publication(request: Value) -> Result<Value, Box<dyn Error>> {
@@ -352,6 +440,8 @@ mod native {
                 "report-publication" => publication(request).unwrap_or(Value::Null),
                 "report-dispatch" => dispatch(request).unwrap_or(Value::Null),
                 "report-wave" => wave(request).unwrap_or(Value::Null),
+                "report-plan-job" => plan_job(request).unwrap_or(Value::Null),
+                "report-plan-source" => plan_source(request).unwrap_or(Value::Null),
                 "report-index" => published_reports(request).unwrap_or(Value::Null),
                 "report-owners" => compiler_owners(request).unwrap_or(Value::Null),
                 "report-hash-stream" => {

@@ -942,6 +942,12 @@ fn main() -> ExitCode {
     {
         return module_promotion::runtime::read_baseline(&args[1..]);
     }
+    if args
+        .first()
+        .is_some_and(|cmd| cmd == "select-published-compiler")
+    {
+        return module_promotion::runtime::select_published(&args[1..]);
+    }
     if matches!(args.as_slice(),[arg, _] if arg == "recover-publication-layout") {
         return module_promotion::runtime::recover_layout(&args[1]);
     }

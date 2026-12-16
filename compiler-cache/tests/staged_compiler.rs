@@ -1019,13 +1019,8 @@ fn legacy_checkpoint_keys() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn check_source_keys(legacy: bool) {
+fn source_key_fixture(d: &Fixture) {
     use std::os::unix::fs::PermissionsExt;
-    let d = Fixture::new(if legacy {
-        "legacy-keys"
-    } else {
-        "compiler-keys"
-    });
     assert!(
         Command::new("git")
             .args(["init", "-q"])
@@ -1082,6 +1077,205 @@ printf ']}'
 "#,
     );
     fs::set_permissions(parser, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn select_published_compiler() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Fixture::new("published-selection");
+    source_key_fixture(&d);
+    let source = "b".repeat(40);
+    let version = format!("lean-modules-{source}");
+    let gh = d.file(
+        "gh",
+        r#"#!/bin/sh
+set -eu
+case "$3" in
+  */git/ref/tags/"$TAG") cat ref ;;
+  */git/ref/heads/lean-modules-published) echo '(HTTP 404)' >&2; exit 1 ;;
+  */releases/tags/"$TAG") cat catalog ;;
+  */releases/assets/12) cat data ;;
+  */releases/assets/13) cat plan ;;
+  *) exit 66 ;;
+esac
+"#,
+    );
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    d.file(
+        "ref",
+        json!({"ref":format!("refs/tags/{version}"),"object":{"type":"commit","sha":source}})
+            .to_string(),
+    );
+    d.file("roots", "D5.Root\nD5.Root\n");
+    let run = |args: &[&str]| {
+        Command::new(
+            std::env::var_os("STAGED_PUBLICATION_BINARY")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()),
+        )
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+        .env("HOME", &d.0)
+        .env("TAG", &version)
+        .current_dir(&d.0)
+        .args(args)
+        .output()
+        .unwrap()
+    };
+    let keys = run(&["compiler-source-keys"]);
+    assert!(
+        keys.status.success(),
+        "{}",
+        String::from_utf8_lossy(&keys.stderr)
+    );
+    let current: Value = serde_json::from_slice(&keys.stdout).unwrap();
+    let asset = |id: u32, name: &str, data: &Value| {
+        let bytes = data.to_string();
+        d.file(if id == 12 { "data" } else { "plan" }, &bytes);
+        json!({"id":id,"name":name,"state":"uploaded","size":bytes.len(),
+            "digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes()))})
+    };
+    for case in [
+        "pure",
+        "combined",
+        "opt-in",
+        "wrong-source",
+        "other-mathlib",
+        "malformed",
+        "missing-target",
+        "old",
+        "verified",
+        "mismatch",
+        "missing",
+        "damaged",
+        "unpublished",
+        "duplicate",
+        "absent",
+        "wrong-owner",
+        "bad-size",
+        "conflict",
+    ] {
+        let mut index = json!({"schema":"lean-module-shards-v1","version":version,"source":source,
+            "mathlib":"a".repeat(40),"kind":"compiler","targets":current["targets"],
+            "shards":{"one":{"version":version,"asset":"one.tar.gz","sha256":"c".repeat(64),"bytes":32,
+                "members":["D5.Other","D5.Root","Leaf"]}}});
+        for row in index["targets"].as_object_mut().unwrap().values_mut() {
+            row["shard"] = json!("one");
+        }
+        index["targets"]["D5.Root"]["key"] = json!("d".repeat(64));
+        match case {
+            "combined" => {
+                index.as_object_mut().unwrap().remove("kind");
+                index["targets"]["D5.Root"]["compiler_input"] =
+                    current["targets"]["D5.Root"]["key"].clone();
+                index["targets"]["Leaf"]["compiler_input"] = json!("e".repeat(64));
+            }
+            "duplicate" => index["shards"]["one"]["members"] = json!(["Leaf", "Leaf"]),
+            "malformed" => index["shards"]["one"]["members"] = json!(["D5.Root", "Leaf", null]),
+            "missing-target" => {
+                index["targets"].as_object_mut().unwrap().remove("D5.Root");
+                index["shards"]["one"]["members"] = json!(["D5.Other", "Leaf"]);
+            }
+            "other-mathlib" => index["mathlib"] = json!("e".repeat(40)),
+            "absent" => index["shards"]["one"]["members"] = json!(["D5.Root"]),
+            "wrong-owner" => index["shards"]["one"]["version"] = json!("actions-cache"),
+            "bad-size" => index["shards"]["one"]["bytes"] = json!(0),
+            "conflict" => index["shards"]["two"] = index["shards"]["one"].clone(),
+            "verified" => index["compiler_imports_verified"] = json!(1),
+            _ => {}
+        }
+        let mut plan = json!({"schema":index["schema"],"version":version,"source":source,"kind":"compiler",
+            "mathlib":index["mathlib"],"compiler_dag":{"environment":current["environment"]}});
+        if case == "mismatch" {
+            plan["compiler_dag"]["environment"][2] = json!("other");
+        }
+        if case == "wrong-source" {
+            plan["source"] = json!("e".repeat(40));
+        }
+        let mut data = asset(12, "index.json", &index);
+        if case != "unpublished" {
+            data["label"] = json!("verified-compiler-index");
+        }
+        let mut assets = vec![data];
+        if case != "missing" {
+            let mut saved = asset(
+                13,
+                if matches!(case, "old" | "verified") {
+                    "compiler-plan-v1.json"
+                } else {
+                    "compiler-plan-v2.json"
+                },
+                &plan,
+            );
+            if case == "damaged" {
+                saved["digest"] = json!("wrong");
+            }
+            assets.push(saved);
+        }
+        d.file(
+            "catalog",
+            json!({"tag_name":version,"draft":false,"prerelease":false,"assets":assets})
+                .to_string(),
+        );
+        let mut args = vec!["select-published-compiler", &version, "roots"];
+        if !matches!(case, "pure" | "combined") {
+            args.push("--lake-seed");
+        }
+        let out = run(&args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        if matches!(
+            case,
+            "duplicate"
+                | "absent"
+                | "wrong-owner"
+                | "bad-size"
+                | "conflict"
+                | "unpublished"
+                | "malformed"
+        ) {
+            assert_eq!(
+                out.status.code(),
+                Some(if case == "unpublished" { 2 } else { 1 }),
+                "{case} {error}"
+            );
+            assert!(out.stdout.is_empty());
+            continue;
+        }
+        assert!(out.status.success(), "{case} {error}");
+        let selection: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let exact = if case == "combined" {
+            "D5.Root"
+        } else {
+            "Leaf"
+        };
+        assert_eq!(selection["exact"], json!([exact]), "{case}");
+        let seed = matches!(case, "opt-in" | "old");
+        assert_eq!(
+            selection["seeds"],
+            if seed { json!(["D5.Root"]) } else { json!([]) },
+            "{case}"
+        );
+        assert_eq!(
+            selection["selected"],
+            if seed {
+                json!({"one":["D5.Root","Leaf"]})
+            } else {
+                json!({"one":[exact]})
+            },
+            "{case}"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_source_keys(legacy: bool) {
+    let d = Fixture::new(if legacy {
+        "legacy-keys"
+    } else {
+        "compiler-keys"
+    });
+    source_key_fixture(&d);
+    let mathlib = json!({"name":"mathlib","rev":"a".repeat(40)});
     let run = |key: &str, value: &str, ok: bool| {
         let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
             .env_clear()

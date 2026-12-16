@@ -5,8 +5,31 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_spec(split => ensures
     split == (count > 1 && size > capacity)
 ))]
-fn split_required(count: usize, size: u64, capacity: u64) -> bool {
+pub(crate) fn split_required(count: usize, size: u64, capacity: u64) -> bool {
     count > 1 && size > capacity
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(limit => ensures
+    limit <= capacity,
+    total > 0 ==> limit < total,
+    total > capacity ==> limit == capacity,
+    total > 0 && total <= capacity ==> limit == total - 1
+))]
+fn measured_limit(capacity: u64, total: u64) -> u64 {
+    if total == 0 {
+        0
+    } else if total <= capacity {
+        total - 1
+    } else {
+        capacity
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (child > 0 && child < parent)
+))]
+fn smaller_group(child: usize, parent: usize) -> bool {
+    child > 0 && child < parent
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
@@ -263,6 +286,44 @@ pub mod runtime {
             }
         }
         Ok(groups)
+    }
+
+    pub(crate) fn measured_children(
+        parent: &str,
+        mut sizes: Sizes,
+        capacity: u64,
+    ) -> Result<Groups> {
+        let mut total = 0u64;
+        for bytes in sizes.values_mut() {
+            *bytes = (*bytes).max(1);
+            total = total.checked_add(*bytes).ok_or("measured size overflow")?;
+        }
+        // The archive header can be the sole reason a shard exceeds capacity.
+        let groups = partition(&sizes, measured_limit(capacity, total), |prefix| {
+            prefix == parent
+        })?;
+        let count = sizes.len();
+        for members in groups.values() {
+            if !smaller_group(members.len(), count)
+                || members.iter().any(|name| sizes.remove(name).is_none())
+            {
+                return Err("invalid measured compiler partition".into());
+            }
+        }
+        if !sizes.is_empty() || groups.is_empty() {
+            return Err("incomplete measured compiler partition".into());
+        }
+        Ok(groups)
+    }
+
+    #[test]
+    fn measured_header_forces_progress() {
+        let sizes = Sizes::from([("A".into(), 0), ("A.B".into(), 0), ("A.C".into(), 2)]);
+        let children = measured_children("A", sizes, 1024).unwrap();
+        assert_eq!(children["A"], ["A", "A.B"]);
+        assert_eq!(children["A.C"], ["A.C"]);
+        let overflow = Sizes::from([("A".into(), u64::MAX), ("A.B".into(), 0)]);
+        assert!(measured_children("A", overflow, u64::MAX).is_err());
     }
 
     fn plan(mut req: Request) -> Result<Value> {

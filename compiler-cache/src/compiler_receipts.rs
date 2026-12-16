@@ -294,29 +294,35 @@ pub(crate) mod runtime {
         Ok(origin)
     }
 
+    pub(crate) fn physical_row(plan: &Value, group: &str, names: &Value) -> Result<Value> {
+        if !crate::shard_plan::runtime::valid_name(group) {
+            return Err("invalid physical group name".into());
+        }
+        let members = strings(names)?;
+        if members.is_empty() || members.windows(2).any(|m| m[0] >= m[1]) {
+            return Err("invalid physical compiler members".into());
+        }
+        let keys = members
+            .iter()
+            .map(|name| Ok(json!([name, field(&plan["targets"][*name], "key")?])))
+            .collect::<Result<Vec<_>>>()?;
+        let fp = fingerprint(&json!([
+            [plan["schema"], "compiler"],
+            plan["mathlib"],
+            keys
+        ]))?;
+        let key = format!("{}-{group}.tar.gz", field(plan, "mathlib_version")?);
+        if key.chars().count() > 512 {
+            return Err("compiler key too long".into());
+        }
+        Ok(json!({"key":key,"fingerprint":fp,"members":names,"artifact_kind":"compiler"}))
+    }
+
     impl Physical {
         pub fn add(&mut self, plan: &Value, origin: &Value, asset: &str) -> Result<Value> {
             let group = field(origin, "group")?;
-            if !group.split('.').all(|p| {
-                !p.is_empty()
-                    && p.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            }) {
-                return Err("invalid physical group name".into());
-            }
+            let mut descriptor = physical_row(plan, group, &origin["members"])?;
             let members = strings(&origin["members"])?;
-            if members.is_empty() || members.windows(2).any(|m| m[0] >= m[1]) {
-                return Err("invalid physical compiler members".into());
-            }
-            let keys = members
-                .iter()
-                .map(|name| Ok(json!([name, field(&plan["targets"][*name], "key")?])))
-                .collect::<Result<Vec<_>>>()?;
-            let fp = fingerprint(&json!([
-                [plan["schema"], "compiler"],
-                plan["mathlib"],
-                keys
-            ]))?;
             let mut outputs = BTreeMap::new();
             let mut remaining: BTreeSet<&str> = members.iter().copied().collect();
             let mut claims = Vec::new();
@@ -349,11 +355,6 @@ pub(crate) mod runtime {
             for name in remaining {
                 outputs.insert(name, seed(plan, name)?);
             }
-            let key = format!("{}-{group}.tar.gz", field(plan, "mathlib_version")?);
-            if key.chars().count() > 512 {
-                return Err("compiler key too long".into());
-            }
-            let mut descriptor = json!({"key":key,"fingerprint":fp});
             bind(&mut descriptor, &outputs)?;
             if descriptor["asset"] != asset {
                 return Err("physical checkpoint differs from selected outputs".into());
@@ -368,8 +369,6 @@ pub(crate) mod runtime {
                     .or_default()
                     .extend(seen);
             }
-            descriptor["members"] = origin["members"].clone();
-            descriptor["artifact_kind"] = json!("compiler");
             descriptor["group"] = json!(group);
             descriptor["origins"] = origin["origins"].clone();
             Ok(descriptor)

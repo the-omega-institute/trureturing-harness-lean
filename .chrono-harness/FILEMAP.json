@@ -3456,6 +3456,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/assigned_units.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:.github/workflows/compiler-cache.yml"
         },
         {
@@ -5112,10 +5116,6 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/assigned_units.rs"
-        },
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/compiler_receipts.rs"

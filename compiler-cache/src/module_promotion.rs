@@ -133,7 +133,7 @@ fn all_confirmed(statuses: &[u8]) -> bool {
         (('0' as u8) <= (#[trigger] digest@[i]) <= ('9' as u8)
          || ('a' as u8) <= digest@[i] <= ('f' as u8))
 ))]
-fn receipt_metadata(uploaded: bool, size: u64, digest: &[u8]) -> bool {
+pub(crate) fn receipt_metadata(uploaded: bool, size: u64, digest: &[u8]) -> bool {
     uploaded && size > 0 && lowercase_hex(digest, 64)
 }
 
@@ -397,20 +397,6 @@ fn restore_module(conflicts: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (coherent && !legacy && !special)
-))]
-fn ordinary_assignment(coherent: bool, legacy: bool, special: bool) -> bool {
-    coherent && !legacy && !special
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (count < 512 && used as int + bytes as int <= 49152)
-))]
-fn fits_lake_batch(count: usize, used: usize, bytes: usize) -> bool {
-    count < 512 && used <= 49152 && bytes <= 49152 - used
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (regular && unchanged && bytes == copied)
 ))]
 fn packable(regular: bool, unchanged: bool, bytes: u64, copied: u64) -> bool {
@@ -597,7 +583,7 @@ pub mod runtime {
         optional(path)?.ok_or_else(|| format!("missing {path}").into())
     }
 
-    fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
+    pub(crate) fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
         row[key]
             .as_str()
             .ok_or_else(|| format!("invalid {key}").into())
@@ -839,7 +825,7 @@ pub mod runtime {
         Ok(())
     }
 
-    struct Scratch(PathBuf);
+    pub(crate) struct Scratch(pub(crate) PathBuf);
     impl Scratch {
         fn new() -> Result<Self> {
             Self::in_directory(&env::temp_dir())
@@ -847,7 +833,7 @@ pub mod runtime {
         fn in_directory(parent: &std::path::Path) -> Result<Self> {
             Self::named(parent, "lean-module-promotion")
         }
-        fn named(parent: &std::path::Path, prefix: &str) -> Result<Self> {
+        pub(crate) fn named(parent: &std::path::Path, prefix: &str) -> Result<Self> {
             use std::os::unix::fs::DirBuilderExt;
             let path = parent.join(format!("{prefix}-{}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -2225,12 +2211,12 @@ pub mod runtime {
         Ok(())
     }
 
-    struct ArchivePlan {
-        source: String,
-        rows: Value,
-        dag: Value,
-        owners: Value,
-        fallbacks: Value,
+    pub(crate) struct ArchivePlan {
+        pub(crate) source: String,
+        pub(crate) rows: Value,
+        pub(crate) dag: Value,
+        pub(crate) owners: Value,
+        pub(crate) fallbacks: Value,
     }
 
     fn archive_plan(path: &OsString, receipts: &OsString) -> Result<ArchivePlan> {
@@ -3234,13 +3220,13 @@ pub mod runtime {
 
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct MemberRequest {
-        members: Vec<String>,
-        installed: Vec<String>,
+    pub(crate) struct MemberRequest {
+        pub(crate) members: Vec<String>,
+        pub(crate) installed: Vec<String>,
         #[serde(default)]
-        candidates: bool,
+        pub(crate) candidates: bool,
         #[serde(default)]
-        fallbacks: bool,
+        pub(crate) fallbacks: bool,
     }
 
     fn clear_conflicts(dest: &std::path::Path, names: &[String], modules: &Value) -> Result<()> {
@@ -3287,7 +3273,7 @@ pub mod runtime {
         apply_restore(&plan, &modules, req)
     }
 
-    fn apply_restore(
+    pub(crate) fn apply_restore(
         plan: &ArchivePlan,
         modules: &Value,
         req: MemberRequest,
@@ -3585,7 +3571,7 @@ pub mod runtime {
         save_unit(&source, &plan, &modules, row, key, dest)
     }
 
-    fn save_unit(
+    pub(crate) fn save_unit(
         source: &str,
         plan: &Value,
         modules: &Value,
@@ -3642,11 +3628,6 @@ pub mod runtime {
         }
         Ok(row)
     }
-
-    mod assigned {
-        include!("assigned_units.rs");
-    }
-    pub use assigned::assignment_command;
 
     pub fn pack_unit_command(args: &[OsString], publish: bool) -> ExitCode {
         match pack_unit(args, publish) {

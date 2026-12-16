@@ -19,18 +19,14 @@ pub(super) fn read(root: &Path, request: &OsStr, response: &OsStr) -> Result<u8>
     directories(root, Path::new(REG), false)?;
     require_file(&root.join(REG).join("lake-manifest.json"))?;
     let exe = env::current_exe()?.canonicalize()?;
-    let mut reader = managed_reader(root, exe.parent().unwrap())?;
+    let (cache_guard, mut reader) = super::prebuilt::reader(root, &exe)?;
+    inherit_guard(&mut reader, &cache_guard);
     let stage = tempfile::Builder::new()
         .prefix(".frozen-measure-")
         .tempdir_in(output.parent().ok_or("missing response directory")?)?;
     let raw = stage.path().join("response.json");
-    reader
-        .args(["--prebuilt", "--"])
-        .arg(&exe)
-        .arg("--frozen-lake")
-        .arg(input)
-        .arg(&raw);
-    let code = run_driver(&mut reader, "dotnet", &guard);
+    reader.arg("--frozen-lake").arg(input).arg(&raw);
+    let code = run_driver(&mut reader, "prebuilt frozen reader", &guard);
     if code == 0 {
         require_file(&raw)?;
         fs::hard_link(raw, output)?;

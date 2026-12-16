@@ -662,6 +662,7 @@ mod native {
     }
 
     mod frozen;
+    mod prebuilt;
     mod public_build;
 
     fn read_dependencies(root: &Path, package: &Path, request: &OsStr, guard: &File) -> Result<u8> {
@@ -863,7 +864,7 @@ mod native {
         Ok(run_driver(&mut driver, name, &guard))
     }
 
-    fn run_driver(driver: &mut Command, name: &str, guard: &File) -> u8 {
+    fn inherit_guard(driver: &mut Command, guard: &File) {
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking
         // this open file description after it has been inherited.
@@ -876,6 +877,10 @@ mod native {
                 Ok(())
             });
         }
+    }
+
+    fn run_driver(driver: &mut Command, name: &str, guard: &File) -> u8 {
+        inherit_guard(driver, guard);
         match driver.status() {
             Ok(status) => exit_status(status),
             Err(error) => exec_error(name, error),

@@ -4,11 +4,102 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Names = BTreeSet<String>;
 type Hashes = BTreeMap<String, String>;
+
+pub struct Reader {
+    root: PathBuf,
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let _ = self.child.wait();
+    }
+}
+
+impl Reader {
+    fn start(root: PathBuf) -> Result<Self> {
+        let package = std::env::current_exe()?.canonicalize()?;
+        let script = package
+            .parent()
+            .ok_or("missing runtime")?
+            .join("tools/scripts/worktree/ModuleArtifactHashes.lean");
+        if !script.is_file() {
+            return Err("missing packaged Lake hash reader".into());
+        }
+        let mut child = Command::new("lean")
+            .current_dir(&root)
+            .arg("--run")
+            .arg(script)
+            .arg("--stream")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Ok(Self {
+            root,
+            child,
+            output,
+        })
+    }
+
+    fn readings(&mut self, request: Value) -> Result<Vec<String>> {
+        let input = self.child.stdin.as_mut().unwrap();
+        writeln!(input, "{request}")?;
+        input.flush()?;
+        let mut line = String::new();
+        self.output.read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
+pub fn read(reader: &mut Option<Reader>, request: Value) -> Result<Value> {
+    let (root, stage, live, expected, local, invalid): (
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        Hashes,
+        Vec<String>,
+        Names,
+    ) = serde_json::from_value(request)?;
+    if !root.is_absolute()
+        || !stage.is_absolute()
+        || !live.is_absolute()
+        || !expected
+            .keys()
+            .chain(&local)
+            .all(|name| inputs::report_name(name))
+    {
+        return Err("invalid report hash request".into());
+    }
+    if expected.is_empty() && local.is_empty() {
+        return Ok(json!(invalid));
+    }
+    let paths = |dir: &PathBuf, name: &str, suffix: &str| {
+        dir.join("lean-inspector/modules")
+            .join(format!("{name}.zip{suffix}"))
+    };
+    let request = json!({
+        "files": expected.keys().map(|n|paths(&stage,n,"")).collect::<Vec<_>>(),
+        "traces": expected.keys().map(|n|paths(&stage,n,".trace")).collect::<Vec<_>>(),
+        "localTraces": local.iter().map(|n|paths(&live,n,".trace")).collect::<Vec<_>>()
+    });
+    // A failed exchange discards the stream. The next archive starts fresh.
+    let mut stream = match reader.take() {
+        Some(stream) if stream.root == root => stream,
+        _ => Reader::start(root)?,
+    };
+    let values = stream.readings(request)?;
+    *reader = Some(stream);
+    verify(json!([expected, local, invalid, values]))
+}
 
 // A plain JSON Value would discard repeated keys, including keys in nested diagnostics.
 struct Unique(Value);

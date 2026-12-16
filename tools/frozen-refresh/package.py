@@ -11,6 +11,7 @@ import tempfile
 
 PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
 MANAGED_FILES = (
+    "Pidgin.dll",
     "StrataLint.Lean.deps.json",
     "StrataLint.Engine.dll",
     "StrataLint.Engineering.dll",

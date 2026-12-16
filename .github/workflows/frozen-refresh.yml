@@ -70,12 +70,14 @@ jobs:
           cmp "$reader" "$RUNNER_TEMP/installed/libexec/trureturing-lean-deposit"
           python3 - "$RUNNER_TEMP/installed" <<'PYTHON'
           from pathlib import Path
+          import json
           import subprocess
           import sys
           import tempfile
 
           installed = Path(sys.argv[1])
           driver = installed / "trureturing-frozen-refresh"
+          producer = installed / "managed/StrataLint.Lean.dll"
           with tempfile.TemporaryDirectory() as root:
               subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
               state = Path(root) / "Golden/Frozen/state/D5/Selected.lean.json"
@@ -87,7 +89,20 @@ jobs:
                   result = subprocess.run([driver, "membership", "D5/Selected.lean"], cwd=root, capture_output=True)
                   if (result.returncode, result.stdout, bool(result.stderr)) != (status, b"", status == 2):
                       raise SystemExit(f"packaged membership query: {result}")
-          producer = installed / "managed/StrataLint.Lean.dll"
+              module = Path(root) / "D5/S0/Automata/Example.lean"
+              module.parent.mkdir(parents=True)
+              module.write_text("""/- GID: D5/S0/Automata/Example
+             generality: I
+             mirror-B: D5/B/S0/Automata/Example
+             mirror-E: none(waiver:algebraically-proved)
+             anchors: []
+             utility: kind=bounded-enumeration; basis=refutes=gid:D5/S0/Automata/Example.claim; result=D5/S0/Automata/Example.result; claim=D5/S0/Automata/Example.claim
+             digest: Example. -/
+          """)
+              result = subprocess.run(["dotnet", producer, "lean-utility-input", "--targets", "D5.S0.Automata.Example"],
+                                      cwd=root, check=True, capture_output=True, text=True)
+              if [row["claimSelector"] for row in json.loads(result.stdout)] != ["claim"]:
+                  raise SystemExit(f"packaged utility reader: {result}")
           result = subprocess.run(["dotnet", producer, "--unknown"], capture_output=True, text=True)
           if result.returncode != 2 or "LEAN_PRODUCER_FAILED expected lean-utility-input" not in result.stderr:
               raise SystemExit(f"packaged producer: {result}")

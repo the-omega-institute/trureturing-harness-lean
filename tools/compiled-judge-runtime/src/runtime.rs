@@ -489,6 +489,7 @@ mod native {
             .current_dir(root)
             .env("TRURETURING_REPORT_FRONTIER", &runtime)
             .env("TRURETURING_REPORT_ARCHIVE", &runtime)
+            .env("TRURETURING_REPORT_SHARD", &runtime)
             .env("TRURETURING_REPORT_FACT_INPUTS", &runtime)
             .arg("-B")
             .arg(script)
@@ -688,7 +689,7 @@ mod native {
                 }
             }
             [flag] if flag == "--help" => println!(
-                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts report-archive-checks"
+                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts report-archive-checks report-shard"
             ),
             [flag] if flag == "--version" => {
                 println!(

@@ -55,7 +55,7 @@ mod native {
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -208,7 +208,10 @@ mod native {
         } else {
             ""
         };
-        let archive_inputs = if matches!(entry, Entry::EnsureCache | Entry::RestorePrReports) {
+        let archive_inputs = if matches!(
+            entry,
+            Entry::EnsureCache | Entry::RestorePrReports | Entry::RestorePublishedReports
+        ) {
             ARCHIVE_INPUTS
         } else {
             ""
@@ -466,9 +469,14 @@ mod native {
         Ok(snapshot)
     }
 
+    enum ReportInput {
+        Selection(tempfile::NamedTempFile),
+        Published(PathBuf),
+    }
+
     fn report_restore_command(
         root: &Path,
-        selection: &Path,
+        input: &ReportInput,
         package: Option<&Path>,
     ) -> Result<Command> {
         let mut restore = command("python3");
@@ -501,26 +509,41 @@ mod native {
             .env("TRURETURING_REPORT_PROJECTIONS", &runtime)
             .env("TRURETURING_REPORT_FACT_INPUTS", &runtime)
             .arg("-B")
-            .arg(script)
-            .args(["--actions-only", "--report-selection"])
-            .arg(selection);
+            .arg(script);
+        match input {
+            ReportInput::Selection(selection) => {
+                restore
+                    .args(["--actions-only", "--report-selection"])
+                    .arg(selection.path());
+            }
+            ReportInput::Published(targets) => {
+                restore
+                    .arg("--targets-file")
+                    .arg(targets)
+                    .arg("--with-published")
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "0");
+            }
+        }
         Ok(restore)
     }
 
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
-        let selection = if matches!(entry, Entry::RestorePrReports) {
-            let snapshot = snapshot_report_selection(&targets[0])?;
+        let input = match entry {
+            Entry::RestorePrReports => Some(ReportInput::Selection(snapshot_report_selection(
+                &targets[0],
+            )?)),
+            Entry::RestorePublishedReports => Some(ReportInput::Published(root.join(&targets[0]))),
+            _ => None,
+        };
+        if let Some(input) = &input {
             if kind(&root.join("Meta/tools-release.json"))?.is_some() {
                 require_file(&root.join("Meta/tools-release.json"))?;
                 return Ok(exit_status(
-                    report_restore_command(&root, snapshot.path(), None)?.status()?,
+                    report_restore_command(&root, input, None)?.status()?,
                 ));
             }
-            Some(snapshot)
-        } else {
-            None
-        };
+        }
         check_host(&root)?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
@@ -551,10 +574,10 @@ mod native {
         paths.extend(OVERRIDES.map(PathBuf::from));
 
         let (mut driver, name) = match entry {
-            Entry::RestorePrReports => {
-                let selection = selection.as_ref().ok_or("missing PR report selection")?;
+            Entry::RestorePrReports | Entry::RestorePublishedReports => {
+                let input = input.as_ref().ok_or("missing report input")?;
                 (
-                    report_restore_command(&root, selection.path(), Some(package))?,
+                    report_restore_command(&root, input, Some(package))?,
                     "python3",
                 )
             }
@@ -714,6 +737,7 @@ mod native {
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
                     Some("restore-pr-reports") => Entry::RestorePrReports,
+                    Some("restore-published-reports") => Entry::RestorePublishedReports,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,

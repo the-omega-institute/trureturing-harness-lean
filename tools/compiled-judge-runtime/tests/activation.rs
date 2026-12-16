@@ -395,7 +395,11 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 ));
                 process::exit(17);
             }
-            "python3" if args.iter().any(|arg| arg == "--report-selection") => {
+            "python3"
+                if args
+                    .iter()
+                    .any(|arg| arg == "--report-selection" || arg == "--with-published") =>
+            {
                 let retired = !host().join("Meta/tools-release.json").exists();
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                 assert_eq!(
@@ -421,12 +425,30 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 assert_eq!(args.len(), 5);
                 assert_eq!(args[0], "-B");
                 assert_eq!(Path::new(&args[1]), script);
-                assert_eq!(&args[2..4], ["--actions-only", "--report-selection"]);
-                assert_eq!(
-                    fs::read(&args[4]).unwrap(),
-                    fs::read(host().join("protected selection.json")).unwrap()
-                );
-                assert_ne!(Path::new(&args[4]), host().join("protected selection.json"));
+                if args[4] == "--with-published" {
+                    assert_eq!(args[2], "--targets-file");
+                    assert_eq!(Path::new(&args[3]), host().join("published targets"));
+                    assert_eq!(env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap(), "0");
+                    for name in [
+                        "ARCHIVE",
+                        "SHARD",
+                        "TRACE",
+                        "SOURCE",
+                        "INDEX",
+                        "PROJECTIONS",
+                        "HASH_STREAM",
+                        "INSTALL",
+                    ] {
+                        env_assert(&format!("TRURETURING_REPORT_{name}"), package.join(RUNTIME));
+                    }
+                } else {
+                    assert_eq!(&args[2..4], ["--actions-only", "--report-selection"]);
+                    assert_eq!(
+                        fs::read(&args[4]).unwrap(),
+                        fs::read(host().join("protected selection.json")).unwrap()
+                    );
+                    assert_ne!(Path::new(&args[4]), host().join("protected selection.json"));
+                }
                 assert_eq!(env::current_dir().unwrap(), host());
                 assert_eq!(
                     host()
@@ -1001,6 +1023,37 @@ sys.exit(17)
             .output()
             .unwrap();
         Fixture::assert_run(result, 17, "");
+    }
+
+    fn published_report_restore() {
+        for aggregate in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if aggregate {
+                fs::write(
+                    f.host.join("Meta/tools-release.json"),
+                    "existing pinned tools",
+                )
+                .unwrap();
+            }
+            let targets = f.host.join("published targets");
+            fs::write(&targets, "D5.A\n").unwrap();
+            let invoke = |path: &Path| {
+                f.runtime()
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+                    .arg("restore-published-reports")
+                    .arg(path)
+                    .output()
+                    .unwrap()
+            };
+            for path in [targets.as_path(), Path::new("published targets")] {
+                Fixture::assert_run(invoke(path), 17, "");
+            }
+            if !aggregate {
+                fs::remove_file(f.package.join(PR_FACETS)).unwrap();
+                Fixture::assert_run(invoke(&targets), 1, "lean_generation_facets.py");
+            }
+        }
     }
 
     fn pr_report_selection() {
@@ -1785,6 +1838,7 @@ for line in sys.stdin:
             cache_ensure_entries,
             isolated_report_reader,
             pr_report_selection,
+            published_report_restore,
             report_frontiers,
             report_fact_inputs,
             report_archives,

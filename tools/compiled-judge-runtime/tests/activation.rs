@@ -1303,6 +1303,52 @@ sys.exit(17)
         );
     }
 
+    fn report_fingerprints() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        let f = Fixture::new();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for members in [
+            json!([["B", b], ["A", a]]),
+            json!([["A", a], ["B", b]]),
+            json!([["A", a], ["B", a]]),
+            json!([["A", a], ["A", a]]),
+            json!([["A", "BAD"]]),
+            json!([]),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!(["report-fingerprint", ["lib\u{1f600}", members]])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let digest = Sha256::digest(format!(
+            r#"[["lean-module-shards-v1","report"],"lib\ud83d\ude00",[["A","{a}"],["B","{b}"]]]"#
+        ));
+        assert_eq!(replies.len(), 6);
+        assert_eq!(replies[0], format!("{digest:x}"));
+        assert_eq!(replies[0], replies[1]);
+        assert_ne!(replies[0], replies[2]);
+        assert!(replies[3..].iter().all(|value| value.is_null()));
+    }
+
     fn report_archives() {
         use serde_json::json;
         let f = Fixture::new();
@@ -1480,6 +1526,7 @@ sys.exit(17)
             report_frontiers,
             report_fact_inputs,
             report_archives,
+            report_fingerprints,
             report_traces,
             report_shards,
         ] {

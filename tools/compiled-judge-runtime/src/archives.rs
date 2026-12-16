@@ -48,6 +48,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let (op, request): (String, Value) = serde_json::from_str(&line?)?;
         let result = match op.as_str() {
             "candidates" => candidates(serde_json::from_value(request)?),
+            "report-fingerprint" => {
+                crate::inputs::shard_fingerprint(request).unwrap_or(Value::Null)
+            }
             "report-traces" => crate::report_trace::inspect(request).unwrap_or(Value::Null),
             "report-readings" => crate::report_trace::verify(request).unwrap_or(Value::Null),
             "report-members" => crate::report_shard::members(request).unwrap_or(Value::Null),

@@ -158,6 +158,13 @@ pub fn restore_member(occupied: bool, invalid_trace: bool, different: bool) -> b
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (members > 0 && !duplicate && valid),
+))]
+pub fn report_shard_inputs(members: usize, duplicate: bool, valid: bool) -> bool {
+    members > 0 && !duplicate && valid
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (key.len() == 16 && forall|i: int| 0 <= i < key.len() ==>
         (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
 ))]

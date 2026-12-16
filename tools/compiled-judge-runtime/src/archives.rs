@@ -1,6 +1,25 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (source && clean && mathlib && (lane.is_none() || lane.unwrap() < lanes)),
+))]
+fn publication_inputs(
+    source: bool,
+    clean: bool,
+    mathlib: bool,
+    lane: Option<usize>,
+    lanes: usize,
+) -> bool {
+    source
+        && clean
+        && mathlib
+        && match lane {
+            None => true,
+            Some(index) => index < lanes,
+        }
+}
+
 pub enum PublishedReport {
     Restore,
     Candidate,
@@ -45,6 +64,92 @@ mod native {
 
     type Candidate = (String, String, Value, Value, Value);
     type Indexed = BTreeMap<String, (Option<String>, Option<(String, String, bool)>)>;
+
+    fn release_version(version: &str) -> bool {
+        let Some(version) = version.strip_prefix('v') else {
+            return false;
+        };
+        let core = match version.split_once('-') {
+            Some((core, suffix))
+                if !suffix.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) =>
+            {
+                core
+            }
+            Some(_) => return false,
+            None => version,
+        };
+        let mut parts = core.split('.');
+        (0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        }) && parts.next().is_none()
+    }
+
+    fn publication(request: Value) -> Result<Value, Box<dyn Error>> {
+        type Request = (
+            std::path::PathBuf,
+            String,
+            String,
+            String,
+            Option<(usize, usize)>,
+        );
+        let (root, source, revision, release, lane): Request = serde_json::from_value(request)?;
+        let git = |args: &[&str]| -> io::Result<Vec<u8>> {
+            let output = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other("cannot inspect report checkout"));
+            }
+            Ok(output.stdout)
+        };
+        let head = git(&["rev-parse", "--verify", "HEAD"])?;
+        let dirty = git(&[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            "*.lean",
+            "lean-toolchain",
+            "*lake-manifest.json",
+            "*lakefile.toml",
+            "Meta/tools-release.json",
+            "lean-report-inputs.json",
+            "src/D5Checks/*.py",
+            "src/OmegaChecks/*.py",
+        ])?;
+        let manifest: Value =
+            serde_json::from_reader(File::open(root.join("lake-manifest.json"))?)?;
+        let mut packages = manifest["packages"]
+            .as_array()
+            .ok_or("missing packages")?
+            .iter()
+            .filter(|row| row["name"] == "mathlib");
+        let mathlib = packages.next().ok_or("missing mathlib")?;
+        let pinned = packages.next().is_none()
+            && revision.len() == 40
+            && revision
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && release_version(&release)
+            && mathlib["rev"] == revision
+            && mathlib["inputRev"] == release;
+        if !super::publication_inputs(
+            std::str::from_utf8(&head)?.trim() == source,
+            dirty.is_empty(),
+            pinned,
+            lane.map(|(i, _)| i),
+            lane.map_or(0, |(_, n)| n),
+        ) {
+            return Err("report checkout differs from publication plan".into());
+        }
+        Ok(Value::String(source))
+    }
 
     fn published_reports(request: Value) -> Result<Value, Box<dyn Error>> {
         use super::PublishedReport;
@@ -181,6 +286,7 @@ mod native {
                 "report-traces" => crate::report_trace::inspect(request).unwrap_or(Value::Null),
                 "report-row" => crate::inputs::shard_row(request).unwrap_or(Value::Null),
                 "report-unit-row" => crate::inputs::unit_row(request).unwrap_or(Value::Null),
+                "report-publication" => publication(request).unwrap_or(Value::Null),
                 "report-index" => published_reports(request).unwrap_or(Value::Null),
                 "report-owners" => compiler_owners(request).unwrap_or(Value::Null),
                 "report-hash-stream" => {

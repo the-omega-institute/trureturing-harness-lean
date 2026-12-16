@@ -50,6 +50,20 @@ pub fn published_report(
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (0 < free <= 64 && count <= free),
+))]
+fn dispatch_capacity(free: usize, count: usize) -> bool {
+    free > 0 && free <= 64 && count <= free
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (count > 0 && !overlap),
+))]
+fn dispatch_lane(count: usize, overlap: bool) -> bool {
+    count > 0 && !overlap
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -87,6 +101,22 @@ mod native {
                 .next()
                 .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
         }) && parts.next().is_none()
+    }
+
+    fn dispatch(request: Value) -> Result<Value, Box<dyn Error>> {
+        type Modules = BTreeSet<String>;
+        let (free, mut occupied, lanes): (usize, Modules, Vec<Modules>) =
+            serde_json::from_value(request)?;
+        if !super::dispatch_capacity(free, lanes.len()) {
+            return Ok(json!("capacity"));
+        }
+        for names in lanes {
+            if !super::dispatch_lane(names.len(), !occupied.is_disjoint(&names)) {
+                return Ok(json!("conflict"));
+            }
+            occupied.extend(names);
+        }
+        Ok(json!("admit"))
     }
 
     fn publication(request: Value) -> Result<Value, Box<dyn Error>> {
@@ -287,6 +317,7 @@ mod native {
                 "report-row" => crate::inputs::shard_row(request).unwrap_or(Value::Null),
                 "report-unit-row" => crate::inputs::unit_row(request).unwrap_or(Value::Null),
                 "report-publication" => publication(request).unwrap_or(Value::Null),
+                "report-dispatch" => dispatch(request).unwrap_or(Value::Null),
                 "report-index" => published_reports(request).unwrap_or(Value::Null),
                 "report-owners" => compiler_owners(request).unwrap_or(Value::Null),
                 "report-hash-stream" => {

@@ -44,6 +44,8 @@ mod utility_workspace;
 mod compiler_matrix;
 #[path = "../compiler_pending.rs"]
 mod compiler_pending;
+#[path = "../compiler_ready.rs"]
+mod compiler_ready;
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
 
@@ -822,6 +824,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-lane") {
         return compiler_pending::runtime::worker_command(&args[1..]);
+    }
+    if matches!(args.as_slice(),[cmd,_] if cmd=="ready-compiler-batches") {
+        return compiler_ready::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(),[cmd,_,_] if cmd=="compose-compiler-matrix") {
         return compiler_matrix::runtime::build(&args[1], &args[2]);

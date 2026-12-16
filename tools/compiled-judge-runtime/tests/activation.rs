@@ -1847,6 +1847,82 @@ for line in sys.stdin:
         assert!(replies[3..].iter().all(|value| value.is_null()));
     }
 
+    fn report_publication() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&f.host)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let rev = "a".repeat(40);
+        let version = "v4.31.0-rc.1";
+        let manifest = json!({"packages":[{"name":"mathlib","rev":rev,"inputRev":version}]});
+        fs::write(f.host.join("lake-manifest.json"), manifest.to_string()).unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.email=reader@example.org",
+            "-c",
+            "user.name=Reader",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut check = |source: &str, mathlib: &str, release: &str, lane: serde_json::Value| {
+            writeln!(
+                input,
+                "{}",
+                json!([
+                    "report-publication",
+                    [f.host, source, mathlib, release, lane]
+                ])
+            )
+            .unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        assert_eq!(check(&head, &rev, version, json!(null)), head);
+        assert_eq!(check(&head, &rev, version, json!([1, 2])), head);
+        assert!(check(&head, &rev, version, json!([2, 2])).is_null());
+        assert!(check(&head, &rev, version, json!([-1, 2])).is_null());
+        assert!(check(&rev, &rev, version, json!(null)).is_null());
+        assert!(check(&head, &head, version, json!(null)).is_null());
+        assert!(check(&head, &rev, "v4.31.0", json!(null)).is_null());
+        fs::write(f.host.join("notes.txt"), "unrelated").unwrap();
+        assert_eq!(check(&head, &rev, version, json!(null)), head);
+        fs::write(f.host.join("D5/New.lean"), "dirty").unwrap();
+        assert!(check(&head, &rev, version, json!(null)).is_null());
+        fs::remove_file(f.host.join("D5/New.lean")).unwrap();
+        fs::write(f.host.join("D5/untracked.lean"), "dirty").unwrap();
+        assert!(check(&head, &rev, version, json!(null)).is_null());
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
     fn report_unit_rows() {
         use serde_json::json;
         let f = Fixture::new();
@@ -2135,6 +2211,7 @@ for line in sys.stdin:
             published_report_selection,
             compiler_owner_selection,
             report_unit_rows,
+            report_publication,
             report_traces,
             report_shards,
         ] {

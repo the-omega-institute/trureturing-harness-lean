@@ -4116,23 +4116,32 @@ esac
         "C":{"build":".","extra_builds":["native"],"plugin_input":true,"paths":["ir/C.c","native/ir/C.c"]},
         (plugin):{"build":".","paths":["lib/trureturing_OmegaChecks_InitCompiler.dll"],"plugin_input":true}
     });
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-        Vec::new(),
-        flate2::Compression::fast(),
-    ));
-    let mut add = |name: &str, data: &[u8]| {
-        let mut h = tar::Header::new_gnu();
-        h.set_mode(0o644);
-        h.set_size(data.len() as u64);
-        tar.append_data(&mut h, name, data).unwrap();
-    };
-    add("shard-members.json", manifest.to_string().as_bytes());
-    for member in manifest.as_object().unwrap().values() {
-        for path in member["paths"].as_array().unwrap() {
-            add(path.as_str().unwrap(), b"example");
+    let pack = |manifest: &Value, trace: &[u8]| {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut add = |name: &str, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o644);
+            h.set_size(data.len() as u64);
+            tar.append_data(&mut h, name, data).unwrap();
+        };
+        add("shard-members.json", manifest.to_string().as_bytes());
+        for member in manifest.as_object().unwrap().values() {
+            for path in member["paths"].as_array().unwrap() {
+                let path = path.as_str().unwrap();
+                let body: &[u8] = match path {
+                    "lib/lean/A.trace" => br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#,
+                    "lib/lean/B.trace" | "native/lib/lean/B.trace" => trace,
+                    _ => b"example",
+                };
+                add(path, body);
+            }
         }
-    }
-    let bytes = tar.into_inner().unwrap().finish().unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    };
+    let bytes = pack(&manifest, b"");
     let sha = format!("{:x}", Sha256::digest(&bytes));
     let archive = dir.file("archive", &bytes);
     let row = json!({"key":"X.tar.gz","asset":"X.tar.gz","sha256":sha,"bytes":bytes.len(),"version":version,"members":["A","B","C",plugin]});
@@ -4218,6 +4227,117 @@ esac
             );
         } else {
             assert!(out.stdout.is_empty(), "{case}");
+        }
+    }
+
+    let mut manifest = manifest;
+    for name in ["A", "B"] {
+        let mut paths = vec![format!("lib/lean/{name}.trace")];
+        for file in [
+            format!("lib/lean/{name}.olean"),
+            format!("lib/lean/{name}.ilean"),
+            format!("ir/{name}.c"),
+        ] {
+            paths.push(format!("{file}.hash"));
+            paths.push(file);
+        }
+        manifest[name] = json!({"build":".","paths":paths});
+    }
+    for case in [
+        "complete",
+        "extended",
+        "malformed",
+        "bad-description",
+        "missing-hash",
+        "missing-c",
+        "missing-bc",
+        "missing-ir",
+        "missing-server",
+        "extra",
+        "missing-extra",
+    ] {
+        let mut dag = snapshot.clone();
+        let mut files = manifest.clone();
+        let mut outputs = json!({"o":["o"],"i":"i","c":"c"});
+        let paths = files["B"]["paths"].as_array_mut().unwrap();
+        match case {
+            "bad-description" => outputs["i"] = json!(""),
+            "missing-hash" => paths.retain(|p| p != "ir/B.c.hash"),
+            "missing-c" => paths.retain(|p| p != "ir/B.c"),
+            "missing-bc" => outputs["b"] = json!("b"),
+            "missing-ir" => outputs["rs"] = json!("r"),
+            "missing-server" | "extended" => {
+                outputs =
+                    json!({"o":["o","s","p"],"m":true,"i":"i","c":"c","r":"r","rs":"rs","b":"b"});
+                for file in [
+                    "lib/lean/B.olean.server",
+                    "lib/lean/B.olean.private",
+                    "lib/lean/B.ir",
+                    "lib/lean/B.ir.sig",
+                    "ir/B.bc",
+                ] {
+                    if case == "missing-server" && file.ends_with(".server") {
+                        continue;
+                    }
+                    paths.extend([json!(file), json!(format!("{file}.hash"))]);
+                }
+            }
+            "extra" | "missing-extra" => {
+                let extra = paths
+                    .iter()
+                    .map(|p| json!(format!("native/{}", p.as_str().unwrap())))
+                    .collect::<Vec<_>>();
+                paths.extend(extra);
+                if case == "missing-extra" {
+                    paths.retain(|p| p != "native/lib/lean/B.ilean");
+                }
+                dag["modules"]["B"][3] = json!(["native"]);
+                files["B"]["extra_builds"] = json!(["native"]);
+            }
+            _ => (),
+        }
+        let trace = if case == "malformed" {
+            vec![b'{']
+        } else {
+            serde_json::to_vec(&json!({"outputs":outputs})).unwrap()
+        };
+        let bytes = pack(&files, &trace);
+        let mut record = row.clone();
+        record["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+        record["bytes"] = json!(bytes.len());
+        dag["seeds"]["rows"][&owner] = record;
+        let archive = dir.file("archive-checked", &bytes);
+        for (coherent, candidates) in [(true, false), (true, true), (false, true)] {
+            dag["coherent"] = json!(coherent);
+            plan["compiler_dag"] = dag.clone();
+            let query = json!({"members":["A","B"],"candidates":candidates,"verify_outputs":true});
+            let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                .env_clear()
+                .current_dir(&dir.0)
+                .arg("select-compiler-archive")
+                .arg(dir.file("plan", plan.to_string()))
+                .arg(dir.file("receipts", "{}"))
+                .arg(&owner)
+                .arg(&archive)
+                .arg(dir.file("query", query.to_string()))
+                .env("SOURCE", &source)
+                .env("PATH", &dir.0)
+                .output()
+                .unwrap();
+            let valid = matches!(case, "complete" | "extended" | "extra");
+            assert_eq!(
+                result.status.success(),
+                valid || (coherent && candidates),
+                "{case} {coherent} {candidates} {result:?}"
+            );
+            if result.status.success() {
+                let v: Value = serde_json::from_slice(&result.stdout).unwrap();
+                assert!(v["selected"]["A"].is_array());
+                assert_eq!(v["selected"]["B"].is_array(), valid);
+                assert_eq!(v["skipped"], if valid { json!([]) } else { json!(["B"]) });
+            } else {
+                assert!(result.stdout.is_empty());
+            }
         }
     }
 }

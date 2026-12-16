@@ -375,6 +375,35 @@ enum RestoreChoice {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(choice => ensures
+    (choice is Use) == complete,
+    (choice is Skip) == (!complete && coherent && candidate),
+    (choice is Reject) == (!complete && !(coherent && candidate))
+))]
+fn output_choice(complete: bool, coherent: bool, candidate: bool) -> RestoreChoice {
+    if complete {
+        RestoreChoice::Use
+    } else if coherent && candidate {
+        RestoreChoice::Skip
+    } else {
+        RestoreChoice::Reject
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (values && ((multi && count == 3) || (!multi && count == 1)))
+))]
+fn trace_libraries(multi: bool, count: usize, values: bool) -> bool {
+    values && count == if multi { 3 } else { 1 }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == ((!required || present) && (!present || hash))
+))]
+fn compiler_output(required: bool, present: bool, hash: bool) -> bool {
+    (!required || present) && (!present || hash)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(choice => ensures
     (choice is Use) == (build && plugin && (extras || (conditional && plain))),
     (choice is Skip) == (!(choice is Use) && coherent && candidate),
     (choice is Reject) == (!(choice is Use) && !(coherent && candidate))
@@ -2310,16 +2339,93 @@ pub mod runtime {
     struct RestoreRequest {
         members: Vec<String>,
         candidates: bool,
+        #[serde(default)]
+        verify_outputs: bool,
+    }
+
+    struct TraceOutputs {
+        multi: bool,
+        ir: bool,
+        signature: bool,
+        bitcode: bool,
+    }
+
+    impl TraceOutputs {
+        fn read(reader: impl std::io::Read) -> Option<Self> {
+            let trace: Value = serde_json::from_reader(std::io::BufReader::new(reader)).ok()?;
+            let outputs = trace.get("outputs")?.as_object()?;
+            let multi = outputs.get("m") == Some(&Value::Bool(true));
+            let libraries = outputs.get("o")?.as_array()?;
+            let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+            let values = libraries.iter().all(nonempty)
+                && nonempty(outputs.get("i")?)
+                && nonempty(outputs.get("c")?);
+            trace_libraries(multi, libraries.len(), values).then(|| Self {
+                multi,
+                ir: outputs.contains_key("r"),
+                signature: outputs.contains_key("rs"),
+                bitcode: outputs.contains_key("b"),
+            })
+        }
+
+        fn complete(&self, lib: &str, ir: &str, paths: &BTreeSet<&str>) -> bool {
+            [
+                (lib, "olean", true),
+                (lib, "ilean", true),
+                (ir, "c", true),
+                (lib, "olean.server", self.multi),
+                (lib, "olean.private", self.multi),
+                (lib, "ir", self.ir),
+                (lib, "ir.sig", self.signature),
+                (ir, "bc", self.bitcode),
+            ]
+            .into_iter()
+            .all(|(stem, suffix, required)| {
+                let path = format!("{stem}.{suffix}");
+                compiler_output(
+                    required,
+                    paths.contains(path.as_str()),
+                    paths.contains(format!("{path}.hash").as_str()),
+                )
+            })
+        }
+    }
+
+    fn complete_outputs(
+        name: &str,
+        entry: &Value,
+        paths: &BTreeSet<&str>,
+        traces: &BTreeMap<Vec<u8>, TraceOutputs>,
+    ) -> bool {
+        let stem = name.replace('.', "/");
+        std::iter::once(&entry["build"])
+            .chain(entry["extra_builds"].as_array().into_iter().flatten())
+            .all(|build| {
+                let Some(root) = build.as_str() else {
+                    return false;
+                };
+                let prefix = if root == "." {
+                    String::new()
+                } else {
+                    format!("{root}/")
+                };
+                let lib = format!("{prefix}lib/lean/{stem}");
+                let trace = format!("{lib}.trace");
+                paths.contains(trace.as_str())
+                    && traces
+                        .get(trace.as_bytes())
+                        .is_some_and(|t| t.complete(&lib, &format!("{prefix}ir/{stem}"), paths))
+            })
     }
 
     fn selected_files(
-        request: &OsString,
+        request: &RestoreRequest,
+        traces: &BTreeMap<Vec<u8>, TraceOutputs>,
         resolved: &ArchivePlan,
         owner: &str,
         manifest: &BTreeMap<String, Value>,
         digest: &str,
     ) -> Result<Value> {
-        let request: RestoreRequest = serde_json::from_slice(&fs::read(request)?)?;
         let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
         let coherent = resolved
             .dag
@@ -2387,6 +2493,22 @@ pub mod runtime {
             {
                 skipped.insert(name);
                 continue;
+            }
+            if request.verify_outputs {
+                match output_choice(
+                    complete_outputs(name, entry, &paths, traces),
+                    coherent,
+                    request.candidates,
+                ) {
+                    RestoreChoice::Use => (),
+                    RestoreChoice::Skip => {
+                        skipped.insert(name);
+                        continue;
+                    }
+                    RestoreChoice::Reject => {
+                        return Err(format!("invalid compiler outputs for {name}").into());
+                    }
+                }
             }
             selected.insert(name, paths);
         }
@@ -2487,6 +2609,11 @@ pub mod runtime {
                 }
             }
         }
+        let request = request
+            .map(|file| -> Result<RestoreRequest> { Ok(serde_json::from_slice(&fs::read(file)?)?) })
+            .transpose()?;
+        let verify = request.as_ref().is_some_and(|r| r.verify_outputs);
+        let mut traces = BTreeMap::new();
         for entry in entries {
             let mut entry = entry?;
             if !inventory_entry(
@@ -2495,7 +2622,16 @@ pub mod runtime {
             ) {
                 return Err("invalid compiler archive entry".into());
             }
-            if std::io::copy(&mut entry, &mut std::io::sink())? != entry.size() {
+            let size = entry.size();
+            let mut stream = (&mut entry).take(size);
+            if verify && stream.get_ref().path_bytes().ends_with(b".trace") {
+                // Bad output metadata only affects a selected module. Always drain the entry.
+                if let Some(outputs) = TraceOutputs::read(&mut stream) {
+                    traces.insert(stream.get_ref().path_bytes().into_owned(), outputs);
+                }
+            }
+            std::io::copy(&mut stream, &mut std::io::sink())?;
+            if stream.limit() != 0 {
                 return Err("truncated compiler archive".into());
             }
         }
@@ -2505,7 +2641,8 @@ pub mod runtime {
         std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
         let result = match request {
             Some(request) => selected_files(
-                request,
+                &request,
+                &traces,
                 &resolved,
                 key.to_str().ok_or("invalid owner")?,
                 &manifest,

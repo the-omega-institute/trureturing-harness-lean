@@ -20,7 +20,7 @@ pub fn report_name(name: &str) -> bool {
 
 // A reference to a compiler-only input outside the selected graph is a leaf.
 // Cyclic utility references leave only their downstream component unscheduled.
-fn order(graph: &Graph) -> Vec<&str> {
+pub(crate) fn order(graph: &Graph) -> Vec<&str> {
     let mut counts = BTreeMap::new();
     let mut next = BTreeMap::<&str, Vec<&str>>::new();
     let mut ready = VecDeque::new();

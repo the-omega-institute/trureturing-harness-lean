@@ -135,3 +135,10 @@ pub fn report_digest(key: &[u8]) -> bool {
 pub fn accepts_report_parent(same: bool, named: bool, key: &[u8], consistent: bool) -> bool {
     !same && named && consistent && report_digest(key)
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (raw && ready == parents),
+))]
+pub fn compose_report(raw: bool, ready: usize, parents: usize) -> bool {
+    raw && ready == parents
+}

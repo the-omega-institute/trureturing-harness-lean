@@ -1134,9 +1134,9 @@ sys.exit(17)
 
     fn report_frontiers() {
         let f = Fixture::new();
-        let invoke = |input: &str| {
+        let run = |command: &str, input: &str| {
             let mut child = Command::new(f.package.join(RUNTIME))
-                .arg("report-frontiers")
+                .arg(command)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1150,6 +1150,7 @@ sys.exit(17)
                 .unwrap();
             child.wait_with_output().unwrap()
         };
+        let invoke = |input: &str| run("report-frontiers", input);
         let graph = r#"[["A"],["A","B","C","X","U","V"],{"A":["B","C"],"B":["X"],"C":["X"],"U":["V"],"V":["U"]}]"#;
         let mixed = invoke(&format!(
             "{graph}\n{{}}\n{{\"B\":[\"B\",\"X\"]}}\n{{}}\n{{}}\n"
@@ -1174,6 +1175,52 @@ sys.exit(17)
             assert_eq!(output.status.code(), Some(1));
             assert!(!String::from_utf8_lossy(&output.stdout).contains("visited"));
         }
+        let compose = |input: &str| run("report-compose-facts", input);
+        let graph = r#"[["A","B","C"],{"A":["Warm","X"],"B":["X"],"C":[],"Warm":["Cut"],"X":[],"Loose":[]},["A","B","C"],true,true]"#;
+        for (input, ready) in [
+            (r#"["C"]"#, r#"["C","Warm"]"#),
+            (
+                "[\"C\",\"X\"]\n[\"A\",\"B\"]",
+                r#"["A","B","C","Warm","X"]"#,
+            ),
+        ] {
+            let output = compose(&format!(
+                "{graph}\n[]\n[]\n[\"Warm\"]\n[\"Warm\"]\n[\"X\"]\n{input}\n"
+            ));
+            let rows = String::from_utf8(output.stdout.clone()).unwrap();
+            Fixture::assert_run(output, 0, "");
+            assert_eq!(
+                rows.lines().take(6).collect::<Vec<_>>(),
+                vec![
+                    r#"{"available":["A","B","C"]}"#,
+                    r#"{"available":["Warm","X"]}"#,
+                    r#"{"parents":["Warm","X"]}"#,
+                    r#"{"available":["Warm","X"]}"#,
+                    r#"{"raw":["X"]}"#,
+                    r#"{"compose":["C","X"]}"#
+                ]
+            );
+            assert!(rows.ends_with(&format!("{{\"ready\":{ready}}}\n")));
+        }
+        let lane = r#"[["A"],{"A":["External"]},["A"],false,false]"#;
+        let blocked = compose(&format!("{lane}\n[]\n[]\n"));
+        assert!(blocked.status.success());
+        assert!(blocked.stdout.ends_with(b"{\"ready\":[]}\n"));
+        Fixture::assert_run(
+            compose(&format!("{lane}\n[\"External\"]\n")),
+            1,
+            "unrequested report",
+        );
+        Fixture::assert_run(
+            compose(&format!("{lane}\n")),
+            1,
+            "missing composition reply",
+        );
+        Fixture::assert_run(
+            compose("[[\"A\"],{\"A\":[\"A\"]},[\"A\"],false,false]\n[]\n"),
+            1,
+            "cycle",
+        );
     }
 
     pub fn run() {

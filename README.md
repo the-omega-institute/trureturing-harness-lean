@@ -21,6 +21,8 @@ Lean 宿主可调用 Rust 命令列出四个 Lake 目标并运行编译判官和
 
 ## Re-pin selected research ledger owners
 
+Use `trureturing-lean-deposit ledger-align --refresh-annotations --candidate-lean-report REPORT --selector MODULE.lean` to remeasure a registered module. Repeat `--selector` for a batch. The report must preserve each statement ID and declaration inventory. A failed selection leaves the batch unchanged.
+
 Run from the consumer repository root. Keep the archive's executables together. The packaged deposit commands use the adjacent FILEMAP checker and scoped report verifier for header admission. They read the protected target and its membership from the resolved commit. The standalone binary without either companion still requires a host StrataLint project.
 
 ```bash

@@ -235,7 +235,7 @@ mod runtime {
         Ok(report)
     }
 
-    pub fn prepare(path: &Path, targets: &[&str], repin: bool) -> Result<Vec<u8>> {
+    pub fn prepare(path: &Path, targets: &[&str], mode: state::Mode) -> Result<Vec<u8>> {
         if !std::env::current_exe()?
             .with_file_name("trureturing-scoped-report")
             .is_file()
@@ -277,7 +277,7 @@ mod runtime {
             return Err("incomplete Golden selection".into());
         }
         rows.sort_by(|a, b| a.path.cmp(&b.path));
-        state::plans(rows, repin)
+        state::plans(rows, mode)
     }
 
     #[cfg(test)]

@@ -910,6 +910,43 @@ class ResearchLedgerCommand(DepositFixture):
         self.assertEqual(self.run_command(*args)[1], [])
         self.assertIn("unchanged=2", self.stdout)
         self.assertEqual(second.stat().st_ino, inode)
+        first_before = first.read_bytes()
+        first_inode = first.stat().st_ino
+        second.write_text(old)
+        refresh = ["ledger-align", "--refresh-annotations", *args[1:]]
+        message, calls = self.run_command(*refresh, status=2)
+        self.assertIn("selector D5/B.lean pin or declaration inventory", message)
+        self.assertEqual(calls, [])
+        self.assertEqual(first.read_bytes(), first_before)
+        self.assertEqual(first.stat().st_ino, first_inode)
+        self.assertEqual(second.read_text(), old)
+
+    def test_refresh_remeasures_but_never_changes_the_pin_or_inventory(self):
+        path = MODULE + ".lean"
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_text(HEADER)
+        self.native_fixture([path], "scoped report.json")
+        state = self.root / "Golden/Frozen/state" / (path + ".json")
+        report = ["--candidate-lean-report", "scoped report.json"]
+        refresh = ["ledger-align", "--refresh-annotations", *report, "--selector", path]
+        self.assertIn("not a registered", self.run_command(*refresh, status=2)[0])
+        self.assertEqual(self.run_command("ledger-align", "--add", path, *report)[1], [])
+        initial = state.read_bytes()
+        inode = state.stat().st_ino
+        measure = self.bin / "measure"
+        measure.write_text(measure.read_text() + '\nopen("measured", "a").write("1")\n')
+        for _ in range(2):
+            self.assertEqual(self.run_command(*refresh)[1], [])
+            self.assertIn("unchanged=1", self.stdout)
+            self.assertEqual(state.read_bytes(), initial)
+            self.assertEqual(state.stat().st_ino, inode)
+        for changes in [dict(statement_id="sha256:"+"f"*64),
+                        dict(declarations=[dict(declaration_name_key="ns(n0,1:A)", kind="def")])]:
+            bad = json.dumps(json.loads(initial) | changes, separators=(",", ":")) + "\n"
+            state.write_text(bad)
+            self.assertIn("pin or declaration inventory", self.run_command(*refresh, status=2)[0])
+            self.assertEqual(state.read_text(), bad)
+        self.assertEqual((self.root / "measured").read_text(), "11")
 
     def test_research_first_freeze_uses_explicit_report_without_dotnet(self):
         path = MODULE + ".lean"

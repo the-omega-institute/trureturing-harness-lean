@@ -529,20 +529,24 @@ pub(crate) mod runtime {
     }
 
     // Individual jobs return only their own outputs. Full restore also binds every parent below.
+    pub(crate) fn checked_results(request: &Value) -> Result<(&Rows, &Rows)> {
+        let units = request["units"]
+            .as_object()
+            .ok_or("invalid compiler units")?;
+        let entries = request["receipts"]
+            .as_object()
+            .ok_or("missing compiler receipts")?;
+        for (key, receipt) in entries {
+            let unit = units.get(key).ok_or("unknown compiler receipt")?;
+            result_identity(key, unit, receipt)?;
+        }
+        Ok((units, entries))
+    }
+
     pub fn results_command(path: &std::ffi::OsStr) -> std::process::ExitCode {
         let run = || -> Result<()> {
             let request: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            let units = request["units"]
-                .as_object()
-                .ok_or("invalid compiler units")?;
-            let entries = request["receipts"]
-                .as_object()
-                .ok_or("missing compiler receipts")?;
-            for (key, receipt) in entries {
-                let unit = units.get(key).ok_or("unknown compiler receipt")?;
-                result_identity(key, unit, receipt)?;
-            }
-            Ok(())
+            checked_results(&request).map(|_| ())
         };
         match run() {
             Ok(()) => std::process::ExitCode::SUCCESS,

@@ -46,6 +46,84 @@ impl Fixture {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn pending_compiler_schedule() {
+    let d = Fixture::new("schedule");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let run = |data: &Value, success| {
+        let output = Command::new(&executable)
+            .env_clear()
+            .arg("check-compiler-schedule")
+            .arg(d.file("schedule", data.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{data}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+    };
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let unit = json!({"key":"cached","asset":"output","members":["A"],"deps":[],
+                      "artifact_kind":"compiler","fingerprint":a});
+    let mut row = unit.clone();
+    row["sha256"] = json!("c".repeat(64));
+    row["bytes"] = json!(14);
+    row["version"] = json!("actions-cache");
+    let req = json!({"units":{(a.clone()):unit,(b.clone()):{"deps":[a]}},
+                     "receipts":{(a.clone()):row},"lane_count":3,
+                     "pending":{"units":[b],"lanes":[2,0],"lane_units":{"0":[],"2":[a,b]}}});
+    run(&req, true);
+    let mut resume = req.clone();
+    resume["pending"]["units"] = json!([a, b]);
+    run(&resume, true);
+    resume["receipts"] = json!({});
+    run(&resume, true);
+    run(
+        &json!({"units":{},"receipts":{},"lane_count":0,
+                "pending":{"units":[],"lanes":[],"lane_units":{}}}),
+        true,
+    );
+
+    for (path, value) in [
+        ("/pending/units", json!([b, b])),
+        ("/pending/units", json!(["d".repeat(64)])),
+        ("/pending/units", json!([true])),
+        ("/pending/units", json!(null)),
+        ("/pending/lanes", json!([2, 0, 2])),
+        ("/pending/lanes", json!([2, false])),
+        ("/pending/lanes", json!([2, 0.0])),
+        ("/pending/lanes", json!([-1, 0])),
+        ("/lane_count", json!(2)),
+        ("/pending/lane_units", json!({"2":[a]})),
+        ("/pending/lane_units", json!({"0":[],"2":[],"1":[]})),
+        ("/pending/lane_units", json!({"0":[],"02":[]})),
+        ("/pending/lane_units/2", json!([a, a])),
+        ("/pending/lane_units/2", json!(["d".repeat(64)])),
+        ("/pending/lane_units/2", json!([null])),
+        ("/receipts", json!({})),
+    ] {
+        let mut bad = req.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        run(&bad, false);
+    }
+    let mut bad = req.clone();
+    bad["units"][&b]["deps"] = json!([a, a]);
+    run(&bad, false);
+    bad = req.clone();
+    bad["receipts"][&a]["sha256"] = json!("broken");
+    run(&bad, false);
+    bad = req.clone();
+    bad["units"]["X"] = json!({"deps":[]});
+    bad["pending"]["units"] = json!(["X", b]);
+    run(&bad, false);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn partial_compiler_receipts() {
     let d = Fixture::new("partial-receipts");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")

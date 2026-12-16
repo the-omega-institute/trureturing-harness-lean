@@ -58,7 +58,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             "report-readings" => crate::report_trace::verify(request).unwrap_or(Value::Null),
             "report-members" => crate::report_shard::members(request).unwrap_or(Value::Null),
-            "report-conflicts" => crate::report_shard::conflicts(request).unwrap_or(Value::Null),
+            "report-conflicts" => {
+                crate::report_shard::conflicts(request, false).unwrap_or(Value::Null)
+            }
+            "report-install" => {
+                crate::report_shard::conflicts(request, true).unwrap_or(Value::Null)
+            }
             "report-shard" => match crate::report_shard::verify(request) {
                 Ok(result) => result,
                 Err(_) => json!({"error":"invalid report shard"}),

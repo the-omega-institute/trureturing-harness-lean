@@ -158,6 +158,13 @@ pub fn restore_member(occupied: bool, invalid_trace: bool, different: bool) -> b
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (complete && ((facts && paths == 4) || (!facts && paths == 3))),
+))]
+pub fn report_installable(complete: bool, facts: bool, paths: usize) -> bool {
+    complete && paths == if facts { 4 } else { 3 }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (members > 0 && !duplicate && valid),
 ))]
 pub fn report_shard_inputs(members: usize, duplicate: bool, valid: bool) -> bool {

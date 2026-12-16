@@ -16,6 +16,9 @@ mod report_source;
 #[cfg(not(verus_keep_ghost))]
 mod report_trace;
 mod runtime;
+#[cfg(not(verus_keep_ghost))]
+#[path = "../../shared/scoped_install.rs"]
+mod scoped_install;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

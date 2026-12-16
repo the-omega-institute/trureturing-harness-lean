@@ -29,12 +29,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing-tools
-          ref: 0e7fd31c6e1f99f97d461255a6b744f2a61d4a65
-          path: pinned-tools-source
-          persist-credentials: false
       - name: Build and exercise the binary
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/deposit-target
@@ -69,7 +63,7 @@ jobs:
           for archive in "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"; do
             python3 -I -B tools/deposit/package.py "$binary" "$archive" \
               --checker "$checker" \
-              --verifier "$verifier" --source-root pinned-tools-source
+              --verifier "$verifier"
           done
           cmp "$asset.tar.gz" "$RUNNER_TEMP/repeat.tar.gz"
           mkdir "$RUNNER_TEMP/issued-deposit"
@@ -83,9 +77,16 @@ jobs:
           test -x "$RUNNER_TEMP/issued-deposit/trureturing-ci-check"
           printf '%s' '{"regular":[],"links":[],"documents":[]}' | \
             "$RUNNER_TEMP/issued-deposit/trureturing-ci-check" filemap-snapshot-links
-          cd pinned-tools-source
-          writer=tools/StrataLint.Cli/Commands/Ledger/DagLedgerAlignWriter.cs
-          cmp "$writer" "$RUNNER_TEMP/issued-deposit/sources/$writer"
+          test "$(tar -tzf "$asset.tar.gz" | wc -l)" -eq 3
+          fixture="$RUNNER_TEMP/deposit-checkout"
+          git init --quiet "$fixture"
+          cd "$fixture"
+          mkdir Meta
+          printf '%s\n' 'schema_version = 6' \
+            'files = [' \
+            ' {pattern = "A", kind = "program", admission_plane = "judge", produced_by = "Writer", consumed_by = ["Build"], verified_by = ["Gate"], artifact_id = "none", runtime_disposition = "committed-source"},' \
+            ']' > Meta/FILEMAP.toml
+          printf '%s\n' 'domains:' '  Algebra: {stratum: S3, definition: Exterior powers}' > Meta/domains.yaml
           rc=0
           printf '%s' '{"documents":[]}' | "$RUNNER_TEMP/issued-deposit/trureturing-ci-check" \
             filemap-snapshot-policy > "$RUNNER_TEMP/header.log" 2>&1 || rc=$?

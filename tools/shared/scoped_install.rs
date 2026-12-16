@@ -14,9 +14,9 @@ pub use runtime::install;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use rustix::fs::{
-        AtFlags, FileType, Mode, OFlags, Stat, linkat, mkdirat, open, openat, statat, unlinkat,
-    };
+    use rustix::fs::{linkat, mkdirat, open, openat, statat, unlinkat};
+
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
     use rustix::io::Errno;
     use std::collections::BTreeSet;
     use std::io;

@@ -99,3 +99,13 @@ The timeout applies to Lean after preparation. The `.lean`, `.ensure.log` and `.
 files are under `.lake/bindonly-probe/`. The `BINDONLY_PROBE` line reports
 `closed` (exit 3), `open` (exit 0), or `error` (exit 2). An open search, including
 a timeout, leaves the research question undecided. Check the saved output for details.
+
+## Read a protected PR report selection
+
+`trureturing-compiled-judge-runtime --host-root HOST restore-pr-reports SELECTION` runs the current PR report-cache reader for the supplied selection. It reads the roots and members once, validates the Lean module names, and passes that snapshot to the host's existing read-only report transport. The authenticated aggregate route uses the host's installed readers. A retired checkout activates the packaged archive readers and the host's pinned Reg workspace and provides the packaged managed utility reader to the same transport. The independently pinned PR Report facets reader lives in the release under `pr-report-readers/`.
+
+The PR transport receives the installed runtime path in `TRURETURING_REPORT_FRONTIER`. Its `report-frontiers` command accepts one JSON line containing the triple of roots, members and direct dependencies. It requests each next set of modules by name. The transport replies with verified cache hits mapped to the modules they cover. A hit must be requested and cover its own module. The final line gives the visited and covered sets. Verus checks the hit and dependency eligibility decisions. Graph construction, traversal, archive authentication and transport remain outside the proof.
+
+The same runtime supplies `TRURETURING_REPORT_FACT_INPUTS` for the preceding cache lookup. Its `report-fact-inputs` command consumes the producer pin, imports, explicit report references and per-module keys. It collapses compiler-only dependencies and computes the publisher's ordered SHA-256 inputs. A missing or invalid key blocks dependent reports. Cyclic utility references leave independent components available. Verus checks the lowercase digest predicate. Traversal, JSON ordering and hashing remain outside that proof.
+
+`policy::entry` checks the operand count. `policy::accepts_report_selection` accepts the selection exactly when the names are valid and every root is a member. JSON decoding, filesystem reads, the installed Reg workspace and the remaining report-cache transport are trusted inputs to these decisions. The activation controls exercise both host layouts, repeated and empty selections, invalid entries and the child exit code.

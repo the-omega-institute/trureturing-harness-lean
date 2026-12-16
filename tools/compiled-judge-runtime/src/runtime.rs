@@ -17,10 +17,11 @@ mod native {
         entry, host_route, needs_report_inputs, scoped_mathlib, select, Action, Entry, HostRoute,
         Observed,
     };
+    use std::collections::BTreeSet;
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
-    use std::io;
+    use std::io::{self, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
@@ -57,10 +58,12 @@ mod native {
     const ARCHIVE_STAMP: &str = "tools/.release-sha256";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
+    const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
+    const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ...]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -224,7 +227,10 @@ mod native {
         } else {
             ""
         };
-        let archive_inputs = if matches!(entry, Entry::EnsureCache) {
+        let archive_inputs = if matches!(
+            entry,
+            Entry::EnsureCache | Entry::RestorePrReports | Entry::RestorePublishedReports
+        ) {
             ARCHIVE_INPUTS
         } else {
             ""
@@ -690,8 +696,108 @@ mod native {
         Ok(run_driver(&mut reader, "dotnet", guard))
     }
 
+    fn snapshot_report_selection(path: &OsStr) -> Result<tempfile::NamedTempFile> {
+        let contents = fs::read(path)?;
+        let value: serde_json::Value = serde_json::from_slice(&contents)?;
+        let read_names = |key| -> Option<BTreeSet<&str>> {
+            value
+                .get(key)?
+                .as_array()?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect()
+        };
+        let roots = read_names("roots").ok_or("invalid PR Report selection")?;
+        let members = read_names("members").ok_or("invalid PR Report selection")?;
+        let names_valid = roots
+            .union(&members)
+            .all(|name| crate::inputs::report_name(name));
+        if !crate::policy::accepts_report_selection(names_valid, roots.difference(&members).count())
+        {
+            return Err("invalid PR Report selection".into());
+        }
+        let mut snapshot = tempfile::NamedTempFile::new()?;
+        snapshot.write_all(&contents)?;
+        Ok(snapshot)
+    }
+
+    enum ReportInput {
+        Selection(tempfile::NamedTempFile),
+        Published(PathBuf),
+    }
+
+    fn report_restore_command(
+        root: &Path,
+        input: &ReportInput,
+        package: Option<&Path>,
+    ) -> Result<Command> {
+        let mut restore = command("python3");
+        let script = match package {
+            Some(package) => {
+                let reader = package.join(PR_RESTORE);
+                let dll = package.join("managed/StrataLint.Lean.dll");
+                require_file(&reader)?;
+                require_file(&package.join(PR_FACETS))?;
+                require_file(&dll)?;
+                restore.arg("-I").env("STRATALINT_LEAN_PRODUCER_DLL", dll);
+                reader
+            }
+            None => root.join(".github/scripts/restore_report_progress.py"),
+        };
+        let runtime = env::current_exe()?.canonicalize()?;
+        restore
+            .current_dir(root)
+            .env("TRURETURING_REPORT_FRONTIER", &runtime)
+            .env("TRURETURING_REPORT_ARCHIVE", &runtime)
+            .env("TRURETURING_REPORT_SHARD", &runtime)
+            .env("TRURETURING_REPORT_CONFLICTS", &runtime)
+            .env("TRURETURING_REPORT_TRACE", &runtime)
+            .env("TRURETURING_REPORT_FINGERPRINT", &runtime)
+            .env("TRURETURING_REPORT_SOURCE", &runtime)
+            .env("TRURETURING_REPORT_INSTALL", &runtime)
+            .env("TRURETURING_REPORT_ROW", &runtime)
+            .env("TRURETURING_REPORT_UNIT_ROW", &runtime)
+            .env("TRURETURING_REPORT_HASH_STREAM", &runtime)
+            .env("TRURETURING_REPORT_INDEX", &runtime)
+            .env("TRURETURING_REPORT_OWNERS", &runtime)
+            .env("TRURETURING_REPORT_PROJECTIONS", &runtime)
+            .env("TRURETURING_REPORT_FACT_INPUTS", &runtime)
+            .arg("-B")
+            .arg(script);
+        match input {
+            ReportInput::Selection(selection) => {
+                restore
+                    .args(["--actions-only", "--report-selection"])
+                    .arg(selection.path());
+            }
+            ReportInput::Published(targets) => {
+                restore
+                    .arg("--targets-file")
+                    .arg(targets)
+                    .arg("--with-published")
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "0");
+            }
+        }
+        Ok(restore)
+    }
+
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
+        let input = match entry {
+            Entry::RestorePrReports => Some(ReportInput::Selection(snapshot_report_selection(
+                &targets[0],
+            )?)),
+            Entry::RestorePublishedReports => Some(ReportInput::Published(root.join(&targets[0]))),
+            _ => None,
+        };
+        if let Some(input) = &input {
+            if kind(&root.join("Meta/tools-release.json"))?.is_some() {
+                require_file(&root.join("Meta/tools-release.json"))?;
+                return Ok(exit_status(
+                    report_restore_command(&root, input, None)?.status()?,
+                ));
+            }
+        }
         if !scoped_mathlib(&entry) {
             check_host(&root, &entry)?;
         }
@@ -732,6 +838,13 @@ mod native {
         paths.extend(OVERRIDES.map(PathBuf::from));
 
         let (mut driver, name) = match entry {
+            Entry::RestorePrReports | Entry::RestorePublishedReports => {
+                let input = input.as_ref().ok_or("missing report input")?;
+                (
+                    report_restore_command(&root, input, Some(package))?,
+                    "python3",
+                )
+            }
             Entry::Judge => {
                 directories(package, Path::new("managed"), false)?;
                 let managed = package.join("managed");
@@ -835,7 +948,39 @@ mod native {
             return make_proxy(&args);
         }
         match args.as_slice() {
-            [flag] if flag == "--help" => println!("{USAGE}"),
+            [flag] if flag == "report-archive-checks" => {
+                if let Err(error) = crate::archives::run() {
+                    eprintln!("report-archive-checks: {error}");
+                    return 1;
+                }
+            }
+            [flag] if flag == "report-compose-facts" => {
+                if let Err(error) = crate::composition::run() {
+                    eprintln!("report-compose-facts: {error}");
+                    return 1;
+                }
+            }
+            [flag] if flag == "report-assigned-facts" => {
+                if let Err(error) = crate::inputs::assigned() {
+                    eprintln!("report-assigned-facts: {error}");
+                    return 1;
+                }
+            }
+            [flag] if flag == "report-fact-inputs" => {
+                if let Err(error) = crate::inputs::run() {
+                    eprintln!("report-fact-inputs: {error}");
+                    return 1;
+                }
+            }
+            [flag] if flag == "report-frontiers" => {
+                if let Err(error) = crate::frontier::run() {
+                    eprintln!("report-frontiers: {error}");
+                    return 1;
+                }
+            }
+            [flag] if flag == "--help" => println!(
+                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts report-archive-checks report-shard report-conflicts report-traces report-fingerprint report-source report-install report-row report-unit-row report-hash-stream report-index report-owners report-projections"
+            ),
             [flag] if flag == "--version" => {
                 println!(
                     "trureturing-compiled-judge-runtime {}",
@@ -859,6 +1004,8 @@ mod native {
                 }
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
+                    Some("restore-pr-reports") => Entry::RestorePrReports,
+                    Some("restore-published-reports") => Entry::RestorePublishedReports,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,

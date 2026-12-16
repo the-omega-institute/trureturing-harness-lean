@@ -105,3 +105,9 @@ pub fn accepts_report_selection(names_valid: bool, missing_roots: usize) -> bool
 pub fn restore_lake_seeds(pull_request: bool, current_job: bool) -> bool {
     pull_request && current_job
 }
+
+/// Only a whole assignment declined before work can go back to the previous worker.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (code == 5)))]
+pub fn defer_assignment(code: u8) -> bool {
+    code == 5
+}

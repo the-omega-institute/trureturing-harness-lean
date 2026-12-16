@@ -4512,6 +4512,119 @@ esac
                     assert!(!live.join("ir").exists());
                     assert_eq!(fs::read(&local).unwrap(), b"concurrent");
                     check_cleanup();
+                    let node = dir.file(
+                        "node",
+                        r#"#!/bin/sh
+test "$2" = module-get || exit 2
+echo "$3" >> downloads
+/bin/cp archive-checked "$5"
+"#,
+                    );
+                    fs::set_permissions(node, fs::Permissions::from_mode(0o755)).unwrap();
+                    let mut group = Command::new(restore.get_program());
+                    group
+                        .env_clear()
+                        .current_dir(&dir.0)
+                        .args(["restore-compiler-members", "plan", "receipts", "group"])
+                        .env("SOURCE", &source)
+                        .env("PATH", &dir.0)
+                        .env("LEAN_MODULE_ACTIONS_CACHE", "1");
+                    let build = dir.0.join(".lake/build");
+                    fs::create_dir_all(build.join("lib/lean")).unwrap();
+                    let stale = build.join("lib/lean/A.olean");
+                    let sibling = build.join("lib/lean/C.olean");
+                    fs::write(&stale, b"stale").unwrap();
+                    fs::write(&sibling, b"sibling").unwrap();
+                    dir.file("group", r#"{"members":["A","B","unknown"],"installed":[]}"#);
+                    assert!(!group.output().unwrap().status.success());
+                    assert!(!dir.0.join("downloads").exists());
+                    dir.file("group", r#"{"members":["A","B"],"installed":[]}"#);
+                    let run = group.output().unwrap();
+                    assert!(run.status.success(), "{run:?}");
+                    let data: Value = serde_json::from_slice(&run.stdout).unwrap();
+                    assert_eq!(
+                        data,
+                        json!({"installed":["A","B"],"restored":{"A":[],"B":[]},"rebuild":[],"skipped":[]})
+                    );
+                    assert_eq!(fs::read(&stale).unwrap(), b"example");
+                    assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
+                    assert_eq!(fs::read(build.join("shared/ir/B.c")).unwrap(), b"example");
+                    dir.file("group", r#"{"members":["A","B"],"installed":["A","B"]}"#);
+                    assert!(group.output().unwrap().status.success());
+                    assert_eq!(
+                        fs::read_to_string(dir.0.join("downloads"))
+                            .unwrap()
+                            .lines()
+                            .count(),
+                        1
+                    );
+                    fs::write(&stale, b"stale").unwrap();
+                    dir.file("group", r#"{"members":["A","B"],"installed":["B"]}"#);
+                    let unsafe_target = build.join("ir/A.bc");
+                    std::os::unix::fs::symlink(&sibling, &unsafe_target).unwrap();
+                    let denied = group.output().unwrap();
+                    assert!(!denied.status.success());
+                    assert!(denied.stdout.is_empty());
+                    assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
+                    fs::remove_file(unsafe_target).unwrap();
+                    shared["compiler_dag"]["coherent"] = json!(false);
+                    dir.file("plan", shared.to_string());
+                    let retry = group.output().unwrap();
+                    assert!(retry.status.success(), "{retry:?}");
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&retry.stdout).unwrap(),
+                        json!({"installed":["B"],"restored":{},"rebuild":["A"],"skipped":[]})
+                    );
+                    assert!(!stale.exists());
+                    let fingerprint = "a".repeat(64);
+                    let miss = json!({"asset":format!("compiler-unit-{fingerprint}.tar.gz"),
+                        "version":"actions-cache","fingerprint":fingerprint,"members":["A"],"bytes":75,"sha256":"b".repeat(64)});
+                    shared["compiler_dag"]["seeds"]["rows"]["miss"] = miss;
+                    shared["compiler_dag"]["seeds"]["owners"]["A"] = json!("miss");
+                    shared["compiler_dag"]["seeds"]["fallbacks"] = json!({"A":owner});
+                    dir.file(
+                        "node",
+                        r#"#!/bin/sh
+case "$2" in
+    compiler-cache-get) exit 4 ;;
+    module-get) /bin/cp archive-checked "$5" ;;
+    *) exit 9 ;;
+esac
+"#,
+                    );
+                    for (coherent, candidates, fallback, code) in [
+                        (true, false, false, 4),
+                        (true, true, false, 0),
+                        (false, false, false, 0),
+                        (true, false, true, 1),
+                        (true, true, true, 0),
+                    ] {
+                        shared["compiler_dag"]["coherent"] = json!(coherent);
+                        dir.file("plan", shared.to_string());
+                        dir.file(
+                            "group",
+                            json!({"members":["A"],"installed":["B"],
+                            "candidates":candidates,"fallbacks":fallback})
+                            .to_string(),
+                        );
+                        let out = group.output().unwrap();
+                        assert_eq!(out.status.code(), Some(code), "{out:?}");
+                        if code != 0 {
+                            assert!(out.stdout.is_empty());
+                            continue;
+                        }
+                        let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+                        let expected = if fallback {
+                            "installed"
+                        } else if coherent {
+                            "skipped"
+                        } else {
+                            "rebuild"
+                        };
+                        assert_eq!(data[expected][0], "A");
+                        assert_eq!(stale.exists(), fallback);
+                    }
+                    assert_eq!(fs::read_dir(build.parent().unwrap()).unwrap().count(), 1);
                 }
             }
         }

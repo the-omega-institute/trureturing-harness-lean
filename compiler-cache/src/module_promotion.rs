@@ -396,6 +396,31 @@ fn restore_module(conflicts: usize) -> bool {
     conflicts == 0
 }
 
+enum Unavailable {
+    Retry,
+    Rebuild,
+    Skip,
+    Missing,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(choice => ensures
+    (choice is Retry) == (coherent && conflict),
+    (choice is Rebuild) == !coherent,
+    (choice is Skip) == (coherent && !conflict && candidate),
+    (choice is Missing) == (coherent && !conflict && !candidate)
+))]
+fn unavailable(coherent: bool, conflict: bool, candidate: bool) -> Unavailable {
+    if !coherent {
+        Unavailable::Rebuild
+    } else if conflict {
+        Unavailable::Retry
+    } else if candidate {
+        Unavailable::Skip
+    } else {
+        Unavailable::Missing
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (reserve as int + needed as int <= available as int)
 ))]
@@ -799,8 +824,11 @@ pub mod runtime {
             Self::in_directory(&env::temp_dir())
         }
         fn in_directory(parent: &std::path::Path) -> Result<Self> {
+            Self::named(parent, "lean-module-promotion")
+        }
+        fn named(parent: &std::path::Path, prefix: &str) -> Result<Self> {
             use std::os::unix::fs::DirBuilderExt;
-            let path = parent.join(format!("lean-module-promotion-{}", std::process::id()));
+            let path = parent.join(format!("{prefix}-{}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&path)?;
             Ok(Self(path))
         }
@@ -2178,25 +2206,20 @@ pub mod runtime {
 
     struct ArchivePlan {
         source: String,
-        row: Value,
+        rows: Value,
         dag: Value,
         owners: Value,
         fallbacks: Value,
     }
 
-    fn archive_row(path: &OsString, receipts: &OsString, key: &OsString) -> Result<ArchivePlan> {
+    fn archive_plan(path: &OsString, receipts: &OsString) -> Result<ArchivePlan> {
         use crate::compiler_receipts::runtime::{checked as check_rows, restore_inputs};
         let (source, mut plan) = checked_compiler_plan(path)?;
-        let key = key.to_str().ok_or("invalid archive owner")?;
         let received = check_rows(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
         let mut inputs = restore_inputs(&plan, &json!([]), received)?;
-        let row = inputs["rows"]
-            .get_mut(key)
-            .ok_or("unknown archive owner")?
-            .take();
         Ok(ArchivePlan {
             source,
-            row,
+            rows: inputs["rows"].take(),
             dag: plan["compiler_dag"].take(),
             owners: inputs["owners"].take(),
             fallbacks: inputs["fallbacks"].take(),
@@ -2990,12 +3013,31 @@ pub mod runtime {
         request: Option<&OsString>,
         destination: Option<(&OsString, bool)>,
     ) -> Result<Value> {
-        use std::io::Read;
         let [path, receipts, key, archive] = args else {
             return Err("usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE".into());
         };
-        let resolved = archive_row(path, receipts, key)?;
-        let row = &resolved.row;
+        let resolved = archive_plan(path, receipts)?;
+        let request = request
+            .map(|file| -> Result<RestoreRequest> { Ok(serde_json::from_slice(&fs::read(file)?)?) })
+            .transpose()?;
+        read_archive(
+            &resolved,
+            key.to_str().ok_or("invalid owner")?,
+            std::path::Path::new(archive),
+            request,
+            destination,
+        )
+    }
+
+    fn read_archive(
+        resolved: &ArchivePlan,
+        key: &str,
+        archive: &std::path::Path,
+        mut request: Option<RestoreRequest>,
+        destination: Option<(&OsString, bool)>,
+    ) -> Result<Value> {
+        use std::io::Read;
+        let row = resolved.rows.get(key).ok_or("unknown archive owner")?;
         let size = row["bytes"].as_u64().ok_or("missing archive size")?;
         let digest = field(row, "sha256")?;
         let kind = row
@@ -3098,9 +3140,6 @@ pub mod runtime {
                 }
             }
         }
-        let mut request = request
-            .map(|file| -> Result<RestoreRequest> { Ok(serde_json::from_slice(&fs::read(file)?)?) })
-            .transpose()?;
         if destination.is_some() {
             request
                 .as_mut()
@@ -3135,14 +3174,7 @@ pub mod runtime {
         }
         std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
         let result = match request {
-            Some(request) => selected_files(
-                &request,
-                &traces,
-                &resolved,
-                key.to_str().ok_or("invalid owner")?,
-                &manifest,
-                digest,
-            )?,
+            Some(request) => selected_files(&request, &traces, resolved, key, &manifest, digest)?,
             None => json!({"sha256":digest,"members":manifest}),
         };
         if let Some(dest) = destination {
@@ -3179,6 +3211,181 @@ pub mod runtime {
         Ok(result)
     }
 
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct MemberRequest {
+        members: Vec<String>,
+        installed: Vec<String>,
+        #[serde(default)]
+        candidates: bool,
+        #[serde(default)]
+        fallbacks: bool,
+    }
+
+    fn clear_conflicts(dest: &std::path::Path, names: &[String], modules: &Value) -> Result<()> {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat, unlinkat};
+        use rustix::io::Errno;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+        let root = open(dest, flags, Mode::empty())?;
+        let mut paths = BTreeSet::new();
+        for name in names {
+            paths.extend(declared_paths(name, &modules[name], false, false)?);
+        }
+        // Check all siblings before clearing any. Never traverse a link or remove a directory.
+        for remove in [false, true] {
+            'file: for path in &paths {
+                let mut dir = root.try_clone()?;
+                let path = std::path::Path::new(path);
+                for part in path.parent().ok_or("missing compiler parent")?.iter() {
+                    dir = match openat(&dir, part, flags, Mode::empty()) {
+                        Err(Errno::NOENT) => continue 'file,
+                        result => result?,
+                    };
+                }
+                let file = path.file_name().ok_or("missing compiler file")?;
+                match statat(&dir, file, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => continue,
+                    Ok(s) if FileType::from_raw_mode(s.st_mode) == FileType::RegularFile => (),
+                    _ => return Err("unsafe local compiler artifact".into()),
+                }
+                if remove {
+                    unlinkat(&dir, file, AtFlags::empty())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_members(args: &[OsString]) -> Result<Option<Value>> {
+        let [path, receipts, request] = args else {
+            return Err("usage: restore-compiler-members PLAN RECEIPTS REQUEST".into());
+        };
+        let req: MemberRequest = serde_json::from_slice(&fs::read(request)?)?;
+        let plan = archive_plan(path, receipts)?;
+        let modules = crate::compiler_workers::runtime::checked_modules(&plan.dag)?;
+        let coherent = plan
+            .dag
+            .get("coherent")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or("invalid compiler coherence flag")?;
+        if req.fallbacks && !req.candidates {
+            return Err("fallback compiler inputs must be candidates".into());
+        }
+        let owners = if req.fallbacks {
+            &plan.fallbacks
+        } else {
+            &plan.owners
+        };
+        let mut installed = BTreeSet::new();
+        for name in req.installed {
+            if modules.get(&name).is_none() || !installed.insert(name) {
+                return Err("invalid installed compiler member".into());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut groups = BTreeMap::<&str, Vec<String>>::new();
+        for name in req.members {
+            let key = field(owners, &name)?;
+            if modules.get(&name).is_none()
+                || !seen.insert(name.clone())
+                || plan.rows.get(key).is_none()
+            {
+                return Err("invalid requested compiler member".into());
+            }
+            if !installed.contains(&name) {
+                groups.entry(key).or_default().push(name);
+            }
+        }
+        let mut restored = BTreeMap::new();
+        let mut rebuild = BTreeSet::new();
+        let mut skipped = BTreeSet::new();
+        let lake = env::current_dir()?.join(".lake");
+        let build = lake.join("build");
+        let destination = build.clone().into_os_string();
+        for (owner, names) in groups {
+            let row = &plan.rows[owner];
+            if !fs::symlink_metadata(&lake)?.is_dir() {
+                return Err("unsafe Lake directory".into());
+            }
+            let scratch = Scratch::named(&lake, "lean-compiler-download")?;
+            check_space(
+                &scratch.0,
+                row["bytes"]
+                    .as_u64()
+                    .ok_or("missing compiler archive size")?,
+            )?;
+            let Some((_, archive)) = worker_archive(row, &scratch)? else {
+                match unavailable(coherent, false, req.candidates) {
+                    Unavailable::Rebuild => rebuild.extend(names),
+                    Unavailable::Skip => skipped.extend(names),
+                    Unavailable::Missing => {
+                        verify_checkout(&plan.source)?;
+                        return Ok(None);
+                    }
+                    Unavailable::Retry => unreachable!(),
+                }
+                continue;
+            };
+            let install = |members| {
+                read_archive(
+                    &plan,
+                    owner,
+                    &archive,
+                    Some(RestoreRequest {
+                        members,
+                        candidates: req.candidates,
+                        verify_outputs: true,
+                    }),
+                    Some((&destination, true)),
+                )
+            };
+            let mut result = install(names)?;
+            restored.extend(serde_json::from_value::<BTreeMap<String, Value>>(
+                result["restored"].take(),
+            )?);
+            skipped.extend(serde_json::from_value::<Vec<String>>(
+                result["skipped"].take(),
+            )?);
+            let conflicts: Vec<String> = serde_json::from_value(result["conflicts"].take())?;
+            if !conflicts.is_empty() {
+                verify_checkout(&plan.source)?;
+                clear_conflicts(&build, &conflicts, &modules)?;
+                match unavailable(coherent, true, req.candidates) {
+                    Unavailable::Rebuild => rebuild.extend(conflicts),
+                    Unavailable::Retry => {
+                        let mut retry = install(conflicts)?;
+                        if retry["conflicts"] != json!([]) || retry["skipped"] != json!([]) {
+                            return Err("failed to restore pinned compiler artifact".into());
+                        }
+                        restored.extend(serde_json::from_value::<BTreeMap<String, Value>>(
+                            retry["restored"].take(),
+                        )?);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        installed.extend(restored.keys().cloned());
+        verify_checkout(&plan.source)?;
+        Ok(Some(
+            json!({"installed":installed, "restored":restored, "skipped":skipped, "rebuild":rebuild}),
+        ))
+    }
+
+    pub fn restore_command(args: &[OsString]) -> ExitCode {
+        match restore_members(args) {
+            Ok(Some(v)) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Ok(None) => ExitCode::from(4),
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     pub fn inventory_command(
         args: &[OsString],
         request: Option<&OsString>,
@@ -3200,15 +3407,19 @@ pub mod runtime {
         let [path, receipts, key, dest] = args else {
             return Err("usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION".into());
         };
-        let ArchivePlan { source, row, .. } = archive_row(path, receipts, key)?;
+        let resolved = archive_plan(path, receipts)?;
+        let row = resolved
+            .rows
+            .get(key.to_str().ok_or("invalid archive owner")?)
+            .ok_or("unknown archive owner")?;
         let dest = std::path::absolute(dest)?;
         if dest.try_exists()? {
             return Err("compiler archive destination exists".into());
         }
         let parent = dest.parent().ok_or("missing compiler archive directory")?;
         let scratch = Scratch::in_directory(parent)?;
-        let result = worker_archive(&row, &scratch)?;
-        verify_checkout(&source)?;
+        let result = worker_archive(row, &scratch)?;
+        verify_checkout(&resolved.source)?;
         let Some((transport, payload)) = result else {
             return Ok(ExitCode::from(4));
         };

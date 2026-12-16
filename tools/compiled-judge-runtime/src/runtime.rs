@@ -588,6 +588,7 @@ mod native {
         )?;
         paths.extend(OVERRIDES.map(PathBuf::from));
 
+        let mut native = None;
         let (mut driver, name) = match entry {
             Entry::RestorePrReports | Entry::RestoreCompilers => {
                 let input = restore.as_ref().ok_or("missing archive restore input")?;
@@ -646,6 +647,23 @@ mod native {
                 (cache, "/bin/bash")
             }
             Entry::CompilerUnits => {
+                let profile = root.join("Meta/compiler-assignment-worker");
+                if kind(&profile.join("mise.toml"))?.is_some() {
+                    let tool = "http:trureturing-compiler-cache";
+                    install_tool(&profile, "mise.toml", tool)?;
+                    let binary = which(
+                        &profile,
+                        "mise.toml",
+                        tool,
+                        "trureturing-compiler-publication",
+                    )?;
+                    let mut cli = command(binary);
+                    cli.current_dir(&root)
+                        .arg("run-compiler-units")
+                        .args(targets);
+                    cache_reader(&mut cli, package)?;
+                    native = Some(cli);
+                }
                 let mut worker = compiler_units(&root, targets);
                 cache_reader(&mut worker, package)?;
                 (worker, "python3")
@@ -678,21 +696,33 @@ mod native {
                 (frozen, FROZEN)
             }
         };
-        driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, stage.path(), &paths, &guard)?;
 
         // Keep the shared flock alive if the launcher is killed while its driver
         // is still reading the tools tree. Release by closing, never by unlocking
         // this open file description after it has been inherited.
         let fd = guard.as_raw_fd();
-        unsafe {
-            driver.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        let prepare = |child: &mut Command| {
+            child
+                .env(REG_CONFIG, &config)
+                .envs(interfaces.iter().cloned());
+            unsafe {
+                child.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        };
+        if let Some(mut cli) = native {
+            prepare(&mut cli);
+            let code = exit_status(cli.status()?);
+            if !crate::policy::defer_assignment(code) {
+                return Ok(code);
+            }
         }
+        prepare(&mut driver);
         Ok(match driver.status() {
             Ok(status) => exit_status(status),
             Err(error) => exec_error(name, error),

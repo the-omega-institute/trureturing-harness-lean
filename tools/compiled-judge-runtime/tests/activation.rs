@@ -165,6 +165,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 "git",
                 "mise",
                 "trureturing-reg-workspace",
+                "trureturing-compiler-publication",
                 DRIVER,
                 PLANNER,
                 "trureturing-frozen-refresh",
@@ -227,6 +228,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let host = host();
         let tool = args.last().unwrap();
         let config = match tool.as_str() {
+            "http:trureturing-compiler-cache" => host.join("Meta/compiler-assignment-worker"),
             "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
             "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
             _ => host.join("custom mise/config"),
@@ -234,6 +236,9 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
         env_assert("MISE_CEILING_PATHS", config.parent().unwrap());
         let (pin, executable) = match tool.as_str() {
+            "http:trureturing-compiler-cache" => {
+                ("mise.toml", Some("trureturing-compiler-publication"))
+            }
             "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
             "http:trureturing-lake-build-plan" => ("mise.toml", Some(PLANNER)),
             "http:trureturing-reg-workspace" => {
@@ -364,6 +369,26 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 }
             }
             "mise" => mock_mise(&args),
+            "trureturing-compiler-publication" => {
+                assert_eq!(
+                    args,
+                    [
+                        "run-compiler-units",
+                        "module plan",
+                        "assignment",
+                        "receipts",
+                        "output"
+                    ]
+                );
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert!(host().join(PROBE).is_file());
+                assert_eq!(
+                    env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap(),
+                    env::var_os("EXPECTED_DLL").unwrap()
+                );
+                fs::write(host().join("invoked"), "native").unwrap();
+                process::exit(env::var("WORKER_EXIT").unwrap().parse().unwrap());
+            }
             "trureturing-reg-workspace" => mock_workspace(&args),
             "trureturing-frozen-refresh" => {
                 assert!(args.is_empty());
@@ -1180,6 +1205,32 @@ sys.exit(17)
                     17,
                     "",
                 );
+            }
+            let profile = f.host.join("Meta/compiler-assignment-worker");
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(profile.join("mise.toml"), "pinned").unwrap();
+            for status in [0, 5, 4, 11] {
+                let expected = if historical || status == 5 {
+                    17
+                } else {
+                    status
+                };
+                Fixture::assert_run(
+                    f.runtime()
+                        .env("STRATALINT_LEAN_PRODUCER_DLL", &parent)
+                        .env("EXPECTED_DLL", &parent)
+                        .env("WORKER_EXIT", status.to_string())
+                        .args(args)
+                        .output()
+                        .unwrap(),
+                    expected,
+                    "",
+                );
+                let marker = f.host.join("invoked");
+                assert_eq!(marker.exists(), !historical);
+                if marker.exists() {
+                    fs::remove_file(marker).unwrap();
+                }
             }
             for count in 1..args.len() {
                 Fixture::assert_run(

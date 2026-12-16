@@ -1208,6 +1208,21 @@ sys.exit(17)
             )
             .unwrap();
         }
+        let live = f.package.join("live");
+        let stage = f.package.join("stage-0");
+        fs::create_dir_all(live.join("lean-inspector/modules")).unwrap();
+        fs::write(live.join(&files[0]), b"wrong!").unwrap();
+        fs::write(live.join(&files[5]), b"trace").unwrap();
+        let groups = json!({"A":manifest["A"]["paths"],"B":manifest["B"]["paths"]});
+        for request in [
+            json!(["report-members", path]),
+            json!(["report-members", link]),
+            json!(["report-conflicts", [live, stage, groups, []]]),
+            json!(["report-conflicts", [live, stage, groups, ["B"]]]),
+            json!(["report-conflicts",[f.package,stage,{"A":["link.tar.gz"]},[]]]),
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
         drop(input);
         let output = child.wait_with_output().unwrap();
         let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
@@ -1215,9 +1230,14 @@ sys.exit(17)
             .collect::<Result<_, _>>()
             .unwrap();
         Fixture::assert_run(output, 0, "");
-        assert_eq!(replies.len(), 6);
+        assert_eq!(replies.len(), 11);
         assert_eq!(replies[0]["members"]["A"], manifest["A"]["paths"]);
-        assert!(replies[1..].iter().all(|r| r.get("error").is_some()));
+        assert!(replies[1..6].iter().all(|r| r.get("error").is_some()));
+        assert_eq!(replies[6], json!(["A", "B"]));
+        assert!(replies[7].is_null());
+        assert_eq!(replies[8], json!([["B"], [files[3], files[4]]]));
+        assert_eq!(replies[9], json!([[], []]));
+        assert!(replies[10].is_null());
         assert_eq!(
             fs::read(f.package.join("stage-0").join(&files[0])).unwrap(),
             b"report"

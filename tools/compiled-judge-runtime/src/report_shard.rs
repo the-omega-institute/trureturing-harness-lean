@@ -7,7 +7,7 @@ use std::error::Error;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Names = BTreeSet<String>;
@@ -78,6 +78,106 @@ fn paths(name: &str, row: &Value) -> Result<Names> {
     Ok(paths)
 }
 
+fn manifest(entries: &mut tar::Entries<'_, GzDecoder<File>>) -> Result<BTreeMap<String, Value>> {
+    let header = entries.next().ok_or("missing report manifest")??;
+    if header.path_bytes().as_ref() != b"shard-members.json"
+        || !policy::report_manifest(header.header().entry_type().is_file(), header.size())
+    {
+        return Err("invalid report manifest".into());
+    }
+    Ok(serde_json::from_reader(io::BufReader::new(header))?)
+}
+
+// A physical owner can split a group. This first read only discovers its
+// member set. The full snapshot must match that set and its input key.
+pub fn members(request: Value) -> Result<Value> {
+    let path: PathBuf = serde_json::from_value(request)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err("invalid report file".into());
+    }
+    let mut archive = tar::Archive::new(GzDecoder::new(file));
+    let rows = manifest(&mut archive.entries()?)?;
+    if rows.is_empty() || !rows.keys().all(|n| inputs::report_name(n)) {
+        return Err("invalid report members".into());
+    }
+    Ok(json!(rows.into_keys().collect::<Names>()))
+}
+
+fn same_bytes(left: &Path, right: &Path) -> Result<bool> {
+    let mut a = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(left)?;
+    let mut b = File::open(right)?;
+    if !a.metadata()?.is_file() || a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut live = [0; 65536];
+    let mut staged = [0; 65536];
+    loop {
+        let n = a.read(&mut live)?;
+        if n == 0 {
+            return Ok(b.read(&mut staged)? == 0);
+        }
+        b.read_exact(&mut staged[..n])?;
+        if live[..n] != staged[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+type Inventory = BTreeMap<String, Names>;
+
+pub fn conflicts(request: Value) -> Result<Value> {
+    let (root, stage, groups, invalid): (PathBuf, PathBuf, Inventory, Names) =
+        serde_json::from_value(request)?;
+    let mut restored = Names::new();
+    let mut install = Names::new();
+    for (name, files) in groups {
+        if !inputs::report_name(&name) {
+            return Err("invalid report module".into());
+        }
+        let mut missing = Names::new();
+        let mut occupied = false;
+        let mut different = false;
+        let mut invalid_trace = false;
+        for file in files {
+            let relative = Path::new(&file);
+            if relative
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err("invalid report path".into());
+            }
+            for parent in relative.ancestors().skip(1) {
+                if root.join(parent).is_symlink() {
+                    return Err("unsafe report directory".into());
+                }
+            }
+            let live = root.join(relative);
+            match fs::symlink_metadata(&live) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    missing.insert(file);
+                }
+                Err(e) => return Err(e.into()),
+                Ok(m) if m.is_symlink() => return Err("unsafe local report".into()),
+                Ok(m) if !m.is_file() => occupied = true,
+                Ok(_) if file.ends_with(".trace") => invalid_trace |= invalid.contains(&name),
+                Ok(_) => different |= !same_bytes(&live, &stage.join(relative))?,
+            }
+        }
+        if policy::restore_member(occupied, invalid_trace, different) {
+            restored.insert(name);
+            install.extend(missing);
+        }
+    }
+    Ok(json!([restored, install]))
+}
+
 pub fn verify(request: Value) -> Result<Value> {
     let (path, length, digest, key, indexed, wanted, stage): Request =
         serde_json::from_value(request)?;
@@ -87,13 +187,7 @@ pub fn verify(request: Value) -> Result<Value> {
     let data = snapshot(&path, length, &digest, &key)?;
     let mut archive = tar::Archive::new(GzDecoder::new(data));
     let mut entries = archive.entries()?;
-    let header = entries.next().ok_or("missing report manifest")??;
-    if header.path_bytes().as_ref() != b"shard-members.json"
-        || !policy::report_manifest(header.header().entry_type().is_file(), header.size())
-    {
-        return Err("invalid report manifest".into());
-    }
-    let manifest: BTreeMap<String, Value> = serde_json::from_reader(io::BufReader::new(header))?;
+    let manifest = manifest(&mut entries)?;
     if !manifest.keys().eq(indexed.iter()) {
         return Err("manifest differs from index".into());
     }

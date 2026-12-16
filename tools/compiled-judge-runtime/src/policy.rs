@@ -151,6 +151,13 @@ pub fn report_manifest(regular: bool, size: u64) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (!occupied && !invalid_trace && !different),
+))]
+pub fn restore_member(occupied: bool, invalid_trace: bool, different: bool) -> bool {
+    !occupied && !invalid_trace && !different
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (header.len() == 75 && key.len() == 64 &&
         header@[0] == 31 && header@[1] == 139 && header@[2] == 8 && header@[3] == 8 &&
         header@[74] == 0 && (forall|i: int| 0 <= i < key.len() ==>

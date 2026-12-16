@@ -23,6 +23,7 @@ mod utility;
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
     use crate::policy::{cache_historical_tools, membership, use_packaged_ledger, Membership};
+    use crate::state::Mode;
     use std::env;
     use std::ffi::OsString;
     use std::io::{self, Read, Seek, Write};
@@ -92,11 +93,11 @@ mod deposit {
         command
     }
 
-    fn apply_plan(report: &Path, modules: &[&str], repin: bool) -> Result<(), Failure> {
+    fn apply_plan(report: &Path, modules: &[&str], mode: Mode) -> Result<(), Failure> {
         use crate::state::Action;
         let root = Path::new(".");
-        let counts = crate::native::prepare(report, modules, repin).and_then(|plans| {
-            if repin {
+        let counts = crate::native::prepare(report, modules, mode).and_then(|plans| {
+            if mode != Mode::Add {
                 let changed = crate::state::apply_repin(root, modules, &plans)?;
                 Ok((changed, 0, modules.len() - changed))
             } else {
@@ -139,12 +140,16 @@ mod deposit {
         selectors > 0 && report
     }
 
-    fn research_align(args: &[OsString]) -> Result<(&Path, Vec<&str>, bool), Failure> {
+    fn research_align(args: &[OsString]) -> Result<(&Path, Vec<&str>, Mode), Failure> {
+        let (refresh, args) = match args {
+            [flag, rest @ ..] if flag == "--refresh-annotations" => (true, rest),
+            _ => (false, args),
+        };
         let first_freeze = matches!(args, [add, module, candidate, report]
             if add == "--add" && candidate == "--candidate-lean-report"
             && !module.is_empty() && !report.is_empty() && !report.as_encoded_bytes().starts_with(b"--"));
-        if !first_freeze && !valid_repin(args) {
-            eprintln!("usage: trureturing-lean-deposit ledger-align (--add MODULE | --selector MODULE [--selector MODULE ...]) --candidate-lean-report REPORT");
+        if (refresh || !first_freeze) && !valid_repin(args) {
+            eprintln!("usage: trureturing-lean-deposit ledger-align (--add MODULE | [--refresh-annotations] --selector MODULE [--selector MODULE ...]) --candidate-lean-report REPORT");
             return Err(Failure(2));
         }
         let mut modules = Vec::new();
@@ -156,7 +161,14 @@ mod deposit {
                 modules.push(pair[1].to_str().ok_or(Failure(2))?);
             }
         }
-        Ok((report.ok_or(Failure(2))?, modules, !first_freeze))
+        let mode = if first_freeze {
+            Mode::Add
+        } else if refresh {
+            Mode::Refresh
+        } else {
+            Mode::Repin
+        };
+        Ok((report.ok_or(Failure(2))?, modules, mode))
     }
 
     impl Deposit<'_> {
@@ -291,7 +303,7 @@ mod deposit {
                     let label = format!("ledger-align --add {}", self.module);
                     if self.packaged {
                         eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
-                        apply_plan(&self.report, &[&self.module], false)?;
+                        apply_plan(&self.report, &[&self.module], Mode::Add)?;
                     } else {
                         let mut add = add_module(self.module.as_ref(), REPORT.as_ref());
                         self.step(&label, &mut add)?;
@@ -425,8 +437,8 @@ mod deposit {
         }
         if let [verb, ledger_args @ ..] = args.as_slice() {
             if verb == "ledger-align" {
-                let (report, modules, repin) = research_align(ledger_args)?;
-                return apply_plan(report, &modules, repin);
+                let (report, modules, mode) = research_align(ledger_args)?;
+                return apply_plan(report, &modules, mode);
             }
         }
         let (required, args) = match args.as_slice() {
@@ -479,7 +491,7 @@ mod deposit {
     mod tests {
         use super::*;
 
-        fn command(args: &[&str]) -> Result<(PathBuf, Vec<String>, bool), Failure> {
+        fn command(args: &[&str]) -> Result<(PathBuf, Vec<String>, Mode), Failure> {
             let args: Vec<_> = args.iter().map(OsString::from).collect();
             let (report, modules, repin) = research_align(&args)?;
             Ok((
@@ -502,7 +514,7 @@ mod deposit {
                         "scoped report.json",
                     ][..],
                     vec!["D5/Z.lean", "D5/A.lean"],
-                    true,
+                    Mode::Repin,
                 ),
                 (
                     &[
@@ -512,7 +524,7 @@ mod deposit {
                         "D5/A.lean",
                     ],
                     vec!["D5/A.lean"],
-                    true,
+                    Mode::Repin,
                 ),
                 (
                     &[
@@ -522,7 +534,18 @@ mod deposit {
                         "scoped report.json",
                     ],
                     vec!["D5/A.lean"],
-                    false,
+                    Mode::Add,
+                ),
+                (
+                    &[
+                        "--refresh-annotations",
+                        "--candidate-lean-report",
+                        "scoped report.json",
+                        "--selector",
+                        "D5/A.lean",
+                    ],
+                    vec!["D5/A.lean"],
+                    Mode::Refresh,
                 ),
             ] {
                 let (file, selected, refresh) =
@@ -537,6 +560,13 @@ mod deposit {
         fn research_ledger_rejects_incomplete_and_mixed_requests() {
             for args in [
                 &["--selector", "D5/A.lean"][..],
+                &[
+                    "--refresh-annotations",
+                    "--add",
+                    "D5/A.lean",
+                    "--candidate-lean-report",
+                    "report.json",
+                ],
                 &["--selector", "D5/A.lean", "--candidate-lean-report"],
                 &[
                     "--selector",

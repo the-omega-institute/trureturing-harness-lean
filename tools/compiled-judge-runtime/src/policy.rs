@@ -158,6 +158,31 @@ pub fn restore_member(occupied: bool, invalid_trace: bool, different: bool) -> b
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (key.len() == 16 && forall|i: int| 0 <= i < key.len() ==>
+        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub fn lake_hash(key: &[u8]) -> bool {
+    if key.len() != 16 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= key.len(),
+            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] key@[j] <= 57 || 97 <= key@[j] <= 102),
+        decreases key.len() - i,
+    ))]
+    while i < key.len() {
+        let c = key[i];
+        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (header.len() == 75 && key.len() == 64 &&
         header@[0] == 31 && header@[1] == 139 && header@[2] == 8 && header@[3] == 8 &&
         header@[74] == 0 && (forall|i: int| 0 <= i < key.len() ==>

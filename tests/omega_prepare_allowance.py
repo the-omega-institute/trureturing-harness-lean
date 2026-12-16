@@ -81,3 +81,11 @@ with tempfile.TemporaryDirectory() as temp:
     expect("X",None, diagnostic="exhausted")  # One second cannot supply both reserved positive shares.
     (usage/"T/usage.json").unlink()
     expect("Y",None)
+
+    usage = root / "full-usage"
+    (root / "workers.json").write_text(json.dumps({"A": {"wave": 0, "seconds": 9000}}))
+    expect("A", 9000)
+    charge("A", 9000, 8500)
+    final_balance(8500)
+    (root / "workers.json").write_text(json.dumps({"A": {"wave": 0, "seconds": 9001}}))
+    expect("A", None, diagnostic="invalid Omega plan compute allowance")

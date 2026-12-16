@@ -21,7 +21,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     let result = Command::new("chrono-ci")
         .args(["budget-seconds", "charge"])
         .arg(timer)
-        .arg("7200")
+        .arg(policy::max_allowance_seconds().to_string())
         .arg(allocation)
         .output()?;
     if !result.status.success() {

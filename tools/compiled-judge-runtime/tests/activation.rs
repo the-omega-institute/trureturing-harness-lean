@@ -1847,6 +1847,80 @@ for line in sys.stdin:
         assert!(replies[3..].iter().all(|value| value.is_null()));
     }
 
+    fn report_workers() {
+        use serde_json::{json, Value};
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut poll = |args: Value| {
+            writeln!(input, "{}", json!(["report-workers", args])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let pending = json!({"late": [["A"], "start"]});
+        let active = json!([[12, [["B"], "older"]]]);
+        let live = json!([[12, "other", null]]);
+        let waiting = poll(json!([2, false, 10, active, pending, {"C": 10, "D": 11}, live]));
+        assert_eq!(waiting["occupied"], json!(["A", "B", "D"]));
+        assert_eq!(waiting["free"], 0);
+        assert_eq!(waiting["pending"], pending);
+        let confirmed = poll(json!([
+            3,
+            false,
+            10,
+            active,
+            pending,
+            {},
+            [[12, "other", "failure"], [7, "late", null]]
+        ]));
+        assert_eq!(confirmed["active"], json!([[7, [["A"], "start"]]]));
+        assert_eq!(confirmed["confirmed"], json!({"late":7}));
+        assert_eq!(confirmed["free"], 2);
+        assert_eq!(confirmed["cooldown"], json!({"B":300000000010u64}));
+        let success = poll(json!([
+            2,
+            false,
+            0,
+            [],
+            pending,
+            {},
+            [[7, "late", "success"]]
+        ]));
+        assert_eq!(success["cooldown"], json!({"A":60000000000u64}));
+        assert_eq!(success["free"], 2);
+        let drain = poll(json!([2, true, 0, active, {}, {}, live]));
+        assert_eq!(drain["free"], 0);
+        assert_eq!(drain["done"], false);
+        assert_eq!(poll(json!([1, true, 0, [], pending, {}, []]))["done"], true);
+        for invalid in [
+            json!([1, false, 0, active, pending, {}, live]),
+            json!([2, false, 0, active, pending, {}, [[12, "late", null]]]),
+            json!([
+                2,
+                false,
+                0,
+                [],
+                pending,
+                {},
+                [[12, "late", null], [13, "late", null]]
+            ]),
+            json!([2, false, 0, active, {}, {}, []]),
+            json!([2,false,0,active,{"late":[["B"],"start"]},{},live]),
+            json!([65, false, 0, [], {}, {}, []]),
+        ] {
+            assert!(poll(invalid).is_null());
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
     fn report_dispatch() {
         use serde_json::json;
         let f = Fixture::new();
@@ -2339,6 +2413,7 @@ for line in sys.stdin:
             compiler_owner_selection,
             report_unit_rows,
             report_dispatch,
+            report_workers,
             report_plan,
             report_publication,
             report_traces,

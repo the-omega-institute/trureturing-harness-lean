@@ -1847,6 +1847,84 @@ for line in sys.stdin:
         assert!(replies[3..].iter().all(|value| value.is_null()));
     }
 
+    fn report_session() {
+        use serde_json::{json, Value};
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut check = |command: &str, args: Value| {
+            writeln!(input, "{}", json!([command, args])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        for status in ["requested", "queued", "pending", "waiting", "in_progress"] {
+            assert_eq!(
+                check("report-session", json!([42, 2, 42, 2, status, null])),
+                "active"
+            );
+        }
+        for (run, attempt, status, conclusion, state) in [
+            (42, 2, "in_progress", Some("failure"), "ended"),
+            (42, 2, "completed", None, "ended"),
+            (42, 3, "in_progress", None, "changed"),
+            (43, 2, "in_progress", None, "changed"),
+        ] {
+            assert_eq!(
+                check(
+                    "report-session",
+                    json!([42, 2, run, attempt, status, conclusion])
+                ),
+                state
+            );
+        }
+        for (job, expected) in [
+            (json!([42, 2, "writer / publish / plan", 7]), true),
+            (json!([42, 2, "deployment / status", 2]), true),
+            (json!([42, 2, "pin", 9]), true),
+            (json!([41, 2, "pin", 9]), false),
+            (json!([42, 1, "pin", 9]), false),
+            (json!([42, 2, "pin", 0]), false),
+            (json!([42, 2, "intake", 7]), false),
+        ] {
+            assert_eq!(check("report-writer", json!([42, 2, [job]])), expected);
+        }
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let mut row =
+            json!({"id":12,"expired":false,"digest":digest,"name":"module-plan-42","created":10});
+        for created in [10, 15, 20] {
+            row["created"] = json!(created);
+            assert_eq!(
+                check("report-plan-artifact", json!([42, 10, 20, [row]])),
+                json!({"artifact_id":12,"digest":digest})
+            );
+        }
+        assert_eq!(
+            check("report-plan-artifact", json!([43, 10, 20, [row]])),
+            "wait"
+        );
+        assert!(check("report-plan-artifact", json!([42, 10, 20, [row, row]])).is_null());
+        for (key, value) in [
+            ("id", json!(0)),
+            ("created", json!(9)),
+            ("created", json!(21)),
+            ("expired", json!(true)),
+            ("digest", json!("sha256:bad")),
+        ] {
+            let mut invalid = row.clone();
+            invalid[key] = value;
+            assert!(check("report-plan-artifact", json!([42, 10, 20, [invalid]])).is_null());
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
     fn report_workers() {
         use serde_json::{json, Value};
         let f = Fixture::new();
@@ -2414,6 +2492,7 @@ for line in sys.stdin:
             report_unit_rows,
             report_dispatch,
             report_workers,
+            report_session,
             report_plan,
             report_publication,
             report_traces,

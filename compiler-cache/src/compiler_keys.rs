@@ -568,7 +568,7 @@ pub mod runtime {
     }
 
     pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
-        checkout_targets(args).map(|(data, _)| data)
+        keyed_targets(args, false).map(|(data, _)| data)
     }
 
     pub(crate) fn restore_targets(args: &[OsString]) -> Result<Value> {
@@ -629,9 +629,13 @@ pub mod runtime {
         }
     }
 
-    pub(crate) fn checkout_targets(args: &[OsString]) -> Result<(Value, std::path::PathBuf)> {
+    pub(crate) fn checkout_targets() -> Result<(Value, std::path::PathBuf)> {
+        keyed_targets(&[], true)
+    }
+
+    fn keyed_targets(args: &[OsString], planning: bool) -> Result<(Value, std::path::PathBuf)> {
         let environment = current_environment()?;
-        let (mut data, interface) = crate::source_graph::runtime::graph(args)?;
+        let (mut data, interface) = crate::source_graph::runtime::graph_for(args, planning)?;
         let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
         let external: BTreeMap<String, Vec<String>> =
             serde_json::from_value(data["external"].clone())?;

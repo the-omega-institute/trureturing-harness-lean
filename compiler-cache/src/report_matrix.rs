@@ -326,7 +326,7 @@ pub mod runtime {
         }
         let (mathlib, mathlib_version) =
             crate::module_page::runtime::mathlib()?.ok_or("missing mathlib manifest")?;
-        let targets = crate::compiler_keys::runtime::targets(&[])?["targets"].take();
+        let targets = crate::compiler_keys::runtime::checkout_targets()?.0["targets"].take();
         let result = observed(Checkout {
             mathlib,
             mathlib_version,

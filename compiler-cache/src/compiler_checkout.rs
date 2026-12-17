@@ -41,7 +41,7 @@ pub(crate) mod runtime {
         }
         let (mathlib, version) =
             crate::module_page::runtime::mathlib()?.ok_or("missing mathlib manifest")?;
-        let (mut keys, interface) = crate::compiler_keys::runtime::checkout_targets(&[])?;
+        let (mut keys, interface) = crate::compiler_keys::runtime::checkout_targets()?;
         let base = match baseline(&["compiler".into()])? {
             Some(bytes) => serde_json::from_slice(&bytes)?,
             None => Value::Null,

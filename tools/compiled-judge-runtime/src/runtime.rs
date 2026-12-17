@@ -52,10 +52,11 @@ mod native {
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
+    const PR_INVENTORY: &str = "pr-report-readers/lean_artifact_inventory.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE | restore-compilers TARGETS_FILE]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -119,6 +120,9 @@ mod native {
     fn command(program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         command
+            .env_remove("TRURETURING_CACHE_RUNTIME_HOST")
+            .env_remove("TRURETURING_CACHE_RUNTIME_FILES")
+            .env_remove("TRURETURING_CACHE_RUNTIME_PACKAGE")
             .env_remove(MARKER)
             .env_remove(MAKE_ROOT)
             .env_remove(MAKE_PATH);
@@ -210,7 +214,10 @@ mod native {
         };
         let archive_inputs = if matches!(
             entry,
-            Entry::EnsureCache | Entry::RestorePrReports | Entry::RestorePublishedReports
+            Entry::EnsureCache
+                | Entry::RestorePrReports
+                | Entry::RestorePublishedReports
+                | Entry::RestoreCompilers
         ) {
             ARCHIVE_INPUTS
         } else {
@@ -472,6 +479,7 @@ mod native {
     enum ReportInput {
         Selection(tempfile::NamedTempFile),
         Published(PathBuf),
+        Compilers(PathBuf),
     }
 
     fn report_restore_command(
@@ -486,8 +494,14 @@ mod native {
                 let dll = package.join("managed/StrataLint.Lean.dll");
                 require_file(&reader)?;
                 require_file(&package.join(PR_FACETS))?;
+                require_file(&package.join(PR_INVENTORY))?;
                 require_file(&dll)?;
-                restore.arg("-I").env("STRATALINT_LEAN_PRODUCER_DLL", dll);
+                restore
+                    .arg("-I")
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", dll)
+                    .env("TRURETURING_CACHE_RUNTIME_HOST", root)
+                    .env("TRURETURING_CACHE_RUNTIME_FILES", RUNTIME_FILES)
+                    .env("TRURETURING_CACHE_RUNTIME_PACKAGE", package);
                 reader
             }
             None => root.join(".github/scripts/restore_report_progress.py"),
@@ -524,6 +538,18 @@ mod native {
                     .arg("--with-published")
                     .env("LEAN_MODULE_ACTIONS_CACHE", "0");
             }
+            ReportInput::Compilers(targets) => {
+                restore
+                    .arg("--targets-file")
+                    .arg(targets)
+                    .arg("--compilers-only")
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1");
+                let pull_request = env::var("GITHUB_EVENT_NAME").as_deref() == Ok("pull_request");
+                let current_job = env::var("GITHUB_JOB").as_deref() == Ok("current");
+                if crate::policy::restore_lake_seeds(pull_request, current_job) {
+                    restore.arg("--lake-seed");
+                }
+            }
         }
         Ok(restore)
     }
@@ -535,6 +561,7 @@ mod native {
                 &targets[0],
             )?)),
             Entry::RestorePublishedReports => Some(ReportInput::Published(root.join(&targets[0]))),
+            Entry::RestoreCompilers => Some(ReportInput::Compilers(root.join(&targets[0]))),
             _ => None,
         };
         if let Some(input) = &input {
@@ -575,7 +602,7 @@ mod native {
         paths.extend(OVERRIDES.map(PathBuf::from));
 
         let (mut driver, name) = match entry {
-            Entry::RestorePrReports | Entry::RestorePublishedReports => {
+            Entry::RestorePrReports | Entry::RestorePublishedReports | Entry::RestoreCompilers => {
                 let input = input.as_ref().ok_or("missing report input")?;
                 (
                     report_restore_command(&root, input, Some(package))?,
@@ -739,6 +766,7 @@ mod native {
                     Some("build") => Entry::Build,
                     Some("restore-pr-reports") => Entry::RestorePrReports,
                     Some("restore-published-reports") => Entry::RestorePublishedReports,
+                    Some("restore-compilers") => Entry::RestoreCompilers,
                     Some("frozen-refresh") => Entry::Frozen,
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,

@@ -208,6 +208,27 @@ fn plan_lifetime(
     count == 1 && id > 0 && !expired && digest && start <= created && created <= end
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(keep => ensures
+    keep <==> (has_tag && !marker),
+))]
+fn backlog_candidate(has_tag: bool, marker: bool) -> bool {
+    has_tag && !marker
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid <==> (run > 0 && attempt > 0 && (run != saved || attempt >= minimum)),
+))]
+fn parent_attempt(run: u64, attempt: u64, saved: u64, minimum: u64) -> bool {
+    run > 0 && attempt > 0 && (run != saved || attempt >= minimum)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(admitted => ensures
+    admitted <==> (attempt == 1 && pinned && current),
+))]
+fn durable_writer(attempt: u64, pinned: bool, current: bool) -> bool {
+    attempt == 1 && pinned && current
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -508,17 +529,115 @@ mod native {
         Ok(json!(revisions.first()))
     }
 
+    // Drive lazy GitHub reads. Only inspect a younger release after ruling
+    // out every older one, and never advance past a writer acquiring its pin.
+    fn phase(request: Value) -> Result<Value, Box<dyn Error>> {
+        let (step, observations): (String, Value) = serde_json::from_value(request)?;
+        match step.as_str() {
+            "backlog" => {
+                let (history, tags, marker): (Vec<String>, BTreeSet<String>, Option<String>) =
+                    serde_json::from_value(observations)?;
+                let mut order = Vec::new();
+                for source in history.into_iter().rev() {
+                    if super::backlog_candidate(
+                        tags.contains(&source),
+                        marker.as_ref() == Some(&source),
+                    ) {
+                        order.push(source);
+                    }
+                }
+                Ok(json!(order))
+            }
+            "release" => {
+                let (report, planned, compiler): (String, bool, Option<String>) =
+                    serde_json::from_value(observations)?;
+                Ok(json!(
+                    match (report.as_str(), planned, compiler.as_deref()) {
+                        ("published", false, None) => "skip",
+                        ("missing" | "staged", false, None) => "plan",
+                        ("missing" | "staged", true, Some("published")) => "ready",
+                        ("missing" | "staged", true, Some("missing" | "staged" | "legacy")) =>
+                            "parent",
+                        _ => return Err("invalid report publication".into()),
+                    }
+                ))
+            }
+            "pending" => {
+                type Parent = (u64, u64, String, Option<String>);
+                let (compiler, saved, parent): (String, Option<(u64, u64)>, Option<Parent>) =
+                    serde_json::from_value(observations)?;
+                if !matches!(compiler.as_str(), "missing" | "staged" | "legacy") {
+                    return Err("invalid pending compiler".into());
+                }
+                let (saved, minimum) = saved.unwrap_or((0, 0));
+                if let Some((run, attempt, status, conclusion)) = parent {
+                    if !super::parent_attempt(run, attempt, saved, minimum) {
+                        return Ok(json!("stale"));
+                    }
+                    if live_session(&status, conclusion.is_some()) {
+                        return Ok(json!("compiler-active"));
+                    }
+                    if status == "completed" && conclusion.as_deref() != Some("success") {
+                        return Ok(json!("compiler-failed"));
+                    }
+                }
+                Ok(json!(format!("compiler-{compiler}")))
+            }
+            "current" => {
+                let rows: Vec<(String, u64, u64)> = serde_json::from_value(observations)?;
+                if rows.is_empty() {
+                    return Ok(json!("published"));
+                }
+                let mut order: Vec<_> = (0..rows.len()).collect();
+                if rows
+                    .iter()
+                    .any(|(start, run, attempt)| start.is_empty() || *run == 0 || *attempt == 0)
+                {
+                    return Err("invalid compiler identity".into());
+                }
+                order.sort_by_key(|&i| std::cmp::Reverse((&rows[i].0, rows[i].1)));
+                Ok(json!(order))
+            }
+            "writer" => {
+                let (attempt, pinned, current, started): (
+                    u64,
+                    Option<bool>,
+                    Option<bool>,
+                    Option<bool>,
+                ) = serde_json::from_value(observations)?;
+                if attempt == 0 {
+                    return Err("missing attempt".into());
+                }
+                Ok(json!(match (attempt, pinned, current, started) {
+                    (1, None, None, None) => "pin",
+                    (1, Some(true), None, None) => "session",
+                    (_, Some(pin), Some(active), None)
+                        if super::durable_writer(attempt, pin, active) =>
+                        "admit",
+                    (_, _, _, None) => "jobs",
+                    (_, _, _, Some(true)) => "await",
+                    (_, _, _, Some(false)) => "next",
+                }))
+            }
+            _ => Err("invalid report phase".into()),
+        }
+    }
+
+    fn live_session(status: &str, concluded: bool) -> bool {
+        let live = matches!(
+            status,
+            "in_progress" | "waiting" | "pending" | "queued" | "requested"
+        );
+        super::active_session(true, live, concluded)
+    }
+
     fn session(request: Value) -> Result<Value, Box<dyn Error>> {
         type State = (u64, u64, u64, u64, String, Option<String>);
         let (run, attempt, observed, current, status, conclusion): State =
             serde_json::from_value(request)?;
         let same = super::same_session(run, attempt, observed, current);
-        let live = matches!(
-            status.as_str(),
-            "in_progress" | "waiting" | "pending" | "queued" | "requested"
-        );
         Ok(json!(
-            if super::active_session(same, live, conclusion.is_some()) {
+            if same && live_session(&status, conclusion.is_some()) {
                 "active"
             } else if same {
                 "ended"
@@ -801,6 +920,7 @@ mod native {
                 }
                 "report-plan-job" => plan_job(request).unwrap_or(Value::Null),
                 "report-session" => session(request).unwrap_or(Value::Null),
+                "report-phase" => phase(request).unwrap_or(Value::Null),
                 "report-worker-owner" => worker_owner(request).unwrap_or(Value::Null),
                 "report-writer" => writer(request).unwrap_or(Value::Null),
                 "report-plan-artifact" => plan_artifact(request).unwrap_or(Value::Null),

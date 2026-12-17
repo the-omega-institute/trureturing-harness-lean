@@ -1946,6 +1946,60 @@ for line in sys.stdin:
             output.read_line(&mut line).unwrap();
             serde_json::from_str::<Value>(&line).unwrap()
         };
+        let mut phase = |step, rows| check("report-phase", json!([step, rows]));
+        assert_eq!(
+            phase(
+                "backlog",
+                json!([
+                    ["new", "other", "old", "base"],
+                    ["base", "old", "new", "side"],
+                    "base"
+                ])
+            ),
+            json!(["old", "new"])
+        );
+        for (rows, outcome) in [
+            (json!(["published", false, null]), "skip"),
+            (json!(["missing", false, null]), "plan"),
+            (json!(["staged", true, "legacy"]), "parent"),
+            (json!(["missing", true, "published"]), "ready"),
+        ] {
+            assert_eq!(phase("release", rows), outcome);
+        }
+        assert!(phase("release", json!(["bad", true, "published"])).is_null());
+        for (row, outcome) in [
+            (json!(null), "compiler-staged"),
+            (json!([42, 1, "in_progress", null]), "stale"),
+            (json!([42, 2, "waiting", null]), "compiler-active"),
+            (json!([43, 1, "in_progress", null]), "compiler-active"),
+            (json!([42, 3, "completed", "failure"]), "compiler-failed"),
+            (json!([42, 3, "completed", "success"]), "compiler-staged"),
+        ] {
+            assert_eq!(phase("pending", json!(["staged", [42, 2], row])), outcome);
+        }
+        assert_eq!(phase("current", json!([])), "published");
+        assert_eq!(
+            phase(
+                "current",
+                json!([["01", 12, 1], ["02", 13, 2], ["02", 14, 1]])
+            ),
+            json!([2, 1, 0])
+        );
+        assert!(phase("current", json!([["01", 0, 1]])).is_null());
+        for (row, outcome) in [
+            (json!([1, null, null, null]), "pin"),
+            (json!([1, true, null, null]), "session"),
+            (json!([1, true, true, null]), "admit"),
+            (json!([1, false, null, null]), "jobs"),
+            (json!([1, true, false, null]), "jobs"),
+            (json!([2, null, null, null]), "jobs"),
+            (json!([2, true, true, null]), "jobs"),
+            (json!([2, null, null, true]), "await"),
+            (json!([2, null, null, false]), "next"),
+        ] {
+            assert_eq!(phase("writer", row), outcome);
+        }
+        assert!(phase("writer", json!([0, null, null, null])).is_null());
         for status in ["requested", "queued", "pending", "waiting", "in_progress"] {
             assert_eq!(
                 check("report-session", json!([42, 2, 42, 2, status, null])),

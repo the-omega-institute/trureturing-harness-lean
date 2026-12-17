@@ -138,6 +138,42 @@ fn plan_bound(schema: bool, source: bool, version: bool, compiler: bool, dag: bo
     schema && source && version && compiler && dag
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(same => ensures
+    same <==> (0 < run == observed && 0 < attempt == current),
+))]
+fn same_session(run: u64, attempt: u64, observed: u64, current: u64) -> bool {
+    run > 0 && run == observed && attempt > 0 && attempt == current
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(active => ensures
+    active <==> (same && live && !concluded),
+))]
+fn active_session(same: bool, live: bool, concluded: bool) -> bool {
+    same && live && !concluded
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(started => ensures
+    started <==> (same && writer && runner > 0),
+))]
+fn writer_started(same: bool, writer: bool, runner: u64) -> bool {
+    same && writer && runner > 0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid <==> (count == 1 && id > 0 && !expired && digest && start <= created <= end),
+))]
+fn plan_lifetime(
+    count: usize,
+    id: u64,
+    expired: bool,
+    digest: bool,
+    start: i64,
+    created: i64,
+    end: i64,
+) -> bool {
+    count == 1 && id > 0 && !expired && digest && start <= created && created <= end
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -333,6 +369,74 @@ mod native {
         } else {
             Ok(json!("wait"))
         }
+    }
+
+    fn session(request: Value) -> Result<Value, Box<dyn Error>> {
+        type State = (u64, u64, u64, u64, String, Option<String>);
+        let (run, attempt, observed, current, status, conclusion): State =
+            serde_json::from_value(request)?;
+        let same = super::same_session(run, attempt, observed, current);
+        let live = matches!(
+            status.as_str(),
+            "in_progress" | "waiting" | "pending" | "queued" | "requested"
+        );
+        Ok(json!(
+            if super::active_session(same, live, conclusion.is_some()) {
+                "active"
+            } else if same {
+                "ended"
+            } else {
+                "changed"
+            }
+        ))
+    }
+
+    fn writer(request: Value) -> Result<Value, Box<dyn Error>> {
+        type Job = (u64, u64, String, Option<u64>);
+        let (run, attempt, jobs): (u64, u64, Vec<Job>) = serde_json::from_value(request)?;
+        Ok(json!(jobs.iter().any(
+            |(observed, current, name, runner)| {
+                let name = name.strip_prefix("writer / ").unwrap_or(name);
+                let role =
+                    matches!(name, "pin" | "deployment / status") || name.starts_with("publish / ");
+                super::writer_started(
+                    super::same_session(run, attempt, *observed, *current),
+                    role,
+                    runner.unwrap_or(0),
+                )
+            }
+        )))
+    }
+
+    fn plan_artifact(request: Value) -> Result<Value, Box<dyn Error>> {
+        // The caller normalizes GitHub timestamps to UTC microseconds.
+        let (run, start, end, rows): (u64, i64, i64, Vec<Value>) = serde_json::from_value(request)?;
+        if run == 0 {
+            return Err("missing compiler run".into());
+        }
+        let name = format!("module-plan-{run}");
+        let matching: Vec<_> = rows.iter().filter(|r| r["name"] == name).collect();
+        let Some(row) = matching.first() else {
+            return Ok(json!("wait"));
+        };
+        let id = row["id"].as_u64().ok_or("missing artifact id")?;
+        let digest = row["digest"].as_str().ok_or("missing digest")?;
+        let expired = row["expired"].as_bool().ok_or("missing expiry")?;
+        let created = row["created"].as_i64().ok_or("missing creation time")?;
+        if !super::plan_lifetime(
+            matching.len(),
+            id,
+            expired,
+            digest
+                .strip_prefix("sha256:")
+                .is_some_and(|s| policy::report_digest(s.as_bytes())),
+            start,
+            created,
+            end,
+        ) {
+            return Err("invalid compiler plan artifact".into());
+        }
+        Ok(json!({"artifact_id":id,"digest":digest}))
     }
 
     fn plan_source(request: Value) -> Result<Value, Box<dyn Error>> {
@@ -555,6 +659,9 @@ mod native {
                 "report-workers" => workers(request).unwrap_or(Value::Null),
                 "report-wave" => wave(request).unwrap_or(Value::Null),
                 "report-plan-job" => plan_job(request).unwrap_or(Value::Null),
+                "report-session" => session(request).unwrap_or(Value::Null),
+                "report-writer" => writer(request).unwrap_or(Value::Null),
+                "report-plan-artifact" => plan_artifact(request).unwrap_or(Value::Null),
                 "report-plan-source" => plan_source(request).unwrap_or(Value::Null),
                 "report-index" => published_reports(request).unwrap_or(Value::Null),
                 "report-owners" => compiler_owners(request).unwrap_or(Value::Null),

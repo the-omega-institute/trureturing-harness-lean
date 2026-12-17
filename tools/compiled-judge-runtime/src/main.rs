@@ -7,6 +7,7 @@ mod frontier;
 mod inputs;
 mod oom_guard;
 mod policy;
+mod report_ready;
 mod report_shard;
 mod report_source;
 mod report_trace;

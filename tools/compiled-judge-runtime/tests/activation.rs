@@ -2145,6 +2145,69 @@ for line in sys.stdin:
                 expected
             );
         }
+        let mut check = |op: &str, request, expected| {
+            writeln!(input, "{}", json!([op, request])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                expected
+            );
+        };
+        let plan = "report-ready-wave";
+        let mut request = json!([2, 4, {"a":["a"], "b":["b"], "c":["d"]}, ["a","b"], ["x"], ["y"],
+            ["b"], {"shard":["a","x"], "done":["z"]}, ["done"],
+            [["busy",["b"]],["cold",["c"]],["taken",["a"]],["reuse",["y","z"]]], {}]);
+        let pack = json!({"modules":["a","x"],"owners":["shard"]});
+        check(
+            plan,
+            request.clone(),
+            json!([pack, {"modules":["y","z"],"owners":[],"units":["reuse"]}]),
+        );
+        request[0] = json!(1);
+        check(plan, request.clone(), json!([pack]));
+        request[0] = json!(65);
+        check(plan, request, json!(null));
+        check(
+            plan,
+            json!([1, 4, {}, [], [], [], [], {}, [], [], {}]),
+            json!([]),
+        );
+        check(
+            plan,
+            json!([1, 4, {}, [], [], [], [], {}, ["missing"], [], {}]),
+            json!(null),
+        );
+        let large: Vec<_> = (0..65).map(|i| format!("M{i:02}")).collect();
+        check(
+            plan,
+            json!([1, 4, {}, [], [], large, [], {}, [], null, {"owner":large}]),
+            json!([{"modules":&large[..64], "owners":[]}]),
+        );
+        check(
+            plan,
+            json!([2, 2, {}, [], large, ["x","y"], [], {"a":large,"b":["x"],"c":["y"]},
+            [], [], {}]),
+            json!([{"modules": ([large.as_slice(), &["x".to_string()]].concat()), "owners":["a","b"]},
+                {"modules":["y"], "owners":["c"]}]),
+        );
+        let reads = "report-group-reads";
+        let a = json!(["a", [["A", "s1"]]]);
+        let b = json!(["b", [["B", "s2"]]]);
+        let c = json!(["c", [["C", "s1"]]]);
+        let d = json!(["d", [["D", "s2"]]]);
+        let cold = json!(["cold", [["E", null]]]);
+        let mixed = json!(["mixed", [["F", "s3"], ["G", null]]]);
+        check(
+            reads,
+            json!([[a, cold, b], [c, d, mixed]]),
+            json!([
+                [["a", "cold", "c"], ["A", "C", "E"]],
+                [["b", "d", "mixed"], ["B", "D", "F", "G"]]
+            ]),
+        );
+        check(reads, json!([[b], [a]]), json!([]));
+        check(reads, json!([[a], [a]]), json!(null));
         drop(input);
         assert!(child.wait().unwrap().success());
     }

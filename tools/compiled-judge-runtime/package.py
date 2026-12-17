@@ -19,6 +19,8 @@ BUILD_REVISION = "beac0d256a8e748a1ec0ea8e37c4840190463162"
 PREPARE_REVISION = "50ebb299a24d9f9b46ba2c280def6783ae619cb4"
 REPORT_REVISION = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4"
 REPORT_FACETS = Path("tools/scripts/worktree/lean_generation_facets.py")
+INVENTORY_REVISION = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d"
+REPORT_INVENTORY = REPORT_FACETS.with_name("lean_artifact_inventory.py")
 REPORT_READERS = Path("pr-report-readers")
 PREPARE_ROOT = Path("tools/lean-inspector")
 PREPARE_DRIVERS = {"build_inputs.py": "cache_prepare_inputs.py", "native.py": "cache_prepare_native.py"}
@@ -186,9 +188,11 @@ def main():
                 (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
             report_source = stage / "report"
             extract(args.tools_git.resolve(), report_source, [REPORT_FACETS], revision=REPORT_REVISION)
+            extract(args.tools_git.resolve(), report_source, [REPORT_INVENTORY], revision=INVENTORY_REVISION)
             readers = payload / REPORT_READERS
             readers.mkdir()
             (report_source / REPORT_FACETS).rename(readers / REPORT_FACETS.name)
+            (report_source / REPORT_INVENTORY).rename(readers / REPORT_INVENTORY.name)
             shutil.copyfile(Path(__file__).with_name("restore_pr_reports.py"), readers / "restore_pr_reports.py")
             sdk = publish(managed_source, payload)
             provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
@@ -198,6 +202,8 @@ def main():
                                                 "drivers": PREPARE_DRIVERS}
             provenance["pr_report_reader"] = {"revision": REPORT_REVISION, "source_path": str(REPORT_FACETS),
                                               "installed_path": str(REPORT_READERS / REPORT_FACETS.name)}
+            provenance["report_inventory"] = {"revision": INVENTORY_REVISION, "source_path": str(REPORT_INVENTORY),
+                                              "installed_path": str(REPORT_READERS / REPORT_INVENTORY.name)}
             shutil.copyfile(RUNTIME_FILES, payload / RUNTIME_FILES.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")

@@ -17,6 +17,38 @@ fn matches_run(
     workflow && title && bot && dispatched && dev && repository && head
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(delay => ensures
+    (delay > 0) == (matches == 0 && observed < 5),
+    delay <= 40,
+    matches == 0 && observed == 0 ==> delay == 1,
+    matches == 0 && observed == 1 ==> delay == 4,
+    matches == 0 && observed == 2 ==> delay == 10,
+    matches == 0 && observed == 3 ==> delay == 20,
+    matches == 0 && observed == 4 ==> delay == 40
+))]
+fn lookup_delay(observed: u64, matches: usize) -> u64 {
+    if matches != 0 || observed >= 5 {
+        0
+    } else if observed == 0 {
+        1
+    } else if observed == 1 {
+        4
+    } else if observed == 2 {
+        10
+    } else if observed == 3 {
+        20
+    } else {
+        40
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (1 <= observed && observed <= 5 && matches == 1 && identifier > 0)
+))]
+fn confirmed_child(observed: u64, matches: usize, identifier: u64) -> bool {
+    observed > 0 && observed <= 5 && matches == 1 && identifier > 0
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (expected == actual && first && unique)
 ))]
@@ -192,13 +224,33 @@ pub(crate) mod runtime {
         Ok(json!({"results":outcomes}))
     }
 
-    fn execute(path: &OsStr, select: bool) -> Result<Value> {
+    fn resolve(dispatch: &Dispatch, observed: u64, ids: &[u64]) -> Result<Value> {
+        if observed > 5 || (observed == 0 && !ids.is_empty()) {
+            return Err("invalid compiler run observation".into());
+        }
+        // An uncertain POST can only be followed by reads. Never choose the first
+        // of several matching rows, even if two pages report the same identifier.
+        let delay = lookup_delay(observed, ids.len());
+        if delay != 0 {
+            return Ok(json!({"delay":delay, "poll":observed+1}));
+        }
+        let id = ids.first().copied().unwrap_or(0);
+        if confirmed_child(observed, ids.len(), id) {
+            return Ok(json!({"identifier":id}));
+        }
+        if !ids.is_empty() {
+            return Err(format!("multiple workflow runs match dispatch {}", dispatch.title).into());
+        }
+        Ok(json!({"error":format!("cannot identify the child run for {}",dispatch.title)}))
+    }
+
+    fn execute(path: &OsStr, command: &OsStr) -> Result<Value> {
         let mut request: Value = serde_json::from_slice(&fs::read(path)?)?;
         let dispatch: Dispatch = serde_json::from_value(request["dispatch"].take())?;
         if dispatch.workflow_id == 0 || dispatch.repo.is_empty() || dispatch.title.is_empty() {
             return Err("invalid compiler dispatch".into());
         }
-        if select {
+        if command == "select-compiler-runs" || command == "resolve-compiler-dispatch" {
             let rows = request["rows"].as_array().ok_or("missing compiler runs")?;
             let ids: Vec<_> = rows
                 .iter()
@@ -210,7 +262,16 @@ pub(crate) mod runtime {
                         .ok_or("missing compiler run id")
                 })
                 .collect::<std::result::Result<_, _>>()?;
-            Ok(json!(ids))
+            if command == "select-compiler-runs" {
+                return Ok(json!(ids));
+            }
+            let observed = request["poll"]
+                .as_u64()
+                .ok_or("missing compiler poll number")?;
+            if observed == 0 && !rows.is_empty() {
+                return Err("unexpected initial compiler listing".into());
+            }
+            resolve(&dispatch, observed, &ids)
         } else {
             results(&dispatch, serde_json::from_value(request)?)
         }
@@ -304,8 +365,8 @@ pub(crate) mod runtime {
         write_result(artifact(path, archive))
     }
 
-    pub fn run(path: &OsStr, select: bool) -> ExitCode {
-        write_result(execute(path, select))
+    pub fn run(path: &OsStr, command: &OsStr) -> ExitCode {
+        write_result(execute(path, command))
     }
 
     fn write_result(result: Result<Value>) -> ExitCode {

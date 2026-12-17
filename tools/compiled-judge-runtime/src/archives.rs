@@ -53,7 +53,7 @@ pub fn published_report(
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
     allowed <==> (0 < free <= 64 && count <= free),
 ))]
-fn dispatch_capacity(free: usize, count: usize) -> bool {
+pub(crate) fn dispatch_capacity(free: usize, count: usize) -> bool {
     free > 0 && free <= 64 && count <= free
 }
 
@@ -795,6 +795,10 @@ mod native {
                 "report-dispatch" => dispatch(request).unwrap_or(Value::Null),
                 "report-workers" => workers(request).unwrap_or(Value::Null),
                 "report-wave" => wave(request).unwrap_or(Value::Null),
+                "report-ready-wave" => crate::report_ready::assign(request).unwrap_or(Value::Null),
+                "report-group-reads" => {
+                    crate::report_ready::group_reads(request).unwrap_or(Value::Null)
+                }
                 "report-plan-job" => plan_job(request).unwrap_or(Value::Null),
                 "report-session" => session(request).unwrap_or(Value::Null),
                 "report-worker-owner" => worker_owner(request).unwrap_or(Value::Null),

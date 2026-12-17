@@ -145,6 +145,40 @@ fn same_session(run: u64, attempt: u64, observed: u64, current: u64) -> bool {
     run > 0 && run == observed && attempt > 0 && attempt == current
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (same && protected && running && revision && trigger),
+))]
+fn report_parent(
+    same: bool,
+    protected: bool,
+    running: bool,
+    revision: bool,
+    trigger: bool,
+) -> bool {
+    same && protected && running && revision && trigger
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (bound && named && source && !expired && digest),
+))]
+fn report_assignment(bound: bool, named: bool, source: bool, expired: bool, digest: bool) -> bool {
+    bound && named && source && !expired && digest
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (same && phase && running && started <= created),
+))]
+fn report_coordinator(same: bool, phase: bool, running: bool, started: i64, created: i64) -> bool {
+    same && phase && running && started <= created
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (coordinators == 1 && revisions == 1),
+))]
+fn report_owner(coordinators: usize, revisions: usize) -> bool {
+    coordinators == 1 && revisions == 1
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(active => ensures
     active <==> (same && live && !concluded),
 ))]
@@ -369,6 +403,109 @@ mod native {
         } else {
             Ok(json!("wait"))
         }
+    }
+
+    fn worker_owner(request: Value) -> Result<Value, Box<dyn Error>> {
+        const REPO: &str = "the-omega-institute/trureturing";
+        type Job = (String, u64, u64, String, Option<i64>);
+        type Batch = (String, Option<String>, bool, u64, String, String, i64);
+        type Request = (
+            u64,
+            u64,
+            String,
+            u64,
+            Option<String>,
+            Value,
+            Option<Batch>,
+            Option<Vec<Job>>,
+        );
+        let (run, attempt, phase, batch, source, parent, artifact, jobs): Request =
+            serde_json::from_value(request)?;
+        let revision = |sha: &str| {
+            sha.len() == 40
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let number = |key: &str| parent[key].as_u64().unwrap_or(0);
+        let event = &parent["event"];
+        let trigger = event == "schedule"
+            || event == "workflow_run"
+            || (event == "workflow_dispatch"
+                && parent["actor"]["login"] == "loning"
+                && parent["triggering_actor"]["login"] == "loning");
+        let protected = parent["path"] == ".github/workflows/report-release-publish.yml"
+            && parent["repository"]["full_name"] == REPO
+            && parent["head_repository"]["full_name"] == REPO
+            && parent["head_branch"] == "dev";
+        let head = parent["head_sha"]
+            .as_str()
+            .ok_or("missing owner revision")?;
+        if batch == 0
+            || !matches!(phase.as_str(), "current" | "backlog")
+            || !super::report_parent(
+                super::same_session(run, attempt, number("id"), number("run_attempt")),
+                protected,
+                parent["status"] == "in_progress",
+                revision(head),
+                trigger,
+            )
+        {
+            return Err("invalid report publisher".into());
+        }
+        // Validate in fetch order. A partial response cannot authorize publication.
+        let Some((prefix, annotation, expired, owner, sha, digest, created)) = artifact else {
+            if jobs.is_some() {
+                return Err("missing report assignment".into());
+            }
+            return Ok(json!("parent"));
+        };
+        if !super::report_assignment(
+            owner == run && sha == head,
+            prefix == format!("report-work-{phase}-{attempt}-{batch}"),
+            annotation.is_none() || annotation == source,
+            expired,
+            digest
+                .strip_prefix("sha256:")
+                .is_some_and(|s| policy::report_digest(s.as_bytes())),
+        ) {
+            return Err("invalid report assignment".into());
+        }
+        let Some(jobs) = jobs else {
+            return Ok(json!("artifact"));
+        };
+        let workflow = format!("{REPO}/.github/workflows/ci-lean-report-source.yml@");
+        let revisions: BTreeSet<_> = parent["referenced_workflows"]
+            .as_array()
+            .ok_or("missing workflows")?
+            .iter()
+            .filter_map(|item| {
+                let sha = item["sha"].as_str()?;
+                (revision(sha)
+                    && item["ref"] == "refs/heads/dev"
+                    && item["path"] == format!("{workflow}{sha}"))
+                .then_some(sha)
+            })
+            .collect();
+        let job = format!("{phase} / coordinate");
+        let owners = jobs
+            .iter()
+            .filter(|(name, id, current, status, start)| {
+                start.is_some_and(|started| {
+                    super::report_coordinator(
+                        super::same_session(run, attempt, *id, *current),
+                        name.strip_prefix("writer / ").unwrap_or(name) == job,
+                        status == "in_progress",
+                        started,
+                        created,
+                    )
+                })
+            })
+            .count();
+        if !super::report_owner(owners, revisions.len()) {
+            return Err("ambiguous report ownership".into());
+        }
+        Ok(json!(revisions.first()))
     }
 
     fn session(request: Value) -> Result<Value, Box<dyn Error>> {
@@ -660,6 +797,7 @@ mod native {
                 "report-wave" => wave(request).unwrap_or(Value::Null),
                 "report-plan-job" => plan_job(request).unwrap_or(Value::Null),
                 "report-session" => session(request).unwrap_or(Value::Null),
+                "report-worker-owner" => worker_owner(request).unwrap_or(Value::Null),
                 "report-writer" => writer(request).unwrap_or(Value::Null),
                 "report-plan-artifact" => plan_artifact(request).unwrap_or(Value::Null),
                 "report-plan-source" => plan_source(request).unwrap_or(Value::Null),

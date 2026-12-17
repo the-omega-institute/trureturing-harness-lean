@@ -1847,6 +1847,88 @@ for line in sys.stdin:
         assert!(replies[3..].iter().all(|value| value.is_null()));
     }
 
+    fn report_worker_owner() {
+        use serde_json::{json, Value};
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut check = |request: &Value| {
+            writeln!(input, "{}", json!(["report-worker-owner", request])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let repo = "the-omega-institute/trureturing";
+        let workflow = |sha: &str| {
+            json!({
+            "path":format!("{repo}/.github/workflows/ci-lean-report-source.yml@{sha}"),
+            "sha":sha,"ref":"refs/heads/dev"})
+        };
+        let revision = "f".repeat(40);
+        let source = "e".repeat(40);
+        let head = "c".repeat(40);
+        let parent = json!({"id":42,"run_attempt":2,"path":".github/workflows/report-release-publish.yml",
+            "repository":{"full_name":repo},"head_repository":{"full_name":repo},"head_branch":"dev",
+            "head_sha":head,"status":"in_progress","event":"workflow_run",
+            "referenced_workflows":[workflow(&revision), workflow(&revision)]});
+        let mut args = json!([42, 2, "current", 1, source, parent, null, null]);
+        assert_eq!(check(&args), "parent");
+        args[6] = json!([
+            "report-work-current-2-1",
+            source,
+            false,
+            42,
+            head,
+            format!("sha256:{}", "d".repeat(64)),
+            10
+        ]);
+        assert_eq!(check(&args), "artifact");
+        let job = json!(["writer / current / coordinate", 42, 2, "in_progress", 10]);
+        args[7] = json!([job, ["pin", 42, 2, "queued", null]]);
+        assert_eq!(check(&args), revision);
+        for (field, value) in [
+            ("/5/id", json!(41)),
+            ("/5/run_attempt", json!(3)),
+            ("/5/status", json!("completed")),
+            ("/5/head_branch", json!("fork")),
+            ("/5/event", json!("workflow_dispatch")),
+            ("/5/head_repository/full_name", json!("fork/repo")),
+            (
+                "/5/referenced_workflows",
+                json!([workflow(&source), workflow(&revision)]),
+            ),
+            ("/6/0", json!("report-work-backlog-2-1")),
+            ("/6/1", json!(head)),
+            ("/6/2", json!(true)),
+            ("/6/3", json!(7)),
+            ("/6/4", json!(source)),
+            ("/6/5", json!("invalid")),
+            ("/7", json!([job, job])),
+            ("/7/0/0", json!("backlog / coordinate")),
+            ("/7/0/2", json!(1)),
+            ("/7/0/3", json!("completed")),
+            ("/7/0/4", json!(11)),
+        ] {
+            let mut denied = args.clone();
+            *denied.pointer_mut(field).unwrap() = value;
+            assert!(check(&denied).is_null(), "{field}");
+        }
+        args[6][1] = Value::Null;
+        args[5]["event"] = json!("workflow_dispatch");
+        args[5]["actor"] = json!({"login":"loning"});
+        args[5]["triggering_actor"] = json!({"login":"loning"});
+        args[7][0][0] = json!("current / coordinate");
+        assert_eq!(check(&args), revision);
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
     fn report_session() {
         use serde_json::{json, Value};
         let f = Fixture::new();
@@ -2493,6 +2575,7 @@ for line in sys.stdin:
             report_dispatch,
             report_workers,
             report_session,
+            report_worker_owner,
             report_plan,
             report_publication,
             report_traces,

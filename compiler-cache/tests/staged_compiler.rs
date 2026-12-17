@@ -398,6 +398,37 @@ fn compiler_job_outcomes() {
         ),
         Some(json!([91]))
     );
+    let resolve = |poll: u64, rows: Value| {
+        call(
+            "resolve-compiler-dispatch",
+            json!({"dispatch":dispatch,"poll":poll,"rows":rows}),
+        )
+    };
+    for (n, delay) in [1, 4, 10, 20, 40].into_iter().enumerate() {
+        let listing = if n == 0 { json!([]) } else { json!(&rows[1..]) };
+        assert_eq!(
+            resolve(n as u64, listing),
+            Some(json!({"poll":n+1,"delay":delay}))
+        );
+    }
+    for poll in 1..=5 {
+        assert_eq!(resolve(poll, json!(rows)), Some(json!({"identifier":91})));
+    }
+    let missing = resolve(5, json!([])).unwrap();
+    assert_eq!(
+        missing,
+        json!({"error":"cannot identify the child run for Compiler release 1/1/2 matrix"})
+    );
+    assert!(resolve(0, json!(rows)).is_none());
+    assert!(resolve(6, json!([])).is_none());
+    assert!(resolve(1, json!([row, row])).is_none());
+    let mut other = row.clone();
+    other["id"] = json!(92);
+    assert!(resolve(5, json!([row, other])).is_none());
+    for bad in [json!(null), json!(0), json!(-1), json!(true), json!("92")] {
+        other["id"] = bad;
+        assert!(resolve(2, json!([other])).is_none());
+    }
     let poll = |req: Value| call("compiler-job-results", req);
     let mut request =
         json!({"identifier":91,"matrix":true,"batches":[2,3],"dispatch":dispatch,"row":null});

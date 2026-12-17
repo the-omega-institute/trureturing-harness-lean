@@ -44,6 +44,56 @@ fn published_reports(request: Value) -> Result<Value, Box<dyn Error>> {
     Ok(json!([groups, candidates, reasons]))
 }
 
+fn compiler_owners(request: Value) -> Result<Value, Box<dyn Error>> {
+    type Groups = BTreeMap<String, Value>;
+    type Current = BTreeMap<String, Option<String>>;
+    let (mathlib, version, groups, current): (String, String, Groups, Current) =
+        serde_json::from_value(request)?;
+    let mut keys = BTreeMap::new();
+    let mut requested = BTreeSet::new();
+    let mut prefixes = BTreeSet::new();
+    for (owner, group) in groups {
+        if !crate::inputs::report_name(&owner) {
+            return Err("invalid report owner".into());
+        }
+        let members = group["members"]
+            .as_object()
+            .ok_or("missing owner members")?;
+        for (name, value) in members {
+            let key = value.as_str().ok_or("invalid owner key")?;
+            let matching = current.get(name).and_then(|v| v.as_deref()) == Some(key);
+            let selected = policy::owner_member(
+                crate::inputs::report_name(name),
+                !keys.contains_key(name),
+                key.as_bytes(),
+                matching,
+            )
+            .ok_or("invalid canonical report member inputs")?;
+            keys.insert(name.clone(), key.to_owned());
+            if selected {
+                requested.insert(name.clone());
+                prefixes.insert(owner.clone());
+                // Physical shards can split the planned owner at any namespace boundary.
+                let mut prefix = name.as_str();
+                loop {
+                    prefixes.insert(prefix.to_owned());
+                    let Some((parent, _)) = prefix.rsplit_once('.') else {
+                        break;
+                    };
+                    prefix = parent;
+                }
+            }
+        }
+    }
+    let mut expected = BTreeSet::new();
+    for prefix in prefixes {
+        expected.insert(format!("{version}-{prefix}.tar.gz-report"));
+        expected.insert(format!("{mathlib}-{prefix}.tar.gz-report"));
+        expected.insert(format!("{mathlib}-{prefix}-report"));
+    }
+    Ok(json!([keys, requested, expected]))
+}
+
 fn candidates(rows: Vec<Candidate>) -> Value {
     // Preserve Release priority for matching mirrors. Never select a group
     // whose verified sources disagree on the archive address.
@@ -93,6 +143,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "report-traces" => crate::report_trace::inspect(request).unwrap_or(Value::Null),
             "report-row" => crate::inputs::shard_row(request).unwrap_or(Value::Null),
             "report-index" => published_reports(request).unwrap_or(Value::Null),
+            "report-owners" => compiler_owners(request).unwrap_or(Value::Null),
             "report-hash-stream" => {
                 crate::report_trace::read(&mut reader, request).unwrap_or(Value::Null)
             }

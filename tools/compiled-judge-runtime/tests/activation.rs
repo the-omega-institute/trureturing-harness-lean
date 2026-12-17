@@ -58,6 +58,7 @@ mod controls {
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
+    const PR_INVENTORY: &str = "pr-report-readers/lean_artifact_inventory.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
@@ -119,7 +120,13 @@ mod controls {
                 .lines()
                 .chain(FROZEN_INPUTS.lines())
                 .chain(ARCHIVE_INPUTS.lines())
-                .chain([CACHE_INPUTS, CACHE_NATIVE, PR_RESTORE, PR_FACETS])
+                .chain([
+                    CACHE_INPUTS,
+                    CACHE_NATIVE,
+                    PR_RESTORE,
+                    PR_FACETS,
+                    PR_INVENTORY,
+                ])
             {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -190,6 +197,9 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 .env("FAKE_HOST", &self.host)
                 .env("FAKE_BIN", &self.bin)
                 .env("FAKE_PACKAGE", &self.package)
+                .env("TRURETURING_CACHE_RUNTIME_HOST", "inherited")
+                .env("TRURETURING_CACHE_RUNTIME_PACKAGE", "inherited")
+                .env("TRURETURING_CACHE_RUNTIME_FILES", "inherited")
                 .env(CONFIG, "custom mise/config")
                 .env(MARKER, "inherited marker must be cleared")
                 .env("STRATALINT_LEAN_PRODUCER_DLL", "old")
@@ -396,9 +406,12 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 process::exit(17);
             }
             "python3"
-                if args
-                    .iter()
-                    .any(|arg| arg == "--report-selection" || arg == "--with-published") =>
+                if args.iter().any(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "--report-selection" | "--with-published" | "--compilers-only"
+                    )
+                }) =>
             {
                 let retired = !host().join("Meta/tools-release.json").exists();
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
@@ -417,14 +430,44 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                         package.join("managed/StrataLint.Lean.dll")
                     );
                     assert!(package.join(PR_FACETS).is_file());
+                    assert!(package.join(PR_INVENTORY).is_file());
+                    env_assert("TRURETURING_CACHE_RUNTIME_HOST", host());
+                    env_assert("TRURETURING_CACHE_RUNTIME_PACKAGE", &package);
+                    env_assert("TRURETURING_CACHE_RUNTIME_FILES", FILES);
                     package.join(PR_RESTORE)
                 } else {
+                    for suffix in ["HOST", "PACKAGE", "FILES"] {
+                        assert!(
+                            env::var_os(format!("TRURETURING_CACHE_RUNTIME_{suffix}")).is_none()
+                        );
+                    }
                     host().join(".github/scripts/restore_report_progress.py")
                 };
                 let args = &args[usize::from(retired)..];
-                assert_eq!(args.len(), 5);
                 assert_eq!(args[0], "-B");
                 assert_eq!(Path::new(&args[1]), script);
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(
+                    host()
+                        .join("tools/scripts/worktree/lean_module_cache.py")
+                        .is_file(),
+                    retired
+                );
+                if args[4] == "--compilers-only" {
+                    assert_eq!(args[2], "--targets-file");
+                    assert_eq!(Path::new(&args[3]), host().join("compiler targets"));
+                    env_assert("LEAN_MODULE_ACTIONS_CACHE", "1");
+                    env_assert("LEAN_REPORT_CACHE_BRIDGE", "original bridge");
+                    match &args[5..] {
+                        [] => println!("compiler restore"),
+                        [flag] if flag == "--lake-seed" => {
+                            println!("compiler restore with Lake seeds")
+                        }
+                        rest => panic!("unexpected compiler restore switches: {rest:?}"),
+                    }
+                    process::exit(17);
+                }
+                assert_eq!(args.len(), 5);
                 if args[4] == "--with-published" {
                     assert_eq!(args[2], "--targets-file");
                     assert_eq!(Path::new(&args[3]), host().join("published targets"));
@@ -449,13 +492,6 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                     );
                     assert_ne!(Path::new(&args[4]), host().join("protected selection.json"));
                 }
-                assert_eq!(env::current_dir().unwrap(), host());
-                assert_eq!(
-                    host()
-                        .join("tools/scripts/worktree/lean_module_cache.py")
-                        .is_file(),
-                    retired
-                );
                 println!("consumed protected report selection");
                 process::exit(17);
             }
@@ -999,6 +1035,16 @@ with tarfile.open(first) as archive:
         .unwrap();
         fs::write(shared.join("activated.py"), "value = 42").unwrap();
         fs::write(
+            shared.join("lean_artifact_inventory.py"),
+            "raise RuntimeError('shared inventory')",
+        )
+        .unwrap();
+        fs::write(
+            readers.join("lean_artifact_inventory.py"),
+            "registry = 'LeanInformationAudit.TemplateEnrollment'",
+        )
+        .unwrap();
+        fs::write(
             readers.join("lean_generation_facets.py"),
             "from activated import value",
         )
@@ -1008,6 +1054,8 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path.cwd() / "tools/scripts/worktree"))
 from lean_generation_facets import value
+from lean_artifact_inventory import registry
+assert registry == "LeanInformationAudit.TemplateEnrollment"
 assert value == 42 and sys.argv[1:] == ["--actions-only", "--report-selection", "protected selection"]
 sys.exit(17)
 "#).unwrap();
@@ -1052,6 +1100,53 @@ sys.exit(17)
             if !aggregate {
                 fs::remove_file(f.package.join(PR_FACETS)).unwrap();
                 Fixture::assert_run(invoke(&targets), 1, "lean_generation_facets.py");
+            }
+        }
+    }
+
+    fn hosted_compiler_restore() {
+        for aggregate in [true, false] {
+            let f = Fixture::new();
+            symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
+            if aggregate {
+                fs::write(f.host.join("Meta/tools-release.json"), "pinned tools").unwrap();
+            }
+            fs::write(f.host.join("compiler targets"), "D5.Example\n").unwrap();
+            for (event, job, expected) in [
+                (
+                    "pull_request",
+                    "current",
+                    "compiler restore with Lake seeds",
+                ),
+                ("push", "current", "compiler restore"),
+                ("pull_request", "worker", "compiler restore"),
+            ] {
+                let result = f
+                    .runtime()
+                    .env("GITHUB_EVENT_NAME", event)
+                    .env("GITHUB_JOB", job)
+                    .env("LEAN_REPORT_CACHE_BRIDGE", "original bridge")
+                    .args(["restore-compilers", "compiler targets"])
+                    .output()
+                    .unwrap();
+                assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+                Fixture::assert_run(result, 17, "");
+            }
+            Fixture::assert_run(
+                f.runtime().arg("restore-compilers").output().unwrap(),
+                2,
+                "Usage:",
+            );
+            if !aggregate {
+                fs::remove_file(f.package.join(PR_INVENTORY)).unwrap();
+                Fixture::assert_run(
+                    f.runtime()
+                        .args(["restore-compilers", "compiler targets"])
+                        .output()
+                        .unwrap(),
+                    1,
+                    "lean_artifact_inventory.py",
+                );
             }
         }
     }
@@ -1618,6 +1713,62 @@ for line in sys.stdin:
         assert_eq!(replies[2], json!([[["Z", ["A", "F"]]], [], misses]));
     }
 
+    fn compiler_owner_selection() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let key = "b".repeat(64);
+        let keys = json!({"A.B.C":key,"D":key,"E":key});
+        let layout = json!({"Z":{"members":keys,"count":3}});
+        let current = json!({"A.B.C":key,"D":"old","F":key});
+        for (groups, wanted) in [
+            (layout.clone(), current.clone()),
+            (layout.clone(), json!({"D":null})),
+            (json!({"A.B.C":{"members":keys}}), current.clone()),
+            (
+                json!({"Z":{"members":keys},"Y":{"members":{"E":key}}}),
+                current.clone(),
+            ),
+            (json!({"Z":{"members":{"A..C":key}}}), current.clone()),
+            (json!({"../Z":{"members":{}}}), current.clone()),
+            (json!({"Z":{"members":{"E":"bad"}}}), current.clone()),
+            (json!({"Z":{}}), current),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!(["report-owners", ["commit", "v1", groups, wanted]])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        let mut names = Vec::new();
+        for owner in ["A", "A.B", "A.B.C", "Z"] {
+            names.push(format!("commit-{owner}-report"));
+            names.push(format!("commit-{owner}.tar.gz-report"));
+            names.push(format!("v1-{owner}.tar.gz-report"));
+        }
+        names.sort();
+        assert_eq!(replies.len(), 8);
+        assert_eq!(replies[0], json!([keys, ["A.B.C"], names]));
+        assert_eq!(replies[1], json!([keys, [], []]));
+        names.retain(|name| !name.contains("-Z"));
+        assert_eq!(replies[2], json!([keys, ["A.B.C"], names]));
+        assert!(replies[3..].iter().all(|value| value.is_null()));
+    }
+
     fn report_fingerprints() {
         use serde_json::json;
         use sha2::{Digest, Sha256};
@@ -1838,6 +1989,7 @@ for line in sys.stdin:
             cache_ensure_entries,
             isolated_report_reader,
             pr_report_selection,
+            hosted_compiler_restore,
             published_report_restore,
             report_frontiers,
             report_fact_inputs,
@@ -1846,6 +1998,7 @@ for line in sys.stdin:
             report_sources,
             report_rows_and_hash_stream,
             published_report_selection,
+            compiler_owner_selection,
             report_traces,
             report_shards,
         ] {

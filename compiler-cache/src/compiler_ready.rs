@@ -256,6 +256,10 @@ pub mod runtime {
         Ok(result)
     }
 
+    pub(crate) fn dispatch(graph: Value) -> Result<Vec<Value>, Box<dyn Error>> {
+        select(serde_json::from_value(graph)?)
+    }
+
     pub fn run(input: &OsStr) -> ExitCode {
         let batches =
             || -> Result<_, Box<dyn Error>> { select(serde_json::from_slice(&fs::read(input)?)?) };

@@ -40,6 +40,8 @@ mod lean_imports;
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 
+#[path = "../compiler_dispatch.rs"]
+mod compiler_dispatch;
 #[path = "../compiler_jobs.rs"]
 mod compiler_jobs;
 #[path = "../compiler_matrix.rs"]
@@ -835,6 +837,11 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(),[cmd,_] if cmd=="ready-compiler-batches") {
         return compiler_ready::runtime::run(&args[1]);
+    }
+    if matches!(args.as_slice(), [cmd,_] if cmd=="plan-compiler-dispatch" || cmd=="recover-compiler-dispatch" || cmd=="check-compiler-release")
+        || matches!(args.as_slice(), [cmd,_,_] if cmd=="encode-compiler-dispatch")
+    {
+        return compiler_dispatch::runtime::run(&args);
     }
     if matches!(args.as_slice(), [cmd,_] | [cmd,_,_] if cmd=="compiler-result-artifact") {
         return compiler_jobs::runtime::artifact_command(

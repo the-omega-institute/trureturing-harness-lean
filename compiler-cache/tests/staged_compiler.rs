@@ -3614,6 +3614,71 @@ fn plan_compiler_checkout() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn check_plan_registration(d: &Fixture, op: &str, command: &impl Fn(&str) -> Command) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(d.0.join("Meta/checkpoint-workspace")).unwrap();
+    d.file(
+        "Meta/checkpoint-workspace/mise.toml",
+        "# exact source profile",
+    );
+    d.file("workspace-runtime", "");
+    let mise = d.file("mise", r#"#!/bin/sh
+set -eu
+test "$MISE_CEILING_PATHS" = "$PWD/Meta"
+test "$MISE_OVERRIDE_CONFIG_FILENAMES" = mise.toml
+test -z "${TRURETURING_CACHE_RUNTIME_FILES-}${TRURETURING_CACHE_RUNTIME_HOST-}${TRURETURING_CACHE_RUNTIME_PACKAGE-}"
+case "$*" in
+    "-C $PWD/Meta/checkpoint-workspace exec http:trureturing-compiled-judge-runtime -- trureturing-compiled-judge-runtime --host-root $PWD register-workspace")
+        echo registered >> registrations
+        test "${FAIL_REGISTER-}" != 1 ;;
+    "-q -C $PWD/Meta/checkpoint-workspace which --tool http:trureturing-compiled-judge-runtime trureturing-compiled-judge-runtime")
+        echo "$PWD/workspace-runtime" ;;
+    *) exit 77 ;;
+esac
+"#);
+    fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |fail: bool| {
+        command(op)
+            .env("FAIL_REGISTER", if fail { "1" } else { "0" })
+            .env(
+                "TRURETURING_CACHE_RUNTIME_HOST",
+                d.0.canonicalize().unwrap(),
+            )
+            .env(
+                "TRURETURING_CACHE_RUNTIME_FILES",
+                "tools/lean-inspector/Poison.lean",
+            )
+            .env("TRURETURING_CACHE_RUNTIME_PACKAGE", "/untrusted")
+            .output()
+            .unwrap()
+    };
+    let registered = d.0.join("registrations");
+    let archive = d.file("Meta/tools-release.json", "invalid historical pin");
+    assert!(!run(false).status.success());
+    assert!(!registered.exists());
+    fs::remove_file(archive).unwrap();
+    std::os::unix::fs::symlink("absent", d.0.join("Meta/tools-release.json")).unwrap();
+    assert!(!run(false).status.success());
+    assert!(!registered.exists());
+    fs::remove_file(d.0.join("Meta/tools-release.json")).unwrap();
+    let failed = run(true);
+    assert!(!failed.status.success());
+    assert_eq!(fs::read_to_string(&registered).unwrap(), "registered\n");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("cannot register the source Inspector")
+    );
+    let manifest = d.file("runtime-files.txt", "");
+    assert!(!run(false).status.success());
+    fs::write(&manifest, "tools/lean-inspector/Missing.lean\n").unwrap();
+    assert!(!run(false).status.success());
+    assert_eq!(fs::read_to_string(&registered).unwrap().lines().count(), 3);
+    fs::create_dir_all(d.0.join("tools/lean-inspector")).unwrap();
+    d.file(".gitignore", "/tools/lean-inspector/\n");
+    d.file("tools/lean-inspector/Registered.lean", "");
+    fs::write(manifest, "tools/lean-inspector/Registered.lean\n").unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn compiler_checkout_with_history(mode: &str) {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -3742,6 +3807,9 @@ esac"#,
         cmd
     };
     let op = "plan-compiler-checkout";
+    if mode == "unavailable" {
+        check_plan_registration(&d, op, &command);
+    }
     let mut expected = json!({"source":source,"targets":{},"volumes":{}});
     if mode == "hit" {
         let out = command("legacy-checkpoint-keys").output().unwrap();
@@ -3807,7 +3875,12 @@ esac"#,
         "catalog\npublication-layout.json\ncompiler-plan-v2.json\n"
     );
     assert_eq!(read("outputs"), "matrix={\"lane\": []}\nhas_work=true\n");
+    let registrations = fs::read(d.0.join("registrations")).ok();
+    if mode == "unavailable" {
+        assert!(registrations.as_ref().unwrap().len() > "registered\n".len() * 3);
+    }
     let replay = command("replay-compiler-plan").output().unwrap();
+    assert_eq!(registrations, fs::read(d.0.join("registrations")).ok());
     assert!(replay.status.success(), "{replay:?}");
     assert_eq!(replay.stdout, read("compiler-plan-v2.json").as_bytes());
 }
@@ -3920,6 +3993,9 @@ esac"#,
             catalog(json!([asset(2, "publication-layout.json", &data)])),
         );
         let op = "plan-report-checkout";
+        if pending {
+            check_plan_registration(&d, op, &command);
+        }
         let file = d.file("module-plan.json", "old");
         let outputs = d.file("outputs", "");
         let writes = d.file("writes", "");

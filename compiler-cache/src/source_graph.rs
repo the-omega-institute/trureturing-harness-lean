@@ -45,6 +45,19 @@ fn from_bundle(inspector: bool, interface: bool, bound: bool) -> bool {
     inspector || (interface && !bound)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(choice => ensures
+    choice.0 == (planning && !archive && registered),
+    choice.1 == (!planning && !archive && bound),
+    !(choice.0 && choice.1),
+    archive ==> (!choice.0 && !choice.1)
+))]
+fn inspector_inputs(planning: bool, archive: bool, registered: bool, bound: bool) -> (bool, bool) {
+    (
+        planning && !archive && registered,
+        !planning && !archive && bound,
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -264,10 +277,72 @@ pub mod runtime {
         Ok(Some(binding))
     }
 
+    fn regular_pin(path: &str) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => Ok(true),
+            Ok(_) => Err(format!("invalid release pin {path}").into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn plan_files(root: &Path) -> Result<String> {
+        let profile = root.join("Meta/checkpoint-workspace");
+        installed(root, Path::new("Meta/checkpoint-workspace/mise.toml"))?;
+        let trusted = env::join_paths([&profile, &root.join(".config/mise/conf.d")])?;
+        let mise = || {
+            let mut cmd = Command::new("mise");
+            cmd.env("MISE_OVERRIDE_CONFIG_FILENAMES", "mise.toml")
+                .env("MISE_TRUSTED_CONFIG_PATHS", &trusted)
+                .env("MISE_CEILING_PATHS", root.join("Meta"))
+                .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                .env_remove("TRURETURING_CACHE_RUNTIME_HOST")
+                .env_remove("TRURETURING_CACHE_RUNTIME_PACKAGE")
+                .env_remove("TRURETURING_CACHE_RUNTIME_FILES");
+            cmd
+        };
+        const TOOL: &str = "http:trureturing-compiled-judge-runtime";
+        const DRIVER: &str = "trureturing-compiled-judge-runtime";
+        if !mise()
+            .arg("-C")
+            .arg(&profile)
+            .args(["exec", TOOL, "--", DRIVER, "--host-root"])
+            .arg(root)
+            .arg("register-workspace")
+            .stdout(Stdio::null())
+            .status()?
+            .success()
+        {
+            return Err("cannot register the source Inspector workspace".into());
+        }
+        let selected = mise()
+            .args(["-q", "-C"])
+            .arg(&profile)
+            .args(["which", "--tool", TOOL, DRIVER])
+            .output()?;
+        let runtime = PathBuf::from(std::str::from_utf8(&selected.stdout)?.trim_end());
+        if !selected.status.success() || !runtime.is_absolute() || !runtime.is_file() {
+            return Err("cannot resolve the source Inspector runtime".into());
+        }
+        let manifest = runtime.canonicalize()?.with_file_name("runtime-files.txt");
+        if !manifest.symlink_metadata()?.is_file() {
+            return Err("invalid Inspector file manifest".into());
+        }
+        let files = fs::read_to_string(manifest)?;
+        if !files
+            .lines()
+            .any(|s| Path::new(s).starts_with(INSPECTOR) && lean_file(Path::new(s)))
+        {
+            return Err("missing Inspector sources in file manifest".into());
+        }
+        Ok(files)
+    }
+
     fn inspector_sources(
         root: &Path,
         sources: &mut BTreeSet<PathBuf>,
         bound: bool,
+        manifest: Option<&str>,
     ) -> Result<bool> {
         let pin = Path::new("Meta/tools-release.json");
         let inspector = |p: &Path| {
@@ -299,10 +374,8 @@ pub mod runtime {
                 }
                 sources.insert(p);
             }
-        } else if env::var_os("TRURETURING_CACHE_RUNTIME_HOST")
-            .is_some_and(|p| Path::new(&p) == root)
-        {
-            for line in env::var("TRURETURING_CACHE_RUNTIME_FILES")?.lines() {
+        } else if let Some(files) = manifest {
+            for line in files.lines() {
                 let p = Path::new(line);
                 if inspector(p) {
                     installed(root, p)?;
@@ -321,11 +394,26 @@ pub mod runtime {
         config_dir: PathBuf,
     }
 
-    fn inventory() -> Result<Inventory> {
+    fn inventory(planning: bool) -> Result<Inventory> {
         let root = env::current_dir()?.canonicalize()?;
         if Path::new("src/OmegaChecks/strict_lake.py").is_file() {
             return Err("Omega workspaces require the overlay planner".into());
         }
+        let archive = regular_pin("Meta/tools-release.json")?;
+        let (register, inherit) = inspector_inputs(
+            planning,
+            archive,
+            planning && !archive && regular_pin("Meta/checkpoint-workspace/mise.toml")?,
+            env::var_os("TRURETURING_CACHE_RUNTIME_HOST").is_some_and(|p| Path::new(&p) == root),
+        );
+        // Registration supplies the ignored Lake package declarations used below.
+        let manifest = if register {
+            Some(plan_files(&root)?)
+        } else if inherit {
+            Some(env::var("TRURETURING_CACHE_RUNTIME_FILES")?)
+        } else {
+            None
+        };
         let binding = interface_binding(&root)?;
         let interface = binding
             .as_ref()
@@ -341,7 +429,7 @@ pub mod runtime {
         }
         let mut sources = BTreeSet::new();
         let mut roots = vec!["D5", "Reg", "src", "Trureturing.lean"];
-        if !inspector_sources(&root, &mut sources, binding.is_some())? {
+        if !inspector_sources(&root, &mut sources, binding.is_some(), manifest.as_deref())? {
             roots.push(INSPECTOR);
             if binding.is_none() {
                 roots.push(INTERFACE);
@@ -478,7 +566,11 @@ pub mod runtime {
     }
 
     pub(crate) fn graph(args: &[OsString]) -> Result<(Value, PathBuf)> {
-        let inv = inventory()?;
+        graph_for(args, false)
+    }
+
+    pub(crate) fn graph_for(args: &[OsString], planning: bool) -> Result<(Value, PathBuf)> {
+        let inv = inventory(planning)?;
         let requested: Option<Vec<String>> = if args.is_empty() {
             None
         } else {

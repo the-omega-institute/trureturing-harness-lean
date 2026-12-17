@@ -64,6 +64,45 @@ fn dispatch_lane(count: usize, overlap: bool) -> bool {
     count > 0 && !overlap
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(free => ensures
+    free.is_some() <==> (0 < cap <= 64 && active + pending <= cap),
+    free.is_some() ==> free.unwrap() == if published { 0int } else { cap - active - pending },
+))]
+fn worker_slots(cap: usize, active: usize, pending: usize, published: bool) -> Option<usize> {
+    if cap == 0 || cap > 64 || active > cap || pending > cap - active {
+        None
+    } else if published {
+        Some(0)
+    } else {
+        Some(cap - active - pending)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(done => ensures
+    done <==> (published && active == 0),
+))]
+fn worker_handoff(published: bool, active: usize) -> bool {
+    published && active == 0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(wait => ensures
+    wait == if success { 60000000000int } else { 300000000000int },
+))]
+fn worker_cooldown(success: bool) -> u64 {
+    if success {
+        60_000_000_000
+    } else {
+        300_000_000_000
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(hold => ensures
+    hold <==> (until > now),
+))]
+fn worker_reserved(until: u64, now: u64) -> bool {
+    until > now
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
     allowed <==> (canonical && 0 < count <= 64),
 ))]
@@ -152,6 +191,80 @@ mod native {
             occupied.extend(names);
         }
         Ok(json!("admit"))
+    }
+
+    fn workers(request: Value) -> Result<Value, Box<dyn Error>> {
+        // The host supplies filtered GitHub observations and monotonic nanoseconds.
+        // An absent conclusion means that the run is still live.
+        type Assignment = (Vec<String>, String);
+        type Poll = (
+            usize,
+            bool,
+            u64,
+            Vec<(u64, Assignment)>,
+            BTreeMap<String, Assignment>,
+            BTreeMap<String, u64>,
+            Vec<(u64, String, Option<String>)>,
+        );
+        let (cap, published, now, mut active, mut pending, mut cooldown, rows): Poll =
+            serde_json::from_value(request)?;
+        super::worker_slots(cap, active.len(), pending.len(), false)
+            .ok_or("invalid reservations")?;
+        let mut seen = BTreeSet::new();
+        for (modules, _) in active
+            .iter()
+            .map(|(_, assignment)| assignment)
+            .chain(pending.values())
+        {
+            if modules.is_empty() || modules.iter().any(|m| m.is_empty() || !seen.insert(m)) {
+                return Err("empty or overlapping worker assignment".into());
+            }
+        }
+        let mut runs = BTreeMap::new();
+        let mut matches = BTreeMap::new();
+        for (id, title, conclusion) in rows {
+            if id == 0 || runs.insert(id, conclusion).is_some() {
+                return Err("duplicate report run".into());
+            }
+            if pending.contains_key(&title) && matches.insert(title, id).is_some() {
+                return Err("duplicate report dispatch".into());
+            }
+        }
+        for (title, id) in &matches {
+            active.push((*id, pending.remove(title).ok_or("missing reservation")?));
+        }
+        cooldown.retain(|_, until| super::worker_reserved(*until, now));
+        let mut live = Vec::new();
+        let mut completed = Vec::new();
+        for (id, assignment) in active {
+            // Consuming a row once also rejects a late confirmation sharing an active id.
+            if let Some(conclusion) = runs.remove(&id).ok_or("missing or reused report run")? {
+                let delay = super::worker_cooldown(conclusion == "success");
+                let until = now.checked_add(delay).ok_or("invalid worker clock")?;
+                for module in assignment.0 {
+                    cooldown.insert(module, until);
+                }
+                completed.push((id, conclusion));
+            } else {
+                live.push((id, assignment));
+            }
+        }
+        let free = super::worker_slots(cap, live.len(), pending.len(), published)
+            .ok_or("invalid worker capacity")?;
+        let done = super::worker_handoff(published, live.len());
+        let mut occupied: BTreeSet<_> = cooldown.keys().collect();
+        for (modules, _) in live
+            .iter()
+            .map(|(_, assignment)| assignment)
+            .chain(pending.values())
+        {
+            occupied.extend(modules);
+        }
+        Ok(
+            json!({"active": live, "pending": pending, "cooldown": cooldown,
+            "confirmed": matches, "completed": completed,
+            "free": free, "occupied": occupied, "done": done}),
+        )
     }
 
     fn wave(request: Value) -> Result<Value, Box<dyn Error>> {
@@ -439,6 +552,7 @@ mod native {
                 "report-unit-row" => crate::inputs::unit_row(request).unwrap_or(Value::Null),
                 "report-publication" => publication(request).unwrap_or(Value::Null),
                 "report-dispatch" => dispatch(request).unwrap_or(Value::Null),
+                "report-workers" => workers(request).unwrap_or(Value::Null),
                 "report-wave" => wave(request).unwrap_or(Value::Null),
                 "report-plan-job" => plan_job(request).unwrap_or(Value::Null),
                 "report-plan-source" => plan_source(request).unwrap_or(Value::Null),

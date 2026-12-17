@@ -237,16 +237,8 @@ fn main() -> ExitCode {
             inventory(Path::new(root)).and_then(|inventory| Ok(serde_json::to_string(&inventory)?))
         }
         [mode, root] if mode == "--ledger-sources" => {
-            let root = Path::new(root);
-            let read = || -> Result<Vec<LedgerSource>> {
-                let manifest: Value =
-                    serde_json::from_slice(&fs::read(root.join("Reg/lake-manifest.json"))?)?;
-                if protected_interface::is_path(&manifest) {
-                    return protected_interface::Inputs::read(root)?.ledger();
-                }
-                Ok(inventory(root)?.ledger_sources)
-            };
-            read().and_then(|rows| Ok(serde_json::to_string(&rows)?))
+            protected_interface::ledger_sources(Path::new(root))
+                .and_then(|rows| Ok(serde_json::to_string(&rows)?))
         }
         [mode, root] if mode == "--omega-layout" => omega_interface::layout(Path::new(root))
             .and_then(|value| Ok(serde_json::to_string(&value)?)),

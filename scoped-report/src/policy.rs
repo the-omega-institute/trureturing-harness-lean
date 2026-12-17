@@ -68,4 +68,12 @@ pub fn authenticated_interface(legacy: bool, certified_git: bool, pinned: bool) 
     pinned && (legacy != certified_git)
 }
 
+/// A local Git checkout must always go through the live Git and Lake checks.
+#[allow(dead_code)]
+pub fn use_released_ledger(known_git: bool, absent: bool, overlay: bool) -> (use_release: bool)
+    ensures use_release == (known_git && absent && !overlay),
+{
+    known_git && absent && !overlay
+}
+
 }

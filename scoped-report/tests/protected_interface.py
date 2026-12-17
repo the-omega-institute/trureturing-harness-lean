@@ -12,6 +12,8 @@ CRATE = Path(__file__).resolve().parents[1]
 FIXTURE = CRATE / 'tests/fixtures/protected-reg'
 INTERFACE = Path('tools/lean-inspector-interface')
 PROFILE = CRATE/'interfaces/inspector-164.toml'
+REV = '6d62d51d68b590b4d7aece5cfe095c9bd086d0fc'
+CHECKOUT = Path('.lake/packages/leanInspectorInterface')
 FILES = {'reg_lakefile':'Reg/lakefile.toml', 'reg_manifest':'Reg/lake-manifest.json',
          'root_manifest':'lake-manifest.json'}
 SNAPSHOT = {key:(FIXTURE/path).read_text() for key,path in FILES.items()}
@@ -29,24 +31,96 @@ def rows(result):
         raise AssertionError(result.stderr.decode())
     return {row['path']:bytes(row['bytes']) for row in json.loads(result.stdout)}
 
+def git_snapshot():
+    repo = 'https://github.com/the-omega-institute/trureturing-harness-lean'
+    manifest = json.loads(SNAPSHOT['reg_manifest'])
+    package = next(p for p in manifest['packages'] if p['name'] == 'leanInspectorInterface')
+    package.pop('dir')
+    package.update(type='git', url=repo, rev=REV, inputRev=REV,
+                   subDir='reg-interface', configFile='lakefile.lean')
+    declaration = SNAPSHOT['reg_lakefile'].replace('path = "../tools/lean-inspector-interface"',
+        f'git = "{repo}"\nrev = "{REV}"\nsubDir = "reg-interface"')
+    return SNAPSHOT | dict(reg_manifest=json.dumps(manifest), reg_lakefile=declaration)
+
+def write_snapshot(root, snapshot):
+    paths = FILES | {'inspector_profile': 'Meta/inspector-manifests/mise.toml'}
+    for key, name in paths.items():
+        dest = root/name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(snapshot[key])
+
 class ProtectedInterface(unittest.TestCase):
     def test_historical_sources_and_read_only_git_snapshot(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertEqual(rows(call('--protected-ledger-sources',data=SNAPSHOT,cwd=temp)), EXPECTED)
             self.assertEqual(list(Path(temp).iterdir()), [])
-            rev='6d62d51d68b590b4d7aece5cfe095c9bd086d0fc'
-            repo='https://github.com/the-omega-institute/trureturing-harness-lean'
-            manifest=json.loads(SNAPSHOT['reg_manifest'])
-            package=next(p for p in manifest['packages'] if p['name']=='leanInspectorInterface')
-            package.pop('dir')
-            package.update(type='git',url=repo,rev=rev,inputRev=rev,subDir='reg-interface',configFile='lakefile.lean')
-            declaration=SNAPSHOT['reg_lakefile'].replace('path = "../tools/lean-inspector-interface"',
-                f'git = "{repo}"\nrev = "{rev}"\nsubDir = "reg-interface"')
-            bound=SNAPSHOT|dict(reg_manifest=json.dumps(manifest),reg_lakefile=declaration)
+            bound = git_snapshot()
             self.assertEqual(rows(call('--protected-ledger-sources',data=bound,cwd=temp)),EXPECTED)
             unknown='a'*40
-            bound.update(reg_manifest=bound['reg_manifest'].replace(rev,unknown),reg_lakefile=declaration.replace(rev,unknown))
+            for key in ('reg_manifest', 'reg_lakefile'):
+                bound[key] = bound[key].replace(REV, unknown)
             self.assertNotEqual(call('--protected-ledger-sources',data=bound,cwd=temp).returncode,0)
+
+    def test_clean_git_ledger_needs_neither_lake_nor_a_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_snapshot(root, git_snapshot())
+            self.assertEqual(rows(call('--ledger-sources', root)), EXPECTED)
+            self.assertFalse((root/'.lake').exists())
+            self.assertNotEqual(call(root).returncode, 0)
+            (root/CHECKOUT.parent).mkdir(parents=True)
+            self.assertEqual(rows(call('--ledger-sources', root)), EXPECTED)
+            self.assertFalse((root/CHECKOUT).exists())
+
+    def test_clean_git_ledger_rejects_unbound_inputs(self):
+        for name in ('revision', 'source', 'digest', 'lock', 'mixed', 'absent', 'linked'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                snapshot = git_snapshot()
+                if name == 'revision':
+                    for key in ('reg_lakefile', 'reg_manifest'):
+                        snapshot[key] = snapshot[key].replace(REV, 'a'*40)
+                if name == 'source':
+                    snapshot['reg_manifest'] = snapshot['reg_manifest'].replace('trureturing-harness-lean', 'other')
+                if name == 'digest':
+                    snapshot['inspector_profile'] = snapshot['inspector_profile'].replace('sha256:', 'sha256:0')
+                if name == 'lock':
+                    snapshot['reg_manifest'] = snapshot['reg_manifest'].replace(REV, 'b'*40)
+                if name == 'mixed':
+                    manifest = json.loads(snapshot['reg_manifest'])
+                    next(p for p in manifest['packages'] if p['name'] == 'leanInspectorInterface')['dir'] = '../overlay'
+                    snapshot['reg_manifest'] = json.dumps(manifest)
+                write_snapshot(root, snapshot)
+                pin = root/'Meta/inspector-manifests/mise.toml'
+                if name in ('absent', 'linked'):
+                    pin.unlink()
+                if name == 'linked':
+                    pin.symlink_to(PROFILE)
+                result = call('--ledger-sources', root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b'')
+
+    def test_checkout_and_overlay_never_fall_back_to_released_bytes(self):
+        for path in (CHECKOUT, CHECKOUT.parent, Path('.lake'), INTERFACE):
+            for state in ('file', 'dangling', 'redirect', 'incomplete'):
+                if state == 'incomplete' and path not in (CHECKOUT, INTERFACE):
+                    continue
+                with self.subTest(path=path, state=state), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    write_snapshot(root, git_snapshot())
+                    target = root/path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if state == 'file':
+                        target.write_text('invalid')
+                    elif state == 'incomplete':
+                        target.mkdir()
+                    else:
+                        if state == 'redirect':
+                            (root/'redirect').mkdir()
+                        target.symlink_to(root/'redirect', target_is_directory=True)
+                    result = call('--ledger-sources', root)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, b'')
 
     def test_selected_registration_and_lock(self):
         cases={
@@ -65,10 +139,7 @@ class ProtectedInterface(unittest.TestCase):
     def test_installed_and_retired_inventory(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)
-            for key,name in FILES.items():
-                dest=root/name;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_text(SNAPSHOT[key])
-            pin=root/'Meta/inspector-manifests/mise.toml';pin.parent.mkdir(parents=True)
-            pin.write_text(SNAPSHOT['inspector_profile'])
+            write_snapshot(root, SNAPSHOT)
             self.assertEqual(rows(call('--ledger-sources',root)), EXPECTED)
             self.assertFalse((root/'.lake').exists())
             for state in ('retired','installed'):

@@ -140,6 +140,56 @@ pub fn is_path(manifest: &Value) -> bool {
     })
 }
 
+// A dangling link, even at an intermediate component, is not an absent checkout.
+fn absent(root: &Path, relative: &str) -> Result<bool> {
+    let mut path = root.to_owned();
+    for component in Path::new(relative) {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Err(format!("invalid interface directory: {}", path.display()).into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+pub fn ledger_sources(root: &Path) -> Result<Vec<LedgerSource>> {
+    let root = root.canonicalize()?;
+    let manifest: Value = serde_json::from_slice(&fs::read(root.join("Reg/lake-manifest.json"))?)?;
+    if is_path(&manifest) {
+        return Inputs::read(&root)?.ledger();
+    }
+    let missing = absent(&root, crate::PACKAGE)?;
+    if !missing {
+        return Ok(crate::inventory(&root)?.ledger_sources);
+    }
+    let known_git = manifest["packages"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["name"] == "leanInspectorInterface"
+                && row["type"] == "git"
+                && row["rev"] == GIT_INTERFACE
+                && row.get("dir").is_none()
+        })
+    });
+    if !policy::use_released_ledger(known_git, missing, !absent(&root, DIRECTORY)?) {
+        return Err("missing interface checkout has no unambiguous released source".into());
+    }
+    for name in [
+        "Reg/lakefile.toml",
+        "Reg/lake-manifest.json",
+        "lake-manifest.json",
+        PROFILE,
+    ] {
+        let path = root.join(name);
+        if !path.is_file() || path.canonicalize()? != path {
+            return Err(format!("invalid interface registration: {name}").into());
+        }
+    }
+    Inputs::read(&root)?.ledger()
+}
+
 fn check_present(base: &Path, dir: &Path) -> Result<usize> {
     let mut count = 0;
     for entry in fs::read_dir(dir)? {

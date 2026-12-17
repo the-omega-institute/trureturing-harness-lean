@@ -60,4 +60,20 @@ pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: b
     }
     true
 }
+/// A projected interface must have one supported, declared source and the matching release identity.
+#[allow(dead_code)]
+pub fn authenticated_interface(legacy: bool, certified_git: bool, pinned: bool) -> (ok: bool)
+    ensures ok == (pinned && ((legacy && !certified_git) || (certified_git && !legacy))),
+{
+    pinned && (legacy != certified_git)
+}
+
+/// A local Git checkout must always go through the live Git and Lake checks.
+#[allow(dead_code)]
+pub fn use_released_ledger(known_git: bool, absent: bool, overlay: bool) -> (use_release: bool)
+    ensures use_release == (known_git && absent && !overlay),
+{
+    known_git && absent && !overlay
+}
+
 }

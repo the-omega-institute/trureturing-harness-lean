@@ -74,6 +74,48 @@ pub(crate) mod runtime {
 
     type Group = (u64, String, Vec<Value>, BTreeMap<String, Value>);
 
+    fn validate_values(phase: &str, values: &[Value]) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for value in values {
+            let valid = if phase == "units" {
+                value
+                    .as_str()
+                    .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
+            } else {
+                value.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991)
+            };
+            if !valid || !seen.insert(value.to_string()) {
+                return Err("invalid compiler matrix assignment".into());
+            }
+        }
+        if values.is_empty() {
+            return Err("empty compiler matrix assignment".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_dispatch(batch: u64, phase: &str, assignment: &[Value]) -> Result<()> {
+        if phase == "matrix" {
+            let mut ids = BTreeSet::new();
+            for job in assignment {
+                let id = job["batch"].as_u64().ok_or("missing compiler batch")?;
+                if !valid_job(id, job["phase"] == "units", job["phase"] == "shards") {
+                    return Err("invalid compiler matrix job".into());
+                }
+                ids.insert(id);
+            }
+            if !manifest(assignment.len(), ids.len()) || assignment[0]["batch"] != batch {
+                return Err("invalid compiler dispatch matrix".into());
+            }
+        } else {
+            if !valid_job(batch, phase == "units", phase == "shards") {
+                return Err("invalid compiler dispatch batch".into());
+            }
+            validate_values(phase, assignment)?;
+        }
+        Ok(())
+    }
+
     fn compose(input: &OsStr, output: &OsStr) -> Result<Value> {
         let groups: Vec<Group> = serde_json::from_slice(&fs::read(input)?)?;
         let mut jobs = Vec::new();
@@ -85,22 +127,7 @@ pub(crate) mod runtime {
             {
                 return Err("invalid compiler matrix batch numbers or phase".into());
             }
-            let mut seen = BTreeSet::new();
-            for value in &values {
-                let valid = if phase == "units" {
-                    value
-                        .as_str()
-                        .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
-                } else {
-                    value.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991)
-                };
-                if !valid || !seen.insert(value.to_string()) {
-                    return Err("invalid compiler matrix assignment".into());
-                }
-            }
-            if values.is_empty() {
-                return Err("empty compiler matrix assignment".into());
-            }
+            validate_values(&phase, &values)?;
             let mut keys = Vec::new();
             for (key, row) in receipts {
                 if !lowercase_hex(key.as_bytes(), 64) || !row.is_object() {

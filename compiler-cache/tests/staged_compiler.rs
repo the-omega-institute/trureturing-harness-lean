@@ -247,6 +247,111 @@ fn pending_compiler_schedule() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn compiler_dispatch() {
+    let d = Fixture::new("compiler-dispatch");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let call = |name: &str, req: &Value| {
+        let mut command = Command::new(&executable);
+        command
+            .env_clear()
+            .arg(name)
+            .arg(d.file("request", req.to_string()));
+        if name == "encode-compiler-dispatch" {
+            command.arg(d.file("receipts", "{}"));
+        }
+        let output = command.output().unwrap();
+        if output.status.success() {
+            Some(serde_json::from_slice::<Value>(&output.stdout).unwrap())
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            None
+        }
+    };
+
+    let source = "a".repeat(40);
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let c = "c".repeat(64);
+    let d_key = "d".repeat(64);
+    let mut pin =
+        json!({"kind":"compiler","source":source,"version":format!("lean-modules-{source}")});
+    assert_eq!(call("check-compiler-release", &pin).unwrap(), source);
+    pin["version"] = json!("lean-modules-other");
+    assert!(call("check-compiler-release", &pin).is_none());
+
+    let mut req = json!({"matrix":false,"maximum":21,"active":19,"sent":19,"serial":23,"unit_size":1000,"shard_size":4001,
+        "graph":{"units":{},"received":[],"waiting":[],"lanes":{"0":[],"1":[]}}});
+    let plan = |req: &Value| call("plan-compiler-dispatch", req).unwrap();
+    let wave = plan(&req);
+    assert_eq!(
+        wave,
+        json!({"serial":24,"sent":20,"groups":[["shards",[0,1]]],"again":false,"wait":false})
+    );
+    req["active"] = json!(21);
+    assert_eq!(plan(&req)["groups"], json!([]));
+    req["matrix"] = json!(true);
+    req["active"] = json!(20);
+    req["shard_size"] = json!(1);
+    assert_eq!(plan(&req)["groups"], json!([["shards", [0]]]));
+    req["active"] = json!(0);
+    req["graph"]["lanes"] = json!({});
+    assert!(call("plan-compiler-dispatch", &req).is_none());
+
+    let mut req = json!({"parent_run":"1","parent_attempt":"2","source":source,"batch":3,"phase":"units","assignment":[a]});
+    let encode = |req: &Value| call("encode-compiler-dispatch", req);
+    let inline = encode(&req).unwrap();
+    assert!(inline["digest"].is_null());
+    assert_eq!(
+        inline["payload"]["inputs"]["assignment"],
+        json!([a]).to_string()
+    );
+    assert!(inline["payload"]["inputs"]["receipts"].is_string());
+    req["inline_limit"] = json!(1);
+    let digest = format!("{:x}", Sha256::digest(b"{}"));
+    let external = encode(&req).unwrap();
+    assert_eq!(external["digest"], digest);
+    assert_eq!(external["payload"]["inputs"]["receipt_digest"], digest);
+    req["phase"] = json!("matrix");
+    req["assignment"] = json!([{"phase":"units","batch":3}]);
+    assert_eq!(
+        encode(&req).unwrap()["payload"]["inputs"]["bundle"],
+        format!("sha256:{digest}")
+    );
+    req["dispatch_limit"] = json!(20);
+    assert!(encode(&req).is_none());
+    req["dispatch_limit"] = json!(65535);
+    req["assignment"] = json!([{"phase":"units","batch":3},{"phase":"shards","batch":3}]);
+    assert!(encode(&req).is_none());
+
+    let mut state = json!({"matrix":true,"required":[a,b,c,d_key],"received":[a,b],"running":[d_key],
+        "waiting":[],"lanes":[],"finished":[3],"affected":[a],"fresh":[],"pending":[2],
+        "attempts":{},"failed":[[91,3,"units",[c],"failure"],[91,4,"shards",[1,2],"cancelled"]]});
+    let recover = |state: &Value| call("recover-compiler-dispatch", state).unwrap();
+    let result = recover(&state);
+    assert_eq!(result["waiting"], json!([a, c]));
+    assert_eq!(result["received"], json!([b]));
+    assert_eq!(result["lanes"], json!([2]));
+    assert_eq!(result["finished"], json!([1, 3]));
+    assert_eq!(result["counts"], json!([1, 1]));
+    assert!(result["error"].is_null());
+    state["attempts"] = json!({format!("units/{c}"):[87,89]});
+    assert!(
+        recover(&state)["error"]
+            .as_str()
+            .unwrap()
+            .contains("[87, 89, 91]")
+    );
+    state["fresh"] = json!([a, c]);
+    state["matrix"] = json!(false);
+    let result = recover(&state);
+    assert_eq!(result["waiting"], json!([b]));
+    assert!(result["error"].is_null());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn compiler_job_outcomes() {
     let d = Fixture::new("compiler-jobs");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")

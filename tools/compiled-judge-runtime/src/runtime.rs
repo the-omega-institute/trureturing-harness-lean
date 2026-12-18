@@ -17,6 +17,9 @@ fn declaration_validator() -> &'static str {
 pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
+mod temporary;
+
+#[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{declaration_validator, same_executable_mode};
     use crate::policy::{entry, needs_registered_inputs, select, Action, Entry, Observed};
@@ -611,7 +614,7 @@ mod native {
         let (cache, guard) = shared_guard(&root)?;
         let stage = tempfile::Builder::new()
             .prefix(".compiled-judge-runtime-")
-            .tempdir_in(cache)?;
+            .tempdir_in(&cache)?;
         let mut paths = stage_package(package, stage.path(), &entry)?;
         // The workspace owner reads the caller's live locks and writes only to the staged tools tree.
         checked_status(
@@ -701,6 +704,32 @@ mod native {
             driver.env("STRATALINT_LEAN_PRODUCER_DLL", producer);
         }
         driver.env(REG_CONFIG, &config).envs(interfaces);
+        // Observe a warm workspace under the same read lock as its activation.
+        // A nested reader must never wait for its parent's exclusive lock.
+        guard.lock_shared()?;
+        let temporary = env::var_os(super::temporary::OPT).as_deref() == Some(OsStr::new("1"));
+        let lease = if temporary && kind(&root.join("tools"))?.is_none() {
+            guard.unlock()?;
+            guard.lock()?;
+            if crate::policy::temporary_report(
+                &entry,
+                temporary,
+                kind(&root.join("tools"))?.is_some(),
+                !tracked_paths(&root)?.is_empty(),
+            ) {
+                check_host(&root)?;
+                directories(&cache, Path::new("scoped-report"), true)?;
+                let lease = super::temporary::Workspace::acquire(&root, &cache, &paths)?;
+                driver
+                    .env_remove(super::temporary::OPT)
+                    .env("PYTHONDONTWRITEBYTECODE", "1");
+                Some(lease)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         install_snapshot(&root, stage.path(), &paths, &guard)?;
 
         // Keep the shared flock alive if the launcher is killed while its driver
@@ -715,7 +744,22 @@ mod native {
                 Ok(())
             });
         }
-        Ok(driver_status(&mut driver, name))
+        let status = driver_status(&mut driver, name);
+        if let Some(lease) = lease {
+            // A descendant may still hold the inherited open file description.
+            // A new writer must wait for that reader instead of converting its lock.
+            drop(guard);
+            let (_, writer) = shared_guard(&root)?;
+            writer.lock()?;
+            directories(&cache, Path::new("scoped-report"), false)?;
+            if !tracked_paths(&root)?.is_empty()
+                || !activation_plan(&root, stage.path(), &paths)?.is_empty()
+            {
+                return Err("changed report workspace retained in tools".into());
+            }
+            lease.park(&paths)?;
+        }
+        Ok(status)
     }
 
     pub fn main() -> u8 {

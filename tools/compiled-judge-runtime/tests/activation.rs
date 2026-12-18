@@ -485,6 +485,25 @@ mod controls {
                     .open(host().join(CACHE).join("install.lock"))
                     .unwrap();
                 assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                if env::var_os("FAKE_LAKE_OUTPUT").is_some() {
+                    let output = host().join(SPACES[0]).join(".lake/build");
+                    fs::create_dir_all(&output).unwrap();
+                    fs::write(output.join("prepared"), "initialized").unwrap();
+                    let nested = Command::new(package.join(RUNTIME))
+                        .arg("--host-root")
+                        .arg(host())
+                        .args(["prepare", "D5.First Reg.Second"])
+                        .env("TRURETURING_TEMPORARY_REPORT_WORKSPACE", "1")
+                        .env_remove("FAKE_LAKE_OUTPUT")
+                        .env(CONFIG, "custom mise/config")
+                        .output()
+                        .unwrap();
+                    Fixture::assert_run(nested, 23, "");
+                    assert!(host().join(PROBE).is_file());
+                }
+                if env::var_os("FAKE_ADDED_FILE").is_some() {
+                    fs::write(host().join("tools/notes"), "keep").unwrap();
+                }
                 process::exit(23);
             }
             "trureturing-frozen-refresh" => {
@@ -987,6 +1006,85 @@ with tarfile.open(first) as archive:
         );
     }
 
+    fn temporary_reports() {
+        const OPT: &str = "TRURETURING_TEMPORARY_REPORT_WORKSPACE";
+        let f = Fixture::new();
+        for name in [
+            "report-prepare",
+            "lean-report-slot",
+            "scoped-report-verifier",
+        ] {
+            let profile = f.host.join("Meta").join(name);
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(profile.join("mise.toml"), "pin").unwrap();
+        }
+        let roots = "D5.First Reg.Second";
+        let tools = f.host.join("tools");
+        let scoped = || {
+            let mut cmd = f.runtime();
+            cmd.env(OPT, "1").env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            cmd
+        };
+        let prepare = || {
+            let mut cmd = scoped();
+            cmd.args(["prepare", roots]).env(
+                "STRATALINT_LEAN_SCOPE_SELECTOR",
+                "trureturing-scoped-report",
+            );
+            cmd
+        };
+        Fixture::assert_run(
+            prepare().env("FAKE_LAKE_OUTPUT", "1").output().unwrap(),
+            23,
+            "",
+        );
+        assert!(!tools.try_exists().unwrap(), "prepare left a tools overlay");
+        Fixture::assert_run(
+            scoped()
+                .args(["report", roots])
+                .env("LEAN_REPORT", "result folder/report.json")
+                .env("STRATALINT_LEAN_REPORT_LOG_DIR", "result folder/logs")
+                .output()
+                .unwrap(),
+            19,
+            "",
+        );
+        assert!(!tools.try_exists().unwrap(), "report left a tools overlay");
+        Fixture::assert_run(
+            scoped()
+                .arg("verify-scoped")
+                .arg(f.host.join("result folder/report.json"))
+                .arg(roots)
+                .output()
+                .unwrap(),
+            37,
+            "scoped verification control",
+        );
+        assert!(
+            !tools.try_exists().unwrap(),
+            "verify-scoped left a tools overlay"
+        );
+        let saved = f
+            .host
+            .join(CACHE)
+            .join("scoped-report/tools/lean-inspector/.lake/build/prepared");
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "initialized");
+
+        symlink("missing", &tools).unwrap();
+        Fixture::assert_run(prepare().output().unwrap(), 1, "directory");
+        assert_eq!(fs::read_link(&tools).unwrap(), Path::new("missing"));
+        fs::remove_file(&tools).unwrap();
+        Fixture::assert_run(
+            prepare().env("FAKE_ADDED_FILE", "1").output().unwrap(),
+            1,
+            "notes",
+        );
+        let note = tools.join("notes");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "keep");
+        Fixture::assert_run(prepare().output().unwrap(), 23, "");
+        assert_eq!(fs::read_to_string(note).unwrap(), "keep");
+    }
+
     fn frozen_entry() {
         let f = Fixture::new();
         let profile = f.host.join("Meta/frozen-refresh");
@@ -1096,6 +1194,7 @@ with tarfile.open(first) as archive:
             exits_and_shared_snapshot,
             frozen_entry,
             prepare_entry,
+            temporary_reports,
             report_entry,
             verify_scoped_entry,
             verify_scoped_aggregate_entry,

@@ -38,6 +38,7 @@ mod native {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
+    const PROGRAM_INPUTS: &str = include_str!("../program-inputs.txt");
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const REG_TOOLS: [(&str, &str); 2] = [
         (
@@ -59,7 +60,7 @@ mod native {
     const FROZEN: &str = "trureturing-frozen-refresh";
     const HOST_VERIFIER: &str = "tools/scripts/report/lean-report-input.sh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | validate-inputs [--modules-json]]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | validate-inputs [--modules-json] | build-programs MODULE ... | test-programs MODULE ...]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -214,17 +215,30 @@ mod native {
         if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
             return Err("package source manifest differs from the runtime executable".into());
         }
-        let mut paths = Vec::new();
         let registered_inputs = if needs_registered_inputs(selected) {
             FROZEN_INPUTS
         } else {
             ""
         };
-        for name in RUNTIME_FILES
+        let names = RUNTIME_FILES
             .lines()
             .chain(registered_inputs.lines())
-            .filter(|name| name.starts_with("tools/"))
-        {
+            .chain(
+                PROGRAM_INPUTS
+                    .lines()
+                    .filter(|_| matches!(selected, Entry::BuildPrograms)),
+            )
+            .filter(|name| name.starts_with("tools/"));
+        stage_files(package, stage, names)
+    }
+
+    fn stage_files(
+        package: &Path,
+        stage: &Path,
+        names: impl Iterator<Item = &'static str>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for name in names {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
             let source = package.join(relative);
@@ -669,6 +683,24 @@ mod native {
             Entry::ValidateInputs | Entry::ValidateInputModules => {
                 unreachable!("read-only validation returns before workspace activation")
             }
+            Entry::BuildPrograms | Entry::TestPrograms => {
+                let mut driver = command("/bin/bash");
+                driver
+                    .current_dir(&root)
+                    .env("FULL_BUILD", "0")
+                    .args(["tools/scripts/worktree/lean-cache-run.sh", "lake"]);
+                if matches!(entry, Entry::BuildPrograms) {
+                    driver.args(["-d", "tools/lean-inspector-reg", "build"]);
+                    for module in operands {
+                        let mut target = OsString::from("+");
+                        target.push(module);
+                        driver.arg(target);
+                    }
+                } else {
+                    driver.args(["test", "--"]).args(operands);
+                }
+                (driver, "scoped Lake programs")
+            }
             Entry::VerifyScoped => (
                 scoped_verifier(
                     pinned_driver(
@@ -695,8 +727,14 @@ mod native {
                 (prepare, PREPARE)
             }
         };
-        if matches!(entry, Entry::Prepare | Entry::Report | Entry::VerifyScoped)
-            && env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
+        if matches!(
+            entry,
+            Entry::Prepare
+                | Entry::Report
+                | Entry::VerifyScoped
+                | Entry::BuildPrograms
+                | Entry::TestPrograms
+        ) && env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
         {
             directories(package, Path::new("managed"), false)?;
             let producer = package.join("managed/StrataLint.Lean.dll");
@@ -719,6 +757,20 @@ mod native {
             ) {
                 check_host(&root)?;
                 directories(&cache, Path::new("scoped-report"), true)?;
+                // A prior program build can supply additional Inspector sources.
+                // Authenticate those files on subsequent tests and reports too.
+                if !matches!(entry, Entry::BuildPrograms)
+                    && directories(
+                        &cache,
+                        Path::new("scoped-report/tools/lean-inspector"),
+                        false,
+                    )?
+                {
+                    let saved = cache.join("scoped-report");
+                    if PROGRAM_INPUTS.lines().any(|p| saved.join(p).is_file()) {
+                        paths.extend(stage_files(package, stage.path(), PROGRAM_INPUTS.lines())?);
+                    }
+                }
                 let lease = super::temporary::Workspace::acquire(&root, &cache, &paths)?;
                 driver
                     .env_remove(super::temporary::OPT)
@@ -762,6 +814,17 @@ mod native {
         Ok(status)
     }
 
+    fn module_name(name: &OsStr) -> bool {
+        name.as_bytes().split(|&byte| byte == b'.').all(|part| {
+            let Some((&first, rest)) = part.split_first() else {
+                return false;
+            };
+            (first.is_ascii_alphabetic() || first == b'_')
+                && rest
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\''))
+        })
+    }
     pub fn main() -> u8 {
         let mut args = env::args_os();
         let name = args.next().unwrap_or_default();
@@ -793,10 +856,17 @@ mod native {
                     }
                     Some(b"validate-inputs") => Some(Entry::ValidateInputs),
                     Some(b"verify-scoped") => Some(Entry::VerifyScoped),
+                    Some(b"build-programs") => Some(Entry::BuildPrograms),
+                    Some(b"test-programs") => Some(Entry::TestPrograms),
                     _ => None,
                 };
-                let has_operands = suffix.get(1).is_some_and(|arg| !arg.is_empty())
-                    && suffix.get(2).is_none_or(|arg| !arg.is_empty());
+                let has_operands =
+                    if matches!(requested, Some(Entry::BuildPrograms | Entry::TestPrograms)) {
+                        suffix[1..].iter().all(|name| module_name(name))
+                    } else {
+                        suffix.get(1).is_some_and(|arg| !arg.is_empty())
+                            && suffix.get(2).is_none_or(|arg| !arg.is_empty())
+                    };
                 let Some(selected) = entry(suffix.len(), requested, has_operands) else {
                     eprintln!("{USAGE}");
                     return 2;

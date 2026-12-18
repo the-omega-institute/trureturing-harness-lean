@@ -19,9 +19,15 @@ The launcher passes the absolute path of `managed/StrataLint.Lean.dll` as both `
 ## Files in the host
 
 For local planning that requires an absent `tools/` between invocations, set
-`TRURETURING_TEMPORARY_REPORT_WORKSPACE=1` on `prepare ROOTS`, `report ROOTS`
-and `verify-scoped REPORT ROOTS`. Use the same runtime for all three. With
-an empty tools index and no existing host tools directory, the runtime
+`TRURETURING_TEMPORARY_REPORT_WORKSPACE=1` on `build-programs MODULE ...`,
+`test-programs MODULE ...`, `prepare ROOTS`, `report ROOTS` and
+`verify-scoped REPORT ROOTS`. Use the same runtime for the entire sequence.
+Program builds stage the three additional Inspector sources listed in
+`program-inputs.txt`. Subsequent tests and reports check the cached sources
+and see the same Lake outputs. Hosts with an aggregate pin keep the #445
+program runner.
+
+With an empty tools index and no existing host tools directory, the runtime
 activates a real directory for the driver and parks it under
 `build/tools-releases/scoped-report/tools` after all readers leave, including
 on a nonzero driver exit. The next invocation reuses the three Lake caches

@@ -18,6 +18,21 @@ The launcher passes the absolute path of `managed/StrataLint.Lean.dll` as both `
 
 ## Files in the host
 
+For local planning that requires an absent `tools/` between invocations, set
+`TRURETURING_TEMPORARY_REPORT_WORKSPACE=1` on `prepare ROOTS`, `report ROOTS`
+and `verify-scoped REPORT ROOTS`. Use the same runtime for all three. With
+an empty tools index and no existing host tools directory, the runtime
+activates a real directory for the driver and parks it under
+`build/tools-releases/scoped-report/tools` after all readers leave, including
+on a nonzero driver exit. The next invocation reuses the three Lake caches
+and validates the registered inputs again. Existing host overlays retain
+their normal activation behavior and remain visible to the next planner.
+
+If another writer adds unexpected sources, changes a registered input or
+replaces the directory, the runtime refuses to hide the change. An interrupted
+launcher can leave the active directory in place. Inspect the reported paths
+before moving any files. Keep the installation lock in place.
+
 The Reg workspace owner runs `prepare HOST STAGE/tools` against the live host locks and the three packaged Lake manifests. The runtime compares the staged sources and resulting `.lake/package-overrides.json` files with their destinations under `HOST/tools`. Existing regular files with matching bytes and execute bits are reused. Missing files are installed as complete files under the existing exclusive `build/tools-releases/install.lock`. Missing indexed paths must be restored through Git. Different bytes or modes, linked or non-directory owned parents, and unexpected overrides fail with the affected path. Unrelated files, links and build outputs stay in place.
 
 A shared lock and a fresh comparison protect the activated snapshot through the driver's exit. The driver inherits that lock so a killed launcher cannot release the snapshot while the driver is still using it. Existing shared readers can acquire their own locks. Direct edits to live inputs outside this lock remain visible to the processes reading them.

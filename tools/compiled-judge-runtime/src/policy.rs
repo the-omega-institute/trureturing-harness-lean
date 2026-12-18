@@ -59,6 +59,20 @@ pub enum Entry {
     ValidateInputModules,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (requested && !occupied && !tracked &&
+        (*selected == Entry::Prepare || *selected == Entry::Report || *selected == Entry::VerifyScoped)),
+))]
+pub fn temporary_report(selected: &Entry, requested: bool, occupied: bool, tracked: bool) -> bool {
+    requested
+        && !occupied
+        && !tracked
+        && matches!(
+            selected,
+            Entry::Prepare | Entry::Report | Entry::VerifyScoped
+        )
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (absolute_report && explicit_roots)))]
 pub fn verification_inputs(absolute_report: bool, explicit_roots: bool) -> bool {
     absolute_report && explicit_roots

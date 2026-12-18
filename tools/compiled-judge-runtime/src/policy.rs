@@ -57,11 +57,14 @@ pub enum Entry {
     VerifyScoped,
     ValidateInputs,
     ValidateInputModules,
+    BuildPrograms,
+    TestPrograms,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (requested && !occupied && !tracked &&
-        (*selected == Entry::Prepare || *selected == Entry::Report || *selected == Entry::VerifyScoped)),
+        (*selected == Entry::Prepare || *selected == Entry::Report || *selected == Entry::VerifyScoped
+        || *selected == Entry::BuildPrograms || *selected == Entry::TestPrograms)),
 ))]
 pub fn temporary_report(selected: &Entry, requested: bool, occupied: bool, tracked: bool) -> bool {
     requested
@@ -69,7 +72,11 @@ pub fn temporary_report(selected: &Entry, requested: bool, occupied: bool, track
         && !tracked
         && matches!(
             selected,
-            Entry::Prepare | Entry::Report | Entry::VerifyScoped
+            Entry::Prepare
+                | Entry::Report
+                | Entry::VerifyScoped
+                | Entry::BuildPrograms
+                | Entry::TestPrograms
         )
 }
 
@@ -95,6 +102,9 @@ pub fn needs_registered_inputs(selected: &Entry) -> bool {
     (result == Some(Entry::Prepare)) <==> (suffix_count == 2 && requested == Some(Entry::Prepare) && has_operands),
     (result == Some(Entry::Report)) <==> (suffix_count == 2 && requested == Some(Entry::Report)),
     (result == Some(Entry::VerifyScoped)) <==> (suffix_count == 3 && requested == Some(Entry::VerifyScoped) && has_operands),
+    (result == Some(Entry::BuildPrograms)) <==> (suffix_count > 1 && requested == Some(Entry::BuildPrograms) && has_operands),
+    (result == Some(Entry::TestPrograms)) <==> (suffix_count > 1 && requested == Some(Entry::TestPrograms) && has_operands),
+    result != Some(Entry::BuildPrograms) && result != Some(Entry::TestPrograms) &&
     result != Some(Entry::ValidateInputs) && result != Some(Entry::ValidateInputModules) &&
         result != Some(Entry::VerifyScoped) && result != Some(Entry::Judge) && result != Some(Entry::Frozen) &&
         result != Some(Entry::Prepare) && result != Some(Entry::Report) ==> result == None::<Entry>,
@@ -102,6 +112,8 @@ pub fn needs_registered_inputs(selected: &Entry) -> bool {
 pub fn entry(suffix_count: usize, requested: Option<Entry>, has_operands: bool) -> Option<Entry> {
     match (suffix_count, requested) {
         (0, _) => Some(Entry::Judge),
+        (2.., Some(Entry::BuildPrograms)) if has_operands => Some(Entry::BuildPrograms),
+        (2.., Some(Entry::TestPrograms)) if has_operands => Some(Entry::TestPrograms),
         (1, Some(Entry::ValidateInputs)) => Some(Entry::ValidateInputs),
         (2, Some(Entry::ValidateInputModules)) if has_operands => Some(Entry::ValidateInputModules),
         (1, Some(Entry::Frozen)) => Some(Entry::Frozen),

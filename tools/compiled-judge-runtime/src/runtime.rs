@@ -17,6 +17,9 @@ fn declaration_validator() -> &'static str {
 pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
+mod temporary;
+
+#[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{declaration_validator, same_executable_mode};
     use crate::policy::{entry, needs_registered_inputs, select, Action, Entry, Observed};
@@ -35,6 +38,7 @@ mod native {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
+    const PROGRAM_INPUTS: &str = include_str!("../program-inputs.txt");
     const REG_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const REG_TOOLS: [(&str, &str); 2] = [
         (
@@ -54,8 +58,9 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const PREPARE: &str = "trureturing-report-prepare";
     const FROZEN: &str = "trureturing-frozen-refresh";
+    const HOST_VERIFIER: &str = "tools/scripts/report/lean-report-input.sh";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | validate-inputs]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [frozen-refresh | prepare ROOTS | report ROOTS | verify-scoped REPORT ROOTS | validate-inputs [--modules-json] | build-programs MODULE ... | test-programs MODULE ...]";
 
     fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -99,10 +104,13 @@ mod native {
         Ok(true)
     }
 
+    fn is_aggregate_host(root: &Path) -> Result<bool> {
+        Ok(directories(root, Path::new("Meta"), false)?
+            && kind(&root.join("Meta/tools-release.json"))?.is_some())
+    }
+
     fn check_aggregate(root: &Path) -> Result<()> {
-        if directories(root, Path::new("Meta"), false)?
-            && kind(&root.join("Meta/tools-release.json"))?.is_some()
-        {
+        if is_aggregate_host(root)? {
             return Err("Meta/tools-release.json is present, use the aggregate host route".into());
         }
         Ok(())
@@ -207,17 +215,30 @@ mod native {
         if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
             return Err("package source manifest differs from the runtime executable".into());
         }
-        let mut paths = Vec::new();
         let registered_inputs = if needs_registered_inputs(selected) {
             FROZEN_INPUTS
         } else {
             ""
         };
-        for name in RUNTIME_FILES
+        let names = RUNTIME_FILES
             .lines()
             .chain(registered_inputs.lines())
-            .filter(|name| name.starts_with("tools/"))
-        {
+            .chain(
+                PROGRAM_INPUTS
+                    .lines()
+                    .filter(|_| matches!(selected, Entry::BuildPrograms)),
+            )
+            .filter(|name| name.starts_with("tools/"));
+        stage_files(package, stage, names)
+    }
+
+    fn stage_files(
+        package: &Path,
+        stage: &Path,
+        names: impl Iterator<Item = &'static str>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for name in names {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
             let source = package.join(relative);
@@ -381,6 +402,13 @@ mod native {
         }
     }
 
+    fn driver_status(driver: &mut Command, name: &str) -> u8 {
+        match driver.status() {
+            Ok(status) => exit_status(status),
+            Err(error) => exec_error(name, error),
+        }
+    }
+
     fn make_proxy(args: &[OsString]) -> u8 {
         let nested_lean = matches!(args, [flag, host, target, targets]
         if flag == "-C" && Some(host.as_os_str()) == env::var_os(MAKE_ROOT).as_deref()
@@ -457,17 +485,18 @@ mod native {
             .unwrap_or_else(|| ".lake/build/stratalint/scoped-lean-report.json".into());
         report
             .current_dir(root)
-            .args([
-                "--role",
-                "lean-producer",
-                "--lean-slot",
-                "--",
-                "trureturing-lean-report",
-                "produce",
-                "--repository",
-                ".",
-                "--targets",
-            ])
+            .args(["--role", "lean-producer", "--lean-slot", "--"]);
+        let configured = env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").is_some();
+        match crate::policy::scoped_producer(configured) {
+            crate::policy::ScopedProducer::Inspector => {
+                report.args(["python3", "-B", "tools/lean-inspector/scoped.py"]);
+            }
+            crate::policy::ScopedProducer::Installed => {
+                report.arg("trureturing-lean-report");
+            }
+        }
+        report
+            .args(["produce", "--repository", ".", "--targets"])
             .arg(roots)
             .arg("--report")
             .arg(output);
@@ -491,6 +520,28 @@ mod native {
         Ok(driver)
     }
 
+    fn scoped_verifier(
+        mut verifier: Command,
+        action: &str,
+        root: &Path,
+        operands: &[OsString],
+    ) -> Result<Command> {
+        let [report, roots] = operands else {
+            return Err("missing report or roots".into());
+        };
+        verifier
+            .current_dir(root)
+            .env("LC_ALL", "C")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .args([action, "--repository"])
+            .arg(root)
+            .arg("--report")
+            .arg(report)
+            .arg("--targets")
+            .arg(roots);
+        Ok(verifier)
+    }
+
     fn report_input_occupied(root: &Path, relative: &Path) -> Result<bool> {
         let mut path = root.to_owned();
         for part in relative.components() {
@@ -504,7 +555,7 @@ mod native {
         Ok(true)
     }
 
-    fn validate_inputs(root: &Path, package: &Path) -> Result<u8> {
+    fn validate_inputs(root: &Path, package: &Path, modules: bool) -> Result<u8> {
         let tracked = tracked_paths(root)?;
         let removed = checked_output(
             host_git(root).args([
@@ -536,22 +587,34 @@ mod native {
             writeln!(request, "{}\t{name}", u8::from(supply))?;
         }
         request.rewind()?;
-        let status = command("/usr/bin/python3")
+        let mut validator = command("/usr/bin/python3");
+        validator
             .args(["-I", "-S", "-B", "-c", declaration_validator()])
             .arg(root)
             .arg(package)
-            .stdin(request)
-            .status()?;
-        Ok(exit_status(status))
+            .stdin(request);
+        if modules {
+            validator.arg("--modules-json");
+        }
+        Ok(exit_status(validator.status()?))
     }
 
     fn run(host: &OsStr, entry: Entry, operands: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
+        if matches!(entry, Entry::VerifyScoped) && is_aggregate_host(&root)? {
+            let mut verifier = scoped_verifier(
+                command(root.join(HOST_VERIFIER)),
+                "verify-scoped",
+                &root,
+                operands,
+            )?;
+            return Ok(driver_status(&mut verifier, HOST_VERIFIER));
+        }
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
-        if matches!(entry, Entry::ValidateInputs) {
+        if matches!(entry, Entry::ValidateInputs | Entry::ValidateInputModules) {
             check_aggregate(&root)?;
-            return validate_inputs(&root, package);
+            return validate_inputs(&root, package, matches!(entry, Entry::ValidateInputModules));
         }
         check_host(&root)?;
         let config = reg_config(&root)?;
@@ -565,7 +628,7 @@ mod native {
         let (cache, guard) = shared_guard(&root)?;
         let stage = tempfile::Builder::new()
             .prefix(".compiled-judge-runtime-")
-            .tempdir_in(cache)?;
+            .tempdir_in(&cache)?;
         let mut paths = stage_package(package, stage.path(), &entry)?;
         // The workspace owner reads the caller's live locks and writes only to the staged tools tree.
         checked_status(
@@ -617,25 +680,41 @@ mod native {
                 )?,
                 "scoped report",
             ),
-            Entry::ValidateInputs => {
+            Entry::ValidateInputs | Entry::ValidateInputModules => {
                 unreachable!("read-only validation returns before workspace activation")
             }
-            Entry::VerifyScoped => {
-                let [report, roots] = operands else {
-                    return Err("missing report or roots".into());
-                };
-                let mut verifier = command("/bin/bash");
-                verifier
+            Entry::BuildPrograms | Entry::TestPrograms => {
+                let mut driver = command("/bin/bash");
+                driver
                     .current_dir(&root)
-                    .arg(root.join("tools/scripts/report/lean-report-input.sh"))
-                    .args(["verify-scoped", "--repository"])
-                    .arg(&root)
-                    .arg("--report")
-                    .arg(report)
-                    .arg("--targets")
-                    .arg(roots);
-                (verifier, "scoped report provenance")
+                    .env("FULL_BUILD", "0")
+                    .args(["tools/scripts/worktree/lean-cache-run.sh", "lake"]);
+                if matches!(entry, Entry::BuildPrograms) {
+                    driver.args(["-d", "tools/lean-inspector-reg", "build"]);
+                    for module in operands {
+                        let mut target = OsString::from("+");
+                        target.push(module);
+                        driver.arg(target);
+                    }
+                } else {
+                    driver.args(["test", "--"]).args(operands);
+                }
+                (driver, "scoped Lake programs")
             }
+            Entry::VerifyScoped => (
+                scoped_verifier(
+                    pinned_driver(
+                        &root,
+                        "Meta/scoped-report-verifier",
+                        "http:trureturing-lean-report",
+                        "trureturing-lean-report",
+                    )?,
+                    "verify",
+                    &root,
+                    operands,
+                )?,
+                "scoped report provenance",
+            ),
             Entry::Prepare => {
                 let mut prepare = pinned_driver(
                     &root,
@@ -648,8 +727,14 @@ mod native {
                 (prepare, PREPARE)
             }
         };
-        if matches!(entry, Entry::Prepare | Entry::Report | Entry::VerifyScoped)
-            && env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
+        if matches!(
+            entry,
+            Entry::Prepare
+                | Entry::Report
+                | Entry::VerifyScoped
+                | Entry::BuildPrograms
+                | Entry::TestPrograms
+        ) && env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty())
         {
             directories(package, Path::new("managed"), false)?;
             let producer = package.join("managed/StrataLint.Lean.dll");
@@ -657,6 +742,46 @@ mod native {
             driver.env("STRATALINT_LEAN_PRODUCER_DLL", producer);
         }
         driver.env(REG_CONFIG, &config).envs(interfaces);
+        // Observe a warm workspace under the same read lock as its activation.
+        // A nested reader must never wait for its parent's exclusive lock.
+        guard.lock_shared()?;
+        let temporary = env::var_os(super::temporary::OPT).as_deref() == Some(OsStr::new("1"));
+        let lease = if temporary && kind(&root.join("tools"))?.is_none() {
+            guard.unlock()?;
+            guard.lock()?;
+            if crate::policy::temporary_report(
+                &entry,
+                temporary,
+                kind(&root.join("tools"))?.is_some(),
+                !tracked_paths(&root)?.is_empty(),
+            ) {
+                check_host(&root)?;
+                directories(&cache, Path::new("scoped-report"), true)?;
+                // A prior program build can supply additional Inspector sources.
+                // Authenticate those files on subsequent tests and reports too.
+                if !matches!(entry, Entry::BuildPrograms)
+                    && directories(
+                        &cache,
+                        Path::new("scoped-report/tools/lean-inspector"),
+                        false,
+                    )?
+                {
+                    let saved = cache.join("scoped-report");
+                    if PROGRAM_INPUTS.lines().any(|p| saved.join(p).is_file()) {
+                        paths.extend(stage_files(package, stage.path(), PROGRAM_INPUTS.lines())?);
+                    }
+                }
+                let lease = super::temporary::Workspace::acquire(&root, &cache, &paths)?;
+                driver
+                    .env_remove(super::temporary::OPT)
+                    .env("PYTHONDONTWRITEBYTECODE", "1");
+                Some(lease)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         install_snapshot(&root, stage.path(), &paths, &guard)?;
 
         // Keep the shared flock alive if the launcher is killed while its driver
@@ -671,12 +796,35 @@ mod native {
                 Ok(())
             });
         }
-        Ok(match driver.status() {
-            Ok(status) => exit_status(status),
-            Err(error) => exec_error(name, error),
-        })
+        let status = driver_status(&mut driver, name);
+        if let Some(lease) = lease {
+            // A descendant may still hold the inherited open file description.
+            // A new writer must wait for that reader instead of converting its lock.
+            drop(guard);
+            let (_, writer) = shared_guard(&root)?;
+            writer.lock()?;
+            directories(&cache, Path::new("scoped-report"), false)?;
+            if !tracked_paths(&root)?.is_empty()
+                || !activation_plan(&root, stage.path(), &paths)?.is_empty()
+            {
+                return Err("changed report workspace retained in tools".into());
+            }
+            lease.park(&paths)?;
+        }
+        Ok(status)
     }
 
+    fn module_name(name: &OsStr) -> bool {
+        name.as_bytes().split(|&byte| byte == b'.').all(|part| {
+            let Some((&first, rest)) = part.split_first() else {
+                return false;
+            };
+            (first.is_ascii_alphabetic() || first == b'_')
+                && rest
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\''))
+        })
+    }
     pub fn main() -> u8 {
         let mut args = env::args_os();
         let name = args.next().unwrap_or_default();
@@ -701,16 +849,40 @@ mod native {
                     Some(b"frozen-refresh") => Some(Entry::Frozen),
                     Some(b"prepare") => Some(Entry::Prepare),
                     Some(b"report") => Some(Entry::Report),
+                    Some(b"validate-inputs")
+                        if suffix.get(1).is_some_and(|arg| arg == "--modules-json") =>
+                    {
+                        Some(Entry::ValidateInputModules)
+                    }
                     Some(b"validate-inputs") => Some(Entry::ValidateInputs),
                     Some(b"verify-scoped") => Some(Entry::VerifyScoped),
+                    Some(b"build-programs") => Some(Entry::BuildPrograms),
+                    Some(b"test-programs") => Some(Entry::TestPrograms),
                     _ => None,
                 };
-                let has_operands = suffix.get(1).is_some_and(|arg| !arg.is_empty())
-                    && suffix.get(2).is_none_or(|arg| !arg.is_empty());
+                let has_operands =
+                    if matches!(requested, Some(Entry::BuildPrograms | Entry::TestPrograms)) {
+                        suffix[1..].iter().all(|name| module_name(name))
+                    } else {
+                        suffix.get(1).is_some_and(|arg| !arg.is_empty())
+                            && suffix.get(2).is_none_or(|arg| !arg.is_empty())
+                    };
                 let Some(selected) = entry(suffix.len(), requested, has_operands) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };
+                if matches!(selected, Entry::VerifyScoped)
+                    && !crate::policy::verification_inputs(
+                        Path::new(&suffix[1]).is_absolute(),
+                        suffix[2]
+                            .as_bytes()
+                            .iter()
+                            .any(|b| !b.is_ascii_whitespace() && *b != b'\x0b'),
+                    )
+                {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
                 return match run(root, selected, suffix.get(1..).unwrap_or_default()) {
                     Ok(code) => code,
                     Err(error) => {

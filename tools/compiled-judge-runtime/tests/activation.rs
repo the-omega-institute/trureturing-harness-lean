@@ -56,8 +56,11 @@ mod controls {
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
+    const PROGRAM_INPUTS: &str = include_str!("../program-inputs.txt");
+    const PROGRAM_OUTPUT: &str = "tools/lean-inspector-reg/.lake/build/lib/lean/D5Checks/A.olean";
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
+    const HOST_VERIFIER: &str = "tools/scripts/report/lean-report-input.sh";
     const SPACES: [&str; 3] = [
         "tools/lean-inspector",
         "tools/lean-inspector-reg",
@@ -114,7 +117,11 @@ mod controls {
                     fs::write(package.join(name), "managed").unwrap();
                 }
             }
-            for name in FILES.lines().chain(FROZEN_INPUTS.lines()) {
+            for name in FILES
+                .lines()
+                .chain(FROZEN_INPUTS.lines())
+                .chain(PROGRAM_INPUTS.lines())
+            {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 if let Some(measured) = &measured {
@@ -143,13 +150,14 @@ mod controls {
             }
             let test = env::current_exe().unwrap();
             for name in [
-                "verify-scoped-control",
+                "trureturing-lean-report",
                 "git",
                 "mise",
                 "trureturing-reg-workspace",
                 DRIVER,
                 "trureturing-lean-slot",
                 "trureturing-report-prepare",
+                "program-control",
                 "trureturing-frozen-refresh",
                 "make",
                 "trureturing-interface-inventory",
@@ -215,6 +223,8 @@ mod controls {
             host.join("Meta/lean-report-slot")
         } else if tool == "http:trureturing-report-prepare" {
             host.join("Meta/report-prepare")
+        } else if tool == "http:trureturing-lean-report" {
+            host.join("Meta/scoped-report-verifier")
         } else {
             host.join("custom mise/config")
         };
@@ -223,6 +233,7 @@ mod controls {
         let (pin, executable) = match tool.as_str() {
             "http:trureturing-lean-slot" => ("mise.toml", Some("trureturing-lean-slot")),
             "http:trureturing-report-prepare" => ("mise.toml", Some("trureturing-report-prepare")),
+            "http:trureturing-lean-report" => ("mise.toml", Some("trureturing-lean-report")),
             "http:trureturing-frozen-refresh" => ("mise.toml", Some("trureturing-frozen-refresh")),
             "http:trureturing-reg-workspace" => {
                 ("reg-workspace.toml", Some("trureturing-reg-workspace"))
@@ -336,15 +347,53 @@ mod controls {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
         match name {
-            "verify-scoped-control" => {
-                let host = host();
-                let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+            "program-control" => {
+                let root = host();
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                assert_eq!(env::current_dir().unwrap(), root);
+                env_assert("FULL_BUILD", "0");
+                for source in PROGRAM_INPUTS.lines() {
+                    assert_eq!(
+                        fs::read(root.join(source)).unwrap(),
+                        fs::read(package.join(source)).unwrap()
+                    );
+                }
+                let path = root.join(PROGRAM_OUTPUT);
+                if args.get(1).map(String::as_str) == Some("-d") {
+                    assert_eq!(
+                        args,
+                        [
+                            "lake",
+                            "-d",
+                            "tools/lean-inspector-reg",
+                            "build",
+                            "+DependencyReadoutMain",
+                            "+D5Checks.A"
+                        ]
+                    );
+                    env_assert(
+                        "STRATALINT_LEAN_PRODUCER_DLL",
+                        package.join("managed/StrataLint.Lean.dll"),
+                    );
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, "compiled program").unwrap();
+                } else {
+                    assert_eq!(args, ["lake", "test", "--", "D5Checks.A"]);
+                    env_assert("STRATALINT_LEAN_PRODUCER_DLL", "selected producer");
+                    assert_eq!(fs::read(path).unwrap(), b"compiled program");
+                    process::exit(29);
+                }
+            }
+            "trureturing-lean-report" | "lean-report-input.sh" => {
+                env_assert("LC_ALL", "C");
+                env_assert("PYTHONDONTWRITEBYTECODE", "1");
+                let host = host();
                 let report = host.join("result folder/report.json");
+                let aggregate = name == "lean-report-input.sh";
                 assert_eq!(
                     args,
                     [
-                        "verify-scoped",
+                        if aggregate { "verify-scoped" } else { "verify" },
                         "--repository",
                         host.to_str().unwrap(),
                         "--report",
@@ -354,6 +403,23 @@ mod controls {
                     ]
                 );
                 assert_eq!(env::current_dir().unwrap(), host);
+                if aggregate {
+                    assert_eq!(env::var_os("STRATALINT_LEAN_PRODUCER_DLL"), None);
+                    assert_eq!(env::var_os("TRURETURING_REG_MANIFEST"), None);
+                    assert!(!host.join(CACHE).exists());
+                    assert!(FILES
+                        .lines()
+                        .chain(FROZEN_INPUTS.lines())
+                        .all(|name| name == HOST_VERIFIER || !host.join(name).exists()));
+                    if env::var_os("REJECT_REPORT").is_some() {
+                        eprintln!("aggregate verifier rejected report");
+                        process::exit(37);
+                    }
+                    println!("aggregate verifier accepted report");
+                    return;
+                }
+                let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                 env_assert(
                     "STRATALINT_LEAN_PRODUCER_DLL",
                     package.join("managed/StrataLint.Lean.dll"),
@@ -399,27 +465,32 @@ mod controls {
             "trureturing-reg-workspace" => mock_workspace(&args),
             "trureturing-lean-slot" => {
                 assert_eq!(env::current_dir().unwrap(), host());
-                assert_eq!(
-                    args,
-                    [
-                        "run",
-                        "tools/scripts/report/report-supervisor.sh",
-                        "--role",
-                        "lean-producer",
-                        "--lean-slot",
-                        "--",
-                        "trureturing-lean-report",
-                        "produce",
-                        "--repository",
-                        ".",
-                        "--targets",
-                        "D5.First Reg.Second",
-                        "--report",
-                        "result folder/report.json",
-                        "--log-dir",
-                        "result folder/logs"
-                    ]
-                );
+                let mut expected = vec![
+                    "run",
+                    "tools/scripts/report/report-supervisor.sh",
+                    "--role",
+                    "lean-producer",
+                    "--lean-slot",
+                    "--",
+                ];
+                match env::var("STRATALINT_SCOPED_REPORT_DRIVER").as_deref() {
+                    Ok(_) => {
+                        expected.extend(["python3", "-B", "tools/lean-inspector/scoped.py"]);
+                    }
+                    _ => expected.push("trureturing-lean-report"),
+                }
+                expected.extend([
+                    "produce",
+                    "--repository",
+                    ".",
+                    "--targets",
+                    "D5.First Reg.Second",
+                    "--report",
+                    "result folder/report.json",
+                    "--log-dir",
+                    "result folder/logs",
+                ]);
+                assert_eq!(args, expected);
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                 env_assert(
                     "STRATALINT_LEAN_PRODUCER_DLL",
@@ -436,6 +507,12 @@ mod controls {
                 process::exit(19);
             }
             "trureturing-report-prepare" => {
+                if env::var_os("EXPECT_PROGRAM").is_some() {
+                    assert_eq!(
+                        fs::read(host().join(PROGRAM_OUTPUT)).unwrap(),
+                        b"compiled program"
+                    );
+                }
                 assert_eq!(args, ["--targets", "D5.First Reg.Second"]);
                 assert_eq!(env::current_dir().unwrap(), host());
                 let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
@@ -458,6 +535,25 @@ mod controls {
                     .open(host().join(CACHE).join("install.lock"))
                     .unwrap();
                 assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                if env::var_os("FAKE_LAKE_OUTPUT").is_some() {
+                    let output = host().join(SPACES[0]).join(".lake/build");
+                    fs::create_dir_all(&output).unwrap();
+                    fs::write(output.join("prepared"), "initialized").unwrap();
+                    let nested = Command::new(package.join(RUNTIME))
+                        .arg("--host-root")
+                        .arg(host())
+                        .args(["prepare", "D5.First Reg.Second"])
+                        .env("TRURETURING_TEMPORARY_REPORT_WORKSPACE", "1")
+                        .env_remove("FAKE_LAKE_OUTPUT")
+                        .env(CONFIG, "custom mise/config")
+                        .output()
+                        .unwrap();
+                    Fixture::assert_run(nested, 23, "");
+                    assert!(host().join(PROBE).is_file());
+                }
+                if env::var_os("FAKE_ADDED_FILE").is_some() {
+                    fs::write(host().join("tools/notes"), "keep").unwrap();
+                }
                 process::exit(23);
             }
             "trureturing-frozen-refresh" => {
@@ -661,17 +757,30 @@ with tarfile.open(first) as archive:
         let slot = f.host.join("Meta/lean-report-slot");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("mise.toml"), "slot pin").unwrap();
-        Fixture::assert_run(
-            f.runtime()
-                .args(["report", "D5.First Reg.Second"])
-                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
-                .env("LEAN_REPORT", "result folder/report.json")
-                .env("STRATALINT_LEAN_REPORT_LOG_DIR", "result folder/logs")
-                .output()
-                .unwrap(),
-            19,
-            "",
-        );
+        for driver in [
+            None,
+            Some("lake"),
+            Some("direct"),
+            Some(""),
+            Some("unknown"),
+        ] {
+            let mut report = f.runtime();
+            report.env_remove("STRATALINT_SCOPED_REPORT_DRIVER");
+            if let Some(driver) = driver {
+                report.env("STRATALINT_SCOPED_REPORT_DRIVER", driver);
+            }
+            Fixture::assert_run(
+                report
+                    .args(["report", "D5.First Reg.Second"])
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .env("LEAN_REPORT", "result folder/report.json")
+                    .env("STRATALINT_LEAN_REPORT_LOG_DIR", "result folder/logs")
+                    .output()
+                    .unwrap(),
+                19,
+                "",
+            );
+        }
         Fixture::assert_run(
             f.runtime().arg("report").output().unwrap(),
             2,
@@ -681,13 +790,15 @@ with tarfile.open(first) as archive:
 
     fn validate_inputs_entry() {
         let f = Fixture::new();
-        let execute = || {
+        let validate = |args: &[&str]| {
             f.runtime()
                 .env("PATH", env::var_os("PATH").unwrap())
                 .arg("validate-inputs")
+                .args(args)
                 .output()
                 .unwrap()
         };
+        let execute = || validate(&[]);
         let git = |args: &[&str]| {
             assert!(Command::new("git")
                 .arg("-C")
@@ -727,6 +838,65 @@ with tarfile.open(first) as archive:
         );
         Fixture::assert_run(clean, 0, "");
         assert!(!f.host.join("tools").exists() && !f.host.join(CACHE).exists());
+        let modules = validate(&["--modules-json"]);
+        assert_eq!(
+            modules.stdout,
+            b"{\"D5.untracked\": \"D5/untracked.lean\"}\n"
+        );
+        assert!(modules.stderr.is_empty());
+        Fixture::assert_run(modules, 0, "");
+        Fixture::assert_run(validate(&["--modules-json", "extra"]), 2, "--host-root");
+        Fixture::assert_run(validate(&["--unknown"]), 2, "--host-root");
+
+        let extra = f.host.join("D5/Extra.lean");
+        fs::write(&extra, "").unwrap();
+        git(&["add", "--", "D5/Extra.lean"]);
+        fs::remove_file(extra).unwrap();
+        let missing = validate(&["--modules-json"]);
+        assert!(missing.stdout.is_empty());
+        Fixture::assert_run(missing, 2, "indexed report source is missing");
+        git(&["rm", "-qf", "--cached", "--", "D5/Extra.lean"]);
+
+        let pruned = declaration.replace(
+            r#""pattern":"D5/*.lean","optional":false}],"exclude":[]"#,
+            r#""pattern":"D5/**/*.lean","optional":false}],"exclude":["D5/*/*"]"#,
+        );
+        fs::write(&manifest, pruned).unwrap();
+        let nested = "D5/Excluded/Nested/Example.lean";
+        fs::create_dir_all(f.host.join("D5/Excluded/Nested")).unwrap();
+        fs::write(f.host.join(nested), "").unwrap();
+        git(&["add", "--", nested]);
+        let inventory = validate(&["--modules-json"]);
+        assert_eq!(
+            inventory.stdout,
+            b"{\"D5.untracked\": \"D5/untracked.lean\"}\n"
+        );
+        Fixture::assert_run(inventory, 0, "");
+        fs::write(f.host.join("D5/Extra.lean"), "").unwrap();
+        git(&["add", "--", "D5/Extra.lean"]);
+        fs::remove_file(f.host.join("D5/Extra.lean")).unwrap();
+        Fixture::assert_run(
+            validate(&["--modules-json"]),
+            2,
+            "D5/Extra.lean: indexed report source is missing",
+        );
+        git(&["rm", "-qf", "--cached", "--", nested, "D5/Extra.lean"]);
+        fs::remove_file(f.host.join(nested)).unwrap();
+        fs::write(&manifest, declaration).unwrap();
+
+        let malformed = f.host.join("D5/Malformed..lean");
+        fs::write(&malformed, "").unwrap();
+        let invalid = validate(&["--modules-json"]);
+        assert!(invalid.stdout.is_empty());
+        Fixture::assert_run(invalid, 2, "module name has an empty component");
+        fs::remove_file(malformed).unwrap();
+
+        let borrowed = declaration.replace("D5/*.lean", "tools/lean-inspector-interface/**/*.lean");
+        fs::write(&manifest, borrowed).unwrap();
+        let rejected = validate(&["--modules-json"]);
+        assert!(rejected.stdout.is_empty());
+        Fixture::assert_run(rejected, 2, "required registered file is absent");
+        fs::write(&manifest, declaration).unwrap();
         let pattern = "tools/lean-inspector-interface/**/*.lean";
         let excluded = declaration.replace(
             &format!(r#""pattern":"{pattern}","optional":false}}],"exclude":[]"#),
@@ -777,28 +947,67 @@ with tarfile.open(first) as archive:
             vec!["verify-scoped", "report"],
             vec!["verify-scoped", "", "D5.First"],
             vec!["verify-scoped", "report", ""],
+            vec!["verify-scoped", "relative.json", "D5.First"],
+            vec!["verify-scoped", "/result.json", " \t\n\x0b"],
             vec!["verify-scoped", "report", "D5.First", "Reg.Second"],
         ] {
             Fixture::assert_run(f.runtime().args(suffix).output().unwrap(), 2, "--host-root");
         }
-        let script = f.package.join("tools/scripts/report/lean-report-input.sh");
-        fs::write(
-            script,
-            r#"exec "$FAKE_BIN/verify-scoped-control" "$@"
-"#,
-        )
-        .unwrap();
-        Fixture::assert_run(
+        let call = || {
             f.runtime()
                 .arg("verify-scoped")
                 .arg(f.host.join("result folder/report.json"))
                 .arg("D5.First Reg.Second")
                 .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
                 .output()
-                .unwrap(),
-            37,
-            "scoped verification control",
+                .unwrap()
+        };
+        let pin = f.host.join("Meta/scoped-report-verifier");
+        fs::create_dir_all(&pin).unwrap();
+        Fixture::assert_run(call(), 1, "mise.toml");
+        fs::write(pin.join("mise.toml"), "verifier pin").unwrap();
+        Fixture::assert_run(call(), 37, "scoped verification control");
+    }
+
+    fn verify_scoped_aggregate_entry() {
+        let f = Fixture::new();
+        fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
+        fs::remove_dir_all(f.host.join("custom mise/config")).unwrap();
+        let verifier = f.host.join(HOST_VERIFIER);
+        fs::create_dir_all(verifier.parent().unwrap()).unwrap();
+        symlink(env::current_exe().unwrap(), &verifier).unwrap();
+
+        let call = || {
+            let mut cmd = f.runtime();
+            cmd.arg("verify-scoped")
+                .arg(f.host.join("result folder/report.json"))
+                .arg("D5.First Reg.Second")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            cmd
+        };
+        let accepted = call().output().unwrap();
+        assert_eq!(
+            accepted.stdout,
+            b"aggregate verifier accepted report\n",
+            "{}",
+            String::from_utf8_lossy(&accepted.stderr)
         );
+        Fixture::assert_run(accepted, 0, "");
+        Fixture::assert_run(
+            call().env("REJECT_REPORT", "1").output().unwrap(),
+            37,
+            "aggregate verifier rejected report",
+        );
+        Fixture::assert_run(
+            f.runtime()
+                .args(["verify-scoped", "relative.json", "D5.First"])
+                .output()
+                .unwrap(),
+            2,
+            "--host-root",
+        );
+        Fixture::assert_run(f.invoke(), 1, "Meta/tools-release.json is present");
+        assert!(!f.host.join(CACHE).exists());
     }
 
     fn prepare_entry() {
@@ -845,6 +1054,159 @@ with tarfile.open(first) as archive:
             23,
             "",
         );
+    }
+
+    fn temporary_programs() {
+        let f = Fixture::new();
+        fs::write(
+            f.package.join(PROBE),
+            r#"exec "$FAKE_BIN/program-control" "$@""#,
+        )
+        .unwrap();
+        let run = || {
+            let mut cmd = f.runtime();
+            cmd.env("TRURETURING_TEMPORARY_REPORT_WORKSPACE", "1")
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            cmd
+        };
+        for args in [
+            vec!["build-programs"],
+            vec!["build-programs", "A", "B", ""],
+            vec!["test-programs", "--help"],
+            vec!["test-programs", "A..B"],
+        ] {
+            Fixture::assert_run(run().args(args).output().unwrap(), 2, "--host-root");
+        }
+        let build = || {
+            run()
+                .args(["build-programs", "DependencyReadoutMain", "D5Checks.A"])
+                .output()
+                .unwrap()
+        };
+        let pin = f.host.join("Meta/tools-release.json");
+        fs::write(&pin, "{}").unwrap();
+        Fixture::assert_run(build(), 1, "aggregate host");
+        fs::remove_file(pin).unwrap();
+        let tools = f.host.join("tools");
+        Fixture::assert_run(build(), 0, "");
+        assert!(!tools.try_exists().unwrap());
+        Fixture::assert_run(
+            run()
+                .args(["test-programs", "D5Checks.A"])
+                .env("STRATALINT_LEAN_PRODUCER_DLL", "selected producer")
+                .output()
+                .unwrap(),
+            29,
+            "",
+        );
+        assert!(!tools.try_exists().unwrap());
+        let profile = f.host.join("Meta/report-prepare");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "pin").unwrap();
+        Fixture::assert_run(
+            run()
+                .args(["prepare", "D5.First Reg.Second"])
+                .env(
+                    "STRATALINT_LEAN_SCOPE_SELECTOR",
+                    "trureturing-scoped-report",
+                )
+                .env("EXPECT_PROGRAM", "1")
+                .output()
+                .unwrap(),
+            23,
+            "",
+        );
+        assert!(!tools.try_exists().unwrap());
+        let input = f
+            .host
+            .join(CACHE)
+            .join("scoped-report")
+            .join(PROGRAM_INPUTS.lines().next().unwrap());
+        fs::write(input, "modified").unwrap();
+        Fixture::assert_run(build(), 1, "collision");
+        assert_eq!(
+            fs::read(f.host.join(PROGRAM_INPUTS.lines().next().unwrap())).unwrap(),
+            b"modified"
+        );
+    }
+
+    fn temporary_reports() {
+        const OPT: &str = "TRURETURING_TEMPORARY_REPORT_WORKSPACE";
+        let f = Fixture::new();
+        for name in [
+            "report-prepare",
+            "lean-report-slot",
+            "scoped-report-verifier",
+        ] {
+            let profile = f.host.join("Meta").join(name);
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(profile.join("mise.toml"), "pin").unwrap();
+        }
+        let roots = "D5.First Reg.Second";
+        let tools = f.host.join("tools");
+        let scoped = || {
+            let mut cmd = f.runtime();
+            cmd.env(OPT, "1").env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            cmd
+        };
+        let prepare = || {
+            let mut cmd = scoped();
+            cmd.args(["prepare", roots]).env(
+                "STRATALINT_LEAN_SCOPE_SELECTOR",
+                "trureturing-scoped-report",
+            );
+            cmd
+        };
+        Fixture::assert_run(
+            prepare().env("FAKE_LAKE_OUTPUT", "1").output().unwrap(),
+            23,
+            "",
+        );
+        assert!(!tools.try_exists().unwrap(), "prepare left a tools overlay");
+        Fixture::assert_run(
+            scoped()
+                .args(["report", roots])
+                .env("LEAN_REPORT", "result folder/report.json")
+                .env("STRATALINT_LEAN_REPORT_LOG_DIR", "result folder/logs")
+                .output()
+                .unwrap(),
+            19,
+            "",
+        );
+        assert!(!tools.try_exists().unwrap(), "report left a tools overlay");
+        Fixture::assert_run(
+            scoped()
+                .arg("verify-scoped")
+                .arg(f.host.join("result folder/report.json"))
+                .arg(roots)
+                .output()
+                .unwrap(),
+            37,
+            "scoped verification control",
+        );
+        assert!(
+            !tools.try_exists().unwrap(),
+            "verify-scoped left a tools overlay"
+        );
+        let saved = f
+            .host
+            .join(CACHE)
+            .join("scoped-report/tools/lean-inspector/.lake/build/prepared");
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "initialized");
+
+        symlink("missing", &tools).unwrap();
+        Fixture::assert_run(prepare().output().unwrap(), 1, "directory");
+        assert_eq!(fs::read_link(&tools).unwrap(), Path::new("missing"));
+        fs::remove_file(&tools).unwrap();
+        Fixture::assert_run(
+            prepare().env("FAKE_ADDED_FILE", "1").output().unwrap(),
+            1,
+            "notes",
+        );
+        let note = tools.join("notes");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "keep");
+        Fixture::assert_run(prepare().output().unwrap(), 23, "");
+        assert_eq!(fs::read_to_string(note).unwrap(), "keep");
     }
 
     fn frozen_entry() {
@@ -956,8 +1318,11 @@ with tarfile.open(first) as archive:
             exits_and_shared_snapshot,
             frozen_entry,
             prepare_entry,
+            temporary_reports,
+            temporary_programs,
             report_entry,
             verify_scoped_entry,
+            verify_scoped_aggregate_entry,
             validate_inputs_entry,
         ] {
             test();

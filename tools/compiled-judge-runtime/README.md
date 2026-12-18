@@ -18,6 +18,27 @@ The launcher passes the absolute path of `managed/StrataLint.Lean.dll` as both `
 
 ## Files in the host
 
+For local planning that requires an absent `tools/` between invocations, set
+`TRURETURING_TEMPORARY_REPORT_WORKSPACE=1` on `build-programs MODULE ...`,
+`test-programs MODULE ...`, `prepare ROOTS`, `report ROOTS` and
+`verify-scoped REPORT ROOTS`. Use the same runtime for the entire sequence.
+Program builds stage the three additional Inspector sources listed in
+`program-inputs.txt`. Subsequent tests and reports check the cached sources
+and see the same Lake outputs. Hosts with an aggregate pin keep the #445
+program runner.
+
+With an empty tools index and no existing host tools directory, the runtime
+activates a real directory for the driver and parks it under
+`build/tools-releases/scoped-report/tools` after all readers leave, including
+on a nonzero driver exit. The next invocation reuses the three Lake caches
+and validates the registered inputs again. Existing host overlays retain
+their normal activation behavior and remain visible to the next planner.
+
+If another writer adds unexpected sources, changes a registered input or
+replaces the directory, the runtime refuses to hide the change. An interrupted
+launcher can leave the active directory in place. Inspect the reported paths
+before moving any files. Keep the installation lock in place.
+
 The Reg workspace owner runs `prepare HOST STAGE/tools` against the live host locks and the three packaged Lake manifests. The runtime compares the staged sources and resulting `.lake/package-overrides.json` files with their destinations under `HOST/tools`. Existing regular files with matching bytes and execute bits are reused. Missing files are installed as complete files under the existing exclusive `build/tools-releases/install.lock`. Missing indexed paths must be restored through Git. Different bytes or modes, linked or non-directory owned parents, and unexpected overrides fail with the affected path. Unrelated files, links and build outputs stay in place.
 
 A shared lock and a fresh comparison protect the activated snapshot through the driver's exit. The driver inherits that lock so a killed launcher cannot release the snapshot while the driver is still using it. Existing shared readers can acquire their own locks. Direct edits to live inputs outside this lock remain visible to the processes reading them.
@@ -52,10 +73,14 @@ Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an
 
 With explicit roots, `--host-root HOST prepare "D5.First Reg.Second"` stages the registered sources under the same workspace lock and passes the original roots argument to the host-pinned `Meta/report-prepare` command. The caller selects its scope reader. A nonempty `STRATALINT_LEAN_PRODUCER_DLL` is passed through for validation by the preparer. Otherwise the workspace supplies its published Lean DLL.
 
+Use `--host-root HOST verify-scoped /absolute/report.json "D5.First Reg.Second"` with a prepared workspace. The launcher requires a host pin at `Meta/scoped-report-verifier/mise.toml` and runs its `trureturing-lean-report verify` under the shared lock. The Inspector reads the bundle and checks the requested membership with its native verifier. A missing pin fails before activation. The registered producer inputs remain available for provenance checks.
+
 The `report ROOTS` entry runs the public Inspector selected in the caller’s environment, through the workspace report supervisor and the host’s Lean slot when pinned. It uses the host working directory, the original root string, `LEAN_REPORT` and `STRATALINT_LEAN_REPORT_LOG_DIR`. It selects the managed producer as the explicit preparation entry does.
 
 ## Validate a FILEMAP report declaration
 
 Run `trureturing-compiled-judge-runtime --host-root HOST validate-inputs` on a Git checkout with the aggregate lock absent. This command runs the issued Lean selection reader on the live `lean-report-inputs.json` and the inputs it selects. It checks the path and content digest of the registered release members before executing the reader. Git and filesystem observations feed the verified Rust eligibility decision. Physical host inputs, index entries and staged deletions take precedence over release members.
+
+Add `--modules-json` to print a JSON object mapping module names to repository-relative Lean source paths, sorted by module name. The command writes the complete map only after validation succeeds. Every module source must be a regular file in the host checkout. Missing indexed sources matching the declaration fail even under optional globs. The status-only invocation is silent on success.
 
 The reader expands each authored include and its exclusions on the host and on a temporary directory containing the eligible published files. Validation leaves the host untouched. Success returns 0 with empty output. A declaration rejection returns the reader's diagnostic and status 2. Unreadable or changed component inputs return 1. The runtime trusts the local Git executable, isolated system Python, filesystem observations and the pinned reader's declaration semantics.

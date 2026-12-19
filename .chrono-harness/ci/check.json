@@ -100,6 +100,12 @@
           "test:compiler-cache-tests"
         ],
         "report_path": ".chrono-harness/state/compiler-cache-tests/check.json"
+      },
+      "compiled-dependencies-policy": {
+        "tests": [
+          "test:compiled-dependencies-policy"
+        ],
+        "report_path": ".chrono-harness/state/compiled-dependencies-policy/check.json"
       }
     },
     "shared_operations": {},

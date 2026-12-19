@@ -31,7 +31,9 @@
     "compiler-cache-publication",
     "compiler-cache-report",
     "compiler-cache-route",
-    "compiler-cache-fixtures"
+    "compiler-cache-fixtures",
+    "compiled-dependencies",
+    "compiled-dependencies-policy"
   ],
   "projects": [
     {
@@ -869,6 +871,69 @@
             "--",
             "admission_tests::process_results_match_command_cases",
             "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "compiled-dependencies",
+      "language": "rust",
+      "path": "compiled-dependencies/src/main.rs",
+      "test_script": "compiled-dependencies-policy",
+      "actions": {
+        "build": {
+          "operation": "build.compiled-dependencies",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "compiled-dependencies/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiled-dependencies/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "compiled-dependencies-policy",
+      "language": "rust",
+      "path": "compiled-dependencies/src/admission.rs",
+      "tests_for": "compiled-dependencies",
+      "actions": {
+        "execute": {
+          "operation": "verify.compiled-dependencies-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiled-dependencies-policy.rlib,dep-info={operation_state}/verify.compiled-dependencies-policy.rlib.d",
+            "compiled-dependencies/src/main.rs",
+            "-o",
+            "{operation_state}/verify.compiled-dependencies-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "admission": {
+          "operation": "test.compiled-dependencies-admission",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiled-dependencies/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiled-dependencies/cargo"
           ]
         }
       }

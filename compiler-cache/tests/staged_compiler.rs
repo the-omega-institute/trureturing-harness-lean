@@ -1948,7 +1948,12 @@ while IFS= read -r file; do
   sep=,
   case "$file" in
     D5/Root.lean) dep=Leaf ;;
-    src/Leaf.lean) if [ -e cycle ]; then dep=D5.Root; else dep=Mathlib.Data; fi ;;
+    src/Leaf.lean)
+      if [ -e cycle ]; then dep=D5.Root
+      elif [ -e tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean ]; then
+        dep=LeanInformationAuditInterface.Contract.Catalog
+      else dep=Mathlib.Data
+      fi ;;
     *) dep=Init ;;
   esac
   printf '{"errors":[],"result":{"imports":[{"module":"%s"}]}}' "$dep"
@@ -2158,6 +2163,8 @@ fn restore_published_compiler() {
         "mixed-paired",
         "mixed-missing",
         "paired",
+        "registered",
+        "hosted",
         "exact",
         "seed",
         "bitcode",
@@ -2177,7 +2184,10 @@ fn restore_published_compiler() {
         fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
         fs::rename(d.0.join("D5/Other.lean"), d.0.join("D5/S0/Foo/Other.lean")).unwrap();
         let mixed = case.starts_with("mixed");
-        let paired = mixed || matches!(case, "paired" | "projection" | "bad-source" | "bad-report");
+        let registry = matches!(case, "registered" | "hosted");
+        let paired = mixed
+            || registry
+            || matches!(case, "paired" | "projection" | "bad-source" | "bad-report");
         if matches!(case, "report" | "bad-registration") || paired {
             let empty = json!({"include":[],"exclude":[]});
             let manifest = "lean-report-inputs.json";
@@ -2220,20 +2230,30 @@ esac
         let source = "b".repeat(40);
         let version = format!("lean-modules-{source}");
         let run = |args: &[&str]| {
-            Command::new(
+            let mut command = Command::new(
                 std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap_or_else(|| {
                     env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()
                 }),
-            )
-            .current_dir(&d.0)
-            .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
-            .env("HOME", &d.0)
-            .env("CASE", case)
-            .env("TAG", &version)
-            .args(args)
-            .output()
-            .unwrap()
+            );
+            command
+                .current_dir(&d.0)
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+                .env("HOME", &d.0)
+                .env("CASE", case)
+                .env("TAG", &version);
+            if case == "hosted" && args[0] == "restore-published-compiler" {
+                command
+                    .env(
+                        "TRURETURING_CACHE_RUNTIME_HOST",
+                        d.0.canonicalize().unwrap(),
+                    )
+                    .env(
+                        "TRURETURING_CACHE_RUNTIME_FILES",
+                        fs::read_to_string(d.0.join("runtime-files.txt")).unwrap(),
+                    );
+            }
+            command.args(args).output().unwrap()
         };
         let keys = run(&["compiler-source-keys"]);
         assert!(keys.status.success(), "{keys:?}");
@@ -2392,6 +2412,38 @@ done
         );
         d.file("roots", "D5.Root\n");
         d.file(".gitignore", ".lake/\n");
+        if registry {
+            // The consumer imports the registration API. Its report key also needs the
+            // registry implementation, which Git cannot see in the installed workspace.
+            fs::create_dir_all(d.0.join("Meta/checkpoint-workspace")).unwrap();
+            d.file(
+                "Meta/checkpoint-workspace/mise.toml",
+                "# registered workspace",
+            );
+            fs::create_dir_all(
+                d.0.join("tools/lean-inspector-interface/LeanInformationAuditInterface/Contract"),
+            )
+            .unwrap();
+            d.file("tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean", "");
+            d.file(".gitignore", ".lake/\n/tools/lean-inspector/\n");
+            fs::create_dir_all(d.0.join("tools/lean-inspector/LeanInformationAudit")).unwrap();
+            d.file("tools/lean-inspector/lakefile.lean", "");
+            let registry = "tools/lean-inspector/LeanInformationAudit/TemplateEnrollment.lean";
+            d.file(registry, "");
+            d.file("runtime-files.txt", registry);
+            d.file("workspace-runtime", "");
+            let mise = d.file(
+                "mise",
+                r#"#!/bin/sh
+case "$*" in
+  *register-workspace) test "$CASE" = registered ;;
+  *which*) echo "$PWD/workspace-runtime" ;;
+  *) exit 77 ;;
+esac
+"#,
+            );
+            fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         if case == "corrupt" {
             d.file("archive", b"broken");
         }
@@ -2460,7 +2512,7 @@ done
             let calls = fs::read_to_string(lake.join("calls")).unwrap_or_default();
             assert_eq!(
                 calls.matches("report-install").count(),
-                usize::from(matches!(case, "paired" | "mixed" | "mixed-paired")),
+                usize::from(registry || matches!(case, "paired" | "mixed" | "mixed-paired")),
                 "{case} {result} {calls}"
             );
             if mixed {
@@ -2480,7 +2532,7 @@ done
                 case.starts_with("bad-") || case == "mixed-missing",
                 "{case} {result}"
             );
-            if matches!(case, "paired" | "mixed" | "mixed-paired") {
+            if registry || matches!(case, "paired" | "mixed" | "mixed-paired") {
                 assert_eq!(result["reports"], json!(["D5.S0.Foo.Other"]));
             }
             if case == "bad-report" {

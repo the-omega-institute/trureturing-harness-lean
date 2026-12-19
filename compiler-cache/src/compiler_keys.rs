@@ -584,7 +584,11 @@ pub mod runtime {
                 .map(|s| s.to_str().map(str::to_owned).ok_or("invalid root"))
                 .collect::<std::result::Result<_, _>>()?;
             // Utility claims can point outside the compiler imports of the requested roots.
-            let mut data = targets(&[])?;
+            // Direct restores need the same ignored Inspector sources as checkout planning.
+            // A hosted restore already owns its workspace lock and supplies the manifest.
+            let root = env::current_dir()?.canonicalize()?;
+            let direct = !crate::source_graph::runtime::runtime_bound(&root);
+            let (mut data, _) = keyed_targets(&[], direct)?;
             if !roots.iter().all(|root| data["targets"].get(root).is_some()) {
                 return Ok(None);
             }

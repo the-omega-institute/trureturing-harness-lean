@@ -119,7 +119,15 @@ mod commands {
                 let interfaces = interface_tools(&config)?;
                 let (cache, guard) = shared_guard(root)?;
                 read_guard(&guard, &selected)?;
-                prepare_recovery_workspace(root, package, &config, &interfaces, &cache, &guard)?;
+                prepare_recovery_workspace(
+                    root,
+                    package,
+                    &config,
+                    &interfaces,
+                    &cache,
+                    &guard,
+                    true,
+                )?;
                 println!("Prepared independent module shard workspace");
             }
         }

@@ -12,6 +12,13 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
     (expected & 0o111) == (actual & 0o111)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(include => ensures
+    include <==> (lake_file || (shard_reports && lean_source)),
+))]
+fn recovery_interface_input(lake_file: bool, lean_source: bool, shard_reports: bool) -> bool {
+    lake_file || (shard_reports && lean_source)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use native::main;
 
@@ -230,7 +237,12 @@ mod native {
             .collect()
     }
 
-    fn stage_package(package: &Path, stage: &Path, entry: &Entry) -> Result<Vec<PathBuf>> {
+    fn stage_package(
+        package: &Path,
+        stage: &Path,
+        entry: &Entry,
+        shard_reports: bool,
+    ) -> Result<Vec<PathBuf>> {
         if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
             return Err("package source manifest differs from the runtime executable".into());
         }
@@ -263,7 +275,16 @@ mod native {
                     || name.starts_with("tools/lean-inspector/")
                         && (name.ends_with(".lean") || name.ends_with("lake-manifest.json"))
                     || name.starts_with("tools/lean-inspector-reg/")
-                    || name.starts_with("tools/lean-inspector-interface/lake")
+                    || name
+                        .strip_prefix("tools/lean-inspector-interface/")
+                        .is_some_and(|path| {
+                            // Report fingerprints include interface sources even on a compiler hit.
+                            super::recovery_interface_input(
+                                path.starts_with("lake"),
+                                path.ends_with(".lean"),
+                                shard_reports,
+                            )
+                        })
             })
         {
             let relative = Path::new(name);
@@ -668,6 +689,7 @@ mod native {
         interfaces: &[(&'static str, PathBuf)],
         cache: &Path,
         guard: &File,
+        shard_reports: bool,
     ) -> Result<()> {
         let selected = Entry::RecoverCompileLayer;
         let pin = "reg-workspace.toml";
@@ -682,7 +704,7 @@ mod native {
         let stage = tempfile::Builder::new()
             .prefix(".compile-layer-workspace-")
             .tempdir_in(cache)?;
-        let mut paths = stage_package(package, stage.path(), &selected)?;
+        let mut paths = stage_package(package, stage.path(), &selected, shard_reports)?;
         checked_status(
             command(workspace)
                 .arg("prepare")
@@ -714,7 +736,15 @@ mod native {
                 "aggregate"
             }
             HostRoute::Snapshot => {
-                prepare_recovery_workspace(&root, package, &config, &interfaces, &cache, &guard)?;
+                prepare_recovery_workspace(
+                    &root,
+                    package,
+                    &config,
+                    &interfaces,
+                    &cache,
+                    &guard,
+                    false,
+                )?;
                 "managed"
             }
             HostRoute::Refuse => return Err("compiler recovery refused this host".into()),
@@ -766,7 +796,7 @@ mod native {
         let stage = tempfile::Builder::new()
             .prefix(".compiled-judge-runtime-")
             .tempdir_in(cache)?;
-        let mut paths = stage_package(package, stage.path(), &entry)?;
+        let mut paths = stage_package(package, stage.path(), &entry, false)?;
         // The workspace owner reads the caller's live locks and writes only to the staged tools tree.
         checked_status(
             command(workspace)

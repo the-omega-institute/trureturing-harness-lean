@@ -49,6 +49,7 @@ mod controls {
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
+    const RECOVERY_SOURCES: &str = include_str!("../recovery-sources.txt");
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const CACHE: &str = "build/tools-releases";
@@ -116,6 +117,7 @@ mod controls {
             }
             for name in FILES
                 .lines()
+                .chain(RECOVERY_SOURCES.lines())
                 .chain(FROZEN_INPUTS.lines())
                 .chain(ARCHIVE_INPUTS.lines())
                 .chain([CACHE_INPUTS, CACHE_NATIVE])
@@ -154,6 +156,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             .unwrap();
             let archived_manifest = measured.as_ref().map(|dir| dir.join("runtime-files.txt"));
             let installed_manifest = package.join("runtime-files.txt");
+            fs::write(package.join("recovery-sources.txt"), RECOVERY_SOURCES).unwrap();
             if let Some(archived_manifest) = archived_manifest.filter(|path| path.is_file()) {
                 fs::copy(archived_manifest, installed_manifest).unwrap();
             } else {
@@ -980,6 +983,37 @@ exit 72
         );
     }
 
+    fn module_shard_report_inputs() {
+        let f = Fixture::new();
+        let prepare = || {
+            f.runtime()
+                .args([
+                    "module-shard-recovery",
+                    "prepare",
+                    "release-workflow",
+                    "false",
+                ])
+                .output()
+                .unwrap()
+        };
+        let interfaces: Vec<_> = FILES
+            .lines()
+            .filter(|p| p.starts_with("tools/lean-inspector-interface/") && p.ends_with(".lean"))
+            .collect();
+        assert!(!interfaces.is_empty());
+        Fixture::assert_run(prepare(), 0, "");
+        for path in &interfaces {
+            assert_eq!(
+                fs::read(f.host.join(path)).unwrap_or_else(|e| panic!("{path}: {e}")),
+                fs::read(f.package.join(path)).unwrap()
+            );
+        }
+        let local = f.host.join(interfaces[0]);
+        fs::write(&local, "host edit").unwrap();
+        Fixture::assert_run(prepare(), 1, "collision");
+        assert_eq!(fs::read_to_string(local).unwrap(), "host edit");
+    }
+
     fn module_shard_dispatch() {
         let f = Fixture::new();
         symlink("/usr/bin/true", f.bin.join("dotnet")).unwrap();
@@ -1259,6 +1293,7 @@ exit 41
             cache_root_entries,
             cache_roots_with_issuer,
             module_shard_workspace_sources,
+            module_shard_report_inputs,
             module_shard_dispatch,
         ] {
             test();

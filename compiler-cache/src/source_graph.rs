@@ -394,6 +394,10 @@ pub mod runtime {
         config_dir: PathBuf,
     }
 
+    pub(crate) fn runtime_bound(root: &Path) -> bool {
+        env::var_os("TRURETURING_CACHE_RUNTIME_HOST").is_some_and(|p| Path::new(&p) == root)
+    }
+
     fn inventory(planning: bool) -> Result<Inventory> {
         let root = env::current_dir()?.canonicalize()?;
         if Path::new("src/OmegaChecks/strict_lake.py").is_file() {
@@ -404,7 +408,7 @@ pub mod runtime {
             planning,
             archive,
             planning && !archive && regular_pin("Meta/checkpoint-workspace/mise.toml")?,
-            env::var_os("TRURETURING_CACHE_RUNTIME_HOST").is_some_and(|p| Path::new(&p) == root),
+            runtime_bound(&root),
         );
         // Registration supplies the ignored Lake package declarations used below.
         let manifest = if register {

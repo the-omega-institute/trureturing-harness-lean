@@ -185,6 +185,29 @@ pub(crate) mod runtime {
         use super::*;
 
         #[test]
+        fn inspector_preserves_claim_bytes_and_the_two_document_contract() -> Result<()> {
+            let mut files = std::collections::BTreeMap::<String, String>::from([
+                ("D5/S0/Foo/Alpha.lean".into(), "/- GID: D5/S0/Foo/Alpha\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=refutes=task:D5-T0055; premises=D5/S0/Foo/More.b,D5/S0/Foo/Claim.x,D5/S0/Foo/Claim.y; result=D5/S0/Foo/Alpha.\u{53cd}\u{4f8b}; claim=D5/S0/Foo/Claim.\u{547d}\u{9898}\n   digest: bound -/\nimport Reg.Entry\nimport Mathlib\n".into()),
+                ("D5/S0/Foo/Consumer.lean".into(), "/- GID: D5/S0/Foo/Consumer\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=consumer=D5/S0/Foo/More.x\n   digest: bound -/\n".into()),
+                ("D5/S0/Foo/Claim.lean".into(), "-- \u{4e2d}\u{6587}\u{539f}\u{6587}\r\ntheorem \u{547d}\u{9898} : True := trivial\r\n".into()),
+            ]);
+            let records = collect(files.clone(), true, false)?;
+            let expected = "[{\"claimGid\": \"D5/S0/Foo/Claim.\u{547d}\u{9898}\", \"claimModule\": \"D5.S0.Foo.Claim\", \"claimSelector\": \"\u{547d}\u{9898}\", \"claimSourcePath\": \"D5/S0/Foo/Claim.lean\", \"claimSourceSha256\": \"sha256:2ba723e76c2da08ac3719c3d7652faa44293deaa5dc4c3ec66691af7e0c0f3ad\", \"modulePath\": \"D5/S0/Foo/Alpha.lean\", \"resultGid\": \"D5/S0/Foo/Alpha.\u{53cd}\u{4f8b}\", \"resultModule\": \"D5.S0.Foo.Alpha\", \"resultSelector\": \"\u{53cd}\u{4f8b}\"}]\n[{\"inputModules\": [\"D5.S0.Foo.Alpha\", \"D5.S0.Foo.Claim\", \"D5.S0.Foo.More\"], \"modulePath\": \"D5/S0/Foo/Alpha.lean\"}, {\"inputModules\": [\"D5.S0.Foo.More\"], \"modulePath\": \"D5/S0/Foo/Consumer.lean\"}]\n";
+            assert_eq!(render(Mode::WithScope, &records), expected);
+            files.remove("D5/S0/Foo/Claim.lean");
+            let references_only = collect(files.clone(), true, true)?;
+            assert_eq!(
+                render(Mode::Scope, &references_only),
+                expected.split_once('\n').unwrap().1
+            );
+            assert_eq!(
+                collect(files, true, false).unwrap_err().to_string(),
+                "Refutation claim source is absent: D5/S0/Foo/Claim.lean."
+            );
+            Ok(())
+        }
+
+        #[test]
         fn targets_are_mandatory_only_for_modules_and_combined_output() {
             for (mode, allowed) in [
                 ("--scope", true),

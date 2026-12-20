@@ -130,6 +130,38 @@ mod runtime {
         Ok(())
     }
 
+    // Only diagnose an already rejected document. Confirm the missing tokens
+    // with the TOML parser without using its version-specific message text.
+    fn bracket_diagnostic(path: &str, text: &str, error: &toml::de::Error) -> Option<String> {
+        let span = error.span()?;
+        if span == (text.len()..text.len()) {
+            // At EOF a missing value and a missing closing bracket have
+            // different diagnostics. Tomlyn anchors the second error at 1,1.
+            toml::from_str::<Value>(&format!("{text}0]\n")).ok()?;
+            let line = text.lines().count() + 1;
+            return Some(format!(
+                "{path}({line},1) : error : Unexpected token `<eof>` for a value\n\
+                 {path}(1,1) : error : Unexpected token `<eof>` (token: `Eof`). Expecting a closing `]` for an array\n"
+            ));
+        }
+
+        let body = text.strip_suffix('\n')?;
+        if span != (body.len()..text.len()) {
+            return None;
+        }
+        let header = body.rsplit('\n').next()?;
+        let key = header.trim_start_matches([' ', '\t']).strip_prefix('[')?;
+        if key.starts_with('[') {
+            return None;
+        }
+        toml::from_str::<Value>(&format!("{body}]\n")).ok()?;
+        let line = text.lines().count();
+        let column = header.chars().count() + 1;
+        Some(format!(
+            "{path}({line},{column}) : error : Unexpected token found `\u{2424}` (token: `newline`) while expecting `]` (token: `closebracket`)\n"
+        ))
+    }
+
     fn check_pattern(pattern: &str) -> Result<()> {
         matches_glob(pattern, "")
             .map(|_| ())
@@ -187,7 +219,11 @@ mod runtime {
                     }
                 })?;
             canonical(text, path)?;
-            toml::from_str(text).map_err(|error| invalid(path, &format!("invalid TOML: {error}")))
+            toml::from_str(text).map_err(|error| {
+                let detail =
+                    bracket_diagnostic(path, text, &error).unwrap_or_else(|| error.to_string());
+                invalid(path, &format!("invalid TOML: {detail}"))
+            })
         }
 
         fn files<'a>(document: &'a Value, location: &str) -> Result<Vec<&'a Value>> {
@@ -496,6 +532,58 @@ mod runtime {
                 "{LINK}[[files]]\npattern='D5/**'\nexclude=['D5/Alias.lean']\n"
             ))
             .validate()
+        }
+
+        #[test]
+        fn truncated_arrays_report_the_missing_value_and_closing_bracket() {
+            for (content, line) in [("items = [\n", 3), ("data.x = [1,\n  # continued\n", 4)] {
+                let error = fixture(content).validate().unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "non-regular repository entry: Invalid FILEMAP at {MAIN}: invalid TOML: \
+                         {MAIN}({line},1) : error : Unexpected token `<eof>` for a value\n\
+                         {MAIN}(1,1) : error : Unexpected token `<eof>` (token: `Eof`). Expecting a closing `]` for an array\n."
+                    )
+                );
+            }
+        }
+
+        #[test]
+        fn truncated_table_header_uses_fragment_path_and_character_column() {
+            let mut snapshot = fixture("include=['FILEMAP.scope.toml']\n");
+            let path = "Meta/FILEMAP.scope.toml";
+            snapshot
+                .documents
+                .insert(path.into(), "schema_version=2\n['\u{e9}\u{1f600}'\n".into());
+            assert_eq!(
+                snapshot.validate().unwrap_err().to_string(),
+                format!(
+                    "non-regular repository entry: Invalid FILEMAP at {path}: invalid TOML: \
+                     {path}(2,6) : error : Unexpected token found `\u{2424}` (token: `newline`) while expecting `]` (token: `closebracket`)\n."
+                )
+            );
+        }
+
+        #[test]
+        fn other_parse_errors_keep_the_original_diagnostic() {
+            for content in [
+                "items=[1\n",
+                "items=[[\n",
+                "items=[1,,\n",
+                "items=\"\"\"\nmore=[\n",
+                "[[scope\n",
+                "[foo.\n",
+                "[scope\nkey=1\n",
+            ] {
+                let snapshot = fixture(content);
+                let error = toml::from_str::<Value>(&snapshot.documents[MAIN]).unwrap_err();
+                assert_eq!(
+                    snapshot.validate().unwrap_err().to_string(),
+                    invalid(MAIN, &format!("invalid TOML: {error}")).to_string(),
+                    "{content:?}"
+                );
+            }
         }
 
         #[test]

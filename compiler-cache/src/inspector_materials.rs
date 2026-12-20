@@ -86,7 +86,27 @@ pub(crate) mod runtime {
         }
     }
 
+    pub(crate) fn close_file(file: File) -> io::Result<()> {
+        use std::os::fd::IntoRawFd;
+        // SAFETY: consume the sole owner. Never retry close on an error, since
+        // the OS may already have reassigned the descriptor.
+        if unsafe { libc::close(file.into_raw_fd()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     fn stream(input: &mut impl BufRead, output: &mut impl Write, spool: &Path) -> Result<()> {
+        stream_with(input, output, spool, close_file)
+    }
+
+    fn stream_with(
+        input: &mut impl BufRead,
+        output: &mut impl Write,
+        spool: &Path,
+        mut close: impl FnMut(File) -> io::Result<()>,
+    ) -> Result<()> {
         fs::create_dir_all(spool)
             .map_err(|e| crate::inspector_prepare::runtime::io_message(&e, spool))?;
         let mut line = Vec::new();
@@ -113,7 +133,7 @@ pub(crate) mod runtime {
                     .operating_system(255)
                     .write(raw, Compression::new(6));
                 body(input, &mut out, fixed)?;
-                drop(out.finish()?);
+                close(out.finish()?)?;
                 fs::rename(&tmp, &dest).map_err(|e| {
                     format!(
                         "{} -> '{}'",
@@ -170,6 +190,40 @@ pub(crate) mod runtime {
             assert!(valid_chunk(0, true));
             assert!(valid_chunk(65536, false));
             assert!(!valid_chunk(65537, true));
+        }
+
+        #[test]
+        fn close_error_prevents_replace_and_acknowledgement() -> Result<()> {
+            let dir =
+                std::env::temp_dir().join(format!("inspector-close-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("1.statement.gz"), b"prior")?;
+            let mut output = Vec::new();
+            let mut closed = 0;
+            let error = stream_with(
+                &mut b"1\na1\nbdone\n".as_slice(),
+                &mut output,
+                &dir,
+                |file| {
+                    close_file(file)?;
+                    closed += 1;
+                    if closed == 2 {
+                        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(libc::ENOSPC)
+            );
+            assert_eq!(output, b"ok\n");
+            assert!(dir.join("0.statement.gz").is_file());
+            assert_eq!(fs::read(dir.join("1.statement.gz"))?, b"prior");
+            assert!(!dir.join("1.statement.gz.tmp").exists());
+            fs::remove_dir_all(dir)?;
+            Ok(())
         }
 
         #[test]

@@ -78,7 +78,7 @@ impl Journal {
             _ => (None, None),
         };
         let context = json!({
-            "schema":1,"script":"lean-cache-publish","repository":root,
+            "schema":1,"script":"lean-cache-publish","repository":root.to_string_lossy(),
             "pid":owner.filter(|id|*id!=0).unwrap_or_else(||std::process::id().into()),
             "parent_pid":parent_pid.or_else(||if owner.is_none(){rustix::process::getppid().map(|id|i64::from(id.as_raw_nonzero().get()))}else{None}),
             "run_id":uuid::Uuid::new_v4().simple().to_string(),"parent_run_id":parent
@@ -123,10 +123,15 @@ impl Journal {
                 .create(true)
                 .append(true)
                 .mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                )
                 .open(path)?;
+            if !stream.metadata()?.is_file() {
+                return Err(io::Error::other("expected a regular maintenance log"));
+            }
+            stream.try_lock()?;
             stream.set_permissions(Permissions::from_mode(0o600))?;
-            stream.lock()?;
             writeln!(stream, "{fields}")
         };
         if let Err(error) = write() {

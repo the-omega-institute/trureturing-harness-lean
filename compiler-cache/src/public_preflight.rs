@@ -12,17 +12,14 @@ pub mod runtime {
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use signal_hook::consts::{SIGINT, SIGTERM};
+    use signal_hook::iterator::Signals;
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, BufRead, Write};
+    use std::io::{self, BufRead, Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
 
     use super::journal;
 
@@ -232,7 +229,12 @@ pub mod runtime {
         }
     }
 
-    fn inspect(root: &Path, reference: &OsStr, source: &OsStr) -> Result<PublicPreflight, Failure> {
+    fn inspect(
+        root: &Path,
+        reference: &OsStr,
+        source: &OsStr,
+        canceled: &mut impl FnMut() -> bool,
+    ) -> Result<PublicPreflight, Failure> {
         let root = match fs::canonicalize(root) {
             Ok(path) => path,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -246,7 +248,30 @@ pub mod runtime {
             return Ok(result);
         }
         let path = root.join("lake-manifest.json");
-        let raw = fs::read(&path).map_err(|e| Failure::io(e, &path))?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlags::NONBLOCK.bits() as i32)
+            .open(&path)
+            .map_err(|e| Failure::io(e, &path))?;
+        if !file
+            .metadata()
+            .map_err(|e| Failure::io(e, &path))?
+            .is_file()
+        {
+            return Err(Failure::invalid("expected a regular lake-manifest.json"));
+        }
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 65536];
+        loop {
+            if canceled() {
+                return Err(Failure::invalid("interrupted"));
+            }
+            let size = file.read(&mut chunk).map_err(|e| Failure::io(e, &path))?;
+            if size == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..size]);
+        }
         let text = std::str::from_utf8(&raw).map_err(|e| Failure {
             kind: "UnicodeDecodeError",
             reason: e.to_string(),
@@ -272,28 +297,32 @@ pub mod runtime {
             eprintln!("public-production-preflight requires REPOSITORY SOURCE_REF SOURCE_COMMIT");
             return ExitCode::from(2);
         };
-        let journal = journal::Journal::start();
-        let interrupted = Arc::new(AtomicUsize::new(0));
-        for signal in [SIGINT, SIGTERM] {
-            if let Err(error) =
-                signal_hook::flag::register_usize(signal, interrupted.clone(), signal as usize)
-            {
+        let mut signals = match Signals::new([SIGINT, SIGTERM]) {
+            Ok(signals) => signals,
+            Err(error) => {
                 eprintln!("{error}");
                 return ExitCode::from(2);
             }
-        }
-        let failure = match inspect(Path::new(root), reference, source) {
+        };
+        let journal = journal::Journal::start();
+        let mut first_signal = None;
+        let mut canceled = || {
+            first_signal = first_signal.or_else(|| signals.pending().next());
+            first_signal.is_some()
+        };
+        let failure = match inspect(Path::new(root), reference, source, &mut canceled) {
             Ok(result) => Failure::invalid(description(result)),
             Err(failure) => failure,
         };
-        let (status, kind, reason, code) = match interrupted.load(Ordering::SeqCst) as i32 {
-            SIGINT => (
+        canceled();
+        let (status, kind, reason, code) = match first_signal {
+            Some(SIGINT) => (
                 "interrupted",
                 "ReleaseInterrupted",
                 "SIGINT".to_owned(),
                 130,
             ),
-            SIGTERM => (
+            Some(SIGTERM) => (
                 "interrupted",
                 "ReleaseInterrupted",
                 "SIGTERM".to_owned(),

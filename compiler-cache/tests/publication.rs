@@ -750,10 +750,22 @@ fn public_preflight_lock_precedes_source_and_recovers_without_python() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let log = fs::read_to_string(path).unwrap();
+    let log = fs::read_to_string(&path).unwrap();
     let end: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(end["parent_run_id"], "outer");
     assert_eq!(end["reason_code"], "FileNotFoundError");
+    let held = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    held.lock().unwrap();
+    let (busy, diagnostic) = check(shared, "ref");
+    assert_eq!(busy, "explicit source parameters require verification mode");
+    assert!(diagnostic.contains("MAINTENANCE_LOG_WARNING event=run_started"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), log);
+    drop(held);
+    assert_eq!(check(shared, "ref").0, busy);
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 16);
+    fs::create_dir(root.join("lake-manifest.json")).unwrap();
+    assert!(check(shared, "").0.contains("regular lake-manifest.json"));
+    fs::remove_dir(root.join("lake-manifest.json")).unwrap();
     for (body, expected) in [
         (
             "{",

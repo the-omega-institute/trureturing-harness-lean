@@ -953,8 +953,8 @@ fn main() -> ExitCode {
     {
         return source_graph::runtime::run(&args[1..]);
     }
-    if matches!(args.as_slice(), [cmd] if cmd == "inspector-prepare") {
-        return inspector_prepare::runtime::run();
+    if args.first().is_some_and(|cmd| cmd == "inspector-prepare") {
+        return inspector_prepare::runtime::run(&args[1..]);
     }
     if args.first().is_some_and(|cmd| cmd == "lean-utility-input") {
         return inspector_utility::runtime::run(&args[1..]);

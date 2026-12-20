@@ -167,14 +167,6 @@ pub mod runtime {
             Ok(())
         }
         fn expand(&self, root: &File) -> Result<BTreeSet<String>> {
-            self.expand_into(root, |_| {})
-        }
-
-        fn expand_into(
-            &self,
-            root: &File,
-            mut first: impl FnMut(&str),
-        ) -> Result<BTreeSet<String>> {
             let mut result = BTreeSet::new();
             for item in &self.include {
                 let mut found = BTreeSet::new();
@@ -195,12 +187,7 @@ pub mod runtime {
                 if !registration(item.optional, found.len()) {
                     return Err(format!("missing required registration {pattern}").into());
                 }
-                for path in found {
-                    if !result.contains(&path) {
-                        first(&path);
-                        result.insert(path);
-                    }
-                }
+                result.extend(found);
             }
             Ok(result)
         }
@@ -210,23 +197,17 @@ pub mod runtime {
         values.len() == expected.len() && expected.iter().all(|x| values.iter().any(|v| v == x))
     }
     pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
-        registered(false, None)
+        registered(false)
     }
     pub(crate) fn require_execution() -> Result<()> {
-        registered(true, None)?.ok_or("missing report registration")?;
+        registered(true)?.ok_or("missing report registration")?;
         Ok(())
     }
     pub(crate) fn inspector_inputs() -> Result<(BTreeMap<String, String>, Vec<String>)> {
-        let mut configs = Vec::new();
-        let modules =
-            registered(false, Some(&mut configs))?.ok_or("missing report registration")?;
-        Ok((modules, configs))
+        inspector::select(&File::open(".")?)
     }
 
-    fn registered(
-        require_execution: bool,
-        configs: Option<&mut Vec<String>>,
-    ) -> Result<Option<BTreeMap<String, String>>> {
+    fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
         let root = File::open(".")?;
         match file_type(&root, MANIFEST)? {
             None => return Ok(None),
@@ -281,13 +262,9 @@ pub mod runtime {
         } else if require_execution {
             return Err("missing report execution contract".into());
         }
-        if require_execution || configs.is_some() {
+        if require_execution {
             report.expand(&root)?;
             data.inspector_sources.expand(&root)?;
-            if let Some(order) = configs {
-                data.config_inputs
-                    .expand_into(&root, |path| order.push(path.to_owned()))?;
-            }
             if let Some(paths) = &data.dependency_sources {
                 if paths
                     .expand(&root)?
@@ -309,6 +286,901 @@ pub mod runtime {
         }
         Ok(Some(modules))
     }
+    // Selection(root).validate("lean-report") reports the first failing field or
+    // registration. The publication commands have their own validation order.
+    mod inspector {
+        use super::*;
+        use serde_json::Value;
+        use std::io::Read;
+
+        fn error(location: &str, detail: impl std::fmt::Display) -> Box<dyn Error> {
+            format!("{MANIFEST}: {location}: {detail}").into()
+        }
+
+        fn quote(s: &str) -> String {
+            let q = if s.contains('\'') && !s.contains('"') {
+                '"'
+            } else {
+                '\''
+            };
+            let mut out = String::from(q);
+            for c in s.chars() {
+                match c {
+                    '\n' => out.push_str("\\n"),
+                    '\t' => out.push_str("\\t"),
+                    '\r' => out.push_str("\\r"),
+                    c if c == q || c == '\\' => {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                    c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push(q);
+            out
+        }
+
+        fn list(names: &[&str]) -> String {
+            format!(
+                "[{}]",
+                names
+                    .iter()
+                    .map(|s| quote(s))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+
+        // Keep author order for producer scopes and for values shown in errors.
+        // serde_json::Value sorts object keys in this build.
+        enum Input {
+            Object(Vec<(String, Input)>),
+            Array(Vec<Input>),
+            Scalar(Value),
+        }
+
+        impl<'de> Deserialize<'de> for Input {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                d.deserialize_any(Reader)
+            }
+        }
+
+        struct Reader;
+
+        impl<'de> serde::de::Visitor<'de> for Reader {
+            type Value = Input;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a report declaration")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Input, M::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry::<String, Input>()? {
+                    pairs.push(pair);
+                }
+                // object_pairs_hook runs after all children have been decoded.
+                let mut keys = BTreeSet::new();
+                for (key, _) in &pairs {
+                    if !keys.insert(key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "{key}: duplicate JSON field"
+                        )));
+                    }
+                }
+                Ok(Input::Object(pairs))
+            }
+
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: S,
+            ) -> std::result::Result<Input, S::Error> {
+                let mut values = Vec::new();
+                while let Some(v) = seq.next_element()? {
+                    values.push(v);
+                }
+                Ok(Input::Array(values))
+            }
+
+            fn visit_str<E>(self, s: &str) -> std::result::Result<Input, E> {
+                Ok(Input::Scalar(s.into()))
+            }
+            fn visit_bool<E>(self, b: bool) -> std::result::Result<Input, E> {
+                Ok(Input::Scalar(b.into()))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Input, E> {
+                Ok(Input::Scalar(Value::Null))
+            }
+            fn visit_i64<E>(self, n: i64) -> std::result::Result<Input, E> {
+                Ok(Input::Scalar(n.into()))
+            }
+            fn visit_u64<E>(self, n: u64) -> std::result::Result<Input, E> {
+                Ok(Input::Scalar(n.into()))
+            }
+            fn visit_f64<E>(self, n: f64) -> std::result::Result<Input, E> {
+                Ok(Input::Scalar(n.into()))
+            }
+        }
+
+        impl Input {
+            fn scalar(&self) -> &Value {
+                match self {
+                    Self::Scalar(v) => v,
+                    _ => &Value::Null,
+                }
+            }
+
+            fn array(&self) -> Option<&[Self]> {
+                match self {
+                    Self::Array(v) => Some(v),
+                    _ => None,
+                }
+            }
+
+            fn kind(&self) -> &'static str {
+                match self {
+                    Self::Object(_) => "dict",
+                    Self::Array(_) => "list",
+                    Self::Scalar(Value::Bool(_)) => "bool",
+                    Self::Scalar(Value::Null) => "NoneType",
+                    Self::Scalar(Value::String(_)) => "str",
+                    Self::Scalar(Value::Number(n)) if n.is_f64() => "float",
+                    Self::Scalar(_) => "int",
+                }
+            }
+
+            fn repr(&self) -> String {
+                match self {
+                    Self::Object(entries) => format!(
+                        "{{{}}}",
+                        entries
+                            .iter()
+                            .map(|(k, v)| format!("{}: {}", quote(k), v.repr()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Self::Array(items) => format!(
+                        "[{}]",
+                        items.iter().map(Self::repr).collect::<Vec<_>>().join(", ")
+                    ),
+                    Self::Scalar(Value::String(s)) => quote(s),
+                    Self::Scalar(Value::Null) => "None".into(),
+                    Self::Scalar(Value::Bool(true)) => "True".into(),
+                    Self::Scalar(Value::Bool(false)) => "False".into(),
+                    Self::Scalar(v) => v.to_string(),
+                }
+            }
+
+            fn fields(&self, mut keys: Vec<&str>, location: &str) -> Result<BTreeMap<&str, &Self>> {
+                keys.sort_unstable();
+                let actual = if let Self::Object(entries) = self {
+                    let fields: BTreeMap<_, _> =
+                        entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    if fields.keys().copied().eq(keys.iter().copied()) {
+                        return Ok(fields);
+                    }
+                    list(&fields.keys().copied().collect::<Vec<_>>())
+                } else {
+                    self.kind().to_owned()
+                };
+                Err(error(
+                    location,
+                    format!("expected fields {}, got {actual}", list(&keys)),
+                ))
+            }
+        }
+
+        fn pattern(value: &Input, location: &str) -> Result<String> {
+            if let Some(s) = value
+                .scalar()
+                .as_str()
+                .filter(|s| matches_glob(s, "").is_ok())
+            {
+                return Ok(s.to_owned());
+            }
+            Err(error(
+                location,
+                format!("unsafe path pattern {}", value.repr()),
+            ))
+        }
+
+        fn paths(value: &Input, location: &str) -> Result<Paths> {
+            let value = value.fields(vec!["include", "exclude"], location)?;
+            let mut include = Vec::new();
+            for row in value["include"]
+                .array()
+                .ok_or_else(|| error(location, "include must be a list"))?
+            {
+                let row = row.fields(vec!["pattern", "optional"], location)?;
+                let pattern = pattern(row["pattern"], location)?;
+                let optional = row["optional"].scalar().as_bool().ok_or_else(|| {
+                    error(location, format!("{pattern}: optional must be a boolean"))
+                })?;
+                include.push(Item { pattern, optional });
+            }
+            let patterns = value["exclude"]
+                .array()
+                .filter(|items| items.iter().all(|p| p.scalar().is_string()))
+                .ok_or_else(|| error(location, "expected a list of patterns"))?;
+            let exclude = patterns
+                .iter()
+                .map(|p| pattern(p, location))
+                .collect::<Result<_>>()?;
+            Ok(Paths { include, exclude })
+        }
+
+        fn regular(path: &str, kind: Option<FileType>) -> Result<()> {
+            if matches_glob(path, "").is_err() {
+                return Err(error(
+                    "path",
+                    format!("unsafe path pattern {}", quote(path)),
+                ));
+            }
+            match kind {
+                Some(FileType::RegularFile) => Ok(()),
+                Some(FileType::Symlink) => {
+                    Err(error(path, "registered input must not traverse a symlink"))
+                }
+                _ => Err(error(
+                    path,
+                    "required registered file is absent or not a regular file",
+                )),
+            }
+        }
+
+        // os.fwalk yields this directory's files before descending into its
+        // children. Directory links belong to neither the file list nor the descent.
+        fn walk(
+            dir: &File,
+            paths: &Paths,
+            pattern: &str,
+            prefix: &str,
+            found: &mut BTreeSet<String>,
+        ) -> Result<()> {
+            let mut children = Vec::new();
+            for entry in Dir::read_from(dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_str()?;
+                if matches!(name, "." | "..") {
+                    continue;
+                }
+                let path = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let kind = file_type(dir, name)?;
+                if kind == Some(FileType::Directory) {
+                    if !paths.excluded(&format!("{path}/"))? {
+                        children.push((name.to_owned(), path));
+                    }
+                } else if matches_glob(pattern, &path)? && !paths.excluded(&path)? {
+                    if kind == Some(FileType::Symlink)
+                        && fs::statat(dir, name, AtFlags::empty()).is_ok_and(|s| {
+                            FileType::from_raw_mode(s.st_mode) == FileType::Directory
+                        })
+                    {
+                        continue;
+                    }
+                    regular(&path, kind)?;
+                    found.insert(path);
+                }
+            }
+            for (name, path) in children {
+                match fs::openat(dir, name, DIRECTORY, Mode::empty()) {
+                    Ok(next) => walk(&File::from(next), paths, pattern, &path, found)?,
+                    Err(Errno::NOENT) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
+        }
+
+        fn glob(
+            root: &File,
+            paths: &Paths,
+            name: &str,
+            pattern: &str,
+            prefix: &str,
+            found: &mut BTreeSet<String>,
+        ) -> Result<()> {
+            let mut dir = root.try_clone()?;
+            for part in prefix.split('/').filter(|s| !s.is_empty()) {
+                if file_type(&dir, part)? == Some(FileType::Symlink) {
+                    return Err(error(
+                        name,
+                        format!("{pattern}: registered glob root is a symlink"),
+                    ));
+                }
+                match fs::openat(&dir, part, DIRECTORY, Mode::empty()) {
+                    Ok(next) => dir = File::from(next),
+                    Err(Errno::NOENT) => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            walk(&dir, paths, pattern, prefix, found)
+        }
+
+        fn expand(root: &File, paths: &Paths, name: &str) -> Result<Vec<String>> {
+            let mut seen = BTreeSet::new();
+            let mut output = Vec::new();
+            for item in &paths.include {
+                let pattern = &item.pattern;
+                let mut found = BTreeSet::new();
+                if let Some((literal, _)) = pattern.split_once('*') {
+                    let prefix = literal.rsplit_once('/').map_or("", |(p, _)| p);
+                    if let Err(e) = glob(root, paths, name, pattern, prefix, &mut found) {
+                        if let Some(errno) = e.downcast_ref::<Errno>() {
+                            let reason = errno.to_string();
+                            let reason = reason.split(" (os error ").next().unwrap_or(&reason);
+                            return Err(error(
+                                name,
+                                format!("{pattern}: registered source traversal failed: {reason}"),
+                            ));
+                        }
+                        return Err(e);
+                    }
+                } else if !paths.excluded(pattern)? {
+                    // The literal existence probe precedes safe_file, including for
+                    // optional registrations whose final component is a dangling link.
+                    if let Ok(stat) = fs::statat(root, pattern.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                    {
+                        let mut dir = root.try_clone()?;
+                        let prefix = pattern.rsplit_once('/').map_or("", |(p, _)| p);
+                        for part in prefix.split('/').filter(|s| !s.is_empty()) {
+                            if file_type(&dir, part)? == Some(FileType::Symlink) {
+                                regular(pattern, Some(FileType::Symlink))?;
+                            }
+                            dir = File::from(fs::openat(&dir, part, DIRECTORY, Mode::empty())?);
+                        }
+                        regular(pattern, Some(FileType::from_raw_mode(stat.st_mode)))?;
+                        found.insert(pattern.to_owned());
+                    }
+                }
+                if !registration(item.optional, found.len()) {
+                    return Err(error(
+                        name,
+                        format!("{pattern}: required registration has no files after exclusions"),
+                    ));
+                }
+                for path in found {
+                    if seen.insert(path.clone()) {
+                        output.push(path);
+                    }
+                }
+            }
+            Ok(output)
+        }
+
+        fn malformed(text: &str, json: serde_json::Error) -> Box<dyn Error> {
+            let detail = json.to_string();
+            if let Some((key, _)) = detail.rsplit_once(": duplicate JSON field at line ") {
+                return error("declaration", error(key, "duplicate JSON field"));
+            }
+            let start: usize = text
+                .split_inclusive('\n')
+                .take(json.line().saturating_sub(1))
+                .map(str::len)
+                .sum();
+            let pos = if json.is_eof() {
+                text.len()
+            } else {
+                (start + json.column().saturating_sub(1)).min(text.len())
+            };
+            let mut prefix = &text[..text.floor_char_boundary(pos)];
+            let message = detail.split(" at line ").next().unwrap_or_default();
+            let reason = match message {
+                "key must be a string" => "Expecting property name enclosed in double quotes",
+                "EOF while parsing an object" if prefix.trim_end().ends_with(['{', ',']) => {
+                    "Expecting property name enclosed in double quotes"
+                }
+                "EOF while parsing a list" if prefix.trim_end().ends_with(['[', ',']) => {
+                    "Expecting value"
+                }
+                "EOF while parsing an object" | "EOF while parsing a list" => {
+                    "Expecting ',' delimiter"
+                }
+                "trailing comma" => {
+                    let array = text[prefix.len()..].starts_with(']');
+                    prefix = prefix.trim_end().strip_suffix(',').unwrap_or(prefix);
+                    if array {
+                        "Illegal trailing comma before end of array"
+                    } else {
+                        "Illegal trailing comma before end of object"
+                    }
+                }
+                "EOF while parsing a string" => {
+                    if let Some((start, _)) = prefix.rmatch_indices('"').find(|(i, _)| {
+                        prefix[..*i]
+                            .bytes()
+                            .rev()
+                            .take_while(|&b| b == b'\\')
+                            .count()
+                            % 2
+                            == 0
+                    }) {
+                        prefix = &prefix[..start];
+                    }
+                    "Unterminated string starting at"
+                }
+                "expected ident" => {
+                    prefix = prefix.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                    "Expecting value"
+                }
+                "expected value" | "EOF while parsing a value" => "Expecting value",
+                "trailing characters" => "Extra data",
+                _ if message.starts_with("expected ") && message.contains(':') => {
+                    "Expecting ':' delimiter"
+                }
+                _ if message.starts_with("expected ") && message.contains(',') => {
+                    "Expecting ',' delimiter"
+                }
+                _ => return error("declaration", detail),
+            };
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                + 1;
+            let index = prefix.chars().count();
+            error(
+                "declaration",
+                format!("{reason}: line {line} column {col} (char {index})"),
+            )
+        }
+
+        fn declaration_io(err: std::io::Error) -> Box<dyn Error> {
+            let (Some(errno), Ok(root)) = (err.raw_os_error(), std::env::current_dir()) else {
+                return error("declaration", err);
+            };
+            let text = err.to_string();
+            let reason = text.split(" (os error ").next().unwrap_or(&text);
+            let path = quote(&root.join(MANIFEST).to_string_lossy());
+            error("declaration", format!("[Errno {errno}] {reason}: {path}"))
+        }
+
+        fn declaration(root: &File) -> Result<Input> {
+            regular(MANIFEST, file_type(root, MANIFEST)?)?;
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = fs::openat(root, MANIFEST, flags, Mode::empty())
+                .map_err(|err| declaration_io(err.into()))?;
+            let mut file = File::from(fd);
+            regular(
+                MANIFEST,
+                Some(FileType::from_raw_mode(fs::fstat(&file)?.st_mode)),
+            )?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(declaration_io)?;
+            // read_text(encoding='utf-8') applies universal newlines before json.loads.
+            let source = String::from_utf8(bytes).map_err(|e| {
+                let pos = e.utf8_error().valid_up_to();
+                let byte = e.as_bytes()[pos];
+                let len = e.utf8_error().error_len();
+                let end = pos + len.unwrap_or(e.as_bytes().len() - pos);
+                let location = if end == pos + 1 {
+                    format!("byte 0x{byte:02x} in position {pos}")
+                } else {
+                    format!("bytes in position {pos}-{}", end - 1)
+                };
+                let reason = match (len, byte) {
+                    (None, _) => "unexpected end of data",
+                    (_, 0xc2..=0xf4) => "invalid continuation byte",
+                    _ => "invalid start byte",
+                };
+                error(
+                    "declaration",
+                    format!("'utf-8' codec can't decode {location}: {reason}"),
+                )
+            })?;
+            if source.starts_with('\u{feff}') {
+                return Err(error(
+                    "declaration",
+                    "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)",
+                ));
+            }
+            let source = if source.contains('\r') {
+                source.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                source
+            };
+            serde_json::from_str(&source).map_err(|e| malformed(&source, e))
+        }
+
+        fn execution(value: &Input, config: &Paths, root: &File) -> Result<Vec<String>> {
+            let value = value.fields(
+                vec!["toolchain", "tools", "platform", "environment"],
+                "report_execution",
+            )?;
+            if value["toolchain"].scalar() != "lean-toolchain" {
+                return Err(error(
+                    "report_execution.toolchain",
+                    "requires the registered lean-toolchain pin",
+                ));
+            }
+            if !config.required("lean-toolchain") {
+                return Err(error(
+                    "config_inputs",
+                    "execution toolchain must be a required registered input",
+                ));
+            }
+            let configs = expand(root, config, "config_inputs")?;
+            if !configs.iter().any(|p| p == "lean-toolchain") {
+                return Err(error(
+                    "config_inputs",
+                    "execution toolchain cannot be excluded",
+                ));
+            }
+            for (field, expected) in [
+                ("tools", &["lake", "lean"][..]),
+                ("platform", &["system", "machine"]),
+                (
+                    "environment",
+                    &[
+                        "LEAN_PATH",
+                        "LEAN_SRC_PATH",
+                        "LEAN_SYSROOT",
+                        "ELAN_TOOLCHAIN",
+                        "LEAN_OPTS",
+                    ],
+                ),
+            ] {
+                if !value[field].array().is_some_and(|v| {
+                    v.len() == expected.len()
+                        && expected.iter().all(|s| v.iter().any(|x| x.scalar() == *s))
+                }) {
+                    return Err(error(
+                        &format!("report_execution.{field}"),
+                        format!("requires the explicit supported set {}", list(expected)),
+                    ));
+                }
+            }
+            Ok(configs)
+        }
+
+        pub(super) fn select(root: &File) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+            let data = declaration(root)?;
+            let mut keys = vec![
+                "schema_version",
+                "report_modules",
+                "inspector_sources",
+                "config_inputs",
+                "producer_scopes",
+            ];
+            for name in ["dependency_sources", "report_execution"] {
+                let present = match &data {
+                    Input::Object(pairs) => pairs.iter().any(|(k, _)| k == name),
+                    Input::Array(items) => items.iter().any(|x| x.scalar() == name),
+                    Input::Scalar(Value::String(text)) => text.contains(name),
+                    _ => {
+                        return Err(format!(
+                            "argument of type '{}' is not a container or iterable",
+                            data.kind()
+                        )
+                        .into());
+                    }
+                };
+                if present {
+                    keys.push(name);
+                }
+            }
+            let data = data.fields(keys, "declaration")?;
+            if data["schema_version"].scalar().as_u64() != Some(1) {
+                return Err(error("schema_version", "unsupported version"));
+            }
+            let report = paths(data["report_modules"], "report_modules")?;
+            let sources = paths(data["inspector_sources"], "inspector_sources")?;
+            let config = paths(data["config_inputs"], "config_inputs")?;
+            let deps = data
+                .get("dependency_sources")
+                .map(|v| paths(v, "dependency_sources"))
+                .transpose()?;
+            let scopes = data["producer_scopes"];
+            scopes.fields(vec!["lean-report", "scribe-content"], "producer_scopes")?;
+            let mut producer = None;
+            if let Input::Object(entries) = scopes {
+                for (name, value) in entries {
+                    let group = paths(value, &format!("producer_scopes.{name}"))?;
+                    if name == "lean-report" {
+                        producer = Some(group);
+                    }
+                }
+            }
+            let producer = producer.ok_or("missing lean-report scope")?;
+            let early = data
+                .get("report_execution")
+                .map(|v| execution(v, &config, root))
+                .transpose()?;
+            for anchor in [MANIFEST, LOADER] {
+                if !producer.required(anchor) {
+                    return Err(error(
+                        "producer_scopes.lean-report",
+                        format!("missing required registration {anchor}"),
+                    ));
+                }
+            }
+            let mut modules = BTreeMap::new();
+            for path in expand(root, &report, "report_modules")? {
+                let stem = path
+                    .strip_suffix(".lean")
+                    .ok_or_else(|| error(&path, "report_modules must select Lean source files"))?;
+                let name = stem.replace('/', ".");
+                if modules.contains_key(&name) {
+                    return Err(error(&path, format!("conflicting module name {name}")));
+                }
+                modules.insert(name, path);
+            }
+            expand(root, &producer, "lean-report")?;
+            expand(root, &sources, "inspector_sources")?;
+            let configs = match early {
+                Some(all) => all,
+                None => expand(root, &config, "config_inputs")?,
+            };
+            if let Some(deps) = deps {
+                let paths = expand(root, &deps, "dependency_sources")?;
+                if let Some(path) = paths.iter().filter(|p| !p.ends_with(".lean")).min() {
+                    return Err(error(
+                        path,
+                        "dependency_sources must select Lean source files",
+                    ));
+                }
+            }
+            Ok((modules, configs))
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use serde_json::json;
+            use std::{fs, os::unix::fs::symlink, path::PathBuf};
+
+            fn required(names: &[&str]) -> Value {
+                let include: Vec<_> = names
+                    .iter()
+                    .map(|p| json!({"pattern": p, "optional": false}))
+                    .collect();
+                json!({"include":include, "exclude":[]})
+            }
+
+            struct Fixture {
+                dir: PathBuf,
+                data: Value,
+            }
+
+            impl Fixture {
+                fn new() -> Self {
+                    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+                    fs::create_dir(&dir).unwrap();
+                    fs::create_dir_all(dir.join("tools/scripts/report")).unwrap();
+                    fs::write(dir.join(LOADER), "").unwrap();
+                    let data = json!({
+                        "schema_version":1,
+                        "report_modules":required(&[]),
+                        "inspector_sources":required(&[]),
+                        "config_inputs":required(&[]),
+                        "producer_scopes":{
+                            "lean-report":required(&[MANIFEST, LOADER]),
+                            "scribe-content":required(&["unused"]),
+                        },
+                    });
+                    Self { dir, data }
+                }
+
+                fn run(&self) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+                    fs::write(self.dir.join(MANIFEST), self.data.to_string())?;
+                    select(&File::open(&self.dir)?)
+                }
+
+                fn fails(&self, reason: &str) {
+                    assert_eq!(
+                        self.run().unwrap_err().to_string(),
+                        format!("{MANIFEST}: {reason}")
+                    );
+                }
+            }
+
+            impl Drop for Fixture {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.dir);
+                }
+            }
+
+            #[test]
+            fn configs_follow_include_order_and_sorted_globs_at_first_occurrence() {
+                let mut f = Fixture::new();
+                for name in ["z.cfg", "c.cfg", "a.cfg", "skip.cfg"] {
+                    fs::write(f.dir.join(name), "").unwrap();
+                }
+                let mut config = required(&["z.cfg", "*.cfg", "a.cfg", "z.cfg"]);
+                config["exclude"] = json!(["skip.cfg"]);
+                config["include"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"pattern":"optional","optional":true}));
+                f.data["config_inputs"] = config;
+                let (modules, configs) = f.run().unwrap();
+                assert!(modules.is_empty());
+                assert_eq!(configs, ["z.cfg", "a.cfg", "c.cfg"]);
+            }
+
+            #[test]
+            fn execution_expands_configs_early_otherwise_validate_modules_first() {
+                let mut f = Fixture::new();
+                f.data["report_modules"] = required(&["Missing.lean"]);
+                f.data["config_inputs"] = required(&["lean-toolchain"]);
+                f.data["producer_scopes"]["lean-report"] =
+                    required(&[MANIFEST, LOADER, "producer"]);
+                f.fails("report_modules: Missing.lean: required registration has no files after exclusions");
+                f.data["report_execution"] = json!({
+                    "toolchain":"lean-toolchain", "tools":[], "environment":[], "platform":[]
+                });
+                f.fails("config_inputs: lean-toolchain: required registration has no files after exclusions");
+                fs::write(f.dir.join("lean-toolchain"), "").unwrap();
+                f.fails(
+                    "report_execution.tools: requires the explicit supported set ['lake', 'lean']",
+                );
+                f.data["config_inputs"]["include"][0]["optional"] = json!(true);
+                f.fails("config_inputs: execution toolchain must be a required registered input");
+            }
+
+            #[test]
+            fn invalid_config_fields_precede_missing_modules() {
+                let mut f = Fixture::new();
+                f.data["report_modules"] = required(&["Missing.lean"]);
+                for (config, expected) in [
+                    (
+                        Value::Null,
+                        "expected fields ['exclude', 'include'], got NoneType",
+                    ),
+                    (
+                        json!({"include":null,"exclude":[]}),
+                        "include must be a list",
+                    ),
+                    (
+                        json!({"include":[],"exclude":[true]}),
+                        "expected a list of patterns",
+                    ),
+                    (
+                        json!({"include":[],"exclude":["../x"]}),
+                        "unsafe path pattern '../x'",
+                    ),
+                    (required(&[""]), "unsafe path pattern ''"),
+                ] {
+                    f.data["config_inputs"] = config;
+                    f.fails(&format!("config_inputs: {expected}"));
+                }
+                f.data["config_inputs"] = required(&["x"]);
+                f.data["config_inputs"]["include"][0]["optional"] = json!(1);
+                f.fails("config_inputs: x: optional must be a boolean");
+            }
+
+            #[test]
+            fn literal_and_glob_registrations_distinguish_links_and_directories() {
+                let mut f = Fixture::new();
+                fs::create_dir_all(f.dir.join("dir/sub")).unwrap();
+                for (target, name) in [
+                    ("dir", "alias"),
+                    ("sub", "dir/alias.cfg"),
+                    ("missing", "dir/sub/link.cfg"),
+                    ("missing", "dir/link.cfg"),
+                    ("cycle", "cycle"),
+                ] {
+                    symlink(target, f.dir.join(name)).unwrap();
+                }
+                for (pattern, expected) in [
+                    (
+                        "dir",
+                        "dir: required registered file is absent or not a regular file",
+                    ),
+                    (
+                        "alias/sub",
+                        "alias/sub: registered input must not traverse a symlink",
+                    ),
+                    (
+                        "alias/*",
+                        "config_inputs: alias/*: registered glob root is a symlink",
+                    ),
+                    (
+                        "dir/link.cfg",
+                        "dir/link.cfg: registered input must not traverse a symlink",
+                    ),
+                    (
+                        "dir/**/*.cfg",
+                        "dir/link.cfg: registered input must not traverse a symlink",
+                    ),
+                ] {
+                    f.data["config_inputs"] = required(&[pattern]);
+                    f.data["config_inputs"]["include"][0]["optional"] = json!(true);
+                    f.fails(expected);
+                }
+                for pattern in ["dir/alias.*", "alias/absent", "cycle/absent"] {
+                    f.data["config_inputs"] = required(&[pattern]);
+                    f.data["config_inputs"]["include"][0]["optional"] = json!(true);
+                    assert!(f.run().unwrap().1.is_empty());
+                }
+            }
+
+            #[test]
+            fn module_conflicts_use_include_order_and_dependencies_use_sorted_paths() {
+                let mut f = Fixture::new();
+                for name in ["A.B.lean", "A/B.lean", "a.txt", "z.txt"] {
+                    let path = f.dir.join(name);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, "").unwrap();
+                }
+                f.data["report_modules"] = required(&["A/B.lean", "A.B.lean"]);
+                f.data["dependency_sources"] = required(&["z.txt", "a.txt"]);
+                f.fails("A.B.lean: conflicting module name A.B");
+                f.data["report_modules"] = required(&["A/B.lean"]);
+                f.fails("a.txt: dependency_sources must select Lean source files");
+            }
+
+            #[test]
+            fn validation_reports_first_authored_scope_and_innermost_duplicate() {
+                let mut f = Fixture::new();
+                f.data["producer_scopes"] = json!({"lean-report":null,"scribe-content":false});
+                let root = File::open(&f.dir).unwrap();
+                let path = f.dir.join(MANIFEST);
+                let text = f.data.to_string().replace(
+                    r#""lean-report":null,"scribe-content":false"#,
+                    r#""scribe-content":false,"lean-report":null"#,
+                );
+                fs::write(&path, text).unwrap();
+                assert_eq!(
+                    select(&root).unwrap_err().to_string(),
+                    format!(
+                        "{MANIFEST}: producer_scopes.scribe-content: expected fields ['exclude', 'include'], got bool"
+                    )
+                );
+                fs::write(&path, r#"{"x":0,"x":{"y":0,"y":1}}"#).unwrap();
+                assert_eq!(
+                    select(&root).unwrap_err().to_string(),
+                    format!("{MANIFEST}: declaration: {MANIFEST}: y: duplicate JSON field")
+                );
+            }
+
+            #[test]
+            fn manifest_requires_utf8_text_and_unique_decoded_keys() {
+                let f = Fixture::new();
+                let root = File::open(&f.dir).unwrap();
+                let path = f.dir.join(MANIFEST);
+                fs::write(
+                    &path,
+                    br#"{"config_inputs":{"include":[],"\u0069nclude":[]}}"#,
+                )
+                .unwrap();
+                assert_eq!(
+                    select(&root).unwrap_err().to_string(),
+                    format!("{MANIFEST}: declaration: {MANIFEST}: include: duplicate JSON field")
+                );
+                let utf16: Vec<_> = f
+                    .data
+                    .to_string()
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                fs::write(&path, utf16).unwrap();
+                assert_eq!(
+                    select(&root).unwrap_err().to_string(),
+                    format!(
+                        "{MANIFEST}: declaration: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+                    )
+                );
+                fs::write(&path, "{\r\n \"meta\":").unwrap();
+                assert_eq!(
+                    select(&root).unwrap_err().to_string(),
+                    format!("{MANIFEST}: declaration: Expecting value: line 2 column 9 (char 10)")
+                );
+            }
+        }
+    }
+
     pub fn run() -> ExitCode {
         use std::io::Write;
         match modules()

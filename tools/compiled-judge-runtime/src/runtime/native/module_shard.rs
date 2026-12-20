@@ -72,7 +72,9 @@ mod commands {
         module_shard_forward, module_shard_restore_accepted, module_shard_route,
         module_shard_valid, ModuleShardRoute, ShardTargets,
     };
-    use crate::policy::{report_managed_call, report_route, ReportRequest, ReportRoute};
+    use crate::policy::{
+        report_managed_call, report_reader_allowed, report_route, ReportRequest, ReportRoute,
+    };
     use std::collections::BTreeSet;
     use std::io::Write;
 
@@ -97,13 +99,20 @@ mod commands {
         Ok(true)
     }
 
-    fn prepare(
+    fn prepare_snapshot(
         root: &Path,
-        workflow: &Path,
-        exact: bool,
         package: &Path,
+        cache: &Path,
+        guard: &File,
         report: bool,
-    ) -> Result<u8> {
+    ) -> Result<()> {
+        check_host(root, &Entry::RecoverCompileLayer)?;
+        let config = reg_config(root)?;
+        let interfaces = interface_tools(&config)?;
+        prepare_recovery_workspace(root, package, &config, &interfaces, cache, guard, report)
+    }
+
+    fn prepare(root: &Path, workflow: &Path, exact: bool, package: &Path) -> Result<u8> {
         match module_shard_route(source_pin(root)?, exact) {
             ModuleShardRoute::SourceArchive => {
                 require_file(&root.join(INSTALL_TOOLS))?;
@@ -121,24 +130,10 @@ mod commands {
                 )?;
             }
             ModuleShardRoute::Standalone => {
-                let selected = Entry::RecoverCompileLayer;
-                check_host(root, &selected)?;
-                let config = reg_config(root)?;
-                let interfaces = interface_tools(&config)?;
                 let (cache, guard) = shared_guard(root)?;
-                read_guard(&guard, &selected)?;
-                prepare_recovery_workspace(
-                    root,
-                    package,
-                    &config,
-                    &interfaces,
-                    &cache,
-                    &guard,
-                    report,
-                )?;
-                if !report {
-                    println!("Prepared independent module shard workspace");
-                }
+                read_guard(&guard, &Entry::RecoverCompileLayer)?;
+                prepare_snapshot(root, package, &cache, &guard, false)?;
+                println!("Prepared independent module shard workspace");
             }
         }
         let (_, guard) = shared_guard(root)?;
@@ -149,6 +144,11 @@ mod commands {
         } else {
             package.join("tools/scripts/worktree")
         };
+        write_test_tools(&test_tools)?;
+        Ok(0)
+    }
+
+    fn write_test_tools(test_tools: &Path) -> Result<()> {
         if let Some(output) = env::var_os("GITHUB_OUTPUT") {
             let test_tools = test_tools.to_str().ok_or("tools path must be UTF-8")?;
             if test_tools.contains(['\r', '\n']) {
@@ -159,7 +159,7 @@ mod commands {
                 "test_tools={test_tools}"
             )?;
         }
-        Ok(0)
+        Ok(())
     }
 
     fn managed_reader(package: &Path) -> Result<PathBuf> {
@@ -479,18 +479,32 @@ mod commands {
             }
             _ => (ReportRequest::Invalid, None),
         };
-        let archived = matches!(request, ReportRequest::Prepare) && source_pin(root)?;
+        // Report never installs a historical archive. Keep the same descriptor
+        // through route selection, snapshot activation and both outputs.
+        let installation = if matches!(request, ReportRequest::Prepare) {
+            let (cache, guard) = shared_guard(root)?;
+            read_guard(&guard, &selected)?;
+            Some((cache, guard))
+        } else {
+            None
+        };
+        let archived = installation.is_some() && source_pin(root)?;
         match report_route(request, archived) {
             ReportRoute::HistoricalSource => {
                 Err("historical Report sources use their pinned workspace".into())
             }
             ReportRoute::PrepareWorkspace => {
-                prepare(root, root, false, package, true)?;
-                let tools = tools.to_str().ok_or("Report reader path must be UTF-8")?;
-                if tools.contains(['\r', '\n']) {
-                    return Err("Report reader path contains a newline".into());
+                let (cache, guard) = installation.ok_or("missing Report installation lock")?;
+                prepare_snapshot(root, package, &cache, &guard, true)?;
+                directories(package, Path::new("tools/scripts/worktree"), false)?;
+                require_file(&tools.join("lean_generation_facets.py"))?;
+                let path = tools.to_str().ok_or("Report reader path must be UTF-8")?;
+                if !report_reader_allowed(check_host(root, &selected)?, path.contains(['\r', '\n']))
+                {
+                    return Err("invalid Report workspace or reader path".into());
                 }
-                println!("{tools}");
+                write_test_tools(&tools)?;
+                println!("{path}");
                 Ok(0)
             }
             ReportRoute::RunManaged => {
@@ -540,7 +554,7 @@ mod commands {
         }
         match arguments {
             [entry, workflow, exact] if entry == "prepare" => {
-                prepare(&root, &root.join(workflow), boolean(exact)?, package, false)
+                prepare(&root, &root.join(workflow), boolean(exact)?, package)
             }
 
             [entry, target] if entry == "utility-inputs" => utility_inputs(&root, package, target),

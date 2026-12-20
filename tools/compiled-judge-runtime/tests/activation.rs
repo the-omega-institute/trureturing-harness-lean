@@ -286,6 +286,15 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 process::exit(56);
             }
         }
+        match env::var("REPORT_PREPARE_FAULT").as_deref() {
+            Ok("issuer") => fs::write(host().join("Meta/tools-release.json"), "{}").unwrap(),
+            Ok("source") => fs::write(
+                staging.join("lean-inspector/lake-manifest.json"),
+                b"changed during Reg preparation",
+            )
+            .unwrap(),
+            _ => {}
+        }
     }
 
     fn mock_driver(args: &[String]) {
@@ -1231,7 +1240,138 @@ exit 41
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
+    fn report_prepare() {
+        let f = Fixture::new();
+        let payload = env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").map(PathBuf::from);
+        let recovery = "recovery-sources.txt";
+        let sources = include_str!("../recovery-sources.txt");
+        for name in sources.lines().chain([recovery]) {
+            let path = f.package.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if let Some(package) = &payload {
+                fs::copy(package.join(name), path).unwrap();
+            } else {
+                fs::write(path, if name == recovery { sources } else { name }).unwrap();
+            }
+        }
+
+        let tools = f.package.join("tools/scripts/worktree");
+        let reader = tools.join("lean_generation_facets.py");
+        assert!(reader.is_file());
+        let output = f.host.join("github output");
+        let prepare = || {
+            f.runtime()
+                .args(["report-worker", "prepare"])
+                .env("GITHUB_OUTPUT", &output)
+                .output()
+                .unwrap()
+        };
+        let success = || {
+            fs::write(&output, "existing=1\n").unwrap();
+            let result = prepare();
+            assert_eq!(result.status.code(), Some(0), "{result:?}");
+            assert_eq!(result.stdout, format!("{}\n", tools.display()).as_bytes());
+            assert_eq!(
+                fs::read_to_string(&output).unwrap(),
+                format!("existing=1\ntest_tools={}\n", tools.display())
+            );
+        };
+        let refuse = |diagnostic: &str| {
+            fs::write(&output, "existing=1\n").unwrap();
+            let result = prepare();
+            assert!(result.stdout.is_empty(), "{result:?}");
+            Fixture::assert_run(result, 1, diagnostic);
+            assert_eq!(fs::read(&output).unwrap(), b"existing=1\n");
+        };
+
+        success();
+        let installed = [
+            PROBE,
+            GIT_ADAPTER,
+            "tools/lean-inspector/cached_roots.py",
+            "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Core.lean",
+            sources.lines().next().unwrap(),
+        ];
+        let snapshot = || {
+            installed.map(|name| {
+                let path = f.host.join(name);
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    fs::read(f.package.join(name)).unwrap()
+                );
+                fs::metadata(path).unwrap().ino()
+            })
+        };
+        let cold = snapshot();
+        let lock = File::options()
+            .append(true)
+            .open(f.host.join(CACHE).join("install.lock"))
+            .unwrap();
+        lock.try_lock_shared().unwrap();
+        success();
+        assert_eq!(snapshot(), cold);
+        lock.unlock().unwrap();
+        lock.try_lock().unwrap();
+        refuse("tools installation guard is busy or unavailable");
+        lock.unlock().unwrap();
+
+        for (name, message) in [
+            ("runtime-files.txt", "package source manifest differs"),
+            (recovery, "package recovery source manifest differs"),
+        ] {
+            let path = f.package.join(name);
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, "tampered\n").unwrap();
+            refuse(message);
+            fs::write(path, original).unwrap();
+        }
+        assert_eq!(snapshot(), cold);
+        let missing = reader.with_extension("missing");
+        fs::rename(&reader, &missing).unwrap();
+        refuse("lean_generation_facets.py");
+        fs::rename(missing, reader).unwrap();
+
+        for (fault, message) in [
+            ("source", "Report workspace differs from package"),
+            ("issuer", "requires the installed tools archive"),
+        ] {
+            fs::write(&output, "existing=1\n").unwrap();
+            let result = f
+                .runtime()
+                .args(["report-worker", "prepare"])
+                .env("GITHUB_OUTPUT", &output)
+                .env("REPORT_PREPARE_FAULT", fault)
+                .output()
+                .unwrap();
+            assert!(result.stdout.is_empty(), "{result:?}");
+            Fixture::assert_run(result, 1, message);
+            assert_eq!(fs::read(&output).unwrap(), b"existing=1\n");
+            assert_eq!(snapshot(), cold);
+        }
+
+        // Give both historical installer routes a real script and a recording interpreter.
+        let scripts = f.host.join(".github/scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        for (name, interpreter) in [
+            ("install-tools.py", "python3"),
+            ("install-release-tools.sh", "bash"),
+        ] {
+            fs::write(scripts.join(name), "# installer fixture").unwrap();
+            let path = f.bin.join(interpreter);
+            fs::write(
+                &path,
+                "#!/bin/sh\n: > \"$FAKE_HOST/installer-called\"\nexit 91\n",
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
+        refuse("historical Report sources");
+        assert!(!f.host.join("installer-called").exists());
+    }
+
     fn report_worker() {
+        report_prepare();
         let f = Fixture::new();
         let reader = f
             .package

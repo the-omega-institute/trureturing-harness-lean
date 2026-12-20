@@ -596,7 +596,7 @@ pub mod runtime {
                 Scope {
                     targets: serde_json::from_value(data["targets"].clone())?,
                     reported: Some(reported),
-                    requested: Some(roots.clone()),
+                    requested: (!roots.is_empty()).then(|| roots.clone()),
                     scope_roots: Some(roots),
                     restore_only: true,
                     scope_inputs: BTreeMap::new(),

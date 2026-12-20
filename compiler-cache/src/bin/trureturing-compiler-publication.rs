@@ -998,6 +998,12 @@ fn main() -> ExitCode {
     }
     if args
         .first()
+        .is_some_and(|cmd| cmd == "fetch-local-compiler")
+    {
+        return module_promotion::runtime::fetch_local(&args[1..]);
+    }
+    if args
+        .first()
         .is_some_and(|cmd| cmd == "restore-published-compiler")
     {
         return module_promotion::runtime::select_published(&args[1..], true);

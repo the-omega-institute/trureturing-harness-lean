@@ -2436,6 +2436,7 @@ done
                 "mise",
                 r#"#!/bin/sh
 case "$*" in
+  *report-archive-checks) exec ./judge report-archive-checks ;;
   *register-workspace) test "$CASE" = registered ;;
   *which*) echo "$PWD/workspace-runtime" ;;
   *) exit 77 ;;
@@ -2479,6 +2480,32 @@ esac
         }
         if case == "conflict" {
             fs::write(lib.join("Leaf.olean"), "keep").unwrap();
+        }
+        if case == "registered" {
+            let fetch = |extra: &[&str], success: bool| {
+                let out = run(&[&["fetch-local-compiler", &version][..], extra].concat());
+                assert_eq!(out.status.success(), success, "{out:?}");
+                let line = std::str::from_utf8(&out.stdout).unwrap().trim();
+                serde_json::from_str::<Value>(line.strip_prefix("LEAN_CACHE_FETCH ").unwrap())
+                    .unwrap()
+            };
+            let scoped = fetch(&["keep", "D5.Root"], true);
+            assert_eq!(scoped["status"], "scoped");
+            assert_eq!(scoped["reports_restored"], 1);
+            assert_eq!(scoped["compiler_restored"], 2);
+            assert!(lib.join("Leaf.olean").is_file());
+            assert_eq!(fetch(&["keep"], true)["status"], "skipped");
+            fs::write(lib.join("private.olean"), "keep").unwrap();
+            let archive = fs::read(d.0.join("archive")).unwrap();
+            d.file("archive", b"broken");
+            assert_eq!(fetch(&["refresh"], false)["status"], "miss");
+            assert_eq!(fs::read(lib.join("private.olean")).unwrap(), b"keep");
+            d.file("archive", archive);
+            assert_eq!(fetch(&["refresh"], true)["status"], "unpacked");
+            assert!(!lib.join("private.olean").exists());
+            assert!(lib.join("Leaf.olean").is_file());
+            fs::remove_dir_all(lake.join("build")).unwrap();
+            fs::remove_file(lake.join("calls")).unwrap();
         }
         let mut args = vec!["restore-published-compiler", &version, "roots"];
         if paired {

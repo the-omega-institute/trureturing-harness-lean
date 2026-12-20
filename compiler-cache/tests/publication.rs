@@ -1302,3 +1302,261 @@ esac
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+mod compiler_progress {
+    use super::{COMMIT, Command, OTHER, PathBuf, Value, fs, json};
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const HASH: &str = "0123456789abcdef";
+    const TRACE: &str = "reg/lib/lean/Example.trace";
+    const PRODUCTS: [&str; 3] = [
+        "reg/lib/lean/Example.olean",
+        "reg/lib/lean/Example.ilean",
+        "reg/ir/Example.c",
+    ];
+    const EMPTY: &str = "LEAN_REPORT_PROGRESS groups=0 bytes=0\n";
+
+    struct Progress {
+        root: PathBuf,
+        build: PathBuf,
+        directory: PathBuf,
+    }
+
+    impl Drop for Progress {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Progress {
+        fn new() -> Result<Self> {
+            let root = std::env::temp_dir().join(format!("progress-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root)?;
+            let fixture = Self {
+                build: root.join(".lake/build"),
+                directory: root.join("runner/progress"),
+                root,
+            };
+            fs::create_dir_all(&fixture.build)?;
+            fs::create_dir(fixture.root.join("runner"))?;
+            fs::create_dir(fixture.root.join("empty-bin"))?;
+            Ok(fixture)
+        }
+
+        fn baseline(&self) -> PathBuf {
+            self.root.join("runner/report-preparation-baseline.json")
+        }
+
+        fn run(&self, op: &str, code: i32, overrides: &[(&str, &str)]) -> Result<String> {
+            let output = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+                .env_clear()
+                .env("HOME", &self.root)
+                .env("PATH", self.root.join("empty-bin"))
+                .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
+                .env("GITHUB_REF", "refs/heads/dev")
+                .env("GITHUB_SHA", COMMIT)
+                .env("GITHUB_RUN_ID", "123")
+                .env("RUNNER_OS", "Linux")
+                .env("RUNNER_ARCH", "ARM64")
+                .env("PROJECT_SEED", "project")
+                .env("DEPENDENCY_SEED", "dependency")
+                .envs(overrides.iter().copied())
+                .current_dir(self.root.join("runner"))
+                .args(["compiler-progress", op])
+                .arg(&self.root)
+                .arg(&self.directory)
+                .output()?;
+            assert_eq!(output.status.code(), Some(code), "{op}: {output:?}");
+            if code == 0 || op == "changed" {
+                assert!(output.stderr.is_empty(), "{op}: {output:?}");
+                Ok(String::from_utf8(output.stdout)?)
+            } else {
+                assert!(output.stdout.is_empty(), "{op}: {output:?}");
+                Ok(String::from_utf8(output.stderr)?)
+            }
+        }
+
+        fn write(&self, name: &str, data: &str, second: u64) -> Result<()> {
+            let path = self.build.join(name);
+            fs::create_dir_all(path.parent().ok_or("missing build directory")?)?;
+            fs::write(&path, data)?;
+            fs::File::open(path)?.set_modified(UNIX_EPOCH + Duration::from_secs(second))?;
+            Ok(())
+        }
+
+        fn module(&self) -> Result<()> {
+            for name in PRODUCTS {
+                self.write(name, name, 100)?;
+                self.write(&format!("{name}.hash"), HASH, 100)?;
+            }
+            let outputs = json!({
+                "o": [format!("{HASH}.olean")],
+                "i": format!("{HASH}.ilean"),
+                "c": format!("{HASH}.c")
+            });
+            self.write(TRACE, &json!({"outputs": outputs}).to_string(), 100)
+        }
+
+        fn checkpoint(&self) -> Result<Vec<u8>> {
+            assert_eq!(self.run("mark", 0, &[])?, "");
+            self.module()?;
+            assert_eq!(self.run("changed", 0, &[])?, "");
+            let saved = self.run("save", 0, &[])?;
+            let bytes = fs::read(self.directory.join("outputs.tar.gz"))?;
+            assert_eq!(
+                saved,
+                format!(
+                    "LEAN_REPORT_PROGRESS groups=1 files=7 bytes={}\n",
+                    bytes.len()
+                )
+            );
+            Ok(bytes)
+        }
+    }
+
+    #[test]
+    fn restores_only_finished_changes_since_mark() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let f = Progress::new()?;
+        f.write("bin/seed", "original", 99)?;
+        f.write("bin/seed.hash", HASH, 99)?;
+        f.write("bin/seed.trace", &format!(r#"{{"outputs":"{HASH}"}}"#), 100)?;
+        let bytes = f.checkpoint()?;
+        let trace = fs::metadata(f.build.join("bin/seed.trace"))?;
+        let baseline: Value = serde_json::from_slice(&fs::read(f.baseline())?)?;
+        assert_eq!(
+            baseline,
+            json!({"bin/seed.trace": [trace.ino(), trace.len(), 100_000_000_000u64]})
+        );
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(f.directory.join("manifest.json"))?)?;
+        assert_eq!(
+            manifest,
+            json!({
+                "identity": {
+                    "GITHUB_REPOSITORY": "the-omega-institute/trureturing",
+                    "GITHUB_REF": "refs/heads/dev", "GITHUB_SHA": COMMIT,
+                    "GITHUB_RUN_ID": "123", "RUNNER_OS": "Linux", "RUNNER_ARCH": "ARM64"
+                },
+                "seeds": {"PROJECT_SEED": "project", "DEPENDENCY_SEED": "dependency"},
+                "sha256": format!("{:x}", Sha256::digest(&bytes)), "files": 7, "groups": 1
+            })
+        );
+        let original = fs::read(f.build.join(TRACE))?;
+        fs::remove_dir_all(f.build.join("reg"))?;
+        f.write(PRODUCTS[0], "replace me", 101)?;
+        f.write("bin/seed", "keep me", 101)?;
+        assert_eq!(
+            f.run("restore", 0, &[])?,
+            format!("LEAN_REPORT_PROGRESS restored=7 bytes={}\n", bytes.len())
+        );
+        assert_eq!(fs::read(f.build.join(TRACE))?, original);
+        for name in PRODUCTS {
+            assert_eq!(fs::read_to_string(f.build.join(name))?, name);
+            assert_eq!(
+                fs::read_to_string(f.build.join(format!("{name}.hash")))?,
+                HASH
+            );
+        }
+        assert_eq!(fs::read_to_string(f.build.join("bin/seed"))?, "keep me");
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_and_incomplete_groups_preserve_the_previous_checkpoint() -> Result<()> {
+        let f = Progress::new()?;
+        let archive = f.checkpoint()?;
+        let record = f.directory.join("manifest.json");
+        let manifest = fs::read(&record)?;
+        assert_eq!(f.run("mark", 0, &[])?, "");
+        let unchanged = || -> Result<()> {
+            assert_eq!(f.run("changed", 1, &[])?, "");
+            assert_eq!(f.run("save", 0, &[])?, EMPTY);
+            assert_eq!(fs::read(&record)?, manifest);
+            assert_eq!(fs::read(f.directory.join("outputs.tar.gz"))?, archive);
+            Ok(())
+        };
+        unchanged()?;
+        f.write("bin/broken.trace", "{", 101)?;
+        let trace = fs::read_to_string(f.build.join(TRACE))?;
+        f.write(TRACE, &trace, 101)?;
+        f.write("reg/ir/Example.c.hash", "ffffffffffffffff", 101)?;
+        unchanged()?;
+        f.write("reg/ir/Example.c.hash", HASH, 102)?;
+        unchanged()?;
+        f.write(TRACE, &trace, 102)?;
+        assert_eq!(f.run("changed", 0, &[])?, "");
+
+        fs::write(f.baseline(), "{")?;
+        assert!(!f.run("save", 1, &[])?.is_empty());
+        assert_eq!(fs::read(record)?, manifest);
+        assert_eq!(fs::read(f.directory.join("outputs.tar.gz"))?, archive);
+        Ok(())
+    }
+
+    #[test]
+    fn identity_precedes_seed_skip_and_archive_validation() -> Result<()> {
+        let f = Progress::new()?;
+        f.checkpoint()?;
+        f.write(PRODUCTS[0], "local", 101)?;
+        let archive = f.directory.join("outputs.tar.gz");
+        fs::write(&archive, "damaged")?;
+        for seed in ["PROJECT_SEED", "DEPENDENCY_SEED"] {
+            assert_eq!(
+                f.run("restore", 0, &[(seed, "another")])?,
+                "LEAN_REPORT_PROGRESS restored=0 reason=native-seed-changed\n"
+            );
+        }
+        for (key, value) in [
+            ("GITHUB_REPOSITORY", "other/repository"),
+            ("GITHUB_REF", "refs/heads/other"),
+            ("GITHUB_SHA", OTHER),
+            ("GITHUB_RUN_ID", "456"),
+            ("RUNNER_OS", "macOS"),
+            ("RUNNER_ARCH", "X64"),
+        ] {
+            let error = f.run("restore", 1, &[(key, value), ("PROJECT_SEED", "another")])?;
+            assert!(
+                error.contains("different source, run or platform"),
+                "{key}: {error}"
+            );
+        }
+        let error = f.run("restore", 1, &[])?;
+        assert!(error.contains("checkpoint digest mismatch"), "{error}");
+        assert_eq!(fs::read_to_string(f.build.join(PRODUCTS[0]))?, "local");
+        assert_eq!(fs::read_to_string(archive)?, "damaged");
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_restore_leaves_existing_outputs_and_checkpoint_intact() -> Result<()> {
+        let f = Progress::new()?;
+        let archive = f.checkpoint()?;
+        let record = f.directory.join("manifest.json");
+        let manifest = fs::read(&record)?;
+        let mut bad: Value = serde_json::from_slice(&manifest)?;
+        bad["files"] = json!(8);
+        fs::write(&record, serde_json::to_vec(&bad)?)?;
+        let first = f.build.join("reg/ir/Example.c");
+        fs::write(&first, "local")?;
+        let error = f.run("restore", 1, &[])?;
+        assert!(error.contains("incomplete or damaged"), "{error}");
+        assert_eq!(fs::read_to_string(&first)?, "local");
+
+        // The conflict sorts after the existing C output in the archive.
+        fs::write(&record, &manifest)?;
+        let conflict = f.build.join(TRACE);
+        fs::remove_file(&conflict)?;
+        fs::create_dir(&conflict)?;
+        fs::write(conflict.join("keep"), "untouched")?;
+        assert!(!f.run("restore", 1, &[])?.is_empty());
+        assert_eq!(fs::read_to_string(&first)?, "local");
+        assert_eq!(fs::read_to_string(conflict.join("keep"))?, "untouched");
+        assert_eq!(fs::read(record)?, manifest);
+        assert_eq!(fs::read(f.directory.join("outputs.tar.gz"))?, archive);
+        Ok(())
+    }
+}

@@ -84,12 +84,19 @@ fn obsolete(lake: &Path, config: &Path) -> Result<Vec<PathBuf>> {
 
 impl Admission {
     pub(in crate::runtime::native) fn retire(&self, state: &mut report_cache::State) -> Result<()> {
-        self.retire_with(state, |path| fs::remove_dir_all(path))
+        self.retire_project(&mut state.project)
+    }
+
+    pub(in crate::runtime::native) fn retire_project(
+        &self,
+        project: &mut report_cache::Warmth,
+    ) -> Result<()> {
+        self.retire_with(project, |path| fs::remove_dir_all(path))
     }
 
     fn retire_with(
         &self,
-        state: &mut report_cache::State,
+        project: &mut report_cache::Warmth,
         mut remove: impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<()> {
         let lake = self.owned_lake()?;
@@ -112,7 +119,7 @@ impl Admission {
         for output in outputs {
             remove(&output)?;
         }
-        state.recheck_project(lake);
+        *project = report_cache::Warmth::probe(&lake.join("build/lib/lean"));
         Ok(())
     }
 }
@@ -183,7 +190,7 @@ mod tests {
         assert_eq!(state.project, Warmth::Warm);
         state.mathlib = Warmth::Failed("previous probe".into());
         let mut seen = Vec::new();
-        let result = admission.retire_with(&mut state, |path| {
+        let result = admission.retire_with(&mut state.project, |path| {
             seen.push(path.strip_prefix(lake).unwrap().to_owned());
             if path.ends_with(OLD) {
                 return Err(io::Error::other("interrupted"));

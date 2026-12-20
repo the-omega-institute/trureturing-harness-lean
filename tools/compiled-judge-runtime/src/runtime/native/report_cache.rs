@@ -3,7 +3,12 @@ use super::*;
 use crate::policy::{existing_cache, report_cache_probe, CacheProbe, ExistingCache, ExistingStamp};
 use serde_json::Value;
 
+mod ensure;
 mod fetch;
+mod prepared;
+
+pub(super) use ensure::{prepare, Preparation};
+use prepared::Prepared;
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Warmth {
@@ -51,7 +56,7 @@ fn search(root: &Path) -> io::Result<bool> {
 }
 
 impl Warmth {
-    fn probe(root: &Path) -> Self {
+    pub(super) fn probe(root: &Path) -> Self {
         match search(root) {
             Ok(true) => Self::Warm,
             Ok(false) => Self::Cold,
@@ -69,10 +74,6 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn recheck_project(&mut self, lake: &Path) {
-        self.project = Warmth::probe(&lake.join("build/lib/lean"));
-    }
-
     pub(super) fn inspect(lake: &Path) -> Self {
         Self {
             mathlib: Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean")),

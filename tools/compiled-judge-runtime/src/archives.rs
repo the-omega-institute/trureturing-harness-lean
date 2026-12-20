@@ -915,6 +915,9 @@ mod native {
                 "report-workers" => workers(request).unwrap_or(Value::Null),
                 "report-wave" => wave(request).unwrap_or(Value::Null),
                 "report-ready-wave" => crate::report_ready::assign(request).unwrap_or(Value::Null),
+                "report-address-page" => {
+                    crate::report_inventory::addresses(request).unwrap_or(Value::Null)
+                }
                 "report-group-reads" => {
                     crate::report_ready::group_reads(request).unwrap_or(Value::Null)
                 }

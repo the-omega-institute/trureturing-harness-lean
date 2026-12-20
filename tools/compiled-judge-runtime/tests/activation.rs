@@ -2552,6 +2552,125 @@ for line in sys.stdin:
         }
     }
 
+    fn report_address_page() {
+        use serde_json::{json, Value};
+        use sha2::{Digest, Sha256};
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        for units in [true, false] {
+            let mut page = |since: Value, rows: &[Value]| {
+                writeln!(
+                    input,
+                    "{}",
+                    json!(["report-address-page", [units, since, rows]])
+                )
+                .unwrap();
+                let mut line = String::new();
+                output.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            let (prefix, wire, other) = if units {
+                (
+                    "lean-report-unit-v1",
+                    "raw-unit-tar.gz",
+                    "lean-report-facet-v1",
+                )
+            } else {
+                (
+                    "lean-report-facet-v1",
+                    "raw-singleton-tar.gz",
+                    "lean-report-unit-v1",
+                )
+            };
+            let version = format!("{:x}", Sha256::digest(format!("{prefix}/{wire}")));
+            let second = "2026-01-01T00:00:00Z";
+            let fractional = "2026-01-01T00:00:00.125Z";
+            let older = "2025-12-31T23:59:59Z";
+            let row = |identity: &str, digest: u64, created: &str| {
+                json!({
+                    "key": format!("{prefix}-{identity}-{digest:064x}-123-{:040x}", 2),
+                    "ref": "refs/heads/dev", "size_in_bytes": "123",
+                    "version": version, "created_at": created
+                })
+            };
+            let a = "a".repeat(64);
+            let b = "b".repeat(64);
+            let first = row(&b, 1, older);
+            let middle = row(&a, 2, second);
+            let last = row(&b, 3, fractional);
+            // The host applies setdefault. Preserve even identical rows, in input order.
+            let matches = json!([
+                [b, first["key"]],
+                [a, middle["key"]],
+                [b, last["key"]],
+                [b, first["key"]]
+            ]);
+            let mut rows = vec![first.clone(), middle, last, first.clone()];
+            assert_eq!(page(Value::Null, &[Value::Null]), json!(["invalid", "key"]));
+            assert_eq!(page(Value::Null, &[json!({})]), json!(["missing", "key"]));
+            let mut partial = json!({"key":first["key"]});
+            for field in ["ref", "version", "size_in_bytes"] {
+                assert_eq!(
+                    page(Value::Null, &[partial.clone()]),
+                    json!(["missing", field])
+                );
+                partial[field] = first[field].clone();
+            }
+            partial["size_in_bytes"] = json!("123");
+            assert_eq!(
+                page(Value::Null, &[partial]),
+                json!(["replace", [[b, first["key"]]]])
+            );
+            let filtered = [
+                json!({"key":"other"}),
+                json!({"key":first["key"],"ref":"other"}),
+            ];
+            assert_eq!(page(Value::Null, &filtered), json!(["replace", []]));
+            let key = first["key"].as_str().unwrap();
+            for (field, value) in [
+                ("ref", json!("refs/pull/1/merge")),
+                ("version", json!("other")),
+                ("size_in_bytes", json!("124")),
+                ("key", json!(key.replace(prefix, other))),
+                ("key", json!(key.replace("-123-", "-0123-"))),
+                ("key", json!(format!("{key}-extra"))),
+            ] {
+                let mut rejected = first.clone();
+                rejected[field] = value;
+                rows.push(rejected);
+            }
+            rows.push(row(&"A".repeat(64), 4, older));
+            rows.resize(99, json!({"key":"unrelated", "created_at":older}));
+            assert_eq!(page(Value::Null, &[]), json!(["replace", []]));
+            assert_eq!(page(json!(second), &[]), json!(["replace", []]));
+            assert_eq!(page(json!(second), &rows), json!(["replace", matches]));
+
+            // Page length and the lexical cutoff use the raw rows, including a filtered tail.
+            rows.push(json!({"key":"unrelated", "created_at":older}));
+            assert_eq!(page(json!(42), &rows), json!(["invalid", "created_at"]));
+            for (since, tail, action) in [
+                (Value::Null, older, "next"),
+                (json!(""), older, "next"),
+                (json!(second), older, "merge"),
+                (json!(second), second, "next"),
+                (json!(second), fractional, "merge"),
+                (json!(fractional), second, "next"),
+            ] {
+                rows[99]["created_at"] = json!(tail);
+                assert_eq!(page(since, &rows), json!([action, matches]));
+            }
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
     fn report_unit_rows() {
         use serde_json::json;
         let f = Fixture::new();
@@ -2841,6 +2960,7 @@ for line in sys.stdin:
             compiler_owner_selection,
             report_unit_rows,
             report_cache_inventory,
+            report_address_page,
             report_dispatch,
             report_workers,
             report_session,

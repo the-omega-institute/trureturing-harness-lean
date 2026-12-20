@@ -24,6 +24,7 @@ pub(crate) mod runtime {
         ffi::OsString,
         fs::{self, File},
         io::{self, BufRead, Read, Write},
+        os::fd::{AsFd, BorrowedFd},
         path::Path,
         process::ExitCode,
     };
@@ -56,7 +57,7 @@ pub(crate) mod runtime {
                 n
             } else {
                 line.clear();
-                input.by_ref().take(32).read_until(b'\n', &mut line)?;
+                read_until_retry(&mut input.by_ref().take(32), b'\n', &mut line)?;
                 let n = length(&line, true)?;
                 if !valid_chunk(n, any) {
                     return Err(if n == 0 {
@@ -72,7 +73,7 @@ pub(crate) mod runtime {
                 n
             };
             while left != 0 {
-                let n = input.read(&mut data[..block_len(left) as usize])?;
+                let n = read_retry(input, &mut data[..block_len(left) as usize])?;
                 if n == 0 {
                     return Err("truncated material frame".into());
                 }
@@ -97,6 +98,72 @@ pub(crate) mod runtime {
         }
     }
 
+    // StdoutLock treats EBADF as a successful write. A lost acknowledgement
+    // must stop the stream before the next frame can be published.
+    struct Replies<'a>(BorrowedFd<'a>);
+
+    impl Write for Replies<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            rustix::io::write(self.0, bytes).map_err(Into::into)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn io_detail(error: &io::Error) -> String {
+        let text = error.to_string();
+        match error.raw_os_error() {
+            Some(code) => {
+                let reason = text.split(" (os error ").next().unwrap_or(&text);
+                format!("[Errno {code}] {reason}")
+            }
+            None => text,
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReplyError(io::Error);
+
+    impl std::fmt::Display for ReplyError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&io_detail(&self.0))
+        }
+    }
+
+    impl std::error::Error for ReplyError {}
+
+    fn reply(output: &mut impl Write, line: &[u8]) -> Result<()> {
+        output
+            .write_all(line)
+            .and_then(|()| output.flush())
+            .map_err(ReplyError)?;
+        Ok(())
+    }
+
+    fn read_retry(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match input.read(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn read_until_retry(
+        input: &mut impl BufRead,
+        delimiter: u8,
+        buffer: &mut Vec<u8>,
+    ) -> io::Result<usize> {
+        loop {
+            match input.read_until(delimiter, buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+
     fn stream(input: &mut impl BufRead, output: &mut impl Write, spool: &Path) -> Result<()> {
         stream_with(input, output, spool, close_file)
     }
@@ -112,11 +179,9 @@ pub(crate) mod runtime {
         let mut line = Vec::new();
         for index in 0u64.. {
             line.clear();
-            input.read_until(b'\n', &mut line)?;
+            read_until_retry(input, b'\n', &mut line)?;
             if line == b"done\n" {
-                output.write_all(b"done\n")?;
-                output.flush()?;
-                return Ok(());
+                return reply(output, b"done\n");
             }
             let fixed = if line == b"chunks\n" {
                 None
@@ -132,8 +197,11 @@ pub(crate) mod runtime {
                     .mtime(0)
                     .operating_system(255)
                     .write(raw, Compression::new(6));
-                body(input, &mut out, fixed)?;
+                // The nested gzip/file contexts report a close failure even
+                // when the input frame was also truncated.
+                let frame = body(input, &mut out, fixed);
                 close(out.finish()?)?;
+                frame?;
                 fs::rename(&tmp, &dest).map_err(|e| {
                     format!(
                         "{} -> '{}'",
@@ -150,8 +218,7 @@ pub(crate) mod runtime {
                 }
             }
             result?;
-            output.write_all(b"ok\n")?;
-            output.flush()?;
+            reply(output, b"ok\n")?;
         }
         unreachable!()
     }
@@ -163,14 +230,32 @@ pub(crate) mod runtime {
             );
             return ExitCode::from(2);
         };
+        let stdout = io::stdout().lock();
         match stream(
             &mut io::stdin().lock(),
-            &mut io::stdout().lock(),
+            &mut Replies(stdout.as_fd()),
             Path::new(spool),
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("lean-report-materials: {error}");
+                if let Some(reply) = error.downcast_ref::<ReplyError>() {
+                    eprintln!("lean-report-materials: {reply}");
+                    // The legacy writer also fails its final stdout flush.
+                    let class = if reply.0.raw_os_error() == Some(libc::EPIPE) {
+                        "BrokenPipeError"
+                    } else {
+                        "OSError"
+                    };
+                    eprintln!(
+                        "Exception ignored in: <_io.TextIOWrapper name='<stdout>' mode='w' encoding='utf-8'>\n{class}: {reply}"
+                    );
+                    return ExitCode::from(120);
+                }
+                if let Some(io) = error.downcast_ref::<io::Error>() {
+                    eprintln!("lean-report-materials: {}", io_detail(io));
+                } else {
+                    eprintln!("lean-report-materials: {error}");
+                }
                 ExitCode::FAILURE
             }
         }
@@ -224,6 +309,62 @@ pub(crate) mod runtime {
             assert!(!dir.join("1.statement.gz.tmp").exists());
             fs::remove_dir_all(dir)?;
             Ok(())
+        }
+
+        struct Interrupting {
+            inner: io::Cursor<Vec<u8>>,
+            interrupted: bool,
+        }
+
+        impl Read for Interrupting {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.inner.read(buffer)
+            }
+        }
+
+        impl BufRead for Interrupting {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                self.inner.fill_buf()
+            }
+
+            fn consume(&mut self, amount: usize) {
+                self.inner.consume(amount);
+            }
+        }
+
+        #[test]
+        fn interrupted_frame_reads_are_retried() -> Result<()> {
+            let mut input = Interrupting {
+                inner: io::Cursor::new(b"abc".to_vec()),
+                interrupted: false,
+            };
+            let mut output = Vec::new();
+            body(&mut input, &mut output, Some(3))?;
+            assert!(input.interrupted);
+            assert_eq!(output, b"abc");
+            Ok(())
+        }
+
+        struct FailedReply;
+
+        impl Write for FailedReply {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EBADF))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn failed_reply_uses_legacy_errno_diagnostic() {
+            let error = reply(&mut FailedReply, b"ok\n").unwrap_err();
+            assert!(error.to_string().starts_with("[Errno 9]"));
         }
 
         #[test]

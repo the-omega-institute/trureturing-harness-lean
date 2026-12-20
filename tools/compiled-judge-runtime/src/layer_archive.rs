@@ -2,13 +2,6 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (relative && !reserved && !duplicate)
-))]
-fn admit_path(relative: bool, reserved: bool, duplicate: bool) -> bool {
-    relative && !reserved && !duplicate
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(extended => ensures
     extended == (!ascii || length > 100)
 ))]
@@ -23,16 +16,9 @@ fn pax_size(size: u64) -> bool {
     size >= 8_589_934_592
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (expected == observed && stable && !interrupted)
-))]
-fn complete(expected: u64, observed: u64, stable: bool, interrupted: bool) -> bool {
-    expected == observed && stable && !interrupted
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{admit_path, complete, pax_path, pax_size};
+    use super::{pax_path, pax_size};
     use flate2::{Compression, GzBuilder};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -40,7 +26,7 @@ pub(crate) mod runtime {
     use std::ffi::CString;
     use std::fs::File;
     use std::io::{self, BufWriter, Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -54,14 +40,25 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn child(parent: &File, part: &str, directory: bool) -> Result<File> {
-        let name = CString::new(part)?;
-        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        if directory {
-            flags |= libc::O_DIRECTORY;
-        }
-        // SAFETY: parent and the terminated name live across openat. No creation flags.
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    // Traversal needs search permission, not permission to list directory entries.
+    #[cfg(target_os = "macos")]
+    const TRAVERSE: i32 = libc::O_SEARCH;
+    #[cfg(target_os = "linux")]
+    const TRAVERSE: i32 = libc::O_PATH;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const TRAVERSE: i32 = libc::O_RDONLY;
+
+    fn open_at(parent: RawFd, path: &Path, directory: bool) -> Result<File> {
+        let name = CString::new(path.as_os_str().as_encoded_bytes())?;
+        let access = if directory {
+            // O_DIRECTORY also excludes O_PATH handles to symlinks on Linux.
+            TRAVERSE | libc::O_DIRECTORY
+        } else {
+            libc::O_RDONLY | libc::O_NONBLOCK
+        };
+        let flags = access | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // SAFETY: parent is AT_FDCWD or a live directory fd. No creation flags.
+        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
         if fd < 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -69,20 +66,14 @@ pub(crate) mod runtime {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    fn member(build: &File, name: &str, duplicate: bool) -> Result<File> {
-        let relative = !name.contains(['\\', '\0'])
-            && name.split('/').all(|part| !matches!(part, "" | "." | ".."));
-        if !admit_path(
-            relative,
-            name.split('/').next() == Some(MANIFEST),
-            duplicate,
-        ) {
+    fn member(build: &File, name: &str) -> Result<File> {
+        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err(format!("invalid compiler artifact path: {name}").into());
         }
         let mut dir = build.try_clone()?;
         let mut parts = name.split('/').peekable();
         while let Some(part) = parts.next() {
-            dir = child(&dir, part, parts.peek().is_some())?;
+            dir = open_at(dir.as_raw_fd(), Path::new(part), parts.peek().is_some())?;
         }
         if !dir.metadata()?.is_file() {
             return Err(format!("unsupported Lake artifact: {name}").into());
@@ -155,8 +146,8 @@ pub(crate) mod runtime {
         interrupted: &AtomicBool,
         buffer: &mut [u8],
     ) -> Result<(u64, String)> {
-        let before = file.metadata()?;
-        let size = before.len();
+        // TarInfo and MemberInput consume exactly the length observed at open.
+        let size = file.metadata()?.len();
         let headers = start(out, name, size)?;
         let mut digest = Sha256::new();
         let mut left = size;
@@ -168,16 +159,7 @@ pub(crate) mod runtime {
             digest.update(&buffer[..n]);
             left -= n as u64;
         }
-        let after = file.metadata()?;
-        if !complete(
-            size,
-            after.len(),
-            before.modified()? == after.modified()?,
-            interrupted.load(Ordering::Relaxed),
-        ) {
-            check(interrupted)?;
-            return Err(format!("compiler output changed while packing: {name}").into());
-        }
+        check(interrupted)?;
         let bytes = headers + size + pad(out, size)?;
         Ok((bytes, format!("{:x}", digest.finalize())))
     }
@@ -215,13 +197,14 @@ pub(crate) mod runtime {
         let mut hashes = BTreeMap::new();
         let mut bytes = 0u64;
         if !paths.is_empty() {
-            let lake = child(&File::open(root)?, ".lake", true)?;
-            let build = child(&lake, "build", true)?;
+            let root = open_at(libc::AT_FDCWD, root, true)?;
+            let lake = open_at(root.as_raw_fd(), Path::new(".lake"), true)?;
+            let build = open_at(lake.as_raw_fd(), Path::new("build"), true)?;
             let mut buffer = vec![0; 64 * 1024];
             for path in paths {
                 check(interrupted)?;
                 let name = path.as_str().ok_or("expected a compiler artifact path")?;
-                let input = member(&build, name, hashes.contains_key(name))?;
+                let input = member(&build, name)?;
                 let (size, digest) =
                     write_member(&mut gzip, name, input, interrupted, &mut buffer)?;
                 hashes.insert(name, digest);
@@ -261,7 +244,7 @@ pub(crate) mod runtime {
         }
 
         fn archive(root: &Path, paths: &[&str]) -> Result<Vec<u8>> {
-            let temp = tempfile::NamedTempFile::new_in(root)?;
+            let temp = tempfile::NamedTempFile::new()?;
             encode_at(root, temp.reopen()?, &plan(paths), &AtomicBool::new(false))?;
             Ok(fs::read(temp.path())?)
         }
@@ -319,13 +302,41 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn search_only_directories_preserve_bytes_and_reject_links() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let build = root.path().join(".lake/build");
+            fs::create_dir_all(build.join("lib/lean"))?;
+            fs::write(build.join("lib/lean/A.olean"), b"data")?;
+            symlink("lean", build.join("lib/alias"))?;
+            symlink("A.olean", build.join("lib/lean/link"))?;
+            let paths = ["lib/lean/A.olean"];
+            let expected = archive(root.path(), &paths)?;
+            let leaf_dir = build.join("lib/lean");
+            let dirs: Vec<_> = leaf_dir
+                .ancestors()
+                .take_while(|p| p.starts_with(root.path()))
+                .collect();
+            for dir in &dirs {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o111))?;
+            }
+            let result = archive(root.path(), &paths);
+            let intermediate = archive(root.path(), &["lib/alias/A.olean"]);
+            let leaf = archive(root.path(), &["lib/lean/link"]);
+            for dir in dirs.into_iter().rev() {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            assert_eq!(result?, expected);
+            assert!(intermediate.is_err());
+            assert!(leaf.is_err());
+            Ok(())
+        }
+
+        #[test]
         fn rejects_aliases_links_and_non_regular_members() -> Result<()> {
             let root = tempfile::tempdir()?;
             let build = root.path().join(".lake/build");
             fs::create_dir_all(build.join("lib"))?;
             fs::write(build.join("lib/A"), b"data")?;
-            fs::write(build.join(MANIFEST), b"reserved")?;
-            fs::write(build.join("lib\\A"), b"alias")?;
             symlink("lib", build.join("linked"))?;
             symlink("lib/A", build.join("link"))?;
             let fifo = CString::new(build.join("pipe").as_os_str().as_encoded_bytes())?;
@@ -339,20 +350,60 @@ pub(crate) mod runtime {
                 "./lib/A",
                 "lib//A",
                 "lib/A/",
-                "lib\\A",
                 "lib/A\0",
                 "linked/A",
                 "link",
                 "pipe",
-                MANIFEST,
                 build.join("lib/A").to_str().unwrap(),
             ] {
                 assert!(archive(root.path(), &[name]).is_err(), "{name:?}");
             }
-            assert!(archive(root.path(), &["lib/A", "lib/A"]).is_err());
             fs::rename(&build, root.path().join("elsewhere"))?;
             symlink("../elsewhere", &build)?;
             assert!(archive(root.path(), &["lib/A"]).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn reads_original_length_and_fails_on_short_input() -> Result<()> {
+            struct Resize(File, u64);
+            impl Write for Resize {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    self.0.set_len(self.1)?;
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let signal = AtomicBool::new(false);
+            let mut source = tempfile::NamedTempFile::new()?;
+            source.write_all(b"abcd")?;
+            let mut out = Resize(source.reopen()?, 8);
+            let (_, digest) = write_member(&mut out, "A", source.reopen()?, &signal, &mut [0; 2])?;
+            assert_eq!(digest, format!("{:x}", Sha256::digest(b"abcd")));
+            out.1 = 1;
+            assert!(write_member(&mut out, "A", source.reopen()?, &signal, &mut [0; 2]).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn preserves_repeated_members_and_unix_names() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let build = root.path().join(".lake/build");
+            fs::create_dir_all(&build)?;
+            let path = "lib\\A";
+            fs::write(build.join(path), b"data")?;
+            let bytes = archive(root.path(), &[path, path])?;
+            let mut tar = tar::Archive::new(GzDecoder::new(&bytes[..]));
+            let names = tar
+                .entries()?
+                .map(|e| Ok(e?.path_bytes().into_owned()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(
+                names,
+                [path.as_bytes(), path.as_bytes(), MANIFEST.as_bytes()]
+            );
             Ok(())
         }
 

@@ -1022,17 +1022,27 @@ mod native {
         }
         if let [flag, rest @ ..] = args.as_slice() {
             if flag == "--verify-layer-worker" {
-                if let Err(error) = build_layer::verify_args(rest) {
-                    eprintln!("verify-compile-layer: {error}");
-                    return 2;
-                }
+                let request = match build_layer::verify_args(rest) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        eprintln!("usage: verify-compile-layer.py [-h] --artifacts ARTIFACTS");
+                        eprintln!("                               [--stage {{common,0,1,2,3}}]");
+                        eprintln!("                               [--target TARGET [TARGET ...]]");
+                        eprintln!("verify-compile-layer.py: error: {error}");
+                        return 2;
+                    }
+                };
                 let result = env::current_exe()
                     .and_then(|path| path.canonicalize())
                     .map_err(Into::into)
-                    .and_then(|exe| build_layer::verify(exe.parent().unwrap(), rest));
+                    .and_then(|exe| build_layer::verify(exe.parent().unwrap(), request));
                 return match result {
                     Ok(None) => 0,
                     Ok(Some(status)) => exit_status(status),
+                    Err(error) if error.is::<crate::layer_graph::runtime::HeaderError>() => {
+                        eprintln!("{error}");
+                        1
+                    }
                     Err(error) => {
                         eprintln!("verify-compile-layer: {error}");
                         1

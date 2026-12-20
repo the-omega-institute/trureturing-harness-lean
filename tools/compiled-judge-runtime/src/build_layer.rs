@@ -49,9 +49,10 @@ mod native {
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path};
     use std::process::{Command, ExitStatus};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -247,29 +248,77 @@ mod native {
         Ok(None)
     }
 
-    pub fn verify_args(args: &[OsString]) -> Result<(Option<usize>, Vec<String>)> {
+    #[derive(Debug, PartialEq)]
+    pub enum Verification {
+        Help,
+        Run(Option<usize>, Vec<OsString>),
+    }
+
+    fn verify_value(value: &str) -> bool {
+        // Python 3.12 argparse accepts a lone dash, spaces and negative numbers.
+        let Some(rest) = value.strip_prefix('-') else {
+            return true;
+        };
+        if rest.is_empty() || value.contains(' ') {
+            return true;
+        }
+        // argparse's \d uses Unicode 15.0 decimal digits on Python 3.12.
+        // Each block starts at a character with decimal value zero.
+        const ZEROES: &[u32] = &[
+            0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6,
+            0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
+            0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
+            0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0,
+            0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50,
+            0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec,
+            0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+        ];
+        let digits = |s: &str| {
+            s.chars().all(|ch| {
+                ZEROES
+                    .iter()
+                    .any(|&zero| (ch as u32).wrapping_sub(zero) < 10)
+            })
+        };
+        match rest.split_once('.') {
+            Some((whole, fraction)) => digits(whole) && !fraction.is_empty() && digits(fraction),
+            None => digits(rest),
+        }
+    }
+
+    pub fn verify_args(args: &[OsString]) -> Result<Verification> {
         let mut stage = None;
         let mut targets = Vec::new();
         let mut artifacts = false;
-        let mut tokens = args
-            .iter()
-            .map(|s| s.to_str().ok_or("expected UTF-8 arguments"))
-            .peekable();
+        // The recovered artifacts directory is a required opaque argument.
+        // Only option syntax and target names are inspected by the verifier.
+        let mut tokens = args.iter().map(OsString::as_os_str).peekable();
+        let mut unknown = None;
         while let Some(arg) = tokens.next() {
-            let arg = arg?;
-            let (key, inline) = arg
-                .split_once('=')
-                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            if arg == "-h" || arg == "--help" {
+                return Ok(Verification::Help);
+            }
+            if arg == "--" {
+                return Err("unrecognized arguments: --".into());
+            }
+            let mut parts = arg.as_bytes().splitn(2, |&b| b == b'=');
+            let key = std::str::from_utf8(parts.next().unwrap_or_default()).unwrap_or_default();
+            let inline = parts.next().map(OsStr::from_bytes);
+            if !matches!(key, "--artifacts" | "--stage" | "--target") {
+                unknown.get_or_insert_with(|| arg.to_string_lossy());
+                continue;
+            }
             let missing = if key == "--target" {
                 "argument --target: expected at least one argument"
             } else {
                 "missing option value"
             };
-            let value = match inline {
-                Some(v) => v,
-                None => tokens.next().ok_or(missing)??,
+            let value = if let Some(value) = inline {
+                value
+            } else {
+                tokens.next().ok_or(missing)?
             };
-            if inline.is_none() && value.starts_with('-') && value != "-" {
+            if inline.is_none() && !verify_value(&value.to_string_lossy()) {
                 return Err(missing.into());
             }
             match key {
@@ -285,8 +334,10 @@ mod native {
                 "--target" => {
                     targets.push(value.to_owned());
                     if inline.is_none() {
-                        while matches!(tokens.peek(),Some(Ok(v)) if !v.starts_with('-')) {
-                            targets.push(tokens.next().unwrap()?.to_owned());
+                        while let Some(next) =
+                            tokens.next_if(|v| verify_value(&v.to_string_lossy()))
+                        {
+                            targets.push(next.to_owned());
                         }
                     }
                 }
@@ -296,12 +347,15 @@ mod native {
         if !artifacts {
             return Err("expected --artifacts DIR".into());
         }
-        Ok((stage, targets))
+        if let Some(arg) = unknown {
+            return Err(format!("unrecognized arguments: {arg}").into());
+        }
+        Ok(Verification::Run(stage, targets))
     }
 
     fn observe(
         package: &Path,
-        targets: &[String],
+        targets: &[OsString],
         building: bool,
     ) -> Result<(String, BTreeMap<String, Value>)> {
         use crate::{layer_graph::runtime as graph, layer_workspace::runtime as workspace};
@@ -319,9 +373,18 @@ mod native {
         Ok((source, rows))
     }
 
-    pub fn verify(package: &Path, args: &[OsString]) -> Result<Option<ExitStatus>> {
-        let (stage, targets) = verify_args(args)?;
-        let (source, rows) = observe(package, &targets, false)?;
+    pub fn verify(package: &Path, request: Verification) -> Result<Option<ExitStatus>> {
+        let Verification::Run(stage, targets) = request else {
+            // The old worker decoded the observer's help text as JSON.
+            return Err("expected value at line 1 column 1".into());
+        };
+        let (source, rows) = match observe(package, &targets, false) {
+            Ok(data) => data,
+            Err(error) => match error.downcast::<crate::layer_graph::runtime::ObserverExit>() {
+                Ok(exit) => return Ok(Some(exit.0)),
+                Err(error) => return Err(error),
+            },
+        };
         let layers = partition(&rows)?;
         let mut roots = Vec::new();
         for (index, layer) in layers.iter().enumerate() {
@@ -356,16 +419,28 @@ mod native {
                         .collect::<Vec<_>>(),
                 )
             };
-            assert_eq!(parse("--artifacts a").unwrap(), (None, vec![]));
-            let (stage, targets) =
-                parse("--target A B --artifacts=a --stage 0 --target C").unwrap();
-            assert_eq!(stage, Some(1));
-            assert_eq!(targets, ["A", "B", "C"]);
+            assert_eq!(
+                parse("--artifacts a").unwrap(),
+                Verification::Run(None, vec![])
+            );
+            assert_eq!(
+                parse("--target A B --artifacts=a --stage 0 --target C").unwrap(),
+                Verification::Run(Some(1), vec!["A".into(), "B".into(), "C".into()])
+            );
+            assert_eq!(
+                parse("--artifacts a --target -1 - -.5").unwrap(),
+                Verification::Run(None, vec!["-1".into(), "-".into(), "-.5".into()])
+            );
+            assert_eq!(parse("-h").unwrap(), Verification::Help);
+            assert_eq!(parse("--artifacts a --help").unwrap(), Verification::Help);
             for invalid in [
                 "--stage 0",
                 "--artifacts a --stage 4",
                 "--artifacts a --target",
                 "--target --artifacts a",
+                "--artifacts a --target --help",
+                "--artifacts a --target -1abc",
+                "--artifacts a --target -1.",
                 "--art a",
             ] {
                 assert!(parse(invalid).is_err());
@@ -541,11 +616,11 @@ mod native {
 
     pub fn worker(package: &Path, args: &[OsString]) -> Result<()> {
         let (stage, artifacts, targets) = parse(args)?;
-        let targets = targets
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let (source, rows) = observe(package, &targets, true)?;
+        let (source, rows) = observe(package, targets, true).map_err(|error| {
+            // The build observer reported its own failure after child diagnostics.
+            eprintln!("{error}");
+            "compiler workspace observation exited exit status: 1"
+        })?;
         let observed = crate::layer_workspace::runtime::config()?;
         let layers = partition(&rows)?;
         let rows: Vec<_> = rows.iter().collect();

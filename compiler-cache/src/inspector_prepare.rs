@@ -331,37 +331,89 @@ pub(crate) mod runtime {
         Ok(fs::read(path).map_err(|e| io_message(&e, path))?)
     }
 
-    // Only the legacy launcher needs this layout. A scoped input file bypasses
-    // the launch, including the checks for the project and runtime files.
-    fn utility_source(root: &Path, producer: Option<&Path>) -> Result<Vec<u8>> {
-        if let Some(dll) = producer {
-            if dll.extension().is_some_and(|ext| ext == "dll") {
-                let config = dll.with_extension("runtimeconfig.json");
-                let policy = dll.with_file_name(format!(
-                    "{}hostpolicy.{}",
-                    env::consts::DLL_PREFIX,
-                    env::consts::DLL_EXTENSION
-                ));
-                if !managed_layout(config.is_file(), policy.is_file()) {
+    // This checks the image header only. It does not verify managed code.
+    fn assembly(path: &Path) -> Result<()> {
+        use io::{Read, Seek};
+        let mut file = fs::File::open(path).map_err(|e| io_message(&e, path))?;
+        let mut header = [0u8; 64];
+        let mut signature = [0u8; 4];
+        if file.read_exact(&mut header).is_err()
+            || !header.starts_with(b"MZ")
+            || file
+                .seek(io::SeekFrom::Start(
+                    u32::from_le_bytes(header[60..].try_into()?) as u64,
+                ))
+                .is_err()
+            || file.read_exact(&mut signature).is_err()
+            || signature != *b"PE\0\0"
+        {
+            return Err(format!(
+                "Bad IL format. The format of the file '{}' is invalid.",
+                path.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn legacy_source(root: &Path, producer: Option<&Path>) -> Result<()> {
+        let dll = match producer {
+            Some(path) => path.canonicalize().map_err(|e| io_message(&e, path))?,
+            None => {
+                let project = root.join("tools/StrataLint.Lean/StrataLint.Lean.csproj");
+                if !project.is_file() {
                     return Err(format!(
-                        "{} was not found and {} is unavailable",
-                        config.display(),
-                        policy.display()
+                        "The provided file path does not exist: {}.",
+                        project.display()
                     )
                     .into());
                 }
+                root.join("tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll")
             }
+        };
+        let config = dll.with_extension("runtimeconfig.json");
+        let policy = dll.with_file_name(format!(
+            "{}hostpolicy.{}",
+            env::consts::DLL_PREFIX,
+            env::consts::DLL_EXTENSION
+        ));
+        let configured = if config.is_file() {
+            let runtime: Value = serde_json::from_slice(&read(&config)?)?;
+            runtime["runtimeOptions"]["framework"].is_object()
+                || runtime["runtimeOptions"]["frameworks"].is_array()
         } else {
-            let project = root.join("tools/StrataLint.Lean/StrataLint.Lean.csproj");
-            if !project.is_file() {
-                return Err(format!(
-                    "The provided file path does not exist: {}.",
-                    project.display()
-                )
-                .into());
+            false
+        };
+        if !managed_layout(configured, policy.is_file()) {
+            return Err(format!(
+                "{} was not found and {} is unavailable",
+                config.display(),
+                policy.display()
+            )
+            .into());
+        }
+        assembly(&dll)?;
+        // #226 can run without deps.json and unrelated report libraries.
+        for dependency in [
+            "StrataLint.Engine.dll",
+            "StrataLint.Engineering.dll",
+            "StrataLint.Runtime.dll",
+            "Trureturing.Truth.dll",
+        ] {
+            assembly(&dll.with_file_name(dependency))?;
+        }
+        Ok(())
+    }
+
+    fn utility_source(root: &Path, producer: Option<&Path>) -> Result<Vec<u8>> {
+        legacy_source(root, producer)?;
+        match crate::inspector_utility::runtime::obligations() {
+            Ok(text) => Ok(text.into_bytes()),
+            Err(error) => {
+                crate::inspector_utility::runtime::diagnostic(error.as_ref());
+                Err("lean-utility-input returned non-zero exit status 2.".into())
             }
         }
-        Ok(crate::inspector_utility::runtime::obligations()?.into_bytes())
     }
 
     fn prepare(args: &[std::ffi::OsString], log: Option<&Path>) -> Result<()> {
@@ -438,6 +490,52 @@ pub(crate) mod runtime {
         use std::os::unix::fs::MetadataExt;
 
         #[test]
+        fn legacy_layout_follows_links_and_needs_the_reader_dependencies() -> Result<()> {
+            let root = env::temp_dir().join(format!("inspector-{}", uuid::Uuid::new_v4()));
+            let package = root.join("managed");
+            fs::create_dir_all(&package)?;
+            let dll = package.join("StrataLint.Lean.dll");
+            let link = root.join("alias.dll");
+            std::os::unix::fs::symlink(&dll, &link)?;
+            let mut header = [0u8; 68];
+            header[..2].copy_from_slice(b"MZ");
+            header[60] = 64;
+            header[64..].copy_from_slice(b"PE\0\0");
+            let config = dll.with_extension("runtimeconfig.json");
+            fs::write(
+                &config,
+                br#"{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App"}}}"#,
+            )?;
+            for file in [
+                "StrataLint.Lean.dll",
+                "StrataLint.Runtime.dll",
+                "StrataLint.Engineering.dll",
+                "Trureturing.Truth.dll",
+            ] {
+                fs::write(package.join(file), header)?;
+            }
+            let check = || legacy_source(&root, Some(&link));
+            assert!(
+                check()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("StrataLint.Engine.dll")
+            );
+            fs::write(package.join("StrataLint.Engine.dll"), header)?;
+            check()?;
+            fs::write(&config, b"{")?;
+            assert!(check().is_err());
+            fs::write(&dll, b"bad")?;
+            assert!(assembly(&dll).is_err());
+            let project = root.join("tools/StrataLint.Lean");
+            fs::create_dir_all(&project)?;
+            fs::write(project.join("StrataLint.Lean.csproj"), b"<Project />")?;
+            assert!(legacy_source(&root, None).is_err());
+            fs::remove_dir_all(root)?;
+            Ok(())
+        }
+
+        #[test]
         fn utility_source_does_not_replace_a_missing_legacy_producer() -> Result<()> {
             let root = env::temp_dir().join(format!("inspector-{}", uuid::Uuid::new_v4()));
             assert!(
@@ -450,7 +548,7 @@ pub(crate) mod runtime {
                 utility_source(&root, Some(&root.join("Engine.dll")))
                     .unwrap_err()
                     .to_string()
-                    .contains("Engine.runtimeconfig.json")
+                    .contains("Engine.dll")
             );
             assert!(managed_layout(false, true));
             assert!(managed_layout(true, false));

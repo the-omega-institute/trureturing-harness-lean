@@ -13,6 +13,163 @@ const MODULE: &str = "D5.Example";
 const SOURCE: &str = "D5/Example.lean";
 const SHARD_ASSET: &str = "shard.tar.gz";
 
+#[test]
+fn sparse_selector_needs_no_python_and_preserves_receipts_on_failures() {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    use std::time::Instant;
+    let root = std::env::temp_dir().join(format!("select-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("tools/scripts/report")).unwrap();
+    let loader = "tools/scripts/report/lean-report-selection.py";
+    fs::write(root.join(loader), "").unwrap();
+    fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(
+        root.join("lake-manifest.json"),
+        json!({"packages":[{"name":"mathlib","rev":COMMIT}]}).to_string(),
+    )
+    .unwrap();
+    let paths = |names: &[&str]| {
+        json!({
+            "include":names.iter().map(|name|json!({"pattern":name,"optional":false})).collect::<Vec<_>>(),
+            "exclude":[]
+        })
+    };
+    fs::write(root.join("lean-report-inputs.json"),json!({
+        "schema_version":1,
+        "report_execution":{"toolchain":"lean-toolchain","tools":["lake","lean"],
+            "platform":["system","machine"],"environment":["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"]},
+        "report_modules":paths(&[]),"inspector_sources":paths(&[]),"config_inputs":paths(&["lean-toolchain"]),
+        "producer_scopes":{"lean-report":paths(&["lean-report-inputs.json",loader]),"scribe-content":paths(&[])}
+    }).to_string()).unwrap();
+    let script = |name: &str, body: &str| {
+        fs::write(root.join(name), body).unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    script(
+        "git",
+        r#"#!/bin/sh
+case "$*" in
+  *rev-parse*) echo "$GITHUB_SHA" ;;
+  *status*|check-ref-format*) exit 0 ;;
+  *) exit 3 ;;
+esac
+"#,
+    );
+    script(
+        "gh",
+        r#"#!/bin/sh
+case "$2" in
+  */actions/runs/2/attempts/1) echo "$RUN" ;;
+  */branches/dev) echo "$BRANCH" ;;
+  */compare/*) echo "$COMPARE" ;;
+  graphql)
+    case "$CASE" in
+      cursor) echo '{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"same"}}' ;;
+      timeout) /bin/sleep 8 & exit 0 ;;
+      *) echo "$PAGE" ;;
+    esac ;;
+  */releases/tags/*)
+    case "$CASE" in
+      missing) echo '{"status":"404"}' ;;
+      transport) echo '{"status":"503"}' ;;
+      *) exit 3 ;;
+    esac
+    exit 1 ;;
+  *) exit 3 ;;
+esac
+"#,
+    );
+    let repo = "the-omega-institute/trureturing";
+    let workflow = ".github/workflows/lean-cache-publish.yml";
+    let (host, key) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => ("darwin-arm64", "5a2260e99128"),
+        ("linux", "aarch64") => ("linux-arm64", "5a2260e99128"),
+        ("linux", "x86_64") => ("linux-x64", "f95883d320f0"),
+        _ => {
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+    };
+    let tag = format!(
+        "lean-cache-v4-{COMMIT}-{host}-report-stratalint-raw-lean-report-v4-env-{key}-ci-1-1"
+    );
+    let path = root.join("outputs");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+    cmd.env_clear().current_dir(&root).args(["select-release-base","production","--previous-commit-only"])
+        .env("PATH",&root).env("GITHUB_OUTPUT",&path)
+        .env("GITHUB_ACTIONS","true").env("GITHUB_REF_PROTECTED","true")
+        .env("GITHUB_REPOSITORY",repo).env("GITHUB_SHA",COMMIT).env("GITHUB_REF","refs/heads/dev")
+        .env("GITHUB_EVENT_NAME","push").env("GITHUB_RUN_ID","2").env("GITHUB_RUN_ATTEMPT","1")
+        .env("GITHUB_WORKFLOW_REF",format!("{repo}/{workflow}@refs/heads/dev"))
+        .env("RUN",json!({"id":2,"run_attempt":1,"repository":{"full_name":repo},"path":workflow,"event":"push","head_branch":"dev","head_sha":COMMIT}).to_string())
+        .env("BRANCH",json!({"name":"dev","protected":true,"commit":{"sha":COMMIT}}).to_string())
+        .env("COMPARE",json!({"status":"identical","merge_base_commit":{"sha":COMMIT}}).to_string())
+        .env("PAGE",json!({"nodes":[{"tagName":tag,"isDraft":false}],"pageInfo":{"hasNextPage":false}}).to_string());
+    let run = |cmd: &mut Command, case: &str, code: i32| {
+        let out = cmd.env("CASE", case).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{case}: {out:?}");
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        let row: Value =
+            serde_json::from_str(text.strip_prefix("LEAN_CACHE_SELECT-BASE ").unwrap()).unwrap();
+        assert_eq!(row["status"], if code == 0 { "miss" } else { "failed" });
+        row
+    };
+    run(&mut cmd, "missing", 0);
+    let receipt = "found=false\ntag=\nproducer=\nmanifest_sha256=\nindexed=false\n";
+    assert_eq!(fs::read_to_string(&path).unwrap(), receipt);
+    cmd.env("TRURETURING_MAINTENANCE_SCRIPT", "selector")
+        .env("TRURETURING_MAINTENANCE_LOG_DIR", &root);
+    assert!(
+        run(&mut cmd, "transport", 2)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Release lookup failed")
+    );
+    assert_eq!(
+        run(&mut cmd, "cursor", 2)["reason"],
+        "invalid GitHub Release pagination cursor"
+    );
+    cmd.env("GITHUB_REF_PROTECTED", "false");
+    assert_eq!(
+        run(&mut cmd, "denied", 2)["reason"],
+        "rolling base requires the matching protected Release publisher"
+    );
+    cmd.env("GITHUB_REF_PROTECTED", "true")
+        .env("LEAN_CACHE_RELEASE_SPARSE_ONLY", "1")
+        .env(
+            "LEAN_CACHE_VOLUME_TEST_ID",
+            std::ffi::OsStr::from_bytes(b"\xff"),
+        );
+    assert!(
+        run(&mut cmd, "invalid-id", 2)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("LEAN_CACHE_VOLUME_TEST_ID")
+    );
+    cmd.env_remove("LEAN_CACHE_VOLUME_TEST_ID")
+        .env("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS", "1");
+    let start = Instant::now();
+    assert_eq!(
+        run(&mut cmd, "timeout", 2)["reason"],
+        "Release operation deadline exhausted"
+    );
+    assert!(start.elapsed().as_secs() < 6);
+    assert_eq!(fs::read_to_string(path).unwrap(), receipt);
+    let rows: Vec<Value> = fs::read_to_string(root.join("selector.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 20);
+    for group in rows.chunks_exact(4) {
+        assert_eq!(group[0]["event"], "run_started");
+        assert_eq!(group[1]["operation"], "select-base");
+        assert_eq!(group[2]["status"], "failed");
+        assert_eq!(group[3]["exit_code"], 2);
+        assert_eq!(group[0]["run_id"], group[3]["run_id"]);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn module_cli(command: &str, op: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
     cmd.env_clear()

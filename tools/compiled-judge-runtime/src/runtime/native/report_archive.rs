@@ -111,16 +111,23 @@ fn clock(text: &str, iso: bool) -> Option<i128> {
     let mut parts = text.split(':');
     let mut hour = part(parts.next()?)?;
     if let Some(pm) = meridiem {
-        if hour > 12 {
-            return None;
-        }
-        hour = hour % 12 + if pm { 12 } else { 0 };
+        hour = match (hour, pm) {
+            (12, false) => 0,
+            (13.., false) => return None,
+            (0..=11, true) => hour + 12,
+            _ => hour,
+        };
     }
-    let minute = part(parts.next()?)?;
+    let minute = match parts.next() {
+        Some(s) => part(s)?,
+        None if meridiem.is_some() => 0,
+        None => return None,
+    };
     let (second, fraction) = match parts.next() {
         None => (0, 0),
         Some(s) => match s.split_once(['.', ',']) {
             None => (part(s)?, 0),
+            Some((s, "")) if !iso => (part(s)?, 0),
             Some((s, f)) => {
                 if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
@@ -177,6 +184,12 @@ fn timestamp(text: &str) -> Option<i128> {
     }
     let upper = text.to_ascii_uppercase();
     let text = upper.trim_end_matches('\0').trim_end();
+    // Invariant parsing of a standalone year and month supplies day one.
+    if let Some((year, month)) = text.split_once(['-', '/']) {
+        if year.len() == 4 && month.len() <= 2 {
+            return Some(calendar(year, month, "1")? * 86400 * TICKS);
+        }
+    }
     let iso = text
         .split_once('T')
         .filter(|(date, _)| date.ends_with(|c: char| c.is_ascii_digit()));
@@ -189,10 +202,17 @@ fn timestamp(text: &str) -> Option<i128> {
         (date, clock(time, true)?)
     } else {
         let utc = text.strip_suffix("GMT").or_else(|| text.strip_suffix('Z'));
+        if utc.is_some_and(|s| s.ends_with("AM") || s.ends_with("PM")) {
+            return None;
+        }
         let text = utc.unwrap_or(text).trim_end();
+        // A meridiem can terminate a bare hour before an optional offset.
         let start = text
             .find(':')
-            .and_then(|i| text[..i].rfind(char::is_whitespace));
+            .into_iter()
+            .chain(text.find("AM").or_else(|| text.find("PM")))
+            .min()
+            .and_then(|i| text[..i].trim_end().rfind(char::is_whitespace));
         match start {
             Some(i) if utc.is_some() && text[i..].contains(['+', '-']) => return None,
             Some(i) if text[i..].trim_start().starts_with(['+', '-']) => (
@@ -550,6 +570,44 @@ mod tests {
             .collect();
         assert_eq!(marker_time(&utf16), Some(0));
         assert_eq!(timestamp("2000-02-29"), Some(951782400 * TICKS));
+        Ok(())
+    }
+
+    #[test]
+    fn invariant_markers_skip_refresh_until_the_six_hour_boundary() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let build = tmp.path().join(".lake/build");
+        fs::create_dir_all(&build)?;
+        let marker = build.join(".release-refreshed-at");
+        for (text, hour) in [
+            ("1970-01", 0),
+            ("1970/1", 0),
+            ("1970-01-01 12 AM", 0),
+            ("1970-01-01 1PM", 13),
+            ("1970-01-01 1AM Z", 1),
+            ("1970-01-01 02 am +01:00", 1),
+            ("1970-01-01 22:00 PM", 22),
+            ("1970-01-01 22:00:00.", 22),
+            ("1970-01-01 22:00:00,", 22),
+        ] {
+            fs::write(&marker, text)?;
+            let boundary = UNIX_EPOCH + Duration::from_secs((hour + 6) * 3600);
+            assert!(!expired(tmp.path(), boundary)?, "{text}");
+            assert!(
+                expired(tmp.path(), boundary + Duration::from_nanos(100))?,
+                "{text}"
+            );
+        }
+        for invalid in [
+            "1970-01Z",
+            "1970-01-01 13 AM",
+            "1970-01-01 1AMZ",
+            "1970-01-01 01",
+            "1970-01-01T01:00:00.Z",
+            "1970-01-01T01:00:00,",
+        ] {
+            assert_eq!(timestamp(invalid), None, "{invalid}");
+        }
         Ok(())
     }
 

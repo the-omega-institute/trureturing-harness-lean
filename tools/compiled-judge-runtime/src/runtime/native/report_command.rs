@@ -86,12 +86,13 @@ fn execute(
     std::thread::scope(|scope| {
         let result = (|| {
             std::thread::Builder::new().spawn_scoped(scope, || {
-                let _ = tx.send(copy_pipe(stdout, out, &counts[0], &stop));
+                let _ = tx.send((0, copy_pipe(stdout, out, &counts[0], &stop)));
             })?;
             std::thread::Builder::new().spawn_scoped(scope, || {
-                let _ = tx.send(copy_pipe(stderr, err, &counts[1], &stop));
+                let _ = tx.send((1, copy_pipe(stderr, err, &counts[1], &stop)));
             })?;
             let mut pending = 2;
+            let mut complete = [false; 2];
             let failure = loop {
                 if pending == 0 {
                     if let Some(status) = process.status()? {
@@ -103,17 +104,15 @@ fn execute(
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    break io::Error::new(io::ErrorKind::TimedOut, format!(
-                        "{} timed out after {} seconds; completion observations [stdout.bytes={}; stderr.bytes={}]",
-                        cmd.get_program().to_string_lossy(), budget.as_secs(),
-                        counts[0].load(Ordering::Relaxed), counts[1].load(Ordering::Relaxed)
-                    ));
+                    break timeout_error(cmd, budget, &counts, complete, &mut process);
                 }
-                if let Ok(done) = rx.recv_timeout(remaining.min(Duration::from_millis(5))) {
+                if let Ok((pipe, done)) = rx.recv_timeout(remaining.min(Duration::from_millis(5))) {
                     pending -= 1;
                     if let Err(error) = done {
                         break error;
                     }
+                    // Until stop is set, a successful reader can only finish at EOF.
+                    complete[pipe] = true;
                 }
             };
             process.settle()?;
@@ -132,6 +131,42 @@ fn execute(
         stop.store(true, Ordering::Relaxed);
         result
     })
+}
+
+fn timeout_error(
+    cmd: &Command,
+    budget: Duration,
+    counts: &[AtomicUsize; 2],
+    complete: [bool; 2],
+    process: &mut report_process::Validator,
+) -> io::Error {
+    // Sample before settlement: a descendant can still write after the direct
+    // child exits. A failed status probe must not replace the timeout.
+    let [stdout, stderr] = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let (wait, exited) = match process.status() {
+        Ok(Some(_)) => ("completed", "true"),
+        Ok(None) => ("unknown", "false"),
+        Err(_) => ("unknown", "unknown"),
+    };
+    let [(out_eof, out_done), (err_eof, err_done)] = complete.map(|done| {
+        if done {
+            ("observed", "completed")
+        } else {
+            ("unknown", "unknown")
+        }
+    });
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "{} timed out after {} seconds; completion observations [\
+             unknown=not-observed; snapshot=non-atomic-before-cleanup; stdin=not-redirected; \
+             stdout.bytes={stdout}; stdout.eof={out_eof}; stdout.complete={out_done}; \
+             stderr.bytes={stderr}; stderr.eof={err_eof}; stderr.complete={err_done}; \
+             exit-wait.complete={wait}; has-exited.before-cleanup={exited}]",
+            cmd.get_program().to_string_lossy(),
+            budget.as_secs(),
+        ),
+    )
 }
 
 fn copy_pipe(
@@ -370,6 +405,47 @@ mod tests {
     }
 
     #[test]
+    fn timeout_observes_each_pipe_before_cleanup_and_keeps_the_diagnostic_out_of_tee() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let script = "printf out; printf error >&2; exec 1>&-; exec sleep 5";
+        let output = probe(tmp.path(), &["/bin/sh", "-c", script])?
+            .env("REPORT_COMMAND_TEST_MS", "350")
+            .env("STRATALINT_INSPECTOR_PHASES", "phases")
+            .env("STRATALINT_INSPECTOR_CHILD_STDOUT", "out")
+            .env("STRATALINT_INSPECTOR_CHILD_STDERR", "err")
+            .output()?;
+        assert_eq!(output.status.code(), Some(2));
+        let expected = [RECEIPT, b"out"].concat();
+        assert!(output.stdout.ends_with(&expected));
+        assert_eq!(fs::read(tmp.path().join("out.cache"))?, expected);
+        assert_eq!(fs::read(tmp.path().join("err.cache"))?, b"error");
+        let stderr = String::from_utf8(output.stderr)?;
+        let diagnostic = stderr
+            .strip_prefix("error")
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        assert!(
+            diagnostic.starts_with("/bin/sh timed out after 0 seconds; completion observations [")
+        );
+        assert!(
+            diagnostic.contains("stdout.bytes=3; stdout.eof=observed; stdout.complete=completed")
+        );
+        assert!(diagnostic.contains("stderr.bytes=5; stderr.eof=unknown; stderr.complete=unknown"));
+        assert!(diagnostic.contains("exit-wait.complete=unknown; has-exited.before-cleanup=false"));
+        let phases = fs::read_to_string(tmp.path().join("phases"))?;
+        let finish: serde_json::Value = serde_json::from_str(phases.lines().last().unwrap())?;
+        assert_eq!(finish["boundary"], "finish");
+        assert!(finish["raw_exit"].is_null());
+        assert_eq!(
+            finish["error"],
+            format!("System.TimeoutException: {diagnostic}")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn receipt_survives_launch_failure_and_timeout_drains_an_inherited_pipe() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let missing = probe(tmp.path(), &["missing-report-writer"])?.output()?;
@@ -385,9 +461,10 @@ mod tests {
         .output()?;
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.ends_with(b"late"));
-        assert!(output
-            .stderr
-            .starts_with(b"/bin/sh timed out after 0 seconds"));
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.starts_with("/bin/sh timed out after 0 seconds"));
+        assert!(stderr.contains("stdout.bytes=0; stdout.eof=unknown"));
+        assert!(stderr.contains("exit-wait.complete=completed; has-exited.before-cleanup=true"));
         Ok(())
     }
 }

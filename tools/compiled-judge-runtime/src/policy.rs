@@ -266,3 +266,25 @@ pub fn report_cache_probe(
 pub fn retired_report_library(root_package: bool, still_declared: bool) -> bool {
     root_package && !still_declared
 }
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub enum OmegaSelection {
+    Overrides,
+    Workspace,
+    Absent,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == OmegaSelection::Workspace) <==> (workspace && selected),
+    (route == OmegaSelection::Overrides) <==> (!workspace && root_pin),
+    (route == OmegaSelection::Absent) <==> ((workspace && !selected) || (!workspace && !root_pin)),
+))]
+pub fn report_omega(workspace: bool, selected: bool, root_pin: bool) -> OmegaSelection {
+    if workspace && selected {
+        OmegaSelection::Workspace
+    } else if !workspace && root_pin {
+        OmegaSelection::Overrides
+    } else {
+        OmegaSelection::Absent
+    }
+}

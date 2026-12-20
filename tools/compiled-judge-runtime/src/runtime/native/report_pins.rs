@@ -5,6 +5,8 @@ use super::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod omega_override;
+
 const MANIFEST: &str = "lake-manifest.json";
 const COMPONENT: &str = ".config/mise/conf.d/reg-interface.toml";
 const REG: &str = "Reg";
@@ -89,14 +91,14 @@ pub(super) fn revision(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn omega(root: &Value, rows: &[Value]) -> Result<bool> {
+fn omega<'a>(root: &Value, rows: &'a [Value]) -> Result<Option<&'a Value>> {
     let mut found = None;
     for row in rows {
         if string(row, "name")? == OMEGA && found.replace(row).is_some() {
             return Err(invalid("root omegamath requires one release-tagged Git pin with a resolved OID in .lake/packages"));
         }
     }
-    let Some(row) = found else { return Ok(false) };
+    let Some(row) = found else { return Ok(None) };
     if string(root, "packagesDir")? != ".lake/packages"
         || string(row, "type")? != "git"
         || nullable(row, "subDir")?.is_some()
@@ -105,7 +107,19 @@ fn omega(root: &Value, rows: &[Value]) -> Result<bool> {
     {
         return Err(invalid("root omegamath requires one release-tagged Git pin with a resolved OID in .lake/packages"));
     }
-    Ok(true)
+    Ok(Some(row))
+}
+
+fn git_entry(row: &Value) -> Result<[Option<&str>; 7]> {
+    Ok([
+        Some(string(row, "name")?),
+        Some(string(row, "url")?),
+        Some(string(row, "rev")?),
+        nullable(row, "inputRev")?,
+        nullable(row, "subDir")?,
+        Some(string(row, "configFile")?),
+        nullable(row, "manifestFile")?,
+    ])
 }
 
 // Sorting retains multiplicity. Null is a valid value only for the three
@@ -113,19 +127,10 @@ fn omega(root: &Value, rows: &[Value]) -> Result<bool> {
 fn git_entries(rows: &[Value], omit_omega: bool) -> Result<Vec<[Option<&str>; 7]>> {
     let mut entries = Vec::new();
     for row in rows.iter().filter(|row| row["type"] == "git") {
-        let name = string(row, "name")?;
-        if omit_omega && name == OMEGA {
+        if omit_omega && row["name"] == OMEGA {
             continue;
         }
-        entries.push([
-            Some(name),
-            Some(string(row, "url")?),
-            Some(string(row, "rev")?),
-            nullable(row, "inputRev")?,
-            nullable(row, "subDir")?,
-            Some(string(row, "configFile")?),
-            nullable(row, "manifestFile")?,
-        ]);
+        entries.push(git_entry(row)?);
     }
     entries.sort_unstable();
     Ok(entries)
@@ -229,6 +234,20 @@ fn mathlib(rows: &[Value]) -> Result<&str> {
 pub(super) struct Snapshot {
     pub(super) identity: String,
     pub(super) mathlib: String,
+    omega: Option<Value>,
+}
+
+impl Snapshot {
+    pub(super) fn omega_revision(&self) -> Option<&str> {
+        self.omega.as_ref()?.get("rev")?.as_str()
+    }
+
+    pub(super) fn check_overrides(&self, root: &Path) -> Result<()> {
+        if let Some(pin) = &self.omega {
+            omega_override::check(root, pin)?;
+        }
+        Ok(())
+    }
 }
 
 fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<Snapshot> {
@@ -261,7 +280,8 @@ fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<
     // Their effective Omega entry is supplied separately by the workspace owner.
     let host = root.join(HOST);
     let host_text = optional_text(&host.join(MANIFEST))?.ok_or_else(|| missing(HOST))?;
-    let has_omega = omega(&manifest, rows)?;
+    let omega = omega(&manifest, rows)?;
+    let has_omega = omega.is_some();
     let host_text = required(HOST, Some(&host_text), host.join("lakefile.toml").is_file())?;
     agreement(rows, HOST, host_text, has_omega)?;
     for workspace in [INSPECTOR, INTERFACE] {
@@ -283,6 +303,7 @@ fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<
     Ok(Snapshot {
         identity: format!("sha256:{:x}", Sha256::digest(mathlib.as_bytes())),
         mathlib,
+        omega: omega.cloned(),
     })
 }
 
@@ -401,6 +422,8 @@ pub(super) mod tests {
         let snapshot = read(root)?;
         assert_eq!(snapshot.identity, expected);
         assert_eq!(snapshot.mathlib, "a".repeat(40));
+        assert_eq!(snapshot.omega_revision(), None);
+        snapshot.check_overrides(root)?;
         fs::write(root.join("lean-toolchain"), [0xffu8])?;
         assert_eq!(read(root)?.identity, expected);
         fs::remove_file(root.join("lean-toolchain"))?;
@@ -472,7 +495,9 @@ pub(super) mod tests {
     fn omega_requires_both_inspectors_but_is_absent_from_their_git_sets() -> Result<()> {
         let tmp = fixture()?;
         let root = tmp.path();
-        let pin = git(OMEGA);
+        let mut pin = git(OMEGA);
+        pin["rev"] = json!("b".repeat(40));
+        pin["scope"] = json!("owner");
         write_manifest(root, "", &[git("mathlib"), pin.clone()])?;
         let mut reg: Value = serde_json::from_slice(&fs::read(root.join(REG).join(MANIFEST))?)?;
         let rows = reg["packages"].as_array_mut().unwrap();
@@ -500,7 +525,13 @@ pub(super) mod tests {
         write_manifest(root, INTERFACE, &[git("mathlib"), owner.clone()])?;
         fs::write(root.join(INSPECTOR).join("lakefile.lean"), "")?;
         fs::write(root.join(INTERFACE).join("lakefile.toml"), "")?;
-        read(root)?;
+        let snapshot = read(root)?;
+        assert_eq!(snapshot.omega_revision(), pin["rev"].as_str());
+        assert_eq!(snapshot.omega.as_ref(), Some(&pin));
+        assert_eq!(
+            snapshot.check_overrides(root).unwrap_err().to_string(),
+            "Missing tools/lean-inspector-reg/.lake/package-overrides.json. Run make install-tools"
+        );
         write_manifest(root, INTERFACE, &[git("mathlib"), owner, pin.clone()])?;
         assert!(read(root)
             .unwrap_err()

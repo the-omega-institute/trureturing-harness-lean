@@ -32,6 +32,42 @@ pub(super) struct Admission {
     pub(super) workspace: Option<report_reg::Pins>,
 }
 
+impl Admission {
+    pub(super) fn root(&self) -> &Path {
+        self.lake.parent().expect("writer path ends in .lake")
+    }
+
+    // Provisioning can update the checkout. Inspect the root pin for a dirty
+    // working copy even when the workspace owner selected another revision.
+    pub(super) fn before_provision(&self) -> Result<()> {
+        if let Some(revision) = self.pins.omega_revision() {
+            report_dependencies::inspect_omega(self.root(), revision, report_dependencies::run)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn materialize(&self) -> Result<()> {
+        use crate::policy::{report_omega, OmegaSelection};
+        use report_dependencies::{interface, omega, run};
+        let workspace = self.workspace.as_ref();
+        let selected = workspace.and_then(|pins| pins.omega.as_deref());
+        let pin = self.pins.omega_revision();
+        let root = self.root();
+        match report_omega(workspace.is_some(), selected.is_some(), pin.is_some()) {
+            OmegaSelection::Overrides => {
+                self.pins.check_overrides(root)?;
+                omega(root, pin.expect("root revision"), run)?;
+            }
+            OmegaSelection::Workspace => omega(root, selected.expect("workspace revision"), run)?,
+            OmegaSelection::Absent => (),
+        }
+        if let Some(revision) = workspace.and_then(|pins| pins.interface.as_deref()) {
+            interface(root, revision, run)?;
+        }
+        Ok(())
+    }
+}
+
 fn lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -220,6 +256,41 @@ mod tests {
         assert_eq!(
             Failure::Workspace("bad pin".into()).render(root)?,
             b"bad pin\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_selection_precedes_overrides_and_omega_precedes_interface() -> Result<()> {
+        let fixture = report_pins::tests::fixture()?;
+        let root = fixture.path().canonicalize()?;
+        let mut admission = acquire(&root, &root.join("config"), &root.join("guards")).unwrap();
+        let packages = root.join(".lake/packages");
+        fs::create_dir_all(&packages)?;
+        symlink("missing", packages.join("omegamath"))?;
+        symlink("missing", packages.join("leanInspectorInterface"))?;
+        admission.before_provision()?;
+        admission.materialize()?;
+        admission.workspace = Some(report_reg::Pins::default());
+        admission.materialize()?;
+        admission.workspace = Some(report_reg::Pins {
+            omega: Some("b".repeat(40)),
+            interface: Some("a".repeat(40)),
+        });
+        let refused = |name: &str| {
+            format!(
+                "Cannot verify pinned Git dependency through a symlink at {}",
+                packages.join(name).display()
+            )
+        };
+        assert_eq!(
+            admission.materialize().unwrap_err().to_string(),
+            refused("omegamath")
+        );
+        admission.workspace.as_mut().unwrap().omega = None;
+        assert_eq!(
+            admission.materialize().unwrap_err().to_string(),
+            refused("leanInspectorInterface")
         );
         Ok(())
     }

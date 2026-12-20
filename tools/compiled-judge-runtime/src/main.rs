@@ -5,6 +5,8 @@ mod bindonly;
 mod composition;
 mod frontier;
 mod inputs;
+mod inspector_material;
+mod inspector_rows;
 mod oom_guard;
 mod policy;
 mod report_inventory;

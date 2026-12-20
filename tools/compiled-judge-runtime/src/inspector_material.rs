@@ -1,0 +1,244 @@
+//! Check a decompressed Inspector material against its two statement identities.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(accept => ensures
+    accept == (address && declaration)
+))]
+fn identities_match(address: bool, declaration: bool) -> bool {
+    address && declaration
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(literal => ensures
+    literal == (32 <= scalar && scalar <= 65535 && scalar != 34 && scalar != 92)
+))]
+fn literal_scalar(scalar: u32) -> bool {
+    if scalar > 0xffff {
+        return false;
+    }
+    scalar >= 0x20 && scalar != 0x22 && scalar != 0x5c
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use runtime::validate;
+
+#[cfg(not(verus_keep_ghost))]
+mod runtime {
+    use super::{identities_match, literal_scalar};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::io::{ErrorKind, Read};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const BLOCK: usize = 64 * 1024;
+
+    fn escape(hash: &mut Sha256, unit: u16, digits: &[u8; 16]) {
+        let mut bytes = *br"\u0000";
+        for (digit, shift) in bytes[2..].iter_mut().zip([12, 8, 4, 0]) {
+            *digit = digits[usize::from((unit >> shift) & 15)];
+        }
+        hash.update(bytes);
+    }
+
+    // Inspector uses Python's UTF-8 JSON strings, then rewrites supplementary
+    // scalars as uppercase surrogate pairs. Other BMP characters stay literal.
+    fn append(hash: &mut Sha256, text: &str) {
+        let mut start = 0;
+        for (i, c) in text.char_indices() {
+            if literal_scalar(c as u32) {
+                continue;
+            }
+            hash.update(&text.as_bytes()[start..i]);
+            match c {
+                '"' => hash.update(br#"\""#),
+                '\\' => hash.update(br"\\"),
+                '\u{8}' => hash.update(br"\b"),
+                '\u{c}' => hash.update(br"\f"),
+                '\n' => hash.update(br"\n"),
+                '\r' => hash.update(br"\r"),
+                '\t' => hash.update(br"\t"),
+                '\0'..='\u{1f}' => escape(hash, c as u16, b"0123456789abcdef"),
+                _ => {
+                    for unit in c.encode_utf16(&mut [0; 2]) {
+                        escape(hash, *unit, b"0123456789ABCDEF");
+                    }
+                }
+            }
+            start = i + c.len_utf8();
+        }
+        hash.update(&text.as_bytes()[start..]);
+    }
+
+    fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
+        row.get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| "invalid or duplicate declaration".into())
+    }
+
+    /// Read one material through EOF. The declaration binds the report's
+    /// source_path, including its extension, to the kind, name key and text.
+    pub(crate) fn validate(
+        reader: &mut impl Read,
+        module_path: &str,
+        declaration: &Value,
+    ) -> Result<()> {
+        let address = field(declaration, "type_sha256")?;
+        let statement = field(declaration, "statement_id")?;
+        let mut raw = Sha256::new_with_prefix(b"trureturing:statement:v1\0");
+        let mut canonical = raw.clone();
+        canonical.update(br#"{"declaration_name_key": ""#);
+        append(&mut canonical, field(declaration, "name_key")?);
+        canonical.update(br#"", "kind": ""#);
+        append(&mut canonical, field(declaration, "kind")?);
+        canonical.update(br#"", "module_path": ""#);
+        append(&mut canonical, module_path);
+        canonical.update(br#"", "schema": "declaration-statement-v1", "statement_material": ""#);
+
+        // The raw hash already includes the incomplete scalar carried forward.
+        let mut buffer = vec![0; BLOCK];
+        let mut carry = 0;
+        loop {
+            let count = match reader.read(&mut buffer[carry..]) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            if count == 0 {
+                std::str::from_utf8(&buffer[..carry])?;
+                break;
+            }
+            let end = carry + count;
+            raw.update(&buffer[carry..end]);
+            match std::str::from_utf8(&buffer[..end]) {
+                Ok(text) => {
+                    append(&mut canonical, text);
+                    carry = 0;
+                }
+                Err(e) if e.error_len().is_none() => {
+                    let valid = e.valid_up_to();
+                    append(&mut canonical, std::str::from_utf8(&buffer[..valid])?);
+                    buffer.copy_within(valid..end, 0);
+                    carry = end - valid;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        canonical.update(b"\"}\n");
+        if !identities_match(
+            format!("sha256:{:x}", raw.finalize()) == address,
+            format!("sha256:{:x}", canonical.finalize()) == statement,
+        ) {
+            return Err("material or declaration identity mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::validate;
+    use serde_json::{json, Value};
+    use std::io::{self, Read};
+
+    // Values from Inspector's material_identities and declaration_statement_id.
+    fn row(key: &str, address: &str, statement: &str) -> Value {
+        json!({
+            "kind": "def", "name_key": key, "name": "display", "include_in_statement": false,
+            "type_sha256": format!("sha256:{address}"),
+            "statement_id": format!("sha256:{statement}"),
+        })
+    }
+
+    fn nat() -> Value {
+        row(
+            "k",
+            "e55faed5b4486ab2dd4cab41cdc938f428d284ca381ece5737538605ac805b34",
+            "7726aa0b538aedd8f0b9c6f3a3a5bec7ffaa9efecd979fe92faf7c31db3b55b3",
+        )
+    }
+
+    #[test]
+    fn both_digests_bind_source_path_kind_and_key() {
+        let check = |path: &str, row: &Value| validate(&mut &b"Nat"[..], path, row);
+        assert!(check("A/B.lean", &nat()).is_ok());
+        assert!(check("A.B", &nat()).is_err());
+        for key in ["type_sha256", "statement_id", "kind", "name_key"] {
+            let mut changed = nat();
+            changed[key] = json!(format!("sha256:{}", "0".repeat(64)));
+            assert_eq!(
+                check("A/B.lean", &changed).unwrap_err().to_string(),
+                "material or declaration identity mismatch"
+            );
+            changed[key] = Value::Null;
+            assert!(check("A/B.lean", &changed).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_material_is_hashed() {
+        let declaration = row(
+            "k",
+            "0585cd9af50587936f99c3add01d6936a1fefaf5c7660b9e1e883ed2d07b6322",
+            "5128466395164a237966ecb2c7d63f04b71f08c303d6d7c23e606399ff3f237b",
+        );
+        validate(&mut io::empty(), "A/B.lean", &declaration).unwrap();
+    }
+
+    #[test]
+    fn inspector_escapes_in_source_key_and_streamed_text() {
+        let text = concat!(
+            "\0\u{8}\t\n\u{b}\u{c}\r\u{1a}\u{1f}\"\\/\u{7f}\u{85}\u{a0}",
+            "\u{2028}\u{2029}\u{e000}\u{feff}\u{378}\u{4e2d}\u{1f600}\u{10ffff}"
+        );
+        let declaration = row(
+            &format!("K{text}"),
+            "9a2e69d9e544e87ad45043a414e707a4a71963122f9eca104a5975a9b6bc546d",
+            "7fc5b980d3deea95d4c35d116a7e29409a0a42f9ad439e61cd29c6c6f74d9cdc",
+        );
+        struct Bytes<'a>(&'a [u8]);
+        impl Read for Bytes<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(&mut buf[..1])
+            }
+        }
+        let source = format!("P{text}.lean");
+        validate(&mut Bytes(text.as_bytes()), &source, &declaration).unwrap();
+        validate(&mut text.as_bytes(), &source, &declaration).unwrap();
+    }
+
+    #[test]
+    fn split_scalar_is_counted_once_at_64_kib() {
+        let declaration = row(
+            "k",
+            "8ccff7673a8d450c3703288f4b856ea48e6dc74e8fca0bf6f2dc1b3e973d4923",
+            "b8a0335be391e97efa1be2be7df1e869266c44b63675dd0f22bb111fe53456c2",
+        );
+        let text = "X".repeat(65535) + "\u{1f600}";
+        validate(&mut text.as_bytes(), "A/B.lean", &declaration).unwrap();
+    }
+
+    #[test]
+    fn invalid_or_unfinished_utf8_fails_before_digest_comparison() {
+        for bytes in [
+            b"\xff".as_slice(),
+            b"\xed\xa0\x80",
+            b"\xf0\x9f\x98",
+            b"\xc0\x80",
+        ] {
+            let error = validate(&mut &bytes[..], "A/B.lean", &nat()).unwrap_err();
+            assert!(error.is::<std::str::Utf8Error>());
+        }
+    }
+
+    #[test]
+    fn eof_read_errors_propagate_even_after_matching_content() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("bad member CRC"))
+            }
+        }
+        let mut reader = b"Nat".as_slice().chain(Broken);
+        let error = validate(&mut reader, "A/B.lean", &nat()).unwrap_err();
+        assert_eq!(error.to_string(), "bad member CRC");
+    }
+}

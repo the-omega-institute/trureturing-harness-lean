@@ -128,30 +128,7 @@ pub fn accepts_report_selection(names_valid: bool, missing_roots: usize) -> bool
     names_valid && missing_roots == 0
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == (key.len() == 64 && forall|i: int| 0 <= i < key.len() ==>
-        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
-))]
-pub fn report_digest(key: &[u8]) -> bool {
-    if key.len() != 64 {
-        return false;
-    }
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            i <= key.len(),
-            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] key@[j] <= 57 || 97 <= key@[j] <= 102),
-        decreases key.len() - i,
-    ))]
-    while i < key.len() {
-        let c = key[i];
-        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+pub use crate::inspector_rows::report_digest;
 
 /// Validate all published members, even if the request covers only a subset.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures

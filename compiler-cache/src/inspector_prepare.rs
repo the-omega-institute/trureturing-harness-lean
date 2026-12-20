@@ -49,13 +49,13 @@ pub(crate) mod runtime {
         "resultSelector",
     ];
 
-    fn optional(name: &str) -> Option<PathBuf> {
+    pub(crate) fn optional(name: &str) -> Option<PathBuf> {
         env::var_os(name)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     }
 
-    fn emit(path: &Path, name: &str, success: Option<bool>) -> io::Result<()> {
+    fn emit(path: &Path, name: &str, context: &str, success: Option<bool>) -> io::Result<()> {
         use io::Write;
         let mut file = fs::OpenOptions::new()
             .append(true)
@@ -80,16 +80,25 @@ pub(crate) mod runtime {
             .map(|ok| format!(", \"success\": {ok}"))
             .unwrap_or_default();
         let event = format!(
-            "{{\"phase\": \"{name}\", \"boundary\": \"{boundary}\", \"monotonic_ms\": {ms}{result}}}\n"
+            "{{\"phase\": \"{name}\", \"boundary\": \"{boundary}\", \"monotonic_ms\": {ms}{context}{result}}}\n"
         );
         file.write_all(event.as_bytes())
     }
 
     fn phase<T>(path: Option<&Path>, name: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        phase_with(path, name, "", work)
+    }
+
+    pub(crate) fn phase_with<T>(
+        path: Option<&Path>,
+        name: &str,
+        context: &str,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         use io::Write;
         let record = |success| {
             let Some(path) = path else { return };
-            if let Err(error) = emit(path, name, success) {
+            if let Err(error) = emit(path, name, context, success) {
                 let _ = writeln!(
                     io::stderr(),
                     "LEAN_INSPECTOR_DIAGNOSTIC_UNAVAILABLE native phases: {}",
@@ -114,7 +123,7 @@ pub(crate) mod runtime {
         }
     }
 
-    fn read_json(bytes: &[u8]) -> Result<Value> {
+    pub(crate) fn read_json(bytes: &[u8]) -> Result<Value> {
         crate::sparse_manifest::runtime::decode(bytes).map_err(|error| {
             let message = error.to_string();
             if let Some((field, _)) = message.rsplit_once(": duplicate JSON field at line ") {
@@ -242,7 +251,7 @@ pub(crate) mod runtime {
         Ok(by_path)
     }
 
-    fn canonical(value: &Value) -> String {
+    pub(crate) fn canonical(value: &Value) -> String {
         fn write(value: &Value, out: &mut String) {
             match value {
                 Value::Array(values) => {

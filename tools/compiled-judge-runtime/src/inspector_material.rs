@@ -20,7 +20,7 @@ fn literal_scalar(scalar: u32) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::validate;
+pub(crate) use runtime::{identities, validate};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -84,6 +84,19 @@ mod runtime {
     ) -> Result<()> {
         let address = field(declaration, "type_sha256")?;
         let statement = field(declaration, "statement_id")?;
+        let (raw, canonical, _) = super::identities(reader, module_path, declaration)?;
+        if !identities_match(raw == address, canonical == statement) {
+            return Err("material or declaration identity mismatch".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn identities(
+        reader: &mut impl Read,
+        module_path: &str,
+        declaration: &Value,
+    ) -> Result<(String, String, u64)> {
+        let mut size = 0;
         let mut raw = Sha256::new_with_prefix(b"trureturing:statement:v1\0");
         let mut canonical = raw.clone();
         canonical.update(br#"{"declaration_name_key": ""#);
@@ -107,6 +120,7 @@ mod runtime {
                 break;
             }
             let end = carry + count;
+            size += count as u64;
             raw.update(&buffer[carry..end]);
             match std::str::from_utf8(&buffer[..end]) {
                 Ok(text) => {
@@ -123,20 +137,20 @@ mod runtime {
             }
         }
         canonical.update(b"\"}\n");
-        if !identities_match(
-            format!("sha256:{:x}", raw.finalize()) == address,
-            format!("sha256:{:x}", canonical.finalize()) == statement,
-        ) {
-            return Err("material or declaration identity mismatch".into());
-        }
-        Ok(())
+        Ok((
+            format!("sha256:{:x}", raw.finalize()),
+            format!("sha256:{:x}", canonical.finalize()),
+            size,
+        ))
     }
 }
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::validate;
-    use serde_json::{json, Value};
+    use serde_json::Value;
+
+    use serde_json::json;
     use std::io::{self, Read};
 
     // Values from Inspector's material_identities and declaration_statement_id.

@@ -3,6 +3,31 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (key.len() == 64 && forall|i: int| 0 <= i < key.len() ==>
+        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub fn report_digest(key: &[u8]) -> bool {
+    if key.len() != 64 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= key.len(),
+            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] key@[j] <= 57 || 97 <= key@[j] <= 102),
+        decreases key.len() - i,
+    ))]
+    while i < key.len() {
+        let c = key[i];
+        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok <==> modules == 1 && schema && canonical,
 ))]
@@ -18,21 +43,20 @@ fn single_report(modules: usize, schema: bool, canonical: bool) -> bool {
             (48 <= #[trigger] inspector@[i] <= 57 || 97 <= inspector@[i] <= 102)),
 ))]
 fn bound_origin(module: bool, report: bool, producer: &[u8], inspector: &[u8]) -> bool {
-    module
-        && report
-        && crate::policy::report_digest(producer)
-        && crate::policy::report_digest(inspector)
+    module && report && report_digest(producer) && report_digest(inspector)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::validate;
+pub(crate) use runtime::{validate_origin, validated_row};
 
 #[cfg(not(verus_keep_ghost))]
-mod runtime {
+pub(crate) mod runtime {
     use super::{bound_origin, single_report};
     use serde::de::{Error, MapAccess, SeqAccess, Visitor};
     use serde::{Deserialize, Deserializer, Serialize};
-    use serde_json::{ser::Formatter, Value};
+    use serde_json::Value;
+
+    use serde_json::ser::Formatter;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
     use std::io::{self, Write};
@@ -193,7 +217,7 @@ mod runtime {
                 return Ok(serde_json::from_slice::<Origin>(
                     bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes),
                 )?
-                .0)
+                .0);
             }
         };
         let bytes = &bytes[skip..];
@@ -240,7 +264,7 @@ mod runtime {
     fn digest(v: &Value) -> bool {
         v.as_str()
             .and_then(|s| s.strip_prefix("sha256:"))
-            .is_some_and(|s| crate::policy::report_digest(s.as_bytes()))
+            .is_some_and(|s| super::report_digest(s.as_bytes()))
     }
 
     fn sorted_strings(v: &Value) -> bool {
@@ -333,7 +357,7 @@ mod runtime {
             })
     }
 
-    fn projection(v: &Value, name: &Value) -> bool {
+    pub(crate) fn projection(v: &Value, name: &Value) -> bool {
         let mut seen = BTreeSet::new();
         exact(v, &["schema", "module", "inputs"])
             && v["schema"] == PROJECTION
@@ -380,7 +404,7 @@ mod runtime {
             )
     }
 
-    pub(crate) fn validate(raw: &[u8], origin: &[u8]) -> Result<Value> {
+    pub(crate) fn validated_row(raw: &[u8]) -> Result<Value> {
         let mut report: Value = serde_json::from_slice(raw)?;
         if !exact(&report, &["modules", "schema"]) {
             return Err("invalid raw report schema".into());
@@ -394,15 +418,37 @@ mod runtime {
             report["schema"] == SCHEMA,
             canonical_bytes(&mut report, raw)? == raw,
         ) {
-            return Err("expected one canonical report module".into());
+            return Err(if count != 1 {
+                "native module binding mismatch"
+            } else {
+                "expected one canonical report module"
+            }
+            .into());
         }
         let row = report["modules"][0].take();
         if !module(&row) {
+            if row["declarations"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| !declaration(item)))
+            {
+                return Err("invalid or duplicate declaration".into());
+            }
             return Err("invalid report module".into());
         }
+        Ok(row)
+    }
+
+    pub(crate) fn validate_origin(raw: &[u8], origin: &[u8], row: &Value) -> Result<()> {
         if !check_origin(&origin_json(origin)?, &row["module"], raw) {
             return Err("invalid or incompatible module production origin".into());
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn validate(raw: &[u8], origin: &[u8]) -> Result<Value> {
+        let row = validated_row(raw)?;
+        validate_origin(raw, origin, &row)?;
         Ok(row)
     }
 

@@ -3545,7 +3545,7 @@
       }
     },
     {
-      "path": "compiler-cache/public_preflight.py",
+      "path": "compiler-cache/src/preflight_journal.rs",
       "owner": "compiler-cache-publication",
       "surface": "product",
       "cost": "unmeasured",
@@ -5826,7 +5826,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:compiler-cache/public_preflight.py"
+          "to": "file:compiler-cache/src/preflight_journal.rs"
         },
         {
           "kind": "test-execution",

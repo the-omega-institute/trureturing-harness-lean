@@ -172,10 +172,10 @@ pub(crate) mod runtime {
     ) -> Result<Response> {
         let mut curl = command(root, repo, path, token, payload, timeout)?;
         let mut child = curl.spawn().map_err(|_| INTERRUPTED)?;
-        if !child
+        if child
             .stdin
             .take()
-            .is_some_and(|input| authorize(input, token).is_ok())
+            .is_none_or(|input| authorize(input, token).is_err())
         {
             let _ = child.kill();
             let _ = child.wait();

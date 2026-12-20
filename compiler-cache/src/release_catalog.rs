@@ -209,10 +209,12 @@ pub mod runtime {
                     .into_string()
                     .map_err(|_| "invalid GitHub credential")?
             } else {
-                let output = Command::new("gh")
-                    .args(["auth", "token", "--hostname", "github.com"])
-                    .current_dir(root)
-                    .output()?;
+                let output = crate::operation_budget::output_until(
+                    Command::new("gh")
+                        .args(["auth", "token", "--hostname", "github.com"])
+                        .current_dir(root),
+                    deadline,
+                )?;
                 if !output.status.success() {
                     return Err("GitHub authentication failed".into());
                 }

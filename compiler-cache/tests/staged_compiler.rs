@@ -2436,13 +2436,29 @@ done
                 "mise",
                 r#"#!/bin/sh
 case "$*" in
-  *register-workspace) test "$CASE" = registered ;;
+  *report-archive-checks) exec ./judge report-archive-checks ;;
+  *register-workspace)
+    test "$CASE" = registered || exit 1
+    if test -f .lake/pending-inputs; then
+      mv .lake/pending-inputs lean-report-inputs.json
+    fi ;;
   *which*) echo "$PWD/workspace-runtime" ;;
   *) exit 77 ;;
 esac
 "#,
             );
             fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
+            if case == "registered" {
+                d.file(
+                    ".gitignore",
+                    ".lake/\n/tools/lean-inspector/\n/lean-report-inputs.json\n/.config/\n",
+                );
+                let lake = d.file(
+                    "lake",
+                    "#!/bin/sh\ntest \"$*\" = '-d Reg env true' || exit 2\nexit 1\n",
+                );
+                fs::set_permissions(lake, fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         if case == "corrupt" {
             d.file("archive", b"broken");
@@ -2479,6 +2495,49 @@ esac
         }
         if case == "conflict" {
             fs::write(lib.join("Leaf.olean"), "keep").unwrap();
+        }
+        if case == "registered" {
+            let fetch = |extra: &[&str], success: bool| {
+                let out = run(&[&["fetch-local-compiler", &version][..], extra].concat());
+                assert_eq!(out.status.success(), success, "{out:?}");
+                let line = std::str::from_utf8(&out.stdout).unwrap().trim();
+                serde_json::from_str::<Value>(line.strip_prefix("LEAN_CACHE_FETCH ").unwrap())
+                    .unwrap()
+            };
+            fs::rename(
+                d.0.join("lean-report-inputs.json"),
+                lake.join("pending-inputs"),
+            )
+            .unwrap();
+            let scoped = fetch(&["keep", "D5.Root"], true);
+            assert_eq!(scoped["status"], "scoped");
+            assert_eq!(scoped["reports_restored"], 1);
+            assert_eq!(scoped["compiler_restored"], 2);
+            assert!(lib.join("Leaf.olean").is_file());
+            assert_eq!(fetch(&["keep"], true)["status"], "skipped");
+            fs::write(lib.join("private.olean"), "keep").unwrap();
+            fs::create_dir_all(d.0.join(".config/mise/conf.d")).unwrap();
+            let pin = d.file(
+                ".config/mise/conf.d/reg-interface.toml",
+                "# pinned Reg interface",
+            );
+            let failure = fetch(&["refresh"], false);
+            assert_eq!(
+                failure["reason"],
+                "failed to prepare the pinned Reg interface"
+            );
+            assert_eq!(fs::read(lib.join("private.olean")).unwrap(), b"keep");
+            fs::remove_file(pin).unwrap();
+            let archive = fs::read(d.0.join("archive")).unwrap();
+            d.file("archive", b"broken");
+            assert_eq!(fetch(&["refresh"], false)["status"], "miss");
+            assert_eq!(fs::read(lib.join("private.olean")).unwrap(), b"keep");
+            d.file("archive", archive);
+            assert_eq!(fetch(&["refresh"], true)["status"], "unpacked");
+            assert!(!lib.join("private.olean").exists());
+            assert!(lib.join("Leaf.olean").is_file());
+            fs::remove_dir_all(lake.join("build")).unwrap();
+            fs::remove_file(lake.join("calls")).unwrap();
         }
         let mut args = vec!["restore-published-compiler", &version, "roots"];
         if paired {

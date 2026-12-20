@@ -208,6 +208,11 @@ fn route(request: Option<&Request>) -> io::Result<Route> {
     if !eligible {
         return Ok(Route::Compatibility);
     }
+    checkout_route(req, false)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn checkout_route(req: &Request, general: bool) -> io::Result<Route> {
     let root = req.root.canonicalize()?;
     let at_root = Path::new(&git(&root, &["--show-toplevel"])?) == root;
     let common = git(&root, &["--path-format=absolute", "--git-common-dir"])?;
@@ -217,12 +222,12 @@ fn route(request: Option<&Request>) -> io::Result<Route> {
     let seeded = std::env::var("STRATALINT_ACTIONS_CACHE_SEEDED")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     Ok(route_policy::route(
-        eligible,
+        true,
         at_root,
         ci,
         linked,
         seeded,
-        req.source() == Some(&head),
+        general || req.source() == Some(&head),
     ))
 }
 
@@ -233,6 +238,46 @@ fn receipt(record: Value) {
 
 #[cfg(not(verus_keep_ghost))]
 fn compatibility(component: &Path, args: &[OsString], legacy: bool) -> io::Result<ExitCode> {
+    if let Some(req) = Request::parse(args) {
+        if !legacy
+            && route_policy::local_indexed(
+                req.root
+                    .join("Meta/checkpoint-workspace/mise.toml")
+                    .is_file(),
+                req.root.join("Meta/tools-release.json").try_exists()?,
+                req.mode == "production",
+                req.indexed,
+                !req.approved && req.source_ref.is_empty() && req.source_commit.is_empty(),
+                std::env::var_os("STRATALINT_CACHE_REPO")
+                    .is_none_or(|v| v == "the-omega-institute/trureturing"),
+                req.tag.is_empty() || req.source().is_some(),
+            )
+        {
+            return match checkout_route(&req, true)? {
+                Route::Addressed => {
+                    let raw = std::env::var_os(TIMEOUT);
+                    operation_budget::operation_timeout(
+                        raw.as_deref().map(OsStr::as_encoded_bytes),
+                    )
+                    .ok_or_else(|| io::Error::other(format!("{TIMEOUT} must be 1..21600")))?;
+                    Err(
+                        Command::new(component.join("trureturing-compiler-publication"))
+                            .current_dir(&req.root)
+                            .arg("fetch-local-compiler")
+                            .arg(&req.tag)
+                            .arg(if args.iter().any(|a| a == "--refresh-stale") {
+                                "refresh"
+                            } else {
+                                "keep"
+                            })
+                            .args(req.targets)
+                            .exec(),
+                    )
+                }
+                state => route_receipt(state),
+            };
+        }
+    }
     if Path::new("Meta/tools-release.json").is_file() && Path::new("Makefile").is_file() {
         let install = Command::new("make").arg("install-tools").status()?;
         if !install.success() {
@@ -301,17 +346,8 @@ fn run() -> io::Result<ExitCode> {
     }
     match route(request.as_ref())? {
         Route::Compatibility => return compatibility(component, &args, false),
-        Route::SkipCi => {
-            receipt(json!({"status":"skipped", "reason":"CI does not consume Release seeds"}))
-        }
-        Route::RefuseLinked => {
-            receipt(
-                json!({"status":"refused", "reason":"linked worktree: release archive disabled"}),
-            );
-            return Ok(ExitCode::FAILURE);
-        }
-        Route::SkipSeeded => {
-            receipt(json!({"status":"skipped", "reason":"Actions supplied an applicable seed"}))
+        state @ (Route::SkipCi | Route::SkipSeeded | Route::RefuseLinked) => {
+            return route_receipt(state);
         }
         Route::Addressed => {
             let request = request.expect("addressed requests have parsed arguments");
@@ -333,6 +369,22 @@ fn run() -> io::Result<ExitCode> {
                 .exec());
         }
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn route_receipt(route: Route) -> io::Result<ExitCode> {
+    let reason = match route {
+        Route::SkipCi => "CI does not consume Release seeds",
+        Route::SkipSeeded => "Actions supplied an applicable seed",
+        Route::RefuseLinked => {
+            receipt(
+                json!({"status":"refused", "reason":"linked worktree: release archive disabled"}),
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+        _ => return Err(io::Error::other("expected repository root")),
+    };
+    receipt(json!({"status":"skipped", "reason":reason}));
     Ok(ExitCode::SUCCESS)
 }
 

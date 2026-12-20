@@ -571,7 +571,13 @@ pub mod runtime {
         keyed_targets(args, false).map(|(data, _)| data)
     }
 
-    pub(crate) fn restore_targets(args: &[OsString]) -> Result<Value> {
+    pub(crate) fn restore_targets(args: &[OsString], local: bool) -> Result<Value> {
+        // Registration supplies ignored Inspector inputs that the report manifest requires.
+        let prepared = if local {
+            Some(checkout_targets()?.0)
+        } else {
+            None
+        };
         let with_reports = || -> Result<Option<Value>> {
             let Some(reported) = crate::report_selection::runtime::modules()? else {
                 return Ok(None);
@@ -588,7 +594,10 @@ pub mod runtime {
             // A hosted restore already owns its workspace lock and supplies the manifest.
             let root = env::current_dir()?.canonicalize()?;
             let direct = !crate::source_graph::runtime::runtime_bound(&root);
-            let (mut data, _) = keyed_targets(&[], direct)?;
+            let mut data = match prepared {
+                Some(data) => data,
+                None => keyed_targets(&[], direct)?.0,
+            };
             if !roots.iter().all(|root| data["targets"].get(root).is_some()) {
                 return Ok(None);
             }
@@ -596,7 +605,7 @@ pub mod runtime {
                 Scope {
                     targets: serde_json::from_value(data["targets"].clone())?,
                     reported: Some(reported),
-                    requested: Some(roots.clone()),
+                    requested: (!roots.is_empty()).then(|| roots.clone()),
                     scope_roots: Some(roots),
                     restore_only: true,
                     scope_inputs: BTreeMap::new(),

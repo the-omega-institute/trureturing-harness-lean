@@ -38,6 +38,9 @@ def mock_command():
             sys.exit(1)
         print('{"version":"' + VERSION + '"}' if '/assets/' in route else '{}', end='')
     elif command == 'trureturing-compiler-publication':
+        if sys.argv[1] == 'fetch-local-compiler':
+            print('LEAN_CACHE_FETCH ' + json.dumps(dict(status='miss', selection=sys.argv[2:])))
+            sys.exit(1)
         json.load(sys.stdin)
         payload = json.dumps({'version': VERSION}, separators=(',', ':')).encode()
         asset = dict(state='uploaded', size=len(payload), digest='sha256:' + hashlib.sha256(payload).hexdigest())
@@ -177,6 +180,21 @@ def exercise_route(fetch):
         assert_cleanup()
         assert_compatibility(run(arguments, **{TIMEOUT: '21600'}))
         assert_cleanup()
+
+        profile = root / 'Meta/checkpoint-workspace'
+        profile.mkdir(parents=True)
+        (profile / 'mise.toml').touch()
+        pin = root / 'Meta/tools-release.json'
+        pin.touch()
+        assert_compatibility(run(arguments + ['--target', 'D5.Another']))
+        pin.unlink()
+        script.unlink()
+        default = [installed, '--repository', root, '--mode', 'production', '--indexed', '--tag', '']
+        assert receipt(run(default), 1)['selection'] == ['', 'keep']
+        assert receipt(run(default, GITHUB_ACTIONS='true'))['status'] == 'skipped'
+        assert receipt(run(arguments + ['--target', 'D5.Another', '--refresh-stale']), 1)['selection'] == [
+            VERSION, 'refresh', 'D5.Test', 'D5.Another']
+        assert receipt(run(arguments), 1)['selection'] == [VERSION, 'keep', 'D5.Test']
 
 
 if __name__ == '__main__':

@@ -1300,8 +1300,26 @@ pub mod runtime {
         if roots.is_empty() {
             return Err("missing requested compiler targets".into());
         }
-        let Some((bytes, release)) = published_baseline(&["compiler".into(), version.clone()])?
-        else {
+        select_checkout(Some(version), &roots, seed, install, judge, None)
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReportReader<'a> {
+        Pinned,
+        Executable(&'a OsString),
+    }
+
+    fn select_checkout(
+        version: Option<&OsString>,
+        roots: &[OsString],
+        seed: bool,
+        install: bool,
+        judge: Option<&OsString>,
+        local: Option<&std::path::Path>,
+    ) -> Result<Option<Value>> {
+        let mut lookup = vec![OsString::from("compiler")];
+        lookup.extend(version.cloned());
+        let Some((bytes, release)) = published_baseline(&lookup)? else {
             return Ok(None);
         };
         let index: Value = serde_json::from_slice(&bytes)?;
@@ -1318,10 +1336,22 @@ pub mod runtime {
         } else {
             None
         };
+        // Reg's pinned inventory reads the Lake dependency checkout, even on a cache hit.
+        if local.is_some()
+            && std::path::Path::new(".config/mise/conf.d/reg-interface.toml").is_file()
+            && !std::path::Path::new(".lake/packages/leanInspectorInterface").try_exists()?
+            && !Command::new("lake")
+                .args(["-d", "Reg", "env", "true"])
+                .stdout(Stdio::null())
+                .status()?
+                .success()
+        {
+            return Err("failed to prepare the pinned Reg interface".into());
+        }
         let checkout = if install {
-            crate::compiler_keys::runtime::restore_targets(&roots)?
+            crate::compiler_keys::runtime::restore_targets(roots, local.is_some())?
         } else {
-            crate::compiler_keys::runtime::targets(&roots)?
+            crate::compiler_keys::runtime::targets(roots)?
         };
         let compatible = seed
             && seed_environment(&index, &release, &checkout["environment"]).unwrap_or_else(|err| {
@@ -1363,10 +1393,22 @@ pub mod runtime {
         }
         check_selected(&index, &assignments)?;
         if let Some(head) = source {
-            let mut result = install_published(head.clone(), &index, &checkout, &selected, &seeds)?;
-            if let Some(runtime) = judge {
-                match restore_reports(&head, &index, &checkout, runtime) {
+            let live = env::current_dir()?.join(".lake/build");
+            let dest = local.unwrap_or(&live);
+            let mut result =
+                install_published(head.clone(), &index, &checkout, &selected, &seeds, dest)?;
+            if local.is_some() {
+                result["requested"] = json!(checkout["targets"].as_object().unwrap().len());
+                result["reports_requested"] =
+                    json!(checkout["reports"].as_object().map_or(0, |r| r.len()));
+            }
+            let reader = judge
+                .map(ReportReader::Executable)
+                .or(local.map(|_| ReportReader::Pinned));
+            if let Some(runtime) = reader {
+                match restore_reports(&head, &index, &checkout, runtime, dest) {
                     Ok(reports) => result["reports"] = json!(reports),
+                    Err(e) if local.is_some() => return Err(e),
                     Err(e) => {
                         eprintln!("Module report restore failed: {e}");
                         result["report_error"] = json!(e.to_string());
@@ -1379,6 +1421,110 @@ pub mod runtime {
         Ok(Some(
             json!({"version":index["version"],"selected":selected,"exact":exact,"seeds":seeds}),
         ))
+    }
+
+    fn local_fetch(args: &[OsString]) -> Result<Value> {
+        use std::os::unix::ffi::OsStrExt;
+        let [tag, refresh, roots @ ..] = args else {
+            return Err("expected VERSION keep|refresh [MODULE ...]".into());
+        };
+        if refresh != "keep" && refresh != "refresh" {
+            return Err("invalid refresh mode".into());
+        }
+        let root = env::current_dir()?.canonicalize()?;
+        if env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true")
+            || !root.join(".git").symlink_metadata()?.is_dir()
+            || root.join("Meta/tools-release.json").try_exists()?
+            || !root.join("Meta/checkpoint-workspace/mise.toml").is_file()
+        {
+            return Err("expected a local primary checkout with registered tools".into());
+        }
+        let lake = root.join(".lake");
+        let dest = lake.join("build");
+        let guards = env::home_dir()
+            .ok_or("missing home")?
+            .join(".cache/stratalint-lean-cache-guards");
+        fs::create_dir_all(&guards)?;
+        let lock = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(guards.join(format!("{}.lock", sha(lake.as_os_str().as_bytes()))))?;
+        lock.try_lock().map_err(|_| "local build is busy")?;
+        for dir in [&lake, &dest] {
+            match dir.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err("unsafe local compiler build directory".into()),
+            }
+        }
+        let full = roots.is_empty();
+        if full
+            && refresh == "keep"
+            && dest.try_exists()?
+            && fs::read_dir(&dest)?.next().transpose()?.is_some()
+        {
+            return Ok(json!({"status":"skipped","reason":"local build already exists"}));
+        }
+        fs::create_dir_all(&lake)?;
+        let stage = Scratch::named(&lake, "local-fetch")?;
+        let output = if full {
+            stage.0.join("build")
+        } else {
+            dest.clone()
+        };
+        let result = select_checkout(
+            (!tag.is_empty()).then_some(tag),
+            roots,
+            false,
+            true,
+            None,
+            Some(&output),
+        )?
+        .ok_or("no matching published compiler release")?;
+        let restored = result["restored"]
+            .as_array()
+            .ok_or("invalid compiler receipt")?
+            .len();
+        if restored == 0 {
+            return Err("no matching published compiler targets".into());
+        }
+        let source = field(&result, "version")?
+            .strip_prefix("lean-modules-")
+            .ok_or("invalid version")?;
+        if full {
+            let backup = stage.0.join("previous");
+            let previous = dest.try_exists()?;
+            if previous {
+                fs::rename(&dest, &backup)?;
+            }
+            if let Err(error) = fs::rename(&output, &dest) {
+                if previous && fs::rename(&backup, &dest).is_err() {
+                    std::mem::forget(stage);
+                    return Err(
+                        format!("restore the previous build from {}", backup.display()).into(),
+                    );
+                }
+                return Err(error.into());
+            }
+        }
+        Ok(
+            json!({"status":if full {"unpacked"} else {"scoped"},"mode":"partition",
+            "producer_commit_sha":source,"source":source,"requested":result["requested"],
+            "restored":restored,"compiler_restored":restored,"reports_requested":result["reports_requested"],
+            "reports_restored":result["reports"].as_array().map_or(0, Vec::len)}),
+        )
+    }
+
+    pub fn fetch_local(args: &[OsString]) -> ExitCode {
+        let (record, status) = match local_fetch(args) {
+            Ok(record) => (record, ExitCode::SUCCESS),
+            Err(e) => (
+                json!({"status":"miss","reason":e.to_string()}),
+                ExitCode::FAILURE,
+            ),
+        };
+        println!("LEAN_CACHE_FETCH {record}");
+        status
     }
 
     pub fn select_published(args: &[OsString], install: bool) -> ExitCode {
@@ -1399,17 +1545,18 @@ pub mod runtime {
         head: &str,
         compiler: &Value,
         checkout: &Value,
-        runtime: &OsString,
+        runtime: ReportReader<'_>,
+        dest: &std::path::Path,
     ) -> Result<BTreeSet<String>> {
         let mut installed = BTreeSet::new();
         if !checkout["reports"].is_object() {
             return Ok(installed);
         }
         if let Some(report) = report_companion(compiler)? {
-            install_reports(head, &report, checkout, runtime, &mut installed)?;
+            install_reports(head, &report, checkout, runtime, &mut installed, dest)?;
         }
         if compiler.get("kind").is_none() {
-            install_reports(head, compiler, checkout, runtime, &mut installed)?;
+            install_reports(head, compiler, checkout, runtime, &mut installed, dest)?;
         }
         Ok(installed)
     }
@@ -1418,8 +1565,9 @@ pub mod runtime {
         head: &str,
         report: &Value,
         checkout: &Value,
-        runtime: &OsString,
+        runtime: ReportReader<'_>,
         installed: &mut BTreeSet<String>,
+        dest: &std::path::Path,
     ) -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         let mixed = report.get("kind").is_none();
@@ -1466,9 +1614,28 @@ pub mod runtime {
         }
         let root = env::current_dir()?;
         let lake = root.join(".lake");
-        let dest = lake.join("build");
         let mut catalog = Catalogs::default();
-        let mut child = Command::new(runtime)
+        let mut reader = if let ReportReader::Executable(executable) = runtime {
+            Command::new(executable)
+        } else {
+            let profile = root.join("Meta/report-publisher-facts");
+            let mut command = Command::new("mise");
+            command
+                .env("MISE_CEILING_PATHS", root.join("Meta"))
+                .env("MISE_TRUSTED_CONFIG_PATHS", &profile)
+                .env("MISE_OVERRIDE_CONFIG_FILENAMES", "mise.toml")
+                .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                .arg("-C")
+                .arg(&profile)
+                .args([
+                    "exec",
+                    "http:trureturing-compiled-judge-runtime",
+                    "--",
+                    "trureturing-compiled-judge-runtime",
+                ]);
+            command
+        };
+        let mut child = reader
             .arg("report-archive-checks")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1604,6 +1771,7 @@ pub mod runtime {
         checkout: &Value,
         selected: &BTreeMap<&str, Vec<&str>>,
         seeds: &[&String],
+        dest: &std::path::Path,
     ) -> Result<Value> {
         let mut restored = BTreeSet::new();
         let mut seeded = BTreeSet::new();
@@ -1615,7 +1783,7 @@ pub mod runtime {
         if !fs::symlink_metadata(&lake)?.is_dir() {
             return Err("unsafe Lake directory".into());
         }
-        let build = lake.join("build").into_os_string();
+        let build = dest.as_os_str().to_owned();
         let mut targets = json!({});
         let mut owners = json!({});
         let mut rows = json!({});

@@ -31,6 +31,21 @@ pub enum Route {
     Addressed,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(use_native => ensures use_native == (
+    registered && !archive && production && indexed && ordinary && canonical && valid_version
+)))]
+pub fn local_indexed(
+    registered: bool,
+    archive: bool,
+    production: bool,
+    indexed: bool,
+    ordinary: bool,
+    canonical: bool,
+    valid_version: bool,
+) -> bool {
+    registered && !archive && production && indexed && ordinary && canonical && valid_version
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Route::Addressed) == (eligible && at_root && !ci && !linked && !seeded && producer_checkout),
     (result == Route::SkipCi) == (eligible && at_root && ci),

@@ -57,10 +57,12 @@ pub(crate) mod runtime {
     use crate::publication_policy::{commit_id, lowercase_hex};
     use crate::sparse_manifest::runtime::decode;
     use crate::staged_compiler::runtime::fingerprint;
+    use rustix::fs::OFlags;
     use serde_json::Value;
     use std::collections::BTreeSet;
     use std::fs::File;
-    use std::io::Read;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -76,13 +78,21 @@ pub(crate) mod runtime {
     ];
 
     pub(crate) fn read(path: &Path, binding: &Value) -> Result<Value> {
-        if !path.is_file() {
-            return Ok(Value::Null);
+        // Check the same descriptor we read. Opening a FIFO must not wait for a writer.
+        let file = match File::options()
+            .read(true)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Value::Null),
+            Err(error) => return Err(error.into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err("Actions shard index must be a regular file".into());
         }
         let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
         if !within_limit(bytes.len()) {
             return Err("Actions shard index too large".into());
         }
@@ -246,6 +256,33 @@ pub(crate) mod runtime {
         fn rejected(index: &Value, expected: &str) {
             let error = validate(index, &index["binding"]).unwrap_err();
             assert_eq!(error.to_string(), expected);
+        }
+
+        #[test]
+        fn refuses_linked_and_non_regular_indexes() -> Result<()> {
+            use crate::module_promotion::runtime::Scratch;
+            use std::ffi::CString;
+            use std::os::unix::fs::symlink;
+
+            let tmp = Scratch::named(&std::env::temp_dir(), "checkpoint-index-type")?;
+            let path = tmp.0.join("index.json");
+            let target = tmp.0.join("target");
+            let index = record();
+            let binding = &index["binding"];
+            fs::write(&target, serde_json::to_vec(&index)?)?;
+            symlink(&target, &path)?;
+            assert!(read(&path, binding).is_err());
+            fs::remove_file(target)?;
+            assert!(read(&path, binding).is_err());
+            fs::remove_file(&path)?;
+            assert_eq!(read(&path, binding)?, Value::Null);
+            assert!(read(&tmp.0, binding).is_err());
+
+            let fifo = CString::new(path.as_os_str().as_encoded_bytes())?;
+            // SAFETY: the NUL-terminated path remains valid throughout mkfifo.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            assert!(read(&path, binding).is_err());
+            Ok(())
         }
 
         #[test]

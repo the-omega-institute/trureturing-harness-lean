@@ -20,6 +20,7 @@ fn neighbors(overlap: usize, union: usize) -> bool {
 pub(crate) mod runtime {
     use super::*;
     use crate::staged_compiler::runtime::fingerprint;
+    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -263,12 +264,16 @@ pub(crate) mod runtime {
         let groups = if !prior.is_null() {
             let mut owned = BTreeSet::new();
             let mut kept = Vec::new();
-            for row in prior["layout"]
+            // make_layout sorts groups before assigning their digest keys.
+            // Recover that order from a key-sorted Value before dropping modules.
+            let mut previous = prior["layout"]
                 .as_object()
                 .ok_or("missing checkpoint layout")?
                 .values()
-            {
-                let mut group: Group = serde_json::from_value(row.clone())?;
+                .map(Group::deserialize)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            previous.sort_unstable();
+            for mut group in previous {
                 for shard in &mut group {
                     shard.retain(|n| modules.contains_key(n));
                     owned.extend(shard.iter().cloned());
@@ -306,6 +311,25 @@ pub(crate) mod runtime {
             .into_iter()
             .map(|group| Ok((fingerprint(&json!(group))?, group)))
             .collect()
+    }
+
+    #[test]
+    fn resume_keeps_original_group_order_before_filtering_and_appends_new_names() -> Result<()> {
+        let modules = ["A", "C", "Y"]
+            .into_iter()
+            .map(|s| (s.to_string(), json!({})))
+            .collect();
+        let first = json!([["B", "Y"]]);
+        let second = json!([["C"]]);
+        let (left, right) = (fingerprint(&first)?, fingerprint(&second)?);
+        assert!(left > right);
+        let prior = json!({"layout":{(left):first,(right):second}});
+        let got = layout("", &modules, &Graph::new(), &prior)?;
+        assert_eq!(
+            json!(got.into_iter().map(|(_, group)| group).collect::<Vec<_>>()),
+            json!([[["Y"]], [["C"]], [["A"]]])
+        );
+        Ok(())
     }
 
     #[test]

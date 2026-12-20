@@ -9,6 +9,13 @@ fn selected(registered: bool, setup: bool, retired: bool) -> bool {
     registered && !setup && !retired
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (same_source && same_owner)
+))]
+fn current(same_source: bool, same_owner: bool) -> bool {
+    same_source && same_owner
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use crate::{
@@ -22,9 +29,11 @@ pub(crate) mod runtime {
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
+        env,
         fs::{self, File},
         os::unix::fs::{DirBuilderExt, PermissionsExt},
         path::{Path, PathBuf},
+        process::Command,
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -122,9 +131,20 @@ pub(crate) mod runtime {
         parent.ends_with(components.fold(PathBuf::from(dir), |p, c| p.join(c)))
     }
 
-    // Python's original small record uses insertion order and a space after
-    // separators. Preserve it for cross-version replay and byte comparisons.
-    fn encode(value: &Value, order: &[&str]) -> Result<String> {
+    // tracked_sources follows workspace_modules, ordered by POSIX source path.
+    fn source_order(modules: &BTreeMap<String, Value>) -> Result<Vec<&str>> {
+        let mut paths = Vec::with_capacity(modules.len());
+        for (name, row) in modules {
+            let path = row["source"].as_str().ok_or("missing checkpoint source")?;
+            paths.push((path, name.as_str()));
+        }
+        paths.sort_unstable();
+        Ok(paths.into_iter().map(|(_, name)| name).collect())
+    }
+
+    // The small record preserves insertion order. Only entries and fingerprints
+    // follow the sorted group keys rather than the order of the layout.
+    fn encode(value: &Value, order: &[&str], layout: &[&str], sources: &[&str]) -> Result<String> {
         if let Some(rows) = value.as_object() {
             let keys: Vec<_> = if order.is_empty() {
                 rows.keys().map(String::as_str).collect()
@@ -151,12 +171,14 @@ pub(crate) mod runtime {
                     ],
                     "owner" => &["commit", "ref", "run", "attempt"],
                     "verification" => &["scenario", "run"],
+                    "layout" => layout,
+                    "sources" => sources,
                     _ => &[],
                 };
                 parts.push(format!(
                     "{}: {}",
                     wire_json(&json!(key))?,
-                    encode(row, nested)?
+                    encode(row, nested, &[], &[])?
                 ));
             }
             Ok(format!("{{{}}}", parts.join(", ")))
@@ -165,13 +187,36 @@ pub(crate) mod runtime {
                 "[{}]",
                 array
                     .iter()
-                    .map(|v| encode(v, &[]))
+                    .map(|v| encode(v, &[], &[], &[]))
                     .collect::<Result<Vec<_>>>()?
                     .join(", ")
             ))
         } else {
             wire_json(value)
         }
+    }
+
+    fn matches_owner(record: &Value, observed: &Value) -> bool {
+        super::current(
+            record["binding"]["source_commit"] == observed["commit"],
+            record["owner"] == *observed,
+        )
+    }
+
+    fn current_owner(root: &Path) -> Result<Value> {
+        let head = Command::new("git")
+            .current_dir(root)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()?;
+        if !head.status.success() {
+            return Err("cannot read checkpoint HEAD".into());
+        }
+        Ok(json!({
+            "commit": std::str::from_utf8(&head.stdout)?.trim(),
+            "ref": env::var("GITHUB_REF")?,
+            "run": env::var("GITHUB_RUN_ID")?,
+            "attempt": env::var("GITHUB_RUN_ATTEMPT")?,
+        }))
     }
 
     pub(crate) fn pack(
@@ -181,6 +226,7 @@ pub(crate) mod runtime {
         binding: &Value,
         owner: &Value,
         prior: &Value,
+        authorized: bool,
     ) -> Result<usize> {
         let build = root.join(".lake/build");
         if !build.symlink_metadata()?.is_dir() {
@@ -232,7 +278,7 @@ pub(crate) mod runtime {
                 materials.push(json!([path, mode, digest(file)?]));
             }
             fingerprints[key] = json!(fingerprint(&Value::Array(materials))?);
-            let sha = archive::pack(root, &payload, paths)?;
+            let sha = archive::pack(root, &payload, paths, &rules)?;
             let file = File::open(payload.join(format!("{sha}.tar.gz")))?;
             let size = file.metadata()?.len();
             if digest(file)? != sha {
@@ -243,18 +289,12 @@ pub(crate) mod runtime {
             }
             entries[key] = json!(sha);
         }
-        let record = json!({"binding":binding,"owner":owner,"state":"resume","layout":layout.iter().cloned().collect::<BTreeMap<_,_>>(),
-            "sources":sources,"entries":entries,"fingerprints":fingerprints,"required":{}});
+        let record = json!({
+            "binding": binding, "owner": owner, "state": "resume",
+            "layout": layout.iter().map(|(key, group)| (key, group)).collect::<BTreeMap<_,_>>(),
+            "sources": sources, "entries": entries, "fingerprints": fingerprints, "required": {}
+        });
         validate(&record, binding)?;
-        if !crate::checkpoint::commit(
-            true,
-            record["owner"] == *owner,
-            groups.len(),
-            entries.as_object().unwrap().len(),
-            false,
-        ) {
-            return Err("cold Release checkpoint contains no verified shard material".into());
-        }
         let wire = encode(
             &record,
             &[
@@ -267,12 +307,34 @@ pub(crate) mod runtime {
                 "fingerprints",
                 "required",
             ],
+            &layout
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            &source_order(&modules)?,
         )? + "\n";
         if wire.len() > 32 * 1024 * 1024 {
             return Err("Actions shard index too large".into());
         }
         let index = stage.0.join("index.json");
         fs::write(&index, wire)?;
+        // The caller already admitted the protected event. Re-observe the
+        // checkout and invocation after packing, then again at index publication.
+        let owner_matches = matches_owner(&record, &current_owner(root)?);
+        if !crate::checkpoint::commit(
+            authorized,
+            owner_matches,
+            groups.len(),
+            entries.as_object().unwrap().len(),
+            false,
+        ) {
+            return Err(if owner_matches {
+                "cold Release checkpoint contains no verified shard material"
+            } else {
+                "checkpoint owner or HEAD changed while packing"
+            }
+            .into());
+        }
         let dest = artifact.join("payload");
         if !dest.try_exists()? {
             fs::DirBuilder::new().mode(0o700).create(&dest)?;
@@ -284,6 +346,9 @@ pub(crate) mod runtime {
             let name = format!("{sha}.tar.gz");
             fs::rename(payload.join(&name), dest.join(&name))?;
         }
+        if !matches_owner(&record, &current_owner(root)?) {
+            return Err("checkpoint owner or HEAD changed while packing".into());
+        }
         fs::rename(index, artifact.join("index.json"))?;
         println!(
             r#"LEAN_ACTIONS_CACHE {{"bytes": {written}, "complete": false, "entries": {}, "layer": "shards", "packed": {}, "status": "snapshot"}}"#,
@@ -291,5 +356,56 @@ pub(crate) mod runtime {
             verified.len()
         );
         Ok(verified.len())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn refuses_head_or_run_drift_before_publication() {
+            let owner =
+                json!({"commit":"a".repeat(40),"ref":"refs/heads/dev","run":"17","attempt":"1"});
+            let mut record = json!({"owner":owner,"binding":{"source_commit":owner["commit"]}});
+            assert!(matches_owner(&record, &owner));
+            for field in ["commit", "ref", "run", "attempt"] {
+                let mut observed = owner.clone();
+                observed[field] = json!("changed");
+                assert!(!matches_owner(&record, &observed));
+            }
+            record["binding"]["source_commit"] = json!("b".repeat(40));
+            assert!(!matches_owner(&record, &owner));
+        }
+
+        #[test]
+        fn index_orders_layout_sources_and_entries_independently() -> Result<()> {
+            let modules = BTreeMap::from([
+                ("A".to_owned(), json!({"source":"src/A.lean"})),
+                ("D5.B".to_owned(), json!({"source":"D5/B.lean"})),
+            ]);
+            let record = json!({
+                "layout":{"z":[["A"]],"a":[["D5.B"]]},
+                "sources":{"A":"1","D5.B":"2"},
+                "entries":{"z":"3","a":"4"},
+                "fingerprints":{"z":"5","a":"6"},
+            });
+            let order = source_order(&modules)?;
+            let wire = encode(
+                &record,
+                &["layout", "sources", "entries", "fingerprints"],
+                &["z", "a"],
+                &order,
+            )?;
+            assert_eq!(
+                wire,
+                concat!(
+                    r#"{"layout": {"z": [["A"]], "a": [["D5.B"]]}, "#,
+                    r#""sources": {"D5.B": "2", "A": "1"}, "#,
+                    r#""entries": {"a": "4", "z": "3"}, "#,
+                    r#""fingerprints": {"a": "6", "z": "5"}}"#
+                )
+            );
+            Ok(())
+        }
     }
 }

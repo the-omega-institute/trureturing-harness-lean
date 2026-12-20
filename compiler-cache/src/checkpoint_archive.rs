@@ -265,8 +265,12 @@ pub(crate) mod runtime {
         Ok(bytes + 512 + size + pad(out, size)?)
     }
 
-    pub(crate) fn pack(root: &Path, payload_dir: &Path, files: &[String]) -> Result<String> {
-        let rules = Registration::load(root)?;
+    pub(crate) fn pack(
+        root: &Path,
+        payload_dir: &Path,
+        files: &[String],
+        rules: &Registration,
+    ) -> Result<String> {
         let lake = open_dir(&root.join(".lake"))?;
         let build =
             directory(&lake, "build")?.ok_or("private Lake build directory is unavailable")?;
@@ -284,7 +288,8 @@ pub(crate) mod runtime {
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        let mut gzip = GzBuilder::new().mtime(0).write(file, Compression::fast());
+        let output = io::BufWriter::with_capacity(256 * 1024, file);
+        let mut gzip = GzBuilder::new().mtime(0).write(output, Compression::fast());
         let mut bytes = 0u64;
         let mut inodes = BTreeSet::new();
         for name in sorted {
@@ -302,7 +307,7 @@ pub(crate) mod runtime {
         }
         let padding = 1024 + (10240 - (bytes + 1024) % 10240) % 10240;
         gzip.write_all(&[0; 11264][..padding as usize])?;
-        let mut file = gzip.finish()?;
+        let mut file = gzip.finish()?.into_inner()?;
         file.rewind()?;
         let sha = digest(file)?;
         let name = format!("{sha}.tar.gz");
@@ -397,12 +402,12 @@ pub(crate) mod runtime {
     }
 
     fn extract(
-        file: File,
+        file: &mut CheckedInput,
         dest: &Path,
         rules: &Registration,
         paths: &mut BTreeSet<String>,
     ) -> Result<()> {
-        let mut tar = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
+        let mut tar = tar::Archive::new(GzDecoder::new(BufReader::with_capacity(65536, file)));
         let mut seen = false;
         for entry in tar.entries()? {
             let mut entry = entry?;
@@ -420,12 +425,15 @@ pub(crate) mod runtime {
             }
             let target = dest.join(&name);
             fs::create_dir_all(target.parent().ok_or("missing checkpoint parent")?)?;
-            let mut output = File::create_new(target)?;
+            let mut output = io::BufWriter::with_capacity(256 * 1024, File::create_new(target)?);
             let size = entry.size();
             if io::copy(&mut entry, &mut output)? != size {
                 return Err(format!("truncated Actions shard artifact: {name}").into());
             }
-            output.set_permissions(fs::Permissions::from_mode(entry.header().mode()? & 0o777))?;
+            output.flush()?;
+            output
+                .get_ref()
+                .set_permissions(fs::Permissions::from_mode(entry.header().mode()? & 0o777))?;
         }
         if !seen {
             return Err("empty checkpoint payload".into());
@@ -463,8 +471,28 @@ pub(crate) mod runtime {
         Ok(true)
     }
 
-    fn snapshot(payload: &File, sha: &str, tmp: &Path) -> Result<File> {
-        use sha2::{Digest, Sha256};
+    struct CheckedInput {
+        file: File,
+        hash: sha2::Sha256,
+    }
+
+    impl Read for CheckedInput {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            use sha2::Digest;
+            let n = self.file.read(buf)?;
+            self.hash.update(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    fn unpack_one(
+        payload: &File,
+        sha: &str,
+        dest: &Path,
+        rules: &Registration,
+        paths: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        use sha2::Digest;
         if sha.len() != 64
             || !sha
                 .bytes()
@@ -472,30 +500,64 @@ pub(crate) mod runtime {
         {
             return Err("invalid checkpoint digest".into());
         }
-        let mut input = regular(payload, &format!("{sha}.tar.gz"))?;
-        let mut copy = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(tmp)?;
-        fs::remove_file(tmp)?;
-        let mut hash = Sha256::new();
-        let mut buf = [0; 65536];
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-            copy.write_all(&buf[..n])?;
-        }
-        if format!("{:x}", hash.finalize()) != sha {
+        let mut file = regular(payload, &format!("{sha}.tar.gz"))?;
+        if digest(&mut file)? != sha {
             return Err(
                 "cold Release checkpoint artifact is missing verified shard material".into(),
             );
         }
-        copy.rewind()?;
-        Ok(copy)
+        // Hash the actual decoder input again to reject in-place changes
+        // between validation and extraction without copying whole archives.
+        file.rewind()?;
+        let mut input = CheckedInput {
+            file,
+            hash: sha2::Sha256::new(),
+        };
+        extract(&mut input, dest, rules, paths)?;
+        if format!("{:x}", input.hash.finalize()) != sha {
+            return Err("checkpoint changed during extraction".into());
+        }
+        Ok(())
+    }
+
+    fn unpack(
+        selected: &BTreeMap<String, String>,
+        payload: &File,
+        dest: &Path,
+        rules: &Registration,
+    ) -> Result<(BTreeSet<String>, usize)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let jobs: Vec<_> = selected.values().map(String::as_str).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..jobs.len().min(4) {
+                workers.push(scope.spawn(|| {
+                    let mut paths = BTreeSet::new();
+                    let mut count = 0;
+                    while let Some(sha) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Err(e) = unpack_one(payload, sha, dest, rules, &mut paths) {
+                            next.store(jobs.len(), Ordering::Relaxed);
+                            return Err(e.to_string());
+                        }
+                        count += 1;
+                    }
+                    Ok((paths, count))
+                }));
+            }
+            let mut paths = BTreeSet::new();
+            let mut complete = 0;
+            for worker in workers {
+                let (names, count) = worker.join().map_err(|_| "checkpoint worker failed")??;
+                for name in names {
+                    if !paths.insert(name) {
+                        return Err("duplicate Actions shard path".into());
+                    }
+                }
+                complete += count;
+            }
+            Ok((paths, complete))
+        })
     }
 
     pub(crate) fn restore(
@@ -514,16 +576,9 @@ pub(crate) mod runtime {
         let _lake = open_dir(&lake)?;
         let stage = Scratch::named(&lake, &format!(".checkpoint-{}", uuid::Uuid::new_v4()))?;
         let dest = stage.0.join("new");
-        let mut paths = BTreeSet::new();
         let started = std::time::Instant::now();
-        let mut verified = 0;
-        let mut extracted = 0;
-        for sha in selected.values() {
-            let file = snapshot(&payload, sha, &stage.0.join("payload"))?;
-            verified += 1;
-            extract(file, &dest, &rules, &mut paths)?;
-            extracted += 1;
-        }
+        let (mut paths, extracted) = unpack(selected, &payload, &dest, &rules)?;
+        let verified = selected.values().collect::<BTreeSet<_>>().len();
         paths.retain(|name| !retired(name));
         let checked = check_native_products(&dest, &paths)?;
         if !ready(selected.len(), verified, extracted, checked) {
@@ -540,7 +595,7 @@ pub(crate) mod runtime {
             install(&lake.join("build"), stage, &paths)?;
         }
         let elapsed = install_start.elapsed().as_secs_f64();
-        let unique = selected.values().collect::<BTreeSet<_>>().len();
+        let unique = verified;
         println!(
             r#"LEAN_ACTIONS_CACHE {{"complete": false, "extract_seconds": {extract:.3}, "install_seconds": {elapsed:.3}, "layer": "shards", "missing": 0, "requested": {}, "restored": {unique}, "status": "restore"}}"#,
             selected.len()
@@ -548,118 +603,112 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    // Back up only regular files. Keep the original names for recovery if the
-    // filesystem also refuses a rollback. No build contents change in this pass.
-    fn backup(root: &File, old: &Path, name: &str) -> Result<Option<PathBuf>> {
-        let (prefix, leaf) = split(name);
-        let Some(parent) = directory(root, prefix)? else {
-            return Ok(None);
-        };
-        match statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
-                return Err(format!("unsafe local compiler output: {name}").into());
-            }
-            Ok(_) => {}
-        }
-        let saved = old.join(name);
-        fs::create_dir_all(old.join(prefix))?;
-        linkat(&parent, leaf, CWD, &saved, AtFlags::empty())?;
-        Ok(Some(saved))
-    }
+    // Retain unrelated products in the private tree before publishing it.
+    fn backup(root: &File, next: &File, prefix: PathBuf) -> Result<()> {
+        use rustix::fs::Dir;
+        use std::os::unix::ffi::OsStrExt;
 
-    fn ensure_parent(root: &File, prefix: &str, created: &mut Vec<String>) -> Result<File> {
-        let mut dir = root.try_clone()?;
-        let mut path = String::new();
-        for part in prefix.split('/').filter(|part| !part.is_empty()) {
-            if !path.is_empty() {
-                path.push('/');
+        // Merge only into the private candidate. Keep untouched file inodes and
+        // empty directories, and never descend through a link in either tree.
+        for entry in Dir::read_from(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
             }
-            path.push_str(part);
-            let flags = READ | OFlags::DIRECTORY;
-            dir = match openat(&dir, part, flags, Mode::empty()) {
-                Ok(fd) => File::from(fd),
-                Err(Errno::NOENT) => {
-                    mkdirat(&dir, part, Mode::from_raw_mode(0o777))?;
-                    created.push(path.clone());
-                    File::from(openat(&dir, part, flags, Mode::empty())?)
-                }
+            let path = || prefix.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            let flags = AtFlags::SYMLINK_NOFOLLOW;
+            let old = statat(root, name, flags)?;
+            let existing = match statat(next, name, flags) {
+                Ok(stat) => Some(FileType::from_raw_mode(stat.st_mode)),
+                Err(Errno::NOENT) => None,
                 Err(e) => return Err(e.into()),
             };
+            match (FileType::from_raw_mode(old.st_mode), existing) {
+                (FileType::RegularFile, Some(FileType::RegularFile)) => {}
+                (FileType::RegularFile, None) => {
+                    linkat(root, name, next, name, AtFlags::empty())?;
+                    let linked = statat(next, name, flags)?;
+                    if (linked.st_dev, linked.st_ino) != (old.st_dev, old.st_ino) {
+                        unlinkat(next, name, AtFlags::empty())?;
+                        return Err("local compiler output changed during installation".into());
+                    }
+                }
+                (FileType::Directory, None | Some(FileType::Directory)) => {
+                    if existing.is_none() {
+                        mkdirat(next, name, Mode::from_raw_mode(0o700))?;
+                    }
+                    let open = |dir: &File| {
+                        openat(dir, name, READ | OFlags::DIRECTORY, Mode::empty()).map(File::from)
+                    };
+                    backup(&open(root)?, &open(next)?, path())?;
+                }
+                _ => {
+                    return Err(
+                        format!("unsafe local compiler output: {}", path().display()).into(),
+                    );
+                }
+            }
         }
-        Ok(dir)
+        next.set_permissions(root.metadata()?.permissions())?;
+        Ok(())
     }
 
-    fn undo(root: &File, name: &str, saved: Option<&Path>, flags: AtFlags) -> Result<()> {
-        let (prefix, leaf) = split(name);
-        let parent = directory(root, prefix)?.ok_or("missing rollback directory")?;
-        if let Some(saved) = saved {
-            renameat(CWD, saved, &parent, leaf)?;
-        } else {
-            unlinkat(&parent, leaf, flags)?;
+    fn publish(build: &Path, stage: &Scratch, paths: &BTreeSet<String>) -> Result<()> {
+        use rustix::fs::{RenameFlags, renameat_with};
+
+        let lake = open_dir(build.parent().ok_or("missing Lake directory")?)?;
+        let target = build.file_name().ok_or("missing build name")?;
+        let staging = open_dir(&stage.0)?;
+        let next = directory(&staging, "new")?.ok_or("missing staged build")?;
+        // Check before merging so a missing replacement cannot be supplied by
+        // a hard link to the old version.
+        let mut previous = None;
+        let mut parent = None;
+        for name in paths {
+            let (prefix, leaf) = split(relative_name(Path::new(name))?);
+            if previous != Some(prefix) {
+                parent = directory(&next, prefix)?;
+                previous = Some(prefix);
+            }
+            let dir = parent.as_ref().ok_or("missing staged directory")?;
+            let st = statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(format!("invalid staged compiler output: {name}").into());
+            }
+        }
+
+        // The exclusive Lake guard covers preparation and this single commit.
+        // On interruption either complete tree is usable without replaying a
+        // journal. Scratch owns the old tree only after a successful exchange.
+        match openat(&lake, target, READ | OFlags::DIRECTORY, Mode::empty()) {
+            Ok(fd) => {
+                let root = File::from(fd);
+                backup(&root, &next, PathBuf::new())?;
+                let original = rustix::fs::fstat(&root)?;
+                let current = statat(&lake, target, AtFlags::SYMLINK_NOFOLLOW)?;
+                if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino) {
+                    return Err("private Lake build changed during installation".into());
+                }
+                renameat_with(&staging, "new", &lake, target, RenameFlags::EXCHANGE)?;
+            }
+            Err(Errno::NOENT) => renameat(&staging, "new", &lake, target)?,
+            Err(e) => return Err(e.into()),
         }
         Ok(())
     }
 
     fn install(build: &Path, stage: Scratch, paths: &BTreeSet<String>) -> Result<()> {
-        let new = stage.0.join("new");
-        if fs::symlink_metadata(build).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-            fs::rename(new, build)?;
-            return Ok(());
-        }
-        let root = open_dir(build)?;
-        let old = stage.0.join("old");
-        let mut plan = Vec::with_capacity(paths.len());
-        for name in paths {
-            plan.push((name.as_str(), backup(&root, &old, name)?));
-        }
-
-        let mut created = Vec::new();
-        let mut installed = 0;
-        let result = (|| -> Result<()> {
-            for (name, saved) in &plan {
-                let (prefix, leaf) = split(name);
-                let parent = ensure_parent(&root, prefix, &mut created)?;
-                let src = new.join(name);
-                if saved.is_some() {
-                    renameat(CWD, &src, &parent, leaf)?;
-                } else {
-                    linkat(CWD, &src, &parent, leaf, AtFlags::empty())?;
-                }
-                installed += 1;
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let mut failure = None;
-            for (name, saved) in plan[..installed].iter().rev() {
-                if let Err(e) = undo(&root, name, saved.as_deref(), AtFlags::empty()) {
-                    failure.get_or_insert(e);
-                }
-            }
-            for name in created.iter().rev() {
-                if let Err(e) = undo(&root, name, None, AtFlags::REMOVEDIR) {
-                    failure.get_or_insert(e);
-                }
-            }
-            if let Some(e) = failure {
-                // Scratch normally removes the entire stage on drop.
-                std::mem::forget(stage);
-                return Err(format!(
-                    "{error}; rollback failed: {e}; backups retained at {}",
-                    old.display()
-                )
-                .into());
-            }
-            return Err(error);
-        }
-        Ok(())
+        publish(build, &stage, paths)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn pack(root: &Path, payload: &Path, files: &[String]) -> Result<String> {
+            super::pack(root, payload, files, &Registration::load(root)?)
+        }
 
         fn fixture() -> Result<Scratch> {
             let tmp = Scratch::named(
@@ -784,7 +833,7 @@ pub(crate) mod runtime {
         }
 
         #[test]
-        fn rollback_reverts_overwrites_and_new_paths() -> Result<()> {
+        fn missing_staged_file_keeps_the_whole_build() -> Result<()> {
             let tmp = fixture()?;
             let build = tmp.0.join(BUILD);
             fs::write(build.join("bin/a"), "original")?;
@@ -796,6 +845,81 @@ pub(crate) mod runtime {
             let paths = BTreeSet::from(["bin/a".into(), "ir/b".into(), "ir/c".into()]);
             assert!(install(&build, stage, &paths).is_err());
             assert_eq!(fs::read(build.join("bin/a"))?, b"original");
+            assert!(!build.join("ir").exists());
+            Ok(())
+        }
+
+        fn replacement(tmp: &Scratch, name: &str) -> Result<Scratch> {
+            let stage = Scratch::named(&tmp.0.join(".lake"), name)?;
+            fs::create_dir_all(stage.0.join("new/bin"))?;
+            fs::create_dir_all(stage.0.join("new/ir"))?;
+            fs::write(stage.0.join("new/bin/a"), "new")?;
+            fs::write(stage.0.join("new/ir/b.o"), "added")?;
+            Ok(stage)
+        }
+
+        #[test]
+        fn retry_on_both_sides_of_the_directory_exchange() -> Result<()> {
+            let tmp = fixture()?;
+            let build = tmp.0.join(BUILD);
+            let paths = BTreeSet::from(["bin/a".into(), "ir/b.o".into()]);
+            fs::write(build.join("bin/a"), "old")?;
+            fs::write(build.join("bin/keep"), "unrelated")?;
+            fs::create_dir(build.join("empty"))?;
+            fs::set_permissions(build.join("bin"), fs::Permissions::from_mode(0o750))?;
+            let original = build.metadata()?.ino();
+            let keep = build.join("bin/keep").metadata()?.ino();
+
+            // Leave each scratch tree in place as if its process never ran Drop.
+            let before = replacement(&tmp, "before")?;
+            backup(
+                &open_dir(&build)?,
+                &open_dir(&before.0.join("new"))?,
+                PathBuf::new(),
+            )?;
+            assert_eq!(build.metadata()?.ino(), original);
+            assert_eq!(fs::read(build.join("bin/a"))?, b"old");
+            assert!(!build.join("ir").exists());
+            let after = replacement(&tmp, "after")?;
+            let candidate = after.0.join("new").metadata()?.ino();
+            publish(&build, &after, &paths)?;
+            assert_eq!(build.metadata()?.ino(), candidate);
+            assert_eq!(after.0.join("new").metadata()?.ino(), original);
+            assert_eq!(fs::read(after.0.join("new/bin/a"))?, b"old");
+            assert_eq!(fs::read(build.join("bin/a"))?, b"new");
+            assert_eq!(fs::read(build.join("ir/b.o"))?, b"added");
+            install(&build, replacement(&tmp, "retry")?, &paths)?;
+            assert_eq!(fs::read(build.join("bin/a"))?, b"new");
+            assert_eq!(fs::read(build.join("ir/b.o"))?, b"added");
+            assert_eq!(build.join("bin/keep").metadata()?.ino(), keep);
+            assert_eq!(build.join("bin").metadata()?.mode() & 0o777, 0o750);
+            assert!(build.join("empty").is_dir());
+            Ok(())
+        }
+
+        #[test]
+        fn conflicts_never_replace_the_live_directory() -> Result<()> {
+            use std::os::unix::fs::symlink;
+            let tmp = fixture()?;
+            let build = tmp.0.join(BUILD);
+            let paths = BTreeSet::from(["bin/a".into(), "ir/b.o".into()]);
+            let original = build.metadata()?.ino();
+            let outside = tmp.0.join("outside");
+            fs::write(&outside, "keep")?;
+            let staged = replacement(&tmp, "staged-link")?;
+            fs::remove_file(staged.0.join("new/bin/a"))?;
+            symlink(&outside, staged.0.join("new/bin/a"))?;
+            assert!(install(&build, staged, &paths).is_err());
+            assert!(!build.join("bin/a").exists());
+            symlink(&outside, build.join("bin/a"))?;
+            assert!(install(&build, replacement(&tmp, "link")?, &paths).is_err());
+            assert!(build.join("bin/a").is_symlink());
+            assert_eq!(fs::read(outside)?, b"keep");
+            fs::remove_file(build.join("bin/a"))?;
+            fs::create_dir(build.join("bin/a"))?;
+            assert!(install(&build, replacement(&tmp, "conflict")?, &paths).is_err());
+            assert_eq!(build.metadata()?.ino(), original);
+            assert!(build.join("bin/a").is_dir());
             assert!(!build.join("ir").exists());
             Ok(())
         }

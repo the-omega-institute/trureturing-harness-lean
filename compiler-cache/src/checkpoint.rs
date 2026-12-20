@@ -151,7 +151,39 @@ pub mod runtime {
         Ok(Some(lock))
     }
 
-    fn run_checkpoint(args: &[OsString]) -> Result<usize> {
+    fn cache_guard(root: &Path, shared: bool) -> Result<File> {
+        let lake = root.join(".lake");
+        if lake.is_symlink() {
+            return Err("Actions shards require a private build".into());
+        }
+        guard(&lake, shared)
+    }
+
+    fn restore_checkpoint(root: &Path, artifact: &Path, prior: &Value) -> Result<usize> {
+        let selected = entries(prior, true)?;
+        if selected.is_empty() {
+            return Ok(0);
+        }
+        let _cache = cache_guard(root, false)?;
+        restore(root, artifact, &selected)?;
+        Ok(selected.values().collect::<BTreeSet<_>>().len())
+    }
+
+    fn with_output(path: Option<&Path>, operation: impl FnOnce() -> Result<usize>) -> Result<()> {
+        // Keep the opened handle across the filesystem changes made by pack or restore.
+        let mut file = path
+            .map(|path| OpenOptions::new().create(true).append(true).open(path))
+            .transpose()?;
+        let count = operation()?;
+        let output = format!("available={count}\n");
+        if let Some(file) = file.as_mut() {
+            file.write_all(output.as_bytes())?;
+        }
+        print!("{output}");
+        Ok(())
+    }
+
+    fn run_checkpoint(args: &[OsString]) -> Result<()> {
         let (op, values) = args.split_first().ok_or("missing checkpoint operation")?;
         let restoring = op == "checkpoint-restore";
         if !restoring && op != "checkpoint-pack" {
@@ -235,12 +267,11 @@ pub mod runtime {
             );
         }
 
+        let output = env::var_os("GITHUB_OUTPUT")
+            .filter(|path| !path.is_empty())
+            .map(std::path::absolute)
+            .transpose()?;
         let _installation = installation_guard(&root)?;
-        let lake = root.join(".lake");
-        if lake.is_symlink() {
-            return Err("Actions shards require a private build".into());
-        }
-        let _cache = guard(&lake, !restoring)?;
         // The command runs in its own process. The shared graph reader resolves
         // Git, Lean and registered source paths from the selected checkout.
         env::set_current_dir(&root)?;
@@ -280,35 +311,66 @@ pub mod runtime {
         } else {
             Value::Null
         };
-        if restoring {
-            let selected = entries(&prior, true)?;
-            restore(&root, &artifact, &selected)?;
-            Ok(selected.values().collect::<BTreeSet<_>>().len())
-        } else {
-            pack(&root, &artifact, anchor, &identity, &owner, &prior)
-        }
+        with_output(output.as_deref(), || {
+            if restoring {
+                return restore_checkpoint(&root, &artifact, &prior);
+            }
+            let _cache = cache_guard(&root, true)?;
+            pack(&root, &artifact, anchor, &identity, &owner, &prior, allowed)
+        })
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
-        let result = (|| -> Result<usize> {
-            let count = run_checkpoint(args)?;
-            let output = format!("available={count}\n");
-            if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|path| !path.is_empty()) {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)?
-                    .write_all(output.as_bytes())?;
-            }
-            print!("{output}");
-            Ok(count)
-        })();
-        match result {
-            Ok(_) => ExitCode::SUCCESS,
+        match run_checkpoint(args) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
                 ExitCode::FAILURE
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::module_promotion::runtime::Scratch;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn report_only_restore_needs_no_lake_or_payload() -> Result<()> {
+            let tmp = Scratch::named(&env::temp_dir(), "checkpoint-report-only")?;
+            let root = &tmp.0;
+            symlink("missing", root.join(".lake"))?;
+            let artifact = root.join("absent-artifact");
+            let mut prior = json!({"entries": {"report": "a".repeat(64)}});
+            assert!(!entries(&prior, false)?.is_empty());
+            assert_eq!(restore_checkpoint(root, &artifact, &prior)?, 0);
+            prior["entries"]["extras"] = json!("b".repeat(64));
+            assert_eq!(
+                restore_checkpoint(root, &artifact, &prior)
+                    .unwrap_err()
+                    .to_string(),
+                "Actions shards require a private build"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn output_must_open_before_changes_and_only_records_success() -> Result<()> {
+            let tmp = Scratch::named(&env::temp_dir(), "checkpoint-output")?;
+            assert!(with_output(Some(&tmp.0), || panic!("operation started")).is_err());
+            let path = tmp.0.join("output");
+            let opened = tmp.0.join("original");
+            fs::write(&path, "existing=1\n")?;
+            assert!(with_output(Some(&path), || Err("operation failed".into())).is_err());
+            assert_eq!(fs::read_to_string(&path)?, "existing=1\n");
+            with_output(Some(&path), || {
+                fs::rename(&path, &opened)?;
+                fs::create_dir(&path)?;
+                Ok(0)
+            })?;
+            assert_eq!(fs::read_to_string(opened)?, "existing=1\navailable=0\n");
+            Ok(())
         }
     }
 }

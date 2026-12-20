@@ -471,6 +471,13 @@ pub fn retire_verification(
     equal_bytes(expected, actual) && !draft && confirmed && physical && !previous.is_empty()
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (archive || registered),
+))]
+pub fn guard_public_install(archive: bool, registered: bool) -> bool {
+    archive || registered
+}
+
 pub enum PublicPreflight {
     WrongDestination,
     ExplicitSource,

@@ -637,6 +637,7 @@ fn public_preflight_preserves_source_and_package_precedence_without_tools() {
             .current_dir(&root)
             .env("STRATALINT_CACHE_REPO", "The-Omega-Institute/TRURETURING")
             .env("TRURETURING_MAINTENANCE_LOG_DIR", root.join("journal"))
+            .env("PATH", root.join("no-tools"))
             .env_remove("TRURETURING_REG_CONFIG_DIR")
             .args(["public-production-preflight", ".", reference, ""])
             .output()
@@ -678,6 +679,134 @@ fn public_preflight_preserves_source_and_package_precedence_without_tools() {
     );
     let records = fs::read_to_string(root.join("journal/lean-cache-publish.jsonl")).unwrap();
     assert_eq!(records.lines().count(), 16);
+    let rows: Vec<Value> = records
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for run in rows.chunks_exact(4) {
+        assert_eq!(run[0]["event"], "run_started");
+        assert_eq!(run[1]["event"], "operation_started");
+        assert_eq!(run[2]["event"], "operation_finished");
+        assert_eq!(run[3]["event"], "run_finished");
+        assert_eq!(run[3]["exit_code"], 2);
+        assert_eq!(run[3]["reason_code"], "ValueError");
+        assert_eq!(run[0]["run_id"].as_str().unwrap().len(), 32);
+        assert!(run.iter().all(|r| r["run_id"] == run[0]["run_id"]));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_preflight_lock_precedes_source_and_recovers_without_python() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!("preflight-guard-{}", std::process::id()));
+    let config = root.join("config");
+    let cache = root.join("build/tools-releases");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("reg-workspace.toml"), "").unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let journal = root.join("logs");
+    let check = |destination: &str, source: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .current_dir(&root)
+            .env("PATH", root.join("no-tools"))
+            .env("STRATALINT_CACHE_REPO", destination)
+            .env("TRURETURING_REG_CONFIG_DIR", &config)
+            .env("TRURETURING_MAINTENANCE_LOG_DIR", &journal)
+            .env("TRURETURING_MAINTENANCE_LOG_DIAGNOSTICS", "1")
+            .env("TRURETURING_MAINTENANCE_RUN_ID", "outer")
+            .args(["public-production-preflight", ".", "", source])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            text.starts_with("LEAN_CACHE_PUBLISH {\"status\":\"failed\",\"reason\":"),
+            "{text}"
+        );
+        let value: Value =
+            serde_json::from_str(text.trim_start_matches("LEAN_CACHE_PUBLISH ")).unwrap();
+        (
+            value["reason"].as_str().unwrap().to_owned(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    let lock = cache.join("install.lock");
+    let owner = fs::File::create(&lock).unwrap();
+    owner.lock().unwrap();
+    assert_eq!(
+        check("other", "source").0,
+        "tools installation guard is busy"
+    );
+    drop(owner);
+    assert_eq!(
+        check("other", "source").0,
+        "public production preflight requires the shared destination"
+    );
+    let shared = "the-omega-institute/trureturing";
+    assert!(check(shared, "").0.contains("lake-manifest.json"));
+    let path = journal.join("lean-cache-publish.jsonl");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let log = fs::read_to_string(&path).unwrap();
+    let end: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(end["parent_run_id"], "outer");
+    assert_eq!(end["reason_code"], "FileNotFoundError");
+    let held = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    held.lock().unwrap();
+    let (busy, diagnostic) = check(shared, "ref");
+    assert_eq!(busy, "explicit source parameters require verification mode");
+    assert!(diagnostic.contains("MAINTENANCE_LOG_WARNING event=run_started"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), log);
+    drop(held);
+    assert_eq!(check(shared, "ref").0, busy);
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 16);
+    fs::create_dir(root.join("lake-manifest.json")).unwrap();
+    assert!(check(shared, "").0.contains("regular lake-manifest.json"));
+    fs::remove_dir(root.join("lake-manifest.json")).unwrap();
+    for (body, expected) in [
+        (
+            "{",
+            "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+        ),
+        ("", "Expecting value: line 1 column 1 (char 0)"),
+        (
+            "{\n  \"packages\": }",
+            "Expecting value: line 2 column 15 (char 16)",
+        ),
+        (
+            "{\"\u{03b1}\":?}",
+            "Expecting value: line 1 column 6 (char 5)",
+        ),
+    ] {
+        fs::write(root.join("lake-manifest.json"), body).unwrap();
+        assert_eq!(check(shared, "").0, expected);
+    }
+    fs::remove_file(&lock).unwrap();
+    symlink(config.join("reg-workspace.toml"), &lock).unwrap();
+    assert!(check(shared, "ref").0.contains("install.lock"));
+    fs::remove_file(&lock).unwrap();
+    let fifo = std::ffi::CString::new(lock.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the NUL-terminated name remains live throughout mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(check(shared, "ref").0.contains("install.lock"));
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(check(shared, "ref").0, busy);
+    fs::remove_dir_all(&cache).unwrap();
+    symlink(&config, &cache).unwrap();
+    assert!(check(shared, "ref").0.contains("unexpected symbolic link"));
+    fs::remove_file(&cache).unwrap();
+    fs::remove_dir_all(&journal).unwrap();
+    fs::write(&journal, "occupied").unwrap();
+    let (reason, error) = check(shared, "ref");
+    assert_eq!(
+        reason,
+        "explicit source parameters require verification mode"
+    );
+    assert!(error.contains("MAINTENANCE_LOG_WARNING event=initialize"));
+    assert_eq!(fs::read_to_string(&journal).unwrap(), "occupied");
     fs::remove_dir_all(root).unwrap();
 }
 

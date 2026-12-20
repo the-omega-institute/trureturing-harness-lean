@@ -3,6 +3,11 @@ fn http_fixture() -> &'static [u8] {
     include_bytes!("fixtures/staged_http.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn curl_fixture() -> &'static str {
+    include_str!("fixtures/staged_curl.sh")
+}
+
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
@@ -8990,7 +8995,7 @@ fn protected_check_runs_through_publication_cli() {
                     "#!/bin/sh\n: > \"$STAGED_FIXTURE/called-python\"\nexit 85\n",
                 );
             }
-            tool(&fixture, "curl", include_str!("fixtures/staged_curl.sh"));
+            tool(&fixture, "curl", curl_fixture());
             for (name, reply) in [
                 ("catalog.http", catalog),
                 ("asset.http", asset),

@@ -26,7 +26,6 @@ RUNTIME_FILES = Path(__file__).with_name("runtime-files.txt")
 FROZEN_INPUTS = Path(__file__).with_name("frozen-inputs.txt")
 ARCHIVE_INPUTS = Path(__file__).with_name("archive-inputs.txt")
 LAYER_FILES = Path(__file__).with_name("layer-workspace-files.txt")
-LAYER_VERIFY = Path(__file__).with_name("verify-compile-layer.py")
 RECOVERY_SOURCES = Path(__file__).with_name("recovery-sources.txt")
 RUNTIME = "trureturing-compiled-judge-runtime"
 BASE_ARCHIVES = {
@@ -236,7 +235,7 @@ def main():
                 provenance = populate_from_source(args.tools_git.resolve(), stage, payload,
                                                   runtime_files + frozen_files + archive_files)
             extract(args.tools_git.resolve(), payload, sorted(set(layer_files + recovery_sources)))
-            for source in (RUNTIME_FILES, LAYER_FILES, LAYER_VERIFY, RECOVERY_SOURCES, Path(__file__).with_name("build-compile-layer.py")):
+            for source in (RUNTIME_FILES, LAYER_FILES, RECOVERY_SOURCES):
                 shutil.copyfile(source, payload / source.name)
             shutil.copyfile(executable, payload / RUNTIME).chmod(0o755)
             (payload / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")

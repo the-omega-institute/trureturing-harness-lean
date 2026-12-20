@@ -80,7 +80,6 @@ mod native {
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const LAYER_FILES: &str = include_str!("../layer-workspace-files.txt");
-    const LAYER_VERIFY: &str = "verify-compile-layer.py";
     const INTERFACE_SELECTION: &str = "tools/scripts/report/lean-report-selection.py";
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
@@ -771,8 +770,6 @@ mod native {
         config: &Path,
         args: &[OsString],
     ) -> Result<Command> {
-        let verifier = package.join(LAYER_VERIFY);
-        require_file(&verifier)?;
         let mut reader = managed_reader(root, package, config, &Entry::VerifyCompileLayer)?;
         reader.args(["--prebuilt", "--"]);
         if env::var_os("STRATALINT_CI_COMPUTE_BUDGET").is_some_and(|path| !path.is_empty())
@@ -1025,6 +1022,10 @@ mod native {
         }
         if let [flag, rest @ ..] = args.as_slice() {
             if flag == "--verify-layer-worker" {
+                if let Err(error) = build_layer::verify_args(rest) {
+                    eprintln!("verify-compile-layer: {error}");
+                    return 2;
+                }
                 let result = env::current_exe()
                     .and_then(|path| path.canonicalize())
                     .map_err(Into::into)

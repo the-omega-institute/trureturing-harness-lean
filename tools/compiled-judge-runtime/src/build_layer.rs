@@ -41,7 +41,7 @@ fn prefer_worker(union: u32, added: u32, best_union: u32, best_added: u32) -> bo
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::{parse, verify, worker};
+pub use native::{parse, verify, verify_args, worker};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -53,7 +53,7 @@ mod native {
     use std::fs::{self, File};
     use std::io::{self, Write};
     use std::path::{Component, Path};
-    use std::process::{Command, ExitStatus, Stdio};
+    use std::process::{Command, ExitStatus};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -247,33 +247,82 @@ mod native {
         Ok(None)
     }
 
-    pub fn verify(package: &Path, args: &[OsString]) -> Result<Option<ExitStatus>> {
-        let output = Command::new("python3")
-            .args(["-I", "-B"])
-            .arg(package.join("verify-compile-layer.py"))
-            .args(args)
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !output.status.success() {
-            return Ok(Some(output.status));
+    pub fn verify_args(args: &[OsString]) -> Result<(Option<usize>, Vec<String>)> {
+        let mut stage = None;
+        let mut targets = Vec::new();
+        let mut artifacts = false;
+        let mut tokens = args
+            .iter()
+            .map(|s| s.to_str().ok_or("expected UTF-8 arguments"))
+            .peekable();
+        while let Some(arg) = tokens.next() {
+            let arg = arg?;
+            let (key, inline) = arg
+                .split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            let missing = if key == "--target" {
+                "argument --target: expected at least one argument"
+            } else {
+                "missing option value"
+            };
+            let value = match inline {
+                Some(v) => v,
+                None => tokens.next().ok_or(missing)??,
+            };
+            if inline.is_none() && value.starts_with('-') && value != "-" {
+                return Err(missing.into());
+            }
+            match key {
+                "--artifacts" => artifacts = true,
+                "--stage" => {
+                    stage = Some(
+                        STAGES
+                            .iter()
+                            .position(|s| *s == value)
+                            .ok_or("unknown compiler stage")?,
+                    )
+                }
+                "--target" => {
+                    targets.push(value.to_owned());
+                    if inline.is_none() {
+                        while matches!(tokens.peek(),Some(Ok(v)) if !v.starts_with('-')) {
+                            targets.push(tokens.next().unwrap()?.to_owned());
+                        }
+                    }
+                }
+                _ => return Err(format!("unknown verification option: {key}").into()),
+            }
         }
-        let mut observed: Value = serde_json::from_slice(&output.stdout)?;
-        let source = observed["source"]
-            .as_str()
-            .ok_or("expected a source commit")?
-            .to_owned();
-        let rows: BTreeMap<String, Value> = serde_json::from_value(observed["modules"].take())?;
+        if !artifacts {
+            return Err("expected --artifacts DIR".into());
+        }
+        Ok((stage, targets))
+    }
+
+    fn observe(
+        package: &Path,
+        targets: &[String],
+        building: bool,
+    ) -> Result<(String, BTreeMap<String, Value>)> {
+        use crate::{layer_graph::runtime as graph, layer_workspace::runtime as workspace};
+        let source = graph::checkout()?;
+        let modules = workspace::modules(package, targets.is_empty())?;
+        let mut rows = BTreeMap::new();
+        for (name, imports) in graph::imports(&modules, targets)? {
+            let module = modules.get(&name).ok_or("unregistered compiler module")?;
+            let mut row = json!({"package": module["package"], "imports": imports});
+            if building {
+                row["variants"] = workspace::variants(&name, module)?;
+            }
+            rows.insert(name, row);
+        }
+        Ok((source, rows))
+    }
+
+    pub fn verify(package: &Path, args: &[OsString]) -> Result<Option<ExitStatus>> {
+        let (stage, targets) = verify_args(args)?;
+        let (source, rows) = observe(package, &targets, false)?;
         let layers = partition(&rows)?;
-        let stage = match observed.get("stage").ok_or("missing compiler stage")? {
-            Value::Null => None,
-            Value::String(name) => Some(
-                STAGES
-                    .iter()
-                    .position(|s| s == name)
-                    .ok_or("unknown compiler stage")?,
-            ),
-            _ => return Err("invalid compiler stage".into()),
-        };
         let mut roots = Vec::new();
         for (index, layer) in layers.iter().enumerate() {
             if verify_stage(stage, index) {
@@ -296,6 +345,32 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn verification_accepts_scoped_requests_and_rejects_missing_values() {
+            let parse = |args: &str| {
+                verify_args(
+                    &args
+                        .split_whitespace()
+                        .map(OsString::from)
+                        .collect::<Vec<_>>(),
+                )
+            };
+            assert_eq!(parse("--artifacts a").unwrap(), (None, vec![]));
+            let (stage, targets) =
+                parse("--target A B --artifacts=a --stage 0 --target C").unwrap();
+            assert_eq!(stage, Some(1));
+            assert_eq!(targets, ["A", "B", "C"]);
+            for invalid in [
+                "--stage 0",
+                "--artifacts a --stage 4",
+                "--artifacts a --target",
+                "--target --artifacts a",
+                "--art a",
+            ] {
+                assert!(parse(invalid).is_err());
+            }
+        }
 
         #[test]
         fn verification_keeps_errors_and_forbids_rebuilding() {
@@ -433,7 +508,7 @@ mod native {
         INTERRUPTED.store(true, Ordering::Relaxed);
     }
 
-    fn archive(encoder: &Path, destination: &Path, plan: &Value) -> Result<()> {
+    fn archive(destination: &Path, plan: &Value) -> Result<()> {
         let parent = destination.parent().unwrap();
         fs::create_dir_all(parent)?;
         // Keep the file on the destination filesystem. While encoding, let TERM
@@ -447,25 +522,8 @@ mod native {
             }
         }
         let candidate = tempfile::NamedTempFile::new_in(parent)?;
-        let mut child = Command::new("python3")
-            .args(["-I", "-B"])
-            .arg(encoder)
-            .arg("encode")
-            .stdin(Stdio::piped())
-            .stdout(candidate.reopen()?)
-            .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let sent = serde_json::to_writer(&mut input, plan);
-        drop(input);
-        let status = child.wait()?;
-        if !publish_layer(
-            status.success() && sent.is_ok(),
-            INTERRUPTED.load(Ordering::Relaxed),
-        ) {
-            return Err(
-                format!("stage archive was interrupted or the encoder exited {status}").into(),
-            );
-        }
+        let encoded =
+            crate::layer_archive::runtime::encode(candidate.reopen()?, plan, &INTERRUPTED);
         // Match the historical regular output file's mode under the caller's umask.
         use std::os::unix::fs::PermissionsExt;
         let mask = unsafe { libc::umask(0) };
@@ -473,25 +531,22 @@ mod native {
         candidate
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o666 & !u32::from(mask)))?;
+        if !publish_layer(encoded.is_ok(), INTERRUPTED.load(Ordering::Relaxed)) {
+            encoded?;
+            return Err("stage archive was interrupted".into());
+        }
         candidate.persist(destination)?;
         Ok(())
     }
 
     pub fn worker(package: &Path, args: &[OsString]) -> Result<()> {
         let (stage, artifacts, targets) = parse(args)?;
-        let observer = package.join("build-compile-layer.py");
-        let output = Command::new("python3")
-            .args(["-I", "-B"])
-            .arg(&observer)
-            .arg("observe")
-            .args(targets)
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !output.status.success() {
-            return Err(format!("compiler workspace observation exited {}", output.status).into());
-        }
-        let mut observed: Value = serde_json::from_slice(&output.stdout)?;
-        let rows: BTreeMap<String, Value> = serde_json::from_value(observed["modules"].take())?;
+        let targets = targets
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let (source, rows) = observe(package, &targets, true)?;
+        let observed = crate::layer_workspace::runtime::config()?;
         let layers = partition(&rows)?;
         let rows: Vec<_> = rows.iter().collect();
         let layer = &layers[stage];
@@ -509,9 +564,6 @@ mod native {
             })
             .collect();
         let partition = format!("{:x}", Sha256::digest(format!("[{}]", scope.join(", "))));
-        let source = observed["source"]
-            .as_str()
-            .ok_or("expected a source commit")?;
         println!(
             "LEAN_COMPILE_LAYER stage={stage} source={source} modules={} roots={}",
             layer.owned.len(),
@@ -527,7 +579,6 @@ mod native {
             "stage": stage, "partition": partition,
         });
         archive(
-            &observer,
             &artifacts.join(format!("{stage}.tar.gz")),
             &json!({"identity": identity, "paths": paths}),
         )

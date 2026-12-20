@@ -93,6 +93,10 @@ def verification_boundaries(executable):
 
         args = ["--artifacts", root, "--target"]
         yield "help", 1, verify("--help")
+        yield "unknown before help", 1, verify("--artifacts", root, "--unknown", "--help")
+        yield "opaque directory", 0, verify("--artifacts", b"out\xff", "--target", "D5.Test")
+        yield "inline opaque directory", 0, verify(b"--artifacts=out\xff", "--target", "D5.Test")
+        yield "negative decimal", 1, verify(*args, "-\u0661")
         yield "missing target", 2, verify(*args, "--help")
         for target in [("-1",), ("D5.Test", "-")]:
             yield str(target), 42, verify(*args, *target, FAIL="rev-parse")

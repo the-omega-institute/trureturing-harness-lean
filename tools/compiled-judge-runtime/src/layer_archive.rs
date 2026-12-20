@@ -26,7 +26,7 @@ pub(crate) mod runtime {
     use std::ffi::CString;
     use std::fs::File;
     use std::io::{self, BufWriter, Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -40,14 +40,25 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn child(parent: &File, part: &str, directory: bool) -> Result<File> {
-        let name = CString::new(part)?;
-        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        if directory {
-            flags |= libc::O_DIRECTORY;
-        }
-        // SAFETY: parent and the terminated name live across openat. No creation flags.
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    // Traversal needs search permission, not permission to list directory entries.
+    #[cfg(target_os = "macos")]
+    const TRAVERSE: i32 = libc::O_SEARCH;
+    #[cfg(target_os = "linux")]
+    const TRAVERSE: i32 = libc::O_PATH;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const TRAVERSE: i32 = libc::O_RDONLY;
+
+    fn open_at(parent: RawFd, path: &Path, directory: bool) -> Result<File> {
+        let name = CString::new(path.as_os_str().as_encoded_bytes())?;
+        let access = if directory {
+            // O_DIRECTORY also excludes O_PATH handles to symlinks on Linux.
+            TRAVERSE | libc::O_DIRECTORY
+        } else {
+            libc::O_RDONLY | libc::O_NONBLOCK
+        };
+        let flags = access | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // SAFETY: parent is AT_FDCWD or a live directory fd. No creation flags.
+        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
         if fd < 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -62,7 +73,7 @@ pub(crate) mod runtime {
         let mut dir = build.try_clone()?;
         let mut parts = name.split('/').peekable();
         while let Some(part) = parts.next() {
-            dir = child(&dir, part, parts.peek().is_some())?;
+            dir = open_at(dir.as_raw_fd(), Path::new(part), parts.peek().is_some())?;
         }
         if !dir.metadata()?.is_file() {
             return Err(format!("unsupported Lake artifact: {name}").into());
@@ -186,8 +197,9 @@ pub(crate) mod runtime {
         let mut hashes = BTreeMap::new();
         let mut bytes = 0u64;
         if !paths.is_empty() {
-            let lake = child(&File::open(root)?, ".lake", true)?;
-            let build = child(&lake, "build", true)?;
+            let root = open_at(libc::AT_FDCWD, root, true)?;
+            let lake = open_at(root.as_raw_fd(), Path::new(".lake"), true)?;
+            let build = open_at(lake.as_raw_fd(), Path::new("build"), true)?;
             let mut buffer = vec![0; 64 * 1024];
             for path in paths {
                 check(interrupted)?;
@@ -232,7 +244,7 @@ pub(crate) mod runtime {
         }
 
         fn archive(root: &Path, paths: &[&str]) -> Result<Vec<u8>> {
-            let temp = tempfile::NamedTempFile::new_in(root)?;
+            let temp = tempfile::NamedTempFile::new()?;
             encode_at(root, temp.reopen()?, &plan(paths), &AtomicBool::new(false))?;
             Ok(fs::read(temp.path())?)
         }
@@ -286,6 +298,36 @@ pub(crate) mod runtime {
             assert_eq!(start(&mut raw, "A", 1 << 33)?, 1536);
             assert_eq!(&raw[512..531], b"19 size=8589934592\n");
             assert_eq!(&raw[1024 + 124..1024 + 136], b"00000000000\0");
+            Ok(())
+        }
+
+        #[test]
+        fn search_only_directories_preserve_bytes_and_reject_links() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let build = root.path().join(".lake/build");
+            fs::create_dir_all(build.join("lib/lean"))?;
+            fs::write(build.join("lib/lean/A.olean"), b"data")?;
+            symlink("lean", build.join("lib/alias"))?;
+            symlink("A.olean", build.join("lib/lean/link"))?;
+            let paths = ["lib/lean/A.olean"];
+            let expected = archive(root.path(), &paths)?;
+            let leaf_dir = build.join("lib/lean");
+            let dirs: Vec<_> = leaf_dir
+                .ancestors()
+                .take_while(|p| p.starts_with(root.path()))
+                .collect();
+            for dir in &dirs {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o111))?;
+            }
+            let result = archive(root.path(), &paths);
+            let intermediate = archive(root.path(), &["lib/alias/A.olean"]);
+            let leaf = archive(root.path(), &["lib/lean/link"]);
+            for dir in dirs.into_iter().rev() {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            assert_eq!(result?, expected);
+            assert!(intermediate.is_err());
+            assert!(leaf.is_err());
             Ok(())
         }
 

@@ -261,7 +261,24 @@ mod native {
         if rest.is_empty() || value.contains(' ') {
             return true;
         }
-        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        // argparse's \d uses Unicode 15.0 decimal digits on Python 3.12.
+        // Each block starts at a character with decimal value zero.
+        const ZEROES: &[u32] = &[
+            0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6,
+            0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
+            0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
+            0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0,
+            0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50,
+            0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec,
+            0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+        ];
+        let digits = |s: &str| {
+            s.chars().all(|ch| {
+                ZEROES
+                    .iter()
+                    .any(|&zero| (ch as u32).wrapping_sub(zero) < 10)
+            })
+        };
         match rest.split_once('.') {
             Some((whole, fraction)) => digits(whole) && !fraction.is_empty() && digits(fraction),
             None => digits(rest),
@@ -272,26 +289,36 @@ mod native {
         let mut stage = None;
         let mut targets = Vec::new();
         let mut artifacts = false;
-        let mut tokens = args
-            .iter()
-            .map(|s| s.to_str().ok_or("expected UTF-8 arguments"))
-            .peekable();
+        // The recovered artifacts directory is a required opaque argument.
+        // Only option syntax and target names are inspected by the verifier.
+        let mut tokens = args.iter().map(|s| s.to_string_lossy()).peekable();
+        let mut unknown = None;
         while let Some(arg) = tokens.next() {
-            let arg = arg?;
+            let arg = arg.as_ref();
             if matches!(arg, "-h" | "--help") {
                 return Ok(Verification::Help);
+            }
+            if arg == "--" {
+                return Err("unrecognized arguments: --".into());
             }
             let (key, inline) = arg
                 .split_once('=')
                 .map_or((arg, None), |(k, v)| (k, Some(v)));
+            if !matches!(key, "--artifacts" | "--stage" | "--target") {
+                unknown.get_or_insert_with(|| arg.to_owned());
+                continue;
+            }
             let missing = if key == "--target" {
                 "argument --target: expected at least one argument"
             } else {
                 "missing option value"
             };
-            let value = match inline {
-                Some(v) => v,
-                None => tokens.next().ok_or(missing)??,
+            let next;
+            let value = if let Some(value) = inline {
+                value
+            } else {
+                next = tokens.next().ok_or(missing)?;
+                next.as_ref()
             };
             if inline.is_none() && !verify_value(value) {
                 return Err(missing.into());
@@ -309,8 +336,8 @@ mod native {
                 "--target" => {
                     targets.push(value.to_owned());
                     if inline.is_none() {
-                        while matches!(tokens.peek(), Some(Ok(v)) if verify_value(v)) {
-                            targets.push(tokens.next().unwrap()?.to_owned());
+                        while tokens.peek().is_some_and(|v| verify_value(v)) {
+                            targets.push(tokens.next().unwrap().into_owned());
                         }
                     }
                 }
@@ -319,6 +346,9 @@ mod native {
         }
         if !artifacts {
             return Err("expected --artifacts DIR".into());
+        }
+        if let Some(arg) = unknown {
+            return Err(format!("unrecognized arguments: {arg}").into());
         }
         Ok(Verification::Run(stage, targets))
     }

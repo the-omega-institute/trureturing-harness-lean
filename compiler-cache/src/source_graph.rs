@@ -73,7 +73,7 @@ pub mod runtime {
         fs,
         io::{self, Seek, Write},
         path::{Component, Path, PathBuf},
-        process::{Command, ExitCode, Stdio},
+        process::{Command, ExitCode, Output, Stdio},
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -198,10 +198,25 @@ pub mod runtime {
     }
 
     pub(crate) fn interface_config(root: &Path) -> Result<PathBuf> {
-        Ok(interface_binding(root)?.map_or_else(|| PathBuf::from(INTERFACE), |b| b.config_dir))
+        interface_config_with(root, interface_output)
     }
 
-    fn interface_binding(root: &Path) -> Result<Option<Binding>> {
+    fn interface_output(command: &mut Command) -> Result<Output> {
+        Ok(command.output()?)
+    }
+
+    pub(crate) fn interface_config_with(
+        root: &Path,
+        run: impl FnMut(&mut Command) -> Result<Output>,
+    ) -> Result<PathBuf> {
+        let binding = interface_binding(root, run)?;
+        Ok(binding.map_or_else(|| PathBuf::from(INTERFACE), |b| b.config_dir))
+    }
+
+    fn interface_binding(
+        root: &Path,
+        mut run: impl FnMut(&mut Command) -> Result<Output>,
+    ) -> Result<Option<Binding>> {
         let default = root.join(".config/mise/conf.d");
         let profile = "reg-interface.toml";
         if !default.join(profile).is_file() {
@@ -216,8 +231,8 @@ pub mod runtime {
                     .map(PathBuf::from)
                     .unwrap_or(default)
                     .canonicalize()?;
-                let selection = Command::new("mise")
-                    .arg("-C")
+                let mut mise = Command::new("mise");
+                mise.arg("-C")
                     .arg(&config)
                     .args([
                         "which",
@@ -229,15 +244,15 @@ pub mod runtime {
                     .env(
                         "MISE_CEILING_PATHS",
                         config.parent().ok_or("missing config parent")?,
-                    )
-                    .output()?;
+                    );
+                let selection = run(&mut mise)?;
                 if !selection.status.success() {
                     return Err("cannot resolve the Reg inventory".into());
                 }
                 OsString::from(std::str::from_utf8(&selection.stdout)?.trim_end_matches('\n'))
             }
         };
-        let result = Command::new(binary).arg(root).output()?;
+        let result = run(Command::new(binary).arg(root))?;
         if !result.status.success() {
             return Err(format!(
                 "Reg inventory failed: {}",
@@ -418,7 +433,7 @@ pub mod runtime {
         } else {
             None
         };
-        let binding = interface_binding(&root)?;
+        let binding = interface_binding(&root, interface_output)?;
         let interface = binding
             .as_ref()
             .map_or(Path::new(INTERFACE), |b| b.source_dir.as_path());

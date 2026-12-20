@@ -1,4 +1,4 @@
-//! The publisher journal is best effort. Its failure must not change the preflight decision.
+//! Journal failures must not change preflight or sparse selection decisions.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -17,6 +17,15 @@ pub(super) fn exit_code(interrupt: bool, terminate: bool) -> u8 {
     } else {
         2
     }
+}
+
+// ASCII letters, digits, underscore, dot and hyphen.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (97 <= byte <= 122 || 65 <= byte <= 90 || 48 <= byte <= 57
+        || byte == 95 || byte == 46 || byte == 45),
+))]
+fn script_byte(byte: u8) -> bool {
+    matches!(byte, 97..=122 | 65..=90 | 48..=57 | 95 | 46 | 45)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -57,7 +66,7 @@ pub(super) mod runtime {
             .filter(|s| !s.is_empty())
     }
 
-    fn log_path(root: &Path) -> io::Result<PathBuf> {
+    fn log_path(root: &Path, script: &str) -> io::Result<PathBuf> {
         let directory = if let Some(value) = setting("LOG_DIR") {
             let path = PathBuf::from(value);
             match (path.strip_prefix("~"), env::var_os("HOME")) {
@@ -80,46 +89,87 @@ pub(super) mod runtime {
             .recursive(true)
             .mode(0o700)
             .create(&directory)?;
-        Ok(directory.join("lean-cache-publish.jsonl"))
+        Ok(directory.join(format!("{script}.jsonl")))
     }
 
     pub struct Journal {
         path: Option<PathBuf>,
         start: Instant,
         context: Value,
+        operation: &'static str,
+        mode: String,
     }
 
     impl Journal {
         pub fn start() -> Self {
-            let start = Instant::now();
             let root = env::current_dir().unwrap_or_default();
             let parent = setting("RUN_ID").or_else(|| setting("PARENT_RUN_ID"));
+            Self::begin(
+                "lean-cache-publish",
+                &root,
+                "publish",
+                "production",
+                None,
+                parent,
+            )
+        }
+
+        pub fn start_selection(mode: &str) -> Option<Self> {
+            let script = setting("SCRIPT")?;
+            if !script.bytes().all(super::script_byte) {
+                diagnostic("initialize", "ValueError");
+                return None;
+            }
+            let root = setting("REPOSITORY")
+                .map_or_else(env::current_dir, std::path::absolute)
+                .map_err(|e| diagnostic("initialize", error_kind(&e)))
+                .ok()?;
+            // The observer continues the maintenance run supplied by its launcher.
+            Some(Self::begin(
+                &script,
+                &root,
+                "select-base",
+                mode,
+                setting("RUN_ID"),
+                setting("PARENT_RUN_ID"),
+            ))
+        }
+
+        fn begin(
+            script: &str,
+            root: &Path,
+            operation: &'static str,
+            mode: &str,
+            run_id: Option<String>,
+            parent: Option<String>,
+        ) -> Self {
+            let start = Instant::now();
             let pid = |name| setting(name).map(|s| s.parse::<i64>()).transpose();
             let (owner, parent_pid) = match (pid("OWNER_PID"), pid("PARENT_PID")) {
                 (Ok(o), Ok(p)) => (o, p),
                 _ => (None, None),
             };
             let context = json!({
-                "schema":1,"script":"lean-cache-publish","repository":root.to_string_lossy(),
+                "schema":1,"script":script,"repository":root.to_string_lossy(),
                 "pid":owner.filter(|id|*id!=0).unwrap_or_else(||std::process::id().into()),
                 "parent_pid":parent_pid.or_else(||if owner.is_none(){rustix::process::getppid().map(|id|i64::from(id.as_raw_nonzero().get()))}else{None}),
-                "run_id":uuid::Uuid::new_v4().simple().to_string(),"parent_run_id":parent
+                "run_id":run_id.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()),
+                "parent_run_id":parent
             });
-            let path = log_path(&root)
+            let path = log_path(root, script)
                 .map_err(|e| diagnostic("initialize", error_kind(&e)))
                 .ok();
             let log = Self {
                 path,
                 start,
                 context,
+                operation,
+                mode: mode.to_owned(),
             };
-            log.emit(
-                "run_started",
-                json!({"action":"lean-cache-publish","operation":null}),
-            );
+            log.emit("run_started", json!({"action":script,"operation":null}));
             log.emit(
                 "operation_started",
-                json!({"mode":"production","action":"publish","operation":"publish"}),
+                json!({"mode":mode,"action":operation,"operation":operation}),
             );
             log
         }
@@ -162,15 +212,38 @@ pub(super) mod runtime {
         }
 
         pub fn finish(&self, status: &str, kind: &str, code: u8) {
+            let category = if status == "interrupted" {
+                "cancellation"
+            } else {
+                kind
+            };
+            self.complete(status, Some(kind), category, code);
+        }
+
+        pub fn finish_selection(&self, status: &str, kind: Option<&str>, code: u8) {
+            // The Release observer uses the fallback category even for hit and miss.
+            let category = match kind {
+                Some("TimeoutError" | "TimeoutExpired") => "timeout",
+                Some("KeyboardInterrupt" | "ReleaseInterrupted") => "cancellation",
+                Some(name) => name,
+                None => "failure",
+            };
+            self.complete(status, kind, category, code);
+        }
+
+        fn complete(&self, status: &str, kind: Option<&str>, category: &str, code: u8) {
             let mut fields = json!({
-                "status":status,"outcome":status,"reason_code":kind,
-                "error_type":if status=="interrupted"{"cancellation"}else{kind},
-                "mode":"production","action":"publish","operation":"publish"
+                "status":status,"outcome":status,"error_type":category,
+                "mode":self.mode,"action":self.operation,"operation":self.operation
             });
             let mut operation = fields.clone();
-            operation["transport"] = json!("publish");
+            if let Some(reason) = kind {
+                operation["reason_code"] = json!(reason);
+            }
+            operation["transport"] = json!(self.operation);
             operation["phase"] = json!("preflight");
             self.emit("operation_finished", operation);
+            fields["reason_code"] = json!(kind);
             fields["exit_code"] = json!(code);
             fields["stage"] = json!("preflight");
             fields["duration_seconds"] =

@@ -139,7 +139,7 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn regular(spool: &Path, name: &str) -> Result<PathBuf> {
+    pub(crate) fn regular(spool: &Path, name: &str) -> Result<PathBuf> {
         let plain = name.strip_suffix(".gz").unwrap_or(name);
         if !plain
             .strip_suffix(".statement")

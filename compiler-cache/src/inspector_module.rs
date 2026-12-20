@@ -37,15 +37,15 @@ pub(crate) mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    const RAW: &str = "raw-lean-report.json";
-    const MATERIALS: &str = "raw-lean-report.json.materials.zip";
-    const ORIGIN: &str = "raw-lean-report.json.provenance.json";
+    pub(crate) const RAW: &str = "raw-lean-report.json";
+    pub(crate) const MATERIALS: &str = "raw-lean-report.json.materials.zip";
+    pub(crate) const ORIGIN: &str = "raw-lean-report.json.provenance.json";
 
-    fn read(path: &Path) -> Result<Value> {
+    pub(crate) fn read(path: &Path) -> Result<Value> {
         read_json(&fs::read(path).map_err(|e| io_message(&e, path))?)
     }
 
-    fn dependencies(inputs: &mut InspectorSelection, utility: &Path) -> Result<()> {
+    pub(crate) fn dependencies(inputs: &mut InspectorSelection, utility: &Path) -> Result<()> {
         let allowed: BTreeSet<_> = inputs.dependencies()?.into_iter().collect();
         let mut file = utility.as_os_str().to_owned();
         file.push(".sources.json");
@@ -75,7 +75,7 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn projection(root: &Path, name: &str) -> Result<Value> {
+    pub(crate) fn projection(root: &Path, name: &str) -> Result<Value> {
         let v = read(
             &root
                 .join(".lake/build/lean-inspector/judge-inputs")
@@ -110,7 +110,7 @@ pub(crate) mod runtime {
             .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
     }
 
-    fn binding(row: &Value, record: &Value) -> Result<()> {
+    pub(crate) fn binding(row: &Value, record: &Value) -> Result<()> {
         let same = Some(&row["source_path"]) == record.get("source_path");
         let obligations = record.get("utilities").ok_or("'utilities'")?;
         let expected = match obligations {
@@ -148,7 +148,7 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn verify_materials(path: &Path, row: &Value) -> Result<()> {
+    pub(crate) fn verify_materials(path: &Path, row: &Value) -> Result<()> {
         use rawzip::{CompressionMethod, ZipArchive};
         let source = row["source_path"].as_str().ok_or("invalid source path")?;
         let mut references: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
@@ -197,7 +197,7 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn append(variable: &str, event: String) -> Result<()> {
+    pub(crate) fn append(variable: &str, event: String) -> Result<()> {
         if let Some(path) = optional(variable) {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -210,7 +210,7 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn work(operation: &str, name: &str) -> Result<()> {
+    pub(crate) fn work(operation: &str, name: &str) -> Result<()> {
         append(
             "STRATALINT_INSPECTOR_MODULE_WORK",
             format!(
@@ -220,7 +220,7 @@ pub(crate) mod runtime {
         )
     }
 
-    fn package(directory: &Path, output: &Path) -> Result<()> {
+    pub(crate) fn package(directory: &Path, output: &Path) -> Result<()> {
         let artifact = directory.join("module.zip");
         let mut archive = Writer::new(&artifact)?;
         for member in [RAW, MATERIALS, ORIGIN] {
@@ -229,6 +229,43 @@ pub(crate) mod runtime {
         archive.finish()?;
         fs::rename(&artifact, output)
             .map_err(|e| format!("{} -> '{}'", io_message(&e, &artifact), output.display()))?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_report(dir: &Path, name: &str, utility: &Path) -> Result<usize> {
+        let report = dir.join(RAW);
+        let raw = fs::read(&report)?;
+        let row = crate::inspector_rows::validated_row(&raw)?;
+        verify_materials(&dir.join(MATERIALS), &row)?;
+        if row["module"] != name {
+            return Err("native module binding mismatch".into());
+        }
+        binding(&row, &read(utility)?)?;
+        let origin = fs::read(dir.join(ORIGIN))?;
+        crate::inspector_rows::validate_origin(&raw, &origin, &row)?;
+        Ok(row["declarations"]
+            .as_array()
+            .ok_or("invalid declarations")?
+            .len())
+    }
+
+    pub(crate) fn origin(inputs: &mut InspectorSelection, executable: &Path) -> Result<Value> {
+        let fingerprint = inputs.fingerprint()?;
+        let inspector = digest(executable)?;
+        Ok(json!({"producer_sources_sha256":fingerprint,"inspector_executable_sha256":inspector}))
+    }
+
+    pub(crate) fn write_origin(
+        dir: &Path,
+        name: &str,
+        origin: &Value,
+        projection: &Value,
+    ) -> Result<()> {
+        let mut record = origin.clone();
+        record["module"] = json!(name);
+        record["report_sha256"] = json!(digest(&dir.join(RAW))?);
+        record["input_projection"] = projection.clone();
+        fs::write(dir.join(ORIGIN), canonical(&record))?;
         Ok(())
     }
 
@@ -286,27 +323,10 @@ pub(crate) mod runtime {
             let report = dir.join(RAW);
             phase_with(log, "native-materials", &context, || {
                 crate::inspector_compact::runtime::compact(&spool_report, &spool, &report)?;
-                let fingerprint = inputs.fingerprint()?;
-                let executable_sha = digest(executable)?;
-                let origin = json!({"producer_sources_sha256":fingerprint, "inspector_executable_sha256":executable_sha,
-                    "module":name,"report_sha256":digest(&report)?,"input_projection":projection});
-                fs::write(dir.join(ORIGIN), canonical(&origin))?;
-                Ok(())
+                write_origin(&dir, name, &origin(&mut inputs, executable)?, &projection)
             })?;
             let count = phase_with(log, "native-validation", &context, || {
-                let raw = fs::read(&report)?;
-                let row = crate::inspector_rows::validated_row(&raw)?;
-                verify_materials(&dir.join(MATERIALS), &row)?;
-                if row["module"] != name {
-                    return Err("native module binding mismatch".into());
-                }
-                binding(&row, &read(utility)?)?;
-                let origin = fs::read(dir.join(ORIGIN))?;
-                crate::inspector_rows::validate_origin(&raw, &origin, &row)?;
-                Ok(row["declarations"]
-                    .as_array()
-                    .ok_or("invalid declarations")?
-                    .len())
+                validate_report(&dir, name, utility)
             })?;
             phase_with(log, "native-package", &context, || package(&dir, output))?;
             Ok(count)

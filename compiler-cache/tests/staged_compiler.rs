@@ -8850,7 +8850,18 @@ esac
 #[test]
 #[ignore = "requires the assembled compiler-cache Release layout"]
 fn protected_check_runs_through_publication_cli() {
-    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tool(fixture: &Fixture, name: &str, script: &str) {
+        let path = fixture.file(name, script);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let legacy = std::env::var_os("STAGED_LEGACY").is_some_and(|v| v == "1");
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap_or_else(|| {
+        assert!(!legacy, "STAGED_LEGACY=1 requires the #201 package binary");
+        env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()
+    });
     let source = "a".repeat(40);
     let version = format!("lean-modules-{source}");
     let schema = "lean-module-shards-v1";
@@ -8872,19 +8883,29 @@ fn protected_check_runs_through_publication_cli() {
     let asset_url = format!(
         "https://github.com/the-omega-institute/trureturing/releases/download/{version}/candidate-index.json"
     );
+    let api_url = "https://api.github.com/repos/the-omega-institute/trureturing/releases/assets/3";
 
-    for (case, matches, published_shard, status) in [
-        ("absent", true, None, Some(false)),
-        ("complete", true, Some("uploaded"), Some(true)),
-        ("shard-absent", true, None, Some(false)),
-        ("shard-conflict", true, Some("starter"), None),
-        ("mismatch", false, None, None),
+    for (case, published_shard, status) in [
+        ("absent", None, Some(false)),
+        ("complete", Some("uploaded"), Some(true)),
+        ("shard-absent", None, Some(false)),
+        ("shard-conflict", Some("starter"), None),
+        ("mismatch", None, None),
+        ("corrupt-index", Some("uploaded"), None),
+        ("malformed-index", Some("uploaded"), None),
+        ("duplicate-field", Some("uploaded"), None),
+        ("wrong-source", Some("uploaded"), None),
+        ("forbidden", None, None),
+        ("public-forbidden", Some("uploaded"), Some(true)),
+        ("rate-limit", None, None),
+        ("cache-hit", Some("uploaded"), Some(true)),
+        ("cache-miss", Some("uploaded"), Some(true)),
+        ("cache-invalid", Some("uploaded"), Some(true)),
     ] {
-        let fixture = Fixture::new(case);
-        fixture.file("sitecustomize.py", http_fixture());
+        let fixture = Fixture::new(&format!("staged-{case}"));
         let plan_path = fixture.file("plan.json", serde_json::to_vec(&plan).unwrap());
         let trace = fixture.0.join("http.log");
-        let outputs = fixture.0.join("github-output");
+        let outputs = fixture.file("github-output", "");
         let mut index = plan.clone();
         index["targets"]["D5.Probe"]["shard"] = json!("split");
         index["shards"] = json!({
@@ -8892,10 +8913,20 @@ fn protected_check_runs_through_publication_cli() {
                       "asset": "shard.tar.gz", "bytes": 123, "sha256": shard_sha}
         });
         index["compiler_imports_verified"] = json!(1);
-        if !matches {
+        if case == "mismatch" {
             index["targets"]["D5.Probe"]["deps"] = json!(["D5.Other"]);
         }
-        let index = serde_json::to_vec(&index).unwrap();
+        if case == "wrong-source" {
+            index["source"] = json!("c".repeat(40));
+        }
+        let mut index = serde_json::to_vec(&index).unwrap();
+        if case == "malformed-index" {
+            index.truncate(1);
+        }
+        if case == "duplicate-field" {
+            // Both first-wins and last-wins decoders would accept this index.
+            index.splice(1..1, br#""kind":"compiler","#.iter().copied());
+        }
         let index_digest = format!("{:x}", Sha256::digest(&index));
         let mut assets = vec![
             json!({"name": "candidate-index.json", "id": 3, "state": "uploaded",
@@ -8906,28 +8937,107 @@ fn protected_check_runs_through_publication_cli() {
                                "size": 123, "digest": format!("sha256:{shard_sha}")}));
         }
         let release = json!({"id": 1, "tag_name": version, "draft": false, "assets": assets});
-        let catalog = if case == "absent" {
-            response(404, br#"{"status":"404"}"#)
-        } else {
-            response(200, &serde_json::to_vec(&release).unwrap())
+        let catalog = match case {
+            "absent" => response(404, br#"{"status":"404"}"#),
+            "forbidden" => response(403, br#"{"message":"denied"}"#),
+            "rate-limit" => response(403, br#"{"message":"rate limit exceeded"}"#),
+            _ => response(200, &serde_json::to_vec(&release).unwrap()),
         };
-        let routes =
-            json!({catalog_url.clone(): catalog, asset_url.clone(): response(200, &index)});
-        let wire = fixture.file("routes.json", serde_json::to_vec(&routes).unwrap());
-        let output = Command::new(&executable)
+        let mut damaged = index.clone();
+        damaged[0] = b' ';
+        let asset = match case {
+            "public-forbidden" => response(403, b"denied"),
+            "corrupt-index" => response(200, &damaged),
+            _ => response(200, &index),
+        };
+        let api = response(200, &index);
+        let mut command = Command::new(&executable);
+        command
+            .env_clear()
             .args(["check-staged-compiler", "--repository"])
             .arg(&fixture.0)
             .arg("--plan")
             .arg(plan_path)
-            .env("PYTHONPATH", &fixture.0)
-            .env("STAGED_HTTP_FIXTURE", wire)
+            .env("STAGED_FIXTURE", &fixture.0)
             .env("STAGED_HTTP_TRACE", &trace)
             .env("GITHUB_OUTPUT", &outputs)
             .env("STRATALINT_CACHE_REPO", "the-omega-institute/trureturing")
-            .env("GH_TOKEN", "fixture")
-            .env_remove("LEAN_MODULE_ACTIONS_CACHE")
-            .output()
-            .unwrap();
+            .env("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS", "15")
+            .env("GH_TOKEN", "fixture");
+        let python = fixture.0.join("called-python");
+        if legacy {
+            tool(&fixture, "curl", "#!/bin/sh\nexit 88\n");
+            fixture.file("sitecustomize.py", http_fixture());
+            let routes =
+                json!({catalog_url.clone(): catalog, asset_url.clone(): asset, (api_url): api});
+            let wire = fixture.file("routes.json", serde_json::to_vec(&routes).unwrap());
+            let path = std::env::var_os("PATH").unwrap();
+            let search = std::iter::once(fixture.0.clone()).chain(std::env::split_paths(&path));
+            command
+                .env("PATH", std::env::join_paths(search).unwrap())
+                .env("PYTHONPATH", &fixture.0)
+                .env("STAGED_HTTP_FIXTURE", wire);
+        } else {
+            command
+                .env("PATH", &fixture.0)
+                .env("STAGED_CATALOG_URL", &catalog_url)
+                .env("STAGED_ASSET_URL", &asset_url)
+                .env("STAGED_API_URL", api_url);
+            for name in ["python", "python3"] {
+                tool(
+                    &fixture,
+                    name,
+                    "#!/bin/sh\n: > \"$STAGED_FIXTURE/called-python\"\nexit 85\n",
+                );
+            }
+            tool(&fixture, "curl", include_str!("fixtures/staged_curl.sh"));
+            for (name, reply) in [
+                ("catalog.http", catalog),
+                ("asset.http", asset),
+                ("api.http", api),
+            ] {
+                let body = reply[1].as_str().unwrap();
+                fixture.file(
+                    name,
+                    format!(
+                        "HTTP/1.1 {} Fixture\r\nContent-Length: {}\r\n\r\n{body}",
+                        reply[0],
+                        body.len()
+                    ),
+                );
+            }
+        }
+        let cached = case.starts_with("cache-");
+        if cached {
+            command.env("LEAN_MODULE_ACTIONS_CACHE", "1");
+            if case != "cache-miss" {
+                fixture.file(
+                    "cache",
+                    if case == "cache-invalid" {
+                        &damaged
+                    } else {
+                        &index
+                    },
+                );
+            }
+            tool(
+                &fixture,
+                "node",
+                r#"#!/bin/sh
+set -eu
+[ "$#" -eq 5 ] || exit 86
+case "$1" in
+    .github/actions/lean-cache-shards/run.mjs|"$STAGED_FIXTURE/.github/actions/lean-cache-shards/run.mjs") ;;
+    *) exit 87 ;;
+esac
+printf '%s %s %s\n' "$2" "$3" "$4" >> "$STAGED_HTTP_TRACE"
+[ -f "$STAGED_FIXTURE/cache" ] || exit 4
+exec /bin/cat "$STAGED_FIXTURE/cache" > "$5"
+"#,
+            );
+        }
+        let output = command.output().unwrap();
+        assert!(!python.exists(), "{case}: unexpected Python observer");
         assert_eq!(
             output.status.code(),
             Some(i32::from(status.is_none())),
@@ -8936,22 +9046,45 @@ fn protected_check_runs_through_publication_cli() {
         );
         assert!(output.stdout.is_empty(), "{case}");
         let mut lines = String::new();
-        if case != "absent" {
+        if status == Some(true) || matches!(case, "shard-absent" | "shard-conflict" | "mismatch") {
             lines.push_str(&format!("candidate_sha256={index_digest}\n"));
         }
         if let Some(complete) = status {
             lines.push_str(&format!("staged_complete={complete}\n"));
         }
         assert_eq!(fs::read_to_string(outputs).unwrap(), lines, "{case}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
         let error = match case {
             "mismatch" => "staged module inputs differ from publication plan: D5.Probe\n",
             "shard-conflict" => "compiler shard conflicts with the staged index: shard.tar.gz\n",
+            "corrupt-index" => "Release asset readback differs from metadata\n",
+            "wrong-source" => "module index identity differs from its version\n",
+            "forbidden" => "HTTP 403: {\"message\":\"denied\"}\n",
+            "rate-limit" => "GitHub rate limit requires 60s beyond the remaining Release budget\n",
+            "malformed-index" if legacy => {
+                "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\n"
+            }
+            "malformed-index" => "EOF while parsing an object at line 1 column 1\n",
+            "duplicate-field" if legacy => "duplicate field in generation index\n",
+            "duplicate-field" => "kind: duplicate JSON field",
             _ => "",
         };
-        assert_eq!(String::from_utf8(output.stderr).unwrap(), error, "{case}");
+        if case == "duplicate-field" && !legacy {
+            assert!(stderr.starts_with(error), "{case}: {stderr}");
+        } else {
+            assert_eq!(stderr, error, "{case}");
+        }
         let mut requests = format!("GET {catalog_url}\n");
-        if case != "absent" {
+        if cached {
+            requests.push_str(&format!(
+                "module-get lean-module-index-{source} {index_digest}\n"
+            ));
+        }
+        if !matches!(case, "absent" | "forbidden" | "rate-limit" | "cache-hit") {
             requests.push_str(&format!("GET {asset_url}\n"));
+        }
+        if case == "public-forbidden" {
+            requests.push_str(&format!("GET {api_url}\n"));
         }
         assert_eq!(fs::read_to_string(trace).unwrap(), requests, "{case}");
     }

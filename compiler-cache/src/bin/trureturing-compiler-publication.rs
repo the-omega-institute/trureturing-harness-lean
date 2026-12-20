@@ -119,6 +119,8 @@ mod progress_scan;
 #[path = "../release_catalog.rs"]
 mod release_catalog;
 
+#[path = "../staged_asset.rs"]
+mod staged_asset;
 #[path = "../staged_compiler.rs"]
 mod staged_compiler;
 

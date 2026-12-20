@@ -257,3 +257,12 @@ pub fn report_cache_probe(
         CacheProbe::Ready
     }
 }
+
+// Only the old root owners can invalidate the Reg products, and only after
+// all the directories have been checked.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (root_package && !still_declared)
+))]
+pub fn retired_report_library(root_package: bool, still_declared: bool) -> bool {
+    root_package && !still_declared
+}

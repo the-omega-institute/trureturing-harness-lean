@@ -398,9 +398,9 @@ pub(super) mod tests {
         let tmp = fixture()?;
         let root = tmp.path();
         let expected = "sha256:e33cdf9c7f7120b98e8c78408953e07f2ecd183006b5606df349b4c212acf43e";
-        let pins = read(root)?;
-        assert_eq!(pins.identity, expected);
-        assert_eq!(pins.mathlib, "a".repeat(40));
+        let snapshot = read(root)?;
+        assert_eq!(snapshot.identity, expected);
+        assert_eq!(snapshot.mathlib, "a".repeat(40));
         fs::write(root.join("lean-toolchain"), [0xffu8])?;
         assert_eq!(read(root)?.identity, expected);
         fs::remove_file(root.join("lean-toolchain"))?;

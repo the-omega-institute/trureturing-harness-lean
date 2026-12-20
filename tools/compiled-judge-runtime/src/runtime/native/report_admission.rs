@@ -1,6 +1,8 @@
 //! Report preflight, in the order used by RunWithWriter in the #226 package.
 use super::*;
 
+mod retirement;
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Failure {
     InstallBusy,
@@ -25,6 +27,7 @@ impl Drop for Guard {
 pub(super) struct Admission {
     _writer: Guard,
     _installation: Option<Guard>,
+    lake: PathBuf,
     pub(super) pins: report_pins::Snapshot,
     pub(super) workspace: Option<report_reg::Pins>,
 }
@@ -88,6 +91,7 @@ fn acquire(root: &Path, config: &Path, guards: &Path) -> std::result::Result<Adm
     Ok(Admission {
         _writer: writer,
         _installation: installation,
+        lake,
         pins,
         workspace,
     })

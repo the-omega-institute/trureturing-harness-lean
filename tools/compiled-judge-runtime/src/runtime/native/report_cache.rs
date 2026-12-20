@@ -67,6 +67,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn recheck_project(&mut self, lake: &Path) {
+        self.project = Warmth::probe(&lake.join("build/lib/lean"));
+    }
+
     pub(super) fn inspect(lake: &Path) -> Self {
         Self {
             mathlib: Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean")),

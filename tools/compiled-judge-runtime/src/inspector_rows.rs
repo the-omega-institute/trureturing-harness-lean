@@ -25,7 +25,7 @@ fn bound_origin(module: bool, report: bool, producer: &[u8], inspector: &[u8]) -
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::validate;
+pub(crate) use runtime::source_row;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -380,7 +380,161 @@ mod runtime {
             )
     }
 
+    // Only source binding needs this projection. Keep template evidence in its
+    // canonical wire form: Value cannot represent arbitrary Python integers.
+    // The report digest always covers the original bytes.
+    pub(crate) fn source_row<'a>(
+        raw: &'a [u8],
+        origin: &[u8],
+    ) -> Result<(Value, Option<&'a [u8]>)> {
+        let Some(start) = template_start(raw) else {
+            return Ok((validate(raw, origin)?, None));
+        };
+        let mut input = &raw[start..];
+        take(&mut input, br#", "information_templates": "#)?;
+        let evidence = input;
+        take(&mut input, br#"{"inventory": "#)?;
+        template_list(&mut input)?;
+        take(&mut input, br#", "records": "#)?;
+        template_list(&mut input)?;
+        take(&mut input, br#", "registered": "#)?;
+        template_list(&mut input)?;
+        take(&mut input, br#", "schema_version": 1}"#)?;
+        let evidence = &evidence[..evidence.len() - input.len()];
+        let projected = [&raw[..start], input].concat();
+        let row = checked(&projected, origin, raw)?;
+        if row.get("information_templates").is_some() {
+            return Err("duplicate template evidence".into());
+        }
+        Ok((row, Some(evidence)))
+    }
+
+    // Walk the exact canonical path. A matching field inside a string,
+    // declaration, or unrelated object must never be projected out.
+    fn template_start(raw: &[u8]) -> Option<usize> {
+        use serde::de::IgnoredAny;
+        fn skip(input: &[u8]) -> Option<&[u8]> {
+            let mut iter = serde_json::Deserializer::from_slice(input).into_iter::<IgnoredAny>();
+            iter.next()?.ok()?;
+            Some(&input[iter.byte_offset()..])
+        }
+        let decl = raw.strip_prefix(br#"{"modules": [{"declarations": "#)?;
+        let imports = skip(decl)?.strip_prefix(br#", "imports": "#)?;
+        let mut rest = skip(imports)?;
+        if let Some(errors) = rest.strip_prefix(br#", "information_registration_errors": "#) {
+            rest = skip(errors)?;
+        }
+        rest.starts_with(br#", "information_templates": "#)
+            .then_some(raw.len() - rest.len())
+    }
+
+    fn take(input: &mut &[u8], prefix: &[u8]) -> Result<()> {
+        *input = input
+            .strip_prefix(prefix)
+            .ok_or("invalid template evidence")?;
+        Ok(())
+    }
+
+    fn template_string(input: &mut &[u8]) -> Result<String> {
+        let mut iter = serde_json::Deserializer::from_slice(input).into_iter::<String>();
+        let text = iter.next().ok_or("missing template string")??;
+        let mut encoded = Vec::new();
+        text.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut encoded,
+            Canonical,
+        ))?;
+        take(input, &encoded)?;
+        Ok(text)
+    }
+
+    fn template_number(input: &mut &[u8]) -> Result<()> {
+        let end = input
+            .iter()
+            .position(|b| matches!(b, b',' | b']' | b'}'))
+            .ok_or("unterminated template number")?;
+        let token = &input[..end];
+        let digits = token.strip_prefix(b"-").unwrap_or(token);
+        if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+            // CPython's decimal conversion limit excludes the sign.
+            if digits.len() > 4300 || (digits[0] == b'0' && token != b"0") {
+                return Err("invalid template integer".into());
+            }
+        } else {
+            let mut value: Value = serde_json::from_slice(token)?;
+            let mut encoded = Vec::new();
+            if !value.is_number() {
+                return Err("invalid template number".into());
+            }
+            encode(&mut value, token, &mut encoded)?;
+            if encoded != token {
+                return Err("noncanonical template number".into());
+            }
+        }
+        *input = &input[end..];
+        Ok(())
+    }
+
+    // One frame per open container. A strict increase of decoded object
+    // keys checks canonical order and uniqueness without a per-object set.
+    fn template_list(input: &mut &[u8]) -> Result<()> {
+        enum Frame {
+            Array,
+            Object(Option<String>),
+        }
+        take(input, b"[")?;
+        let mut stack = vec![Frame::Array];
+        let mut first = true;
+        while let Some(frame) = stack.last_mut() {
+            let close = match frame {
+                Frame::Array => b']',
+                Frame::Object(_) => b'}',
+            };
+            if input.first() == Some(&close) {
+                *input = &input[1..];
+                stack.pop();
+                first = false;
+                continue;
+            }
+            if !first {
+                take(input, b", ")?;
+            }
+            if let Frame::Object(previous) = frame {
+                let key = template_string(input)?;
+                if previous.as_ref().is_some_and(|p| p >= &key) {
+                    return Err("unordered or duplicate template field".into());
+                }
+                *previous = Some(key);
+                take(input, b": ")?;
+            }
+            first = false;
+            match input.first() {
+                Some(b'[' | b'{') => {
+                    stack.push(if input[0] == b'[' {
+                        Frame::Array
+                    } else {
+                        Frame::Object(None)
+                    });
+                    *input = &input[1..];
+                    first = true;
+                }
+                Some(b'"') => {
+                    template_string(input)?;
+                }
+                Some(b't') => take(input, b"true")?,
+                Some(b'f') => take(input, b"false")?,
+                Some(b'n') => take(input, b"null")?,
+                Some(b'-' | b'0'..=b'9') => template_number(input)?,
+                _ => return Err("invalid template item".into()),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(raw: &[u8], origin: &[u8]) -> Result<Value> {
+        checked(raw, origin, raw)
+    }
+
+    fn checked(raw: &[u8], origin: &[u8], wire: &[u8]) -> Result<Value> {
         let mut report: Value = serde_json::from_slice(raw)?;
         if !exact(&report, &["modules", "schema"]) {
             return Err("invalid raw report schema".into());
@@ -400,7 +554,7 @@ mod runtime {
         if !module(&row) {
             return Err("invalid report module".into());
         }
-        if !check_origin(&origin_json(origin)?, &row["module"], raw) {
+        if !check_origin(&origin_json(origin)?, &row["module"], wire) {
             return Err("invalid or incompatible module production origin".into());
         }
         Ok(row)
@@ -445,6 +599,91 @@ mod runtime {
 
         fn check(raw: &[u8]) -> Result<Value> {
             validate(raw, &serde_json::to_vec(&origin(raw))?)
+        }
+
+        fn template_report(field: &str, item: &str) -> Vec<u8> {
+            let mut sample = row();
+            sample["information_templates"] =
+                json!({"schema_version":1,"records":[],"inventory":[],"registered":[]});
+            sample["information_templates"][field] = json!([42]);
+            String::from_utf8(raw(&sample))
+                .unwrap()
+                .replace("[42]", &format!("[{item}]"))
+                .into_bytes()
+        }
+
+        #[test]
+        fn source_keeps_exact_template_tokens_and_original_digest() -> Result<()> {
+            for field in ["inventory", "registered", "records"] {
+                for number in [
+                    "1234567890123456789012345678".to_owned(),
+                    "9".repeat(310),
+                    "9".repeat(4300),
+                ] {
+                    let token = format!(
+                        r#"{{"$serde_json::private::Number": "42", "records": [-{number}]}}"#
+                    );
+                    let bytes = template_report(field, &token);
+                    let (binding, evidence) =
+                        source_row(&bytes, &serde_json::to_vec(&origin(&bytes))?)?;
+                    assert_eq!(binding, row());
+                    let original = std::str::from_utf8(evidence.unwrap())?;
+                    assert!(original.contains(&format!("\"{field}\": [{token}]")));
+                    let stale = serde_json::to_vec(&origin(&raw(&binding)))?;
+                    assert!(source_row(&bytes, &stale).is_err());
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn source_walks_deep_templates_without_recursive_values() -> Result<()> {
+            for depth in [130, 50_000] {
+                let item = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+                let bytes = template_report("records", &item);
+                let (_, evidence) = source_row(&bytes, &serde_json::to_vec(&origin(&bytes))?)?;
+                assert!(std::str::from_utf8(evidence.unwrap())?.contains(&item));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn source_rejects_bad_template_tokens_and_wrong_paths() -> Result<()> {
+            let reject = |bytes: &[u8]| {
+                assert!(source_row(bytes, &serde_json::to_vec(&origin(bytes)).unwrap()).is_err());
+            };
+            for token in [
+                &"9".repeat(4301),
+                "-0",
+                "01",
+                "1.00",
+                "[1,]",
+                "[ 2]",
+                "1 2",
+                r#"{"a": 1, "a": 2}"#,
+                r#"{"z": 1, "a": 2}"#,
+                r#"{"\u0061": 1}"#,
+            ] {
+                reject(&template_report("registered", token));
+            }
+            let raw = String::from_utf8(template_report("inventory", &"9".repeat(310)))?;
+            reject(
+                raw.replace("\"schema_version\": 1", "\"schema_version\": true")
+                    .as_bytes(),
+            );
+            reject(
+                raw.replace("\"information_templates\":", "\"other\":")
+                    .as_bytes(),
+            );
+            reject(
+                raw.replace(
+                    "\"imports\": [\"\", \"B\"]",
+                    &format!("\"imports\": [{}]", "9".repeat(310)),
+                )
+                .as_bytes(),
+            );
+            reject(raw.replace("\"information_templates\":", r#""information_templates": {"inventory": [], "records": [], "registered": [], "schema_version": 1}, "information_templates":"#).as_bytes());
+            Ok(())
         }
 
         #[test]

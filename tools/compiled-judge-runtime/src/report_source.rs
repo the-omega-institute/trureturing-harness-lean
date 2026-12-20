@@ -115,7 +115,7 @@ mod native {
             Ok(io::copy(r, &mut spool)?)
         })?;
         spool.rewind()?;
-        let row = crate::inspector_rows::validate(&raw, &origin)?;
+        let (row, _) = crate::inspector_rows::source_row(&raw, &origin)?;
         let mut materials = ZipArchive::new(&spool)?;
         let mut used = std::collections::BTreeSet::new();
         if materials.has_duplicate_names() {

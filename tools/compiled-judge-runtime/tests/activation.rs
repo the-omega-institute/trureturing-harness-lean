@@ -2457,7 +2457,12 @@ for line in sys.stdin:
             let rows: Vec<_> = (1..=101).map(row).collect();
             let head = page(101, &rows[..100]);
             let tail = page(101, &rows[100..]);
-            let stable = read(Value::Null, &[head.clone(), tail.clone()], &[1, 2], true);
+            let stable = read(
+                Value::Null,
+                &[head.clone(), tail.clone(), head.clone()],
+                &[1, 2, 1],
+                true,
+            );
             assert_eq!(stable["complete"], true);
             assert_eq!(stable["addresses"].as_object().unwrap().len(), 101);
             assert_eq!(
@@ -2486,8 +2491,14 @@ for line in sys.stdin:
                 assert_eq!(
                     read(
                         Value::Null,
-                        &[head.clone(), drift.clone(), head.clone(), tail.clone()],
-                        &[1, 2, 1, 2],
+                        &[
+                            head.clone(),
+                            drift.clone(),
+                            head.clone(),
+                            tail.clone(),
+                            head.clone()
+                        ],
+                        &[1, 2, 1, 2, 1],
                         true
                     ),
                     stable
@@ -2499,6 +2510,36 @@ for line in sys.stdin:
                     false,
                 );
             }
+            // A delayed older entry masks eviction of the first row.
+            let delayed = page(101, &[row(102)]);
+            let moved = page(101, &rows[1..]);
+            let corrected = read(
+                Value::Null,
+                &[
+                    head.clone(),
+                    delayed.clone(),
+                    moved.clone(),
+                    moved.clone(),
+                    delayed,
+                    moved,
+                ],
+                &[1, 2, 1, 1, 2, 1],
+                true,
+            );
+            assert_eq!(
+                corrected["addresses"][format!("{:064x}", 101)],
+                rows[100]["key"]
+            );
+            assert!(corrected["addresses"][format!("{:064x}", 1)].is_null());
+            let mut added = row(102);
+            added["created_at"] = rows[99]["created_at"].clone();
+            let ambiguous = page(102, &[rows[99].clone(), added]);
+            read(
+                Value::Null,
+                &[head.clone(), ambiguous.clone(), head, ambiguous],
+                &[1, 2, 1, 2],
+                false,
+            );
             let mut invalid = rows[..5].to_vec();
             invalid[0]["ref"] = json!("refs/pull/1/merge");
             invalid[1]["version"] = json!("old");

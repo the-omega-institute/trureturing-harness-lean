@@ -49,6 +49,15 @@ fn overlap(previous: usize, total: usize, rows: usize) -> Option<usize> {
     }
 }
 
+// Head inserts can only explain a repeated suffix when no new row
+// shares its boundary timestamp. A tie can displace an unseen entry.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> (repeated == 0 || !tied),
+))]
+fn valid_shift(repeated: usize, tied: bool) -> bool {
+    repeated == 0 || !tied
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::run;
 
@@ -110,6 +119,7 @@ mod native {
         let mut seen = HashSet::new();
         let mut addresses = BTreeMap::new();
         let mut previous = Vec::new();
+        let mut head = Vec::new();
         let (mut initial, mut total) = (0, 0);
         let (mut newest, mut oldest) = (String::new(), String::new());
         let mut page = 1;
@@ -134,9 +144,13 @@ mod native {
             total = count;
             let mut ids = Vec::with_capacity(rows.len());
             let mut consistent = rows.len() == 100.min(count.saturating_sub((page - 1) * 100));
-            let tied = repeated == 0
-                && page > 1
-                && rows.first().is_some_and(|r| r["created_at"] == oldest);
+            let tied = page > 1
+                && rows
+                    .get(repeated)
+                    .is_some_and(|r| r["created_at"] == oldest);
+            if !super::valid_shift(repeated, tied) {
+                return Ok(None);
+            }
             for (offset, row) in rows.iter().enumerate() {
                 let id = row["id"]
                     .as_u64()
@@ -164,19 +178,31 @@ mod native {
             }
             let crossed = since.is_some_and(|time| oldest.as_str() < time);
             let step = finish_page(consistent, rows.len(), seen.len(), initial, crossed);
+            if page == 1 && matches!(step, Step::Next) {
+                head = ids.clone();
+            }
             // At a tied boundary an eviction and insertion may cancel out in
             // the count. Confirm membership before relying on the old page.
-            if tied && matches!(step, Step::Replace | Step::Next) {
-                let check = fetch(page - 1)?;
+            let boundary = tied && matches!(step, Step::Replace | Step::Next);
+            let confirm_head = page > 1 && initial == total && matches!(step, Step::Replace);
+            for index in [
+                boundary.then_some(page - 1),
+                (confirm_head && !(boundary && page == 2)).then_some(1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let check = fetch(index)?;
                 let mut again = check["actions_caches"]
                     .as_array()
                     .ok_or("missing cache rows")?
                     .iter()
                     .map(|r| r["id"].as_u64().ok_or("missing cache ID"))
                     .collect::<Result<Vec<_>, _>>()?;
-                previous.sort_unstable();
+                let original = if index == 1 { &mut head } else { &mut previous };
+                original.sort_unstable();
                 again.sort_unstable();
-                if check["total_count"] != count || previous != again {
+                if check["total_count"] != count || *original != again {
                     return Ok(None);
                 }
             }

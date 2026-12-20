@@ -1,12 +1,6 @@
-//! Cold verification checkpoint admission. The packaged Lake observer supplies
-//! the historical layout, archive codec, and locked filesystem operations.
+//! Protected cold-release checkpoint admission and orchestration.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn observer() -> &'static str {
-    include_str!("checkpoint.py")
-}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures allowed == (
     protected && integration && scenario && writes && (push || dispatch)
@@ -52,14 +46,22 @@ pub fn commit(
 
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{authorize, commit, observer, predecessor};
-    use crate::observer_io::{receive, send};
+    use super::{authorize, predecessor};
+    use crate::{
+        checkpoint_archive::runtime::restore, checkpoint_binding::runtime::binding,
+        checkpoint_index::runtime::read, checkpoint_pack::runtime::pack, progress::runtime::guard,
+    };
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, ExitCode, Stdio};
+    use std::io::Write;
     use std::{env, fs::OpenOptions};
+    use std::{
+        fs::{self, File},
+        os::unix::fs::OpenOptionsExt,
+        path::{Path, PathBuf},
+        process::ExitCode,
+    };
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -117,15 +119,91 @@ pub mod runtime {
         Ok(selected)
     }
 
-    fn matches(record: &Value, binding: &Value, owner: &Value) -> bool {
-        record["state"] == "resume" && &record["binding"] == binding && &record["owner"] == owner
+    fn installation_guard(root: &Path) -> Result<Option<File>> {
+        let config = env::var_os("TRURETURING_REG_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(".config/mise/conf.d"));
+        if !root.join("Meta/tools-release.json").is_file()
+            && !config.join("reg-workspace.toml").is_file()
+        {
+            return Ok(None);
+        }
+        let cache = root.join("build/tools-releases");
+        for dir in [root.join("build"), cache.clone()] {
+            if !dir.try_exists()? {
+                fs::create_dir(&dir)?;
+            }
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err("invalid installation lock directory".into());
+            }
+        }
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(flags.bits() as i32)
+            .open(cache.join("install.lock"))?;
+        if !lock.metadata()?.is_file() {
+            return Err("invalid installation lock".into());
+        }
+        lock.try_lock_shared()?;
+        Ok(Some(lock))
     }
 
-    fn sequence(
-        reader: &mut impl BufRead,
-        writer: &mut impl Write,
-        restoring: bool,
-    ) -> Result<usize> {
+    fn run_checkpoint(args: &[OsString]) -> Result<usize> {
+        let (op, values) = args.split_first().ok_or("missing checkpoint operation")?;
+        let restoring = op == "checkpoint-restore";
+        if !restoring && op != "checkpoint-pack" {
+            return Err("invalid checkpoint operation".into());
+        }
+        let mut flags = BTreeMap::new();
+        for pair in values.chunks(2) {
+            let [key, value] = pair else {
+                return Err("checkpoint flag requires a value".into());
+            };
+            let key = key.to_str().ok_or("invalid checkpoint flag")?;
+            if !matches!(
+                key,
+                "--repository"
+                    | "--state"
+                    | "--artifact-directory"
+                    | "--index"
+                    | "--anchor"
+                    | "--previous-run"
+                    | "--previous-attempt"
+            ) || flags.insert(key, value).is_some()
+            {
+                return Err(format!("unexpected checkpoint flag {key}").into());
+            }
+        }
+        let value = |key: &str| flags.get(key).and_then(|v| v.to_str());
+        if value("--state") != Some("resume") {
+            return Err("expected --state resume".into());
+        }
+        let root = flags
+            .get("--repository")
+            .map(PathBuf::from)
+            .unwrap_or(env::current_dir()?)
+            .canonicalize()?;
+        let artifact = std::path::absolute(
+            flags
+                .get("--artifact-directory")
+                .ok_or("missing checkpoint directory")?,
+        )?;
+        let anchor = value("--anchor").unwrap_or_default();
+        if !restoring && !hex(anchor, 40) {
+            return Err("checkpoint packing requires a fixed dev history anchor".into());
+        }
+        let index = if restoring {
+            Some(artifact.join("index.json"))
+        } else {
+            flags.get("--index").map(std::path::absolute).transpose()?
+        };
+        let previous_attempt = value("--previous-attempt").unwrap_or_default();
+        if index.is_some() && !decimal(previous_attempt) {
+            return Err("prior checkpoint requires its producing attempt".into());
+        }
         let reference = env("GITHUB_REF");
         let scenario = env("STRATALINT_SHARD_VERIFICATION");
         let manual = manual();
@@ -156,112 +234,64 @@ pub mod runtime {
                 "checkpoint artifacts require a protected cold Release verification run".into(),
             );
         }
-        let request = receive(reader)?;
-        let identity = &request["binding"];
-        let owner = &request["owner"];
+
+        let _installation = installation_guard(&root)?;
+        let lake = root.join(".lake");
+        if lake.is_symlink() {
+            return Err("Actions shards require a private build".into());
+        }
+        let _cache = guard(&lake, !restoring)?;
+        // The command runs in its own process. The shared graph reader resolves
+        // Git, Lean and registered source paths from the selected checkout.
+        env::set_current_dir(&root)?;
+        let identity = binding(&root)?;
         let run = env("GITHUB_RUN_ID");
         let attempt = env("GITHUB_RUN_ATTEMPT");
-        if identity["verification"] != json!({"scenario": scenario, "run": run})
-            || owner["run"] != run
-            || owner["attempt"] != attempt
-            || owner["ref"] != reference
-            || owner["commit"] != identity["source_commit"]
+        if identity["verification"] != json!({"scenario":scenario,"run":run})
+            || !decimal(&attempt)
+            || !decimal(&run)
         {
             return Err("checkpoint source observation mismatch".into());
         }
-        let prior = &request["previous"];
-        if !prior.is_null() {
-            let previous_run = request["previous_run"]
-                .as_str()
-                .ok_or("missing previous run")?;
-            let previous_attempt = request["previous_attempt"]
-                .as_str()
-                .ok_or("missing previous attempt")?;
+        let owner =
+            json!({"run":run,"attempt":attempt,"ref":reference,"commit":identity["source_commit"]});
+        let previous_run = value("--previous-run").unwrap_or(&run);
+        let prior = if let Some(index) = index {
             let mut prior_binding = identity.clone();
             prior_binding["verification"]["run"] = json!(previous_run);
             let mut prior_owner = owner.clone();
             prior_owner["run"] = json!(previous_run);
             prior_owner["attempt"] = json!(previous_attempt);
-            if !predecessor(
-                decimal(previous_run) && decimal(previous_attempt),
-                prior["owner"] == prior_owner,
-                prior["state"] == "resume" && prior["binding"] == prior_binding,
-                !entries(prior, false)?.is_empty(),
-                previous_run == run,
-                earlier(previous_attempt, &attempt),
-                manual,
-            ) {
+            let record = read(&index, &prior_binding)?;
+            if record.is_null()
+                || !predecessor(
+                    decimal(previous_run) && decimal(previous_attempt),
+                    record["owner"] == prior_owner,
+                    record["state"] == "resume" && record["binding"] == prior_binding,
+                    !entries(&record, false)?.is_empty(),
+                    previous_run == run,
+                    earlier(previous_attempt, &attempt),
+                    manual,
+                )
+            {
                 return Err("cold Release checkpoint has a different run or attempt".into());
             }
-        } else if restoring || request["has_previous"] == true {
-            return Err("cold Release checkpoint has a different run or attempt".into());
-        }
-        let selection = if restoring {
-            entries(prior, true)?
+            record
         } else {
-            BTreeMap::new()
+            Value::Null
         };
-        send(writer, &json!({"command": "stage", "entries": selection}))?;
-        let staged = receive(reader)?;
-        let record = if restoring { prior } else { &staged["record"] };
-        let expected = entries(record, restoring)?;
-        let verified: BTreeMap<String, String> =
-            serde_json::from_value(staged["verified"].clone())?;
-        // Count only exact expected keys with authenticated compressed bytes.
-        let count = expected
-            .iter()
-            .filter(|(key, digest)| verified.get(*key) == Some(*digest))
-            .count();
-        let matching = if restoring {
-            expected == selection
+        if restoring {
+            let selected = entries(&prior, true)?;
+            restore(&root, &artifact, &selected)?;
+            Ok(selected.values().collect::<BTreeSet<_>>().len())
         } else {
-            matches(record, identity, owner)
-        };
-        if !commit(
-            allowed,
-            matching && verified.len() == expected.len(),
-            expected.len(),
-            count,
-            restoring,
-        ) {
-            return Err(if restoring {
-                "cold Release checkpoint artifact is missing verified shard material"
-            } else {
-                "cold Release checkpoint contains no verified shard material"
-            }
-            .into());
+            pack(&root, &artifact, anchor, &identity, &owner, &prior)
         }
-        send(writer, &json!({"command": "commit"}))?;
-        let done = receive(reader)?;
-        if done["committed"] != true {
-            return Err("checkpoint commit failed".into());
-        }
-        Ok(expected.values().collect::<BTreeSet<_>>().len())
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
         let result = (|| -> Result<usize> {
-            let restoring = args.first().is_some_and(|arg| arg == "checkpoint-restore");
-            let binary = env::current_exe()?;
-            let mut child = Command::new("python3")
-                .args(["-I", "-B", "-c", observer()])
-                .arg(binary)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let mut reader = BufReader::new(child.stdout.take().unwrap());
-            let mut writer = child.stdin.take().unwrap();
-            let result = sequence(&mut reader, &mut writer, restoring);
-            // Closing the command stream tells the observer to unwind its locks
-            // and private extraction stage following any rejected observation.
-            drop(writer);
-            drop(reader);
-            let status = child.wait()?;
-            let count = result?;
-            if !status.success() {
-                return Err("checkpoint observer failed".into());
-            }
+            let count = run_checkpoint(args)?;
             let output = format!("available={count}\n");
             if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|path| !path.is_empty()) {
                 OpenOptions::new()

@@ -259,7 +259,7 @@ pub(crate) mod runtime {
     // character. The caller hashes and measures the wire bytes before decoding.
     // Both decoders retain serde_json's default recursion guard. Including the
     // root, the 128th nested object or array is rejected even in unused fields.
-    fn decode(bytes: &[u8]) -> Result<Value> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Value> {
         let (width, little, data) = match bytes {
             [0, 0, 0xfe, 0xff, rest @ ..] => (4, false, rest),
             [0xff, 0xfe, 0, 0, rest @ ..] => (4, true, rest),

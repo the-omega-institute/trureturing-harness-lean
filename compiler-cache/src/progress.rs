@@ -56,7 +56,7 @@ pub(crate) mod runtime {
         Ok(row)
     }
 
-    fn guard(lake: &Path, shared: bool) -> Result<fs::File> {
+    pub(crate) fn guard(lake: &Path, shared: bool) -> Result<fs::File> {
         let directory = env::home_dir()
             .ok_or("missing home")?
             .join(".cache/stratalint-lean-cache-guards");

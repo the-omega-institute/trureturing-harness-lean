@@ -414,8 +414,12 @@ pub mod runtime {
     }
 
     fn inventory(planning: bool) -> Result<Inventory> {
+        read_inventory(planning, false)
+    }
+
+    fn read_inventory(planning: bool, checkpoint: bool) -> Result<Inventory> {
         let root = env::current_dir()?.canonicalize()?;
-        if Path::new("src/OmegaChecks/strict_lake.py").is_file() {
+        if !checkpoint && Path::new("src/OmegaChecks/strict_lake.py").is_file() {
             return Err("Omega workspaces require the overlay planner".into());
         }
         let archive = regular_pin("Meta/tools-release.json")?;
@@ -428,7 +432,7 @@ pub mod runtime {
         // Registration supplies the ignored Lake package declarations used below.
         let manifest = if register {
             Some(plan_files(&root)?)
-        } else if inherit {
+        } else if inherit && !checkpoint {
             Some(env::var("TRURETURING_CACHE_RUNTIME_FILES")?)
         } else {
             None
@@ -452,6 +456,9 @@ pub mod runtime {
             roots.push(INSPECTOR);
             if binding.is_none() {
                 roots.push(INTERFACE);
+            }
+            if checkpoint && regular_pin("Meta/lean-build-workspace/mise.toml")? {
+                checkpoint_sources(&root, &mut sources, binding.is_some())?;
             }
         }
         if let Some(binding) = &binding {
@@ -582,6 +589,75 @@ pub mod runtime {
             return Err("wrong number of Lean headers".into());
         }
         Ok(data.imports)
+    }
+
+    fn checkpoint_sources(root: &Path, sources: &mut BTreeSet<PathBuf>, bound: bool) -> Result<()> {
+        let profile = root.join("Meta/lean-build-workspace");
+        let tool = "http:trureturing-compiled-judge-runtime";
+        let mise = |args: &[&str]| -> Result<Output> {
+            let output = Command::new("mise")
+                .arg("-C")
+                .arg(&profile)
+                .env("MISE_OVERRIDE_CONFIG_FILENAMES", "mise.toml")
+                .env("MISE_CEILING_PATHS", root.join("Meta"))
+                .args(args)
+                .stderr(Stdio::inherit())
+                .output()?;
+            if !output.status.success() {
+                return Err("checkpoint workspace unavailable".into());
+            }
+            Ok(output)
+        };
+        mise(&["install", tool])?;
+        let output = mise(&[
+            "which",
+            "trureturing-compiled-judge-runtime",
+            "--tool",
+            tool,
+        ])?;
+        let binary = Path::new(std::str::from_utf8(&output.stdout)?.trim()).canonicalize()?;
+        let package = binary.parent().ok_or("missing checkpoint workspace")?;
+        for line in fs::read_to_string(package.join("runtime-files.txt"))?.lines() {
+            let p = Path::new(line);
+            if !lean_file(p)
+                || !from_bundle(p.starts_with(INSPECTOR), p.starts_with(INTERFACE), bound)
+            {
+                continue;
+            }
+            clean_path(p)?;
+            installed(root, p)?;
+            if digest(fs::File::open(p)?)? != digest(fs::File::open(package.join(p))?)? {
+                return Err(format!(
+                    "installed checkpoint source differs from the workspace pin: {line}"
+                )
+                .into());
+            }
+            sources.insert(p.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_graph() -> Result<(BTreeMap<String, Value>, BTreeMap<String, Names>)> {
+        let inventory = read_inventory(false, true)?;
+        let names: Vec<_> = inventory.modules.keys().cloned().collect();
+        let mut graph = BTreeMap::new();
+        for batch in names.chunks(1024) {
+            for (name, reading) in batch.iter().zip(headers(batch, &inventory)?) {
+                if !reading.errors.is_empty() {
+                    return Err(format!("invalid Lean module header for {name}").into());
+                }
+                let deps = reading
+                    .result
+                    .ok_or("missing Lean header")?
+                    .imports
+                    .into_iter()
+                    .map(|i| i.module)
+                    .filter(|n| inventory.modules.contains_key(n))
+                    .collect();
+                graph.insert(name.clone(), deps);
+            }
+        }
+        Ok((inventory.modules, graph))
     }
 
     pub(crate) fn graph(args: &[OsString]) -> Result<(Value, PathBuf)> {

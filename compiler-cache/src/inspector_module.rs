@@ -235,7 +235,7 @@ pub(crate) mod runtime {
     pub(crate) fn validate_report(dir: &Path, name: &str, utility: &Path) -> Result<usize> {
         let report = dir.join(RAW);
         let raw = fs::read(&report)?;
-        let row = crate::inspector_rows::validated_row(&raw)?;
+        let (row, _) = crate::inspector_rows::validated_row(&raw)?;
         verify_materials(&dir.join(MATERIALS), &row)?;
         if row["module"] != name {
             return Err("native module binding mismatch".into());

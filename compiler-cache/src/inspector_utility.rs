@@ -107,6 +107,10 @@ pub(crate) mod runtime {
         }
     }
 
+    pub(crate) fn obligations() -> Result<String> {
+        inspect(Mode::Obligations, None)
+    }
+
     fn inspect(mode: Mode, targets: Option<&str>) -> Result<String> {
         let files = if let Some(names) = targets {
             let (files, modules) = selected(names, true)?;
@@ -163,6 +167,14 @@ pub(crate) mod runtime {
         result
     }
 
+    pub(crate) fn diagnostic(error: &(dyn std::error::Error + 'static)) {
+        if error.is::<crate::inspector_release::ProducerFailure>() {
+            eprintln!("LEAN_PRODUCER_FAILED {error}");
+        } else {
+            eprintln!("LEAN_UTILITY_INPUT_INVALID {error}");
+        }
+    }
+
     pub(crate) fn run(args: &[OsString]) -> ExitCode {
         let Some((mode, targets)) = parse(args) else {
             eprintln!("{USAGE}");
@@ -174,11 +186,7 @@ pub(crate) mod runtime {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                if e.is::<crate::inspector_release::ProducerFailure>() {
-                    eprintln!("LEAN_PRODUCER_FAILED {e}");
-                } else {
-                    eprintln!("LEAN_UTILITY_INPUT_INVALID {e}");
-                }
+                diagnostic(e.as_ref());
                 ExitCode::from(2)
             }
         }

@@ -4339,6 +4339,10 @@
           "to": "file:compiler-cache/src/report_glob.rs"
         },
         {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/sparse_manifest.rs"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         }
@@ -4530,6 +4534,43 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/report_glob.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/inspector_prepare.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/inspector_utility.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/sparse_manifest.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_selection.rs"
         },
         {
           "kind": "test-execution",

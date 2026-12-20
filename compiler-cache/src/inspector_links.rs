@@ -499,6 +499,21 @@ mod runtime {
         }
 
         #[test]
+        fn malformed_toml_keeps_the_stable_rejection_boundary() {
+            for text in ["schema_version=2\nfiles=[\n", "schema_version=2\n[bad\n"] {
+                let mut snapshot = Snapshot::default();
+                snapshot.documents.insert(MAIN.into(), text.into());
+                snapshot
+                    .links
+                    .insert("D5/Alias.lean".into(), "Test.lean".into());
+                let error = snapshot.validate().unwrap_err().to_string();
+                assert!(error.starts_with(
+                    "non-regular repository entry: Invalid FILEMAP at Meta/FILEMAP.toml: invalid TOML:"
+                ));
+            }
+        }
+
+        #[test]
         fn link_text_and_referent_must_match_the_snapshot() -> Result<()> {
             let mut snapshot = Snapshot::default();
             let link = "D5/Alias.lean";

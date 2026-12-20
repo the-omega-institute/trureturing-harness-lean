@@ -5,25 +5,25 @@ pub(super) enum Attempt {
     Discarded(String),
 }
 
-fn changed(donor: &Path, revision: &str) -> Option<String> {
+fn changed(donor: &Path, revision: &str) -> Result<Option<String>> {
     let lake = donor.join(".lake");
     if !lake.is_dir() {
-        return Some("donor .lake disappeared after staging".into());
+        return Ok(Some("donor .lake disappeared after staging".into()));
     }
     if lake.is_symlink() {
-        return Some("donor .lake became a symlink after staging".into());
+        return Ok(Some("donor .lake became a symlink after staging".into()));
     }
     let project = Warmth::probe(&lake.join("build/lib/lean"));
     if let Some(reason) = report_donor::stamp_reason(&stamp(&lake, revision)) {
-        return Some(reason.to_owned());
+        return Ok(Some(reason.to_owned()));
     }
-    if report_donor::busy(donor) || project != Warmth::Warm {
-        return Some(match project {
+    if report_donor::busy(donor)? || project != Warmth::Warm {
+        return Ok(Some(match project {
             Warmth::Failed(error) => error,
             _ => "donor changed or became busy after staging; discarded staging build".into(),
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 fn can_publish(target: &Path, merge: bool, linked: bool) -> Result<bool> {
@@ -65,7 +65,7 @@ pub(super) fn restore(
     let mut warning = None;
     let result = (|| -> Result<Attempt> {
         private(&staged)?;
-        if let Some(reason) = changed(donor, &admission.pins.mathlib) {
+        if let Some(reason) = changed(donor, &admission.pins.mathlib)? {
             clonefile::remove(&staged)?;
             return Ok(Attempt::Discarded(reason));
         }

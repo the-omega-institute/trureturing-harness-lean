@@ -103,21 +103,51 @@ fn writer_cwd(root: &Path, stdout: &[u8]) -> bool {
     false
 }
 
-pub(super) fn busy(root: &Path) -> bool {
+pub(super) fn busy(root: &Path) -> Result<bool> {
     busy_with(root, report_dependencies::run)
 }
 
 fn busy_with(
     root: &Path,
     run: impl FnOnce(&Path, &str, &[&str], Duration) -> Result<std::process::Output>,
-) -> bool {
-    run(
-        &env::temp_dir(),
+) -> Result<bool> {
+    // Path.GetTempPath on Unix does not consult Darwin's per-user directory.
+    let tmp = env::var_os("TMPDIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("");
+    match run(
+        &tmp,
         "lsof",
         &["-Fpcn", "-a", "-d", "cwd"],
         Duration::from_secs(300),
-    )
-    .is_ok_and(|output| output.status.success() && writer_cwd(root, &output.stdout))
+    ) {
+        Ok(output) => Ok(output.status.success() && writer_cwd(root, &output.stdout)),
+        // The cwd probe is best effort, but cancellation belongs to admission.
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) =>
+        {
+            Err(error)
+        }
+        Err(error) => {
+            // The managed runner raises Win32Exception on launch failure.
+            // It is outside the busy probe's IOException/timeout filter.
+            if let Some(e) = error.downcast_ref::<io::Error>() {
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::EACCES | libc::ENOEXEC)
+                ) {
+                    let mut probe = command("lsof");
+                    probe.current_dir(&tmp);
+                    return Err(report_observation::launch_message(&probe, e).into());
+                }
+            }
+            Ok(false)
+        }
+    }
 }
 
 pub(super) fn stamp_reason(stamp: &Stamp) -> Option<&str> {
@@ -207,7 +237,7 @@ fn candidates(
     require_project_warm: bool,
     roots: Vec<PathBuf>,
     mut acquire: impl FnMut(&Path) -> Result<Option<Guard>>,
-    mut is_busy: impl FnMut(&Path) -> bool,
+    mut is_busy: impl FnMut(&Path) -> Result<bool>,
 ) -> Result<Selection> {
     let mut seen = HashSet::new();
     let mut rejected = Rejections::default();
@@ -260,7 +290,7 @@ fn candidates(
         };
         if !report_pins::read(&root).is_ok_and(|pins| pins.mathlib == revision)
             || stamp(&lake, revision) != Stamp::Match
-            || is_busy(&root)
+            || is_busy(&root)?
         {
             rejected.busy = true;
             continue;
@@ -290,7 +320,7 @@ fn main_donor(
     location: &Location,
     revision: &str,
     acquire: impl FnOnce(&Path) -> Result<Option<Guard>>,
-    is_busy: impl FnOnce(&Path) -> bool,
+    is_busy: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<Selection> {
     if !location.linked {
         return Err("main-checkout donor selection requires a linked worktree".into());
@@ -338,7 +368,7 @@ fn main_donor(
     if let Some(result) = rejection(&verified, Some(&project)) {
         return Ok(result);
     }
-    if is_busy(&main) {
+    if is_busy(&main)? {
         return Ok(unavailable("cache is busy", None));
     }
     Ok(Selection::selected(main, project, guard))
@@ -410,7 +440,7 @@ mod tests {
             |lake| shared_in(lake, guards.path()),
             |root| {
                 probes.push(root.to_owned());
-                root == first
+                Ok(root == first)
             },
         )?;
         assert_eq!(probes, [first.clone(), next.clone()]);
@@ -591,7 +621,7 @@ mod tests {
             &location,
             &pins.mathlib,
             |lake| shared_in(lake, &guards),
-            |_| false,
+            |_| Ok(false),
         )?;
         assert_eq!(result.donor, Some(main));
         assert_eq!(result.project, Some(Warmth::Warm));
@@ -642,7 +672,7 @@ mod tests {
                 |path| {
                     assert_eq!(state, "cache is busy");
                     assert_eq!(path, location.main);
-                    true
+                    Ok(true)
                 },
             )?;
             assert!(result
@@ -676,11 +706,11 @@ mod tests {
                 })
             })
         };
-        assert!(probe(format!("p1\ncLaKe\nn{}\n", root.display()), 0));
+        assert!(probe(format!("p1\ncLaKe\nn{}\n", root.display()), 0)?);
         assert!(probe(
             format!("p1\ncmyleanworker\nn{}/sub\n", alias.display()),
             0
-        ));
+        )?);
         assert!(!probe(
             format!(
                 "cLean\nn{}-other\np2\ncgit\nn{}\n",
@@ -688,12 +718,65 @@ mod tests {
                 root.display()
             ),
             0
-        ));
-        assert!(!probe(format!("cLean\nn{}\n", root.display()), 1));
-        assert!(!busy_with(&root, |_, _, _, _| Err(io::Error::from(
-            io::ErrorKind::TimedOut
-        )
-        .into())));
+        )?);
+        assert!(!probe(format!("cLean\nn{}\n", root.display()), 1)?);
+        for errno in [libc::ENOENT, libc::EACCES, libc::ENOEXEC] {
+            let error = busy_with(&root, |_, _, _, _| {
+                Err(io::Error::from_raw_os_error(errno).into())
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("trying to start process 'lsof'"));
+        }
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!busy_with(&root, |_, _, _, _| Err(
+                io::Error::from(kind).into()
+            ))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_lsof_stops_both_selections_and_releases_the_guard() -> Result<()> {
+        let guards = tempdir()?;
+        let tmp = fixture()?;
+        let root = tmp.path().canonicalize()?;
+        let lake = root.join(".lake");
+        let revision = report_pins::read(&root)?.mathlib;
+        publish(&lake, &revision)?;
+        warm(&lake)?;
+        let acquire = |lake: &Path| shared_in(lake, guards.path());
+        let interrupt = |path: &Path| {
+            busy_with(path, |_, _, _, _| {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled").into())
+            })
+        };
+        let selection = candidates(
+            guards.path(),
+            &revision,
+            true,
+            vec![root.clone()],
+            acquire,
+            interrupt,
+        );
+        let error = selection.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        writer(&lake, guards.path())?.try_lock()?;
+
+        let location = Location {
+            linked: true,
+            main: root,
+        };
+        let error = main_donor(&location, &revision, acquire, interrupt).unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+        writer(&lake, guards.path())?.try_lock()?;
         Ok(())
     }
 
@@ -712,7 +795,7 @@ mod tests {
                 required,
                 vec![root.clone()],
                 |lake| shared_in(lake, guards.path()),
-                |_| false,
+                |_| Ok(false),
             )
         };
         assert_eq!(choose(false)?.project, Some(Warmth::Cold));

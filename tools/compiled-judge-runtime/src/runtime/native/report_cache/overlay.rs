@@ -88,7 +88,7 @@ pub(super) fn compatible(admission: &report_admission::Admission, donor: &Path) 
     if let Some(reason) = report_donor::stamp_reason(&stamp(&lake, &admission.pins.mathlib)) {
         return Err(reason.to_owned().into());
     }
-    if report_donor::busy(donor) {
+    if report_donor::busy(donor)? {
         return Err("donor worktree is busy".into());
     }
     Ok(())

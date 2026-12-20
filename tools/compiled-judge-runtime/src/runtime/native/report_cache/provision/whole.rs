@@ -11,11 +11,12 @@ fn absent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn unavailable(donor: &Path, revision: &str, busy: &str) -> Option<String> {
+fn unavailable(donor: &Path, revision: &str, busy: &str) -> Result<Option<String>> {
     let current = stamp(&donor.join(".lake"), revision);
-    report_donor::stamp_reason(&current)
-        .map(str::to_owned)
-        .or_else(|| report_donor::busy(donor).then(|| busy.to_owned()))
+    if let Some(reason) = report_donor::stamp_reason(&current) {
+        return Ok(Some(reason.to_owned()));
+    }
+    Ok(report_donor::busy(donor)?.then(|| busy.to_owned()))
 }
 
 fn strip_release_dirs(staged: &Path) -> Result<()> {
@@ -54,7 +55,7 @@ pub(super) fn install(
             format!("{warning}; donor clonefile seeding failed")
         }
     };
-    if let Some(message) = unavailable(donor, revision, "donor worktree is busy") {
+    if let Some(message) = unavailable(donor, revision, "donor worktree is busy")? {
         return Err(fail(message).into());
     }
     absent(&staged)?;
@@ -79,7 +80,7 @@ pub(super) fn install(
             donor,
             revision,
             "donor became busy after staging; discarded staging copy",
-        ) {
+        )? {
             clonefile::remove(&staged)?;
             return Ok(Err(fail(message)));
         }
@@ -98,6 +99,105 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lsof_cancellation_refuses_admission_and_cleans_staging() -> Result<()> {
+        const PROBE: &str = "REPORT_LSOF_CANCEL_TEST";
+        let Some(home) = env::var_os(PROBE).map(PathBuf::from) else {
+            let home = tempfile::tempdir()?;
+            let name = concat!(
+                module_path!(),
+                "::lsof_cancellation_refuses_admission_and_cleans_staging"
+            );
+            let path = env::join_paths(
+                std::iter::once(home.path().to_owned())
+                    .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+            )?;
+            let output = Command::new(env::current_exe()?)
+                .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", path)
+                .env(PROBE, home.path())
+                .process_group(0)
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return Ok(());
+        };
+        let host = report_pins::tests::fixture()?;
+        let source = report_pins::tests::fixture()?;
+        let root = host.path().canonicalize()?;
+        let donor = source.path();
+        assert!(Command::new("git")
+            .current_dir(donor)
+            .args(["init", "-q"])
+            .status()?
+            .success());
+        let admission =
+            report_admission::acquire(&root, &root.join("config"), &root.join("guards")).unwrap();
+        let lake = admission.owned_lake()?;
+        let cache = donor.join(".lake");
+        fetch::publish(&cache, &admission.pins.mathlib, false)?;
+        fs::create_dir_all(cache.join("build/lib/lean"))?;
+        fs::write(cache.join("build/lib/lean/A.olean"), "seed")?;
+        fs::create_dir_all(cache.join("packages/mathlib"))?;
+        let probe = home.join("lsof");
+        fs::write(
+            &probe,
+            r#"#!/bin/sh
+if [ -f "$HOME/skip" ]; then rm "$HOME/skip"; exit 0; fi
+kill -TERM "$PPID"
+exec sleep 5
+"#,
+        )?;
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755))?;
+        let scope = report_process::start()?;
+        let Preparation::Refused(line) = ensure::prepare(&admission, "unused", Some(donor))? else {
+            panic!("expected refusal during donor selection");
+        };
+        assert_eq!(scope.finish(), Some(143));
+        let receipt: Value = serde_json::from_slice(line.strip_prefix(b"LEAN_CACHE ").unwrap())?;
+        assert_eq!(receipt["status"], "failed");
+        assert_eq!(receipt["reason"], "Report admission interrupted");
+        assert!(!lake.exists());
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut trace = Trace::default();
+            fs::write(home.join("skip"), "")?;
+            let scope = report_process::start()?;
+            let error = install(&admission, donor, false, &mut trace).unwrap_err();
+            assert_eq!(scope.finish(), Some(143));
+            assert_eq!(error.to_string(), "Report admission interrupted");
+            assert_eq!(trace.attempts, 1);
+            assert!(!lake.exists());
+            assert!(!fs::read_dir(&root)?.any(|e| e
+                .unwrap()
+                .file_name()
+                .as_bytes()
+                .starts_with(b".lake.stage-")));
+
+            fs::create_dir(lake)?;
+            fs::write(lake.join("original"), "keep")?;
+            let scope = report_process::start()?;
+            let Err(error) = build::restore(&admission, donor, false, &mut trace) else {
+                panic!("cancelled build must not return a fallback");
+            };
+            assert_eq!(scope.finish(), Some(143));
+            assert_eq!(error.to_string(), "Report admission interrupted");
+            assert_eq!(fs::read_dir(lake)?.count(), 1);
+
+            fs::write(home.join("skip"), "")?;
+            let scope = report_process::start()?;
+            let error = overlay::restore(&admission, donor, &mut trace).unwrap_err();
+            assert_eq!(scope.finish(), Some(143));
+            assert_eq!(error.to_string(), "Report admission interrupted");
+            assert_eq!(fs::read_dir(lake)?.count(), 1);
+            assert_eq!(fs::read(lake.join("original"))?, b"keep");
+        }
+        Ok(())
+    }
 
     #[test]
     fn private_release_transients_only_and_no_link_traversal() -> Result<()> {

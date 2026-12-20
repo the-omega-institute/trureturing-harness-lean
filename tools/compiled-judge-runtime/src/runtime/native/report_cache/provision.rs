@@ -35,7 +35,12 @@ fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
 }
 
-fn linked_failure(root: &Path, main: &Path, reason: Option<String>, reseed: bool) -> String {
+pub(super) fn linked_failure(
+    root: &Path,
+    main: &Path,
+    reason: Option<String>,
+    reseed: bool,
+) -> String {
     let remediation = if reseed {
         format!("the lane's content layer is cold while the main checkout is warm: remove {} and re-run so ensure seeds it from the main checkout", quote(&root.join(".lake")))
     } else {
@@ -112,6 +117,7 @@ impl Preparation {
             project,
             trace: Trace::default(),
             additive: false,
+            linked_donor: linked,
         };
         let fail = |reason, reseed| Some(linked_failure(root, &location.main, reason, reseed));
         let donor = match action {

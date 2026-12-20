@@ -16,6 +16,7 @@ pub(in crate::runtime::native) struct Prepared {
     pub(super) donor: Option<PathBuf>,
     pub(super) trace: clonefile::Trace,
     pub(super) additive: bool,
+    pub(super) linked_donor: bool,
 }
 
 impl Prepared {
@@ -69,6 +70,7 @@ impl Prepared {
                     donor: None,
                     trace: Default::default(),
                     additive: false,
+                    linked_donor: false,
                 });
             }
             Err(error) => {
@@ -102,6 +104,7 @@ impl Prepared {
             donor: None,
             trace: Default::default(),
             additive: false,
+            linked_donor: false,
         })
     }
 
@@ -153,6 +156,7 @@ impl Prepared {
             donor: None,
             trace: Default::default(),
             additive: false,
+            linked_donor: false,
         }
     }
 
@@ -186,22 +190,44 @@ impl Prepared {
         argv: &[OsString],
         maintenance: &mut report_maintenance::Maintenance,
     ) -> Result<u8> {
-        if matches!(self.status, "failed" | "refused") {
-            use std::io::Write;
-            let line = self.receipt(admission).render()?;
-            maintenance.failure_receipt(&line);
-            io::stderr().write_all(&line)?;
-            return Ok(2);
+        use std::io::Write;
+        if !matches!(self.status, "failed" | "refused") {
+            match self.observe(admission) {
+                Ok(state) => {
+                    return report_writer::execute(admission, argv, state, self.receipt(admission))
+                }
+                Err(e) => self.observation_failure(admission, e.to_string()),
+            }
         }
+        let line = self.receipt(admission).render()?;
+        maintenance.failure_receipt(&line);
+        io::stderr().write_all(&line)?;
+        Ok(2)
+    }
+
+    fn observation_failure(&mut self, admission: &Admission, reason: String) {
+        self.status = "failed";
+        self.method = "none";
+        self.inventory = (None, vec![]);
+        if let Some(main) = self.donor.as_deref().filter(|_| self.linked_donor) {
+            self.reason = Some(provision::linked_failure(
+                admission.root(),
+                main,
+                Some(reason),
+                false,
+            ));
+            self.trace = Default::default();
+            return;
+        }
+        self.archive = Attempt::not_attempted();
+        self.reason = Some(reason);
+        self.donor = None;
+    }
+
+    fn observe(&mut self, admission: &Admission) -> Result<State> {
         let lake = admission.owned_lake()?;
         if self.additive {
-            // Only outer writer admission retires outputs after additive recovery.
-            return report_writer::execute(
-                admission,
-                argv,
-                State::inspect(lake),
-                self.receipt(admission),
-            );
+            return Ok(State::inspect(lake));
         }
         let probe_mathlib = || Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean"));
         let mut mathlib = (self.status == "present").then(probe_mathlib);
@@ -225,10 +251,51 @@ impl Prepared {
             }
         }
         admission.retire_project(&mut self.project)?;
-        let state = State {
+        Ok(State {
             mathlib: mathlib.unwrap_or_else(probe_mathlib),
             project: std::mem::replace(&mut self.project, Warmth::Cold),
-        };
-        report_writer::execute(admission, argv, state, self.receipt(admission))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_retirement_preserves_outputs_and_returns_a_failure_receipt() -> Result<()> {
+        let tmp = report_pins::tests::fixture()?;
+        let root = tmp.path().canonicalize()?;
+        assert!(Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()?
+            .success());
+        let admission =
+            report_admission::acquire(&root, &root.join("config"), &root.join("guards")).unwrap();
+        let lake = admission.owned_lake()?;
+        fs::write(root.join("lakefile.toml"), "name = 'trureturing'\n")?;
+        let old = lake.join("build/lib/lean/LeanInformationAudit");
+        fs::create_dir_all(&old)?;
+        fs::write(old.join("old.olean"), "keep")?;
+        std::os::unix::fs::symlink("old.olean", old.join("link"))?;
+        let mut cache = Prepared::matching(&admission, Warmth::Warm)?;
+        let error = cache.observe(&admission).err().expect("unsafe output");
+        cache.observation_failure(&admission, error.to_string());
+        let line = cache.receipt(&admission).render()?;
+        let row: Value = serde_json::from_slice(line.strip_prefix(b"LEAN_CACHE ").unwrap())?;
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["method"], "none");
+        assert_eq!(
+            row["reason"],
+            format!(
+                "cache output contains a forbidden symlink: {}",
+                old.join("link").display()
+            )
+        );
+        assert!(row["archive_skip_reason"].is_null());
+        assert_eq!(fs::read(old.join("old.olean"))?, b"keep");
+        assert!(old.join("link").is_symlink());
+        Ok(())
     }
 }

@@ -51,12 +51,6 @@ fn regular_release(same_tag: bool, draft: bool, prerelease: bool) -> bool {
     same_tag && !draft && !prerelease
 }
 
-// The HTTP transport is an external input to the verified retry policy.
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn observer_script() -> &'static str {
-    include_str!("release_catalog_http.py")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,19 +112,16 @@ mod tests {
 pub mod runtime {
     use super::*;
     use crate::publication_policy::commit_id;
-    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::env;
     use std::error::Error;
     use std::ffi::OsString;
-    use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
-    use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
-    use std::time::Duration;
+    use std::process::{Command, ExitCode, Stdio};
+    use std::time::{Duration, Instant};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    #[derive(Deserialize)]
     struct HttpFailure {
         diagnostic: String,
         message: Option<String>,
@@ -165,14 +156,6 @@ pub mod runtime {
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Reply {
-        Value(Value),
-        Http(HttpFailure),
-        Error(String),
-    }
-
     enum Failure {
         Http(HttpFailure),
         Other(Box<dyn Error>),
@@ -198,51 +181,116 @@ pub mod runtime {
         }
     }
 
-    struct Observer {
-        child: Child,
-        input: ChildStdin,
-        output: BufReader<ChildStdout>,
+    struct Catalog<'a> {
+        root: &'a Path,
+        repository: String,
+        token: String,
+        deadline: Instant,
     }
 
-    impl Observer {
-        fn start(root: &Path) -> Result<Self> {
-            let exe = env::current_exe()?;
-            let bin = exe.parent().ok_or("missing compiler-cache bin directory")?;
-            let mut child = Command::new("python3")
-                .args(["-u", "-B", "-c", super::observer_script()])
-                .arg(bin.join("../lib/publication/tools/scripts/worktree"))
-                .current_dir(root)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?;
+    impl<'a> Catalog<'a> {
+        fn start(root: &'a Path) -> Result<Self> {
+            let timeout = env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS");
+            let seconds = crate::operation_budget::operation_timeout(
+                timeout.as_ref().map(|s| s.as_encoded_bytes()),
+            )
+            .ok_or("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600")?;
+            let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
+            let repository = match env::var("STRATALINT_CACHE_REPO") {
+                Ok(value) => value,
+                Err(env::VarError::NotPresent) => "the-omega-institute/trureturing".to_owned(),
+                Err(error) => return Err(error.into()),
+            };
+            let token = ["GH_TOKEN", "GITHUB_TOKEN"]
+                .into_iter()
+                .find_map(|key| env::var_os(key).filter(|v| !v.is_empty()));
+            let token = if let Some(value) = token {
+                value
+                    .into_string()
+                    .map_err(|_| "invalid GitHub credential")?
+            } else {
+                let output = Command::new("gh")
+                    .args(["auth", "token", "--hostname", "github.com"])
+                    .current_dir(root)
+                    .output()?;
+                if !output.status.success() {
+                    return Err("GitHub authentication failed".into());
+                }
+                std::str::from_utf8(&output.stdout)?.trim().to_owned()
+            };
             Ok(Self {
-                input: child.stdin.take().unwrap(),
-                output: BufReader::new(child.stdout.take().unwrap()),
-                child,
+                root,
+                repository,
+                token,
+                deadline,
             })
         }
 
-        fn exchange(&mut self, request: Value) -> Result<Reply> {
-            serde_json::to_writer(&mut self.input, &request)?;
-            self.input.write_all(b"\n")?;
-            let mut line = String::new();
-            if self.output.read_line(&mut line)? == 0 {
-                return Err("Release HTTP observer exited without a reply".into());
-            }
-            Ok(serde_json::from_str(&line)?)
+        fn remaining(&self) -> std::result::Result<Duration, Failure> {
+            self.deadline
+                .checked_duration_since(Instant::now())
+                .filter(|v| !v.is_zero())
+                .ok_or_else(|| Failure::Other("Release operation deadline exhausted".into()))
         }
 
-        fn read(&mut self, request: Value) -> std::result::Result<Value, Failure> {
-            match self.exchange(request).map_err(Failure::Other)? {
-                Reply::Value(value) => Ok(value),
-                Reply::Http(error) => Err(Failure::Http(error)),
-                Reply::Error(error) => Err(Failure::Other(error.into())),
+        fn request(
+            &self,
+            path: &str,
+            payload: Option<&str>,
+        ) -> std::result::Result<Value, Failure> {
+            let method = if payload.is_some() { "POST" } else { "GET" };
+            for attempt in 0..8 {
+                let timeout = self.remaining()?.min(Duration::from_secs(120));
+                let response = crate::catalog_transport::runtime::request(
+                    self.root,
+                    &self.repository,
+                    path,
+                    &self.token,
+                    payload,
+                    timeout,
+                )
+                .map_err(|_| {
+                    Failure::Http(HttpFailure {
+                        diagnostic: "GitHub connection interrupted".into(),
+                        message: None,
+                    })
+                })?;
+                let status = response.status;
+                if (200..300).contains(&status) {
+                    return serde_json::from_slice(&response.body)
+                        .map_err(|e| Failure::Other(e.into()));
+                }
+                let message =
+                    String::from_utf8_lossy(&response.body[..response.body.len().min(8192)])
+                        .into_owned();
+                let delay = crate::catalog_rate::runtime::retry_delay(
+                    status,
+                    &response.headers,
+                    &message,
+                    attempt,
+                )
+                .map_err(Failure::Other)?;
+                let Some(seconds) = delay.filter(|_| attempt < 7) else {
+                    return Err(Failure::Http(HttpFailure {
+                        diagnostic: format!("HTTP {status}: {message}"),
+                        message: Some(message),
+                    }));
+                };
+                let wait = Duration::from_secs(seconds);
+                if wait >= self.remaining()? {
+                    return Err(Failure::Other(format!(
+                        "GitHub rate limit requires {seconds}s beyond the remaining Release budget"
+                    ).into()));
+                }
+                eprintln!("GitHub rate limit: waiting {seconds}s before retrying {method}");
+                std::thread::sleep(wait);
             }
+            unreachable!()
         }
 
-        fn get(&mut self, path: &str) -> std::result::Result<Value, Failure> {
+        fn get(&self, path: &str) -> std::result::Result<Value, Failure> {
             for attempt in 0..4 {
-                let error = match self.read(json!(["GET", path])) {
+                let error = match self.request(path, None) {
                     Err(Failure::Http(error)) => error,
                     result => return result,
                 };
@@ -250,11 +298,7 @@ pub mod runtime {
                 if delay == 0 {
                     return Err(Failure::Http(error));
                 }
-                let remaining = self.read(json!(["remaining"]))?;
-                let seconds = remaining
-                    .as_f64()
-                    .ok_or_else(|| Failure::Other("invalid Release deadline".into()))?;
-                if seconds <= f64::from(delay) {
+                if self.remaining()? <= Duration::from_secs(u64::from(delay)) {
                     return Err(Failure::Http(error));
                 }
                 eprintln!(
@@ -264,13 +308,6 @@ pub mod runtime {
                 std::thread::sleep(Duration::from_secs(u64::from(delay)));
             }
             unreachable!()
-        }
-    }
-
-    impl Drop for Observer {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
         }
     }
 
@@ -300,11 +337,8 @@ pub mod runtime {
         }
         let tag = format!("lean-modules-{source}");
         let path = format!("releases/tags/{tag}");
-        let mut observer = Observer::start(root)?;
-        let repo = observer
-            .read(json!(["repository"]))
-            .map_err(|error| error.diagnostic())?;
-        let repo = repo.as_str().ok_or("invalid Release repository")?;
+        let observer = Catalog::start(root)?;
+        let repo = &observer.repository;
         let release = match observer.get(&path) {
             Ok(release) => release,
             Err(error) if matches!(error.action(Stage::Lookup), FailureAction::Create) => {
@@ -316,7 +350,8 @@ pub mod runtime {
                     "target_commitish": source,
                     "make_latest": "false",
                 });
-                match observer.read(json!(["POST", "releases", payload])) {
+                let wire = crate::staged_compiler::runtime::wire_json(&payload)?;
+                match observer.request("releases", Some(&wire)) {
                     Ok(release) => release,
                     Err(create)
                         if matches!(create.action(Stage::Create), FailureAction::Reread) =>

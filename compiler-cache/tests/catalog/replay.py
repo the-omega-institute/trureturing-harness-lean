@@ -82,7 +82,7 @@ def fixture_run(command, work, sequence, *, budget="21600", profile=None):
     trace.unlink(missing_ok=True)
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("GIT_CONFIG") and key not in
-           ("GIT_DIR", "GIT_WORK_TREE", "PYTHONHOME", "STRATALINT_CACHE_REPO")}
+           ("GIT_DIR", "GIT_WORK_TREE", "PYTHONHOME", "PYTHONOPTIMIZE", "STRATALINT_CACHE_REPO")}
     env.update({
         "GITHUB_WORKSPACE": str(work),
         "GH_TOKEN": "local-fixture", "GITHUB_TOKEN": "local-fixture",
@@ -90,12 +90,22 @@ def fixture_run(command, work, sequence, *, budget="21600", profile=None):
         "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS": budget,
         "PYTHONPATH": str(HERE / "transport"), "PYTHONDONTWRITEBYTECODE": "1",
         "CATALOG_TRACE": str(trace), "CATALOG_RESPONSES": json.dumps(sequence),
-        "PATH": str(Path(sys.executable).parent) + os.pathsep + env["PATH"],
+        "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
     })
     if profile:
         env["MISE_TRUSTED_CONFIG_PATHS"] = str(profile)
         env["MISE_CEILING_PATHS"] = str(profile.parent.parent)
-    result = subprocess.run(command, cwd=work, env=env, text=True, capture_output=True, timeout=55)
+    # Never fall through to a system curl, even if the fixture cannot start.
+    with TemporaryDirectory(prefix="catalog-bin-") as directory:
+        tools = Path(directory)
+        for name in ("bash", "git"):
+            (tools / name).symlink_to(shutil.which(name))
+        (tools / "python3").symlink_to(sys.executable)
+        curl = tools / "curl"
+        curl.write_text("#!/usr/bin/env python3\nfrom sitecustomize import curl\ncurl()\n")
+        curl.chmod(0o700)
+        env["PATH"] = str(tools)
+        result = subprocess.run(command, cwd=work, env=env, text=True, capture_output=True, timeout=55)
     raw = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
     for request in raw:
         payload = request.pop("wire")

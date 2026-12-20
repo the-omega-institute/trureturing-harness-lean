@@ -103,6 +103,12 @@ mod observer_io;
 #[path = "../checkpoint.rs"]
 mod checkpoint;
 
+#[path = "../catalog_rate.rs"]
+mod catalog_rate;
+
+#[path = "../catalog_transport.rs"]
+mod catalog_transport;
+
 #[path = "../release_catalog.rs"]
 mod release_catalog;
 

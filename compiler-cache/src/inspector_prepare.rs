@@ -103,7 +103,7 @@ pub(crate) mod runtime {
         result
     }
 
-    fn io_message(error: &io::Error, path: &Path) -> String {
+    pub(crate) fn io_message(error: &io::Error, path: &Path) -> String {
         match error.raw_os_error() {
             Some(n) => {
                 let s = error.to_string();

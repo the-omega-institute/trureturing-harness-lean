@@ -590,7 +590,11 @@ mod native {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        let (source, rows) = observe(package, &targets, true)?;
+        let (source, rows) = observe(package, &targets, true).map_err(|error| {
+            // The build observer reported its own failure after child diagnostics.
+            eprintln!("{error}");
+            "compiler workspace observation exited exit status: 1"
+        })?;
         let observed = crate::layer_workspace::runtime::config()?;
         let layers = partition(&rows)?;
         let rows: Vec<_> = rows.iter().collect();

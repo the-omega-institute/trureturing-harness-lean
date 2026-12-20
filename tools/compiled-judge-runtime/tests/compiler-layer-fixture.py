@@ -140,7 +140,18 @@ def check_worker_status(executable):
     for worker, fail, mode, expected, result in worker_observations(executable):
         if result.returncode != expected or f"observer {fail}" not in result.stderr:
             raise ValueError(f"{worker} {fail} {mode}: expected {expected}, got {result.returncode}\n{result.stderr}")
+        if worker == "--compile-layer-worker" and fail != "lake":
+            summary = "build-compile-layer: compiler workspace observation exited exit status: 1"
+            if result.stderr.splitlines()[-1] != summary:
+                raise ValueError(f"{worker} {fail} {mode}: unexpected build summary {result.stderr}")
+    diagnostics = {
+        "missing errors": "KeyError: 'errors'",
+        "unhashable import": "TypeError: unhashable type: 'list'",
+        "missing target": "verify-compile-layer.py: error: argument --target: expected at least one argument",
+    }
     for case, expected, result in verification_boundaries(executable):
+        if case in diagnostics and not result.stderr.endswith(diagnostics[case] + "\n"):
+            raise ValueError(f"verify {case}: unexpected diagnostic {result.stderr}")
         if result.returncode != expected:
             raise ValueError(f"verify {case}: expected {expected}, got {result.returncode}\n{result.stderr}")
     inspect = runpy.run_path(str(Path(__file__).with_name("compiler-layer-build.py")))["inspect"]

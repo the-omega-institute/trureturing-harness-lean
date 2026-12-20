@@ -1025,7 +1025,10 @@ mod native {
                 let request = match build_layer::verify_args(rest) {
                     Ok(request) => request,
                     Err(error) => {
-                        eprintln!("verify-compile-layer: {error}");
+                        eprintln!("usage: verify-compile-layer.py [-h] --artifacts ARTIFACTS");
+                        eprintln!("                               [--stage {{common,0,1,2,3}}]");
+                        eprintln!("                               [--target TARGET [TARGET ...]]");
+                        eprintln!("verify-compile-layer.py: error: {error}");
                         return 2;
                     }
                 };
@@ -1036,6 +1039,10 @@ mod native {
                 return match result {
                     Ok(None) => 0,
                     Ok(Some(status)) => exit_status(status),
+                    Err(error) if error.is::<crate::layer_graph::runtime::HeaderError>() => {
+                        eprintln!("{error}");
+                        1
+                    }
                     Err(error) => {
                         eprintln!("verify-compile-layer: {error}");
                         1

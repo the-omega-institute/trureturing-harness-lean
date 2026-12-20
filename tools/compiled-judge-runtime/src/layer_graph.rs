@@ -89,6 +89,17 @@ pub(crate) mod runtime {
 
     impl std::error::Error for ObserverExit {}
 
+    #[derive(Debug)]
+    pub(crate) struct HeaderError(&'static str);
+
+    impl std::fmt::Display for HeaderError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for HeaderError {}
+
     fn observed(output: Output, sent: io::Result<()>) -> Result<Vec<u8>> {
         // A child can exit before reading stdin. Its status takes precedence
         // over EPIPE, as in subprocess.run(input=..., check=True).
@@ -154,7 +165,9 @@ pub(crate) mod runtime {
 
     fn header_imports<'a>(name: &str, header: &'a Value) -> Result<&'a [Value]> {
         // project_imports tests the truth value of errors, then iterates imports.
-        let errors = header.get("errors").ok_or("missing Lean header errors")?;
+        let errors = header
+            .get("errors")
+            .ok_or(HeaderError("KeyError: 'errors'"))?;
         let failed = match errors {
             Value::Null => false,
             Value::Bool(b) => *b,
@@ -205,7 +218,25 @@ pub(crate) mod runtime {
             .filter(|n| !modules.contains_key(*n))
             .collect();
         if !unknown.is_empty() {
-            return Err(format!("unknown Lean modules: {unknown:?}").into());
+            let names = unknown
+                .iter()
+                .map(|name| {
+                    let quote = if name.contains('\'') && !name.contains('"') {
+                        '"'
+                    } else {
+                        '\''
+                    };
+                    let escaped = name
+                        .replace('\\', "\\\\")
+                        .replace(quote, &format!("\\{quote}"))
+                        .replace('\n', "\\n")
+                        .replace('\r', "\\r")
+                        .replace('\t', "\\t");
+                    format!("{quote}{escaped}{quote}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("unknown Lean modules: [{names}]").into());
         }
 
         let mut graph = Graph::new();
@@ -231,7 +262,13 @@ pub(crate) mod runtime {
                         let dep = match import.get("module") {
                             Some(Value::String(dep)) => dep,
                             Some(Value::Null | Value::Number(_) | Value::Bool(_)) => continue,
-                            _ => return Err("missing or unhashable Lean module".into()),
+                            Some(Value::Array(_)) => {
+                                return Err(HeaderError("TypeError: unhashable type: 'list'").into())
+                            }
+                            Some(Value::Object(_)) => {
+                                return Err(HeaderError("TypeError: unhashable type: 'dict'").into())
+                            }
+                            None => return Err(HeaderError("KeyError: 'module'").into()),
                         };
                         let internal = modules.contains_key(dep);
                         if discover(internal, scheduled.contains(dep)) {

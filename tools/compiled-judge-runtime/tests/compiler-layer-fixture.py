@@ -45,6 +45,7 @@ def worker_workspace():
 if [ "$name" = git ]; then name="$1"; fi
 if [ "$name" = "$FAIL" ]; then
     echo "observer $name" >&2
+    if [ "$MODE" = malformed ]; then printf '\377'; fi
     if [ "$MODE" = term ]; then kill -TERM "$$"; fi
     exit 42
 fi
@@ -96,6 +97,15 @@ def verification_boundaries(executable):
         yield "unknown before help", 1, verify("--artifacts", root, "--unknown", "--help")
         yield "opaque directory", 0, verify("--artifacts", b"out\xff", "--target", "D5.Test")
         yield "inline opaque directory", 0, verify(b"--artifacts=out\xff", "--target", "D5.Test")
+        for name in ("rev-parse", "status", "ls-files", "mise", "inventory", "lean"):
+            expected = 1 if name in ("rev-parse", "mise", "lean") else 42
+            yield f"bad stdout {name}", expected, verify(*args, "D5.Test", FAIL=name, MODE="malformed")
+        replacement = "D5/\ufffd.lean"
+        (root / replacement).touch()
+        yield "valid replacement character", 0, verify(*args, "D5.\ufffd", LAYER_SOURCE=replacement)
+        yield "raw target", 1, verify(*args, b"D5.\xff", LAYER_SOURCE=replacement)
+        yield "inline raw target", 1, verify("--artifacts", root, b"--target=D5.\xff", LAYER_SOURCE=replacement)
+        yield "checkout before raw target", 42, verify(*args, b"D5.\xff", FAIL="rev-parse")
         yield "negative decimal", 1, verify(*args, "-\u0661")
         yield "missing target", 2, verify(*args, "--help")
         for target in [("-1",), ("D5.Test", "-")]:

@@ -49,9 +49,10 @@ mod native {
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path};
     use std::process::{Command, ExitStatus};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,7 +251,7 @@ mod native {
     #[derive(Debug, PartialEq)]
     pub enum Verification {
         Help,
-        Run(Option<usize>, Vec<String>),
+        Run(Option<usize>, Vec<OsString>),
     }
 
     fn verify_value(value: &str) -> bool {
@@ -291,21 +292,20 @@ mod native {
         let mut artifacts = false;
         // The recovered artifacts directory is a required opaque argument.
         // Only option syntax and target names are inspected by the verifier.
-        let mut tokens = args.iter().map(|s| s.to_string_lossy()).peekable();
+        let mut tokens = args.iter().map(OsString::as_os_str).peekable();
         let mut unknown = None;
         while let Some(arg) = tokens.next() {
-            let arg = arg.as_ref();
-            if matches!(arg, "-h" | "--help") {
+            if arg == "-h" || arg == "--help" {
                 return Ok(Verification::Help);
             }
             if arg == "--" {
                 return Err("unrecognized arguments: --".into());
             }
-            let (key, inline) = arg
-                .split_once('=')
-                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            let mut parts = arg.as_bytes().splitn(2, |&b| b == b'=');
+            let key = std::str::from_utf8(parts.next().unwrap_or_default()).unwrap_or_default();
+            let inline = parts.next().map(OsStr::from_bytes);
             if !matches!(key, "--artifacts" | "--stage" | "--target") {
-                unknown.get_or_insert_with(|| arg.to_owned());
+                unknown.get_or_insert_with(|| arg.to_string_lossy());
                 continue;
             }
             let missing = if key == "--target" {
@@ -313,14 +313,12 @@ mod native {
             } else {
                 "missing option value"
             };
-            let next;
             let value = if let Some(value) = inline {
                 value
             } else {
-                next = tokens.next().ok_or(missing)?;
-                next.as_ref()
+                tokens.next().ok_or(missing)?
             };
-            if inline.is_none() && !verify_value(value) {
+            if inline.is_none() && !verify_value(&value.to_string_lossy()) {
                 return Err(missing.into());
             }
             match key {
@@ -336,8 +334,10 @@ mod native {
                 "--target" => {
                     targets.push(value.to_owned());
                     if inline.is_none() {
-                        while tokens.peek().is_some_and(|v| verify_value(v)) {
-                            targets.push(tokens.next().unwrap().into_owned());
+                        while let Some(next) =
+                            tokens.next_if(|v| verify_value(&v.to_string_lossy()))
+                        {
+                            targets.push(next.to_owned());
                         }
                     }
                 }
@@ -355,7 +355,7 @@ mod native {
 
     fn observe(
         package: &Path,
-        targets: &[String],
+        targets: &[OsString],
         building: bool,
     ) -> Result<(String, BTreeMap<String, Value>)> {
         use crate::{layer_graph::runtime as graph, layer_workspace::runtime as workspace};
@@ -616,11 +616,7 @@ mod native {
 
     pub fn worker(package: &Path, args: &[OsString]) -> Result<()> {
         let (stage, artifacts, targets) = parse(args)?;
-        let targets = targets
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let (source, rows) = observe(package, &targets, true).map_err(|error| {
+        let (source, rows) = observe(package, targets, true).map_err(|error| {
             // The build observer reported its own failure after child diagnostics.
             eprintln!("{error}");
             "compiler workspace observation exited exit status: 1"

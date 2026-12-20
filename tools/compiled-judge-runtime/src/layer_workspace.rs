@@ -19,7 +19,7 @@ fn matches_glob(same: bool, descendant: bool, subtree: bool, children_only: bool
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{matches_glob, required_source};
-    use crate::layer_graph::runtime::checked;
+    use crate::layer_graph::runtime::{checked, checked_text};
     use serde::Deserialize;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -58,7 +58,7 @@ pub(crate) mod runtime {
                     .unwrap_or(default);
                 // Path.resolve(strict=False) leaves missing paths for mise to handle.
                 let dir = dir.canonicalize().unwrap_or(dir);
-                let out = checked(
+                let out = checked_text(
                     Command::new("mise")
                         .arg("-C")
                         .arg(&dir)

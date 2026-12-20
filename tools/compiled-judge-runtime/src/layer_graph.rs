@@ -10,18 +10,22 @@ fn clean_checkout(status_bytes: usize) -> bool {
 }
 
 enum Observation {
+    DecodeFailed,
     ChildFailed,
     InputFailed,
     Read,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == Observation::ChildFailed) <==> !success,
-    (result == Observation::InputFailed) <==> (success && !sent && !closed),
-    (result == Observation::Read) <==> (success && (sent || closed)),
+    (result == Observation::DecodeFailed) <==> !decoded,
+    (result == Observation::ChildFailed) <==> (decoded && !success),
+    (result == Observation::InputFailed) <==> (decoded && success && !sent && !closed),
+    (result == Observation::Read) <==> (decoded && success && (sent || closed)),
 ))]
-fn observation(success: bool, sent: bool, closed: bool) -> Observation {
-    if !success {
+fn observation(decoded: bool, success: bool, sent: bool, closed: bool) -> Observation {
+    if !decoded {
+        Observation::DecodeFailed
+    } else if !success {
         Observation::ChildFailed
     } else if !sent && !closed {
         Observation::InputFailed
@@ -70,7 +74,9 @@ pub(crate) mod runtime {
     };
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::{OsStr, OsString};
     use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::process::{Command, ExitStatus, Output, Stdio};
 
@@ -100,11 +106,24 @@ pub(crate) mod runtime {
 
     impl std::error::Error for HeaderError {}
 
-    fn observed(output: Output, sent: io::Result<()>) -> Result<Vec<u8>> {
+    fn observed(output: Output, sent: io::Result<()>, text: bool) -> Result<Vec<u8>> {
         // A child can exit before reading stdin. Its status takes precedence
         // over EPIPE, as in subprocess.run(input=..., check=True).
         let closed = matches!(&sent, Err(error) if error.kind() == io::ErrorKind::BrokenPipe);
-        match observation(output.status.success(), sent.is_ok(), closed) {
+        let error = if text {
+            std::str::from_utf8(&output.stdout).err()
+        } else {
+            None
+        };
+        match observation(
+            error.is_none(),
+            output.status.success(),
+            sent.is_ok(),
+            closed,
+        ) {
+            Observation::DecodeFailed => {
+                Err(decode_error(&output.stdout, error.expect("decode failed")).into())
+            }
             Observation::ChildFailed => Err(ObserverExit(output.status).into()),
             Observation::InputFailed => sent.map(|()| output.stdout).map_err(Into::into),
             Observation::Read => Ok(output.stdout),
@@ -112,7 +131,29 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn checked(command: &mut Command) -> Result<Vec<u8>> {
-        observed(command.stderr(Stdio::inherit()).output()?, Ok(()))
+        observed(command.stderr(Stdio::inherit()).output()?, Ok(()), false)
+    }
+
+    // subprocess.run(text=True) decodes stdout before checking the return code.
+    // status, ls-files and the inventory use byte pipes and skip this step.
+    fn decode_error(bytes: &[u8], error: std::str::Utf8Error) -> String {
+        let start = error.valid_up_to();
+        let byte = bytes[start];
+        let (count, reason) = match error.error_len() {
+            None => (bytes.len() - start, "unexpected end of data"),
+            Some(n) if (0xc2..=0xf4).contains(&byte) => (n, "invalid continuation byte"),
+            Some(n) => (n, "invalid start byte"),
+        };
+        let position = if count == 1 {
+            format!("byte 0x{byte:02x} in position {start}")
+        } else {
+            format!("bytes in position {start}-{}", start + count - 1)
+        };
+        format!("'utf-8' codec can't decode {position}: {reason}")
+    }
+
+    pub(crate) fn checked_text(command: &mut Command) -> Result<Vec<u8>> {
+        observed(command.stderr(Stdio::inherit()).output()?, Ok(()), true)
     }
 
     fn observe_checkout(mut git: impl FnMut(&[&str]) -> Result<Vec<u8>>) -> Result<String> {
@@ -139,7 +180,15 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn checkout() -> Result<String> {
-        observe_checkout(|args| checked(Command::new("git").args(args)))
+        observe_checkout(|args| {
+            let mut git = Command::new("git");
+            git.args(args);
+            if args[0] == "rev-parse" {
+                checked_text(&mut git)
+            } else {
+                checked(&mut git)
+            }
+        })
     }
 
     fn source(row: &Value) -> Result<&str> {
@@ -199,41 +248,62 @@ pub(crate) mod runtime {
             let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
             let out = child.wait_with_output();
             let sent = writer.join().map_err(|_| "Lean header writer failed")?;
-            observed(out?, sent)
+            observed(out?, sent, true)
         })
+    }
+
+    // Python displays undecodable argv bytes as escaped low surrogates.
+    fn target_repr(name: &OsStr) -> String {
+        let bytes = name.as_bytes();
+        let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
+            '"'
+        } else {
+            '\''
+        };
+        let mut rendered = quote.to_string();
+        for chunk in bytes.utf8_chunks() {
+            rendered.push_str(
+                &chunk
+                    .valid()
+                    .replace('\\', "\\\\")
+                    .replace(quote, &format!("\\{quote}"))
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t"),
+            );
+            for byte in chunk.invalid() {
+                rendered.push_str(&format!("\\udc{byte:02x}"));
+            }
+        }
+        rendered.push(quote);
+        rendered
     }
 
     fn scoped_imports(
         modules: &Modules,
-        targets: &[String],
+        targets: &[OsString],
         mut read: impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Graph> {
         let mut pending = if targets.is_empty() {
             release_roots(modules)?
         } else {
-            targets.iter().cloned().collect()
+            BTreeSet::new()
         };
-        let unknown: Vec<_> = pending
-            .iter()
-            .filter(|n| !modules.contains_key(*n))
-            .collect();
+        let mut unknown = BTreeSet::new();
+        for target in targets {
+            match target.to_str() {
+                Some(name) if modules.contains_key(name) => {
+                    pending.insert(name.to_owned());
+                }
+                _ => {
+                    unknown.insert(target);
+                }
+            }
+        }
         if !unknown.is_empty() {
             let names = unknown
                 .iter()
-                .map(|name| {
-                    let quote = if name.contains('\'') && !name.contains('"') {
-                        '"'
-                    } else {
-                        '\''
-                    };
-                    let escaped = name
-                        .replace('\\', "\\\\")
-                        .replace(quote, &format!("\\{quote}"))
-                        .replace('\n', "\\n")
-                        .replace('\r', "\\r")
-                        .replace('\t', "\\t");
-                    format!("{quote}{escaped}{quote}")
-                })
+                .map(|name| target_repr(name))
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(format!("unknown Lean modules: [{names}]").into());
@@ -286,7 +356,7 @@ pub(crate) mod runtime {
         Ok(graph)
     }
 
-    pub(crate) fn imports(modules: &Modules, targets: &[String]) -> Result<Graph> {
+    pub(crate) fn imports(modules: &Modules, targets: &[OsString]) -> Result<Graph> {
         scoped_imports(modules, targets, lean_headers)
     }
 
@@ -314,12 +384,23 @@ pub(crate) mod runtime {
             };
             let closed = || Err(io::ErrorKind::BrokenPipe.into());
             for raw in [42 << 8, libc::SIGTERM] {
-                let error = observed(output(raw), closed()).unwrap_err();
+                let error = observed(output(raw), closed(), true).unwrap_err();
+                assert_eq!(error.downcast::<ObserverExit>()?.0.into_raw(), raw);
+                let invalid = || Output {
+                    stdout: vec![0xff],
+                    ..output(raw)
+                };
+                let error = observed(invalid(), closed(), true).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"
+                );
+                let error = observed(invalid(), closed(), false).unwrap_err();
                 assert_eq!(error.downcast::<ObserverExit>()?.0.into_raw(), raw);
             }
-            assert_eq!(observed(output(0), closed())?, b"headers");
+            assert_eq!(observed(output(0), closed(), true)?, b"headers");
             let failed = Err(io::ErrorKind::WriteZero.into());
-            let error = observed(output(0), failed).unwrap_err();
+            let error = observed(output(0), failed, true).unwrap_err();
             assert_eq!(
                 error.downcast::<io::Error>()?.kind(),
                 io::ErrorKind::WriteZero
@@ -405,7 +486,7 @@ pub(crate) mod runtime {
             for i in (0..513).rev() {
                 let name = format!("M{i:03}");
                 modules.insert(name.clone(), row(&format!("src/{name}.lean")));
-                targets.push(name);
+                targets.push(name.into());
             }
             targets.push("M000".into());
             modules.insert("Dep".into(), row("src/Dep.lean"));

@@ -64,6 +64,8 @@ mod inspector_module;
 mod inspector_rows;
 #[path = "../inspector_spool.rs"]
 mod inspector_spool;
+#[path = "../inspector_windows.rs"]
+mod inspector_windows;
 #[path = "../inspector_zip.rs"]
 mod inspector_zip;
 
@@ -991,6 +993,9 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|cmd| cmd == "inspector-batch") {
         return inspector_batch::runtime::run(&args[1..]);
+    }
+    if args.first().is_some_and(|cmd| cmd == "inspector-windows") {
+        return inspector_windows::runtime::run(&args[1..]);
     }
     if args.len() == 1 && args[0] == "inspector-batch-size" {
         return inspector_batch::runtime::size();

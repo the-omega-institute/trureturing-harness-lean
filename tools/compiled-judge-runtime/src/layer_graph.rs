@@ -3,10 +3,31 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (head_bytes > 0 && status_bytes == 0)
+    ok == (status_bytes == 0)
 ))]
-fn clean_checkout(head_bytes: usize, status_bytes: usize) -> bool {
-    head_bytes != 0 && status_bytes == 0
+fn clean_checkout(status_bytes: usize) -> bool {
+    status_bytes == 0
+}
+
+enum Observation {
+    ChildFailed,
+    InputFailed,
+    Read,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Observation::ChildFailed) <==> !success,
+    (result == Observation::InputFailed) <==> (success && !sent && !closed),
+    (result == Observation::Read) <==> (success && (sent || closed)),
+))]
+fn observation(success: bool, sent: bool, closed: bool) -> Observation {
+    if !success {
+        Observation::ChildFailed
+    } else if !sent && !closed {
+        Observation::InputFailed
+    } else {
+        Observation::Read
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(include => ensures
@@ -44,17 +65,44 @@ fn discover(in_workspace: bool, scheduled: bool) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{batch_size, clean_checkout, complete, discover, release_root};
-    use serde::Deserialize;
+    use super::{
+        batch_size, clean_checkout, complete, discover, observation, release_root, Observation,
+    };
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::Write;
-    use std::path::{Component, Path};
-    use std::process::{Command, Stdio};
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::process::{Command, ExitStatus, Output, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Modules = BTreeMap<String, Value>;
     type Graph = BTreeMap<String, BTreeSet<String>>;
+
+    #[derive(Debug)]
+    pub(crate) struct ObserverExit(pub ExitStatus);
+
+    impl std::fmt::Display for ObserverExit {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "compiler workspace observation exited {}", self.0)
+        }
+    }
+
+    impl std::error::Error for ObserverExit {}
+
+    fn observed(output: Output, sent: io::Result<()>) -> Result<Vec<u8>> {
+        // A child can exit before reading stdin. Its status takes precedence
+        // over EPIPE, as in subprocess.run(input=..., check=True).
+        let closed = matches!(&sent, Err(error) if error.kind() == io::ErrorKind::BrokenPipe);
+        match observation(output.status.success(), sent.is_ok(), closed) {
+            Observation::ChildFailed => Err(ObserverExit(output.status).into()),
+            Observation::InputFailed => sent.map(|()| output.stdout).map_err(Into::into),
+            Observation::Read => Ok(output.stdout),
+        }
+    }
+
+    pub(crate) fn checked(command: &mut Command) -> Result<Vec<u8>> {
+        observed(command.stderr(Stdio::inherit()).output()?, Ok(()))
+    }
 
     fn observe_checkout(mut git: impl FnMut(&[&str]) -> Result<Vec<u8>>) -> Result<String> {
         let head = git(&["rev-parse", "--verify", "HEAD"])?;
@@ -73,39 +121,20 @@ pub(crate) mod runtime {
             "src/D5Checks/*.py",
             "src/OmegaChecks/*.py",
         ])?;
-        if !clean_checkout(source.len(), dirty.len()) {
+        if !clean_checkout(dirty.len()) {
             return Err("compile inputs differ from the checked-out commit".into());
         }
         Ok(source.to_owned())
     }
 
     pub(crate) fn checkout() -> Result<String> {
-        observe_checkout(|args| {
-            let output = Command::new("git")
-                .args(args)
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .stderr(Stdio::inherit())
-                .output()?;
-            if !output.status.success() {
-                return Err(format!("git {} failed: {}", args[0], output.status).into());
-            }
-            Ok(output.stdout)
-        })
+        observe_checkout(|args| checked(Command::new("git").args(args)))
     }
 
     fn source(row: &Value) -> Result<&str> {
-        let name = row["source"].as_str().ok_or("missing module source")?;
-        let name = name.trim_start_matches("./");
-        // One relative file per stdin line, in the same order as the returned headers.
-        if name.is_empty()
-            || name.contains(['\r', '\n', '\0'])
-            || !Path::new(name)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-        {
-            return Err("invalid compiler module source".into());
-        }
-        Ok(name)
+        row["source"]
+            .as_str()
+            .ok_or_else(|| "missing module source".into())
     }
 
     fn release_roots(modules: &Modules) -> Result<BTreeSet<String>> {
@@ -123,25 +152,26 @@ pub(crate) mod runtime {
         Ok(roots)
     }
 
-    #[derive(Deserialize)]
-    struct Readings {
-        imports: Vec<Reading>,
-    }
-
-    #[derive(Deserialize)]
-    struct Reading {
-        errors: Vec<Value>,
-        result: Option<Header>,
-    }
-
-    #[derive(Deserialize)]
-    struct Header {
-        imports: Vec<Import>,
-    }
-
-    #[derive(Deserialize)]
-    struct Import {
-        module: String,
+    fn header_imports<'a>(name: &str, header: &'a Value) -> Result<&'a [Value]> {
+        // project_imports tests the truth value of errors, then iterates imports.
+        let errors = header.get("errors").ok_or("missing Lean header errors")?;
+        let failed = match errors {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+        };
+        if failed {
+            return Err(format!("invalid Lean module header for {name}: {errors}").into());
+        }
+        match &header["result"]["imports"] {
+            Value::Array(items) => Ok(items),
+            Value::String(s) if s.is_empty() => Ok(&[]),
+            Value::Object(o) if o.is_empty() => Ok(&[]),
+            _ => Err("missing or invalid Lean header imports".into()),
+        }
     }
 
     fn lean_headers(input: &str) -> Result<Vec<u8>> {
@@ -152,16 +182,12 @@ pub(crate) mod runtime {
             .spawn()?;
         let mut stdin = child.stdin.take().ok_or("missing Lean input pipe")?;
         // Drain stdout while sending the paths so neither pipe blocks the other.
-        let output = std::thread::scope(|scope| -> Result<_> {
+        std::thread::scope(|scope| -> Result<_> {
             let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
             let out = child.wait_with_output();
-            writer.join().map_err(|_| "Lean header writer failed")??;
-            Ok(out?)
-        })?;
-        if !output.status.success() {
-            return Err(format!("Lean header reader failed: {}", output.status).into());
-        }
-        Ok(output.stdout)
+            let sent = writer.join().map_err(|_| "Lean header writer failed")?;
+            observed(out?, sent)
+        })
     }
 
     fn scoped_imports(
@@ -192,31 +218,28 @@ pub(crate) mod runtime {
                     input.push_str(source(&modules[name])?);
                     input.push('\n');
                 }
-                let data: Readings = serde_json::from_slice(&read(&input)?)?;
-                if !complete(batch.len(), data.imports.len()) {
+                // json.loads retains the last occurrence of each object key.
+                let data: Value = serde_json::from_slice(&read(&input)?)?;
+                let headers = data["imports"].as_array().ok_or("missing Lean headers")?;
+                if !complete(batch.len(), headers.len()) {
                     return Err("wrong number of Lean headers".into());
                 }
-                for (name, reading) in batch.iter().zip(data.imports) {
-                    if !reading.errors.is_empty() {
-                        return Err(format!(
-                            "invalid Lean module header for {name}: {:?}",
-                            reading.errors
-                        )
-                        .into());
-                    }
+                for (name, header) in batch.iter().zip(headers) {
                     let mut local = BTreeSet::new();
-                    for import in reading.result.ok_or("missing Lean header")?.imports {
-                        let dep = import.module;
-                        if dep.is_empty() {
-                            return Err("empty imported module name".into());
-                        }
-                        let internal = modules.contains_key(&dep);
-                        if discover(internal, scheduled.contains(&dep)) {
+                    for import in header_imports(name, header)? {
+                        // Only strings can intersect the set of workspace names.
+                        let dep = match import.get("module") {
+                            Some(Value::String(dep)) => dep,
+                            Some(Value::Null | Value::Number(_) | Value::Bool(_)) => continue,
+                            _ => return Err("missing or unhashable Lean module".into()),
+                        };
+                        let internal = modules.contains_key(dep);
+                        if discover(internal, scheduled.contains(dep)) {
                             scheduled.insert(dep.clone());
                             pending.insert(dep.clone());
                         }
                         if internal {
-                            local.insert(dep);
+                            local.insert(dep.clone());
                         }
                     }
                     graph.insert(name.clone(), local);
@@ -242,6 +265,29 @@ pub(crate) mod runtime {
         fn header(imports: &[&str]) -> Value {
             let items: Vec<_> = imports.iter().map(|name| json!({"module":name})).collect();
             json!({"errors":[], "result":{"imports":items}})
+        }
+
+        #[test]
+        fn early_pipe_close_preserves_child_status_and_output() -> Result<()> {
+            use std::os::unix::process::ExitStatusExt;
+            let output = |raw| Output {
+                status: ExitStatus::from_raw(raw),
+                stdout: b"headers".to_vec(),
+                stderr: vec![],
+            };
+            let closed = || Err(io::ErrorKind::BrokenPipe.into());
+            for raw in [42 << 8, libc::SIGTERM] {
+                let error = observed(output(raw), closed()).unwrap_err();
+                assert_eq!(error.downcast::<ObserverExit>()?.0.into_raw(), raw);
+            }
+            assert_eq!(observed(output(0), closed())?, b"headers");
+            let failed = Err(io::ErrorKind::WriteZero.into());
+            let error = observed(output(0), failed).unwrap_err();
+            assert_eq!(
+                error.downcast::<io::Error>()?.kind(),
+                io::ErrorKind::WriteZero
+            );
+            Ok(())
         }
 
         #[test]
@@ -280,7 +326,7 @@ pub(crate) mod runtime {
                 assert!(error.to_string().contains("compile inputs differ"));
             }
             assert!(observe_checkout(|_| Err("git failed".into())).is_err());
-            assert!(observe_checkout(|_| Ok(Vec::new())).is_err());
+            assert_eq!(observe_checkout(|_| Ok(Vec::new()))?, "");
             Ok(())
         }
 
@@ -288,7 +334,7 @@ pub(crate) mod runtime {
         fn roots_use_source_components_and_keep_only_workspace_edges() -> Result<()> {
             let modules = BTreeMap::from([
                 ("A".into(), row("Reg/A.lean")),
-                ("B".into(), row("./D5/Sub/B.lean")),
+                ("B".into(), row("D5/Sub/B.lean")),
                 ("C".into(), row("Trureturing.lean")),
                 ("Shared".into(), row("src/Shared.lean")),
                 ("Reg.Other".into(), row("Registry/Other.lean")),
@@ -348,23 +394,25 @@ pub(crate) mod runtime {
         }
 
         #[test]
-        fn reject_unknown_targets_and_unsafe_lines_before_launch() {
-            let mut modules = BTreeMap::from([("A".into(), row("src/A.lean"))]);
+        fn reject_unknown_targets_before_launch() {
+            let modules = BTreeMap::from([("A".into(), row("src/A.lean"))]);
             let never = |_: &str| -> Result<Vec<u8>> { panic!("unexpected Lean command") };
             assert!(scoped_imports(&modules, &[], never).unwrap().is_empty());
             let error = scoped_imports(&modules, &["A".into(), "Z".into()], never).unwrap_err();
             assert!(error.to_string().contains("unknown Lean modules"));
-            for path in [
-                "",
-                "A.lean\nB.lean",
-                "A\r.lean",
-                "/A.lean",
-                "../A.lean",
-                "A\0.lean",
-            ] {
-                modules.insert("A".into(), row(path));
-                assert!(scoped_imports(&modules, &["A".into()], never).is_err());
-            }
+        }
+
+        #[test]
+        fn pass_inventory_paths_to_lean_and_ignore_external_imports() -> Result<()> {
+            let modules = BTreeMap::from([("A".into(), row("src/../src/A.lean"))]);
+            let graph = scoped_imports(&modules, &["A".into()], |input| {
+                assert_eq!(input, "src/../src/A.lean\n");
+                Ok(serde_json::to_vec(
+                    &json!({"imports":[header(&["", "Init"])]}),
+                )?)
+            })?;
+            assert!(graph["A"].is_empty());
+            Ok(())
         }
 
         #[test]
@@ -376,7 +424,6 @@ pub(crate) mod runtime {
                 json!([{"errors":["bad import"],"result":{"imports":[]}}]),
                 json!([{"errors":[]}]),
                 json!([{"errors":[],"result":{"imports":[{}]}}]),
-                json!([header(&[""])]),
             ] {
                 let output = json!({"imports":rows}).to_string();
                 assert!(scoped_imports(&modules, &[], |_| Ok(output.as_bytes().to_vec())).is_err());

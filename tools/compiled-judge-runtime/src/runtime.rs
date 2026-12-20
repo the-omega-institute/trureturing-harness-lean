@@ -1022,14 +1022,17 @@ mod native {
         }
         if let [flag, rest @ ..] = args.as_slice() {
             if flag == "--verify-layer-worker" {
-                if let Err(error) = build_layer::verify_args(rest) {
-                    eprintln!("verify-compile-layer: {error}");
-                    return 2;
-                }
+                let request = match build_layer::verify_args(rest) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        eprintln!("verify-compile-layer: {error}");
+                        return 2;
+                    }
+                };
                 let result = env::current_exe()
                     .and_then(|path| path.canonicalize())
                     .map_err(Into::into)
-                    .and_then(|exe| build_layer::verify(exe.parent().unwrap(), rest));
+                    .and_then(|exe| build_layer::verify(exe.parent().unwrap(), request));
                 return match result {
                     Ok(None) => 0,
                     Ok(Some(status)) => exit_status(status),

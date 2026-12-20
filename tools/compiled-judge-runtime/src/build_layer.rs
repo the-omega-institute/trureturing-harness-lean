@@ -247,7 +247,28 @@ mod native {
         Ok(None)
     }
 
-    pub fn verify_args(args: &[OsString]) -> Result<(Option<usize>, Vec<String>)> {
+    #[derive(Debug, PartialEq)]
+    pub enum Verification {
+        Help,
+        Run(Option<usize>, Vec<String>),
+    }
+
+    fn verify_value(value: &str) -> bool {
+        // Python 3.12 argparse accepts a lone dash, spaces and negative numbers.
+        let Some(rest) = value.strip_prefix('-') else {
+            return true;
+        };
+        if rest.is_empty() || value.contains(' ') {
+            return true;
+        }
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        match rest.split_once('.') {
+            Some((whole, fraction)) => digits(whole) && !fraction.is_empty() && digits(fraction),
+            None => digits(rest),
+        }
+    }
+
+    pub fn verify_args(args: &[OsString]) -> Result<Verification> {
         let mut stage = None;
         let mut targets = Vec::new();
         let mut artifacts = false;
@@ -257,6 +278,9 @@ mod native {
             .peekable();
         while let Some(arg) = tokens.next() {
             let arg = arg?;
+            if matches!(arg, "-h" | "--help") {
+                return Ok(Verification::Help);
+            }
             let (key, inline) = arg
                 .split_once('=')
                 .map_or((arg, None), |(k, v)| (k, Some(v)));
@@ -269,7 +293,7 @@ mod native {
                 Some(v) => v,
                 None => tokens.next().ok_or(missing)??,
             };
-            if inline.is_none() && value.starts_with('-') && value != "-" {
+            if inline.is_none() && !verify_value(value) {
                 return Err(missing.into());
             }
             match key {
@@ -285,7 +309,7 @@ mod native {
                 "--target" => {
                     targets.push(value.to_owned());
                     if inline.is_none() {
-                        while matches!(tokens.peek(),Some(Ok(v)) if !v.starts_with('-')) {
+                        while matches!(tokens.peek(), Some(Ok(v)) if verify_value(v)) {
                             targets.push(tokens.next().unwrap()?.to_owned());
                         }
                     }
@@ -296,7 +320,7 @@ mod native {
         if !artifacts {
             return Err("expected --artifacts DIR".into());
         }
-        Ok((stage, targets))
+        Ok(Verification::Run(stage, targets))
     }
 
     fn observe(
@@ -319,9 +343,18 @@ mod native {
         Ok((source, rows))
     }
 
-    pub fn verify(package: &Path, args: &[OsString]) -> Result<Option<ExitStatus>> {
-        let (stage, targets) = verify_args(args)?;
-        let (source, rows) = observe(package, &targets, false)?;
+    pub fn verify(package: &Path, request: Verification) -> Result<Option<ExitStatus>> {
+        let Verification::Run(stage, targets) = request else {
+            // The old worker decoded the observer's help text as JSON.
+            return Err("expected value at line 1 column 1".into());
+        };
+        let (source, rows) = match observe(package, &targets, false) {
+            Ok(data) => data,
+            Err(error) => match error.downcast::<crate::layer_graph::runtime::ObserverExit>() {
+                Ok(exit) => return Ok(Some(exit.0)),
+                Err(error) => return Err(error),
+            },
+        };
         let layers = partition(&rows)?;
         let mut roots = Vec::new();
         for (index, layer) in layers.iter().enumerate() {
@@ -356,16 +389,28 @@ mod native {
                         .collect::<Vec<_>>(),
                 )
             };
-            assert_eq!(parse("--artifacts a").unwrap(), (None, vec![]));
-            let (stage, targets) =
-                parse("--target A B --artifacts=a --stage 0 --target C").unwrap();
-            assert_eq!(stage, Some(1));
-            assert_eq!(targets, ["A", "B", "C"]);
+            assert_eq!(
+                parse("--artifacts a").unwrap(),
+                Verification::Run(None, vec![])
+            );
+            assert_eq!(
+                parse("--target A B --artifacts=a --stage 0 --target C").unwrap(),
+                Verification::Run(Some(1), vec!["A".into(), "B".into(), "C".into()])
+            );
+            assert_eq!(
+                parse("--artifacts a --target -1 - -.5").unwrap(),
+                Verification::Run(None, vec!["-1".into(), "-".into(), "-.5".into()])
+            );
+            assert_eq!(parse("-h").unwrap(), Verification::Help);
+            assert_eq!(parse("--artifacts a --help").unwrap(), Verification::Help);
             for invalid in [
                 "--stage 0",
                 "--artifacts a --stage 4",
                 "--artifacts a --target",
                 "--target --artifacts a",
+                "--artifacts a --target --help",
+                "--artifacts a --target -1abc",
+                "--artifacts a --target -1.",
                 "--art a",
             ] {
                 assert!(parse(invalid).is_err());

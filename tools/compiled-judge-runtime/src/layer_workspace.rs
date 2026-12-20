@@ -19,11 +19,13 @@ fn matches_glob(same: bool, descendant: bool, subtree: bool, children_only: bool
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{matches_glob, required_source};
+    use crate::layer_graph::runtime::checked;
     use serde::Deserialize;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::Command;
     use std::{env, fs};
@@ -40,19 +42,6 @@ pub(crate) mod runtime {
             .collect()
     }
 
-    fn checked(cmd: &mut Command) -> Result<Vec<u8>> {
-        let out = cmd.output()?;
-        if !out.status.success() {
-            return Err(format!(
-                "{} failed: {}",
-                cmd.get_program().to_string_lossy(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-            .into());
-        }
-        Ok(out.stdout)
-    }
-
     fn interface_binding(root: &Path) -> Result<Option<Value>> {
         let default = root.join(".config/mise/conf.d");
         let profile = "reg-interface.toml";
@@ -65,9 +54,10 @@ pub(crate) mod runtime {
             None => {
                 let dir = env::var_os("TRURETURING_REG_CONFIG_DIR")
                     .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or(default)
-                    .canonicalize()?;
+                    .map(|path| root.join(path))
+                    .unwrap_or(default);
+                // Path.resolve(strict=False) leaves missing paths for mise to handle.
+                let dir = dir.canonicalize().unwrap_or(dir);
                 let out = checked(
                     Command::new("mise")
                         .arg("-C")
@@ -79,12 +69,9 @@ pub(crate) mod runtime {
                             "http:trureturing-interface-inventory",
                         ])
                         .env("MISE_OVERRIDE_CONFIG_FILENAMES", profile)
-                        .env(
-                            "MISE_CEILING_PATHS",
-                            dir.parent().ok_or("missing Reg config parent")?,
-                        ),
+                        .env("MISE_CEILING_PATHS", dir.parent().unwrap_or(&dir)),
                 )?;
-                OsString::from(std::str::from_utf8(&out)?.trim_end_matches('\n'))
+                OsString::from(std::str::from_utf8(&out)?.trim_end_matches(['\r', '\n']))
             }
         };
         Ok(serde_json::from_slice(&checked(
@@ -117,6 +104,12 @@ pub(crate) mod runtime {
         name: String,
         #[serde(rename = "buildDir")]
         build: Option<PathBuf>,
+    }
+
+    #[derive(Deserialize)]
+    struct Inspector {
+        #[serde(flatten)]
+        package: Package,
         #[serde(default)]
         lean_lib: Vec<Library>,
         #[serde(default)]
@@ -151,7 +144,9 @@ pub(crate) mod runtime {
                 },
             ))
         }
+    }
 
+    impl Inspector {
         fn patterns(&self) -> Result<Vec<String>> {
             let mut patterns = Vec::new();
             for lib in &self.lean_lib {
@@ -186,9 +181,10 @@ pub(crate) mod runtime {
     }
 
     fn tracked(root: &Path, bytes: &[u8], complete: bool) -> Result<BTreeSet<PathBuf>> {
-        let paths: BTreeSet<_> = std::str::from_utf8(bytes)?
-            .split('\0')
+        let paths: BTreeSet<_> = bytes
+            .split(|&byte| byte == 0)
             .filter(|s| !s.is_empty())
+            .map(OsStr::from_bytes)
             .map(PathBuf::from)
             .collect();
         for path in &paths {
@@ -225,10 +221,12 @@ pub(crate) mod runtime {
         }
         let workspace = Package::load(root, ".")?;
         let registry = Package::load(root, "Reg")?;
-        let inspector = Package::load(root, REG_INSPECTOR)?;
+        let inspector: Inspector = toml::from_str(&fs::read_to_string(
+            root.join(REG_INSPECTOR).join("lakefile.toml"),
+        )?)?;
         let project = workspace.output(".")?;
         let reg = registry.output("Reg")?;
-        let reg_inspector = inspector.output(REG_INSPECTOR)?;
+        let reg_inspector = inspector.package.output(REG_INSPECTOR)?;
         let patterns = inspector.patterns()?;
         let producer = ("leanInspector", PathBuf::from("lean-inspector/producer"));
         let mut api_build = normalized(&interface.build);
@@ -238,7 +236,7 @@ pub(crate) mod runtime {
         let api = ("leanInspectorInterface", api_build);
         let mut modules = BTreeMap::new();
         for source in sources {
-            if !source.extension().is_some_and(|ext| ext == "lean")
+            if source.extension().is_none_or(|ext| ext != "lean")
                 || source.file_name().is_some_and(|s| s == "lakefile.lean")
                 || !root.join(&source).is_file()
             {
@@ -435,7 +433,7 @@ pub(crate) mod runtime {
 
         #[test]
         fn roots_globs_and_executables() -> Result<()> {
-            let pkg: Package = toml::from_str(
+            let pkg: Inspector = toml::from_str(
                 r#"
                 name = "regInspector"
                 buildDir = "../../.lake/build/regInspector"
@@ -464,8 +462,11 @@ pub(crate) mod runtime {
             for name in ["CoreX", "Api", "Exact.Child", "Unused", "Main.Child"] {
                 assert!(!owns(name), "{name}");
             }
-            assert_eq!(pkg.output(REG_INSPECTOR)?.1, Path::new("regInspector"));
-            assert!(pkg.output("Reg").is_err());
+            assert_eq!(
+                pkg.package.output(REG_INSPECTOR)?.1,
+                Path::new("regInspector")
+            );
+            assert!(pkg.package.output("Reg").is_err());
             Ok(())
         }
 

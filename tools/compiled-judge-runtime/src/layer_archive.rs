@@ -2,13 +2,6 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (relative && !reserved && !duplicate)
-))]
-fn admit_path(relative: bool, reserved: bool, duplicate: bool) -> bool {
-    relative && !reserved && !duplicate
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(extended => ensures
     extended == (!ascii || length > 100)
 ))]
@@ -23,16 +16,9 @@ fn pax_size(size: u64) -> bool {
     size >= 8_589_934_592
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (expected == observed && stable && !interrupted)
-))]
-fn complete(expected: u64, observed: u64, stable: bool, interrupted: bool) -> bool {
-    expected == observed && stable && !interrupted
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{admit_path, complete, pax_path, pax_size};
+    use super::{pax_path, pax_size};
     use flate2::{Compression, GzBuilder};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -69,14 +55,8 @@ pub(crate) mod runtime {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    fn member(build: &File, name: &str, duplicate: bool) -> Result<File> {
-        let relative = !name.contains(['\\', '\0'])
-            && name.split('/').all(|part| !matches!(part, "" | "." | ".."));
-        if !admit_path(
-            relative,
-            name.split('/').next() == Some(MANIFEST),
-            duplicate,
-        ) {
+    fn member(build: &File, name: &str) -> Result<File> {
+        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err(format!("invalid compiler artifact path: {name}").into());
         }
         let mut dir = build.try_clone()?;
@@ -155,8 +135,8 @@ pub(crate) mod runtime {
         interrupted: &AtomicBool,
         buffer: &mut [u8],
     ) -> Result<(u64, String)> {
-        let before = file.metadata()?;
-        let size = before.len();
+        // TarInfo and MemberInput consume exactly the length observed at open.
+        let size = file.metadata()?.len();
         let headers = start(out, name, size)?;
         let mut digest = Sha256::new();
         let mut left = size;
@@ -168,16 +148,7 @@ pub(crate) mod runtime {
             digest.update(&buffer[..n]);
             left -= n as u64;
         }
-        let after = file.metadata()?;
-        if !complete(
-            size,
-            after.len(),
-            before.modified()? == after.modified()?,
-            interrupted.load(Ordering::Relaxed),
-        ) {
-            check(interrupted)?;
-            return Err(format!("compiler output changed while packing: {name}").into());
-        }
+        check(interrupted)?;
         let bytes = headers + size + pad(out, size)?;
         Ok((bytes, format!("{:x}", digest.finalize())))
     }
@@ -221,7 +192,7 @@ pub(crate) mod runtime {
             for path in paths {
                 check(interrupted)?;
                 let name = path.as_str().ok_or("expected a compiler artifact path")?;
-                let input = member(&build, name, hashes.contains_key(name))?;
+                let input = member(&build, name)?;
                 let (size, digest) =
                     write_member(&mut gzip, name, input, interrupted, &mut buffer)?;
                 hashes.insert(name, digest);
@@ -324,8 +295,6 @@ pub(crate) mod runtime {
             let build = root.path().join(".lake/build");
             fs::create_dir_all(build.join("lib"))?;
             fs::write(build.join("lib/A"), b"data")?;
-            fs::write(build.join(MANIFEST), b"reserved")?;
-            fs::write(build.join("lib\\A"), b"alias")?;
             symlink("lib", build.join("linked"))?;
             symlink("lib/A", build.join("link"))?;
             let fifo = CString::new(build.join("pipe").as_os_str().as_encoded_bytes())?;
@@ -339,20 +308,60 @@ pub(crate) mod runtime {
                 "./lib/A",
                 "lib//A",
                 "lib/A/",
-                "lib\\A",
                 "lib/A\0",
                 "linked/A",
                 "link",
                 "pipe",
-                MANIFEST,
                 build.join("lib/A").to_str().unwrap(),
             ] {
                 assert!(archive(root.path(), &[name]).is_err(), "{name:?}");
             }
-            assert!(archive(root.path(), &["lib/A", "lib/A"]).is_err());
             fs::rename(&build, root.path().join("elsewhere"))?;
             symlink("../elsewhere", &build)?;
             assert!(archive(root.path(), &["lib/A"]).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn reads_original_length_and_fails_on_short_input() -> Result<()> {
+            struct Resize(File, u64);
+            impl Write for Resize {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    self.0.set_len(self.1)?;
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let signal = AtomicBool::new(false);
+            let mut source = tempfile::NamedTempFile::new()?;
+            source.write_all(b"abcd")?;
+            let mut out = Resize(source.reopen()?, 8);
+            let (_, digest) = write_member(&mut out, "A", source.reopen()?, &signal, &mut [0; 2])?;
+            assert_eq!(digest, format!("{:x}", Sha256::digest(b"abcd")));
+            out.1 = 1;
+            assert!(write_member(&mut out, "A", source.reopen()?, &signal, &mut [0; 2]).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn preserves_repeated_members_and_unix_names() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let build = root.path().join(".lake/build");
+            fs::create_dir_all(&build)?;
+            let path = "lib\\A";
+            fs::write(build.join(path), b"data")?;
+            let bytes = archive(root.path(), &[path, path])?;
+            let mut tar = tar::Archive::new(GzDecoder::new(&bytes[..]));
+            let names = tar
+                .entries()?
+                .map(|e| Ok(e?.path_bytes().into_owned()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(
+                names,
+                [path.as_bytes(), path.as_bytes(), MANIFEST.as_bytes()]
+            );
             Ok(())
         }
 

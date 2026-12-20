@@ -1,5 +1,4 @@
 //! Source and local manifest checks for Make's public cache publisher.
-#[cfg(not(verus_keep_ghost))]
 #[path = "preflight_journal.rs"]
 mod journal;
 
@@ -21,7 +20,7 @@ pub mod runtime {
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
 
-    use super::journal;
+    use super::journal::{exit_code, runtime as journal};
 
     #[derive(Deserialize)]
     struct Package {
@@ -143,9 +142,16 @@ pub mod runtime {
         let lock = OpenOptions::new()
             .append(true)
             .create(true)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
             .open(&path)
             .map_err(|e| Failure::io(e, &path))?;
+        if !lock
+            .metadata()
+            .map_err(|e| Failure::io(e, &path))?
+            .is_file()
+        {
+            return Err(Failure::invalid("expected a regular install.lock"));
+        }
         match lock.try_lock_shared() {
             Ok(()) => Ok(Some(lock)),
             Err(fs::TryLockError::WouldBlock) => Err(Failure {
@@ -315,20 +321,11 @@ pub mod runtime {
             Err(failure) => failure,
         };
         canceled();
-        let (status, kind, reason, code) = match first_signal {
-            Some(SIGINT) => (
-                "interrupted",
-                "ReleaseInterrupted",
-                "SIGINT".to_owned(),
-                130,
-            ),
-            Some(SIGTERM) => (
-                "interrupted",
-                "ReleaseInterrupted",
-                "SIGTERM".to_owned(),
-                143,
-            ),
-            _ => ("failed", failure.kind, failure.reason, 2),
+        let code = exit_code(first_signal == Some(SIGINT), first_signal == Some(SIGTERM));
+        let (status, kind, reason) = match code {
+            130 => ("interrupted", "ReleaseInterrupted", "SIGINT".to_owned()),
+            143 => ("interrupted", "ReleaseInterrupted", "SIGTERM".to_owned()),
+            _ => ("failed", failure.kind, failure.reason),
         };
         #[derive(Serialize)]
         struct Receipt {

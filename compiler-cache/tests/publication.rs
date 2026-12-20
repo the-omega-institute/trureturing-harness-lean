@@ -787,6 +787,13 @@ fn public_preflight_lock_precedes_source_and_recovers_without_python() {
     fs::remove_file(&lock).unwrap();
     symlink(config.join("reg-workspace.toml"), &lock).unwrap();
     assert!(check(shared, "ref").0.contains("install.lock"));
+    fs::remove_file(&lock).unwrap();
+    let fifo = std::ffi::CString::new(lock.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the NUL-terminated name remains live throughout mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(check(shared, "ref").0.contains("install.lock"));
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(check(shared, "ref").0, busy);
     fs::remove_dir_all(&cache).unwrap();
     symlink(&config, &cache).unwrap();
     assert!(check(shared, "ref").0.contains("unexpected symbolic link"));

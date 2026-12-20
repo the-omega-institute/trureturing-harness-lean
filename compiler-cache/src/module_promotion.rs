@@ -1303,6 +1303,12 @@ pub mod runtime {
         select_checkout(Some(version), &roots, seed, install, judge, None)
     }
 
+    #[derive(Clone, Copy)]
+    enum ReportReader<'a> {
+        Pinned,
+        Executable(&'a OsString),
+    }
+
     fn select_checkout(
         version: Option<&OsString>,
         roots: &[OsString],
@@ -1330,8 +1336,20 @@ pub mod runtime {
         } else {
             None
         };
+        // Reg's pinned inventory reads the Lake dependency checkout, even on a cache hit.
+        if local.is_some()
+            && std::path::Path::new(".config/mise/conf.d/reg-interface.toml").is_file()
+            && !std::path::Path::new(".lake/packages/leanInspectorInterface").try_exists()?
+            && !Command::new("lake")
+                .args(["-d", "Reg", "env", "true"])
+                .stdout(Stdio::null())
+                .status()?
+                .success()
+        {
+            return Err("failed to prepare the pinned Reg interface".into());
+        }
         let checkout = if install {
-            crate::compiler_keys::runtime::restore_targets(roots)?
+            crate::compiler_keys::runtime::restore_targets(roots, local.is_some())?
         } else {
             crate::compiler_keys::runtime::targets(roots)?
         };
@@ -1384,8 +1402,10 @@ pub mod runtime {
                 result["reports_requested"] =
                     json!(checkout["reports"].as_object().map_or(0, |r| r.len()));
             }
-            let local_runtime = OsString::new();
-            if let Some(runtime) = judge.or(local.map(|_| &local_runtime)) {
+            let reader = judge
+                .map(ReportReader::Executable)
+                .or(local.map(|_| ReportReader::Pinned));
+            if let Some(runtime) = reader {
                 match restore_reports(&head, &index, &checkout, runtime, dest) {
                     Ok(reports) => result["reports"] = json!(reports),
                     Err(e) if local.is_some() => return Err(e),
@@ -1525,7 +1545,7 @@ pub mod runtime {
         head: &str,
         compiler: &Value,
         checkout: &Value,
-        runtime: &OsString,
+        runtime: ReportReader<'_>,
         dest: &std::path::Path,
     ) -> Result<BTreeSet<String>> {
         let mut installed = BTreeSet::new();
@@ -1545,7 +1565,7 @@ pub mod runtime {
         head: &str,
         report: &Value,
         checkout: &Value,
-        runtime: &OsString,
+        runtime: ReportReader<'_>,
         installed: &mut BTreeSet<String>,
         dest: &std::path::Path,
     ) -> Result<()> {
@@ -1595,7 +1615,9 @@ pub mod runtime {
         let root = env::current_dir()?;
         let lake = root.join(".lake");
         let mut catalog = Catalogs::default();
-        let mut reader = if runtime.is_empty() {
+        let mut reader = if let ReportReader::Executable(executable) = runtime {
+            Command::new(executable)
+        } else {
             let profile = root.join("Meta/report-publisher-facts");
             let mut command = Command::new("mise");
             command
@@ -1612,8 +1634,6 @@ pub mod runtime {
                     "trureturing-compiled-judge-runtime",
                 ]);
             command
-        } else {
-            Command::new(runtime)
         };
         let mut child = reader
             .arg("report-archive-checks")

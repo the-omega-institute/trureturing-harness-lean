@@ -80,7 +80,9 @@ For an addressed verified compiler publication at a clean producing checkout, th
 
 The addressed route accepts a single root-package target with no imports, backend overlays, native plugins or additional report inputs. The selected compiler and report shards must belong to their respective addressed releases. A successful fetch reports `compiler_restored=1` and `reports_restored=1`. A local conflict rejects the whole paired group.
 
-For registered local workspaces without an aggregate pin, the indexed production reader resolves general imports with the compiler publisher. An omitted tag selects the latest published compiler on protected dev. An explicit compiler tag stays bound to its source. The report companion uses the host's `Meta/report-publisher-facts` runtime. A missing publication returns a `LEAN_CACHE_FETCH` miss and exits 1.
+For registered local workspaces without an aggregate pin, the indexed production reader resolves general imports with the compiler publisher. An omitted tag selects the latest published compiler on protected dev. An explicit compiler tag stays bound to its source. A missing publication returns a `LEAN_CACHE_FETCH` miss and exits 1.
+
+On a fresh checkout with a pinned Reg interface, the reader runs `lake -d Reg env true` if the Lake package is absent. It registers Inspector before reading the report inputs. The report companion uses the host's `Meta/report-publisher-facts` runtime.
 
 An unscoped fetch stages the matching products under `.lake`. It preserves a populated build unless `REFRESH_STALE=1` was requested. A scoped fetch restores compatible members of the requested import closure. Both use the local build guard and reject linked worktrees. Verus checks the native route in `src/route_policy.rs`. Git, filesystem operations, locking, the GitHub API and the report runtime remain external inputs.
 

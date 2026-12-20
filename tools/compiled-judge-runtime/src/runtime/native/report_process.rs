@@ -62,6 +62,7 @@ pub(super) fn start() -> io::Result<Scope> {
 }
 
 impl Scope {
+    #[cfg(test)]
     pub(super) fn exit_code(&self) -> Option<u8> {
         signal_exit()
     }
@@ -269,15 +270,15 @@ fn pipe(fd: i32, events: i16) -> io::Result<libc::pollfd> {
 fn read_pipe(
     poll: &mut libc::pollfd,
     stream: &mut impl Read,
-    bytes: &mut Vec<u8>,
+    bytes: &mut report_observation::Tee<Vec<u8>>,
     (limit, message): (usize, &'static str),
 ) -> io::Result<()> {
     if poll.revents != 0 {
         let mut buffer = [0; 8192];
         match stream.read(&mut buffer) {
             Ok(0) => poll.fd = -1,
-            Ok(n) if n > limit - bytes.len() => return Err(io::Error::other(message)),
-            Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+            Ok(n) if n > limit - bytes.stream.len() => return Err(io::Error::other(message)),
+            Ok(n) => bytes.write_all(&buffer[..n])?,
             Err(e) if retry(&e) => (),
             Err(e) => return Err(e),
         }
@@ -302,6 +303,26 @@ pub(super) fn run_for(
     check: Check<'_>,
     budget: impl Into<Option<Duration>>,
 ) -> io::Result<Output> {
+    // ValidateSnapshot runs outside ProductionWorktreeProcessRunner.
+    let mut observation = match check {
+        Check::Manifest(_) => report_observation::Observation::default(),
+        _ => report_observation::Observation::current(),
+    };
+    observation.start(cmd);
+    let result = capture(cmd, check, budget.into(), &mut observation);
+    observation.finish(
+        cmd,
+        result.as_ref().map(|output| exit_status(output.status)),
+    );
+    result
+}
+
+fn capture(
+    cmd: &mut Command,
+    check: Check<'_>,
+    budget: Option<Duration>,
+    observation: &mut report_observation::Observation,
+) -> io::Result<Output> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "Report admission interrupted");
     if check.cancelled() {
         return Err(interrupted());
@@ -317,7 +338,7 @@ pub(super) fn run_for(
         .stderr(Stdio::piped())
         .spawn()?;
     let mut validator = Validator::new(child);
-    let mut deadline = budget.into().map(|duration| Instant::now() + duration);
+    let mut deadline = budget.map(|duration| Instant::now() + duration);
     let mut settling = false;
     let mut stdin = validator.child.stdin.take().filter(|_| !input.is_empty());
     let mut stdout = validator.child.stdout.take().unwrap();
@@ -327,7 +348,7 @@ pub(super) fn run_for(
         pipe(stdout.as_raw_fd(), libc::POLLIN)?,
         pipe(stderr.as_raw_fd(), libc::POLLIN)?,
     ];
-    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out, mut err) = observation.streams(Vec::new(), Vec::new());
     let mut failure = None;
     loop {
         let drained = pipes.iter().all(|p| p.fd < 0);
@@ -337,8 +358,8 @@ pub(super) fn run_for(
             if let Some(status) = validator.status()? {
                 return Ok(Output {
                     status,
-                    stdout: out,
-                    stderr: err,
+                    stdout: out.stream,
+                    stderr: err.stream,
                 });
             }
         }

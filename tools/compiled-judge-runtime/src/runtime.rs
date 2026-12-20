@@ -47,6 +47,8 @@ mod native {
     mod report_command;
     mod report_dependencies;
     mod report_donor;
+    mod report_maintenance;
+    mod report_observation;
     mod report_pins;
     mod report_process;
     mod report_receipt;

@@ -162,6 +162,18 @@ pub fn report_managed_call(in_checkout: bool, utility: bool, selected_dll: bool)
     in_checkout && utility && selected_dll
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(native => ensures
+    native <==> (in_checkout && selected_dll && full && shard_reader),
+))]
+pub fn report_writer_call(
+    in_checkout: bool,
+    selected_dll: bool,
+    full: bool,
+    shard_reader: bool,
+) -> bool {
+    in_checkout && selected_dll && full && shard_reader
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(needed => ensures
     needed <==> (issuer || declared || configured),
 ))]

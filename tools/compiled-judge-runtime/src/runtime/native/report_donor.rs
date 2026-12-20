@@ -20,6 +20,7 @@ impl Drop for Guard {
 pub(super) struct Selection {
     pub(super) donor: Option<PathBuf>,
     pub(super) notice: Option<String>,
+    #[cfg(test)]
     pub(super) project: Option<Warmth>,
     pub(super) guard: Option<Guard>,
 }
@@ -32,11 +33,12 @@ impl Selection {
         }
     }
 
-    fn selected(root: PathBuf, project: Warmth, guard: Guard) -> Self {
+    fn selected(root: PathBuf, _project: Warmth, guard: Guard) -> Self {
         Self {
             donor: Some(root),
             notice: None,
-            project: Some(project),
+            #[cfg(test)]
+            project: Some(_project),
             guard: Some(guard),
         }
     }

@@ -1393,6 +1393,9 @@ printf '%s\n' "$1"
                 "python3",
                 r#"#!/bin/sh
 [ "$1" = -B ] && [ -f "$2" ] || exit 80
+if [ "$3" = shard-probe ]; then
+    exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" with-cache-reader -- lake -d tools/lean-inspector-reg script run "$4" members.json
+fi
 [ "$3" = report-probe ] || exit 81
 "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input "${4:-}" || exit $?
 "${PATH%%:*}/dotnet" original.dll lean-utility-input
@@ -1414,6 +1417,36 @@ printf '%s\n' "$1"
         };
         Fixture::assert_run(call(&["run"]), 1, "expected report-worker prepare");
         let dll = f.package.join("managed/StrataLint.Lean.dll");
+        let shard = |full: &str, script: &str| {
+            f.runtime()
+                .env("HOME", &f.host)
+                .env("FULL_BUILD", full)
+                .args([
+                    "report-worker",
+                    "run",
+                    probe.to_str().unwrap(),
+                    "shard-probe",
+                    script,
+                ])
+                .output()
+                .unwrap()
+        };
+        let script = "leanInspector/shardModuleReports";
+        for result in [shard("0", script), shard("1", "other")] {
+            assert_eq!(result.status.code(), Some(0), "{result:?}");
+            assert_eq!(
+                String::from_utf8(result.stdout).unwrap().trim(),
+                dll.to_str().unwrap()
+            );
+        }
+        // Invalid host pins must fail inside the native writer, before Lake.
+        let refused = shard("1", script);
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(refused.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("LEAN_CACHE "),
+            "{refused:?}"
+        );
         for archived in [false, true] {
             if archived {
                 fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();

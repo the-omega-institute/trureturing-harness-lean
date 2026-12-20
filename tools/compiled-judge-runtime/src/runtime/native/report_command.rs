@@ -10,22 +10,15 @@ use std::time::{Duration, Instant};
 /// Keep Admission alive through this call. The enclosing signal scope owns the
 /// final exit override and the single LEAN_CACHE_INTERRUPTED diagnostic.
 pub(super) fn run(root: &Path, argv: &[OsString], receipt: &[u8], budget: Duration) -> u8 {
-    let phases = env::var_os("STRATALINT_INSPECTOR_PHASES")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
-    let phases = phases.as_deref();
-    let mut out = Forward::new(io::stdout(), phases, "STRATALINT_INSPECTOR_CHILD_STDOUT");
-    let mut err = Forward::new(io::stderr(), phases, "STRATALINT_INSPECTOR_CHILD_STDERR");
+    let mut observation = report_observation::Observation::current();
+    let (mut out, mut err) = observation.streams(io::stdout(), io::stderr());
     let result = (|| {
         out.write_all(receipt)?;
         out.flush()?;
         let mut cmd = invocation(root, argv)?;
-        boundary(phases, &cmd, "start", None, None);
+        observation.start(&cmd);
         let result = execute(&mut cmd, budget, &mut out, &mut err);
-        match &result {
-            Ok(code) => boundary(phases, &cmd, "finish", Some(*code), None),
-            Err(error) => boundary(phases, &cmd, "finish", None, Some(error)),
-        }
+        observation.finish(&cmd, result.as_ref().copied());
         result
     })();
     match result {
@@ -79,7 +72,7 @@ fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| command_error(cmd, e))?;
+        .map_err(|e| io::Error::new(e.kind(), report_observation::launch_message(cmd, &e)))?;
     let deadline = Instant::now() + budget;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
@@ -181,130 +174,6 @@ fn copy_pipe(
         }
     }
     Ok(())
-}
-
-fn command_error(cmd: &Command, error: io::Error) -> io::Error {
-    let program = cmd.get_program().to_string_lossy();
-    let root = cmd.get_current_dir().expect("writer working directory");
-    if error.raw_os_error().is_none() {
-        return error;
-    }
-    let message = error.to_string();
-    let detail = message.split(" (os error ").next().unwrap_or(&message);
-    io::Error::new(
-        error.kind(),
-        format!(
-            "An error occurred trying to start process '{program}' with working directory '{}'. {detail}",
-            root.display()
-        ),
-    )
-}
-
-// The inspector's optional copies include the receipt but never change the
-// command result. Disable a failed copy for the remainder of this stream.
-struct Forward<W> {
-    stream: W,
-    copy: Option<PathBuf>,
-}
-
-impl<W: Write> Forward<W> {
-    fn new(stream: W, phases: Option<&Path>, variable: &str) -> Self {
-        let copy = phases.and_then(|_| {
-            let mut path = env::var_os(variable).filter(|path| !path.is_empty())?;
-            path.push(".cache");
-            Some(PathBuf::from(path))
-        });
-        Self { stream, copy }
-    }
-}
-
-impl<W: Write> Write for Forward<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        // Console.OpenStandardOutput/Error tolerate a closed consumer.
-        if let Err(error) = self.stream.write_all(bytes) {
-            if error.kind() != io::ErrorKind::BrokenPipe {
-                return Err(error);
-            }
-        }
-        if let Some(path) = &self.copy {
-            if !append(path, bytes) {
-                self.copy = None;
-            }
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self.stream.flush() {
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-            result => result,
-        }
-    }
-}
-
-fn append(path: &Path, bytes: &[u8]) -> bool {
-    let result = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(bytes));
-    if let Err(error) = result {
-        let _ = writeln!(io::stderr(), "LEAN_CACHE_DIAGNOSTIC_UNAVAILABLE {error}");
-        return false;
-    }
-    true
-}
-
-fn boundary(
-    phases: Option<&Path>,
-    cmd: &Command,
-    boundary: &str,
-    raw_exit: Option<u8>,
-    error: Option<&io::Error>,
-) {
-    use serde::Serialize;
-    let Some(path) = phases else { return };
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes one initialized timespec.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-        return;
-    }
-    let error = error.map(|e| {
-        let class = match e.kind() {
-            io::ErrorKind::Interrupted => {
-                return "System.Threading.Tasks.TaskCanceledException: A task was canceled."
-                    .to_owned()
-            }
-            io::ErrorKind::TimedOut => "System.TimeoutException",
-            io::ErrorKind::Other => "System.InvalidOperationException",
-            _ => "System.ComponentModel.Win32Exception",
-        };
-        format!("{class}: {e}")
-    });
-    let event = serde_json::json!({
-        "phase": "cache-child",
-        "boundary": boundary,
-        "monotonic_ms": now.tv_sec * 1000 + now.tv_nsec / 1_000_000,
-        "command": cmd.get_program().to_string_lossy(),
-        "arguments": cmd.get_args().map(OsStr::to_string_lossy).collect::<Vec<_>>(),
-        "cwd": cmd.get_current_dir(),
-        "raw_exit": raw_exit,
-        "error": error,
-    });
-    let mut bytes = Vec::new();
-    if event
-        .serialize(&mut serde_json::Serializer::with_formatter(
-            &mut bytes,
-            report_admission::ReceiptFormat,
-        ))
-        .is_ok()
-    {
-        bytes.push(b'\n');
-        append(path, &bytes);
-    }
 }
 
 #[cfg(test)]

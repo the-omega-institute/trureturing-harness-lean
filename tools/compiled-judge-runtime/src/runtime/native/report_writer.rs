@@ -47,21 +47,79 @@ pub(super) fn execute(
     ))
 }
 
-pub(super) fn run(
+// The worker writes prebuilt into members.json. The launcher still sends
+// a regular reader command, optionally with its explicit donor repository.
+pub(super) fn shard_reader(args: &[OsString]) -> Option<(Option<&Path>, &[OsString])> {
+    let [_, verb, rest @ ..] = args else {
+        return None;
+    };
+    if verb != "with-cache-reader" {
+        return None;
+    }
+    let (donor, command) = match rest {
+        [sep, command @ ..] if sep == "--" => (None, command),
+        [key, value, sep, command @ ..] if key == "--donor-repository" && sep == "--" => {
+            let text = value.to_str()?;
+            if text.trim().is_empty() || matches!(text, "--path" | "--donor-repository" | "--") {
+                return None;
+            }
+            (Some(Path::new(value)), command)
+        }
+        _ => return None,
+    };
+    let (_, prefix) = command.split_last()?;
+    (prefix
+        == [
+            "lake",
+            "-d",
+            "tools/lean-inspector-reg",
+            "script",
+            "run",
+            "leanInspector/shardModuleReports",
+        ])
+    .then_some((donor, command))
+}
+
+pub(super) fn shard(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> u8 {
+    let mut maintenance = report_maintenance::Maintenance::start();
+    let result = (|| -> Result<u8> {
+        let signals = report_process::start()?;
+        report_observation::reader_start();
+        let status = run(root, donor, argv, &mut maintenance);
+        let interrupted = signals.finish();
+        if let Some(code) = interrupted {
+            eprintln!("LEAN_CACHE_INTERRUPTED exit={code}");
+            maintenance.interrupted();
+        }
+        let result = interrupted.map_or(status, Ok);
+        report_observation::reader_finish(result.as_ref().copied().unwrap_or(2));
+        result
+    })();
+    let code = result.unwrap_or_else(|e| {
+        eprintln!("LEAN_PRODUCER_FAILED {e}");
+        2
+    });
+    maintenance.finish(code);
+    code
+}
+
+fn run(
     root: &Path,
-    ensure_and_run: impl FnOnce(&Admission) -> Result<u8>,
+    donor: Option<&Path>,
+    argv: &[OsString],
+    maintenance: &mut report_maintenance::Maintenance,
 ) -> Result<u8> {
-    let signals = report_process::start()?;
-    let result = match report_admission::enter(root) {
-        Ok(admission) => ensure_and_run(&admission),
+    let donor = donor.map(std::path::absolute).transpose()?;
+    match report_admission::enter(root) {
+        Ok(admission) => report_cache::prepare(&admission, "lake", donor.as_deref())?.finish(
+            &admission,
+            argv,
+            maintenance,
+        ),
         Err(failure) => failure.render(root).and_then(|message| {
+            maintenance.failure_receipt(&message);
             io::stderr().write_all(&message)?;
             Ok(2)
         }),
-    };
-    if let Some(code) = signals.finish() {
-        eprintln!("LEAN_CACHE_INTERRUPTED exit={code}");
-        return Ok(code);
     }
-    result
 }

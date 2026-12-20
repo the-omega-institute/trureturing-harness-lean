@@ -57,12 +57,14 @@ impl Preparation {
         self,
         admission: &Admission,
         argv: &[OsString],
+        maintenance: &mut report_maintenance::Maintenance,
     ) -> Result<u8> {
         let resolved = self.resolve(admission, argv[0].to_str().ok_or("invalid command")?)?;
         match resolved {
-            Preparation::Complete(cache) => cache.finish(admission, argv),
+            Preparation::Complete(cache) => cache.finish(admission, argv, maintenance),
             Preparation::Refused(line) => {
                 use std::io::Write;
+                maintenance.failure_receipt(&line);
                 io::stderr().write_all(&line)?;
                 Ok(2)
             }

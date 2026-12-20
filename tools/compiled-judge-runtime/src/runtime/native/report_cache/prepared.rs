@@ -184,15 +184,18 @@ impl Prepared {
         mut self,
         admission: &Admission,
         argv: &[OsString],
+        maintenance: &mut report_maintenance::Maintenance,
     ) -> Result<u8> {
         if matches!(self.status, "failed" | "refused") {
             use std::io::Write;
-            io::stderr().write_all(&self.receipt(admission).render()?)?;
+            let line = self.receipt(admission).render()?;
+            maintenance.failure_receipt(&line);
+            io::stderr().write_all(&line)?;
             return Ok(2);
         }
         let lake = admission.owned_lake()?;
         if self.additive {
-            // Additive recovery preserves even retired project outputs.
+            // Only outer writer admission retires outputs after additive recovery.
             return report_writer::execute(
                 admission,
                 argv,

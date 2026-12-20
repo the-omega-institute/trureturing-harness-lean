@@ -80,7 +80,6 @@ mod native {
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const LAYER_FILES: &str = include_str!("../layer-workspace-files.txt");
-    const LAYER_VERIFY: &str = "verify-compile-layer.py";
     const INTERFACE_SELECTION: &str = "tools/scripts/report/lean-report-selection.py";
     const COMPUTE: &str = "tools/scripts/workflow/ci_compute.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
@@ -771,8 +770,6 @@ mod native {
         config: &Path,
         args: &[OsString],
     ) -> Result<Command> {
-        let verifier = package.join(LAYER_VERIFY);
-        require_file(&verifier)?;
         let mut reader = managed_reader(root, package, config, &Entry::VerifyCompileLayer)?;
         reader.args(["--prebuilt", "--"]);
         if env::var_os("STRATALINT_CI_COMPUTE_BUDGET").is_some_and(|path| !path.is_empty())
@@ -794,8 +791,8 @@ mod native {
                 .args(["run", "--"]);
         }
         reader
-            .args(["python3", "-I", "-B"])
-            .arg(verifier)
+            .arg(env::current_exe()?.canonicalize()?)
+            .arg("--verify-layer-worker")
             .args(args);
         Ok(reader)
     }
@@ -1024,6 +1021,34 @@ mod native {
             return make_proxy(&args);
         }
         if let [flag, rest @ ..] = args.as_slice() {
+            if flag == "--verify-layer-worker" {
+                let request = match build_layer::verify_args(rest) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        eprintln!("usage: verify-compile-layer.py [-h] --artifacts ARTIFACTS");
+                        eprintln!("                               [--stage {{common,0,1,2,3}}]");
+                        eprintln!("                               [--target TARGET [TARGET ...]]");
+                        eprintln!("verify-compile-layer.py: error: {error}");
+                        return 2;
+                    }
+                };
+                let result = env::current_exe()
+                    .and_then(|path| path.canonicalize())
+                    .map_err(Into::into)
+                    .and_then(|exe| build_layer::verify(exe.parent().unwrap(), request));
+                return match result {
+                    Ok(None) => 0,
+                    Ok(Some(status)) => exit_status(status),
+                    Err(error) if error.is::<crate::layer_graph::runtime::HeaderError>() => {
+                        eprintln!("{error}");
+                        1
+                    }
+                    Err(error) => {
+                        eprintln!("verify-compile-layer: {error}");
+                        1
+                    }
+                };
+            }
             if flag == "--compile-layer-worker" {
                 let result = env::current_exe()
                     .and_then(|path| path.canonicalize())

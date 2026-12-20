@@ -25,6 +25,13 @@ fn split_batch(nonempty: bool, count: usize, bytes: usize, next: usize) -> bool 
     nonempty && (count >= 512 || bytes > 48 * 1024 || next > (48 * 1024usize).saturating_sub(bytes))
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (selected == None::<usize> || selected == Some(index))
+))]
+fn verify_stage(selected: Option<usize>, index: usize) -> bool {
+    selected.is_none() || selected == Some(index)
+}
+
 // The worker loop visits workers in index order, so exact ties retain the first.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (union < best_union || (union == best_union && added < best_added))
@@ -34,19 +41,20 @@ fn prefer_worker(union: u32, added: u32, best_union: u32, best_added: u32) -> bo
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::{parse, worker};
+pub use native::{parse, verify, verify_args, worker};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{admit_frame, prefer_worker, publish_layer, split_batch, STAGES};
+    use super::{admit_frame, prefer_worker, publish_layer, split_batch, verify_stage, STAGES};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path};
-    use std::process::{Command, Stdio};
+    use std::process::{Command, ExitStatus};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -198,31 +206,36 @@ mod native {
             .collect()
     }
 
-    fn compile(rows: &[(&String, &Value)], layer: &Layer) -> Result<()> {
+    fn lake_command(no_build: bool) -> Command {
+        let mut command = Command::new("lake");
+        command.args(["--log-level=error", "-d", "tools/lean-inspector-reg"]);
+        if no_build {
+            command.arg("--no-build");
+        }
+        command.arg("build");
+        command
+    }
+
+    fn compile(
+        rows: &[(&String, &Value)],
+        roots: &[usize],
+        no_build: bool,
+    ) -> Result<Option<ExitStatus>> {
         let mut batch = Vec::new();
         let mut bytes = 0;
-        let build = |batch: &[String]| -> Result<()> {
-            let status = Command::new("lake")
-                .args([
-                    "--log-level=error",
-                    "-d",
-                    "tools/lean-inspector-reg",
-                    "build",
-                ])
-                .args(batch)
-                .status()?;
-            if !status.success() {
-                return Err(format!("Lake stage build exited {status}").into());
-            }
-            Ok(())
+        let build = |batch: &[String]| -> Result<Option<ExitStatus>> {
+            let status = lake_command(no_build).args(batch).status()?;
+            Ok((!status.success()).then_some(status))
         };
-        for &index in &layer.roots {
+        for &index in roots {
             let (name, row) = rows[index];
             let package = row["package"].as_str().ok_or("expected a Lake package")?;
             let target = format!("@{package}/+{name}:olean");
             let next = target.len() + 1;
             if split_batch(!batch.is_empty(), batch.len(), bytes, next) {
-                build(&batch)?;
+                if let Some(status) = build(&batch)? {
+                    return Ok(Some(status));
+                }
                 batch.clear();
                 bytes = 0;
             }
@@ -230,9 +243,241 @@ mod native {
             bytes += next;
         }
         if !batch.is_empty() {
-            build(&batch)?;
+            return build(&batch);
         }
-        Ok(())
+        Ok(None)
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub enum Verification {
+        Help,
+        Run(Option<usize>, Vec<OsString>),
+    }
+
+    fn verify_value(value: &str) -> bool {
+        // Python 3.12 argparse accepts a lone dash, spaces and negative numbers.
+        let Some(rest) = value.strip_prefix('-') else {
+            return true;
+        };
+        if rest.is_empty() || value.contains(' ') {
+            return true;
+        }
+        // argparse's \d uses Unicode 15.0 decimal digits on Python 3.12.
+        // Each block starts at a character with decimal value zero.
+        const ZEROES: &[u32] = &[
+            0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6,
+            0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
+            0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
+            0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0,
+            0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50,
+            0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec,
+            0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950, 0x1fbf0,
+        ];
+        let digits = |s: &str| {
+            s.chars().all(|ch| {
+                ZEROES
+                    .iter()
+                    .any(|&zero| (ch as u32).wrapping_sub(zero) < 10)
+            })
+        };
+        match rest.split_once('.') {
+            Some((whole, fraction)) => digits(whole) && !fraction.is_empty() && digits(fraction),
+            None => digits(rest),
+        }
+    }
+
+    pub fn verify_args(args: &[OsString]) -> Result<Verification> {
+        let mut stage = None;
+        let mut targets = Vec::new();
+        let mut artifacts = false;
+        // The recovered artifacts directory is a required opaque argument.
+        // Only option syntax and target names are inspected by the verifier.
+        let mut tokens = args.iter().map(OsString::as_os_str).peekable();
+        let mut unknown = None;
+        while let Some(arg) = tokens.next() {
+            if arg == "-h" || arg == "--help" {
+                return Ok(Verification::Help);
+            }
+            if arg == "--" {
+                return Err("unrecognized arguments: --".into());
+            }
+            let mut parts = arg.as_bytes().splitn(2, |&b| b == b'=');
+            let key = std::str::from_utf8(parts.next().unwrap_or_default()).unwrap_or_default();
+            let inline = parts.next().map(OsStr::from_bytes);
+            if !matches!(key, "--artifacts" | "--stage" | "--target") {
+                unknown.get_or_insert_with(|| arg.to_string_lossy());
+                continue;
+            }
+            let missing = if key == "--target" {
+                "argument --target: expected at least one argument"
+            } else {
+                "missing option value"
+            };
+            let value = if let Some(value) = inline {
+                value
+            } else {
+                tokens.next().ok_or(missing)?
+            };
+            if inline.is_none() && !verify_value(&value.to_string_lossy()) {
+                return Err(missing.into());
+            }
+            match key {
+                "--artifacts" => artifacts = true,
+                "--stage" => {
+                    stage = Some(
+                        STAGES
+                            .iter()
+                            .position(|s| *s == value)
+                            .ok_or("unknown compiler stage")?,
+                    )
+                }
+                "--target" => {
+                    targets.push(value.to_owned());
+                    if inline.is_none() {
+                        while let Some(next) =
+                            tokens.next_if(|v| verify_value(&v.to_string_lossy()))
+                        {
+                            targets.push(next.to_owned());
+                        }
+                    }
+                }
+                _ => return Err(format!("unknown verification option: {key}").into()),
+            }
+        }
+        if !artifacts {
+            return Err("expected --artifacts DIR".into());
+        }
+        if let Some(arg) = unknown {
+            return Err(format!("unrecognized arguments: {arg}").into());
+        }
+        Ok(Verification::Run(stage, targets))
+    }
+
+    fn observe(
+        package: &Path,
+        targets: &[OsString],
+        building: bool,
+    ) -> Result<(String, BTreeMap<String, Value>)> {
+        use crate::{layer_graph::runtime as graph, layer_workspace::runtime as workspace};
+        let source = graph::checkout()?;
+        let modules = workspace::modules(package, targets.is_empty())?;
+        let mut rows = BTreeMap::new();
+        for (name, imports) in graph::imports(&modules, targets)? {
+            let module = modules.get(&name).ok_or("unregistered compiler module")?;
+            let mut row = json!({"package": module["package"], "imports": imports});
+            if building {
+                row["variants"] = workspace::variants(&name, module)?;
+            }
+            rows.insert(name, row);
+        }
+        Ok((source, rows))
+    }
+
+    pub fn verify(package: &Path, request: Verification) -> Result<Option<ExitStatus>> {
+        let Verification::Run(stage, targets) = request else {
+            // The old worker decoded the observer's help text as JSON.
+            return Err("expected value at line 1 column 1".into());
+        };
+        let (source, rows) = match observe(package, &targets, false) {
+            Ok(data) => data,
+            Err(error) => match error.downcast::<crate::layer_graph::runtime::ObserverExit>() {
+                Ok(exit) => return Ok(Some(exit.0)),
+                Err(error) => return Err(error),
+            },
+        };
+        let layers = partition(&rows)?;
+        let mut roots = Vec::new();
+        for (index, layer) in layers.iter().enumerate() {
+            if verify_stage(stage, index) {
+                roots.extend_from_slice(&layer.roots);
+            }
+        }
+        roots.sort_unstable();
+        let rows: Vec<_> = rows.iter().collect();
+        if let Some(status) = compile(&rows, &roots, true)? {
+            return Ok(Some(status));
+        }
+        let label = stage.map_or("all", |i| STAGES[i]);
+        println!(
+            "LEAN_COMPILE_LAYER verified={label} source={source} roots={}",
+            roots.len()
+        );
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn verification_accepts_scoped_requests_and_rejects_missing_values() {
+            let parse = |args: &str| {
+                verify_args(
+                    &args
+                        .split_whitespace()
+                        .map(OsString::from)
+                        .collect::<Vec<_>>(),
+                )
+            };
+            assert_eq!(
+                parse("--artifacts a").unwrap(),
+                Verification::Run(None, vec![])
+            );
+            assert_eq!(
+                parse("--target A B --artifacts=a --stage 0 --target C").unwrap(),
+                Verification::Run(Some(1), vec!["A".into(), "B".into(), "C".into()])
+            );
+            assert_eq!(
+                parse("--artifacts a --target -1 - -.5").unwrap(),
+                Verification::Run(None, vec!["-1".into(), "-".into(), "-.5".into()])
+            );
+            assert_eq!(parse("-h").unwrap(), Verification::Help);
+            assert_eq!(parse("--artifacts a --help").unwrap(), Verification::Help);
+            for invalid in [
+                "--stage 0",
+                "--artifacts a --stage 4",
+                "--artifacts a --target",
+                "--target --artifacts a",
+                "--artifacts a --target --help",
+                "--artifacts a --target -1abc",
+                "--artifacts a --target -1.",
+                "--art a",
+            ] {
+                assert!(parse(invalid).is_err());
+            }
+        }
+
+        #[test]
+        fn verification_keeps_errors_and_forbids_rebuilding() {
+            let verify = lake_command(true);
+            assert_eq!(verify.get_program(), "lake");
+            assert!(verify.get_args().eq([
+                "--log-level=error",
+                "-d",
+                "tools/lean-inspector-reg",
+                "--no-build",
+                "build"
+            ]));
+            let build = lake_command(false);
+            assert!(build.get_args().eq([
+                "--log-level=error",
+                "-d",
+                "tools/lean-inspector-reg",
+                "build"
+            ]));
+        }
+
+        #[test]
+        fn verification_covers_selected_layers_and_preserves_batch_limits() {
+            for index in 0..STAGES.len() {
+                assert!(verify_stage(None, index));
+                assert!(verify_stage(Some(index), index));
+                assert!(!verify_stage(Some((index + 1) % STAGES.len()), index));
+            }
+            assert!(!split_batch(true, 511, 49151, 1));
+            assert!(split_batch(true, 512, 1024, 1));
+            assert!(split_batch(true, 511, 49151, 2));
+        }
     }
 
     fn regular(build: &Path, path: &Path) -> Result<bool> {
@@ -338,7 +583,7 @@ mod native {
         INTERRUPTED.store(true, Ordering::Relaxed);
     }
 
-    fn archive(encoder: &Path, destination: &Path, plan: &Value) -> Result<()> {
+    fn archive(destination: &Path, plan: &Value) -> Result<()> {
         let parent = destination.parent().unwrap();
         fs::create_dir_all(parent)?;
         // Keep the file on the destination filesystem. While encoding, let TERM
@@ -352,25 +597,8 @@ mod native {
             }
         }
         let candidate = tempfile::NamedTempFile::new_in(parent)?;
-        let mut child = Command::new("python3")
-            .args(["-I", "-B"])
-            .arg(encoder)
-            .arg("encode")
-            .stdin(Stdio::piped())
-            .stdout(candidate.reopen()?)
-            .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let sent = serde_json::to_writer(&mut input, plan);
-        drop(input);
-        let status = child.wait()?;
-        if !publish_layer(
-            status.success() && sent.is_ok(),
-            INTERRUPTED.load(Ordering::Relaxed),
-        ) {
-            return Err(
-                format!("stage archive was interrupted or the encoder exited {status}").into(),
-            );
-        }
+        let encoded =
+            crate::layer_archive::runtime::encode(candidate.reopen()?, plan, &INTERRUPTED);
         // Match the historical regular output file's mode under the caller's umask.
         use std::os::unix::fs::PermissionsExt;
         let mask = unsafe { libc::umask(0) };
@@ -378,25 +606,22 @@ mod native {
         candidate
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o666 & !u32::from(mask)))?;
+        if !publish_layer(encoded.is_ok(), INTERRUPTED.load(Ordering::Relaxed)) {
+            encoded?;
+            return Err("stage archive was interrupted".into());
+        }
         candidate.persist(destination)?;
         Ok(())
     }
 
     pub fn worker(package: &Path, args: &[OsString]) -> Result<()> {
         let (stage, artifacts, targets) = parse(args)?;
-        let observer = package.join("build-compile-layer.py");
-        let output = Command::new("python3")
-            .args(["-I", "-B"])
-            .arg(&observer)
-            .arg("observe")
-            .args(targets)
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !output.status.success() {
-            return Err(format!("compiler workspace observation exited {}", output.status).into());
-        }
-        let mut observed: Value = serde_json::from_slice(&output.stdout)?;
-        let rows: BTreeMap<String, Value> = serde_json::from_value(observed["modules"].take())?;
+        let (source, rows) = observe(package, targets, true).map_err(|error| {
+            // The build observer reported its own failure after child diagnostics.
+            eprintln!("{error}");
+            "compiler workspace observation exited exit status: 1"
+        })?;
+        let observed = crate::layer_workspace::runtime::config()?;
         let layers = partition(&rows)?;
         let rows: Vec<_> = rows.iter().collect();
         let layer = &layers[stage];
@@ -414,23 +639,21 @@ mod native {
             })
             .collect();
         let partition = format!("{:x}", Sha256::digest(format!("[{}]", scope.join(", "))));
-        let source = observed["source"]
-            .as_str()
-            .ok_or("expected a source commit")?;
         println!(
             "LEAN_COMPILE_LAYER stage={stage} source={source} modules={} roots={}",
             layer.owned.len(),
             layer.roots.len()
         );
         io::stdout().flush()?;
-        compile(&rows, layer)?;
+        if let Some(status) = compile(&rows, &layer.roots, false)? {
+            return Err(format!("Lake stage build exited {status}").into());
+        }
         let paths = members(&rows, layer)?;
         let identity = json!({
             "schema": 1, "source": source, "config": observed["config"], "platform": observed["platform"],
             "stage": stage, "partition": partition,
         });
         archive(
-            &observer,
             &artifacts.join(format!("{stage}.tar.gz")),
             &json!({"identity": identity, "paths": paths}),
         )

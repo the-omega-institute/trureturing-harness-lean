@@ -77,6 +77,8 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          test ! -e "$COMPILED_JUDGE_TEST_PAYLOAD/build-compile-layer.py"
+          test ! -e "$COMPILED_JUDGE_TEST_PAYLOAD/verify-compile-layer.py"
           "$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiled-judge-runtime" --help | grep -F build-compile-layer
           mkdir "$RUNNER_TEMP/compiled-judge-previous"
           tar -xzf "$base" -C "$RUNNER_TEMP/compiled-judge-previous"

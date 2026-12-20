@@ -214,6 +214,14 @@ pub mod runtime {
     }
 
     pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
+        collect(files, false, false)
+    }
+
+    pub(crate) fn collect(
+        files: BTreeMap<String, String>,
+        inspector: bool,
+        scope_only: bool,
+    ) -> Result<Value> {
         let mut scopes = BTreeMap::new();
         let mut utilities = BTreeMap::new();
         for (path, text) in &files {
@@ -224,15 +232,19 @@ pub mod runtime {
             if !u.references.is_empty() {
                 scopes.insert(path, u.references);
             }
-            if !obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
+            if scope_only || !obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
                 continue;
             }
             let claim = u.claim.ok_or("missing claim")?;
             let result = u.result.ok_or("missing result")?;
             let source = format!("{}.lean", claim.stem);
-            let bytes = files
-                .get(&source)
-                .ok_or_else(|| format!("missing claim source: {source}"))?;
+            let bytes = files.get(&source).ok_or_else(|| {
+                if inspector {
+                    format!("Refutation claim source is absent: {source}.")
+                } else {
+                    format!("missing claim source: {source}")
+                }
+            })?;
             let digest = format!("sha256:{:x}", Sha256::digest(bytes.as_bytes()));
             utilities.insert(path,json!({"modulePath":path,"claimGid":claim.value,
                 "claimModule":claim.module(),"claimSelector":claim.selector,

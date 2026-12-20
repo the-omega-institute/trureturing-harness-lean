@@ -40,6 +40,13 @@ mod lean_imports;
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 
+#[path = "../inspector_utility.rs"]
+mod inspector_utility;
+
+#[cfg(not(verus_keep_ghost))]
+#[path = "../inspector_links.rs"]
+mod inspector_links;
+
 #[path = "../compiler_dispatch.rs"]
 mod compiler_dispatch;
 #[path = "../compiler_jobs.rs"]
@@ -943,6 +950,9 @@ fn main() -> ExitCode {
         .is_some_and(|command| command == "compiler-source-graph")
     {
         return source_graph::runtime::run(&args[1..]);
+    }
+    if args.first().is_some_and(|cmd| cmd == "lean-utility-input") {
+        return inspector_utility::runtime::run(&args[1..]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "report-utility-inputs") {
         return utility_inputs::runtime::run(&args[1]);

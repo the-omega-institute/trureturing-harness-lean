@@ -20,11 +20,33 @@ pub fn inventory(
     patterns: &[&str],
     allow_links: bool,
 ) -> Result<std::collections::BTreeMap<String, Option<String>>, Box<dyn std::error::Error>> {
+    read_entries(patterns, allow_links, false)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn inspector_inventory(
+    patterns: &[&str],
+) -> Result<std::collections::BTreeMap<String, Option<String>>, Box<dyn std::error::Error>> {
+    read_entries(patterns, true, true)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn read_entries(
+    patterns: &[&str],
+    allow_links: bool,
+    inspector: bool,
+) -> Result<std::collections::BTreeMap<String, Option<String>>, Box<dyn std::error::Error>> {
     use std::process::Command;
 
     let prefix = Command::new("git")
         .args(["rev-parse", "--show-prefix"])
         .output()?;
+    if inspector && !prefix.status.success() {
+        return Err(String::from_utf8_lossy(&prefix.stderr)
+            .trim_end()
+            .to_owned()
+            .into());
+    }
     if !prefix.status.success() || prefix.stdout != b"\n" {
         return Err("report workspace requires the Git checkout root".into());
     }

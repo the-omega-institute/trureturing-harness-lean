@@ -1231,3 +1231,74 @@ print(json.dumps(response))
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn catalog_requires_no_python_and_never_creates_on_interruption() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("catalog-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let script = |name: &str, text: &str| {
+        let file = root.join(name);
+        fs::write(&file, text).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    script("git", "#!/bin/sh\necho \"$SHA\"\n");
+    script(
+        "curl",
+        r#"#!/bin/sh
+set -eu
+[ -z "${GH_TOKEN-}${GITHUB_TOKEN-}" ] 2>/dev/null || exit 2
+case "$*" in *fixture-secret*) exit 3;; esac
+IFS= read -r authorization
+[ "$authorization" = 'Authorization: Bearer fixture-secret' ] || exit 4
+case "$*" in
+    *"--request POST"*) method=POST ;;
+    *"--request GET"*) method=GET ;;
+    *) exit 5 ;;
+esac
+echo "$method" >> requests
+case "$CASE" in
+    interrupted) exit 18 ;;
+    denied) printf 'HTTP/2 403\r\n\r\n{"message":"denied"}' ;;
+    new)
+        if [ "$method" = GET ]; then
+            printf 'HTTP/2 404\r\n\r\n{"status":"404"}'
+        else
+            printf 'HTTP/2 201\r\n\r\n%s' "$RELEASE"
+        fi ;;
+    *) exit 6 ;;
+esac
+"#,
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+    command
+        .env_clear()
+        .current_dir(&root)
+        .env("PATH", &root)
+        .env("SHA", COMMIT)
+        .env("GH_TOKEN", "fixture-secret")
+        .env("GITHUB_TOKEN", "lower-precedence")
+        .env(
+            "RELEASE",
+            json!({"id":7,"tag_name":format!("lean-modules-{COMMIT}"),"draft":false,"assets":[]})
+                .to_string(),
+        )
+        .args(["open-release-catalog", "--repository", "."]);
+    for (case, code, trace, reason) in [
+        ("interrupted", 1, "GET\n", "GitHub connection interrupted"),
+        ("denied", 1, "GET\n", "HTTP 403"),
+        ("new", 0, "GET\nPOST\n", ""),
+    ] {
+        let output = command.env("CASE", case).output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{case}: {output:?}");
+        assert_eq!(fs::read_to_string(root.join("requests")).unwrap(), trace);
+        fs::remove_file(root.join("requests")).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(reason) && !stderr.contains("fixture-secret"),
+            "{stderr}"
+        );
+        assert_eq!(output.stdout.is_empty(), code != 0);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

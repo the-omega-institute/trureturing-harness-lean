@@ -48,6 +48,19 @@ mod inspector_materials;
 #[path = "../inspector_prepare.rs"]
 mod inspector_prepare;
 
+#[path = "../inspector_child.rs"]
+mod inspector_child;
+#[path = "../inspector_compact.rs"]
+mod inspector_compact;
+#[path = "../../../tools/compiled-judge-runtime/src/inspector_material.rs"]
+mod inspector_material;
+#[path = "../inspector_module.rs"]
+mod inspector_module;
+#[path = "../../../tools/compiled-judge-runtime/src/inspector_rows.rs"]
+mod inspector_rows;
+#[path = "../inspector_zip.rs"]
+mod inspector_zip;
+
 #[path = "../inspector_links.rs"]
 mod inspector_links;
 
@@ -966,6 +979,9 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|cmd| cmd == "inspector-prepare") {
         return inspector_prepare::runtime::run(&args[1..]);
+    }
+    if args.first().is_some_and(|cmd| cmd == "inspector-module") {
+        return inspector_module::runtime::run(&args[1..]);
     }
     if args.first().is_some_and(|cmd| cmd == "lean-utility-input") {
         return inspector_utility::runtime::run(&args[1..]);

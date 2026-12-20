@@ -16,6 +16,27 @@ fn unique_module(lean: bool, duplicate: bool) -> bool {
     lean && !duplicate
 }
 
+enum RegisteredInput {
+    Link,
+    Missing,
+    Regular,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures match result {
+    RegisteredInput::Link => link,
+    RegisteredInput::Missing => !link && !regular,
+    RegisteredInput::Regular => !link && regular,
+}))]
+fn registered_input(link: bool, regular: bool) -> RegisteredInput {
+    if link {
+        RegisteredInput::Link
+    } else if regular {
+        RegisteredInput::Regular
+    } else {
+        RegisteredInput::Missing
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -204,8 +225,10 @@ pub mod runtime {
         Ok(())
     }
     pub(crate) fn inspector_inputs() -> Result<(BTreeMap<String, String>, Vec<String>)> {
-        inspector::select(&File::open(".")?)
+        inspector::select(std::path::Path::new("."))
     }
+
+    pub(crate) use inspector::InspectorSelection;
 
     fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
         let root = File::open(".")?;
@@ -291,7 +314,11 @@ pub mod runtime {
     mod inspector {
         use super::*;
         use serde_json::Value;
-        use std::io::Read;
+        use sha2::{Digest, Sha256};
+        use std::{
+            io::Read,
+            path::{Path, PathBuf},
+        };
 
         fn error(location: &str, detail: impl std::fmt::Display) -> Box<dyn Error> {
             format!("{MANIFEST}: {location}: {detail}").into()
@@ -407,6 +434,16 @@ pub mod runtime {
         }
 
         impl Input {
+            fn json(&self) -> Value {
+                match self {
+                    Self::Object(entries) => {
+                        Value::Object(entries.iter().map(|(k, v)| (k.clone(), v.json())).collect())
+                    }
+                    Self::Array(items) => Value::Array(items.iter().map(Self::json).collect()),
+                    Self::Scalar(value) => value.clone(),
+                }
+            }
+
             fn scalar(&self) -> &Value {
                 match self {
                     Self::Scalar(v) => v,
@@ -520,16 +557,38 @@ pub mod runtime {
                     format!("unsafe path pattern {}", quote(path)),
                 ));
             }
-            match kind {
-                Some(FileType::RegularFile) => Ok(()),
-                Some(FileType::Symlink) => {
+            match registered_input(
+                kind == Some(FileType::Symlink),
+                kind == Some(FileType::RegularFile),
+            ) {
+                RegisteredInput::Regular => Ok(()),
+                RegisteredInput::Link => {
                     Err(error(path, "registered input must not traverse a symlink"))
                 }
-                _ => Err(error(
-                    path,
-                    "required registered file is absent or not a regular file",
-                )),
+                RegisteredInput::Missing => Err(missing(path)),
             }
+        }
+
+        fn missing(path: &str) -> Box<dyn Error> {
+            error(
+                path,
+                "required registered file is absent or not a regular file",
+            )
+        }
+
+        fn parent(root: &File, path: &str) -> Result<File> {
+            let mut dir = root.try_clone()?;
+            let prefix = path.rsplit_once('/').map_or("", |(p, _)| p);
+            for part in prefix.split('/').filter(|s| !s.is_empty()) {
+                match file_type(&dir, part)? {
+                    Some(FileType::Directory) => {
+                        dir = File::from(fs::openat(&dir, part, DIRECTORY, Mode::empty())?);
+                    }
+                    Some(FileType::Symlink) => regular(path, Some(FileType::Symlink))?,
+                    _ => return Err(missing(path)),
+                }
+            }
+            Ok(dir)
         }
 
         // os.fwalk yields this directory's files before descending into its
@@ -629,14 +688,7 @@ pub mod runtime {
                     // optional registrations whose final component is a dangling link.
                     if let Ok(stat) = fs::statat(root, pattern.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                     {
-                        let mut dir = root.try_clone()?;
-                        let prefix = pattern.rsplit_once('/').map_or("", |(p, _)| p);
-                        for part in prefix.split('/').filter(|s| !s.is_empty()) {
-                            if file_type(&dir, part)? == Some(FileType::Symlink) {
-                                regular(pattern, Some(FileType::Symlink))?;
-                            }
-                            dir = File::from(fs::openat(&dir, part, DIRECTORY, Mode::empty())?);
-                        }
+                        parent(root, pattern)?;
                         regular(pattern, Some(FileType::from_raw_mode(stat.st_mode)))?;
                         found.insert(pattern.to_owned());
                     }
@@ -736,8 +788,8 @@ pub mod runtime {
             )
         }
 
-        fn declaration_io(err: std::io::Error) -> Box<dyn Error> {
-            let (Some(errno), Ok(root)) = (err.raw_os_error(), std::env::current_dir()) else {
+        fn declaration_io(root: &Path, err: std::io::Error) -> Box<dyn Error> {
+            let Some(errno) = err.raw_os_error() else {
                 return error("declaration", err);
             };
             let text = err.to_string();
@@ -746,18 +798,19 @@ pub mod runtime {
             error("declaration", format!("[Errno {errno}] {reason}: {path}"))
         }
 
-        fn declaration(root: &File) -> Result<Input> {
+        fn declaration(root: &File, path: &Path) -> Result<Input> {
             regular(MANIFEST, file_type(root, MANIFEST)?)?;
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let fd = fs::openat(root, MANIFEST, flags, Mode::empty())
-                .map_err(|err| declaration_io(err.into()))?;
+                .map_err(|err| declaration_io(path, err.into()))?;
             let mut file = File::from(fd);
             regular(
                 MANIFEST,
                 Some(FileType::from_raw_mode(fs::fstat(&file)?.st_mode)),
             )?;
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).map_err(declaration_io)?;
+            file.read_to_end(&mut bytes)
+                .map_err(|err| declaration_io(path, err))?;
             // read_text(encoding='utf-8') applies universal newlines before json.loads.
             let source = String::from_utf8(bytes).map_err(|e| {
                 let pos = e.utf8_error().valid_up_to();
@@ -844,94 +897,210 @@ pub mod runtime {
             Ok(configs)
         }
 
-        pub(super) fn select(root: &File) -> Result<(BTreeMap<String, String>, Vec<String>)> {
-            let data = declaration(root)?;
-            let mut keys = vec![
-                "schema_version",
-                "report_modules",
-                "inspector_sources",
-                "config_inputs",
-                "producer_scopes",
-            ];
-            for name in ["dependency_sources", "report_execution"] {
-                let present = match &data {
-                    Input::Object(pairs) => pairs.iter().any(|(k, _)| k == name),
-                    Input::Array(items) => items.iter().any(|x| x.scalar() == name),
-                    Input::Scalar(Value::String(text)) => text.contains(name),
-                    _ => {
-                        return Err(format!(
-                            "argument of type '{}' is not a container or iterable",
-                            data.kind()
-                        )
-                        .into());
+        struct Group {
+            name: &'static str,
+            paths: Paths,
+            expanded: Option<Vec<String>>,
+        }
+
+        impl Group {
+            fn new(name: &'static str, paths: Paths) -> Self {
+                Self {
+                    name,
+                    paths,
+                    expanded: None,
+                }
+            }
+
+            fn members(&mut self, root: &Path) -> Result<&[String]> {
+                if let Some(ref paths) = self.expanded {
+                    return Ok(paths);
+                }
+                let paths = expand(&File::open(root)?, &self.paths, self.name)?;
+                Ok(self.expanded.insert(paths))
+            }
+        }
+
+        /// The same declaration and expanded path sets span the Inspector process.
+        pub(crate) struct InspectorSelection {
+            root: PathBuf,
+            document: Input,
+            modules: BTreeMap<String, String>,
+            dependencies: Option<Group>,
+            producer: Group,
+            sources: Group,
+            config: Group,
+        }
+
+        impl InspectorSelection {
+            pub(crate) fn new(root: &Path) -> Result<Self> {
+                let root = root.canonicalize().map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                        missing(MANIFEST)
                     }
-                };
-                if present {
-                    keys.push(name);
+                    _ => e.into(),
+                })?;
+                if !root.is_dir() {
+                    return Err(missing(MANIFEST));
                 }
-            }
-            let data = data.fields(keys, "declaration")?;
-            if data["schema_version"].scalar().as_u64() != Some(1) {
-                return Err(error("schema_version", "unsupported version"));
-            }
-            let report = paths(data["report_modules"], "report_modules")?;
-            let sources = paths(data["inspector_sources"], "inspector_sources")?;
-            let config = paths(data["config_inputs"], "config_inputs")?;
-            let deps = data
-                .get("dependency_sources")
-                .map(|v| paths(v, "dependency_sources"))
-                .transpose()?;
-            let scopes = data["producer_scopes"];
-            scopes.fields(vec!["lean-report", "scribe-content"], "producer_scopes")?;
-            let mut producer = None;
-            if let Input::Object(entries) = scopes {
-                for (name, value) in entries {
-                    let group = paths(value, &format!("producer_scopes.{name}"))?;
-                    if name == "lean-report" {
-                        producer = Some(group);
+                let dir = File::open(&root)?;
+                let document = declaration(&dir, &root)?;
+                let mut keys = vec![
+                    "schema_version",
+                    "report_modules",
+                    "inspector_sources",
+                    "config_inputs",
+                    "producer_scopes",
+                ];
+                for name in ["dependency_sources", "report_execution"] {
+                    let present = match &document {
+                        Input::Object(pairs) => pairs.iter().any(|(k, _)| k == name),
+                        Input::Array(items) => items.iter().any(|x| x.scalar() == name),
+                        Input::Scalar(Value::String(text)) => text.contains(name),
+                        _ => {
+                            return Err(format!(
+                                "argument of type '{}' is not a container or iterable",
+                                document.kind()
+                            )
+                            .into());
+                        }
+                    };
+                    if present {
+                        keys.push(name);
                     }
                 }
-            }
-            let producer = producer.ok_or("missing lean-report scope")?;
-            let early = data
-                .get("report_execution")
-                .map(|v| execution(v, &config, root))
-                .transpose()?;
-            for anchor in [MANIFEST, LOADER] {
-                if !producer.required(anchor) {
-                    return Err(error(
-                        "producer_scopes.lean-report",
-                        format!("missing required registration {anchor}"),
-                    ));
+                let data = document.fields(keys, "declaration")?;
+                if data["schema_version"].scalar().as_u64() != Some(1) {
+                    return Err(error("schema_version", "unsupported version"));
                 }
-            }
-            let mut modules = BTreeMap::new();
-            for path in expand(root, &report, "report_modules")? {
-                let stem = path
-                    .strip_suffix(".lean")
-                    .ok_or_else(|| error(&path, "report_modules must select Lean source files"))?;
-                let name = stem.replace('/', ".");
-                if modules.contains_key(&name) {
-                    return Err(error(&path, format!("conflicting module name {name}")));
+                let report = paths(data["report_modules"], "report_modules")?;
+                let sources = paths(data["inspector_sources"], "inspector_sources")?;
+                let config = paths(data["config_inputs"], "config_inputs")?;
+                let deps = data
+                    .get("dependency_sources")
+                    .map(|v| paths(v, "dependency_sources"))
+                    .transpose()?;
+                let scopes = data["producer_scopes"];
+                scopes.fields(vec!["lean-report", "scribe-content"], "producer_scopes")?;
+                let mut producer = None;
+                if let Input::Object(entries) = scopes {
+                    for (name, value) in entries {
+                        let group = paths(value, &format!("producer_scopes.{name}"))?;
+                        if name == "lean-report" {
+                            producer = Some(group);
+                        }
+                    }
                 }
-                modules.insert(name, path);
+                let producer = producer.ok_or("missing lean-report scope")?;
+                let early = data
+                    .get("report_execution")
+                    .map(|v| execution(v, &config, &dir))
+                    .transpose()?;
+                for anchor in [MANIFEST, LOADER] {
+                    if !producer.required(anchor) {
+                        return Err(error(
+                            "producer_scopes.lean-report",
+                            format!("missing required registration {anchor}"),
+                        ));
+                    }
+                }
+                let mut modules = BTreeMap::new();
+                for path in expand(&dir, &report, "report_modules")? {
+                    let stem = path.strip_suffix(".lean").ok_or_else(|| {
+                        error(&path, "report_modules must select Lean source files")
+                    })?;
+                    let name = stem.replace('/', ".");
+                    if modules.contains_key(&name) {
+                        return Err(error(&path, format!("conflicting module name {name}")));
+                    }
+                    modules.insert(name, path);
+                }
+                Ok(Self {
+                    root,
+                    document,
+                    modules,
+                    dependencies: deps.map(|paths| Group::new("dependency_sources", paths)),
+                    producer: Group::new("lean-report", producer),
+                    sources: Group::new("inspector_sources", sources),
+                    config: Group {
+                        name: "config_inputs",
+                        paths: config,
+                        expanded: early,
+                    },
+                })
             }
-            expand(root, &producer, "lean-report")?;
-            expand(root, &sources, "inspector_sources")?;
-            let configs = match early {
-                Some(all) => all,
-                None => expand(root, &config, "config_inputs")?,
-            };
-            if let Some(deps) = deps {
-                let paths = expand(root, &deps, "dependency_sources")?;
-                if let Some(path) = paths.iter().filter(|p| !p.ends_with(".lean")).min() {
+
+            pub(crate) fn dependencies(&mut self) -> Result<Vec<String>> {
+                let mut paths: BTreeSet<_> = self.modules.values().cloned().collect();
+                if let Some(deps) = &mut self.dependencies {
+                    paths.extend(deps.members(&self.root)?.iter().cloned());
+                }
+                if let Some(path) = paths.iter().find(|p| !p.ends_with(".lean")) {
                     return Err(error(
                         path,
                         "dependency_sources must select Lean source files",
                     ));
                 }
+                Ok(paths.into_iter().collect())
             }
-            Ok((modules, configs))
+
+            fn validate(&mut self) -> Result<BTreeSet<String>> {
+                let producer = self.producer.members(&self.root)?;
+                let sources = self.sources.members(&self.root)?;
+                let paths = producer.iter().chain(sources).cloned().collect();
+                self.config.members(&self.root)?;
+                self.dependencies()?;
+                Ok(paths)
+            }
+
+            fn projection(&self) -> Result<Vec<u8>> {
+                let mut value = self.document.json();
+                if let Value::Object(scopes) = &mut value["producer_scopes"] {
+                    scopes.remove("scribe-content");
+                }
+                // All admitted keys, patterns and execution values are printable ASCII.
+                // Array order and duplicate include entries are part of the declaration.
+                value.sort_all_objects();
+                let mut bytes = serde_json::to_vec(&value)?;
+                bytes.push(b'\n');
+                Ok(bytes)
+            }
+
+            pub(crate) fn fingerprint(&mut self) -> Result<String> {
+                let paths = self.validate()?;
+                let dir = File::open(&self.root)?;
+                let mut fingerprint = Sha256::new();
+                for path in paths {
+                    let mut hash = Sha256::new();
+                    if path == MANIFEST {
+                        hash.update(self.projection()?);
+                    } else {
+                        // Recheck each cached producer at digest time, including its parents.
+                        let parent = parent(&dir, &path)?;
+                        let name = path.rsplit_once('/').map_or(path.as_str(), |(_, n)| n);
+                        regular(&path, file_type(&parent, name)?)?;
+                        let flags =
+                            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+                        let mut file = File::from(fs::openat(&parent, name, flags, Mode::empty())?);
+                        regular(
+                            &path,
+                            Some(FileType::from_raw_mode(fs::fstat(&file)?.st_mode)),
+                        )?;
+                        std::io::copy(&mut file, &mut hash)?;
+                    }
+                    fingerprint.update(path.as_bytes());
+                    fingerprint.update(b"\0");
+                    fingerprint.update(format!("{:x}\n", hash.finalize()));
+                }
+                Ok(format!("{:x}", fingerprint.finalize()))
+            }
+        }
+
+        pub(super) fn select(root: &Path) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+            let mut selection = InspectorSelection::new(root)?;
+            selection.validate()?;
+            let configs = selection.config.members(&selection.root)?.to_vec();
+            Ok((selection.modules, configs))
         }
 
         #[cfg(test)]
@@ -974,7 +1143,17 @@ pub mod runtime {
 
                 fn run(&self) -> Result<(BTreeMap<String, String>, Vec<String>)> {
                     fs::write(self.dir.join(MANIFEST), self.data.to_string())?;
-                    select(&File::open(&self.dir)?)
+                    select(&self.dir)
+                }
+
+                fn selection(
+                    &self,
+                ) -> Result<crate::report_selection::runtime::InspectorSelection> {
+                    fs::write(
+                        self.dir.join(MANIFEST),
+                        serde_json::to_vec_pretty(&self.data)?,
+                    )?;
+                    crate::report_selection::runtime::InspectorSelection::new(&self.dir)
                 }
 
                 fn fails(&self, reason: &str) {
@@ -989,6 +1168,140 @@ pub mod runtime {
                 fn drop(&mut self) {
                     let _ = fs::remove_dir_all(&self.dir);
                 }
+            }
+
+            #[test]
+            fn missing_or_non_directory_root_reports_the_manifest() {
+                let f = Fixture::new();
+                for path in [f.dir.join("absent"), f.dir.join(LOADER)] {
+                    assert_eq!(
+                        select(&path).unwrap_err().to_string(),
+                        format!(
+                            "{MANIFEST}: {MANIFEST}: required registered file is absent or not a regular file"
+                        )
+                    );
+                }
+            }
+
+            #[test]
+            fn module_origin_caches_expansions_but_reads_current_producer_bytes() -> Result<()> {
+                let mut f = Fixture::new();
+                f.data["report_modules"] = required(&["src/*.lean"]);
+                f.data["dependency_sources"] = required(&["src/A.lean", "lib/*.lean"]);
+                f.data["producer_scopes"]["lean-report"] = required(&[MANIFEST, LOADER, "a.py"]);
+                f.data["inspector_sources"] = required(&["*.py", "a.py"]);
+                f.data["config_inputs"] = required(&["lakefile.toml"]);
+                fs::create_dir(f.dir.join("src"))?;
+                fs::write(f.dir.join("src/A.lean"), "")?;
+                let mut selection = f.selection()?;
+                fs::write(f.dir.join("src/B.lean"), "")?;
+                fs::create_dir(f.dir.join("lib"))?;
+                fs::write(f.dir.join("lib/Z.lean"), "")?;
+                let expected = ["lib/Z.lean", "src/A.lean"];
+                assert_eq!(selection.dependencies()?, expected);
+
+                // The Inspector child can change files between selection and origin.
+                fs::write(f.dir.join("lib/C.lean"), "")?;
+                fs::write(f.dir.join("a.py"), "A")?;
+                fs::write(f.dir.join("b.py"), "B")?;
+                fs::write(f.dir.join("lakefile.toml"), "")?;
+                fs::write(f.dir.join(MANIFEST), "{")?;
+                assert_eq!(selection.dependencies()?, expected);
+                let first = selection.fingerprint()?;
+                assert_eq!(
+                    first,
+                    "cd8b5399d2e7ee5ce55fa3740b9f26b3f7cabbb4d197e61f38172dbd9d1d6019"
+                );
+                fs::write(f.dir.join("c.py"), "ignored")?;
+                assert_eq!(selection.fingerprint()?, first);
+                fs::write(f.dir.join("a.py"), "A2")?;
+                assert_eq!(
+                    selection.fingerprint()?,
+                    "65140c481fdb4612caccf1c8c0dab2e4e7a6785af42915cb0d921f6fdb8f5ac8"
+                );
+                Ok(())
+            }
+
+            #[test]
+            fn projection_excludes_scribe_and_preserves_authored_arrays() -> Result<()> {
+                let mut f = Fixture::new();
+                let first = f.selection()?.fingerprint()?;
+                f.data["producer_scopes"]["scribe-content"] = required(&["missing-other"]);
+                assert_eq!(f.selection()?.fingerprint()?, first);
+                f.data["producer_scopes"]["lean-report"] = required(&[LOADER, MANIFEST]);
+                let second = f.selection()?.fingerprint()?;
+                assert_ne!(first, second);
+                f.data["producer_scopes"]["lean-report"] = required(&[LOADER, MANIFEST, LOADER]);
+                assert_ne!(second, f.selection()?.fingerprint()?);
+                Ok(())
+            }
+
+            #[test]
+            fn dependencies_and_origin_have_distinct_failure_order() -> Result<()> {
+                let mut f = Fixture::new();
+                f.data["dependency_sources"] = required(&["D.lean"]);
+                f.data["inspector_sources"] = required(&["Inspector.lean"]);
+                f.data["config_inputs"] = required(&["config"]);
+                let mut selection = f.selection()?;
+                assert!(
+                    selection
+                        .dependencies()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("D.lean: required")
+                );
+                fs::write(f.dir.join("D.lean"), "")?;
+                assert_eq!(selection.dependencies()?, ["D.lean"]);
+                fs::remove_file(f.dir.join("D.lean"))?;
+                assert!(
+                    selection
+                        .fingerprint()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Inspector.lean: required")
+                );
+                fs::write(f.dir.join("Inspector.lean"), "")?;
+                assert!(
+                    selection
+                        .fingerprint()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("config: required")
+                );
+                fs::write(f.dir.join("config"), "")?;
+                selection.fingerprint()?;
+                fs::rename(f.dir.join("tools"), f.dir.join("saved"))?;
+                symlink("saved", f.dir.join("tools"))?;
+                assert_eq!(
+                    selection.fingerprint().unwrap_err().to_string(),
+                    format!("{MANIFEST}: {LOADER}: registered input must not traverse a symlink")
+                );
+                Ok(())
+            }
+
+            #[test]
+            fn execution_contract_alone_expands_config_at_construction() -> Result<()> {
+                let mut f = Fixture::new();
+                f.data["config_inputs"] = required(&["lean-toolchain"]);
+                let mut delayed = f.selection()?;
+                f.data["report_execution"] = json!({
+                    "toolchain":"lean-toolchain", "tools":["lean","lake"],
+                    "platform":["system","machine"],
+                    "environment":["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"]
+                });
+                assert!(f.selection().is_err());
+                fs::write(f.dir.join("lean-toolchain"), "pin")?;
+                let mut early = f.selection()?;
+                fs::remove_file(f.dir.join("lean-toolchain"))?;
+                early.fingerprint()?;
+                assert!(
+                    delayed
+                        .fingerprint()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("lean-toolchain: required")
+                );
+                Ok(())
             }
 
             #[test]
@@ -1125,7 +1438,7 @@ pub mod runtime {
             fn validation_reports_first_authored_scope_and_innermost_duplicate() {
                 let mut f = Fixture::new();
                 f.data["producer_scopes"] = json!({"lean-report":null,"scribe-content":false});
-                let root = File::open(&f.dir).unwrap();
+                let root = f.dir.clone();
                 let path = f.dir.join(MANIFEST);
                 let text = f.data.to_string().replace(
                     r#""lean-report":null,"scribe-content":false"#,
@@ -1148,7 +1461,7 @@ pub mod runtime {
             #[test]
             fn manifest_requires_utf8_text_and_unique_decoded_keys() {
                 let f = Fixture::new();
-                let root = File::open(&f.dir).unwrap();
+                let root = f.dir.clone();
                 let path = f.dir.join(MANIFEST);
                 fs::write(
                     &path,

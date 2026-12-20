@@ -948,6 +948,12 @@ mod native {
             return make_proxy(&args);
         }
         match args.as_slice() {
+            [flag, rest @ ..] if flag == "inspector-regenerate" => {
+                return crate::inspector_regenerate::run(rest, false);
+            }
+            [flag, rest @ ..] if flag == "inspector-cache-regenerate" => {
+                return crate::inspector_regenerate::run(rest, true);
+            }
             [flag] if flag == "report-cache-inventory" => {
                 if let Err(error) = crate::report_inventory::run() {
                     eprintln!("report-cache-inventory: {error}");

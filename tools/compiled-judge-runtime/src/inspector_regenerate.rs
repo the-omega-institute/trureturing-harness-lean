@@ -1,0 +1,458 @@
+//! Explicit Inspector rebuilds inside the caller's existing writer guard.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(keep => ensures
+    keep == (program || projection || (cache && reg_interface)),
+))]
+fn retain(cache: bool, program: bool, projection: bool, reg_interface: bool) -> bool {
+    program || projection || (cache && reg_interface)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(remove => ensures
+    remove == (directory && !link),
+))]
+fn remove_tree(directory: bool, link: bool) -> bool {
+    directory && !link
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::run;
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use super::{remove_tree, retain};
+    use std::ffi::{CString, OsStr, OsString};
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::Path;
+    use std::process::{Command, ExitStatus};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const STATE: &str = ".lake/build/lean-inspector";
+    const REGENERATE: &str = "STRATALINT_INSPECTOR_REGENERATE_REPORTS";
+
+    // subprocess.CalledProcessError renders the original argv tuple, including
+    // a trailing comma for a singleton and surrogate escapes for Unix bytes.
+    fn quote(value: &OsStr) -> String {
+        let bytes = value.as_bytes();
+        let q = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
+            '"'
+        } else {
+            '\''
+        };
+        let mut text = q.to_string();
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                match c {
+                    '\\' => text.push_str("\\\\"),
+                    '\n' => text.push_str("\\n"),
+                    '\r' => text.push_str("\\r"),
+                    '\t' => text.push_str("\\t"),
+                    c if c == q => {
+                        text.push('\\');
+                        text.push(c);
+                    }
+                    c if c.is_control() || (c != ' ' && c.is_whitespace()) => {
+                        if c as u32 <= 255 {
+                            text.push_str(&format!("\\x{:02x}", c as u32));
+                        } else {
+                            text.push_str(&format!("\\u{:04x}", c as u32));
+                        }
+                    }
+                    _ => text.push(c),
+                }
+            }
+            for b in chunk.invalid() {
+                text.push_str(&format!("\\udc{b:02x}"));
+            }
+        }
+        text.push(q);
+        text
+    }
+
+    fn io_message(error: &io::Error, path: &OsStr) -> String {
+        let text = error.to_string();
+        match error.raw_os_error() {
+            Some(n) => {
+                let reason = text.split(" (os error ").next().unwrap_or(&text);
+                format!("[Errno {n}] {reason}: {}", quote(path))
+            }
+            None => text,
+        }
+    }
+
+    fn phase(path: Option<&OsStr>, success: Option<bool>) {
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return;
+        };
+        let emit = || -> io::Result<()> {
+            let mut log = OpenOptions::new().create(true).append(true).open(path)?;
+            #[cfg(target_os = "macos")]
+            let clock = libc::CLOCK_UPTIME_RAW;
+            #[cfg(not(target_os = "macos"))]
+            let clock = libc::CLOCK_MONOTONIC;
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: clock_gettime receives a valid writable timespec.
+            if unsafe { libc::clock_gettime(clock, &mut time) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let ms = time.tv_sec * 1000 + time.tv_nsec / 1_000_000;
+            let (boundary, result) = match success {
+                None => ("start", String::new()),
+                Some(ok) => ("finish", format!(", \"success\": {ok}")),
+            };
+            let event = format!(
+                "{{\"phase\": \"native-regenerate\", \"boundary\": \"{boundary}\", \"monotonic_ms\": {ms}{result}}}\n"
+            );
+            log.write_all(event.as_bytes())
+        };
+        if let Err(error) = emit() {
+            let _ = writeln!(
+                io::stderr(),
+                "LEAN_INSPECTOR_DIAGNOSTIC_UNAVAILABLE native phases: {}",
+                io_message(&error, path)
+            );
+        }
+    }
+
+    fn clean(root: &Path, cache: bool) -> Result<()> {
+        let state = root.join(STATE);
+        if state.is_symlink() {
+            return Err("report state must not be a symlink".into());
+        }
+        if !state.exists() {
+            return Ok(());
+        }
+        let entries = fs::read_dir(&state).map_err(|e| io_message(&e, state.as_os_str()))?;
+        for child in entries {
+            let child = child.map_err(|e| io_message(&e, state.as_os_str()))?;
+            let name = child.file_name();
+            if retain(
+                cache,
+                matches!(name.as_bytes(), b"producer" | b"interface" | b"reg"),
+                name == "judge-inputs",
+                name == "reg-interface",
+            ) {
+                continue;
+            }
+            let path = child.path();
+            let kind = child
+                .file_type()
+                .map_err(|e| io_message(&e, path.as_os_str()))?;
+            if remove_tree(kind.is_dir(), kind.is_symlink()) {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            }
+            .map_err(|e| io_message(&e, path.as_os_str()))?;
+        }
+        Ok(())
+    }
+
+    fn signal_name(signal: i32) -> Option<&'static str> {
+        macro_rules! signals {
+            ($($name:ident),+) => {
+                match signal {
+                    $(libc::$name => Some(stringify!($name)),)+
+                    _ => None,
+                }
+            }
+        }
+        signals!(
+            SIGHUP, SIGINT, SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGKILL, SIGUSR1,
+            SIGSEGV, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP,
+            SIGTTIN, SIGTTOU, SIGURG, SIGXCPU, SIGXFSZ, SIGVTALRM, SIGPROF, SIGWINCH, SIGIO,
+            SIGSYS
+        )
+    }
+
+    fn checked(command: &[OsString], status: ExitStatus) -> Result<()> {
+        if status.success() {
+            return Ok(());
+        }
+        let mut args = command
+            .iter()
+            .map(|s| quote(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if command.len() == 1 {
+            args.push(',');
+        }
+        let reason = if let Some(sig) = status.signal() {
+            match signal_name(sig) {
+                Some(name) => format!("died with <Signals.{name}: {sig}>"),
+                None => format!("died with unknown signal {sig}"),
+            }
+        } else {
+            format!(
+                "returned non-zero exit status {}",
+                status.code().unwrap_or(1)
+            )
+        };
+        Err(format!("Command '({args})' {reason}.").into())
+    }
+
+    // Own both the strings and their null-terminated execve vector before
+    // fork. The backing allocations stay in place when the closure moves.
+    struct Strings {
+        _storage: Vec<CString>,
+        addresses: Vec<usize>,
+    }
+
+    impl Strings {
+        fn new(values: impl Iterator<Item = OsString>) -> Result<Self> {
+            let storage = values
+                .map(|s| CString::new(s.as_bytes()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut addresses = storage
+                .iter()
+                .map(|s| s.as_ptr() as usize)
+                .collect::<Vec<_>>();
+            addresses.push(0);
+            Ok(Self {
+                _storage: storage,
+                addresses,
+            })
+        }
+
+        fn pointers(&self) -> *const *const libc::c_char {
+            self.addresses.as_ptr().cast()
+        }
+    }
+
+    fn build(root: &Path, argv: &[OsString]) -> Result<()> {
+        let program = &argv[0];
+        let candidates = if program.as_bytes().contains(&b'/') {
+            vec![CString::new(program.as_bytes())?]
+        } else {
+            let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+            std::env::split_paths(&path)
+                .map(|dir| CString::new(dir.join(program).as_os_str().as_bytes()))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let arguments = Strings::new(argv.iter().cloned())?;
+        let environment = Strings::new(
+            std::env::vars_os()
+                .filter(|(key, _)| key != REGENERATE)
+                .map(|(mut key, value)| {
+                    key.push("=");
+                    key.push(value);
+                    key
+                })
+                .chain(std::iter::once(format!("{REGENERATE}=1").into())),
+        )?;
+        let mut child = Command::new(program);
+        child.current_dir(root);
+        // Like subprocess.run, use execve directly: execvp may run a shell
+        // after ENOEXEC. The parent retains all its descriptors and locks.
+        // SAFETY: only async-signal-safe syscalls and preallocated vectors
+        // are used after fork. Both vectors own their data through execve.
+        unsafe {
+            let max = libc::sysconf(libc::_SC_OPEN_MAX) as i32;
+            child.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                let marked = libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) == 0;
+                #[cfg(not(target_os = "linux"))]
+                let marked = false;
+                if !marked {
+                    for fd in 3..max {
+                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    }
+                }
+                libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                let mut first_error = None;
+                let mut last = io::Error::from_raw_os_error(libc::ENOENT);
+                for path in &candidates {
+                    libc::execve(path.as_ptr(), arguments.pointers(), environment.pointers());
+                    last = io::Error::last_os_error();
+                    if first_error.is_none()
+                        && !matches!(last.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+                    {
+                        first_error = last.raw_os_error();
+                    }
+                }
+                Err(first_error
+                    .map(io::Error::from_raw_os_error)
+                    .unwrap_or(last))
+            });
+        }
+        let status = child.status().map_err(|e| {
+            let subject = if root.is_dir() {
+                argv[0].as_os_str()
+            } else {
+                root.as_os_str()
+            };
+            io_message(&e, subject)
+        })?;
+        checked(argv, status)
+    }
+
+    fn regenerate(
+        args: &[OsString],
+        cache: bool,
+        invoke: impl FnOnce(&Path, &[OsString]) -> Result<()>,
+    ) -> Result<()> {
+        let (root, argv) = args
+            .split_first()
+            .ok_or("regenerate() missing 1 required positional argument: 'root'")?;
+        if argv.is_empty() {
+            return Err("report regeneration requires a build command".into());
+        }
+        let root = Path::new(root);
+        clean(root, cache)?;
+        invoke(root, argv)
+    }
+
+    pub(crate) fn run(args: &[OsString], cache: bool) -> u8 {
+        let log = std::env::var_os("STRATALINT_INSPECTOR_PHASES");
+        phase(log.as_deref(), None);
+        let result = regenerate(args, cache, build);
+        phase(log.as_deref(), Some(result.is_ok()));
+        match result {
+            Ok(()) => 0,
+            Err(error) => {
+                let _ = writeln!(io::stderr(), "lean-inspector-native: {error}");
+                1
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn each_driver_preserves_its_inputs_before_invoking_the_build() -> Result<()> {
+            for cache in [false, true] {
+                let root = tempfile::tempdir()?;
+                let state = root.path().join(STATE);
+                let sibling = root.path().join(".lake/build/lib");
+                fs::create_dir_all(&sibling)?;
+                fs::write(sibling.join("other"), b"retain")?;
+                for entry in [
+                    "producer",
+                    "reg",
+                    "interface",
+                    "judge-inputs",
+                    "reg-interface",
+                    "modules",
+                    "producer2",
+                    "reg-interface.tmp",
+                ] {
+                    fs::create_dir_all(state.join(entry))?;
+                    fs::write(state.join(entry).join("content"), b"saved")?;
+                }
+                fs::write(state.join(".trace"), b"trace")?;
+                symlink(&sibling, state.join("modules/link"))?;
+                symlink(&sibling, state.join("alias"))?;
+                symlink("absent", state.join("dangling"))?;
+                let args = [
+                    root.path().as_os_str().to_owned(),
+                    "reader".into(),
+                    "--".into(),
+                    "a b".into(),
+                ];
+                let mut called = false;
+                let result = regenerate(&args, cache, |cwd, argv| {
+                    called = true;
+                    assert_eq!(cwd, root.path());
+                    assert_eq!(argv, &args[1..]);
+                    let mut expected = vec!["interface", "judge-inputs", "producer", "reg"];
+                    if cache {
+                        expected.push("reg-interface");
+                    }
+                    let mut kept = fs::read_dir(&state)?
+                        .map(|e| e.map(|p| p.file_name()))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    kept.sort();
+                    assert_eq!(kept, expected);
+                    for name in kept {
+                        assert_eq!(fs::read(state.join(name).join("content"))?, b"saved");
+                    }
+                    Err("build failed".into())
+                });
+                assert!(called);
+                assert_eq!(result.unwrap_err().to_string(), "build failed");
+                assert!(!state.join("modules").exists());
+                assert_eq!(fs::read(sibling.join("other"))?, b"retain");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn no_command_or_linked_state_stops_before_cleanup() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let state = root.path().join(STATE);
+            let real = root.path().join("real");
+            fs::create_dir_all(state.parent().unwrap())?;
+            fs::create_dir(&real)?;
+            fs::write(real.join("report.zip"), b"prior")?;
+            let args = [root.path().as_os_str().to_owned(), "reader".into()];
+            for target in [&real, &root.path().join("missing")] {
+                symlink(target, &state)?;
+                for cache in [false, true] {
+                    let err = regenerate(&args[..1], cache, |_, _| panic!()).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        "report regeneration requires a build command"
+                    );
+                    let err = regenerate(&args, cache, |_, _| panic!()).unwrap_err();
+                    assert_eq!(err.to_string(), "report state must not be a symlink");
+                }
+                assert!(state.is_symlink());
+                fs::remove_file(&state)?;
+            }
+            assert_eq!(fs::read(real.join("report.zip"))?, b"prior");
+            Ok(())
+        }
+
+        #[test]
+        fn missing_state_is_not_created_and_a_regular_file_is_not_deleted() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let args = [root.path().as_os_str().to_owned(), "reader".into()];
+            let state = root.path().join(STATE);
+            regenerate(&args, false, |_, _| {
+                assert!(!state.exists());
+                Ok(())
+            })?;
+            fs::create_dir_all(state.parent().unwrap())?;
+            fs::write(&state, b"file")?;
+            assert!(regenerate(&args, true, |_, _| panic!()).is_err());
+            assert_eq!(fs::read(state)?, b"file");
+            Ok(())
+        }
+
+        #[test]
+        fn status_errors_keep_the_original_argument_tuple() {
+            let cmd = [OsString::from("reader")];
+            assert!(checked(&cmd, ExitStatus::from_raw(0)).is_ok());
+            assert_eq!(
+                checked(&cmd, ExitStatus::from_raw(17 << 8))
+                    .unwrap_err()
+                    .to_string(),
+                "Command '('reader',)' returned non-zero exit status 17."
+            );
+            let cmd = [OsString::from("reader"), "a'b".into(), "x\n".into()];
+            assert_eq!(
+                checked(&cmd, ExitStatus::from_raw(libc::SIGTERM))
+                    .unwrap_err()
+                    .to_string(),
+                "Command '('reader', \"a'b\", 'x\\n')' died with <Signals.SIGTERM: 15>."
+            );
+            assert_eq!(quote(&OsString::from_vec(vec![0xff])), "'\\udcff'");
+        }
+    }
+}

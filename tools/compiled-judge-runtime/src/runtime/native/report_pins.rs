@@ -1,0 +1,547 @@
+//! Worktree pin agreement for the Report cache reader.
+#![cfg(not(verus_keep_ghost))]
+
+use super::*;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const MANIFEST: &str = "lake-manifest.json";
+const COMPONENT: &str = ".config/mise/conf.d/reg-interface.toml";
+const REG: &str = "Reg";
+const HOST: &str = "tools/lean-inspector-reg";
+const INSPECTOR: &str = "tools/lean-inspector";
+const INTERFACE: &str = "tools/lean-inspector-interface";
+const OMEGA: &str = "omegamath";
+
+type PathPin<'a> = (&'a str, &'a str, &'a str, bool);
+
+fn paths(workspace: &str) -> &'static [PathPin<'static>] {
+    match workspace {
+        REG => &[
+            ("trureturing", "..", "lakefile.toml", false),
+            (
+                "leanInspectorInterface",
+                "../tools/lean-inspector-interface",
+                "lakefile.toml",
+                false,
+            ),
+        ],
+        HOST => &[
+            ("reg", "../../Reg", "lakefile.toml", false),
+            ("leanInspector", "../lean-inspector", "lakefile.lean", false),
+            ("trureturing", "../..", "lakefile.toml", true),
+            (
+                "leanInspectorInterface",
+                "../lean-inspector-interface",
+                "lakefile.toml",
+                true,
+            ),
+        ],
+        INSPECTOR => &[
+            ("trureturing", "../..", "lakefile.toml", false),
+            (
+                "leanInspectorInterface",
+                "../lean-inspector-interface",
+                "lakefile.toml",
+                false,
+            ),
+        ],
+        INTERFACE => &[("trureturing", "../..", "lakefile.toml", false)],
+        _ => unreachable!(),
+    }
+}
+
+fn invalid(message: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+    format!("REG-MANIFEST-INVALID: {message}").into()
+}
+
+fn string<'a>(item: &'a Value, field: &str) -> Result<&'a str> {
+    item[field]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid(format!("{field} must be a nonempty string")))
+}
+
+fn nullable<'a>(item: &'a Value, field: &str) -> Result<Option<&'a str>> {
+    match item.get(field) {
+        None => Err(invalid(format!("missing {field}"))),
+        Some(Value::Null) => Ok(None),
+        Some(_) => Ok(Some(string(item, field)?)),
+    }
+}
+
+fn packages(manifest: &Value) -> Result<&[Value]> {
+    let rows = manifest["packages"]
+        .as_array()
+        .ok_or_else(|| invalid("packages must be an array"))?;
+    for row in rows {
+        if !matches!(string(row, "type")?, "git" | "path") {
+            return Err(invalid("unknown package type"));
+        }
+    }
+    Ok(rows)
+}
+
+pub(super) fn revision(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn omega(root: &Value, rows: &[Value]) -> Result<bool> {
+    let mut found = None;
+    for row in rows {
+        if string(row, "name")? == OMEGA && found.replace(row).is_some() {
+            return Err(invalid("root omegamath requires one release-tagged Git pin with a resolved OID in .lake/packages"));
+        }
+    }
+    let Some(row) = found else { return Ok(false) };
+    if string(root, "packagesDir")? != ".lake/packages"
+        || string(row, "type")? != "git"
+        || nullable(row, "subDir")?.is_some()
+        || !revision(string(row, "rev")?)
+        || nullable(row, "inputRev")?.is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(invalid("root omegamath requires one release-tagged Git pin with a resolved OID in .lake/packages"));
+    }
+    Ok(true)
+}
+
+// Sorting retains multiplicity. Null is a valid value only for the three
+// nullable fields, all of which must still be present.
+fn git_entries(rows: &[Value], omit_omega: bool) -> Result<Vec<[Option<&str>; 7]>> {
+    let mut entries = Vec::new();
+    for row in rows.iter().filter(|row| row["type"] == "git") {
+        let name = string(row, "name")?;
+        if omit_omega && name == OMEGA {
+            continue;
+        }
+        entries.push([
+            Some(name),
+            Some(string(row, "url")?),
+            Some(string(row, "rev")?),
+            nullable(row, "inputRev")?,
+            nullable(row, "subDir")?,
+            Some(string(row, "configFile")?),
+            nullable(row, "manifestFile")?,
+        ]);
+    }
+    entries.sort_unstable();
+    Ok(entries)
+}
+
+fn path_entry(rows: &[Value], (name, dir, config, inherited): PathPin<'_>) -> Result<bool> {
+    let mut count = 0;
+    for row in rows.iter().filter(|row| row["type"] == "path") {
+        if string(row, "name")? == name
+            && string(row, "dir")? == dir
+            && string(row, "configFile")? == config
+            && string(row, "manifestFile")? == MANIFEST
+            && row["inherited"].as_bool() == Some(inherited)
+        {
+            count += 1;
+        }
+    }
+    Ok(count == 1)
+}
+
+fn agreement(root: &[Value], workspace: &str, text: &str, omit_omega: bool) -> Result<()> {
+    let manifest: Value = serde_json::from_str(text).map_err(invalid)?;
+    let directory = if workspace == REG {
+        "../.lake/packages"
+    } else {
+        "../../.lake/packages"
+    };
+    if string(&manifest, "packagesDir")? != directory {
+        return Err(format!("REG-MANIFEST-PACKAGES-DIR: expected {directory}").into());
+    }
+    let rows = packages(&manifest)?;
+    if git_entries(root, omit_omega)? != git_entries(rows, false)? {
+        return Err(
+            "REG-MANIFEST-GIT-AGREEMENT: git package multisets differ from lake-manifest.json"
+                .into(),
+        );
+    }
+    if rows
+        .iter()
+        .any(|row| row["type"] == "git" && row["inherited"] != true)
+    {
+        return Err("REG-MANIFEST-INHERITED: every Reg git package must be inherited".into());
+    }
+
+    let own = paths(workspace);
+    let mut allowed = own.len();
+    if workspace == REG {
+        for row in root.iter().filter(|row| row["type"] == "path") {
+            let name = string(row, "name")?;
+            if !own.iter().any(|entry| entry.0 == name) {
+                let dir = format!("../{}", string(row, "dir")?);
+                if path_entry(rows, (name, &dir, string(row, "configFile")?, true))? {
+                    allowed += 1;
+                }
+            }
+        }
+    }
+    let denied = "REG-MANIFEST-PATH-AGREEMENT: path requires differ from package ownership";
+    if rows.iter().filter(|row| row["type"] == "path").count() != allowed {
+        return Err(denied.into());
+    }
+    for &pin in own {
+        if !path_entry(rows, pin)? {
+            return Err(denied.into());
+        }
+    }
+    Ok(())
+}
+
+fn optional_text(path: &Path) -> Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut text = fs::read_to_string(path)?;
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    Ok(Some(text))
+}
+
+fn missing(workspace: &str) -> Box<dyn std::error::Error> {
+    format!("REG-MANIFEST-MISSING: {workspace} requires its lakefile and lake-manifest.json").into()
+}
+
+fn required<'a>(workspace: &str, manifest: Option<&'a str>, lakefile: bool) -> Result<&'a str> {
+    let text = manifest.ok_or_else(|| missing(workspace))?;
+    if !lakefile {
+        return Err(invalid(format!("{workspace} requires its lakefile")));
+    }
+    Ok(text)
+}
+
+fn mathlib(rows: &[Value]) -> Result<&str> {
+    let mut entries = rows.iter().filter(|row| row["name"] == "mathlib");
+    let rev = entries.next().and_then(|row| row["rev"].as_str());
+    rev.filter(|value| revision(value) && entries.next().is_none())
+        .ok_or_else(|| "pin files are unreadable: manifest requires exactly one mathlib package with a resolved 40-hex revision".into())
+}
+
+#[derive(Debug)]
+pub(super) struct Snapshot {
+    pub(super) identity: String,
+    pub(super) mathlib: String,
+}
+
+fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<Snapshot> {
+    let toolchain = root.join("lean-toolchain");
+    let manifest = root.join(MANIFEST);
+    if !toolchain.is_file() || !manifest.is_file() {
+        return Err("pin files are absent".into());
+    }
+    let text = fs::read_to_string(manifest)?;
+    let reg = optional_text(&root.join(REG).join(MANIFEST))?;
+    let lakefile = optional_text(&root.join(REG).join("lakefile.toml"))?;
+    let reg = reg.ok_or_else(|| missing(REG))?;
+    let delegated = root.join(COMPONENT).is_file() && lakefile.is_some();
+    if delegated {
+        verify(serde_json::to_vec(&json!({
+            "root_manifest": text,
+            "reg_manifest": reg,
+            "reg_lakefile": lakefile,
+        }))?)?;
+    }
+
+    let manifest: Value = serde_json::from_str(&text).map_err(invalid)?;
+    let rows = packages(&manifest)?;
+    if !delegated {
+        let reg = required(REG, Some(&reg), lakefile.is_some())?;
+        agreement(rows, REG, reg, false)?;
+    }
+
+    // Only the two downstream workspaces are conditional on a root Omega pin.
+    // Their effective Omega entry is supplied separately by the workspace owner.
+    let host = root.join(HOST);
+    let host_text = optional_text(&host.join(MANIFEST))?.ok_or_else(|| missing(HOST))?;
+    let has_omega = omega(&manifest, rows)?;
+    let host_text = required(HOST, Some(&host_text), host.join("lakefile.toml").is_file())?;
+    agreement(rows, HOST, host_text, has_omega)?;
+    for workspace in [INSPECTOR, INTERFACE] {
+        let dir = root.join(workspace);
+        let content = optional_text(&dir.join(MANIFEST))?;
+        if !has_omega {
+            continue;
+        }
+        let config = if workspace == INSPECTOR {
+            "lakefile.lean"
+        } else {
+            "lakefile.toml"
+        };
+        let content = required(workspace, content.as_deref(), dir.join(config).is_file())?;
+        agreement(rows, workspace, content, has_omega)?;
+    }
+    fs::read(toolchain)?;
+    let mathlib = mathlib(rows)?.to_owned();
+    Ok(Snapshot {
+        identity: format!("sha256:{:x}", Sha256::digest(mathlib.as_bytes())),
+        mathlib,
+    })
+}
+
+pub(super) fn read(root: &Path) -> Result<Snapshot> {
+    read_with(root, verify_snapshot)
+}
+
+fn verify_snapshot(input: Vec<u8>) -> Result<()> {
+    let program = env::var_os("TRURETURING_REG_MANIFEST")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "trureturing-reg-manifest".into());
+    let exe = env::current_exe()?;
+    let package = exe.parent().ok_or("missing runtime directory")?;
+    let managed = package.join("managed");
+    let mut cmd = Command::new(program);
+    cmd.current_dir(if managed.is_dir() { &managed } else { package });
+    let output =
+        report_process::run(&mut cmd, report_process::Check::Manifest(&input)).map_err(|e| {
+            invalid(format!(
+                "cannot run the installed Reg manifest verifier: {e}"
+            ))
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&output.stderr);
+    let message = text.trim();
+    if message.starts_with("REG-MANIFEST-") {
+        Err(message.to_owned().into())
+    } else {
+        Err(invalid(message))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    fn git(name: &str) -> Value {
+        json!({
+            "type":"git", "name":name, "url":"https://example.invalid/git",
+            "rev":"a".repeat(40), "inputRev":"v1", "subDir":null,
+            "configFile":"lakefile.toml", "manifestFile":null, "inherited":true
+        })
+    }
+
+    fn path(name: &str, dir: &str, file: &str, inherited: bool) -> Value {
+        json!({"type":"path", "name":name, "dir":dir, "configFile":file,
+               "manifestFile":"lake-manifest.json", "inherited":inherited})
+    }
+
+    fn write_manifest(root: &Path, workspace: &str, rows: &[Value]) -> Result<()> {
+        let dir = root.join(workspace);
+        fs::create_dir_all(&dir)?;
+        let packages = match workspace {
+            "" => ".lake/packages",
+            REG => "../.lake/packages",
+            _ => "../../.lake/packages",
+        };
+        fs::write(
+            dir.join(MANIFEST),
+            json!({"packagesDir":packages,"packages":rows}).to_string(),
+        )?;
+        Ok(())
+    }
+
+    pub(in crate::runtime::native) fn fixture() -> Result<tempfile::TempDir> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        write_manifest(root, "", &[git("mathlib")])?;
+        write_manifest(
+            root,
+            REG,
+            &[
+                git("mathlib"),
+                path("trureturing", "..", "lakefile.toml", false),
+                path(
+                    "leanInspectorInterface",
+                    "../tools/lean-inspector-interface",
+                    "lakefile.toml",
+                    false,
+                ),
+            ],
+        )?;
+        write_manifest(
+            root,
+            HOST,
+            &[
+                path("reg", "../../Reg", "lakefile.toml", false),
+                path("leanInspector", "../lean-inspector", "lakefile.lean", false),
+                path("trureturing", "../..", "lakefile.toml", true),
+                path(
+                    "leanInspectorInterface",
+                    "../lean-inspector-interface",
+                    "lakefile.toml",
+                    true,
+                ),
+                git("mathlib"),
+            ],
+        )?;
+        for workspace in [REG, HOST] {
+            fs::write(
+                root.join(workspace).join("lakefile.toml"),
+                "name = 'fixture'\n",
+            )?;
+        }
+        Ok(tmp)
+    }
+
+    #[test]
+    fn identity_hashes_only_the_resolved_mathlib_revision() -> Result<()> {
+        let tmp = fixture()?;
+        let root = tmp.path();
+        let expected = "sha256:e33cdf9c7f7120b98e8c78408953e07f2ecd183006b5606df349b4c212acf43e";
+        let pins = read(root)?;
+        assert_eq!(pins.identity, expected);
+        assert_eq!(pins.mathlib, "a".repeat(40));
+        fs::write(root.join("lean-toolchain"), [0xffu8])?;
+        assert_eq!(read(root)?.identity, expected);
+        fs::remove_file(root.join("lean-toolchain"))?;
+        assert!(read(root).is_err());
+        let mut bad = git("mathlib");
+        assert!(mathlib(&[]).is_err());
+        assert!(mathlib(&[bad.clone(), bad.clone()]).is_err());
+        for value in ["A".repeat(40), "1".repeat(39), "g".repeat(40)] {
+            bad["rev"] = json!(value);
+            assert!(mathlib(&[bad.clone()]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn git_multiplicity_nullable_fields_and_inheritance_must_match() -> Result<()> {
+        let tmp = fixture()?;
+        let root = tmp.path();
+        let mut reg: Value = serde_json::from_slice(&fs::read(root.join(REG).join(MANIFEST))?)?;
+        let rows = reg["packages"].as_array_mut().unwrap();
+        rows.push(git("mathlib"));
+        write_manifest(root, REG, rows)?;
+        assert!(read(root)
+            .unwrap_err()
+            .to_string()
+            .starts_with("REG-MANIFEST-GIT-AGREEMENT"));
+        rows.pop();
+        rows[0]["inherited"] = json!(false);
+        write_manifest(root, REG, rows)?;
+        assert!(read(root)
+            .unwrap_err()
+            .to_string()
+            .starts_with("REG-MANIFEST-INHERITED"));
+        rows[0] = git("mathlib");
+        rows[0].as_object_mut().unwrap().remove("subDir");
+        write_manifest(root, REG, rows)?;
+        assert!(read(root)
+            .unwrap_err()
+            .to_string()
+            .contains("missing subDir"));
+        Ok(())
+    }
+
+    #[test]
+    fn reg_can_inherit_a_root_path_only_under_its_relative_owner() -> Result<()> {
+        let tmp = fixture()?;
+        let root = tmp.path();
+        write_manifest(
+            root,
+            "",
+            &[git("mathlib"), path("Other", "lib", "lakefile.lean", false)],
+        )?;
+        read(root)?;
+        let mut reg: Value = serde_json::from_slice(&fs::read(root.join(REG).join(MANIFEST))?)?;
+        let rows = reg["packages"].as_array_mut().unwrap();
+        rows.push(path("Other", "../lib", "lakefile.lean", true));
+        write_manifest(root, REG, rows)?;
+        read(root)?;
+        rows.last_mut().unwrap()["dir"] = json!("lib");
+        write_manifest(root, REG, rows)?;
+        assert!(read(root)
+            .unwrap_err()
+            .to_string()
+            .starts_with("REG-MANIFEST-PATH-AGREEMENT"));
+        Ok(())
+    }
+
+    #[test]
+    fn omega_requires_both_inspectors_but_is_absent_from_their_git_sets() -> Result<()> {
+        let tmp = fixture()?;
+        let root = tmp.path();
+        let pin = git(OMEGA);
+        write_manifest(root, "", &[git("mathlib"), pin.clone()])?;
+        let mut reg: Value = serde_json::from_slice(&fs::read(root.join(REG).join(MANIFEST))?)?;
+        let rows = reg["packages"].as_array_mut().unwrap();
+        rows.push(pin.clone());
+        write_manifest(root, REG, rows)?;
+        assert!(read(root)
+            .unwrap_err()
+            .to_string()
+            .contains("REG-MANIFEST-MISSING"));
+        let owner = path("trureturing", "../..", "lakefile.toml", false);
+        write_manifest(
+            root,
+            INSPECTOR,
+            &[
+                git("mathlib"),
+                owner.clone(),
+                path(
+                    "leanInspectorInterface",
+                    "../lean-inspector-interface",
+                    "lakefile.toml",
+                    false,
+                ),
+            ],
+        )?;
+        write_manifest(root, INTERFACE, &[git("mathlib"), owner.clone()])?;
+        fs::write(root.join(INSPECTOR).join("lakefile.lean"), "")?;
+        fs::write(root.join(INTERFACE).join("lakefile.toml"), "")?;
+        read(root)?;
+        write_manifest(root, INTERFACE, &[git("mathlib"), owner, pin.clone()])?;
+        assert!(read(root)
+            .unwrap_err()
+            .to_string()
+            .starts_with("REG-MANIFEST-GIT-AGREEMENT"));
+        let mut bad = pin;
+        bad["inputRev"] = Value::Null;
+        assert!(omega(&json!({"packagesDir":".lake/packages"}), &[bad]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_reg_gets_exact_text_and_cannot_bypass_inspector_checks() -> Result<()> {
+        let tmp = fixture()?;
+        let root = tmp.path();
+        fs::create_dir_all(root.join(".config/mise/conf.d"))?;
+        fs::write(root.join(COMPONENT), "")?;
+        fs::write(root.join(REG).join(MANIFEST), "{ }\n")?;
+        read_with(root, |input| {
+            let snapshot: Value = serde_json::from_slice(&input)?;
+            assert_eq!(
+                snapshot,
+                json!({
+                    "root_manifest": fs::read_to_string(root.join(MANIFEST))?,
+                    "reg_manifest": "{ }\n", "reg_lakefile": "name = 'fixture'\n"
+                })
+            );
+            Ok(())
+        })?;
+        let err = read_with(root, |_| Err("REG-MANIFEST-TEST".into())).unwrap_err();
+        assert_eq!(err.to_string(), "REG-MANIFEST-TEST");
+        fs::remove_file(root.join(HOST).join(MANIFEST))?;
+        assert!(read_with(root, |_| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains(HOST));
+        fs::remove_file(root.join(REG).join(MANIFEST))?;
+        assert!(read_with(root, |_| panic!("unexpected verifier"))
+            .unwrap_err()
+            .to_string()
+            .starts_with("REG-MANIFEST-MISSING"));
+        Ok(())
+    }
+}

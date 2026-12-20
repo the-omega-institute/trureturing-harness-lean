@@ -161,3 +161,99 @@ pub fn report_reader_allowed(route: HostRoute, multiline: bool) -> bool {
 pub fn report_managed_call(in_checkout: bool, utility: bool, selected_dll: bool) -> bool {
     in_checkout && utility && selected_dll
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(needed => ensures
+    needed <==> (issuer || declared || configured),
+))]
+pub fn report_install_guard(issuer: bool, declared: bool, configured: bool) -> bool {
+    issuer || declared || configured
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(limit => ensures
+    300 <= limit <= 21600,
+    seconds < 300 ==> limit == 300,
+    300 <= seconds <= 21600 ==> limit == seconds,
+    seconds > 21600 ==> limit == 21600,
+))]
+pub fn dependency_seconds(seconds: i32) -> u64 {
+    if seconds < 300 {
+        300
+    } else if seconds > 21600 {
+        21600
+    } else {
+        seconds as u64
+    }
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub enum ExistingStamp {
+    Match,
+    Missing,
+    Corrupt,
+    Mismatch,
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub enum ExistingCache {
+    Present,
+    ArchiveIfClear,
+    LinkedCold,
+    LinkedBuild,
+    LinkedReplace,
+    MainReplace,
+    DonorIfClear,
+    Reproduce,
+}
+
+// Only for an existing .lake directory. A matching non-cold checkout
+// returns before any worktree enumeration.
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == ExistingCache::Present) <==> (stamp == ExistingStamp::Match && !cold),
+    (route == ExistingCache::ArchiveIfClear) <==> (stamp == ExistingStamp::Match && cold && !linked),
+    (route == ExistingCache::LinkedCold) <==> (stamp == ExistingStamp::Match && cold && linked),
+    (route == ExistingCache::LinkedBuild) <==> (stamp == ExistingStamp::Missing && linked),
+    (route == ExistingCache::LinkedReplace) <==> (linked && (stamp == ExistingStamp::Corrupt || stamp == ExistingStamp::Mismatch)),
+    (route == ExistingCache::MainReplace) <==> (!linked && stamp == ExistingStamp::Mismatch),
+    (route == ExistingCache::DonorIfClear) <==> (!linked && stamp == ExistingStamp::Missing && cold),
+    (route == ExistingCache::Reproduce) <==> (!linked && (stamp == ExistingStamp::Corrupt || (stamp == ExistingStamp::Missing && !cold))),
+))]
+pub fn existing_cache(stamp: ExistingStamp, cold: bool, linked: bool) -> ExistingCache {
+    match stamp {
+        ExistingStamp::Match if !cold => ExistingCache::Present,
+        ExistingStamp::Match if linked => ExistingCache::LinkedCold,
+        ExistingStamp::Match => ExistingCache::ArchiveIfClear,
+        ExistingStamp::Missing if linked => ExistingCache::LinkedBuild,
+        ExistingStamp::Missing if cold => ExistingCache::DonorIfClear,
+        ExistingStamp::Missing => ExistingCache::Reproduce,
+        ExistingStamp::Mismatch if !linked => ExistingCache::MainReplace,
+        ExistingStamp::Corrupt if !linked => ExistingCache::Reproduce,
+        _ => ExistingCache::LinkedReplace,
+    }
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub enum CacheProbe {
+    Refuse,
+    Consent,
+    Ready,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == CacheProbe::Refuse) <==> (mathlib_failed || project_failed),
+    (route == CacheProbe::Consent) <==> (!mathlib_failed && !project_failed && full && cold),
+    (route == CacheProbe::Ready) <==> (!mathlib_failed && !project_failed && !(full && cold)),
+))]
+pub fn report_cache_probe(
+    mathlib_failed: bool,
+    project_failed: bool,
+    full: bool,
+    cold: bool,
+) -> CacheProbe {
+    if mathlib_failed || project_failed {
+        CacheProbe::Refuse
+    } else if full && cold {
+        CacheProbe::Consent
+    } else {
+        CacheProbe::Ready
+    }
+}

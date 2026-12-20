@@ -41,6 +41,12 @@ mod native {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     mod module_shard;
+    mod report_admission;
+    mod report_cache;
+    mod report_dependencies;
+    mod report_pins;
+    mod report_process;
+    mod report_reg;
 
     const RECOVERY_SOURCES: &str = include_str!("../recovery-sources.txt");
     const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");

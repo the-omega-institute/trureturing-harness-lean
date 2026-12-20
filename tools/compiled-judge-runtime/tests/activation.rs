@@ -1598,9 +1598,6 @@ sys.exit(17)
     }
 
     fn report_sources() {
-        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_none() {
-            return;
-        }
         let f = Fixture::new();
         let script = r#"
 import hashlib, io, json, pathlib, subprocess, sys, zipfile
@@ -1628,12 +1625,30 @@ def bundle(bad=False):
         out.writestr(raw+'.provenance.json', json.dumps(origin))
 
 with subprocess.Popen([sys.argv[1], 'report-archive-checks'], text=True, stdin=subprocess.PIPE,
-                      stdout=subprocess.PIPE) as worker:
+                      stdout=subprocess.PIPE, env={'PATH': ''}) as worker:
     def check(expected, obligation=None, module='A', path=source.name):
         args = [str(root), str(root/'A.zip'), module, path, obligation]
         print(json.dumps(['report-source', args]), file=worker.stdin, flush=True)
         assert json.loads(worker.stdout.readline()) is expected, args
     bundle(True)
+    check(False)
+    bundle()
+    check(True)
+    archive = root / 'A.zip'
+    # Flip stored bytes without updating the central directory CRC.
+    original = archive.read_bytes()
+    damaged = original.replace(b'"source_path"', b'"source_Path"', 1)
+    assert original != damaged
+    archive.write_bytes(damaged)
+    check(False)
+    archive.write_bytes(original.replace(b'raw-lean-report.json',b'bad-lean-report.json',1))
+    check(False)
+    bundle()
+    with zipfile.ZipFile(archive, 'a') as out:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            out.writestr('raw-lean-report.json', b'{}')
     check(False)
     bundle()
     check(True)

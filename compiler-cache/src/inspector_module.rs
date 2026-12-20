@@ -295,7 +295,7 @@ pub(crate) mod runtime {
             })?;
             let count = phase_with(log, "native-validation", &context, || {
                 let raw = fs::read(&report)?;
-                let row = crate::inspector_rows::validated_row(&raw)?;
+                let (row, _) = crate::inspector_rows::validated_row(&raw)?;
                 verify_materials(&dir.join(MATERIALS), &row)?;
                 if row["module"] != name {
                     return Err("native module binding mismatch".into());

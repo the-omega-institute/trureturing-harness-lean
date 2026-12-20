@@ -1,6 +1,7 @@
 //! FULL_BUILD preparation under the Report writer. A selected donor keeps
 //! its shared lock until the corresponding copy or overlay has settled.
 use super::*;
+use crate::policy::CopyRoute;
 use report_admission::Admission;
 use report_donor::Selection;
 use report_receipt::Receipt;
@@ -19,14 +20,7 @@ pub(in crate::runtime::native) enum Preparation {
     },
 }
 
-pub(in crate::runtime::native) enum CopyRoute {
-    Fresh,
-    Replace,
-    MissingBuild,
-    LinkedCold,
-}
-
-fn join(first: Option<String>, next: Option<String>) -> Option<String> {
+pub(super) fn join(first: Option<String>, next: Option<String>) -> Option<String> {
     match (
         first.filter(|s| !s.trim().is_empty()),
         next.filter(|s| !s.trim().is_empty()),

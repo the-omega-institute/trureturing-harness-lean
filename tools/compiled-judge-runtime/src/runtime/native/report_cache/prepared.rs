@@ -13,6 +13,9 @@ pub(in crate::runtime::native) struct Prepared {
     pub(in crate::runtime::native) inventory: (Option<usize>, Vec<String>),
     pub(in crate::runtime::native) archive: Attempt,
     pub(in crate::runtime::native) project: Warmth,
+    pub(super) donor: Option<PathBuf>,
+    pub(super) trace: clonefile::Trace,
+    pub(super) additive: bool,
 }
 
 impl Prepared {
@@ -49,16 +52,7 @@ impl Prepared {
                     append(&mut reason, "ran the current-pin producer in place; the pin-identity stamp was published after the producer completed");
                 } else {
                     append(&mut reason, "used lake exe cache get");
-                    archive = match project {
-                        Warmth::Cold => report_archive::fetch(admission, false)?,
-                        Warmth::Warm => Attempt::skipped("project olean state is warm"),
-                        Warmth::Failed(_) => {
-                            Attempt::skipped("project olean state is probe_failed")
-                        }
-                    };
-                    if matches!(archive.outcome, ArchiveOutcome::Unpacked) {
-                        project = Warmth::probe(&lake.join("build/lib/lean"));
-                    }
+                    archive = Self::after_install(admission, &mut project)?;
                 }
                 ("fetched", "cache-get", inventory)
             }
@@ -72,6 +66,9 @@ impl Prepared {
                     inventory: (None, vec![]),
                     archive,
                     project,
+                    donor: None,
+                    trace: Default::default(),
+                    additive: false,
                 });
             }
             Err(error) => {
@@ -102,7 +99,22 @@ impl Prepared {
             inventory,
             archive,
             project,
+            donor: None,
+            trace: Default::default(),
+            additive: false,
         })
+    }
+
+    pub(super) fn after_install(admission: &Admission, project: &mut Warmth) -> Result<Attempt> {
+        let archive = match project {
+            Warmth::Cold => report_archive::fetch(admission, false)?,
+            Warmth::Warm => Attempt::skipped("project olean state is warm"),
+            Warmth::Failed(_) => Attempt::skipped("project olean state is probe_failed"),
+        };
+        if matches!(archive.outcome, ArchiveOutcome::Unpacked) {
+            *project = Warmth::probe(&admission.owned_lake()?.join("build/lib/lean"));
+        }
+        Ok(archive)
     }
 
     pub(in crate::runtime::native) fn matching(
@@ -138,6 +150,9 @@ impl Prepared {
             inventory: inventory(lake),
             archive,
             project,
+            donor: None,
+            trace: Default::default(),
+            additive: false,
         }
     }
 
@@ -151,6 +166,10 @@ impl Prepared {
             Some(&admission.pins.identity),
         );
         receipt.method = self.method;
+        receipt.donor = self.donor.as_deref();
+        receipt.clonefile_attempts = self.trace.attempts;
+        receipt.clonefile_errnos = &self.trace.errnos;
+        receipt.clonefile_cleanup_error = self.trace.cleanup.as_deref();
         receipt.stamp_miss = self.stamp_miss;
         receipt.reason = self.reason.as_deref();
         receipt.mathlib_missing_olean_files = self.inventory.0;
@@ -172,6 +191,15 @@ impl Prepared {
             return Ok(2);
         }
         let lake = admission.owned_lake()?;
+        if self.additive {
+            // Additive recovery preserves even retired project outputs.
+            return report_writer::execute(
+                admission,
+                argv,
+                State::inspect(lake),
+                self.receipt(admission),
+            );
+        }
         let probe_mathlib = || Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean"));
         let mut mathlib = (self.status == "present").then(probe_mathlib);
         let linked = report_worktrees::locate(admission.root())?.linked;

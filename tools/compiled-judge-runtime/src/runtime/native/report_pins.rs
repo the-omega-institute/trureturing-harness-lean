@@ -234,10 +234,16 @@ fn mathlib(rows: &[Value]) -> Result<&str> {
 pub(super) struct Snapshot {
     pub(super) identity: String,
     pub(super) mathlib: String,
+    pub(super) manifest: String,
+    toolchain: Vec<u8>,
     omega: Option<Value>,
 }
 
 impl Snapshot {
+    pub(super) fn same_bytes(&self, other: &Self) -> bool {
+        self.toolchain == other.toolchain && self.manifest == other.manifest
+    }
+
     pub(super) fn omega_revision(&self) -> Option<&str> {
         self.omega.as_ref()?.get("rev")?.as_str()
     }
@@ -298,11 +304,13 @@ fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<
         let content = required(workspace, content.as_deref(), dir.join(config).is_file())?;
         agreement(rows, workspace, content, has_omega)?;
     }
-    fs::read(toolchain)?;
+    let toolchain = fs::read(toolchain)?;
     let mathlib = mathlib(rows)?.to_owned();
     Ok(Snapshot {
         identity: format!("sha256:{:x}", Sha256::digest(mathlib.as_bytes())),
         mathlib,
+        manifest: text,
+        toolchain,
         omega: omega.cloned(),
     })
 }

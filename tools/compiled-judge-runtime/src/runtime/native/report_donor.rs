@@ -79,7 +79,7 @@ fn shared_in(lake: &Path, directory: &Path) -> Result<Option<Guard>> {
     Ok(file.try_lock_shared().ok().map(|()| Guard(file)))
 }
 
-fn shared(lake: &Path) -> Result<Option<Guard>> {
+pub(super) fn shared(lake: &Path) -> Result<Option<Guard>> {
     let home = env::home_dir().unwrap_or_default();
     shared_in(lake, &home.join(".cache/stratalint-lean-cache-guards"))
 }
@@ -101,7 +101,7 @@ fn writer_cwd(root: &Path, stdout: &[u8]) -> bool {
     false
 }
 
-fn busy(root: &Path) -> bool {
+pub(super) fn busy(root: &Path) -> bool {
     busy_with(root, report_dependencies::run)
 }
 

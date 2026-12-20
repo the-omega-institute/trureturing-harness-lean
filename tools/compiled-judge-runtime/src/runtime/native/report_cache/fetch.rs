@@ -13,7 +13,7 @@ pub(in crate::runtime::native) struct Failure {
     pub(in crate::runtime::native) safe_to_continue: bool,
 }
 
-fn publish(lake: &Path, revision: &str) -> Result<()> {
+pub(super) fn publish(lake: &Path, revision: &str, overwrite: bool) -> Result<()> {
     fs::create_dir_all(lake)?;
     let mut staged = tempfile::Builder::new()
         .prefix(".stratalint-lean-cache-stamp.")
@@ -37,7 +37,12 @@ fn publish(lake: &Path, revision: &str) -> Result<()> {
         },
     )?;
     staged.write_all(b"\n")?;
-    staged.persist(lake.join(FILE)).map_err(|e| e.error)?;
+    if overwrite {
+        staged.persist(lake.join(FILE))
+    } else {
+        staged.persist_noclobber(lake.join(FILE))
+    }
+    .map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -85,7 +90,7 @@ fn produce(
         ));
     }
     let result = inventory(lake);
-    publish(lake, revision).map_err(|e| {
+    publish(lake, revision, true).map_err(|e| {
         (
             Publication,
             format!("cache producer stamp publication failed: {e}"),

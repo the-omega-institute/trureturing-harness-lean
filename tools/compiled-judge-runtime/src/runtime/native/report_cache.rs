@@ -3,12 +3,25 @@ use super::*;
 use crate::policy::{existing_cache, report_cache_probe, CacheProbe, ExistingCache, ExistingStamp};
 use serde_json::Value;
 
+mod clonefile;
 mod ensure;
 mod fetch;
+mod overlay;
 mod prepared;
+mod provision;
 
 pub(super) use ensure::{prepare, Preparation};
 use prepared::Prepared;
+
+fn stage_path(parent: &Path, prefix: &str) -> PathBuf {
+    let name = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), prefix);
+    let suffix = format!("{name:016x}");
+    parent.join(format!(
+        "{prefix}.stage-{}.{}",
+        &suffix[..8],
+        &suffix[8..11]
+    ))
+}
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Warmth {

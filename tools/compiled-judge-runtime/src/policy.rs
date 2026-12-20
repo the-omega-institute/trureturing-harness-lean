@@ -312,6 +312,41 @@ pub fn archive_consistent(outcome: ArchiveOutcome, success: bool) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum CopyRoute {
+    Fresh,
+    Replace,
+    MissingBuild,
+    LinkedCold,
+}
+
+pub enum DonorAction {
+    Unavailable,
+    ReseedRequired,
+    RestoreBuild,
+    Clone,
+    Replace,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action == DonorAction::Unavailable) <==> !available,
+    (action == DonorAction::Replace) <==> (available && route == CopyRoute::Replace),
+    (action == DonorAction::Clone) <==> (available && route == CopyRoute::Fresh),
+    (action == DonorAction::RestoreBuild) <==> (available && route == CopyRoute::MissingBuild),
+    (action == DonorAction::ReseedRequired) <==> (available && route == CopyRoute::LinkedCold),
+))]
+pub fn donor_action(route: CopyRoute, available: bool) -> DonorAction {
+    if !available {
+        return DonorAction::Unavailable;
+    }
+    match route {
+        CopyRoute::LinkedCold => DonorAction::ReseedRequired,
+        CopyRoute::MissingBuild => DonorAction::RestoreBuild,
+        CopyRoute::Fresh => DonorAction::Clone,
+        CopyRoute::Replace => DonorAction::Replace,
+    }
+}
+
 pub enum FetchFailure {
     Command,
     Directory,

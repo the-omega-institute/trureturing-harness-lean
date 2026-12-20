@@ -8862,6 +8862,18 @@ fn protected_check_runs_through_publication_cli() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn http(fixture: &Fixture, name: &str, reply: Value) {
+        let body = reply[1].as_str().unwrap();
+        fixture.file(
+            name,
+            format!(
+                "HTTP/1.1 {} Fixture\r\nContent-Length: {}\r\n\r\n{body}",
+                reply[0],
+                body.len()
+            ),
+        );
+    }
+
     let legacy = std::env::var_os("STAGED_LEGACY").is_some_and(|v| v == "1");
     let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap_or_else(|| {
         assert!(!legacy, "STAGED_LEGACY=1 requires the #201 package binary");
@@ -8906,7 +8918,17 @@ fn protected_check_runs_through_publication_cli() {
         ("cache-hit", Some("uploaded"), Some(true)),
         ("cache-miss", Some("uploaded"), Some(true)),
         ("cache-invalid", Some("uploaded"), Some(true)),
+        ("prerelease-stable", Some("uploaded"), Some(true)),
+        ("prerelease-id", Some("uploaded"), None),
+        ("prerelease-digest", Some("uploaded"), None),
+        ("prerelease-size", Some("uploaded"), None),
+        ("prerelease-state", Some("uploaded"), None),
+        ("prerelease-removed", Some("uploaded"), None),
     ] {
+        let prerelease = case.starts_with("prerelease-");
+        if prerelease && legacy {
+            continue;
+        }
         let fixture = Fixture::new(&format!("staged-{case}"));
         let plan_path = fixture.file("plan.json", serde_json::to_vec(&plan).unwrap());
         let trace = fixture.0.join("http.log");
@@ -8941,7 +8963,30 @@ fn protected_check_runs_through_publication_cli() {
             assets.push(json!({"name": "shard.tar.gz", "id": 4, "state": state,
                                "size": 123, "digest": format!("sha256:{shard_sha}")}));
         }
-        let release = json!({"id": 1, "tag_name": version, "draft": false, "assets": assets});
+        let mut release = json!({"id": 1, "tag_name": version, "draft": false, "assets": assets});
+        if prerelease {
+            release["prerelease"] = json!(true);
+            let mut next = release.clone();
+            // Keep the second digest and size valid for the actual index bytes.
+            match case {
+                "prerelease-id" => release["assets"][0]["id"] = json!(5),
+                "prerelease-digest" => {
+                    release["assets"][0]["digest"] = json!(format!("sha256:{}", "c".repeat(64)));
+                }
+                "prerelease-size" => release["assets"][0]["size"] = json!(index.len() + 1),
+                "prerelease-state" => next["assets"][0]["state"] = json!("starter"),
+                "prerelease-removed" => {
+                    next["assets"].as_array_mut().unwrap().remove(0);
+                }
+                "prerelease-stable" => {}
+                _ => unreachable!(),
+            }
+            http(
+                &fixture,
+                "catalog-next.http",
+                response(200, &serde_json::to_vec(&next).unwrap()),
+            );
+        }
         let catalog = match case {
             "absent" => response(404, br#"{"status":"404"}"#),
             "forbidden" => response(403, br#"{"message":"denied"}"#),
@@ -9001,15 +9046,7 @@ fn protected_check_runs_through_publication_cli() {
                 ("asset.http", asset),
                 ("api.http", api),
             ] {
-                let body = reply[1].as_str().unwrap();
-                fixture.file(
-                    name,
-                    format!(
-                        "HTTP/1.1 {} Fixture\r\nContent-Length: {}\r\n\r\n{body}",
-                        reply[0],
-                        body.len()
-                    ),
-                );
+                http(&fixture, name, reply);
             }
         }
         let cached = case.starts_with("cache-");
@@ -9059,6 +9096,21 @@ exec /bin/cat "$STAGED_FIXTURE/cache" > "$5"
         }
         assert_eq!(fs::read_to_string(outputs).unwrap(), lines, "{case}");
         let stderr = String::from_utf8(output.stderr).unwrap();
+        if prerelease {
+            let mut requests = format!("GET {catalog_url}\nGET {catalog_url}\n");
+            if status == Some(true) {
+                // Confirming the shard reads this same prerelease catalog again.
+                requests.push_str(&format!("GET {asset_url}\nGET {catalog_url}\n"));
+                assert!(stderr.is_empty(), "{case}: {stderr}");
+            } else {
+                assert_eq!(
+                    stderr, "staged index asset changed during lookup\n",
+                    "{case}"
+                );
+            }
+            assert_eq!(fs::read_to_string(trace).unwrap(), requests, "{case}");
+            continue;
+        }
         let error = match case {
             "mismatch" => "staged module inputs differ from publication plan: D5.Probe\n",
             "shard-conflict" => "compiler shard conflicts with the staged index: shard.tar.gz\n",

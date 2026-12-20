@@ -45,6 +45,20 @@ fn valid_range(resumed: bool, status: u16, range_matches: bool) -> bool {
     range_matches && status == if resumed { 206 } else { 200 }
 }
 
+// These unauthenticated error responses are decided entirely by their headers.
+#[cfg_attr(verus_keep_ghost, verus_spec(allow => ensures
+    allow == ((signed && status == 618 && exit == 18)
+        || (public && (status == 403 || status == 404) && capped
+            && (exit == 0 || exit == 18 || exit == 23))),
+))]
+fn headers_only(public: bool, signed: bool, status: u16, exit: i32, capped: bool) -> bool {
+    (signed && status == 618 && exit == 18)
+        || (public
+            && (status == 403 || status == 404)
+            && capped
+            && (exit == 0 || exit == 18 || exit == 23))
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(allow => ensures
     allow == (api && trusted_api && valid_token),
 ))]
@@ -68,7 +82,7 @@ fn retry_seconds(attempt: u8) -> u8 {
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Action, authorize, retry_seconds, route, valid_range};
+    use super::{Action, authorize, headers_only, retry_seconds, route, valid_range};
     use crate::catalog_rate::runtime::retry_delay;
     use crate::catalog_transport::runtime::{Response, parse};
     use serde_json::Value;
@@ -229,26 +243,23 @@ pub(crate) mod runtime {
         Ok(curl)
     }
 
-    // The catalog parser accepts standard HTTP statuses through 599. Only
-    // the signed CDN uses 618 for an expired redirect. Ignore its body.
-    fn parse_asset(wire: Vec<u8>, origin: Origin) -> Result<Response> {
+    // The shared parser accepts statuses through 599. Normalize only the
+    // CDN's final 618 during parsing so all header blocks are still validated.
+    fn parse_asset(mut wire: Vec<u8>, origin: Origin) -> Result<Response> {
         if origin == Origin::Signed {
-            let mut lines = wire.split(|b| *b == b'\n');
+            let mut offset = 0;
+            let mut lines = wire.split_inclusive(|b| *b == b'\n');
             while let Some(line) = lines.next() {
                 let mut fields = line.trim_ascii_end().split(|b| *b == b' ');
-                if !matches!(
-                    fields.next(),
-                    Some(b"HTTP/1.0" | b"HTTP/1.1" | b"HTTP/2" | b"HTTP/3")
-                ) {
-                    break;
-                }
+                let Some(version) = fields.next() else { break };
                 let Some(code) = fields.next() else { break };
                 if code == b"618" {
-                    return Ok(Response {
-                        status: 618,
-                        headers: Default::default(),
-                        body: Vec::new(),
-                    });
+                    let pos = offset + version.len() + 1;
+                    wire[pos] = b'4';
+                    let mut reply = parse(wire)?;
+                    reply.status = 618;
+                    reply.body.clear();
+                    return Ok(reply);
                 }
                 if code.len() != 3
                     || code[0] != b'1'
@@ -257,8 +268,12 @@ pub(crate) mod runtime {
                 {
                     break;
                 }
-                if !lines.any(|s| s.is_empty() || s == b"\r") {
-                    break;
+                offset += line.len();
+                for field in lines.by_ref() {
+                    offset += field.len();
+                    if field == b"\n" || field == b"\r\n" {
+                        break;
+                    }
                 }
             }
         }
@@ -273,14 +288,24 @@ pub(crate) mod runtime {
         deadline: Instant,
         req: &Request<'_>,
     ) -> Result<Option<Response>> {
-        use rustix::process::{Pid, Signal, kill_process_group};
         let until = deadline.min(Instant::now() + Duration::from_secs(120));
-        let mut curl = command(
+        let curl = command(
             root,
             token,
             req,
             until.saturating_duration_since(Instant::now()),
         )?;
+        run_curl(curl, token, deadline, until, req)
+    }
+
+    fn run_curl(
+        mut curl: Command,
+        token: &str,
+        deadline: Instant,
+        until: Instant,
+        req: &Request<'_>,
+    ) -> Result<Option<Response>> {
+        use rustix::process::{Pid, Signal, kill_process_group};
         let mut child = curl
             .spawn()
             .map_err(|_| "cannot start GitHub asset transport")?;
@@ -311,12 +336,30 @@ pub(crate) mod runtime {
             thread::sleep(Duration::from_millis(1));
         };
         let wire = reader.join().map_err(|_| INTERRUPTED)??;
-        if wire.len() as u64 > limit {
-            return Err("Release asset exceeded requested length".into());
-        }
-        let Ok(reply) = parse_asset(wire, req.origin) else {
+        let capped = wire.len() as u64 > limit;
+        let Ok(mut reply) = parse_asset(wire, req.origin) else {
+            if capped {
+                return Err("Release asset exceeded requested length".into());
+            }
             return Ok(None);
         };
+        // Curl may report a partial transfer (18) or a closed output pipe
+        // (23) when the bounded reader discards a large public error page.
+        if status.and_then(|s| s.code()).is_some_and(|exit| {
+            headers_only(
+                req.origin == Origin::Public,
+                req.origin == Origin::Signed,
+                reply.status,
+                exit,
+                capped,
+            )
+        }) {
+            reply.body.clear();
+            return Ok(Some(reply));
+        }
+        if capped {
+            return Err("Release asset exceeded requested length".into());
+        }
         // curl reports short reads as nonzero. Retain only a partial body
         // whose status and range will still be checked before advancing.
         if !status.is_some_and(|s| s.success())
@@ -535,9 +578,155 @@ pub(crate) mod runtime {
             let wire = b"HTTP/2 103\r\n\r\nHTTP/2 618 jwt:expired\r\n\r\n";
             assert_eq!(parse_asset(wire.to_vec(), Origin::Signed)?.status, 618);
             assert!(parse_asset(wire.to_vec(), Origin::Api).is_err());
+            assert!(parse_asset(b"HTTP/2 618\r\nX: a\r\n".to_vec(), Origin::Signed).is_err());
+            assert!(parse_asset(b"HTTP/2 618\r\nbroken\r\n\r\n".to_vec(), Origin::Signed).is_err());
             let body = b"HTTP/2 200\r\n\r\nHTTP/2 618\r\n\r\n";
             assert_eq!(parse_asset(body.to_vec(), Origin::Signed)?.status, 200);
             Ok(())
+        }
+
+        // Exercise curl's real partial-transfer and closed-output-pipe exits.
+        fn curl_fixture(req: &Request<'_>, wire: Vec<u8>) -> Result<Option<Response>> {
+            use std::io::{BufRead, BufReader, ErrorKind};
+            use std::net::TcpListener;
+            assert_ne!(req.origin, Origin::Api);
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            let url = format!("http://{}/fixture", listener.local_addr()?);
+            let timeout = Duration::from_secs(5);
+            let deadline = Instant::now() + timeout;
+            listener.set_nonblocking(true)?;
+            let server = thread::spawn(move || -> std::io::Result<()> {
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                socket.set_nonblocking(false)?;
+                socket.set_read_timeout(Some(timeout))?;
+                socket.set_write_timeout(Some(timeout))?;
+                for line in BufReader::new(&socket).lines() {
+                    let line = line?;
+                    if line.is_empty() {
+                        break;
+                    }
+                    assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                }
+                match socket.write_all(&wire) {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    result => result,
+                }
+            });
+            let mut curl = Command::new("curl");
+            curl.args([
+                "-q",
+                "--silent",
+                "--noproxy",
+                "*",
+                "--include",
+                "--max-time",
+                "5",
+                "--url",
+                &url,
+            ])
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            let result = run_curl(curl, "", deadline, deadline, req);
+            server.join().unwrap()?;
+            result
+        }
+
+        #[test]
+        fn curl_short_618_refreshes_the_signed_url() -> Result<()> {
+            let mut calls = 0;
+            let data = transfer(
+                &fixture(),
+                Instant::now() + Duration::from_secs(10),
+                |req| {
+                    calls += 1;
+                    match (calls, req.origin) {
+                    (1, Origin::Public) => Ok(Some(reply(302, &[("location", "https://objects.githubusercontent.com/old")], b""))),
+                    (2, Origin::Signed) => curl_fixture(req, b"HTTP/1.1 618 jwt:expired\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec()),
+                    (3, Origin::Public) => {
+                        assert!(req.no_cache && req.url.contains("?retry="));
+                        assert_eq!(req.cursor, 0);
+                        Ok(Some(reply(200, &[], b"data")))
+                    }
+                    _ => panic!("unexpected request after short 618"),
+                }
+                },
+                |_| panic!("expired signature should refresh immediately"),
+            )?;
+            assert_eq!(data, b"data");
+            assert_eq!(calls, 3);
+            Ok(())
+        }
+
+        #[test]
+        fn curl_large_public_error_falls_back_to_api() -> Result<()> {
+            for status in [403, 404] {
+                let mut calls = 0;
+                let data = transfer(
+                    &fixture(),
+                    Instant::now() + Duration::from_secs(10),
+                    |req| {
+                        calls += 1;
+                        match (calls, req.origin) {
+                            (1, Origin::Public) => {
+                                let mut wire = format!("HTTP/1.1 {status} denied\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n").into_bytes();
+                                wire.resize(wire.len() + 524288, b'x');
+                                curl_fixture(req, wire)
+                            }
+                            (2, Origin::Api) => {
+                                assert_eq!(req.cursor, 0);
+                                assert!(!req.no_cache);
+                                Ok(Some(reply(200, &[], b"data")))
+                            }
+                            _ => panic!("unexpected request after large public error"),
+                        }
+                    },
+                    |_| panic!("public error should fall back immediately"),
+                )?;
+                assert_eq!(data, b"data");
+                assert_eq!(calls, 2);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn large_success_and_unrelated_failures_are_not_header_only() {
+            let req = Request {
+                origin: Origin::Public,
+                url: "https://github.com/owner/repo/releases/download/tag/index.json",
+                cursor: 0,
+                size: 4,
+                no_cache: false,
+            };
+            let mut wire =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n".to_vec();
+            wire.resize(wire.len() + 524288, b'x');
+            let error = curl_fixture(&req, wire).err().expect("oversized asset");
+            assert!(error.to_string().contains("exceeded requested length"));
+            assert!(!headers_only(true, false, 403, 28, true));
+            assert!(!headers_only(false, true, 618, 28, false));
+            assert!(!headers_only(false, false, 403, 23, true));
+            assert!(!headers_only(false, true, 206, 18, false));
         }
 
         #[test]

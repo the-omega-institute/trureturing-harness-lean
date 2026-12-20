@@ -37,6 +37,19 @@ fn report_wire_bytes(success: bool, stdout: &[u8]) -> Option<&[u8]> {
 }
 
 verus_exec! {
+    fn same_index_asset(
+        selected_id: u64, current_id: u64, selected_size: u64, current_size: u64,
+        same_digest: bool, both_uploaded: bool,
+    ) -> (accepted: bool)
+        ensures accepted == (0 < selected_id && selected_id == current_id
+            && 0 < selected_size && selected_size <= 134217728 && selected_size == current_size
+            && same_digest && both_uploaded),
+    {
+        selected_id > 0 && selected_id == current_id
+            && selected_size > 0 && selected_size <= 134217728 && selected_size == current_size
+            && same_digest && both_uploaded
+    }
+
     fn index_matches(actual: u64, expected: u64, digest_matches: bool) -> (accepted: bool)
         ensures accepted == (0 < expected && expected <= 134217728 && actual == expected && digest_matches),
     {
@@ -325,19 +338,21 @@ pub mod runtime {
             2 => INDEX,
             _ => return Ok(false),
         };
-        let selected_digest = digest(&catalog[name]).map(str::to_owned);
-        let asset = observer
-            .catalog(tag)?
-            .get(name)
-            .filter(|asset| {
-                uploaded(Some(asset))
-                    && asset["size"]
-                        .as_u64()
-                        .is_some_and(|size| (1..=MAX_INDEX).contains(&size))
-            })
-            .cloned()
-            .ok_or_else(|| format!("missing complete module version index: {tag}"))?;
+        // A prerelease catalog is fetched again and can replace the selected asset.
+        let selected = catalog[name].clone();
+        const CHANGED: &str = "staged index asset changed during lookup";
+        let asset = observer.catalog(tag)?.get(name).cloned().ok_or(CHANGED)?;
         let address = digest(&asset).ok_or_else(|| format!("incomplete Release asset: {name}"))?;
+        if !same_index_asset(
+            selected["id"].as_u64().unwrap_or(0),
+            asset["id"].as_u64().unwrap_or(0),
+            selected["size"].as_u64().unwrap_or(0),
+            asset["size"].as_u64().unwrap_or(0),
+            digest(&selected) == Some(address),
+            uploaded(Some(&selected)) && uploaded(Some(&asset)),
+        ) {
+            return Err(CHANGED.into());
+        }
         let index = observer.index(tag, &asset, address)?;
         if index["schema"] != SCHEMA
             || index["version"] != tag
@@ -347,12 +362,7 @@ pub mod runtime {
             return Err("module index identity differs from its version".into());
         }
         if env::var_os("GITHUB_OUTPUT").is_some_and(|output| !output.is_empty()) {
-            write_output(
-                "candidate_sha256",
-                selected_digest
-                    .as_deref()
-                    .ok_or("invalid candidate index digest")?,
-            )?;
+            write_output("candidate_sha256", address)?;
         }
         check_plan(plan, &index)?;
         confirm_shards(observer, index["shards"].as_object().unwrap())

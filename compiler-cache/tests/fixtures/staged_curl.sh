@@ -20,7 +20,16 @@ done
 printf '%s %s\n' "$method" "$2" >> "$STAGED_HTTP_TRACE"
 [ "$method" = GET ] || exit 83
 case "$2" in
-    "$STAGED_CATALOG_URL") reply=catalog ;;
+    "$STAGED_CATALOG_URL")
+        reply=catalog
+        if [ -f "$STAGED_FIXTURE/catalog-next.http" ]; then
+            if [ -f "$STAGED_FIXTURE/catalog-seen" ]; then
+                reply=catalog-next
+            else
+                : > "$STAGED_FIXTURE/catalog-seen"
+            fi
+        fi
+        ;;
     "$STAGED_ASSET_URL") reply=asset ;;
     "$STAGED_API_URL") reply=api ;;
     *) exit 84 ;;

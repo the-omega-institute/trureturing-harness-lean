@@ -86,9 +86,75 @@ impl State {
             self.project == Warmth::Cold,
         )
     }
+
+    // True only if the receipt should include cold_build_consent.
+    pub(super) fn consent(
+        &self,
+        root: &Path,
+        full: bool,
+        read: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let quote = || format!("'{}'", root.to_string_lossy().replace('\'', "'\"'\"'"));
+        let fetch = || {
+            format!(
+                "Fetch caches with: make -C {} lean-cache-ensure FULL_BUILD=1\n",
+                quote()
+            )
+        };
+        match self.route(full) {
+            CacheProbe::Ready => Ok(false),
+            CacheProbe::Consent if read() => Ok(true),
+            CacheProbe::Consent => Err(format!(
+                "COLD_BUILD_REFUSED project olean cache is cold.\n{}for a scoped build from local Lake artifacts run: make -C {} lean LEAN_TARGETS=\"<nonempty module list>\"; full cache seeding requires make lean-cache-ensure FULL_BUILD=1\n",
+                fetch(), quote()
+            ).into()),
+            CacheProbe::Refuse => {
+                let mut failures = Vec::new();
+                for (label, warmth) in [("mathlib", &self.mathlib), ("project", &self.project)] {
+                    if let Warmth::Failed(message) = warmth {
+                        failures.push(format!("{label}: {message}"));
+                    }
+                }
+                Err(format!("COLD_BUILD_REFUSED cache warmth probe failed (fail-closed): {}\n{}", failures.join("; "), fetch()).into())
+            }
+        }
+    }
 }
 
 const FILE: &str = ".stratalint-lean-cache-stamp.json";
+
+// The receipt distinguishes unavailable source inventory from zero missing
+// products. Enumeration failures do not veto an otherwise usable checkout.
+pub(super) fn inventory(lake: &Path) -> (Option<usize>, Vec<String>) {
+    fn scan(mathlib: &Path) -> io::Result<(Option<usize>, Vec<String>)> {
+        let build = mathlib.join(".lake/build/lib/lean");
+        let mut pending = std::collections::VecDeque::from([PathBuf::from("Mathlib")]);
+        let mut missing = 0;
+        let mut samples = Vec::new();
+        let mut saw_source = false;
+        while let Some(dir) = pending.pop_front() {
+            for entry in fs::read_dir(mathlib.join(&dir))? {
+                let entry = entry?;
+                let relative = dir.join(entry.file_name());
+                if entry.path().is_dir() {
+                    pending.push_back(relative);
+                } else if entry.file_name().as_bytes().ends_with(b".lean") {
+                    saw_source = true;
+                    let stem = relative.to_string_lossy();
+                    let stem = stem.strip_suffix(".lean").expect("source suffix");
+                    if !build.join(format!("{stem}.olean")).is_file() {
+                        missing += 1;
+                        if samples.len() < 5 {
+                            samples.push(stem.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        Ok((saw_source.then_some(missing), samples))
+    }
+    scan(&lake.join("packages/mathlib")).unwrap_or_default()
+}
 const SCHEMA: &str = "stratalint-lean-cache-v2";
 const OS: &str = if cfg!(target_os = "macos") {
     "darwin"
@@ -158,6 +224,55 @@ pub(super) fn stamp(lake: &Path, revision: &str) -> Stamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_failures_precede_consent_and_scoped_builds_skip_consent() -> Result<()> {
+        let root = Path::new("/ws/a'b");
+        let mut state = State {
+            mathlib: Warmth::Failed("first".into()),
+            project: Warmth::Failed("second".into()),
+        };
+        let error = state.consent(root, true, || panic!()).unwrap_err();
+        assert_eq!(error.to_string(), "COLD_BUILD_REFUSED cache warmth probe failed (fail-closed): mathlib: first; project: second\nFetch caches with: make -C '/ws/a'\"'\"'b' lean-cache-ensure FULL_BUILD=1\n");
+        state.mathlib = Warmth::Cold;
+        state.project = Warmth::Cold;
+        assert!(!state.consent(root, false, || panic!())?);
+        assert!(state.consent(root, true, || true)?);
+        assert!(state
+            .consent(root, true, || false)
+            .unwrap_err()
+            .to_string()
+            .contains("LEAN_TARGETS=\"<nonempty module list>\""));
+        state.project = Warmth::Warm;
+        assert!(!state.consent(root, true, || panic!())?);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_records_unknown_complete_and_missing_separately() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let lake = tmp.path();
+        let mathlib = lake.join("packages/mathlib");
+        assert_eq!(inventory(lake), (None, vec![]));
+        fs::create_dir_all(mathlib.join("Mathlib/Nested"))?;
+        assert_eq!(inventory(lake), (None, vec![]));
+        fs::write(mathlib.join("Mathlib/Nested/A.B.lean"), "")?;
+        assert_eq!(
+            inventory(lake),
+            (Some(1), vec!["Mathlib/Nested/A.B".to_owned()])
+        );
+        let products = mathlib.join(".lake/build/lib/lean/Mathlib/Nested");
+        fs::create_dir_all(&products)?;
+        fs::write(products.join("A.B.olean"), "")?;
+        assert_eq!(inventory(lake), (Some(0), vec![]));
+        for i in 0..7 {
+            fs::write(mathlib.join(format!("Mathlib/{i}.lean")), "")?;
+        }
+        let (count, sample) = inventory(lake);
+        assert_eq!(count, Some(7));
+        assert_eq!(sample.len(), 5);
+        Ok(())
+    }
 
     #[test]
     fn existing_checkout_routes_match_the_writer() {

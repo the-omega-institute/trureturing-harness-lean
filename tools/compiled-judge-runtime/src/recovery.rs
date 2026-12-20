@@ -589,6 +589,23 @@ mod archive {
 
         #[test]
         fn writer_keeps_the_same_identity_when_lake_is_created_or_aliased() -> Result<()> {
+            // This assertion depends on the last descriptor closing on drop.
+            // A concurrent fork in another test can retain it until exec.
+            const PROBE: &str = "RECOVERY_WRITER_IDENTITY_TEST";
+            if std::env::var_os(PROBE).is_none() {
+                let name = concat!(
+                    module_path!(),
+                    "::writer_keeps_the_same_identity_when_lake_is_created_or_aliased"
+                );
+                let (_, name) = name.split_once("::").unwrap();
+                let result = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", name, "--nocapture"])
+                    .env(PROBE, "1")
+                    .output()?;
+                assert!(result.status.success(), "{result:?}");
+                assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+                return Ok(());
+            }
             let temp = tempfile::tempdir()?;
             let root = temp.path().canonicalize()?;
             let lake = root.join(".lake");

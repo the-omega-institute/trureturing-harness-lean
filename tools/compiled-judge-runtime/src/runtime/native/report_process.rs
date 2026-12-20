@@ -19,6 +19,10 @@ fn code(signal: i32) -> Option<u8> {
     (signal > 0).then_some((128 + signal) as u8)
 }
 
+pub(super) fn signal_exit() -> Option<u8> {
+    code(SIGNAL.load(Ordering::Relaxed))
+}
+
 #[must_use]
 pub(super) struct Scope {
     previous: Vec<(i32, libc::sigaction)>,
@@ -59,7 +63,7 @@ pub(super) fn start() -> io::Result<Scope> {
 
 impl Scope {
     pub(super) fn exit_code(&self) -> Option<u8> {
-        code(SIGNAL.load(Ordering::Relaxed))
+        signal_exit()
     }
 
     fn restore(&mut self) -> Option<u8> {
@@ -203,13 +207,20 @@ fn stop_tree(root: i32) {
     }
 }
 
-struct Validator {
+pub(super) struct Validator {
     child: Child,
     reaped: bool,
 }
 
 impl Validator {
-    fn status(&mut self) -> io::Result<Option<ExitStatus>> {
+    pub(super) fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    pub(super) fn status(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait();
         self.reaped = match &status {
             Ok(exit) => exit.is_some(),
@@ -218,7 +229,7 @@ impl Validator {
         status
     }
 
-    fn settle(&mut self) -> io::Result<()> {
+    pub(super) fn settle(&mut self) -> io::Result<()> {
         if !self.reaped && self.status()?.is_none() {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             stop_tree(self.child.id() as i32);
@@ -297,10 +308,7 @@ pub(super) fn run_for(cmd: &mut Command, check: Check<'_>, budget: Duration) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut validator = Validator {
-        child,
-        reaped: false,
-    };
+    let mut validator = Validator::new(child);
     let mut deadline = Instant::now() + budget;
     let mut stdin = validator.child.stdin.take().filter(|_| !input.is_empty());
     let mut stdout = validator.child.stdout.take().unwrap();

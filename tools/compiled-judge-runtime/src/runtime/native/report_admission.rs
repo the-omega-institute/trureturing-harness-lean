@@ -134,7 +134,7 @@ fn acquire(root: &Path, config: &Path, guards: &Path) -> std::result::Result<Adm
 }
 
 // System.Text.Json's default encoder also escapes HTML-sensitive ASCII.
-struct ReceiptFormat;
+pub(super) struct ReceiptFormat;
 
 impl serde_json::ser::Formatter for ReceiptFormat {
     fn write_string_fragment<W: ?Sized + io::Write>(
@@ -166,32 +166,8 @@ impl serde_json::ser::Formatter for ReceiptFormat {
     }
 }
 
-#[derive(serde::Serialize)]
-struct PreflightReceipt<'a> {
-    status: &'a str,
-    worktree: &'a Path,
-    donor: (),
-    method: &'a str,
-    reason: &'a str,
-    stamp_miss: (),
-    pin_sha256: Option<&'a str>,
-    clonefile_errno: (),
-    clonefile_errnos: [(); 0],
-    clonefile_attempts: u32,
-    clonefile_cleanup_error: (),
-    mathlib_missing_olean_files: (),
-    mathlib_missing_olean_samples: [(); 0],
-    archive_status: &'a str,
-    archive_mode: (),
-    archive_skip_reason: (),
-    archive_reason: (),
-    archive_producer_commit_sha: (),
-    archive_workflow_run_id: (),
-}
-
 impl Failure {
-    fn render(&self, root: &Path) -> Result<Vec<u8>> {
-        use serde::Serialize;
+    pub(super) fn render(&self, root: &Path) -> Result<Vec<u8>> {
         let (status, reason, pin) = match self {
             Self::InstallBusy => (
                 "busy",
@@ -211,34 +187,9 @@ impl Failure {
             ),
             Self::Workspace(message) => return Ok(format!("{message}\n").into_bytes()),
         };
-        let receipt = PreflightReceipt {
-            status,
-            worktree: root,
-            donor: (),
-            method: "none",
-            reason,
-            stamp_miss: (),
-            pin_sha256: pin,
-            clonefile_errno: (),
-            clonefile_errnos: [],
-            clonefile_attempts: 0,
-            clonefile_cleanup_error: (),
-            mathlib_missing_olean_files: (),
-            mathlib_missing_olean_samples: [],
-            archive_status: "not_attempted",
-            archive_mode: (),
-            archive_skip_reason: (),
-            archive_reason: (),
-            archive_producer_commit_sha: (),
-            archive_workflow_run_id: (),
-        };
-        let mut bytes = b"LEAN_CACHE ".to_vec();
-        receipt.serialize(&mut serde_json::Serializer::with_formatter(
-            &mut bytes,
-            ReceiptFormat,
-        ))?;
-        bytes.push(b'\n');
-        Ok(bytes)
+        let mut receipt = report_receipt::Receipt::new(status, root, pin);
+        receipt.reason = Some(reason);
+        receipt.render()
     }
 }
 

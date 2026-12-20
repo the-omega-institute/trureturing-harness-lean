@@ -16,7 +16,7 @@ fn timeout(value: Option<&str>) -> Duration {
     Duration::from_secs(crate::policy::dependency_seconds(seconds))
 }
 
-fn fetch_budget() -> Duration {
+pub(super) fn fetch_budget() -> Duration {
     timeout(
         env::var("STRATALINT_LEAN_CACHE_TIMEOUT_SECONDS")
             .ok()

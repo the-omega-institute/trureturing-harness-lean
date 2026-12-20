@@ -174,7 +174,11 @@ pub(crate) mod runtime {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("LEAN_UTILITY_INPUT_INVALID {e}");
+                if e.is::<crate::inspector_release::ProducerFailure>() {
+                    eprintln!("LEAN_PRODUCER_FAILED {e}");
+                } else {
+                    eprintln!("LEAN_UTILITY_INPUT_INVALID {e}");
+                }
                 ExitCode::from(2)
             }
         }

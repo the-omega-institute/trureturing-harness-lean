@@ -46,6 +46,9 @@ mod inspector_utility;
 #[path = "../inspector_links.rs"]
 mod inspector_links;
 
+#[path = "../inspector_release.rs"]
+mod inspector_release;
+
 #[path = "../compiler_dispatch.rs"]
 mod compiler_dispatch;
 #[path = "../compiler_jobs.rs"]

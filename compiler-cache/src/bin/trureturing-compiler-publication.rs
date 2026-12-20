@@ -43,7 +43,6 @@ mod utility_workspace;
 #[path = "../inspector_utility.rs"]
 mod inspector_utility;
 
-#[cfg(not(verus_keep_ghost))]
 #[path = "../inspector_links.rs"]
 mod inspector_links;
 

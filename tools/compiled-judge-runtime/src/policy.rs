@@ -146,6 +146,14 @@ pub fn report_route(request: ReportRequest, source_pin: bool) -> ReportRoute {
     }
 }
 
+/// A lock upgrade during installation can change the selected workspace.
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (route == HostRoute::Snapshot && !multiline),
+))]
+pub fn report_reader_allowed(route: HostRoute, multiline: bool) -> bool {
+    matches!(route, HostRoute::Snapshot) && !multiline
+}
+
 /// The report adapter attributes only a utility call for its selected DLL.
 #[cfg_attr(verus_keep_ghost, verus_spec(managed => ensures
     managed <==> (in_checkout && utility && selected_dll),

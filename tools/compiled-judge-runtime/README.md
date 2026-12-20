@@ -149,9 +149,13 @@ publication failure returns a nonzero exit status.
 ### Protected report worker
 
 `report-worker prepare` materializes the independent Inspector workspace and
-prints the directory containing the Report reuse readers. The protected
-publisher uses its historical source installer when the assigned checkout has
-an aggregate pin. `report-worker run SCRIPT [ARGS...]` supplies the packaged
+prints the directory containing the Report reuse readers. Under the install
+lock it checks both package manifests, the staged sources and Reg overrides,
+then rechecks the installed files and host route before returning the same
+directory on stdout and in `GITHUB_OUTPUT` as `test_tools`. Recovery sources
+stay separate from the compiler inventory. Prepare rejects historical sources
+without invoking an installer. The protected publisher supplies their pinned
+workspace. `report-worker run SCRIPT [ARGS...]` supplies the packaged
 reader and its managed DLL to the verified owner's report worker. The
 `STRATALINT_LEAN_PRODUCER_DLL` reader is packaged from Tools #214. The report
 inventory still checks the compiler plan against the selected checkout.

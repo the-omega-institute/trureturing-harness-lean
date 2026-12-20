@@ -384,6 +384,7 @@ mod native {
         Ok(())
     }
 
+    // Caller holds the shared install lock. Reacquire it after any write.
     fn install_snapshot(
         root: &Path,
         stage: &Path,
@@ -391,7 +392,6 @@ mod native {
         guard: &File,
         entry: &Entry,
     ) -> Result<()> {
-        read_guard(guard, entry)?;
         if activation_plan(root, stage, paths, entry)?.is_empty() {
             return Ok(());
         }
@@ -661,6 +661,48 @@ mod native {
         Ok(run_driver(&mut reader, "dotnet", guard))
     }
 
+    fn check_report_sources(package: &Path, tree: &Path, paths: &[PathBuf]) -> Result<()> {
+        for (name, expected) in [
+            ("runtime-files.txt", RUNTIME_FILES),
+            ("recovery-sources.txt", RECOVERY_SOURCES),
+        ] {
+            let manifest = package.join(name);
+            require_file(&manifest)?;
+            if fs::read(&manifest)? != expected.as_bytes() {
+                return Err(format!("Report source manifest changed: {name}").into());
+            }
+        }
+        for path in paths {
+            let source = package.join(path);
+            directories(package, path.parent().unwrap(), false)?;
+            require_file(&source)?;
+            if !matches!(observation(tree, path, Some(&source))?, Observed::Matching) {
+                return Err(
+                    format!("Report workspace differs from package: {}", path.display()).into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // The workspace owner may omit an override. Preserve that distinction and
+    // keep independent evidence even when install_snapshot hard-links the file.
+    fn report_override(tree: &Path, name: &str) -> Result<Option<(Vec<u8>, u32)>> {
+        let relative = Path::new(name);
+        if !directories(tree, relative.parent().unwrap(), false)? {
+            return Ok(None);
+        }
+        let path = tree.join(relative);
+        let Some(kind) = kind(&path)? else {
+            return Ok(None);
+        };
+        if !kind.is_file() {
+            return Err(format!("invalid Report override at {}", path.display()).into());
+        }
+        let mode = fs::metadata(&path)?.permissions().mode();
+        Ok(Some((fs::read(path)?, mode)))
+    }
+
     fn prepare_recovery_workspace(
         root: &Path,
         package: &Path,
@@ -675,6 +717,10 @@ mod native {
         let tool = "http:trureturing-reg-workspace";
         install_tool(config, pin, tool)?;
         let workspace = which(config, pin, tool, "trureturing-reg-workspace")?;
+        if report {
+            require_file(&package.join("runtime-files.txt"))?;
+            require_file(&package.join("recovery-sources.txt"))?;
+        }
         if fs::read(package.join("recovery-sources.txt"))? != RECOVERY_SOURCES.as_bytes() {
             return Err(
                 "package recovery source manifest differs from the runtime executable".into(),
@@ -694,6 +740,7 @@ mod native {
                 .stdout(Stdio::null()),
             "prepare Reg workspace",
         )?;
+        let mut overrides = Vec::new();
         if report {
             let interface_sources = RUNTIME_FILES.lines().filter(|name| {
                 name.starts_with("tools/lean-inspector-interface/") && name.ends_with(".lean")
@@ -711,12 +758,34 @@ mod native {
                 directories(package, parent, false)?;
                 require_file(&package.join(relative))?;
                 directories(stage.path(), parent, true)?;
-                fs::copy(package.join(relative), stage.path().join(relative))?;
+                let destination = stage.path().join(relative);
+                if kind(&destination)?.is_some() {
+                    return Err(format!("unexpected staged Report input: {name}").into());
+                }
+                fs::copy(package.join(relative), destination)?;
                 paths.push(relative.to_owned());
             }
+            check_report_sources(package, stage.path(), &paths)?;
+            for name in OVERRIDES {
+                overrides.push((name, report_override(stage.path(), name)?));
+            }
         }
+        let source_count = paths.len();
         paths.extend(OVERRIDES.map(PathBuf::from));
         install_snapshot(root, stage.path(), &paths, guard, &selected)?;
+        if report {
+            // install_snapshot returns with the shared guard held. Compare
+            // against the package and the owner's pre-install override bytes.
+            check_report_sources(package, root, &paths[..source_count])?;
+            for (name, expected) in overrides {
+                match (expected, report_override(root, name)?) {
+                    (None, None) => {}
+                    (Some((bytes, mode)), Some((actual, other)))
+                        if bytes == actual && same_executable_mode(mode, other) => {}
+                    _ => return Err(format!("Report workspace override changed: {name}").into()),
+                }
+            }
+        }
         Ok(())
     }
 
@@ -892,6 +961,7 @@ mod native {
             }
         };
         driver.env(REG_CONFIG, &config).envs(interfaces);
+        read_guard(&guard, &entry)?;
         install_snapshot(&root, stage.path(), &paths, &guard, &entry)?;
         Ok(run_driver(&mut driver, name, &guard))
     }

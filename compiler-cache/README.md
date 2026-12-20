@@ -167,12 +167,11 @@ distinct digests to the existing GitHub output after successful installation
 or packing. The production publication Verus root verifies the authorization,
 predecessor and commit predicates.
 
-The component ships SHA-256-pinned observations from the historical tools
-source. The packaged Python observer obtains the Lake configuration and
-compiler source inventory, derives the existing layout and fingerprints,
-produces the historical gzip/tar and JSON bytes, checks the received archive
-digests and native products, and commits the filesystem transaction using the
-existing continuation installer and rollback. The host's tools installation
+Rust reads Lake configuration and the compiler source inventory, derives
+the layout and fingerprints, and writes the historical gzip/tar and JSON
+format. The index is published last. All selected payloads and native products
+are checked before installation with rollback. The historical Python modules
+remain available for package replay. The host's tools installation
 guard remains in force for aggregate pins and Reg workspaces. When the
 aggregate pin is absent, the independently installed public build workspace's
 registered tool sources supplement Git source discovery; its live pin and

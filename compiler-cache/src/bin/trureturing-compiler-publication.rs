@@ -102,6 +102,16 @@ mod observer_io;
 
 #[path = "../checkpoint.rs"]
 mod checkpoint;
+#[path = "../checkpoint_archive.rs"]
+mod checkpoint_archive;
+#[path = "../checkpoint_binding.rs"]
+mod checkpoint_binding;
+#[path = "../checkpoint_index.rs"]
+mod checkpoint_index;
+#[path = "../checkpoint_layout.rs"]
+mod checkpoint_layout;
+#[path = "../checkpoint_pack.rs"]
+mod checkpoint_pack;
 
 #[path = "../catalog_rate.rs"]
 mod catalog_rate;

@@ -92,16 +92,7 @@ impl Admission {
         state: &mut report_cache::State,
         mut remove: impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<()> {
-        let lake = &self.lake;
-        let target = lake.canonicalize().unwrap_or_else(|_| lake.clone());
-        if target != *lake {
-            return Err(format!(
-                "cache writer guard owns {}, not the requested target {}",
-                lake.display(),
-                target.display()
-            )
-            .into());
-        }
+        let lake = self.owned_lake()?;
         let outputs = obsolete(lake, &lake.with_file_name("lakefile.toml"))?;
         if outputs.is_empty() {
             return Ok(());

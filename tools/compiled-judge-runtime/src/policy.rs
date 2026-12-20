@@ -311,3 +311,28 @@ pub fn archive_consistent(outcome: ArchiveOutcome, success: bool) -> bool {
         ArchiveOutcome::Failed => true,
     }
 }
+
+pub enum FetchFailure {
+    Command,
+    Directory,
+    Publication,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == (cleanup_ok && !file && !symlink &&
+        (failure == FetchFailure::Command || (existing && failure == FetchFailure::Publication)))
+))]
+pub fn may_build_after_fetch(
+    failure: FetchFailure,
+    existing: bool,
+    cleanup_ok: bool,
+    file: bool,
+    symlink: bool,
+) -> bool {
+    let safe = match failure {
+        FetchFailure::Command => true,
+        FetchFailure::Directory => false,
+        FetchFailure::Publication => existing,
+    };
+    safe && cleanup_ok && !file && !symlink
+}

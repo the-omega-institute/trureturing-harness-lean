@@ -33,6 +33,22 @@ pub(super) struct Admission {
 }
 
 impl Admission {
+    pub(super) fn owned_lake(&self) -> Result<&Path> {
+        let target = self
+            .lake
+            .canonicalize()
+            .unwrap_or_else(|_| self.lake.clone());
+        if target != self.lake {
+            return Err(format!(
+                "cache writer guard owns {}, not the requested target {}",
+                self.lake.display(),
+                target.display()
+            )
+            .into());
+        }
+        Ok(&self.lake)
+    }
+
     pub(super) fn root(&self) -> &Path {
         self.lake.parent().expect("writer path ends in .lake")
     }
@@ -111,7 +127,11 @@ pub(super) fn enter(root: &Path) -> std::result::Result<Admission, Failure> {
     )
 }
 
-fn acquire(root: &Path, config: &Path, guards: &Path) -> std::result::Result<Admission, Failure> {
+pub(super) fn acquire(
+    root: &Path,
+    config: &Path,
+    guards: &Path,
+) -> std::result::Result<Admission, Failure> {
     let installation = report_reg::needs_guard(root, config)
         .then(|| installation(root))
         .transpose()

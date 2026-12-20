@@ -3,6 +3,8 @@ use super::*;
 use crate::policy::{existing_cache, report_cache_probe, CacheProbe, ExistingCache, ExistingStamp};
 use serde_json::Value;
 
+mod fetch;
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Warmth {
     Cold,

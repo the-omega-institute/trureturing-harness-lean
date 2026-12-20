@@ -6052,6 +6052,10 @@
           "to": "file:compiler-cache/src/catalog_transport.rs"
         },
         {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/staged_asset.rs"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         }
@@ -6409,7 +6413,19 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:compiler-cache/staged_observer.py"
+          "to": "file:compiler-cache/src/release_catalog.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/sparse_manifest.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_promotion.rs"
         },
         {
           "kind": "test-execution",
@@ -6460,14 +6476,22 @@
       }
     },
     {
-      "path": "compiler-cache/staged_observer.py",
+      "path": "compiler-cache/src/staged_asset.rs",
       "owner": "compiler-cache-publication",
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
         {
           "kind": "runtime-input",
-          "to": "file:compiler-cache/src/staged_compiler.rs"
+          "to": "file:compiler-cache/src/release_catalog.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/catalog_rate.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/catalog_transport.rs"
         },
         {
           "kind": "test-execution",
@@ -6763,6 +6787,31 @@
       }
     },
     {
+      "path": "compiler-cache/tests/fixtures/staged_curl.sh",
+      "owner": "compiler-cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/tests/install.py",
       "owner": "compiler-cache-fixtures",
       "surface": "test",
@@ -7024,6 +7073,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/tests/fixtures/staged_http.py"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/staged_curl.sh"
         }
       ],
       "verification": {

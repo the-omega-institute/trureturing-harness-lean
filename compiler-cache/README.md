@@ -139,13 +139,21 @@ index or absent shard writes `staged_complete=false`. A matching index with
 all shards confirmed writes `staged_complete=true`. Conflicting metadata or
 inputs exit 1. The command only issues Release reads.
 
+Rust reads the plan and index with a 128 MiB limit and rejects duplicate
+object keys at every depth. When `LEAN_MODULE_ACTIONS_CACHE=1`, the registered
+Node action can supply the index. A miss, unsuccessful read or mismatched
+length or SHA-256 falls back to the Release. The downloaded bytes must meet
+the same length and digest checks. A malformed index with a matching digest
+fails the command. Catalog and asset requests share one operation deadline.
+
 The production Verus root is `src/bin/trureturing-compiler-publication.rs`.
 The staged predicates characterize index precedence, plan header rejection order,
-group checks, the coherent import flag, and physical shard confirmation.
+group checks, the coherent import flag, index length and digest admission,
+and physical shard confirmation.
 The trusted observations are the duplicate-rejecting JSON reader, projected
 plan and index fields, canonical encoding and SHA-256, GitHub Release metadata
-and authenticated index bytes. The packaged CLI fixture uses the same observer
-with a controlled HTTP boundary and checks output bytes, exit codes and GETs.
+and authenticated index bytes. The packaged CLI fixture controls the curl
+boundary and checks output bytes, exit codes and GETs.
 
 For protected cold verification runs the publication command also accepts
 `checkpoint-pack --state resume --artifact-directory DIRECTORY --anchor SHA`

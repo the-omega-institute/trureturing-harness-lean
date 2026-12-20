@@ -195,7 +195,7 @@ pub(crate) mod runtime {
         Ok(line.strip_suffix(b"\r").unwrap_or(line))
     }
 
-    fn parse(mut wire: Vec<u8>) -> Result<Response> {
+    pub(crate) fn parse(mut wire: Vec<u8>) -> Result<Response> {
         let mut rest = wire.as_slice();
         loop {
             let mut fields = line(&mut rest)?.split(|&b| b == b' ');

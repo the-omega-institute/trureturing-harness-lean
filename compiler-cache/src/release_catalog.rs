@@ -181,7 +181,7 @@ pub mod runtime {
         }
     }
 
-    struct Catalog<'a> {
+    pub(crate) struct Catalog<'a> {
         root: &'a Path,
         repository: String,
         token: String,
@@ -189,7 +189,7 @@ pub mod runtime {
     }
 
     impl<'a> Catalog<'a> {
-        fn start(root: &'a Path) -> Result<Self> {
+        pub(crate) fn start(root: &'a Path) -> Result<Self> {
             let timeout = env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS");
             let seconds = crate::operation_budget::operation_timeout(
                 timeout.as_ref().map(|s| s.as_encoded_bytes()),
@@ -226,6 +226,29 @@ pub mod runtime {
                 token,
                 deadline,
             })
+        }
+
+        pub(crate) fn deadline(&self) -> Instant {
+            self.deadline
+        }
+
+        pub(crate) fn lookup(&self, tag: &str) -> Result<Value> {
+            match self.get(&format!("releases/tags/{tag}")) {
+                Ok(value) => Ok(value),
+                Err(Failure::Http(error)) if error.missing() => Ok(Value::Null),
+                Err(error) => Err(error.diagnostic().into()),
+            }
+        }
+
+        pub(crate) fn download(&self, tag: &str, asset: &Value) -> Result<Vec<u8>> {
+            crate::staged_asset::runtime::download(
+                self.root,
+                &self.repository,
+                &self.token,
+                self.deadline,
+                tag,
+                asset,
+            )
         }
 
         fn remaining(&self) -> std::result::Result<Duration, Failure> {

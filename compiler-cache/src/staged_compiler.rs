@@ -4,11 +4,6 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn observer() -> &'static str {
-    include_str!("../staged_observer.py")
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn report_wire_reader() -> &'static str {
     concat!(
         "import sys\nif sys.path[:1] == ['']:\n    del sys.path[0]\n",
@@ -42,6 +37,25 @@ fn report_wire_bytes(success: bool, stdout: &[u8]) -> Option<&[u8]> {
 }
 
 verus_exec! {
+    fn same_index_asset(
+        selected_id: u64, current_id: u64, selected_size: u64, current_size: u64,
+        same_digest: bool, both_uploaded: bool,
+    ) -> (accepted: bool)
+        ensures accepted == (0 < selected_id && selected_id == current_id
+            && 0 < selected_size && selected_size <= 134217728 && selected_size == current_size
+            && same_digest && both_uploaded),
+    {
+        selected_id > 0 && selected_id == current_id
+            && selected_size > 0 && selected_size <= 134217728 && selected_size == current_size
+            && same_digest && both_uploaded
+    }
+
+    fn index_matches(actual: u64, expected: u64, digest_matches: bool) -> (accepted: bool)
+        ensures accepted == (0 < expected && expected <= 134217728 && actual == expected && digest_matches),
+    {
+        expected > 0 && expected <= 134217728 && actual == expected && digest_matches
+    }
+
     fn needs_ascii_escape(codepoint: u32) -> (escape: bool)
         ensures escape == (codepoint >= 0x7f),
     {
@@ -116,76 +130,72 @@ pub(crate) fn confirmation(
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
+    use crate::module_promotion::runtime::Scratch;
     use crate::publication_policy::addressed_tag;
+    use crate::release_catalog::runtime::Catalog;
+    use crate::sparse_manifest::runtime::decode;
     use serde_json::{Map, Value, json};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::env;
     use std::error::Error;
-    use std::ffi::{OsStr, OsString};
-    use std::fs::OpenOptions;
-    use std::io::{self, BufRead, BufReader, Write};
+    use std::ffi::OsString;
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Write};
     use std::path::Path;
-    use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+    use std::process::{Command, ExitCode};
 
     const SCHEMA: &str = "lean-module-shards-v1";
     const CANDIDATE: &str = "candidate-index.json";
     const INDEX: &str = "index.json";
     const MAX_INDEX: u64 = 128 * 1024 * 1024;
+
+    #[test]
+    fn cache_and_release_require_exact_bounded_index_bytes() {
+        assert!(index_matches(1, 1, true));
+        assert!(index_matches(MAX_INDEX, MAX_INDEX, true));
+        assert!(!index_matches(0, 0, true));
+        assert!(!index_matches(MAX_INDEX + 1, MAX_INDEX + 1, true));
+        assert!(!index_matches(1, 2, true));
+        assert!(!index_matches(2, 1, true));
+        assert!(!index_matches(1, 1, false));
+    }
     const SHARD_MISMATCH: &str = "staged module shards differ from indexed targets";
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    struct Observer {
-        child: Child,
-        input: ChildStdin,
-        output: BufReader<ChildStdout>,
+    fn bounded_read(path: &Path) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_INDEX + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_INDEX {
+            return Err("generation index exceeds size limit".into());
+        }
+        Ok(bytes)
+    }
+
+    struct Observer<'a> {
+        root: &'a Path,
+        github: Catalog<'a>,
         catalogs: BTreeMap<String, Map<String, Value>>,
         transient_catalog: Map<String, Value>,
     }
 
-    impl Observer {
-        fn start(root: &OsStr) -> Result<Self> {
-            let executable = env::current_exe()?;
-            let bin = executable
-                .parent()
-                .ok_or("missing compiler-cache bin directory")?;
-            let mut child = Command::new("python3")
-                .args(["-u", "-B", "-c", observer()])
-                .arg(bin.join("../lib/publication/tools/scripts/worktree"))
-                .arg(root)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let input = child.stdin.take().unwrap();
-            let output = BufReader::new(child.stdout.take().unwrap());
+    impl<'a> Observer<'a> {
+        fn start(root: &'a Path) -> Result<Self> {
             Ok(Self {
-                child,
-                input,
-                output,
+                root,
+                github: Catalog::start(root)?,
                 catalogs: BTreeMap::new(),
                 transient_catalog: Map::new(),
             })
-        }
-
-        fn read(&mut self, request: Value) -> Result<Value> {
-            serde_json::to_writer(&mut self.input, &request)?;
-            self.input.write_all(b"\n")?;
-            let mut line = String::new();
-            if self.output.read_line(&mut line)? == 0 {
-                return Err("staged compiler observer exited without an observation".into());
-            }
-            let mut reply: Value = serde_json::from_str(&line)?;
-            match reply.get("error").and_then(Value::as_str) {
-                Some(message) => Err(message.into()),
-                None => Ok(reply["observation"].take()),
-            }
         }
 
         fn catalog(&mut self, tag: &str) -> Result<&Map<String, Value>> {
             if self.catalogs.contains_key(tag) {
                 return Ok(&self.catalogs[tag]);
             }
-            let release = self.read(json!(["catalog", tag]))?;
+            let release = self.github.lookup(tag)?;
             let mut assets = Map::new();
             if !release.is_null() {
                 if release["tag_name"] != tag || release["draft"] != false {
@@ -204,12 +214,59 @@ pub mod runtime {
             }
             Ok(self.catalogs.entry(tag.into()).or_insert(assets))
         }
-    }
 
-    impl Drop for Observer {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        fn cached(&self, key: &str, digest: &str) -> Result<Option<Vec<u8>>> {
+            let stage = Scratch::named(
+                &env::temp_dir(),
+                &format!("staged-{}", uuid::Uuid::new_v4()),
+            )?;
+            let path = stage.0.join("index.json");
+            let output = crate::operation_budget::output_until(
+                Command::new("node")
+                    .current_dir(self.root)
+                    .args([
+                        ".github/actions/lean-cache-shards/run.mjs",
+                        "module-get",
+                        key,
+                        digest,
+                    ])
+                    .arg(&path),
+                self.github.deadline(),
+            )?;
+            io::stderr().write_all(&output.stdout)?;
+            io::stderr().write_all(&output.stderr)?;
+            match output.status.code() {
+                Some(0) if path.symlink_metadata()?.is_file() => Ok(Some(bounded_read(&path)?)),
+                Some(0 | 4) => Ok(None),
+                _ => Err(output.status.to_string().into()),
+            }
+        }
+
+        fn index(&self, tag: &str, asset: &Value, digest: &str) -> Result<Value> {
+            let size = asset["size"].as_u64().ok_or("invalid index size")?;
+            let matches = |bytes: &[u8]| {
+                index_matches(
+                    bytes.len() as u64,
+                    size,
+                    format!("{:x}", Sha256::digest(bytes)) == digest,
+                )
+            };
+            if env::var_os("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Some("1".as_ref()) {
+                let key = format!(
+                    "lean-module-index-{}",
+                    tag.trim_start_matches("lean-modules-")
+                );
+                match self.cached(&key, digest) {
+                    Ok(Some(bytes)) if matches(&bytes) => return decode(&bytes),
+                    Ok(_) => {}
+                    Err(error) => eprintln!("Actions cache get unavailable for {key}: {error}"),
+                }
+            }
+            let bytes = self.github.download(tag, asset)?;
+            if !matches(&bytes) {
+                return Err("Release asset readback differs from metadata".into());
+            }
+            decode(&bytes)
         }
     }
 
@@ -281,20 +338,22 @@ pub mod runtime {
             2 => INDEX,
             _ => return Ok(false),
         };
-        let selected_digest = digest(&catalog[name]).map(str::to_owned);
-        let asset = observer
-            .catalog(tag)?
-            .get(name)
-            .filter(|asset| {
-                uploaded(Some(asset))
-                    && asset["size"]
-                        .as_u64()
-                        .is_some_and(|size| (1..=MAX_INDEX).contains(&size))
-            })
-            .cloned()
-            .ok_or_else(|| format!("missing complete module version index: {tag}"))?;
+        // A prerelease catalog is fetched again and can replace the selected asset.
+        let selected = catalog[name].clone();
+        const CHANGED: &str = "staged index asset changed during lookup";
+        let asset = observer.catalog(tag)?.get(name).cloned().ok_or(CHANGED)?;
         let address = digest(&asset).ok_or_else(|| format!("incomplete Release asset: {name}"))?;
-        let index = observer.read(json!(["index", tag, asset, address]))?;
+        if !same_index_asset(
+            selected["id"].as_u64().unwrap_or(0),
+            asset["id"].as_u64().unwrap_or(0),
+            selected["size"].as_u64().unwrap_or(0),
+            asset["size"].as_u64().unwrap_or(0),
+            digest(&selected) == Some(address),
+            uploaded(Some(&selected)) && uploaded(Some(&asset)),
+        ) {
+            return Err(CHANGED.into());
+        }
+        let index = observer.index(tag, &asset, address)?;
         if index["schema"] != SCHEMA
             || index["version"] != tag
             || index["source"] != source
@@ -303,12 +362,7 @@ pub mod runtime {
             return Err("module index identity differs from its version".into());
         }
         if env::var_os("GITHUB_OUTPUT").is_some_and(|output| !output.is_empty()) {
-            write_output(
-                "candidate_sha256",
-                selected_digest
-                    .as_deref()
-                    .ok_or("invalid candidate index digest")?,
-            )?;
+            write_output("candidate_sha256", address)?;
         }
         check_plan(plan, &index)?;
         confirm_shards(observer, index["shards"].as_object().unwrap())
@@ -617,8 +671,8 @@ pub mod runtime {
             if repository != "--repository" || plan_arg != "--plan" {
                 return Err("usage: check-staged-compiler --repository ROOT --plan PLAN".into());
             }
-            let mut observer = Observer::start(root)?;
-            let plan = observer.read(json!(["plan", Path::new(path)]))?;
+            let mut observer = Observer::start(Path::new(root))?;
+            let plan = decode(&bounded_read(Path::new(path))?)?;
             let complete = check(&mut observer, &plan)?;
             write_output("staged_complete", if complete { "true" } else { "false" })
         }

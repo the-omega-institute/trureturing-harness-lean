@@ -84,7 +84,7 @@ Both commands check recovered Lake traces and oleans with `lake --no-build`. The
 
 The packaged planner assigns terminal closures to four workers and extracts shared imports. The pinned Reg owner prepares the Inspector Lake workspace and its overrides from the live host pins. With an installed aggregate, the runtime checks the stamp and compares the workspace inputs with the same package files used by the standalone installation. A host without the aggregate can activate missing unindexed workspace inputs. Both routes hold the shared install lock through verification and use the packaged Git adapter, managed prebuilt reader and verifier. The managed reader holds the canonical workspace writer lock while checking the prepared Git dependencies and calling Lake. It disables the remote Lake cache. Lake may load or elaborate package configuration.
 
-The package includes `layer-workspace-files.txt` for the three additional Inspector sources required by the compiler inventory. The installed `verify-compile-layer.py` reads the workspace and returns its module graph. The Rust verifier selects roots with the stage builder's partition and runs the same batches with `--no-build`. Both paths use `--log-level=error` to keep routine Lake messages out of the cache reader's limited output buffer. A stale target still fails verification with Lake's diagnostic and exit code.
+The package includes `layer-workspace-files.txt` for the three additional Inspector sources required by the compiler inventory. The native workspace reader obtains the project graph through Git and the Lean header reader. The Rust verifier selects roots with the stage builder's partition and runs the same batches with `--no-build`. Both paths use `--log-level=error` to keep routine Lake messages out of the cache reader's limited output buffer. A stale target still fails verification with Lake's diagnostic and exit code.
 
 ## Build a compiler layer
 
@@ -99,8 +99,8 @@ the pinned Reg interface inventory and Lean's header reader. Its output feeds
 the Rust partition, Lake target batching and artifact admission. The managed
 reader owns the writer guard while Lake builds the selected terminal roots.
 The guarded child publishes `DIR/STAGE.tar.gz` after validating the Lake trace
-and hash companions. Python's gzip and tar writer preserve the historical
-encoding and record SHA-256 for the admitted members in `compile-layer.json`.
+and hash companions. The Rust encoder preserves the historical gzip and tar
+encoding and records SHA-256 for the admitted members in `compile-layer.json`.
 The output replaces the previous stage archive atomically.
 
 ### Select the packaged managed Lean assembly

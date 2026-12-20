@@ -1,0 +1,539 @@
+//! Lake Inspector batch scheduling. The extraction cap does not change
+//! constant-comparison scope or the order in which partitions are published.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures n == 100))]
+fn window_size() -> usize {
+    100
+}
+
+// Zero denotes an invalid override. Only 100 is a valid three-digit value.
+#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures
+    n <= 100,
+    (n != 0) == (
+        (digits.len() == 1 && 49 <= digits@[0] <= 57)
+        || (digits.len() == 2 && 49 <= digits@[0] <= 57 && 48 <= digits@[1] <= 57)
+        || (digits.len() == 3 && digits@[0] == 49 && digits@[1] == 48 && digits@[2] == 48)),
+    n != 0 && digits.len() == 1 ==> n == digits@[0] - 48,
+    n != 0 && digits.len() == 2 ==> n == (digits@[0] - 48) * 10 + (digits@[1] - 48),
+    n != 0 && digits.len() == 3 ==> n == 100,
+))]
+fn capacity(digits: &[u8]) -> usize {
+    if digits.len() == 3 && digits[0] == 49 && digits[1] == 48 && digits[2] == 48 {
+        return window_size();
+    }
+    if digits.is_empty() || digits[0] < 49 || digits[0] > 57 {
+        return 0;
+    }
+    let tens = digits[0] as usize - 48;
+    if digits.len() == 1 {
+        return tens;
+    }
+    if digits.len() == 2 && digits[1] >= 48 && digits[1] <= 57 {
+        return tens * 10 + (digits[1] as usize - 48);
+    }
+    0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(check => ensures check == (members > limit)))]
+fn needs_constant_check(members: usize, limit: usize) -> bool {
+    members > limit
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod runtime {
+    use super::{capacity, needs_constant_check, window_size};
+    use crate::inspector_chunk::runtime::inspect;
+    use crate::inspector_module::runtime::{projection, read};
+    use crate::inspector_prepare::runtime::{io_message, optional, phase_with};
+    use serde_json::Value;
+    use std::{
+        ffi::OsString,
+        fs,
+        io::{self, Write},
+        os::unix::fs::DirBuilderExt,
+        path::{Component, Path},
+        process::ExitCode,
+    };
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    type Row = [String; 6];
+    type Inspect<'a> = dyn FnMut(&[Row], bool, Option<&Path>) -> Result<()> + 'a;
+
+    fn batch_modules() -> Result<usize> {
+        let Some(value) = std::env::var_os("STRATALINT_NATIVE_BATCH_MODULES") else {
+            return Ok(window_size());
+        };
+        match capacity(value.as_encoded_bytes()) {
+            0 => Err("STRATALINT_NATIVE_BATCH_MODULES requires an integer from 1 to 100".into()),
+            n => Ok(n),
+        }
+    }
+
+    fn finish(result: Result<()>) -> ExitCode {
+        match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _ = writeln!(io::stderr(), "lean-inspector-native: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    pub(crate) fn size() -> ExitCode {
+        finish(batch_modules().and_then(|n| {
+            writeln!(io::stdout(), "LEAN_INSPECTOR_BATCH_MODULES {n}")?;
+            Ok(())
+        }))
+    }
+
+    fn produce_batch_chunk(
+        rows: &[Row],
+        index: Option<&Path>,
+        inspect: &mut Inspect<'_>,
+    ) -> Result<()> {
+        inspect(rows, false, index)
+    }
+
+    fn produce_split_batch(
+        rows: &[Row],
+        limit: usize,
+        scratch: Option<&Path>,
+        inspect: &mut Inspect<'_>,
+    ) -> Result<()> {
+        let base = scratch
+            .map(Path::to_owned)
+            .unwrap_or_else(|| Path::new(&rows[0][0]).join(".lake/build/lean-inspector"));
+        let dir = std::path::absolute(base.join(format!(".partition.{}", uuid::Uuid::new_v4())))?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| io_message(&e, &dir))?;
+        let result = (|| -> Result<()> {
+            let index = dir.join("generated.json");
+            fs::write(&index, b"[]").map_err(|e| io_message(&e, &index))?;
+            let mut staged = rows.to_vec();
+            for (i, row) in staged.iter_mut().enumerate() {
+                row[5] = dir
+                    .join(format!("{i}.zip"))
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "invalid UTF-8 batch output path")?;
+            }
+            for chunk in staged.chunks(limit) {
+                produce_batch_chunk(chunk, Some(&index), inspect)?;
+            }
+            // No public writes before every chunk succeeds. A later rename
+            // failure leaves the published prefix in place, just like os.replace.
+            for (row, copy) in rows.iter().zip(&staged) {
+                let output = Path::new(&row[5]);
+                let parent = output.parent().unwrap_or(Path::new("."));
+                fs::create_dir_all(parent).map_err(|e| io_message(&e, parent))?;
+                let source = Path::new(&copy[5]);
+                fs::rename(source, output)
+                    .map_err(|e| format!("{} -> '{}'", io_message(&e, source), output.display()))?;
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(&dir).map_err(|e| io_message(&e, &dir))?;
+        result
+    }
+
+    // pathlib.Path drops leading ./ but preserves .. and a double slash root.
+    fn same_root(left: &str, right: &str) -> bool {
+        let double = |s: &str| s.starts_with("//") && !s.starts_with("///");
+        double(left) == double(right)
+            && Path::new(left)
+                .components()
+                .filter(|c| *c != Component::CurDir)
+                .eq(Path::new(right)
+                    .components()
+                    .filter(|c| *c != Component::CurDir))
+    }
+
+    fn produce_batch(
+        mut rows: Vec<Row>,
+        limit: usize,
+        scratch: Option<&Path>,
+        mut project: impl FnMut(&Path, &str) -> Result<Value>,
+        inspect: &mut Inspect<'_>,
+    ) -> Result<()> {
+        rows.sort_by(|a, b| a[1].cmp(&b[1]));
+        let Some(first) = rows.first() else {
+            return Ok(());
+        };
+        if rows
+            .iter()
+            .any(|row| !same_root(&row[0], &first[0]) || row[4] != first[4])
+        {
+            return Err("mixed native batch owners".into());
+        }
+        if rows.windows(2).any(|pair| pair[0][1] == pair[1][1]) {
+            return Err("duplicate native batch module".into());
+        }
+        let root = Path::new(&first[0]);
+        for window in rows.chunks(window_size()) {
+            let mut raw = Vec::new();
+            let mut judged = Vec::new();
+            for row in window {
+                let projection = project(root, &row[1])?;
+                if projection["inputs"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+                {
+                    judged.push(row.clone());
+                } else {
+                    raw.push(row.clone());
+                }
+            }
+            for group in [raw, judged] {
+                if needs_constant_check(group.len(), limit) {
+                    inspect(&group, true, None)?;
+                    produce_split_batch(&group, limit, scratch, inspect)?;
+                } else if !group.is_empty() {
+                    produce_batch_chunk(&group, None, inspect)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn operations(value: Value) -> Result<Vec<Value>> {
+        let requests = match value {
+            Value::Array(items) => items,
+            Value::Object(items) if items.is_empty() => return Ok(Vec::new()),
+            Value::String(text) if text.is_empty() => return Ok(Vec::new()),
+            Value::Null => return Err("'NoneType' object is not iterable".into()),
+            Value::Bool(_) => return Err("'bool' object is not iterable".into()),
+            Value::Number(n) if n.is_f64() => return Err("'float' object is not iterable".into()),
+            Value::Number(_) => return Err("'int' object is not iterable".into()),
+            _ => return Err("unknown native batch operation".into()),
+        };
+        let mut produce = Vec::with_capacity(requests.len());
+        for item in requests {
+            let Value::Array(mut pair) = item else {
+                return Err("unknown native batch operation".into());
+            };
+            match pair.len() {
+                2 if pair[0] == "produce" => produce.push(pair.swap_remove(1)),
+                2 => return Err("unknown native batch operation".into()),
+                n @ 0..=1 => {
+                    return Err(format!("not enough values to unpack (expected 2, got {n})").into());
+                }
+                _ => return Err("too many values to unpack (expected 2)".into()),
+            }
+        }
+        Ok(produce)
+    }
+
+    fn batch(args: &[OsString], log: Option<&Path>) -> Result<()> {
+        let request = match args {
+            [request] => request,
+            [] => {
+                return Err(
+                    "batch() missing 1 required positional argument: 'request_file'".into(),
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "batch() takes 1 positional argument but {} were given",
+                    args.len()
+                )
+                .into());
+            }
+        };
+        let produce = operations(read(Path::new(request))?)?;
+        if produce.is_empty() {
+            return Ok(());
+        }
+        phase_with(log, "native-produce", "", || {
+            let limit = batch_modules()?;
+            let mut rows = Vec::with_capacity(produce.len());
+            for args in produce {
+                if let Some(v) = args.as_array() {
+                    match v.len() {
+                        0..=4 => return Err("list index out of range".into()),
+                        5 => return Err("not enough values to unpack (expected 6, got 5)".into()),
+                        6 => {}
+                        _ => return Err("too many values to unpack (expected 6)".into()),
+                    }
+                }
+                rows.push(serde_json::from_value::<Row>(args)?);
+            }
+            let scratch = optional("STRATALINT_NATIVE_WINDOW_SCRATCH");
+            // The legacy source_inventory cache lives for one invocation.
+            // All groups have the same root after the owner check.
+            let mut inventory = None;
+            produce_batch(
+                rows,
+                limit,
+                scratch.as_deref(),
+                projection,
+                &mut |group, check, index| inspect(group, check, index, &mut inventory),
+            )
+        })
+    }
+
+    pub(crate) fn run(args: &[OsString]) -> ExitCode {
+        let log = optional("STRATALINT_INSPECTOR_PHASES");
+        let log = log.as_deref();
+        // Both main's dispatch and the decorated batch function emit this phase.
+        finish(phase_with(log, "native-batch", "", || {
+            phase_with(log, "native-batch", "", || batch(args, log))
+        }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new() -> io::Result<Self> {
+                let path = std::env::temp_dir().join(format!("batch-{}", uuid::Uuid::new_v4()));
+                fs::create_dir(&path)?;
+                Ok(Self(path))
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn row(root: &Path, name: &str) -> Row {
+            [
+                root.display().to_string(),
+                name.into(),
+                "src".into(),
+                "utility".into(),
+                "reader".into(),
+                root.join("out").join(name).display().to_string(),
+            ]
+        }
+
+        fn raw(_: &Path, _: &str) -> Result<Value> {
+            Ok(json!({"inputs":[]}))
+        }
+
+        #[test]
+        fn capacity_is_strict_and_independent_of_fixed_windows() {
+            for n in 1..=100 {
+                assert_eq!(capacity(n.to_string().as_bytes()), n);
+            }
+            for invalid in [
+                "", "0", "00", "01", "+1", " 1", "1 ", "1\n", "101", "999", "1000", "1.0",
+            ] {
+                assert_eq!(capacity(invalid.as_bytes()), 0);
+            }
+            assert!(!needs_constant_check(100, 100));
+            assert!(needs_constant_check(100, 99));
+        }
+
+        #[test]
+        fn operations_checked_before_production() {
+            assert!(operations(json!([])).unwrap().is_empty());
+            assert_eq!(
+                operations(json!([["produce", []], ["other", []]]))
+                    .unwrap_err()
+                    .to_string(),
+                "unknown native batch operation"
+            );
+            assert!(operations(json!([["produce"]])).is_err());
+            assert!(operations(json!([["produce", [], 0]])).is_err());
+        }
+
+        #[test]
+        fn owners_and_duplicates_checked_before_any_projection() {
+            let a = row(Path::new("./root"), "A");
+            let mut b = row(Path::new("root/"), "A");
+            for (index, value, error) in [
+                (0, "other", "mixed native batch owners"),
+                (4, "./reader", "mixed native batch owners"),
+                (0, "root", "duplicate native batch module"),
+            ] {
+                b[index] = value.into();
+                let result = produce_batch(
+                    vec![a.clone(), b.clone()],
+                    1,
+                    None,
+                    |_, _| panic!("unexpected projection"),
+                    &mut |_, _, _| panic!("unexpected inspection"),
+                );
+                assert_eq!(result.unwrap_err().to_string(), error);
+                b = row(Path::new("root/"), "A");
+            }
+            assert!(!same_root("//root", "/root"));
+            assert!(!same_root("x/../root", "root"));
+        }
+
+        #[test]
+        fn fixed_sorted_windows_partition_raw_first_without_splitting_at_equality() -> Result<()> {
+            let rows = (0..102)
+                .rev()
+                .map(|i| row(Path::new("root"), &format!("M{i:03}")))
+                .collect();
+            let mut groups = Vec::new();
+            produce_batch(
+                rows,
+                50,
+                None,
+                |_, name| {
+                    Ok(if name.as_bytes()[3] % 2 == 0 {
+                        json!({"inputs":[{}]})
+                    } else {
+                        json!({"inputs":[]})
+                    })
+                },
+                &mut |items, check, index| {
+                    assert!(!check && index.is_none());
+                    groups.push((
+                        items[0][1].clone(),
+                        items.last().unwrap()[1].clone(),
+                        items.len(),
+                    ));
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                groups,
+                [
+                    ("M001".into(), "M099".into(), 50),
+                    ("M000".into(), "M098".into(), 50),
+                    ("M101".into(), "M101".into(), 1),
+                    ("M100".into(), "M100".into(), 1)
+                ]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn split_checks_the_group_then_shares_a_private_index_and_publishes_in_order() -> Result<()>
+        {
+            let dir = Scratch::new()?;
+            let rows = ["C", "A", "B"].map(|s| row(&dir.0, s)).to_vec();
+            let mut calls = Vec::new();
+            let mut first_index = None;
+            produce_batch(rows, 2, Some(&dir.0), raw, &mut |group, check, index| {
+                assert!(!dir.0.join("out").exists());
+                calls.push(group.iter().map(|r| r[1].as_str()).collect::<String>());
+                if check {
+                    assert_eq!(calls, ["ABC"]);
+                    assert!(index.is_none());
+                    assert_eq!(group[0][5], row(&dir.0, "A")[5]);
+                } else {
+                    let index = index.unwrap();
+                    assert_eq!(index.file_name().unwrap(), "generated.json");
+                    if let Some(path) = &first_index {
+                        assert_eq!(index, path);
+                        assert_eq!(fs::read(index)?, b"prior names");
+                    } else {
+                        assert_eq!(fs::read(index)?, b"[]");
+                        fs::write(index, b"prior names")?;
+                        first_index = Some(index.to_owned());
+                    }
+                    for r in group {
+                        let n = r[1].as_bytes()[0] - b'A';
+                        assert_eq!(Path::new(&r[5]), index.with_file_name(format!("{n}.zip")));
+                        fs::write(&r[5], &r[1])?;
+                    }
+                }
+                Ok(())
+            })?;
+            assert_eq!(calls, ["ABC", "AB", "C"]);
+            assert!(!first_index.unwrap().parent().unwrap().exists());
+            for name in ["A", "B", "C"] {
+                assert_eq!(fs::read_to_string(dir.0.join("out").join(name))?, name);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn projections_finish_before_inspection_and_constants_precede_staging() -> Result<()> {
+            let dir = Scratch::new()?;
+            let rows = ["B", "A"].map(|s| row(&dir.0, s));
+            let mut seen = Vec::new();
+            let err = produce_batch(
+                rows.to_vec(),
+                1,
+                None,
+                |root, name| {
+                    seen.push(name.to_owned());
+                    if name == "B" {
+                        return Err("projection failed".into());
+                    }
+                    raw(root, name)
+                },
+                &mut |_, _, _| panic!("incomplete window"),
+            )
+            .unwrap_err();
+            assert_eq!(seen, ["A", "B"]);
+            assert_eq!(err.to_string(), "projection failed");
+            let err = produce_batch(rows.to_vec(), 1, None, raw, &mut |items, check, index| {
+                assert!(check && index.is_none());
+                assert_eq!(items.len(), 2);
+                Err("constant check failed".into())
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "constant check failed");
+            assert_eq!(fs::read_dir(&dir.0)?.count(), 0);
+            let state = dir.0.join(".lake/build/lean-inspector");
+            fs::create_dir_all(&state)?;
+            produce_batch(rows.to_vec(), 1, None, raw, &mut |items, check, index| {
+                if !check {
+                    assert!(index.unwrap().starts_with(&state));
+                    fs::write(&items[0][5], "ok")?;
+                }
+                Ok(())
+            })?;
+            assert_eq!(fs::read_dir(state)?.count(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn failed_extraction_preserves_old_files_but_failed_rename_keeps_published_prefix()
+        -> Result<()> {
+            for extraction_fails in [true, false] {
+                let dir = Scratch::new()?;
+                let rows = ["A", "B"].map(|s| row(&dir.0, s));
+                fs::create_dir(dir.0.join("out"))?;
+                fs::write(&rows[0][5], b"old")?;
+                if extraction_fails {
+                    fs::write(&rows[1][5], b"prior")?;
+                } else {
+                    fs::create_dir(&rows[1][5])?;
+                }
+                let result = produce_batch(
+                    rows.to_vec(),
+                    1,
+                    Some(&dir.0),
+                    raw,
+                    &mut |group, check, _| {
+                        if !check {
+                            if extraction_fails && group[0][1] == "B" {
+                                return Err("extraction failed".into());
+                            }
+                            fs::write(&group[0][5], b"new")?;
+                        }
+                        Ok(())
+                    },
+                );
+                assert!(result.is_err());
+                if extraction_fails {
+                    assert_eq!(fs::read(&rows[0][5])?, b"old");
+                    assert_eq!(fs::read(&rows[1][5])?, b"prior");
+                } else {
+                    assert_eq!(fs::read(&rows[0][5])?, b"new");
+                    assert!(Path::new(&rows[1][5]).is_dir());
+                }
+                assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+            }
+            Ok(())
+        }
+    }
+}

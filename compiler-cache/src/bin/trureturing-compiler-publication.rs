@@ -48,8 +48,12 @@ mod inspector_materials;
 #[path = "../inspector_prepare.rs"]
 mod inspector_prepare;
 
+#[path = "../inspector_batch.rs"]
+mod inspector_batch;
 #[path = "../inspector_child.rs"]
 mod inspector_child;
+#[path = "../inspector_chunk.rs"]
+mod inspector_chunk;
 #[path = "../inspector_compact.rs"]
 mod inspector_compact;
 #[path = "../../../tools/compiled-judge-runtime/src/inspector_material.rs"]
@@ -58,6 +62,8 @@ mod inspector_material;
 mod inspector_module;
 #[path = "../../../tools/compiled-judge-runtime/src/inspector_rows.rs"]
 mod inspector_rows;
+#[path = "../inspector_spool.rs"]
+mod inspector_spool;
 #[path = "../inspector_zip.rs"]
 mod inspector_zip;
 
@@ -982,6 +988,12 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|cmd| cmd == "inspector-module") {
         return inspector_module::runtime::run(&args[1..]);
+    }
+    if args.first().is_some_and(|cmd| cmd == "inspector-batch") {
+        return inspector_batch::runtime::run(&args[1..]);
+    }
+    if args.len() == 1 && args[0] == "inspector-batch-size" {
+        return inspector_batch::runtime::size();
     }
     if args.first().is_some_and(|cmd| cmd == "lean-utility-input") {
         return inspector_utility::runtime::run(&args[1..]);

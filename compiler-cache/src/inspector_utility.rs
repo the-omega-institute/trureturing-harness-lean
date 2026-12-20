@@ -107,6 +107,10 @@ pub(crate) mod runtime {
         }
     }
 
+    pub(crate) fn obligations() -> Result<String> {
+        inspect(Mode::Obligations, None)
+    }
+
     fn inspect(mode: Mode, targets: Option<&str>) -> Result<String> {
         let files = if let Some(names) = targets {
             let (files, modules) = selected(names, true)?;

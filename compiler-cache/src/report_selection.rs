@@ -167,6 +167,14 @@ pub mod runtime {
             Ok(())
         }
         fn expand(&self, root: &File) -> Result<BTreeSet<String>> {
+            self.expand_into(root, |_| {})
+        }
+
+        fn expand_into(
+            &self,
+            root: &File,
+            mut first: impl FnMut(&str),
+        ) -> Result<BTreeSet<String>> {
             let mut result = BTreeSet::new();
             for item in &self.include {
                 let mut found = BTreeSet::new();
@@ -187,7 +195,12 @@ pub mod runtime {
                 if !registration(item.optional, found.len()) {
                     return Err(format!("missing required registration {pattern}").into());
                 }
-                result.extend(found);
+                for path in found {
+                    if !result.contains(&path) {
+                        first(&path);
+                        result.insert(path);
+                    }
+                }
             }
             Ok(result)
         }
@@ -197,13 +210,23 @@ pub mod runtime {
         values.len() == expected.len() && expected.iter().all(|x| values.iter().any(|v| v == x))
     }
     pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
-        registered(false)
+        registered(false, None)
     }
     pub(crate) fn require_execution() -> Result<()> {
-        registered(true)?.ok_or("missing report registration")?;
+        registered(true, None)?.ok_or("missing report registration")?;
         Ok(())
     }
-    fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
+    pub(crate) fn inspector_inputs() -> Result<(BTreeMap<String, String>, Vec<String>)> {
+        let mut configs = Vec::new();
+        let modules =
+            registered(false, Some(&mut configs))?.ok_or("missing report registration")?;
+        Ok((modules, configs))
+    }
+
+    fn registered(
+        require_execution: bool,
+        configs: Option<&mut Vec<String>>,
+    ) -> Result<Option<BTreeMap<String, String>>> {
         let root = File::open(".")?;
         match file_type(&root, MANIFEST)? {
             None => return Ok(None),
@@ -258,9 +281,13 @@ pub mod runtime {
         } else if require_execution {
             return Err("missing report execution contract".into());
         }
-        if require_execution {
+        if require_execution || configs.is_some() {
             report.expand(&root)?;
             data.inspector_sources.expand(&root)?;
+            if let Some(order) = configs {
+                data.config_inputs
+                    .expand_into(&root, |path| order.push(path.to_owned()))?;
+            }
             if let Some(paths) = &data.dependency_sources {
                 if paths
                     .expand(&root)?

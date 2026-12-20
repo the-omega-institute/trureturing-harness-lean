@@ -98,6 +98,24 @@ mod direct {
         }
     }
 
+    pub(super) fn open_slot(path: &Path) -> io::Result<File> {
+        let slot = match File::open(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A concurrent creator may have installed the shared inode.
+                match OpenOptions::new().append(true).create_new(true).open(path) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => File::open(path)?,
+                    result => return result,
+                }
+            }
+            result => result?,
+        };
+        // Read-only open accepts directories, but directories cannot be slots.
+        if slot.metadata()?.is_dir() {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        Ok(slot)
+    }
+
     fn acquire(dir: &Path, capacity: u64, guard: &mut Vnodes) -> io::Result<File> {
         let mut reported = false;
         loop {
@@ -105,7 +123,7 @@ mod direct {
             let mut i = 0;
             loop {
                 let path = dir.join(format!("stratalint-lean-direct-{i}.lock"));
-                let slot = OpenOptions::new().append(true).create(true).open(path)?;
+                let slot = open_slot(&path)?;
                 match slot.try_lock() {
                     Ok(()) => {
                         guard.wait();
@@ -296,8 +314,9 @@ mod admission_tests {
 mod command_tests {
     use std::fs::{self, File};
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -330,15 +349,36 @@ mod command_tests {
         cmd.args(args).output().unwrap()
     }
 
-    #[test]
-    #[ignore = "supply DIRECT_TEST_BINARY to test the release executable"]
-    fn archived_direct_command() {
-        let binary = std::env::var_os("DIRECT_TEST_BINARY").expect("missing release executable");
+    fn fixture_dir() -> PathBuf {
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("direct Lean {} {time}", std::process::id()));
+        std::env::temp_dir().join(format!("direct Lean {} {time}", std::process::id()))
+    }
+
+    #[test]
+    fn existing_slot_uses_read_only_descriptor() {
+        let root = fixture_dir();
+        fs::create_dir(&root).unwrap();
+        let path = root.join("stratalint-lean-direct-0.lock");
+        File::create_new(&path).unwrap();
+
+        let slot = super::direct::open_slot(&path).unwrap();
+        let flags = unsafe { libc::fcntl(slot.as_raw_fd(), libc::F_GETFL) };
+        slot.try_lock().unwrap();
+        drop(slot);
+        fs::remove_dir_all(root).unwrap();
+
+        assert_ne!(flags, -1);
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+    }
+
+    #[test]
+    #[ignore = "supply DIRECT_TEST_BINARY to test the release executable"]
+    fn archived_direct_command() {
+        let binary = std::env::var_os("DIRECT_TEST_BINARY").expect("missing release executable");
+        let root = fixture_dir();
         let tools = root.join("bin");
         let common = root.join("common git dir");
         fs::create_dir_all(&tools).unwrap();

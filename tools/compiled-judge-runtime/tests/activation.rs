@@ -2401,6 +2401,116 @@ for line in sys.stdin:
         assert!(child.wait().unwrap().success());
     }
 
+    fn report_cache_inventory() {
+        use serde_json::{json, Value};
+        use sha2::{Digest, Sha256};
+        let f = Fixture::new();
+        for units in [true, false] {
+            let (prefix, wire) = if units {
+                ("lean-report-unit-v1", "raw-unit-tar.gz")
+            } else {
+                ("lean-report-facet-v1", "raw-singleton-tar.gz")
+            };
+            let version = format!("{:x}", Sha256::digest(format!("{prefix}/{wire}")));
+            let row = |n: u64| {
+                json!({
+                    "id": 12_000_000_000_u64 + n,
+                    "key": format!("{prefix}-{n:064x}-{:064x}-123-{:040x}", 1, 2),
+                    "ref": "refs/heads/dev", "size_in_bytes": 123, "version": version,
+                    "created_at": format!("2026-01-01T00:00:00.{:06}Z", 1000 - n)
+                })
+            };
+            let page = |count: usize, entries: &[Value]| json!({"total_count":count, "actions_caches":entries});
+            let read = |since: Value, responses: &[Value], expected: &[u64], success: bool| {
+                let mut child = Command::new(f.package.join(RUNTIME))
+                    .arg("report-cache-inventory")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut input = child.stdin.take().unwrap();
+                writeln!(input, "{}", json!([units, since])).unwrap();
+                for response in responses {
+                    writeln!(input, "{response}").unwrap();
+                }
+                drop(input);
+                let output = child.wait_with_output().unwrap();
+                assert_eq!(output.status.success(), success, "{output:?}");
+                let mut lines = output
+                    .stdout
+                    .lines()
+                    .map(|s| serde_json::from_str::<Value>(&s.unwrap()).unwrap());
+                for number in expected {
+                    assert_eq!(lines.next(), Some(json!({"page":number})));
+                }
+                let result = if success {
+                    lines.next().unwrap()
+                } else {
+                    assert!(String::from_utf8_lossy(&output.stderr)
+                        .contains("unstable report cache inventory"));
+                    Value::Null
+                };
+                assert!(lines.next().is_none());
+                result
+            };
+            let rows: Vec<_> = (1..=101).map(row).collect();
+            let head = page(101, &rows[..100]);
+            let tail = page(101, &rows[100..]);
+            let stable = read(Value::Null, &[head.clone(), tail.clone()], &[1, 2], true);
+            assert_eq!(stable["complete"], true);
+            assert_eq!(stable["addresses"].as_object().unwrap().len(), 101);
+            assert_eq!(
+                stable["addresses"][format!("{:064x}", 101)],
+                rows[100]["key"]
+            );
+            let delta = read(
+                rows[0]["created_at"].clone(),
+                std::slice::from_ref(&head),
+                &[1],
+                true,
+            );
+            assert_eq!(delta["complete"], false);
+            // A head insertion shifts the 100th row onto the next page.
+            let shifted = page(102, &rows[99..]);
+            assert_eq!(
+                read(Value::Null, &[head.clone(), shifted], &[1, 2], true),
+                stable
+            );
+            for drift in [
+                page(101, &rows[99..100]),
+                page(100, &[]),
+                page(101, &[]),
+                page(102, &rows[..2]),
+            ] {
+                assert_eq!(
+                    read(
+                        Value::Null,
+                        &[head.clone(), drift.clone(), head.clone(), tail.clone()],
+                        &[1, 2, 1, 2],
+                        true
+                    ),
+                    stable
+                );
+                read(
+                    Value::Null,
+                    &[head.clone(), drift.clone(), head.clone(), drift],
+                    &[1, 2, 1, 2],
+                    false,
+                );
+            }
+            let mut invalid = rows[..5].to_vec();
+            invalid[0]["ref"] = json!("refs/pull/1/merge");
+            invalid[1]["version"] = json!("old");
+            invalid[2]["size_in_bytes"] = json!(12);
+            invalid[3]["key"] = json!("invalid");
+            let filtered = read(Value::Null, &[page(5, &invalid)], &[1], true);
+            assert_eq!(filtered["addresses"].as_object().unwrap().len(), 1);
+            let empty = read(Value::Null, &[page(0, &[])], &[1], true);
+            assert_eq!(empty, json!({"complete":true,"newest":"","addresses":{}}));
+        }
+    }
+
     fn report_unit_rows() {
         use serde_json::json;
         let f = Fixture::new();
@@ -2689,6 +2799,7 @@ for line in sys.stdin:
             published_report_selection,
             compiler_owner_selection,
             report_unit_rows,
+            report_cache_inventory,
             report_dispatch,
             report_workers,
             report_session,

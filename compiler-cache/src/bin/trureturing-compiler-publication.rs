@@ -138,6 +138,14 @@ mod legacy_receipt;
 
 #[path = "../sparse_base.rs"]
 mod sparse_base;
+#[path = "../sparse_identity.rs"]
+mod sparse_identity;
+#[path = "../sparse_inputs.rs"]
+mod sparse_inputs;
+#[path = "../sparse_manifest.rs"]
+mod sparse_manifest;
+#[path = "../sparse_select.rs"]
+mod sparse_select;
 
 #[path = "../lake_seed.rs"]
 mod lake_seed;

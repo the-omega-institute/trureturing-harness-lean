@@ -21,6 +21,7 @@ pub mod runtime {
     use std::process::ExitCode;
 
     use super::journal::{exit_code, runtime as journal};
+    pub(crate) use journal::{Journal, error_kind};
 
     #[derive(Deserialize)]
     struct Package {
@@ -110,6 +111,10 @@ pub mod runtime {
             };
             Self { kind, reason }
         }
+    }
+
+    pub(crate) fn selection_guard(root: &Path) -> Result<Option<File>, Box<dyn std::error::Error>> {
+        guard(root).map_err(|error| error.reason.into())
     }
 
     fn guard(root: &Path) -> Result<Option<File>, Failure> {

@@ -294,17 +294,10 @@ mod runtime {
             [flag] if flag == "--previous-commit-only" => true,
             _ => return Err("Release selectors accept only [--previous-commit-only]".into()),
         };
-        let mut command = vec![if named { "named" } else { "compatible" }];
-        let inputs;
         if let Some(mode) = mode {
-            inputs = packaged_inputs()?;
-            command.extend([
-                mode,
-                inputs
-                    .to_str()
-                    .ok_or("invalid installed publication path")?,
-            ]);
+            return crate::sparse_select::runtime::select(mode, named, strict);
         }
+        let command = [if named { "named" } else { "compatible" }];
         observe(&command, |input, output| {
             select(input, output, strict, named)
         })
@@ -324,7 +317,14 @@ mod runtime {
         };
         let named = std::env::var_os("LEAN_CACHE_RELEASE_SPARSE_ONLY").as_deref()
             == Some(std::ffi::OsStr::new("1"));
-        report_selection(run(rest, named, Some(mode)), mode)
+        report_selection(
+            run(rest, named, Some(mode)),
+            if mode == "verification" {
+                "verification: "
+            } else {
+                ""
+            },
+        )
     }
 
     fn install_base(args: &[OsString], mode: Option<&str>) -> ExitCode {
@@ -548,16 +548,16 @@ mod runtime {
     }
 
     pub fn main(args: &[OsString], named: bool) -> ExitCode {
-        report_selection(run(args, named, None), "verification")
+        report_selection(run(args, named, None), "verification: ")
     }
 
-    fn report_selection(result: Result<ExitCode>, mode: &str) -> ExitCode {
+    fn report_selection(result: Result<ExitCode>, prefix: &str) -> ExitCode {
         match result {
             Ok(code) => code,
             Err(e) => {
                 println!(
                     "LEAN_CACHE_SELECT-BASE {}",
-                    json!({"status": "failed", "reason": format!("{mode}: {e}")})
+                    json!({"status": "failed", "reason": format!("{prefix}{e}")})
                 );
                 ExitCode::from(2)
             }

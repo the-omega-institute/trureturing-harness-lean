@@ -16,16 +16,29 @@ fn block_len(remaining: u64) -> u64 {
     if remaining < 65536 { remaining } else { 65536 }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures
+    n == if leading == 2 { 2usize } else if leading > 0 { 1usize } else { 0usize }
+))]
+fn root_slashes(leading: usize) -> usize {
+    match leading {
+        0 | 2 => leading,
+        _ => 1,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use flate2::{Compression, GzBuilder};
     use std::{
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         fs::{self, File},
         io::{self, BufRead, Read, Write},
-        os::fd::{AsFd, BorrowedFd},
-        path::Path,
+        os::{
+            fd::{AsFd, BorrowedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::{Path, PathBuf},
         process::ExitCode,
     };
 
@@ -223,7 +236,33 @@ pub(crate) mod runtime {
         unreachable!()
     }
 
+    // Match pathlib.Path before mkdir. Resolving ".." here would change the
+    // destination when an intermediate component is a symlink.
+    fn spool_path(arg: &OsStr) -> PathBuf {
+        let bytes = arg.as_bytes();
+        let leading = bytes.iter().take_while(|&&b| b == b'/').count();
+        let mut path = PathBuf::from(OsStr::from_bytes(&bytes[..root_slashes(leading)]));
+        for part in bytes.split(|&b| b == b'/') {
+            if !part.is_empty() && part != b"." {
+                path.push(OsStr::from_bytes(part));
+            }
+        }
+        path
+    }
+
+    fn directory_input(input: impl AsFd) -> bool {
+        use rustix::fs::{FileType, fstat};
+        fstat(input).is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)
+    }
+
     pub(crate) fn run(args: &[OsString]) -> ExitCode {
+        // The original interpreter rejects a directory before executing the
+        // writer. Do not consume a byte from the Inspector pipe to test it.
+        let stdin = io::stdin();
+        if directory_input(&stdin) {
+            eprintln!("lean-report-materials: <stdin> is a directory, cannot continue");
+            return ExitCode::FAILURE;
+        }
         let [spool] = args else {
             eprintln!(
                 "usage: materials.py compact SPOOL_REPORT SPOOL_DIR OUTPUT | stream SPOOL_DIR"
@@ -232,9 +271,9 @@ pub(crate) mod runtime {
         };
         let stdout = io::stdout().lock();
         match stream(
-            &mut io::stdin().lock(),
+            &mut stdin.lock(),
             &mut Replies(stdout.as_fd()),
-            Path::new(spool),
+            &spool_path(spool),
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -264,6 +303,52 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn spool_paths_match_posix_pathlib_without_resolving_parents() {
+            for (arg, expected) in [
+                ("./a//b/./", "a/b"),
+                ("a/../b/", "a/../b"),
+                ("//a/./b", "//a/b"),
+                ("///a////b", "/a/b"),
+                ("/.", "/"),
+                ("//", "//"),
+            ] {
+                assert_eq!(spool_path(OsStr::new(arg)).as_os_str(), expected);
+            }
+            for arg in ["", ".", "./."] {
+                assert_eq!(spool_path(OsStr::new(arg)).join("file").as_os_str(), "file");
+            }
+            let raw = OsStr::from_bytes(b"./a/\xff/");
+            assert_eq!(spool_path(raw).as_os_str().as_bytes(), b"a/\xff");
+        }
+
+        #[test]
+        fn new_spool_with_trailing_dot_accepts_its_first_frame() -> Result<()> {
+            let dir =
+                std::env::temp_dir().join(format!("inspector-spool-{}", uuid::Uuid::new_v4()));
+            let spool = spool_path(dir.join(".").as_os_str());
+            let mut output = Vec::new();
+            stream(&mut b"1\nxdone\n".as_slice(), &mut output, &spool)?;
+            assert_eq!(output, b"ok\ndone\n");
+            assert!(dir.join("0.statement.gz").is_file());
+            fs::remove_dir_all(dir)?;
+            Ok(())
+        }
+
+        #[test]
+        fn directory_is_detected_without_reading_a_frame() -> Result<()> {
+            let dir = File::open(std::env::temp_dir())?;
+            assert!(directory_input(&dir));
+            let (mut reader, mut writer) = std::io::pipe()?;
+            writer.write_all(b"done\n")?;
+            drop(writer);
+            assert!(!directory_input(&reader));
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"done\n");
+            Ok(())
+        }
+
         #[test]
         fn lengths_are_decimal_and_chunk_zero_needs_data() {
             for s in [b"00\n".as_slice(), b"01\n", b"-1\n", b"1", b"1\r\n", b""] {

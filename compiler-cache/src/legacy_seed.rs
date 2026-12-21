@@ -79,6 +79,40 @@ pub fn installation(
     )
 }
 
+/// Requests count keys. Available and missing count distinct digests independently.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.0 == (requested > 0 && (!required || missing == 0)),
+    result.1 == (requested > 0 && complete && !scoped && missing == 0),
+    result.2 == (if result.0 { available } else { 0 }),
+))]
+fn install_outcome(
+    requested: usize,
+    available: usize,
+    missing: usize,
+    required: bool,
+    complete: bool,
+    scoped: bool,
+) -> (bool, bool, usize) {
+    let (commit, recovered) = installation(requested > 0, required, missing > 0, complete, scoped);
+    (commit, recovered, if commit { available } else { 0 })
+}
+
+#[cfg(test)]
+#[test]
+fn installation_distinguishes_commit_from_complete_recovery() {
+    for (requested, available, missing, complete, scoped, expected) in [
+        (0, 0, 0, true, false, (false, false, 0)),
+        (2, 0, 2, true, false, (true, false, 0)),
+        (2, 1, 0, true, true, (true, false, 1)),
+        (2, 1, 0, false, false, (true, false, 1)),
+    ] {
+        assert_eq!(
+            install_outcome(requested, available, missing, false, complete, scoped),
+            expected
+        );
+    }
+}
+
 /// A seed index may name its immutable snapshot only after all required inventories agree.
 #[cfg_attr(verus_keep_ghost, verus_spec(admitted => ensures admitted == (
     complete && owner && entries && fingerprints && sources && coverage
@@ -150,7 +184,7 @@ fn command_layout_sizes_match_seed_policy() {
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        address_membership, complete_seed, identity_wire_reader, installation, plan_wire_reader,
+        address_membership, complete_seed, identity_wire_reader, install_outcome, plan_wire_reader,
         restore_entry, seed_group, seed_shard, wire_reader,
     };
     use crate::digest;
@@ -437,14 +471,14 @@ pub(super) mod runtime {
                 missing.insert(digest);
             }
         }
-        let (commit, complete) = installation(
-            !selected.is_empty(),
+        let (commit, complete, count) = install_outcome(
+            selected.len(),
+            available.len(),
+            missing.len(),
             required,
-            !missing.is_empty(),
             complete,
             scoped,
         );
-        let count = if commit { available.len() } else { 0 };
         let result = json!({"available":count, "missing":missing, "requested":selected.len(), "complete":complete});
         send(writer, &json!({"install":commit, "result":result}))?;
         let timing = receive(reader)?;
@@ -452,6 +486,65 @@ pub(super) mod runtime {
                              "restored":count, "missing":missing.len(), "requested":selected.len(),
                              "extract_seconds":timing["extract_seconds"], "install_seconds":timing["install_seconds"]});
         Ok((result, receipt))
+    }
+
+    #[cfg(test)]
+    mod install_tests {
+        use super::*;
+
+        #[test]
+        fn receipt_counts_keys_and_distinct_digests_separately() {
+            let entries = json!({"a":"x","b":"x","c":"y"});
+            let partial = json!({"a":"x","b":null,"c":"wrong"});
+            for (verified, required, install, restored, missing, complete) in [
+                (&entries, true, true, 2, vec![], true),
+                (&partial, false, true, 1, vec!["x", "y"], false),
+                (&partial, true, false, 0, vec!["x", "y"], false),
+            ] {
+                let plan = json!({"plan":{"entries":entries,"layout":{},"scope":null},
+                                  "require_complete":required});
+                let staged = json!({"verified":verified});
+                let timing = json!({"extract_seconds":0.125,"install_seconds":0.25});
+                let input = format!("{plan}\n{staged}\n{timing}\n");
+                let mut output = Vec::new();
+                let (result, receipt) =
+                    authorize_install(&mut input.as_bytes(), &mut output, true).unwrap();
+                let expected = json!({"available":restored,"missing":missing,
+                                      "requested":3,"complete":complete});
+                assert_eq!(result, expected);
+                let selection = json!({"entries":entries});
+                let decision = json!({"install":install,"result":expected});
+                assert_eq!(output, format!("{selection}\n{decision}\n").as_bytes());
+                assert_eq!(
+                    receipt,
+                    json!({"layer":"shards","status":"restore","complete":complete,
+                           "restored":restored,"missing":missing.len(),"requested":3,
+                           "extract_seconds":0.125,"install_seconds":0.25})
+                );
+            }
+        }
+
+        #[test]
+        fn mismatched_keys_stop_before_install_and_missing_timing_prevents_receipt() {
+            let request = json!({"plan":{"entries":{"a":"x"},"layout":{},"scope":null},
+                                 "require_complete":false});
+            for (key, diagnostic, replies) in [
+                (
+                    "b",
+                    "physical shard observations differ from the restore plan",
+                    1,
+                ),
+                ("a", "cache observation stream closed", 2),
+            ] {
+                let staged = json!({"verified":{(key):"x"}});
+                let input = format!("{request}\n{staged}\n");
+                let mut output = Vec::new();
+                let error =
+                    authorize_install(&mut input.as_bytes(), &mut output, false).unwrap_err();
+                assert_eq!(error.to_string(), diagnostic);
+                assert_eq!(output.iter().filter(|&&b| b == b'\n').count(), replies);
+            }
+        }
     }
 
     pub(crate) fn checkout_install(

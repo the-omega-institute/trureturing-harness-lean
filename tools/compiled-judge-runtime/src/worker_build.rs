@@ -52,7 +52,7 @@ mod native {
     }
 
     const WORKER: Source = Source {
-        revision: "b875c2e4a8d7520167ed3c7834d6483ca0b49229",
+        revision: "97515d9dd098b0a969fa3d58eb619860bdb73fdd",
         lock: "fda3a0425d0f07eca46a3f0b4c15357c7ce056860fa8f176558e3539253ac0ad",
         project: "tools/compiled-judge-runtime",
         paths: &["tools/compiled-judge-runtime"],
@@ -60,7 +60,7 @@ mod native {
     };
 
     const PUBLICATION: Source = Source {
-        revision: "1f60ef907ea0b845491be054e17c537330c70cd4",
+        revision: "f7fcbed6aab6e9026b0165c60d8f1b657ff0de64",
         lock: "c68a992934f7b943cf17edd24e8cc40c2dd95e6daf90f1fe4e41977b6292e053",
         project: "compiler-cache",
         paths: &[

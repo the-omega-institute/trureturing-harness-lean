@@ -2513,28 +2513,88 @@ for line in sys.stdin:
         let active = json!(["publish / coordinate", 12, 2, null, "in_progress"]);
         let nested = json!(["writer / publish / coordinate", 12, 2, null, "in_progress"]);
         let failure = json!(["publish / plan", 12, 2, "failure", null]);
+        let writer = json!(["writer / publish / plan", 12, 1, "success", null]);
+        let newer = json!(["publish / plan", 12, 2, "success", null]);
+        let foreign = json!(["other", 13, 1, null, null]);
+        let zero = json!(["publish / plan", 12, 0, "success", null]);
+        let zero_run = json!(["publish / plan", 0, 1, "success", null]);
+        let coordinate = |run, attempt, conclusion: Option<&str>, status| {
+            json!(["publish / coordinate", run, attempt, conclusion, status])
+        };
+        let wrong_run = coordinate(13, 2, None, "in_progress");
+        let previous_attempt = coordinate(12, 1, None, "in_progress");
+        let queued = coordinate(12, 2, None, "queued");
+        let concluded = coordinate(12, 2, Some("failure"), "in_progress");
+        let max = u64::MAX;
+        let last = json!(["publish / plan", max, max, "success", null]);
+        let previous = json!(["publish / plan", max, max - 1, "success", null]);
+        let consumer = json!(["publish / coordinate", max, max, null, "in_progress"]);
         for (request, expected) in [
-            (json!([12, 1, false, [plan]]), json!(0)),
-            (json!([12, 2, false, [plan]]), json!("wait")),
-            (json!([12, 2, false, [plan, nested]]), json!("wait")),
-            (json!([12, 2, false, [active, plan]]), json!(1)),
+            // History validates even unrelated and superseded rows before selection.
+            (json!([12, 2, true, [foreign]]), json!("invalid")),
+            (json!([12, 2, true, [failure, foreign]]), json!("invalid")),
+            (
+                json!([12, 2, true, [plan, writer, foreign]]),
+                json!("invalid"),
+            ),
+            (json!([12, 2, true, [zero, newer]]), json!("invalid")),
+            (json!([12, 1, true, [plan, active]]), json!("invalid")),
+            (json!([12, 1, false, [plan, foreign]]), json!(0)),
+            // Keep all ties at each exact name's newest attempt and return the original index.
+            (json!([12, 2, true, [plan, plan, newer]]), json!(2)),
+            (json!([12, 2, true, [newer, plan]]), json!(0)),
             (json!([12, 2, true, [plan, active, failure]]), json!("wait")),
             (
                 json!([12, 2, true, [plan, active, failure, failure]]),
                 json!("ambiguous"),
             ),
+            (json!([12, 2, true, [writer, newer]]), json!("ambiguous")),
+            (json!([12, 2, false, [plan, writer]]), json!("ambiguous")),
             (json!([12, 2, false, [plan, plan]]), json!("ambiguous")),
-            (json!([12, 1, true, [plan, active]]), json!("invalid")),
+            // Latest jobs check ambiguity, then success, then the selected plan's identity.
+            (json!([13, 1, false, [failure, zero]]), json!("ambiguous")),
+            (json!([13, 1, false, [failure]]), json!("wait")),
+            (json!([13, 1, true, [failure]]), json!("invalid")),
             (json!([13, 2, false, [plan]]), json!("invalid")),
-            (json!([12, 2, false, [null]]), json!(null)),
+            (json!([12, 1, false, [newer]]), json!("invalid")),
+            (json!([12, 2, false, [zero, active]]), json!("invalid")),
+            (json!([12, 2, false, []]), json!("wait")),
+            // Inherited plans require the matching current coordinate job.
+            (json!([12, 1, false, [plan]]), json!(0)),
+            (json!([12, 2, false, [plan]]), json!("wait")),
+            (json!([12, 2, false, [plan, nested]]), json!("wait")),
+            (json!([12, 2, false, [active, plan]]), json!(1)),
             (json!([12, 2, true, [plan, active]]), json!(0)),
+            (json!([12, 2, true, [writer, active]]), json!("wait")),
+            (json!([12, 2, true, [nested, writer]]), json!(1)),
+            (json!([12, 2, false, [plan, wrong_run]]), json!("wait")),
+            (
+                json!([12, 2, true, [plan, previous_attempt]]),
+                json!("wait"),
+            ),
+            (json!([12, 2, true, [plan, queued]]), json!("wait")),
+            (json!([12, 2, true, [plan, concluded]]), json!(0)),
+            (json!([12, 2, true, [queued, plan, active]]), json!(1)),
+            // Deserialize the entire request before applying any semantic verdict.
+            (json!([12, 2, false, [null]]), json!(null)),
+            (json!([12, 2, true, [foreign, null]]), json!(null)),
+            (json!([12, 2, false, [plan, writer, null]]), json!(null)),
+            (json!([12, -1, true, []]), json!(null)),
+            (json!([0, 0, true, []]), json!("wait")),
+            (json!([0, 1, false, [zero_run]]), json!("invalid")),
+            (json!([12, 0, false, [plan]]), json!("invalid")),
+            (json!([max, max - 1, true, [last]]), json!("invalid")),
+            (json!([max, max, true, [previous, last]]), json!(1)),
+            (json!([max, max, false, [previous]]), json!("wait")),
+            (json!([max, max, false, [consumer, previous]]), json!(1)),
         ] {
             writeln!(input, "{}", json!(["report-plan-job", request])).unwrap();
             let mut line = String::new();
             output.read_line(&mut line).unwrap();
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-                expected
+                expected,
+                "{request}"
             );
         }
         let source = "a".repeat(40);

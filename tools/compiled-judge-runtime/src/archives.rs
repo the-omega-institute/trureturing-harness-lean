@@ -210,6 +210,44 @@ fn plan_attempt(run: u64, current: u64, observed: u64, produced: u64) -> bool {
     run != 0 && run == observed && produced > 0 && produced <= current
 }
 
+enum PlanDecision {
+    Wait,
+    Ambiguous,
+    Invalid,
+    CheckConsumer(usize),
+}
+
+// Only the all-jobs history pass rejects bad attempts before resolving ties.
+// A current, unsuccessful plan must still wait even if its identity is bad.
+#[cfg_attr(verus_keep_ghost, verus_spec(decision => ensures
+    (decision == PlanDecision::Ambiguous) <==> duplicate,
+    (decision == PlanDecision::Wait) <==>
+        (!duplicate && (first.is_none() || !first.unwrap().3)),
+    (decision == PlanDecision::Invalid) <==>
+        (!duplicate && first.is_some() && first.unwrap().3 &&
+         !(0 < run == first.unwrap().1 && 0 < first.unwrap().2 <= current)),
+    (!duplicate && first.is_some() && first.unwrap().3 &&
+        0 < run == first.unwrap().1 && 0 < first.unwrap().2 <= current)
+        ==> decision == PlanDecision::CheckConsumer(first.unwrap().0),
+))]
+fn plan_decision(
+    run: u64,
+    current: u64,
+    first: Option<(usize, u64, u64, bool)>,
+    duplicate: bool,
+) -> PlanDecision {
+    if duplicate {
+        return PlanDecision::Ambiguous;
+    }
+    match first {
+        Some((index, id, produced, true)) if plan_attempt(run, current, id, produced) => {
+            PlanDecision::CheckConsumer(index)
+        }
+        Some((_, _, _, true)) => PlanDecision::Invalid,
+        _ => PlanDecision::Wait,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
     allowed <==> (0 < produced <= current && (produced == current || active)),
 ))]
@@ -676,18 +714,23 @@ mod native {
                 matches!(name.as_str(), "publish / plan" | "writer / publish / plan")
                     && (!history || newest.get(name) == Some(produced))
             });
-        let Some((index, (name, id, produced, conclusion, _))) = plans.next() else {
-            return Ok(json!("wait"));
+        let first = plans.next();
+        let duplicate = first.is_some() && plans.next().is_some();
+        let observation = first.map(|(index, (_, id, produced, conclusion, _))| {
+            (
+                index,
+                *id,
+                *produced,
+                !duplicate && conclusion.as_deref() == Some("success"),
+            )
+        });
+        let index = match super::plan_decision(run, attempt, observation, duplicate) {
+            super::PlanDecision::Wait => return Ok(json!("wait")),
+            super::PlanDecision::Ambiguous => return Ok(json!("ambiguous")),
+            super::PlanDecision::Invalid => return Ok(json!("invalid")),
+            super::PlanDecision::CheckConsumer(index) => index,
         };
-        if plans.next().is_some() {
-            return Ok(json!("ambiguous"));
-        }
-        if conclusion.as_deref() != Some("success") {
-            return Ok(json!("wait"));
-        }
-        if !super::plan_attempt(run, attempt, *id, *produced) {
-            return Ok(json!("invalid"));
-        }
+        let (name, _, produced, ..) = &jobs[index];
         let consumer = format!("{}coordinate", name.trim_end_matches("plan"));
         let active = jobs.iter().any(|(job, id, current, _, status)| {
             job == &consumer

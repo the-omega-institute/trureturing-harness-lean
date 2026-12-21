@@ -2671,6 +2671,50 @@ for line in sys.stdin:
         assert!(child.wait().unwrap().success());
     }
 
+    fn report_unit_writes() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut rows = vec![json!([["A"], ["B"]])];
+        rows.extend(vec![json!([["A"], []]); 16]);
+        rows.push(json!([["C"], []]));
+        rows.push(json!([["B", "B"], ["A"]]));
+        let mut broken = rows.clone();
+        broken.push(json!([null, []]));
+        for request in [
+            json!([[], [], []]),
+            json!([rows, ["A", "B"], ["A"]]),
+            json!([broken, ["A", "B"], ["A"]]),
+            json!([rows, [], []]),
+            json!([[[["A"], ["A"]]], ["A"], ["A"]]),
+        ] {
+            writeln!(input, "{}", json!(["report-unit-writes", request])).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(
+            replies,
+            [
+                json!([]),
+                json!([(1..=16).collect::<Vec<_>>(), [18]]),
+                json!({"batches": [(1..=16).collect::<Vec<_>>()], "error_at": 19}),
+                json!([]),
+                json!([[0]])
+            ]
+        );
+    }
+
     fn report_unit_rows() {
         use serde_json::json;
         let f = Fixture::new();
@@ -2959,6 +3003,7 @@ for line in sys.stdin:
             published_report_selection,
             compiler_owner_selection,
             report_unit_rows,
+            report_unit_writes,
             report_cache_inventory,
             report_address_page,
             report_dispatch,

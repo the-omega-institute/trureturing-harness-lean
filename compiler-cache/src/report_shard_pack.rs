@@ -1,0 +1,527 @@
+//! Report-only branch of lean_module_shards.pack_shard.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (!unsafe_path && regular),
+))]
+fn available(unsafe_path: bool, regular: bool) -> bool {
+    !unsafe_path && regular
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (device && inode && length && modified && changed),
+))]
+fn unchanged(device: bool, inode: bool, length: bool, modified: bool, changed: bool) -> bool {
+    device && inode && length && modified && changed
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (archive && hash && trace),
+))]
+fn complete(archive: bool, hash: bool, trace: bool) -> bool {
+    archive && hash && trace
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod runtime {
+    use super::{available, complete, unchanged};
+    use crate::checkpoint_archive::runtime::{pad, write_header};
+    use crate::inspector_prepare::runtime::io_message;
+    use crate::module_promotion::runtime::Scratch;
+    use crate::report_shard_projection::runtime::publication_evidence;
+    use crate::report_shard_verify::runtime::verify_report;
+    use flate2::{Compression, GzBuilder};
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::fs::{self, File, Metadata};
+    use std::io::{self, Read, Seek, Write};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    #[derive(Deserialize)]
+    pub(crate) struct Request {
+        root: PathBuf,
+        modules: BTreeMap<String, Value>,
+        members: Vec<String>,
+        output: PathBuf,
+        fingerprint: String,
+        #[serde(default)]
+        report_facts: BTreeSet<String>,
+        assembly: Option<Value>,
+    }
+
+    #[derive(Deserialize)]
+    struct Module {
+        source: PathBuf,
+        build: String,
+        report: bool,
+        report_utility: Option<Value>,
+    }
+
+    fn paths(name: &str) -> [String; 3] {
+        [".zip", ".zip.hash", ".zip.trace"].map(|s| format!("lean-inspector/modules/{name}{s}"))
+    }
+
+    fn fact_path(name: &str) -> Result<String> {
+        if !name.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return Err(format!("invalid Report facts module: {name}").into());
+        }
+        Ok(format!("lean-inspector/report-facts/{name}.json.gz"))
+    }
+
+    fn posix(path: &str) -> String {
+        let parts = path
+            .split('/')
+            .filter(|p| !matches!(*p, "" | "."))
+            .collect::<Vec<_>>()
+            .join("/");
+        if path.starts_with("//") && !path.starts_with("///") {
+            format!("//{parts}")
+        } else if path.starts_with('/') {
+            format!("/{parts}")
+        } else if parts.is_empty() {
+            ".".to_owned()
+        } else {
+            parts
+        }
+    }
+
+    fn unsafe_path(build: &Path, relative: &str) -> bool {
+        let file = build.join(relative);
+        file.is_symlink()
+            || Path::new(relative).ancestors().skip(1).any(|parent| {
+                let parent = build.join(parent);
+                parent.is_symlink() || (parent.exists() && !parent.is_dir())
+            })
+    }
+
+    fn identical(left: &Metadata, right: &Metadata) -> bool {
+        unchanged(
+            left.dev() == right.dev(),
+            left.ino() == right.ino(),
+            left.len() == right.len(),
+            (left.mtime(), left.mtime_nsec()) == (right.mtime(), right.mtime_nsec()),
+            (left.ctime(), left.ctime_nsec()) == (right.ctime(), right.ctime_nsec()),
+        )
+    }
+
+    // The compiler-only reader puts optional local traces in localTraces.
+    // Report traces must be verified and a bad one must fail the whole group.
+    fn verify_lake(root: &Path, hashes: &[(PathBuf, String)], traces: &[PathBuf]) -> Result<()> {
+        let dir = Scratch::named(&std::env::temp_dir(), &uuid::Uuid::new_v4().to_string())?;
+        let reader = std::path::absolute(dir.0.join("ModuleArtifactHashes.lean"))?;
+        fs::write(&reader, include_bytes!("../ModuleArtifactHashes.lean"))?;
+        let files: Vec<_> = hashes.iter().map(|(path, _)| path).collect();
+        let request = json!({"files":files, "traces":traces, "localTraces":[]});
+        let mut child = Command::new("lean")
+            .current_dir(root)
+            .arg("--run")
+            .arg(reader)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let bytes = serde_json::to_vec(&request)?;
+        let mut stdin = child.stdin.take().ok_or("missing Lean reader input")?;
+        let output = std::thread::scope(|scope| -> Result<_> {
+            let writer = scope.spawn(move || stdin.write_all(&bytes));
+            let output = child.wait_with_output()?;
+            if let Err(e) = writer.join().map_err(|_| "Lean request writer failed")? {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(e.into());
+                }
+            }
+            Ok(output)
+        })?;
+        let stdout = String::from_utf8(output.stdout)?;
+        if !output.status.success() {
+            return Err(format!(
+                "Lake artifact or report trace verification failed: {}{stdout}",
+                String::from_utf8(output.stderr)?
+            )
+            .into());
+        }
+        let mut readings = stdout.lines();
+        for (path, expected) in hashes {
+            let actual = readings
+                .next()
+                .ok_or("zip() argument 2 is shorter than argument 1")?;
+            if actual != expected {
+                return Err(
+                    format!("artifact differs from its Lake trace: {}", path.display()).into(),
+                );
+            }
+        }
+        if readings.next().is_some() {
+            return Err("zip() argument 2 is longer than argument 1".into());
+        }
+        Ok(())
+    }
+
+    fn checked_files(
+        req: &Request,
+        build: &Path,
+        names: &[&str],
+        modules: &BTreeMap<&str, Module>,
+    ) -> Result<BTreeMap<String, Metadata>> {
+        if build.is_symlink() || req.root.join(".lake").is_symlink() {
+            return Err("unsafe build directory".into());
+        }
+        let mut files = BTreeMap::new();
+        for name in names {
+            for path in paths(name) {
+                let file = build.join(&path);
+                if unsafe_path(build, &path) {
+                    return Err(format!("unsafe compiler artifact: {path}").into());
+                }
+                if file.is_file() {
+                    files.insert(path, file.metadata()?);
+                }
+            }
+        }
+        let mut hashes = Vec::new();
+        let mut traces = Vec::new();
+        for &name in names {
+            let [archive, hash, trace] = paths(name);
+            if !complete(
+                files.contains_key(&archive),
+                files.contains_key(&hash),
+                files.contains_key(&trace),
+            ) {
+                return Err(format!("missing module report, hash or trace: {name}").into());
+            }
+            let m = &modules[name];
+            let (expected, _) =
+                verify_report(&req.root, build, name, &m.source, m.report_utility.as_ref())?;
+            hashes.push((std::path::absolute(build.join(archive))?, expected));
+            traces.push(std::path::absolute(build.join(trace))?);
+        }
+        verify_lake(&req.root, &hashes, &traces)?;
+        for name in &req.report_facts {
+            let path = fact_path(name)?;
+            let file = build.join(&path);
+            if !available(unsafe_path(build, &path), file.is_file()) {
+                return Err(format!("missing or unsafe Report facts for {name}").into());
+            }
+            files.insert(path, file.metadata()?);
+        }
+        Ok(files)
+    }
+
+    #[derive(Serialize)]
+    struct Row<'a, P> {
+        build: &'a str,
+        paths: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        report_facts: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        classification: Option<P>,
+        report: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compiler_assembly: Option<&'a Value>,
+    }
+
+    fn ascii_json(document: &impl Serialize) -> Result<Vec<u8>> {
+        let json = serde_json::to_string(document)?;
+        let mut bytes = Vec::with_capacity(json.len());
+        for unit in json.encode_utf16() {
+            if unit < 127 {
+                bytes.push(unit as u8);
+            } else {
+                write!(bytes, "\\u{unit:04x}")?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn append_file(
+        out: &mut impl Write,
+        build: &Path,
+        path: &str,
+        verified: &Metadata,
+    ) -> Result<u64> {
+        let file = build.join(path);
+        let mut source = File::open(&file).map_err(|e| io_message(&e, &file))?;
+        let before = source.metadata()?;
+        let changed = || format!("compiler artifact changed during packing: {path}");
+        if !identical(&before, verified) {
+            return Err(changed().into());
+        }
+        let size = before.len();
+        let prefix = write_header(out, path, before.mode() & 0o777, size)?;
+        if io::copy(&mut Read::by_ref(&mut source).take(size), out)? != size {
+            return Err("unexpected end of data".into());
+        }
+        let padding = pad(out, size)?;
+        if !identical(&source.metadata()?, verified) {
+            return Err(changed().into());
+        }
+        Ok(prefix + size + padding)
+    }
+
+    fn archive<P: Serialize>(
+        req: &Request,
+        build: &Path,
+        files: &BTreeMap<String, Metadata>,
+        index: &BTreeMap<&str, Row<'_, P>>,
+    ) -> Result<Value> {
+        let manifest = ascii_json(index)?;
+        let parent = req.output.parent().ok_or("missing output directory")?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::create_dir_all(parent)?;
+        let tmp = Scratch::named(parent, &uuid::Uuid::new_v4().to_string())?;
+        let candidate = tmp.0.join("shard.tar.gz");
+        let mut raw = File::create(&candidate)?;
+        let mut out = GzBuilder::new()
+            .filename(req.fingerprint.as_bytes())
+            .mtime(0)
+            .write(&mut raw, Compression::fast());
+        let len = manifest.len() as u64;
+        let mut total = write_header(&mut out, "shard-members.json", 0o644, len)?;
+        out.write_all(&manifest)?;
+        total += len + pad(&mut out, len)?;
+        out.flush()?;
+        let mut sizes = BTreeMap::new();
+        for (name, row) in index {
+            let start = out.get_mut().stream_position()?;
+            for path in &row.paths {
+                total += append_file(&mut out, build, path, &files[path])?;
+            }
+            out.flush()?;
+            sizes.insert(name, out.get_mut().stream_position()? - start);
+        }
+        // Two zero blocks followed by padding to a full Python tarfile record.
+        let blocks = 1024 + (10240 - (total + 1024) % 10240) % 10240;
+        out.write_all(&[0; 11264][..blocks as usize])?;
+        out.finish()?;
+        drop(raw);
+        let mut digest = Sha256::new();
+        let bytes = io::copy(&mut File::open(&candidate)?, &mut digest)?;
+        let descriptor = json!({
+            "sha256":format!("{:x}",digest.finalize()),"bytes":bytes,
+            "members":index.keys().collect::<Vec<_>>(),"module_sizes":sizes,"artifact_kind":"report"
+        });
+        fs::rename(candidate, &req.output)?;
+        Ok(descriptor)
+    }
+
+    pub(crate) fn pack(req: Request) -> Result<Value> {
+        if req.fingerprint.len() != 64
+            || !req
+                .fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid module shard fingerprint".into());
+        }
+        let mut seen = HashSet::new();
+        let names: Vec<_> = req
+            .members
+            .iter()
+            .map(String::as_str)
+            .filter(|n| seen.insert(*n))
+            .collect();
+        if names.is_empty() {
+            return Err("empty module shard".into());
+        }
+        for name in &names {
+            if !req.modules.contains_key(*name) {
+                return Err(format!("'{name}'").into());
+            }
+        }
+        let mut modules = BTreeMap::new();
+        for &name in &names {
+            let mut module: Module = serde_json::from_value(req.modules[name].clone())?;
+            module.build = posix(&module.build);
+            modules.insert(name, module);
+        }
+        if names.iter().any(|name| !modules[*name].report) {
+            return Err("report-only archive includes a module without a report".into());
+        }
+        if req.report_facts.iter().any(|n| !seen.contains(n.as_str())) {
+            return Err("Report facts must belong to this Report unit".into());
+        }
+        let build = req.root.join(".lake/build");
+        let files = checked_files(&req, &build, &names, &modules)?;
+        let mut index = BTreeMap::new();
+        let mut ordered = names;
+        ordered.sort_unstable();
+        for name in ordered {
+            let mut paths = paths(name).to_vec();
+            let facts = req.report_facts.contains(name);
+            if facts {
+                paths.push(fact_path(name)?);
+            }
+            let classification = publication_evidence(&build, name, &build.join(&paths[0]));
+            paths.sort_unstable();
+            index.insert(
+                name,
+                Row {
+                    build: &modules[name].build,
+                    paths,
+                    report_facts: facts.then_some(true),
+                    classification,
+                    report: true,
+                    compiler_assembly: if index.is_empty() {
+                        req.assembly.as_ref()
+                    } else {
+                        None
+                    },
+                },
+            );
+        }
+        archive(&req, &build, &files, &index)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        fn temp() -> Result<Scratch> {
+            Scratch::named(&std::env::temp_dir(), &uuid::Uuid::new_v4().to_string())
+        }
+
+        fn request(root: &Path) -> Request {
+            serde_json::from_value(json!({
+                "root":root,"modules":{"A":{"source":"A.lean","build":"build","report":true}},
+                "members":["A"],"output":root.join("out"),"fingerprint":"a".repeat(64)
+            }))
+            .unwrap()
+        }
+
+        #[test]
+        fn missing_or_unsafe_input_preserves_prior_output() -> Result<()> {
+            let dir = temp()?;
+            let req = request(&dir.0);
+            fs::write(&req.output, "prior")?;
+            let fail = || pack(request(&dir.0)).unwrap_err().to_string();
+            assert_eq!(fail(), "missing module report, hash or trace: A");
+            let build = dir.0.join(".lake/build");
+            fs::create_dir_all(&build)?;
+            symlink("absent", build.join("lean-inspector"))?;
+            assert!(fail().starts_with("unsafe compiler artifact: "));
+            assert_eq!(fs::read(&req.output)?, b"prior");
+            Ok(())
+        }
+
+        #[test]
+        fn request_checks_precede_filesystem_admission() {
+            let mut req = request(Path::new("."));
+            req.fingerprint.clear();
+            req.members.clear();
+            assert_eq!(
+                pack(req).unwrap_err().to_string(),
+                "invalid module shard fingerprint"
+            );
+            let mut req = request(Path::new("."));
+            req.report_facts.insert("B".into());
+            req.modules.get_mut("A").unwrap()["report"] = json!(false);
+            assert_eq!(
+                pack(req).unwrap_err().to_string(),
+                "report-only archive includes a module without a report"
+            );
+        }
+
+        #[test]
+        fn ascii_wire_includes_del_and_utf16_surrogates() -> Result<()> {
+            assert_eq!(ascii_json(&"\u{7f}\u{10000}")?, br#""\u007f\ud800\udc00""#);
+            Ok(())
+        }
+
+        #[test]
+        fn changed_inode_and_mid_write_changes_are_detected() -> Result<()> {
+            let dir = temp()?;
+            let path = dir.0.join("item");
+            fs::write(&path, b"first")?;
+            let verified = path.metadata()?;
+            fs::rename(&path, dir.0.join("old"))?;
+            fs::write(&path, b"other")?;
+            let failed = |e: Box<dyn std::error::Error>| {
+                assert_eq!(
+                    e.to_string(),
+                    "compiler artifact changed during packing: item"
+                )
+            };
+            failed(append_file(&mut Vec::new(), &dir.0, "item", &verified).unwrap_err());
+            struct Append<'a>(&'a Path);
+            impl Write for Append<'_> {
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    File::options().append(true).open(self.0)?.write_all(b"+")?;
+                    Ok(buf.len())
+                }
+            }
+            failed(append_file(&mut Append(&path), &dir.0, "item", &path.metadata()?).unwrap_err());
+            Ok(())
+        }
+
+        #[test]
+        fn module_boundaries_and_fingerprint_are_part_of_the_stream() -> Result<()> {
+            let dir = temp()?;
+            let req = request(&dir.0);
+            let mut files = BTreeMap::new();
+            let mut index = BTreeMap::new();
+            for name in ["B", "A"] {
+                let path = dir.0.join(name);
+                fs::write(&path, name)?;
+                files.insert(name.to_string(), path.metadata()?);
+                index.insert(
+                    name,
+                    Row::<Value> {
+                        build: "build",
+                        paths: vec![name.into()],
+                        report_facts: None,
+                        classification: None,
+                        report: true,
+                        compiler_assembly: None,
+                    },
+                );
+            }
+            let row = archive(&req, &dir.0, &files, &index)?;
+            assert_eq!(row["members"], json!(["A", "B"]));
+            assert_eq!(row["bytes"], req.output.metadata()?.len());
+            for name in ["A", "B"] {
+                assert!(row["module_sizes"][name].as_u64().unwrap() > 0);
+            }
+            let raw = fs::read(&req.output)?;
+            assert_eq!(&raw[10..74], req.fingerprint.as_bytes());
+            let mut tar = Vec::new();
+            flate2::read::GzDecoder::new(raw.as_slice()).read_to_end(&mut tar)?;
+            assert_eq!(tar.len(), 10240);
+            assert!(tar[3072..].iter().all(|b| *b == 0));
+            Ok(())
+        }
+
+        #[test]
+        fn facts_require_a_registered_name_and_build_paths_are_posix() {
+            for name in ["Bad.Name+", ".A", "A..B", "A.", "bad/name"] {
+                assert_eq!(
+                    fact_path(name).unwrap_err().to_string(),
+                    format!("invalid Report facts module: {name}")
+                );
+            }
+            assert!(fact_path("A_1.b-c").is_ok());
+            assert_eq!(posix("./lib//lean/./A/"), "lib/lean/A");
+            assert_eq!(posix("."), ".");
+            assert_eq!(posix("//server/../x/"), "//server/../x");
+        }
+    }
+}

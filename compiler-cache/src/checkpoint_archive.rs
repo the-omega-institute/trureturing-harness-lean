@@ -227,23 +227,22 @@ pub(crate) mod runtime {
         }
     }
 
-    fn pad(out: &mut impl Write, size: u64) -> Result<u64> {
+    pub(crate) fn pad(out: &mut impl Write, size: u64) -> Result<u64> {
         let n = (512 - size % 512) % 512;
         out.write_all(&[0; 512][..n as usize])?;
         Ok(n)
     }
 
-    fn write_entry(
+    pub(crate) fn write_header(
         out: &mut impl Write,
         name: &str,
-        mut input: File,
-        meta: &fs::Metadata,
+        mode: u32,
+        size: u64,
     ) -> Result<u64> {
         let mut extension = String::new();
         if name.len() > 100 || !name.is_ascii() {
             extension.push_str(&pax_record("path", name));
         }
-        let size = meta.len();
         let mut stored = size;
         if size >= 1 << 33 {
             extension.push_str(&pax_record("size", &size.to_string()));
@@ -256,13 +255,24 @@ pub(crate) mod runtime {
             out.write_all(extension.as_bytes())?;
             bytes += 512 + len + pad(out, len)?;
         }
-        out.write_all(header(name, meta.mode() & 0o777, stored, b'0').as_bytes())?;
+        out.write_all(header(name, mode, stored, b'0').as_bytes())?;
+        Ok(bytes + 512)
+    }
+
+    fn write_entry(
+        out: &mut impl Write,
+        name: &str,
+        mut input: File,
+        meta: &fs::Metadata,
+    ) -> Result<u64> {
+        let size = meta.len();
+        let bytes = write_header(out, name, meta.mode() & 0o777, size)?;
         let copied = io::copy(&mut (&mut input).take(size), out)?;
         let after = input.metadata()?;
         if copied != size || after.len() != size || after.modified()? != meta.modified()? {
             return Err(format!("compiler output changed while packing: {name}").into());
         }
-        Ok(bytes + 512 + size + pad(out, size)?)
+        Ok(bytes + size + pad(out, size)?)
     }
 
     pub(crate) fn pack(

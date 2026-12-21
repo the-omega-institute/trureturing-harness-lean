@@ -175,6 +175,13 @@ mod shard_plan;
 #[path = "../report_matrix.rs"]
 mod report_matrix;
 
+#[path = "../report_shard_pack.rs"]
+mod report_shard_pack;
+#[path = "../report_shard_projection.rs"]
+mod report_shard_projection;
+#[path = "../report_shard_verify.rs"]
+mod report_shard_verify;
+
 #[path = "../source_graph.rs"]
 mod source_graph;
 
@@ -770,6 +777,9 @@ fn request<T: DeserializeOwned>() -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
+        [command] if command == "pack-report-shard" => {
+            Ok(report_shard_pack::runtime::pack(request()?)?)
+        }
         [command, root, version, module, admission] if command == "checkout" => {
             Ok(serde_json::to_value(checkout(
                 Path::new(root),

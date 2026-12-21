@@ -1,0 +1,775 @@
+//! Validate a single Report artifact before the shard-wide Lake hash pass.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (text.len() == 16 && forall|i: int| 0 <= i < text.len() ==>
+        (48 <= #[trigger] text@[i] <= 57 || 97 <= text@[i] <= 102)),
+))]
+fn lake_hash(text: &[u8]) -> bool {
+    if text.len() != 16 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= text.len(),
+            forall|j: int| 0 <= j < i ==>
+                (48 <= #[trigger] text@[j] <= 57 || 97 <= text@[j] <= 102),
+        decreases text.len() - i,
+    ))]
+    while i < text.len() {
+        let c = text[i];
+        if !matches!(c, 48..=57 | 97..=102) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (module && path && evidence && fields),
+))]
+fn obligation_matches(module: bool, path: bool, evidence: bool, fields: bool) -> bool {
+    module && path && evidence && fields
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (!directory && (if outer { kind == 0 || kind == 0o100000u32 } else { kind != 0o120000u32 })),
+))]
+fn member_type(outer: bool, directory: bool, kind: u32) -> bool {
+    !directory
+        && if outer {
+            kind == 0 || kind == 0o100000
+        } else {
+            kind != 0o120000
+        }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod runtime {
+    use super::{lake_hash, member_type, obligation_matches};
+    use crate::inspector_child::digest;
+    use crate::inspector_module::runtime::{MATERIALS, ORIGIN, RAW};
+    use crate::inspector_prepare::runtime::{io_message, read_json};
+    use crate::{inspector_material, inspector_rows};
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::{self, File};
+    use std::io::{self, Read, Seek};
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use zip::ZipArchive;
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn read(path: &Path) -> Result<Vec<u8>> {
+        fs::read(path).map_err(|e| io_message(&e, path).into())
+    }
+
+    fn trace(directory: &Path, name: &str) -> Result<String> {
+        let data = read(&directory.join(format!("{name}.zip.trace")))?;
+        let doc = read_json(&data).map_err(|e| {
+            if let Some(key) = e.to_string().strip_prefix("duplicate JSON field: ") {
+                format!("lean-report-inputs.json: {key}: duplicate JSON field").into()
+            } else {
+                e
+            }
+        })?;
+        let hash = doc["outputs"].as_str().and_then(|s| s.strip_suffix(".zip"));
+        let dep = doc["depHash"].as_str();
+        match (hash, dep) {
+            (Some(hash), Some(dep))
+                if lake_hash(hash.as_bytes())
+                    && lake_hash(dep.as_bytes())
+                    && read(&directory.join(format!("{name}.zip.hash")))? == hash.as_bytes() =>
+            {
+                return Ok(hash.to_owned());
+            }
+            _ => {}
+        }
+        Err(format!("invalid Lake report trace or hash for {name}").into())
+    }
+
+    fn safe_file(root: &Path, relative: &Path) -> bool {
+        let path = root.join(relative);
+        !path.is_symlink()
+            && !root.is_symlink()
+            && relative.ancestors().skip(1).all(|parent| {
+                let p = root.join(parent);
+                !p.is_symlink() && (!p.exists() || p.is_dir())
+            })
+            && path.is_file()
+    }
+
+    fn check_report_utility(
+        root: &Path,
+        name: &str,
+        row: &Value,
+        source: &Path,
+        utility: Option<&Value>,
+    ) -> Result<()> {
+        let evidence = &row["utility_refutation"];
+        let Some(utility) = utility.filter(|v| !v.is_null()) else {
+            if !evidence.is_null() {
+                return Err(format!("unexpected report utility evidence: {name}").into());
+            }
+            return Ok(());
+        };
+        let field = |key: &str| utility.get(key).ok_or_else(|| format!("'{key}'"));
+        let module = field("resultModule")? == name;
+        let path = module && field("modulePath")?.as_str() == source.to_str();
+        let mut fields = true;
+        if path && !evidence.is_null() {
+            for (key, target) in [
+                ("claimGid", "claim_gid"),
+                ("claimSourcePath", "claim_source_path"),
+                ("claimSourceSha256", "claim_source_sha256"),
+                ("resultGid", "result_gid"),
+            ] {
+                if field(key)? != &evidence[target] {
+                    fields = false;
+                    break;
+                }
+            }
+        }
+        if !obligation_matches(module, path, !evidence.is_null(), fields) {
+            return Err(
+                format!("report utility differs from its current obligation: {name}").into(),
+            );
+        }
+        let claim = evidence["claim_source_path"]
+            .as_str()
+            .ok_or("invalid typed refutation")?;
+        if claim.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(format!("invalid member path: {claim}").into());
+        }
+        if !safe_file(root, Path::new(claim))
+            || format!("sha256:{}", digest(&root.join(claim))?) != evidence["claim_source_sha256"]
+        {
+            return Err(format!("stale or unsafe report utility claim source: {name}").into());
+        }
+        Ok(())
+    }
+
+    struct Bundle {
+        file: File,
+        zip: ZipArchive<File>,
+    }
+
+    impl Bundle {
+        fn open(file: File, name: &str) -> Result<Self> {
+            let zip = ZipArchive::new(file.try_clone()?)
+                .map_err(|_| format!("invalid report ZIP for {name}"))?;
+            Ok(Self { file, zip })
+        }
+
+        fn check_type(&mut self, key: &str, outer: bool, name: &str) -> Result<()> {
+            let entry = self
+                .zip
+                .by_name_raw(key.as_bytes())
+                .map_err(|_| format!("invalid report ZIP for {name}"))?;
+            let kind = (entry.external_attributes() >> 16) & 0o170000;
+            if !member_type(outer, key.ends_with('/'), kind) {
+                return Err(if outer {
+                    "nonregular native artifact member"
+                } else {
+                    "nonregular material"
+                }
+                .into());
+            }
+            if entry.encrypted() {
+                return Err(if outer {
+                    "encrypted native artifact member"
+                } else {
+                    "encrypted material"
+                }
+                .into());
+            }
+            Ok(())
+        }
+
+        fn with_member<T>(
+            &mut self,
+            key: &str,
+            name: &str,
+            work: impl FnOnce(&mut dyn Read) -> Result<T>,
+        ) -> Result<T> {
+            let invalid = || format!("invalid report ZIP for {name}");
+            let mut entry = self.zip.by_name(key).map_err(|_| invalid())?;
+            // ZipFile.open compares the local name to the central-directory name.
+            let offset = entry.header_start();
+            let mut local = [0u8; 30];
+            self.file
+                .read_exact_at(&mut local, offset)
+                .map_err(|_| invalid())?;
+            let len = u16::from_le_bytes([local[26], local[27]]) as usize;
+            let mut bytes = vec![0; len];
+            self.file
+                .read_exact_at(&mut bytes, offset.checked_add(30).ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            if bytes != key.as_bytes() {
+                return Err(invalid().into());
+            }
+            let result = work(&mut entry).map_err(|e| {
+                if e.is::<io::Error>() {
+                    invalid().into()
+                } else {
+                    e
+                }
+            })?;
+            if entry.read(&mut [0]).map_err(|_| invalid())? != 0 {
+                return Err(invalid().into());
+            }
+            Ok(result)
+        }
+
+        fn document(&mut self, key: &str, name: &str) -> Result<Vec<u8>> {
+            self.with_member(key, name, |reader| {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+        }
+
+        fn outer(path: &Path, name: &str) -> Result<Self> {
+            let file = File::open(path).map_err(|e| io_message(&e, path))?;
+            let mut bundle = Self::open(file, name)?;
+            let expected = [RAW, MATERIALS, ORIGIN];
+            if bundle.zip.has_duplicate_names()
+                || bundle.zip.len() != expected.len()
+                || bundle
+                    .zip
+                    .file_names()
+                    .any(|key| !key.is_ok_and(|s| expected.contains(&s.as_ref())))
+            {
+                return Err("invalid native artifact members".into());
+            }
+            for key in expected {
+                bundle.check_type(key, true, name)?;
+            }
+            Ok(bundle)
+        }
+
+        fn unpack(path: &Path, name: &str) -> Result<(Vec<u8>, Self, Vec<u8>)> {
+            let mut bundle = Self::outer(path, name)?;
+            let raw = bundle.document(RAW, name)?;
+            let temp =
+                std::env::temp_dir().join(format!("report-materials-{}", uuid::Uuid::new_v4()));
+            let mut spool = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            fs::remove_file(&temp)?;
+            bundle.with_member(MATERIALS, name, |reader| {
+                io::copy(reader, &mut spool)?;
+                Ok(())
+            })?;
+            let origin = bundle.document(ORIGIN, name)?;
+            spool.rewind()?;
+            let materials = Self::open(spool, name)?;
+            if materials.zip.has_duplicate_names() {
+                return Err("duplicate, missing, or unreferenced material".into());
+            }
+            Ok((raw, materials, origin))
+        }
+
+        fn materials(&mut self, name: &str, row: &Value) -> Result<()> {
+            let missing = "duplicate, missing, or unreferenced material";
+            let source = row["source_path"].as_str().ok_or("invalid source path")?;
+            let mut references = BTreeMap::<String, Vec<&Value>>::new();
+            let mut order = Vec::new();
+            for decl in row["declarations"]
+                .as_array()
+                .ok_or("invalid declarations")?
+            {
+                let digest = decl["type_sha256"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("sha256:"))
+                    .ok_or(missing)?;
+                let key = format!("sha256/{digest}");
+                references
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        order.push(key);
+                        Vec::new()
+                    })
+                    .push(decl);
+            }
+            let available: BTreeSet<_> = self
+                .zip
+                .file_names()
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| format!("invalid report ZIP for {name}"))?;
+            if order.iter().any(|key| !available.contains(key.as_str())) {
+                return Err(missing.into());
+            }
+            // Every declaration is bound separately, even with shared material.
+            for key in order {
+                self.check_type(&key, false, name)?;
+                for declaration in &references[&key] {
+                    self.with_member(&key, name, |mut reader| {
+                        inspector_material::validate(&mut reader, source, declaration)
+                    })?;
+                }
+            }
+            if references.len() != self.zip.len() {
+                return Err(missing.into());
+            }
+            Ok(())
+        }
+    }
+
+    fn exact(value: &Value, fields: &[&str]) -> bool {
+        value
+            .as_object()
+            .is_some_and(|v| v.len() == fields.len() && fields.iter().all(|k| v.contains_key(*k)))
+    }
+
+    fn origin_projection(raw: &[u8], origin: &[u8], row: &Value) -> Result<Value> {
+        let mut record = read_json(origin)?;
+        if !exact(
+            &record,
+            &[
+                "module",
+                "report_sha256",
+                "input_projection",
+                "producer_sources_sha256",
+                "inspector_executable_sha256",
+            ],
+        ) {
+            return Err("module production origin has unexpected fields".into());
+        }
+        let projection = &record["input_projection"];
+        let name = row["module"]
+            .as_str()
+            .ok_or("invalid or duplicate module/source binding")?;
+        if !inspector_rows::runtime::projection(projection, &row["module"]) {
+            if !exact(projection, &["schema", "module", "inputs"]) {
+                return Err("judge input projection has unexpected fields".into());
+            }
+            if projection["schema"] != "stratalint-judge-input-projection-v1"
+                || projection["module"] != name
+                || !projection["inputs"].is_array()
+            {
+                return Err(format!("contract.discovery:invalid_projection:{name}").into());
+            }
+            if projection["inputs"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|entry| !exact(entry, &["type", "owner", "name"]))
+            }) {
+                return Err("judge input projection entry has unexpected fields".into());
+            }
+            return Err(format!("contract.discovery:invalid_projection_entry:{name}").into());
+        }
+        inspector_rows::validate_origin(raw, origin, row)?;
+        Ok(record["input_projection"].take())
+    }
+
+    fn sorted_strings(value: &Value) -> bool {
+        value.as_array().is_some_and(|values| {
+            values.iter().all(Value::is_string)
+                && values.windows(2).all(|w| w[0].as_str() < w[1].as_str())
+        })
+    }
+
+    fn row_diagnostic(row: &Value) -> &'static str {
+        let mut fields = vec![
+            "module",
+            "source_path",
+            "source_sha256",
+            "imports",
+            "declarations",
+        ];
+        fields.extend(
+            [
+                "information_registration_errors",
+                "information_templates",
+                "utility_refutation",
+            ]
+            .into_iter()
+            .filter(|key| row.get(*key).is_some()),
+        );
+        if !exact(row, &fields) {
+            return "module has unexpected fields";
+        }
+        if !["module", "source_path"]
+            .iter()
+            .all(|k| row[*k].as_str().is_some_and(|s| !s.is_empty()))
+            || !row["source_sha256"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("sha256:"))
+                .is_some_and(|s| inspector_rows::report_digest(s.as_bytes()))
+        {
+            return "invalid or duplicate module/source binding";
+        }
+        if !sorted_strings(&row["imports"]) {
+            return "imports must be sorted and unique strings";
+        }
+        if row
+            .get("information_registration_errors")
+            .is_some_and(|v| !sorted_strings(v))
+        {
+            return "registration errors must be sorted and unique strings";
+        }
+        if let Some(t) = row.get("information_templates") {
+            if !exact(t, &["schema_version", "inventory", "registered", "records"]) {
+                return "Inspector declared-template evidence has unexpected fields";
+            }
+            if t["schema_version"].as_u64() != Some(1)
+                || !["inventory", "registered", "records"]
+                    .iter()
+                    .all(|k| t[*k].is_array())
+            {
+                return "Inspector declared-template evidence is malformed";
+            }
+        }
+        if let Some(v) = row.get("utility_refutation") {
+            if !exact(
+                v,
+                &[
+                    "claim_gid",
+                    "claim_source_path",
+                    "claim_source_sha256",
+                    "result_gid",
+                    "is_closed_negation",
+                ],
+            ) {
+                return "utility refutation has unexpected fields";
+            }
+            if !v["is_closed_negation"].is_boolean()
+                || !["claim_gid", "claim_source_path", "result_gid"]
+                    .iter()
+                    .all(|k| v[*k].as_str().is_some_and(|s| !s.is_empty()))
+                || !v["claim_source_sha256"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("sha256:"))
+                    .is_some_and(|s| inspector_rows::report_digest(s.as_bytes()))
+            {
+                return "invalid typed refutation";
+            }
+        }
+        let Some(items) = row["declarations"].as_array() else {
+            return "invalid declarations";
+        };
+        for item in items {
+            if !exact(
+                item,
+                &[
+                    "axioms",
+                    "include_in_statement",
+                    "kind",
+                    "name",
+                    "name_key",
+                    "statement_id",
+                    "type_sha256",
+                ],
+            ) {
+                return "declaration has unexpected fields";
+            }
+            if !sorted_strings(&item["axioms"]) {
+                return "axioms must be sorted and unique strings";
+            }
+        }
+        "invalid or duplicate declaration"
+    }
+
+    // Translate the shared single-row reader's coarse errors at this boundary.
+    // The publication reader checks unused materials before the row count.
+    fn report_error(
+        raw: &[u8],
+        empty_zip: bool,
+        name: &str,
+        error: Box<dyn std::error::Error>,
+    ) -> Box<dyn std::error::Error> {
+        let message = error.to_string();
+        if let Ok(document) = read_json(raw) {
+            if document["schema"] != "stratalint-raw-lean-report-v4"
+                || !document["modules"].is_array()
+            {
+                return "invalid raw report schema".into();
+            }
+            if message == "native module binding mismatch" {
+                if !empty_zip && document["modules"].as_array().is_some_and(Vec::is_empty) {
+                    return "duplicate, missing, or unreferenced material".into();
+                }
+                return format!("report differs from the current module or source: {name}").into();
+            }
+            if matches!(
+                message.as_str(),
+                "invalid report module"
+                    | "invalid or duplicate declaration"
+                    | "invalid template evidence"
+            ) {
+                return row_diagnostic(&document["modules"][0]).into();
+            }
+        }
+        if message == "expected one canonical report module" {
+            return "noncanonical raw report bytes".into();
+        }
+        error
+    }
+
+    /// Return the claimed Lake artifact hash and the authenticated projection.
+    /// The shard caller submits the ZIP and its trace to ModuleArtifactHashes.
+    pub(crate) fn provenance(path: &Path, name: &str) -> Result<Value> {
+        let mut bundle = Bundle::outer(path, name)?;
+        read_json(&bundle.document(ORIGIN, name)?)
+    }
+
+    pub(crate) fn verify_report(
+        root: &Path,
+        build: &Path,
+        name: &str,
+        source: &Path,
+        utility: Option<&Value>,
+    ) -> Result<(String, Value)> {
+        let directory = build.join("lean-inspector/modules");
+        let hash = trace(&directory, name)?;
+        let source: PathBuf = source
+            .components()
+            .filter(|c| *c != std::path::Component::CurDir)
+            .collect();
+        let path = root.join(&source);
+        if !safe_file(root, &source) {
+            return Err(format!("unsafe report source: {}", path.display()).into());
+        }
+        let (raw, mut materials, origin) =
+            Bundle::unpack(&directory.join(format!("{name}.zip")), name)?;
+        let mismatch = || format!("report differs from the current module or source: {name}");
+        let (row, _) = inspector_rows::validated_row(&raw)
+            .map_err(|e| report_error(&raw, materials.zip.is_empty(), name, e))?;
+        materials.materials(name, &row)?;
+        if row["module"] != name
+            || row["source_path"].as_str() != source.to_str()
+            || row["source_sha256"] != format!("sha256:{}", digest(&path)?)
+        {
+            return Err(mismatch().into());
+        }
+        check_report_utility(root, name, &row, &source, utility)?;
+        Ok((hash, origin_projection(&raw, &origin, &row)?))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::inspector_prepare::runtime::canonical;
+        use crate::inspector_zip::Writer;
+        use serde_json::json;
+        use std::os::unix::fs::symlink;
+
+        const HASH: &str = "0123456789abcdef";
+
+        struct Fixture {
+            root: PathBuf,
+            modules: PathBuf,
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        impl Fixture {
+            fn new() -> Result<Self> {
+                let root =
+                    std::env::temp_dir().join(format!("verify-report-{}", uuid::Uuid::new_v4()));
+                fs::create_dir(&root)?;
+                let modules = root.join("lean-inspector/modules");
+                fs::create_dir_all(&modules)?;
+                fs::write(root.join("A.lean"), "source")?;
+                fs::write(modules.join("A.zip.hash"), HASH)?;
+                fs::write(
+                    modules.join("A.zip.trace"),
+                    canonical(&json!({
+                        "outputs":format!("{HASH}.zip"),"depHash":"fedcba9876543210"
+                    })),
+                )?;
+                Ok(Self { root, modules })
+            }
+
+            fn check(&self, utility: Option<&Value>) -> Result<(String, Value)> {
+                verify_report(&self.root, &self.root, "A", Path::new("A.lean"), utility)
+            }
+
+            fn row(&self) -> Result<Value> {
+                Ok(json!({"module":"A","imports":[],"declarations":[],
+                    "source_path":"A.lean","source_sha256":format!("sha256:{}",digest(&self.root.join("A.lean"))?)}))
+            }
+
+            fn write(&self, row: Value, material: Option<&[u8]>, stale: bool) -> Result<Value> {
+                let raw = self.root.join(RAW);
+                fs::write(
+                    &raw,
+                    canonical(&json!({"schema":"stratalint-raw-lean-report-v4","modules":[row]})),
+                )?;
+                let projection = json!({"module":"A","schema":"stratalint-judge-input-projection-v1",
+                    "inputs":[{"type":"LeanInformationAudit.Contract.Seal","name":"audit","owner":"A"}]});
+                let sha = if stale { "c".repeat(64) } else { digest(&raw)? };
+                fs::write(
+                    self.root.join(ORIGIN),
+                    canonical(&json!({
+                        "module":"A","producer_sources_sha256":"a".repeat(64),
+                        "inspector_executable_sha256":"b".repeat(64),"report_sha256":sha,
+                        "input_projection":projection
+                    })),
+                )?;
+                let mut inner = Writer::new(&self.root.join(MATERIALS))?;
+                if let Some(mut content) = material {
+                    let (hash, _, _) = inspector_material::identities(
+                        &mut &content[..],
+                        "A.lean",
+                        &json!({"kind":"def","name_key":"x"}),
+                    )?;
+                    inner.deflate(
+                        &format!("sha256/{}", &hash[7..]),
+                        content.len() as u64,
+                        &mut content,
+                    )?;
+                }
+                inner.finish()?;
+                let mut outer = Writer::new(&self.modules.join("A.zip"))?;
+                for key in [RAW, MATERIALS, ORIGIN] {
+                    outer.store(key, &self.root.join(key))?;
+                }
+                outer.finish()?;
+                Ok(projection)
+            }
+        }
+
+        #[test]
+        fn trace_then_source_then_bundle() -> Result<()> {
+            let f = Fixture::new()?;
+            fs::remove_file(f.root.join("A.lean"))?;
+            fs::write(f.modules.join("A.zip.hash"), format!("{HASH}\n"))?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "invalid Lake report trace or hash for A"
+            );
+            fs::write(f.modules.join("A.zip.hash"), HASH)?;
+            let error = f.check(None).unwrap_err().to_string();
+            assert!(error.starts_with("unsafe report source: "));
+            fs::write(f.root.join("A.lean"), "source")?;
+            fs::write(f.modules.join("A.zip"), "bad zip")?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "invalid report ZIP for A"
+            );
+            fs::write(
+                f.modules.join("A.zip.trace"),
+                br#"{"depHash":"a","depHash":"b"}"#,
+            )?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "lean-report-inputs.json: depHash: duplicate JSON field"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn verified_hash_and_projection_are_both_returned() -> Result<()> {
+            let f = Fixture::new()?;
+            let projection = f.write(f.row()?, None, false)?;
+            assert_eq!(f.check(None)?, (HASH.into(), projection));
+            f.write(f.row()?, None, true)?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "invalid or incompatible module production origin"
+            );
+            fs::write(f.root.join("A.lean"), "edited")?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "report differs from the current module or source: A"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn material_is_checked_for_each_declaration_before_source_binding() -> Result<()> {
+            let f = Fixture::new()?;
+            let mut row = f.row()?;
+            let text = b"Nat";
+            for key in ["a", "b"] {
+                let mut decl = json!({"kind":"def","name":key,"name_key":key,"axioms":[],"include_in_statement":false});
+                let (hash, id, _) =
+                    inspector_material::identities(&mut &text[..], "A.lean", &decl)?;
+                decl["type_sha256"] = hash.into();
+                decl["statement_id"] = id.into();
+                row["declarations"].as_array_mut().unwrap().push(decl);
+            }
+            f.write(row.clone(), Some(text), false)?;
+            f.check(None)?;
+            row["declarations"][1]["statement_id"] = row["declarations"][0]["statement_id"].clone();
+            f.write(row, Some(text), false)?;
+            fs::write(f.root.join("A.lean"), "changed")?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "material or declaration identity mismatch"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn utility_requires_a_current_claim_and_precedes_origin() -> Result<()> {
+            let f = Fixture::new()?;
+            let path = f.root.join("C.lean");
+            fs::write(&path, "claim")?;
+            let hash = format!("sha256:{}", digest(&path)?);
+            let mut row = f.row()?;
+            row["utility_refutation"] = json!({"claim_gid":"c","claim_source_path":"C.lean",
+                "claim_source_sha256":hash,"result_gid":"r","is_closed_negation":false});
+            let utility = json!({"resultModule":"A","modulePath":"A.lean","claimGid":"c",
+                "claimSourcePath":"C.lean","claimSourceSha256":hash,"resultGid":"r"});
+            f.write(row.clone(), None, false)?;
+            f.check(Some(&utility))?;
+            f.write(row.clone(), None, true)?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "unexpected report utility evidence: A"
+            );
+            for key in [
+                "resultModule",
+                "modulePath",
+                "claimGid",
+                "claimSourcePath",
+                "claimSourceSha256",
+                "resultGid",
+            ] {
+                let mut bad = utility.clone();
+                bad[key] = json!("different");
+                assert_eq!(
+                    f.check(Some(&bad)).unwrap_err().to_string(),
+                    "report utility differs from its current obligation: A"
+                );
+            }
+            fs::write(&path, "new")?;
+            assert_eq!(
+                f.check(Some(&utility)).unwrap_err().to_string(),
+                "stale or unsafe report utility claim source: A"
+            );
+            fs::write(&path, "claim")?;
+            symlink(&f.root, f.root.join("alias"))?;
+            for (path, expected) in [
+                (
+                    "alias/C.lean",
+                    "stale or unsafe report utility claim source: A",
+                ),
+                ("x/../C.lean", "invalid member path: x/../C.lean"),
+            ] {
+                let mut bad = utility.clone();
+                bad["claimSourcePath"] = json!(path);
+                row["utility_refutation"]["claim_source_path"] = json!(path);
+                assert_eq!(
+                    check_report_utility(&f.root, "A", &row, Path::new("A.lean"), Some(&bad))
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+            }
+            Ok(())
+        }
+    }
+}

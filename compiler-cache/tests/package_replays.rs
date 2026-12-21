@@ -619,6 +619,66 @@ fi"#,
         }
     }
 
+    #[test]
+    fn native_plan_observes_arguments_before_registration_and_skips_owner() {
+        let fixture = shard_checkout("native-plan");
+        let root = &fixture.0;
+        let profile = root.join("Meta/checkpoint-workspace");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "").unwrap();
+        tool(
+            root,
+            "mise",
+            "test \"$9\" = register-workspace\n: > registered",
+        );
+        tool(root, "git", ": > read-owner\nexit 1");
+        let invoke = |args: &[&str], status: i32, reason: &str| {
+            let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-cache"))
+                .env_clear()
+                .current_dir(root)
+                .env("PATH", root.join("commands"))
+                .env("GITHUB_RUN_ID", "17")
+                .env("GITHUB_RUN_ATTEMPT", "1")
+                .args(["actions-shard-restore-plan", ".", "complete"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(status), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .trim_end()
+                    .ends_with(reason),
+                "{out:?}"
+            );
+            assert!(!root.join("read-owner").exists());
+        };
+        invoke(&[], 2, "the following arguments are required: --index");
+        invoke(&["--help"], 1, "expected value at line 1 column 1");
+        invoke(
+            &["--index", "i", "--tar", "A"],
+            2,
+            "ambiguous option: --tar could match --target, --targets-file",
+        );
+        invoke(
+            &["--targets-file", "bad", "--target", "A"],
+            2,
+            "argument --target: not allowed with argument --targets-file",
+        );
+        invoke(
+            &["--index=i", "--targets-f=bad"],
+            1,
+            "No such file or directory: 'bad'",
+        );
+        assert!(!root.join("registered").exists());
+        invoke(
+            &["--ind", "i", "--target=A"],
+            1,
+            "Actions shard index missing",
+        );
+        assert!(root.join("registered").is_file());
+    }
+
     fn shard_scope_workspace(root: &std::path::Path) -> String {
         use serde_json::json;
         use std::os::unix::fs::PermissionsExt;

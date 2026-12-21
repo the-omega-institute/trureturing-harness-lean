@@ -81,7 +81,7 @@ pub(crate) mod runtime {
             .into_owned()
     }
 
-    fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
+    pub(crate) fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
         let output = command.output()?;
         log.extend_from_slice(&output.stderr);
         if !output.status.success() {
@@ -195,12 +195,12 @@ pub(crate) mod runtime {
         }
     }
 
-    fn interface(root: &Path, log: &mut Vec<u8>) -> Result<PathBuf> {
+    pub(crate) fn interface_binding(root: &Path, log: &mut Vec<u8>) -> Result<Option<Value>> {
         if !root
             .join(".config/mise/conf.d/reg-interface.toml")
             .is_file()
         {
-            return Ok("tools/lean-inspector-interface".into());
+            return Ok(None);
         }
         let binary = match env::var_os("TRURETURING_INTERFACE_INVENTORY").filter(|s| !s.is_empty())
         {
@@ -235,8 +235,15 @@ pub(crate) mod runtime {
             || data.as_str() == Some("")
             || data.as_f64() == Some(0.0)
         {
-            return Ok("tools/lean-inspector-interface".into());
+            return Ok(None);
         }
+        Ok(Some(data))
+    }
+
+    fn interface(root: &Path, log: &mut Vec<u8>) -> Result<PathBuf> {
+        let Some(data) = interface_binding(root, log)? else {
+            return Ok("tools/lean-inspector-interface".into());
+        };
         let directory = Path::new(
             data["config_dir"]
                 .as_str()
@@ -573,16 +580,23 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    pub(crate) fn observe(root: &Path, state: &Path) -> Result<(Fields, Value)> {
+    pub(crate) fn with_binding<T>(
+        root: &Path,
+        state: &Path,
+        consume: impl FnOnce(&Path, Value, &mut Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
         let root = resolve(root)?;
         let mut log = Vec::new();
         register(&root, &mut log)
-            .and_then(|()| observe_registered(&root, state, &mut log))
+            .and_then(|()| {
+                let _guard = install_guard(&root)?;
+                let observed = binding(&root, state, &mut log)?;
+                consume(&root, observed, &mut log)
+            })
             .map_err(|e| format!("{}{e}", String::from_utf8_lossy(&log)).into())
     }
 
-    fn observe_registered(root: &Path, state: &Path, log: &mut Vec<u8>) -> Result<(Fields, Value)> {
-        let _guard = install_guard(root)?;
+    fn binding(root: &Path, state: &Path, log: &mut Vec<u8>) -> Result<Value> {
         let revision = keys(root)?;
         let system = match env::consts::OS {
             "macos" => "darwin",
@@ -601,13 +615,19 @@ pub(crate) mod runtime {
         } else {
             resume(root, &mut binding, log)?;
         }
-        let commit = head(root, log)?;
-        let reference = env::var_os("GITHUB_REF").unwrap_or_default();
-        let owner = json!({"commit":commit,"ref":reference.to_str().ok_or("invalid Unicode in owner ref")?,
+        Ok(binding)
+    }
+
+    pub(crate) fn observe(root: &Path, state: &Path) -> Result<(Fields, Value)> {
+        with_binding(root, state, |root, binding, log| {
+            let commit = head(root, log)?;
+            let reference = env::var_os("GITHUB_REF").unwrap_or_default();
+            let owner = json!({"commit":commit,"ref":reference.to_str().ok_or("invalid Unicode in owner ref")?,
             "run":get("GITHUB_RUN_ID"),"attempt":get("GITHUB_RUN_ATTEMPT")});
-        let Value::Object(fields) = binding else {
-            unreachable!()
-        };
-        Ok((fields, owner))
+            let Value::Object(fields) = binding else {
+                unreachable!()
+            };
+            Ok((fields, owner))
+        })
     }
 }

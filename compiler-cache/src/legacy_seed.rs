@@ -11,14 +11,6 @@ fn wire_reader() -> &'static str {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn plan_wire_reader() -> &'static str {
-    concat!(
-        include_str!("python_json_wire.py"),
-        "\njson.dump(observe_plan(*sys.argv[1:4], sys.argv[4:]), sys.stdout, separators=(',', ':'))\n"
-    )
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn install_reader() -> &'static str {
     concat!(
         include_str!("actions_install.py"),
@@ -176,8 +168,8 @@ fn command_layout_sizes_match_seed_policy() {
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        address_membership, complete_seed, install_outcome, plan_wire_reader, restore_entry,
-        seed_group, seed_shard, wire_reader,
+        address_membership, complete_seed, install_outcome, restore_entry, seed_group, seed_shard,
+        wire_reader,
     };
     use crate::digest;
     use crate::observer_io::{receive, send, wire_json};
@@ -399,24 +391,22 @@ pub(super) mod runtime {
         state: &Path,
         args: &[std::path::PathBuf],
     ) -> Result<std::process::ExitCode, Box<dyn Error>> {
-        let output = Command::new("python3")
-            .args(["-I", "-B", "-c", plan_wire_reader()])
-            .arg(std::env::current_exe()?)
-            .arg(root)
-            .arg(state)
-            .args(args)
-            .output()?;
-        if !output.status.success() {
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-            return Ok(std::process::ExitCode::from(
-                if output.status.code() == Some(2) {
-                    2
-                } else {
-                    1
-                },
-            ));
-        }
-        let observed: PlanInputs = serde_json::from_slice(&output.stdout)?;
+        use crate::actions_plan::runtime::{self, Arguments};
+        let options = match runtime::parse(args) {
+            Ok(Arguments::Plan(options)) => options,
+            Ok(Arguments::Help) => return Err("expected value at line 1 column 1".into()),
+            Err(reason) => {
+                eprintln!("{}\n-c: error: {reason}", runtime::USAGE);
+                return Ok(ExitCode::from(2));
+            }
+        };
+        let observed = match options.observe(root, state) {
+            Ok(value) => serde_json::from_value::<PlanInputs>(value)?,
+            Err(reason) => {
+                eprintln!("{reason}");
+                return Ok(ExitCode::FAILURE);
+            }
+        };
         let selected = observed.select();
         println!("{}", serde_json::to_string(&selected)?);
         Ok(std::process::ExitCode::SUCCESS)

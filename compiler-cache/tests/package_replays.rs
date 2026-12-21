@@ -415,8 +415,22 @@ printf '%s/commands/inventory\n' "$PWD""#,
         assert_eq!(before["prefix"], after["prefix"]);
         assert_ne!(before["snapshot_prefix"], after["snapshot_prefix"]);
         assert_ne!(before["legacy_prefix"], after["legacy_prefix"]);
-        tool(root, "inventory", r#"printf '{}'"#);
+        tool(
+            root,
+            "inventory",
+            r#"printf 'inventory observed\n' >&2
+printf '{}'"#,
+        );
         assert_eq!(read(cmd.output().unwrap()), after);
+        tool(root, "git", "printf 'git rejected\\n' >&2\nexit 8");
+        let git_error = cmd.output().unwrap();
+        assert_eq!(git_error.status.code(), Some(1));
+        assert!(git_error.stdout.is_empty());
+        assert!(
+            git_error
+                .stderr
+                .starts_with(b"Actions shard identity: inventory observed\ngit rejected\n")
+        );
         std::os::unix::fs::symlink("missing", root.join("lakefile.lean")).unwrap();
         let dangling = cmd.output().unwrap();
         assert_eq!(dangling.status.code(), Some(1));

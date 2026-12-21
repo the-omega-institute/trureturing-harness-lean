@@ -81,13 +81,14 @@ pub(crate) mod runtime {
             .into_owned()
     }
 
-    fn run(command: &mut Command) -> Result<Vec<u8>> {
+    fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
         let output = command.output()?;
+        log.extend_from_slice(&output.stderr);
         if !output.status.success() {
             return Err(format!(
                 "{} failed: {}",
                 command.get_program().to_string_lossy(),
-                String::from_utf8_lossy(&output.stderr).trim()
+                output.status
             )
             .into());
         }
@@ -194,7 +195,7 @@ pub(crate) mod runtime {
         }
     }
 
-    fn interface(root: &Path) -> Result<PathBuf> {
+    fn interface(root: &Path, log: &mut Vec<u8>) -> Result<PathBuf> {
         if !root
             .join(".config/mise/conf.d/reg-interface.toml")
             .is_file()
@@ -206,23 +207,28 @@ pub(crate) mod runtime {
             Some(path) => path,
             None => {
                 let dir = resolve(&config_dir(root))?;
-                let bytes = run(Command::new("mise")
-                    .current_dir(root)
-                    .arg("-C")
-                    .arg(&dir)
-                    .args([
-                        "which",
-                        "trureturing-interface-inventory",
-                        "--tool",
-                        "http:trureturing-interface-inventory",
-                    ])
-                    .env("MISE_OVERRIDE_CONFIG_FILENAMES", "reg-interface.toml")
-                    .env("MISE_CEILING_PATHS", dir.parent().unwrap_or(&dir)))?;
-                std::str::from_utf8(&bytes)?.trim_end_matches('\n').into()
+                let bytes = run(
+                    log,
+                    Command::new("mise")
+                        .current_dir(root)
+                        .arg("-C")
+                        .arg(&dir)
+                        .args([
+                            "which",
+                            "trureturing-interface-inventory",
+                            "--tool",
+                            "http:trureturing-interface-inventory",
+                        ])
+                        .env("MISE_OVERRIDE_CONFIG_FILENAMES", "reg-interface.toml")
+                        .env("MISE_CEILING_PATHS", dir.parent().unwrap_or(&dir)),
+                )?;
+                std::str::from_utf8(&bytes)?
+                    .trim_end_matches(['\r', '\n'])
+                    .into()
             }
         };
         let data: Value =
-            serde_json::from_slice(&run(Command::new(binary).current_dir(root).arg(root))?)?;
+            serde_json::from_slice(&run(log, Command::new(binary).current_dir(root).arg(root))?)?;
         if matches!(&data, Value::Null | Value::Bool(false))
             || data.as_object().is_some_and(Map::is_empty)
             || data.as_array().is_some_and(Vec::is_empty)
@@ -327,14 +333,14 @@ pub(crate) mod runtime {
         })
     }
 
-    fn configuration(root: &Path) -> Result<String> {
+    fn configuration(root: &Path, log: &mut Vec<u8>) -> Result<String> {
         let mut paths = vec![PathBuf::from("lean-toolchain")];
         for dir in [
             PathBuf::new(),
             "Reg".into(),
             "tools/lean-inspector".into(),
             "tools/lean-inspector-reg".into(),
-            interface(root)?,
+            interface(root, log)?,
         ] {
             for file in ["lakefile.lean", "lakefile.toml", "lake-manifest.json"] {
                 paths.push(dir.join(file));
@@ -479,15 +485,17 @@ pub(crate) mod runtime {
         Ok(revision)
     }
 
-    fn head(root: &Path) -> Result<String> {
-        let output =
-            run(Command::new("git")
+    fn head(root: &Path, log: &mut Vec<u8>) -> Result<String> {
+        let output = run(
+            log,
+            Command::new("git")
                 .current_dir(root)
-                .args(["rev-parse", "--verify", "HEAD"]))?;
+                .args(["rev-parse", "--verify", "HEAD"]),
+        )?;
         Ok(std::str::from_utf8(&output)?.trim().to_string())
     }
 
-    fn resume(root: &Path, binding: &mut Value) -> Result<()> {
+    fn resume(root: &Path, binding: &mut Value, log: &mut Vec<u8>) -> Result<()> {
         let revision = keys(root)?;
         let reference = get("GITHUB_REF");
         let protected = get("GITHUB_REF_PROTECTED") == "true";
@@ -541,7 +549,7 @@ pub(crate) mod runtime {
         binding["producer_resume"] = json!(hash(&producer)?);
         registrations(root)
             .map_err(|e| format!("cache path registration Meta/ci-cache-paths.json: {e}"))?;
-        binding["source_commit"] = json!(head(root)?);
+        binding["source_commit"] = json!(head(root, log)?);
         let scenario = get("STRATALINT_SHARD_VERIFICATION");
         if !scenario.is_empty() {
             let integration = reference
@@ -569,11 +577,11 @@ pub(crate) mod runtime {
         let root = resolve(root)?;
         let mut log = Vec::new();
         register(&root, &mut log)
-            .and_then(|()| observe_registered(&root, state))
+            .and_then(|()| observe_registered(&root, state, &mut log))
             .map_err(|e| format!("{}{e}", String::from_utf8_lossy(&log)).into())
     }
 
-    fn observe_registered(root: &Path, state: &Path) -> Result<(Fields, Value)> {
+    fn observe_registered(root: &Path, state: &Path, log: &mut Vec<u8>) -> Result<(Fields, Value)> {
         let _guard = install_guard(root)?;
         let revision = keys(root)?;
         let system = match env::consts::OS {
@@ -587,13 +595,13 @@ pub(crate) mod runtime {
         };
         let inputs = materials(root)?;
         let mut binding = json!({"schema":"lean-actions-shards-v1","mathlib":revision,"os":system,
-            "arch":arch,"config":configuration(root)?,"execution":inputs.execution()?});
+            "arch":arch,"config":configuration(root, log)?,"execution":inputs.execution()?});
         if state == Path::new("complete") {
             binding["runtime"] = json!(inputs.runtime()?);
         } else {
-            resume(root, &mut binding)?;
+            resume(root, &mut binding, log)?;
         }
-        let commit = head(root)?;
+        let commit = head(root, log)?;
         let reference = env::var_os("GITHUB_REF").unwrap_or_default();
         let owner = json!({"commit":commit,"ref":reference.to_str().ok_or("invalid Unicode in owner ref")?,
             "run":get("GITHUB_RUN_ID"),"attempt":get("GITHUB_RUN_ATTEMPT")});

@@ -500,6 +500,37 @@ mod archive {
         Ok(())
     }
 
+    fn lake_writer(lake: &Path) -> Result<File> {
+        let home = std::env::home_dir().ok_or("home directory is unavailable")?;
+        lake_writer_in(lake, &home.join(".cache/stratalint-lean-cache-guards"))
+    }
+
+    pub(crate) fn lake_guard_path(absolute_lake: &Path, guards: &Path) -> io::Result<PathBuf> {
+        fs::create_dir_all(guards)?;
+        let key = Sha256::digest(absolute_lake.as_os_str().as_bytes());
+        Ok(guards.join(format!("{key:x}.lock")))
+    }
+
+    fn lake_writer_in(lake: &Path, guards: &Path) -> Result<File> {
+        let absolute_lake = if exists(lake)? {
+            lake.canonicalize()?
+        } else {
+            lake.to_path_buf()
+        };
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(lake_guard_path(&absolute_lake, guards)?)?;
+        if !lock.metadata()?.is_file() {
+            return Err("compiler cache guard is not a regular file".into());
+        }
+        lock.try_lock().map_err(|error| {
+            format!("canonical cache writer guard is busy or unavailable: {error}")
+        })?;
+        Ok(lock)
+    }
+
     pub fn recover(root: &Path, arguments: &Arguments, plan: Plan) -> Result<()> {
         if plan.identity.schema != 1 || plan.identity.stage != arguments.stage {
             return Err("invalid compiler layer plan".into());
@@ -511,27 +542,7 @@ mod archive {
         io::stdout().flush()?;
 
         let lake = root.join(".lake");
-        let absolute_lake = if exists(&lake)? {
-            lake.canonicalize()?
-        } else {
-            lake.clone()
-        };
-        let home = std::env::home_dir().ok_or("home directory is unavailable")?;
-        let guards = home.join(".cache/stratalint-lean-cache-guards");
-        fs::create_dir_all(&guards)?;
-        let key = Sha256::digest(absolute_lake.as_os_str().as_bytes());
-        let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(guards.join(format!("{key:x}.lock")))?;
-        if !lock.metadata()?.is_file() {
-            return Err("compiler cache guard is not a regular file".into());
-        }
-        lock.try_lock().map_err(|error| {
-            format!("canonical cache writer guard is busy or unavailable: {error}")
-        })?;
-
+        let _writer = lake_writer(&lake)?;
         let build = lake.join("build");
         if unsafe_parent(&lake)? || build.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
             return Err("unsafe Lake build directory".into());
@@ -575,6 +586,45 @@ mod archive {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn writer_keeps_the_same_identity_when_lake_is_created_or_aliased() -> Result<()> {
+            // This assertion depends on the last descriptor closing on drop.
+            // A concurrent fork in another test can retain it until exec.
+            const PROBE: &str = "RECOVERY_WRITER_IDENTITY_TEST";
+            if std::env::var_os(PROBE).is_none() {
+                let name = concat!(
+                    module_path!(),
+                    "::writer_keeps_the_same_identity_when_lake_is_created_or_aliased"
+                );
+                let (_, name) = name.split_once("::").unwrap();
+                let result = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", name, "--nocapture"])
+                    .env(PROBE, "1")
+                    .output()?;
+                assert!(result.status.success(), "{result:?}");
+                assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+                return Ok(());
+            }
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let lake = root.join(".lake");
+            let alias = root.join("alias");
+            let guards = root.join("guards");
+            let held = lake_writer_in(&lake, &guards)?;
+            fs::create_dir(&lake)?;
+            std::os::unix::fs::symlink(&lake, &alias)?;
+            for path in [&lake, &alias] {
+                let err = lake_writer_in(path, &guards).unwrap_err();
+                assert!(err
+                    .to_string()
+                    .contains("canonical cache writer guard is busy"));
+            }
+            drop(held);
+            drop(lake_writer_in(&alias, &guards)?);
+            assert_eq!(fs::read_dir(&guards)?.count(), 1);
+            Ok(())
+        }
 
         #[test]
         fn publication_failure_rolls_back_links_and_preserves_existing_products() -> Result<()> {

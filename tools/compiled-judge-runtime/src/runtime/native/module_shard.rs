@@ -430,6 +430,16 @@ mod commands {
         let selected = producer
             .as_ref()
             .is_some_and(|dll| args.first() == Some(dll));
+        let reader = report_writer::shard_reader(args);
+        if crate::policy::report_writer_call(
+            in_checkout,
+            selected && producer == env::var_os(READER_DLL),
+            env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1")),
+            reader.is_some(),
+        ) {
+            let (donor, command) = reader.expect("selected shard reader");
+            return Ok(report_writer::shard(root, donor, command));
+        }
         if report_managed_call(in_checkout, utility, selected) {
             let status = child.args(args).status()?;
             if status.success() {

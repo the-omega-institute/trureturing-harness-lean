@@ -44,6 +44,13 @@ fn write_batch(reports: bool, facts: bool, selected: usize) -> Option<usize> {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(full => ensures
+    full * 16 <= selected < (full + 1) * 16,
+))]
+fn completed_batches(selected: usize) -> usize {
+    selected / 16
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -189,17 +196,27 @@ mod native {
     // Rows are ordered by the caller. Return positions, leaving IDs, paths
     // and the distinction between absent and empty facts with the writer.
     pub fn unit_writes(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
-        type Row = (Names, Names);
-        let (rows, available, prepared): (Vec<Row>, Names, Names) =
+        use serde_json::{json, Value};
+        let (rows, available, prepared): (Vec<Value>, Names, Names) =
             serde_json::from_value(request)?;
         let mut batches: Vec<Vec<usize>> = Vec::new();
         let mut selected = 0;
-        for (index, (reports, facts)) in rows.into_iter().enumerate() {
-            if let Some(batch) = super::write_batch(
-                reports.is_subset(&available),
-                facts.is_subset(&prepared),
-                selected,
-            ) {
+        for (index, row) in rows.into_iter().enumerate() {
+            // A lazy filter only examines facts after the reports are ready.
+            let ready =
+                serde_json::from_value::<(Names, Value)>(row).and_then(|(reports, facts)| {
+                    if !reports.is_subset(&available) {
+                        return Ok((false, false));
+                    }
+                    serde_json::from_value::<Names>(facts).map(|f| (true, f.is_subset(&prepared)))
+                });
+            let Ok((reports, facts)) = ready else {
+                // The writer has already seen every full batch. It must
+                // process those before surfacing the original row error.
+                batches.truncate(super::completed_batches(selected));
+                return Ok(json!({"batches": batches, "error_at": index}));
+            };
+            if let Some(batch) = super::write_batch(reports, facts, selected) {
                 if batch == batches.len() {
                     batches.push(Vec::new());
                 }
@@ -208,6 +225,21 @@ mod native {
             }
         }
         Ok(serde_json::to_value(batches)?)
+    }
+
+    #[test]
+    fn invalid_unit_preserves_only_batches_yielded_before_the_error() {
+        use serde_json::json;
+        for n in [0, 15, 16, 17, 31, 32, 33] {
+            let mut rows = vec![json!([["A"], []]); n];
+            rows.push(json!([["B"], null]));
+            rows.push(json!([["A"], null]));
+            rows.push(json!([["A"], []]));
+            let result = unit_writes(json!([rows, ["A"], []])).unwrap();
+            let indices: Vec<usize> = (0..n).collect();
+            let full: Vec<_> = indices.chunks_exact(16).collect();
+            assert_eq!(result, json!({"batches": full, "error_at": n + 1}));
+        }
     }
 
     #[test]

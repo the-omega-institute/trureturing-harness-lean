@@ -2685,9 +2685,12 @@ for line in sys.stdin:
         rows.extend(vec![json!([["A"], []]); 16]);
         rows.push(json!([["C"], []]));
         rows.push(json!([["B", "B"], ["A"]]));
+        let mut broken = rows.clone();
+        broken.push(json!([null, []]));
         for request in [
             json!([[], [], []]),
             json!([rows, ["A", "B"], ["A"]]),
+            json!([broken, ["A", "B"], ["A"]]),
             json!([rows, [], []]),
             json!([[[["A"], ["A"]]], ["A"], ["A"]]),
         ] {
@@ -2705,6 +2708,7 @@ for line in sys.stdin:
             [
                 json!([]),
                 json!([(1..=16).collect::<Vec<_>>(), [18]]),
+                json!({"batches": [(1..=16).collect::<Vec<_>>()], "error_at": 19}),
                 json!([]),
                 json!([[0]])
             ]

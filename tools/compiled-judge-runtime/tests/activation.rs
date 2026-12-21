@@ -1958,24 +1958,93 @@ for line in sys.stdin:
             ),
             json!(["old", "new"])
         );
-        for (rows, outcome) in [
-            (json!(["published", false, null]), "skip"),
-            (json!(["missing", false, null]), "plan"),
-            (json!(["staged", true, "legacy"]), "parent"),
-            (json!(["missing", true, "published"]), "ready"),
-        ] {
-            assert_eq!(phase("release", rows), outcome);
+        assert_eq!(phase("release", json!(["published", false, null])), "skip");
+        for report in ["missing", "staged"] {
+            assert_eq!(phase("release", json!([report, false, null])), "plan");
+            assert_eq!(
+                phase("release", json!([report, true, "published"])),
+                "ready"
+            );
+            for compiler in ["missing", "staged", "legacy"] {
+                assert_eq!(phase("release", json!([report, true, compiler])), "parent");
+            }
         }
-        assert!(phase("release", json!(["bad", true, "published"])).is_null());
-        for (row, outcome) in [
+        for rows in [
+            Value::Null,
+            json!(["missing", false]),
+            json!(["missing", false, null, 0]),
+            json!([null, false, null]),
+            json!(["missing", 0, null]),
+            json!(["staged", true, false]),
+            json!(["bad", true, "published"]),
+            json!(["legacy", false, null]),
+            json!(["published", true, "published"]),
+            json!(["published", false, "missing"]),
+            json!(["missing", false, "published"]),
+            json!(["staged", true, null]),
+            json!(["missing", true, "unknown"]),
+        ] {
+            assert!(phase("release", rows.clone()).is_null(), "{rows}");
+        }
+        for rows in [
+            Value::Null,
+            json!(["missing", null]),
+            json!(["missing", null, null, 0]),
+            json!([false, null, null]),
+            json!(["published", null, null]),
+            json!(["unknown", [42, 2], [42, 1, "waiting", null]]),
+            json!(["staged", [42], null]),
+            json!(["staged", [42, -1], null]),
+            json!(["legacy", null, [42, 1, "waiting"]]),
+            json!(["legacy", null, ["42", 1, "waiting", null]]),
+            json!(["legacy", null, [42, 1.5, "waiting", null]]),
+            json!(["missing", null, [0, 0, null, null]]),
+            json!(["missing", [42, 2], [42, 1, "completed", false]]),
+        ] {
+            assert!(phase("pending", rows.clone()).is_null(), "{rows}");
+        }
+        for compiler in ["missing", "staged", "legacy"] {
+            assert_eq!(
+                phase("pending", json!([compiler, null, null])),
+                format!("compiler-{compiler}")
+            );
+        }
+        for status in ["in_progress", "waiting", "pending", "queued", "requested"] {
+            assert_eq!(
+                phase("pending", json!(["missing", null, [1, 1, status, null]])),
+                "compiler-active"
+            );
+        }
+        // Only a matching saved run imposes a minimum, including at u64::MAX.
+        let max = u64::MAX;
+        for (saved, run, attempt, outcome) in [
+            ([0, max], 1, 1, "compiler-active"),
+            ([42, 0], 42, 1, "compiler-active"),
+            ([42, 2], 43, 1, "compiler-active"),
+            ([max, max], max, max - 1, "stale"),
+            ([max, max], max, max, "compiler-active"),
+        ] {
+            let rows = json!(["legacy", saved, [run, attempt, "waiting", null]]);
+            assert_eq!(phase("pending", rows.clone()), outcome, "{rows}");
+        }
+        // A stale attempt takes precedence over activity and completion.
+        for (parent, outcome) in [
             (json!(null), "compiler-staged"),
+            (json!([0, 1, "waiting", null]), "stale"),
+            (json!([1, 0, "completed", "failure"]), "stale"),
             (json!([42, 1, "in_progress", null]), "stale"),
+            (json!([42, 1, "completed", "failure"]), "stale"),
+            (json!([42, 1, "completed", "success"]), "stale"),
             (json!([42, 2, "waiting", null]), "compiler-active"),
             (json!([43, 1, "in_progress", null]), "compiler-active"),
             (json!([42, 3, "completed", "failure"]), "compiler-failed"),
+            (json!([42, 3, "completed", null]), "compiler-failed"),
             (json!([42, 3, "completed", "success"]), "compiler-staged"),
+            (json!([42, 3, "waiting", ""]), "compiler-staged"),
+            (json!([42, 3, "unknown", null]), "compiler-staged"),
         ] {
-            assert_eq!(phase("pending", json!(["staged", [42, 2], row])), outcome);
+            let rows = json!(["staged", [42, 2], parent]);
+            assert_eq!(phase("pending", rows.clone()), outcome, "{rows}");
         }
         assert_eq!(phase("current", json!([])), "published");
         assert_eq!(

@@ -65,7 +65,7 @@ pub(crate) mod runtime {
     impl Events {
         fn wait(&mut self, index: usize, ack: bool) -> Result<i32> {
             loop {
-                if !ack && let Some(code) = self.completed[index] {
+                if let (false, Some(code)) = (ack, self.completed[index]) {
                     return Ok(code);
                 }
                 match self.rx.recv()? {
@@ -267,10 +267,10 @@ pub(crate) mod runtime {
             }
         }
         for target in pending {
-            if let Err(e) = fs::remove_file(target)
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                return Err(io_message(&e, target).into());
+            match fs::remove_file(target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_message(&e, target).into()),
             }
         }
         result

@@ -16,6 +16,73 @@ pub fn authorize(
     protected && integration && scenario && writes && (push || dispatch)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn significant(s: Seq<u8>, start: int) -> bool {
+        &&& 0 <= start <= s.len()
+        &&& forall|j: int| 0 <= j < start ==> (#[trigger] s[j]) == ('0' as u8)
+        &&& start == s.len() || s[start] != ('0' as u8)
+    }
+
+    spec fn first_less(p: Seq<u8>, c: Seq<u8>, start: int, i: int) -> bool {
+        &&& 0 <= i < p.len()
+        &&& p[i] < c[start + i]
+        &&& forall|k: int| 0 <= k < i ==> (#[trigger] p[k]) == c[start + k]
+    }
+}
+
+// Trim the current attempt only. Both attempts can exceed machine integers.
+#[cfg_attr(verus_keep_ghost, verus_spec(less => ensures
+    exists|start: int| #[trigger] significant(current@, start)
+        && (less == (previous.len() < current.len() - start
+            || (previous.len() == current.len() - start
+                && exists|i: int| #[trigger] first_less(previous@, current@, start, i))))
+))]
+fn earlier(previous: &[u8], current: &[u8]) -> bool {
+    let mut start = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant start <= current.len(),
+            forall|j: int| 0 <= j < start ==> (#[trigger] current@[j]) == ('0' as u8),
+        decreases current.len() - start,
+    ))]
+    while start < current.len() && current[start] == ('0' as u8) {
+        start += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(significant(current@, start as int)); }
+    let len = current.len() - start;
+    if previous.len() != len {
+        return previous.len() < len;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= previous.len(), previous.len() + start == current.len(),
+            significant(current@, start as int),
+            forall|k: int| 0 <= k < i ==> (#[trigger] previous@[k]) == current@[start + k],
+        decreases previous.len() - i,
+    ))]
+    while i < previous.len() {
+        if previous[i] != current[start + i] {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if previous@[i as int] < current@[start + i] {
+                    assert(first_less(previous@, current@, start as int, i as int));
+                    assert(exists|j: int| #[trigger] first_less(previous@, current@, start as int, j));
+                } else {
+                    assert forall|j: int| !(#[trigger] first_less(previous@, current@, start as int, j)) by {
+                        if j > i {
+                            assert(previous@[i as int] != current@[start + i]);
+                        }
+                    }
+                }
+            }
+            return previous[i] < current[start + i];
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures allowed == (
     positive && owner && binding && nonempty && ((same_run && earlier) || (!same_run && dispatch))
 )))]
@@ -46,7 +113,7 @@ pub fn commit(
 
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{authorize, predecessor};
+    use super::{authorize, earlier, predecessor};
     use crate::{
         checkpoint_archive::runtime::restore, checkpoint_binding::runtime::binding,
         checkpoint_index::runtime::read, checkpoint_pack::runtime::pack, progress::runtime::guard,
@@ -87,11 +154,6 @@ pub mod runtime {
 
     fn decimal(value: &str) -> bool {
         !value.starts_with('0') && !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
-    }
-
-    fn earlier(previous: &str, current: &str) -> bool {
-        let current = current.trim_start_matches('0');
-        previous.len() < current.len() || (previous.len() == current.len() && previous < current)
     }
 
     fn manual() -> bool {
@@ -301,7 +363,7 @@ pub mod runtime {
                     record["state"] == "resume" && record["binding"] == prior_binding,
                     !entries(&record, false)?.is_empty(),
                     previous_run == run,
-                    earlier(previous_attempt, &attempt),
+                    earlier(previous_attempt.as_bytes(), attempt.as_bytes()),
                     manual,
                 )
             {
@@ -335,6 +397,50 @@ pub mod runtime {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
         use std::os::unix::fs::symlink;
+
+        #[test]
+        fn attempt_order_matches_the_original_string_comparison() {
+            let mut values = vec![String::new()];
+            for width in 1..=3 {
+                for n in 0..10usize.pow(width as u32) {
+                    values.push(format!("{n:0width$}"));
+                }
+            }
+            values.extend(["-1", "1 ", "0x9", "0\u{ff10}"].map(str::to_owned));
+            values.extend(["9".repeat(5000), "0".repeat(5000), "1".repeat(5001)]);
+            for previous in &values {
+                for current in &values {
+                    let trimmed = current.trim_start_matches('0');
+                    let expected = previous.len() < trimmed.len()
+                        || (previous.len() == trimmed.len() && previous.as_str() < trimmed);
+                    assert_eq!(
+                        earlier(previous.as_bytes(), current.as_bytes()),
+                        expected,
+                        "{previous:?} vs {current:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn attempt_order_only_authorizes_same_run_predecessors() {
+            let allowed = |prior: &str, same_run, dispatch| {
+                predecessor(
+                    decimal(prior),
+                    true,
+                    true,
+                    true,
+                    same_run,
+                    earlier(prior.as_bytes(), b"0010"),
+                    dispatch,
+                )
+            };
+            assert!(allowed("9", true, false));
+            assert!(!allowed("10", true, true));
+            assert!(!allowed("09", true, true));
+            assert!(!allowed("9", false, false));
+            assert!(allowed("11", false, true));
+        }
 
         #[test]
         fn report_only_restore_needs_no_lake_or_payload() -> Result<()> {

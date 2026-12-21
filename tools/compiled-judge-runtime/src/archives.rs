@@ -373,6 +373,36 @@ fn pending_reason(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid <==> (forall|j: int| 0 <= j < rows@.len() ==>
+        (#[trigger] rows@[j]).0@.len() > 0 && rows@[j].1 > 0 && rows@[j].2 > 0),
+))]
+fn current_identities(rows: &[(String, u64, u64)]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows@.len(),
+            forall|j: int| 0 <= j < i ==>
+                (#[trigger] rows@[j]).0@.len() > 0 && rows@[j].1 > 0 && rows@[j].2 > 0,
+        decreases rows@.len() - i
+    ))]
+    while i < rows.len() {
+        let (start, run, attempt) = &rows[i];
+        if start.as_str().is_empty() || *run == 0 || *attempt == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Attempts must be valid but never break ties between otherwise equal runs.
+#[cfg_attr(verus_keep_ghost, verus_spec(key => ensures
+    key.0@ == row.0@ && key.1 == row.1,
+))]
+fn current_key(row: &(String, u64, u64)) -> (&String, u64) {
+    (&row.0, row.1)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid <==> (run > 0 && attempt > 0 && (run != saved || attempt >= minimum)),
 ))]
 fn parent_attempt(run: u64, attempt: u64, saved: u64, minimum: u64) -> bool {
@@ -855,13 +885,10 @@ mod native {
                     return Ok(json!("published"));
                 }
                 let mut order: Vec<_> = (0..rows.len()).collect();
-                if rows
-                    .iter()
-                    .any(|(start, run, attempt)| start.is_empty() || *run == 0 || *attempt == 0)
-                {
+                if !super::current_identities(&rows) {
                     return Err("invalid compiler identity".into());
                 }
-                order.sort_by_key(|&i| std::cmp::Reverse((&rows[i].0, rows[i].1)));
+                order.sort_by_key(|&i| std::cmp::Reverse(super::current_key(&rows[i])));
                 Ok(json!(order))
             }
             "writer" => {

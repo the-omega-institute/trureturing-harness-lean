@@ -51,7 +51,7 @@ pub(crate) mod runtime {
     use super::{lake_hash, member_type, obligation_matches};
     use crate::inspector_child::digest;
     use crate::inspector_module::runtime::{MATERIALS, ORIGIN, RAW};
-    use crate::inspector_prepare::runtime::{io_message, read_json};
+    use crate::inspector_prepare::runtime::{FileError, read_json};
     use crate::{inspector_material, inspector_rows};
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
@@ -64,7 +64,7 @@ pub(crate) mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     fn read(path: &Path) -> Result<Vec<u8>> {
-        fs::read(path).map_err(|e| io_message(&e, path).into())
+        fs::read(path).map_err(|e| FileError::reading(e, path).into())
     }
 
     fn trace(directory: &Path, name: &str) -> Result<String> {
@@ -211,12 +211,9 @@ pub(crate) mod runtime {
             if bytes != key.as_bytes() {
                 return Err(invalid().into());
             }
-            let result = work(&mut entry).map_err(|e| {
-                if e.is::<io::Error>() {
-                    invalid().into()
-                } else {
-                    e
-                }
+            let result = work(&mut entry).map_err(|e| match e.downcast::<io::Error>() {
+                Ok(io) => Box::new(FileError::stream(*io, invalid())) as Box<dyn std::error::Error>,
+                Err(other) => other,
             })?;
             if entry.read(&mut [0]).map_err(|_| invalid())? != 0 {
                 return Err(invalid().into());
@@ -233,7 +230,7 @@ pub(crate) mod runtime {
         }
 
         fn outer(path: &Path, name: &str) -> Result<Self> {
-            let file = File::open(path).map_err(|e| io_message(&e, path))?;
+            let file = File::open(path).map_err(|e| FileError::reading(e, path))?;
             let mut bundle = Self::open(file, name)?;
             let expected = [RAW, MATERIALS, ORIGIN];
             if bundle.zip.has_duplicate_names()
@@ -261,8 +258,9 @@ pub(crate) mod runtime {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(&temp)?;
-            fs::remove_file(&temp)?;
+                .open(&temp)
+                .map_err(|e| FileError::at(e, &temp))?;
+            fs::remove_file(&temp).map_err(|e| FileError::at(e, &temp))?;
             bundle.with_member(MATERIALS, name, |reader| {
                 io::copy(reader, &mut spool)?;
                 Ok(())
@@ -638,6 +636,23 @@ pub(crate) mod runtime {
                 outer.finish()?;
                 Ok(projection)
             }
+        }
+
+        #[test]
+        fn member_stream_preserves_os_error_and_zip_diagnostic() -> Result<()> {
+            let f = Fixture::new()?;
+            f.write(f.row()?, None, false)?;
+            let mut bundle = Bundle::outer(&f.modules.join("A.zip"), "A")?;
+            let failure = bundle
+                .with_member::<()>(MATERIALS, "A", |_| {
+                    Err(io::Error::from_raw_os_error(libc::ENOSPC).into())
+                })
+                .unwrap_err();
+            assert_eq!(failure.to_string(), "invalid report ZIP for A");
+            let record = failure.downcast_ref::<FileError>().unwrap();
+            assert_eq!(record.error.raw_os_error(), Some(libc::ENOSPC));
+            assert_eq!(record.path, None);
+            Ok(())
         }
 
         #[test]

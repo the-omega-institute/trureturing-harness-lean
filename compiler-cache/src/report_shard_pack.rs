@@ -23,11 +23,18 @@ fn complete(archive: bool, hash: bool, trace: bool) -> bool {
     archive && hash && trace
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(send => ensures
+    send == (requested && has_errno),
+))]
+fn send_os_error(requested: bool, has_errno: bool) -> bool {
+    requested && has_errno
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{available, complete, unchanged};
     use crate::checkpoint_archive::runtime::{pad, write_header};
-    use crate::inspector_prepare::runtime::io_message;
+    use crate::inspector_prepare::runtime::FileError;
     use crate::module_promotion::runtime::Scratch;
     use crate::report_shard_projection::runtime::publication_evidence;
     use crate::report_shard_verify::runtime::verify_report;
@@ -54,6 +61,33 @@ pub(crate) mod runtime {
         #[serde(default)]
         report_facts: BTreeSet<String>,
         assembly: Option<Value>,
+        worker_os_errors: Option<Value>,
+    }
+
+    fn os_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
+        let (io, filename, filename2) = if let Some(f) = error.downcast_ref::<FileError>() {
+            (&f.error, f.path.as_ref(), f.target.as_ref())
+        } else {
+            (error.downcast_ref::<io::Error>()?, None, None)
+        };
+        let errno = io.raw_os_error();
+        super::send_os_error(requested, errno.is_some())
+            .then(|| json!({"errno":errno, "filename":filename, "filename2":filename2}))
+    }
+
+    pub(crate) fn command(req: Request) -> Result<Value> {
+        let requested = req.worker_os_errors == Some(Value::Bool(true));
+        if requested {
+            // subprocess resets SIGXFSZ. Let write return EFBIG as in the Python caller
+            // so the worker can drop its scratch directory and report the failure.
+            use std::sync::{Arc, atomic::AtomicBool};
+            signal_hook::flag::register(libc::SIGXFSZ, Arc::new(AtomicBool::new(false)))?;
+        }
+        pack(req).inspect_err(|error| {
+            if let Some(record) = os_error(requested, error.as_ref()) {
+                println!("{record}");
+            }
+        })
     }
 
     #[derive(Deserialize)]
@@ -121,7 +155,8 @@ pub(crate) mod runtime {
     fn verify_lake(root: &Path, hashes: &[(PathBuf, String)], traces: &[PathBuf]) -> Result<()> {
         let dir = Scratch::named(&std::env::temp_dir(), &uuid::Uuid::new_v4().to_string())?;
         let reader = std::path::absolute(dir.0.join("ModuleArtifactHashes.lean"))?;
-        fs::write(&reader, include_bytes!("../ModuleArtifactHashes.lean"))?;
+        fs::write(&reader, include_bytes!("../ModuleArtifactHashes.lean"))
+            .map_err(|e| FileError::at(e, &reader))?;
         let files: Vec<_> = hashes.iter().map(|(path, _)| path).collect();
         let request = json!({"files":files, "traces":traces, "localTraces":[]});
         let mut child = Command::new("lean")
@@ -131,7 +166,8 @@ pub(crate) mod runtime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|e| FileError::at(e, Path::new("lean")))?;
         let bytes = serde_json::to_vec(&request)?;
         let mut stdin = child.stdin.take().ok_or("missing Lean reader input")?;
         let output = std::thread::scope(|scope| -> Result<_> {
@@ -186,7 +222,7 @@ pub(crate) mod runtime {
                     return Err(format!("unsafe compiler artifact: {path}").into());
                 }
                 if file.is_file() {
-                    files.insert(path, file.metadata()?);
+                    files.insert(path, file.metadata().map_err(|e| FileError::at(e, &file))?);
                 }
             }
         }
@@ -214,7 +250,7 @@ pub(crate) mod runtime {
             if !available(unsafe_path(build, &path), file.is_file()) {
                 return Err(format!("missing or unsafe Report facts for {name}").into());
             }
-            files.insert(path, file.metadata()?);
+            files.insert(path, file.metadata().map_err(|e| FileError::at(e, &file))?);
         }
         Ok(files)
     }
@@ -252,7 +288,7 @@ pub(crate) mod runtime {
         verified: &Metadata,
     ) -> Result<u64> {
         let file = build.join(path);
-        let mut source = File::open(&file).map_err(|e| io_message(&e, &file))?;
+        let mut source = File::open(&file).map_err(|e| FileError::reading(e, &file))?;
         let before = source.metadata()?;
         let changed = || format!("compiler artifact changed during packing: {path}");
         if !identical(&before, verified) {
@@ -283,10 +319,11 @@ pub(crate) mod runtime {
         } else {
             parent
         };
-        fs::create_dir_all(parent)?;
-        let tmp = Scratch::named(parent, &uuid::Uuid::new_v4().to_string())?;
+        fs::create_dir_all(parent).map_err(|e| FileError::at(e, parent))?;
+        let path = parent.join(format!("{}-{}", uuid::Uuid::new_v4(), std::process::id()));
+        let tmp = Scratch::create(&path).map_err(|e| FileError::at(e, &path))?;
         let candidate = tmp.0.join("shard.tar.gz");
-        let mut raw = File::create(&candidate)?;
+        let mut raw = File::create(&candidate).map_err(|e| FileError::at(e, &candidate))?;
         let mut out = GzBuilder::new()
             .filename(req.fingerprint.as_bytes())
             .mtime(0)
@@ -311,12 +348,18 @@ pub(crate) mod runtime {
         out.finish()?;
         drop(raw);
         let mut digest = Sha256::new();
-        let bytes = io::copy(&mut File::open(&candidate)?, &mut digest)?;
+        let mut input = File::open(&candidate).map_err(|e| FileError::at(e, &candidate))?;
+        let bytes = io::copy(&mut input, &mut digest)?;
+        drop(input);
         let descriptor = json!({
             "sha256":format!("{:x}",digest.finalize()),"bytes":bytes,
             "members":index.keys().collect::<Vec<_>>(),"module_sizes":sizes,"artifact_kind":"report"
         });
-        fs::rename(candidate, &req.output)?;
+        fs::rename(&candidate, &req.output).map_err(|e| {
+            let mut error = FileError::at(e, &candidate);
+            error.target = Some(req.output.clone());
+            error
+        })?;
         Ok(descriptor)
     }
 
@@ -403,6 +446,80 @@ pub(crate) mod runtime {
                 "members":["A"],"output":root.join("out"),"fingerprint":"a".repeat(64)
             }))
             .unwrap()
+        }
+
+        #[test]
+        fn os_details_require_worker_opt_in_and_a_real_errno() -> Result<()> {
+            let error = FileError::at(io::Error::from_raw_os_error(13), Path::new("stage"));
+            assert_eq!(error.to_string(), error.error.to_string());
+            assert_eq!(os_error(false, &error), None);
+            assert_eq!(
+                os_error(true, &error),
+                Some(json!({
+                    "errno":13,"filename":"stage","filename2":null
+                }))
+            );
+            assert_eq!(
+                os_error(true, &io::Error::other("invalid report ZIP")),
+                None
+            );
+            let invalid = pack(request(&temp()?.0)).unwrap_err();
+            assert_eq!(os_error(true, invalid.as_ref()), None);
+            Ok(())
+        }
+
+        #[test]
+        fn missing_source_preserves_read_diagnostic_and_path() -> Result<()> {
+            let dir = temp()?;
+            let path = dir.0.join("gone");
+            fs::write(&path, b"original")?;
+            let info = path.metadata()?;
+            fs::remove_file(&path)?;
+            let error = append_file(&mut Vec::new(), &dir.0, "gone", &info).unwrap_err();
+            let expected = crate::inspector_prepare::runtime::io_message(
+                &File::open(&path).unwrap_err(),
+                &path,
+            );
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                os_error(true, error.as_ref()),
+                Some(json!({
+                    "errno":2,"filename":path,"filename2":null
+                }))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn output_errors_include_both_rename_paths_and_preserve_destination() -> Result<()> {
+            let dir = temp()?;
+            let mut req = request(&dir.0);
+            let blocked = dir.0.join("blocked");
+            fs::write(&blocked, "old")?;
+            req.output = blocked.join("file");
+            let attempt = |req: &Request| {
+                let error =
+                    archive::<Value>(req, &dir.0, &BTreeMap::new(), &BTreeMap::new()).unwrap_err();
+                os_error(true, error.as_ref()).unwrap()
+            };
+            assert_eq!(
+                attempt(&req),
+                json!({
+                    "errno":17,"filename":blocked,"filename2":null
+                })
+            );
+            req.output = dir.0.join("folder");
+            fs::create_dir(&req.output)?;
+            let record = attempt(&req);
+            assert_eq!(record["errno"], 21);
+            assert_eq!(record["filename2"], json!(req.output));
+            let candidate = Path::new(record["filename"].as_str().unwrap());
+            assert_eq!(candidate.file_name().unwrap(), "shard.tar.gz");
+            assert_eq!(candidate.parent().unwrap().parent().unwrap(), dir.0);
+            assert!(!candidate.parent().unwrap().exists());
+            assert!(req.output.is_dir());
+            assert_eq!(fs::read(&blocked)?, b"old");
+            Ok(())
         }
 
         #[test]

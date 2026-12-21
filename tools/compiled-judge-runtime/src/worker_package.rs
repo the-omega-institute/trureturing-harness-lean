@@ -6,21 +6,19 @@ use vstd::prelude::*;
 pub enum Source {
     Runtime,
     Reader,
-    Inspector,
     Shard,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    (r == Source::Reader) <==> reader,
-    (r == Source::Inspector) <==> (!reader && inspector),
-    (r == Source::Shard) <==> (!reader && !inspector && shard),
-    (r == Source::Runtime) <==> (!reader && !inspector && !shard),
+    (r == Source::Runtime) <==> (inspector || (!reader && !shard)),
+    (r == Source::Reader) <==> (!inspector && reader),
+    (r == Source::Shard) <==> (!inspector && !reader && shard),
 ))]
-pub fn source(reader: bool, inspector: bool, shard: bool) -> Source {
-    if reader {
+pub fn source(inspector: bool, reader: bool, shard: bool) -> Source {
+    if inspector {
+        Source::Runtime
+    } else if reader {
         Source::Reader
-    } else if inspector {
-        Source::Inspector
     } else if shard {
         Source::Shard
     } else {
@@ -43,7 +41,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{source, Source};
-    use crate::worker_package_source::extract;
+    use crate::worker_package_source::{extract, pins::*};
     use crate::{worker_package_archive, worker_package_policy};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -58,20 +56,14 @@ mod native {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     const TOOLS: &str = "https://github.com/the-omega-institute/trureturing-tools.git";
-    const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
     const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
     const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
     const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
-    const INSPECTOR: &str = "13516b6b13d0df5a1f62001dafca2db525f1c493";
     const SHARD: &str = "c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66";
     const SHARD_FILE: &str = "tools/scripts/worktree/lean_module_shards.py";
     const REPORT_FILES: [&str; 2] = [
         "tools/scripts/worktree/lean_generation_facets.py",
         "tools/scripts/worktree/lean_module_remote.py",
-    ];
-    const INSPECTOR_FILES: [&str; 2] = [
-        "tools/lean-inspector/Inspector.lean",
-        "tools/lean-inspector/lakefile.lean",
     ];
     const LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
@@ -143,27 +135,28 @@ mod native {
         Ok(paths)
     }
 
-    fn inputs(repo: &Path, stage: &Path, payload: &Path, paths: &[&str]) -> Result<()> {
+    fn sources<'a>(paths: &[&'a str]) -> [(&'static str, Vec<&'a str>); 3] {
         let mut runtime = Vec::new();
         let mut reader = Vec::new();
-        let mut inspector = Vec::new();
         let mut shard = Vec::new();
-        for path in paths {
+        for &path in paths {
             match source(
-                REPORT_FILES.contains(path),
-                INSPECTOR_FILES.contains(path),
-                *path == SHARD_FILE,
+                INSPECTOR_FILES.contains(&path),
+                REPORT_FILES.contains(&path),
+                path == SHARD_FILE,
             ) {
-                Source::Runtime => runtime.push(*path),
-                Source::Reader => reader.push(*path),
-                Source::Inspector => inspector.push(*path),
-                Source::Shard => shard.push(*path),
+                Source::Runtime => runtime.push(path),
+                Source::Reader => reader.push(path),
+                Source::Shard => shard.push(path),
             }
         }
-        extract(repo, payload, &runtime, REVISION)?;
-        extract(repo, payload, &reader, READER)?;
-        extract(repo, payload, &inspector, INSPECTOR)?;
-        extract(repo, payload, &shard, SHARD)?;
+        [(REVISION, runtime), (READER, reader), (SHARD, shard)]
+    }
+
+    fn inputs(repo: &Path, stage: &Path, payload: &Path, paths: &[&str]) -> Result<()> {
+        for (revision, files) in sources(paths) {
+            extract(repo, payload, &files, revision)?;
+        }
         extract(repo, &stage.join("source"), MANAGED, REVISION)?;
         let launcher = stage.join("launcher");
         extract(repo, &launcher, &[LAUNCHER], BUILD)?;
@@ -313,21 +306,25 @@ mod native {
         fs::write(payload.join("recovery-sources.txt"), RECOVERY)?;
         let runtime_hash = install(&payload, &runtime, RUNTIME)?;
         let publication_hash = install(&payload, &publication, PUBLICATION)?;
-        let drivers: std::collections::BTreeMap<_, _> = DRIVERS.into_iter().collect();
-        let provenance = json!({
-            "source": TOOLS, "revision": REVISION, "managed_project": PROJECT, "dotnet_sdk": sdk,
-            "report_reader": {"revision": READER, "files": REPORT_FILES},
-            "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
-            "cache_regeneration": {"revision": PREPARE, "directory": PREPARE_ROOT, "drivers": drivers},
-            "inspector": {"revision": INSPECTOR, "files": INSPECTOR_FILES},
-            "shard_reader": {"revision": SHARD, "files": [SHARD_FILE]},
-            "native_sha256": { (RUNTIME): runtime_hash, (PUBLICATION): publication_hash },
-        });
+        let provenance = provenance(&sdk, &runtime_hash, &publication_hash);
         fs::write(payload.join("provenance.json"), format!("{provenance:#}\n"))?;
         let archive = stage.join("runtime.tar.gz");
         worker_package_archive::package(&payload, &archive)?;
         fs::hard_link(archive, output)?;
         Ok(())
+    }
+
+    fn provenance(sdk: &str, runtime_hash: &str, publication_hash: &str) -> Value {
+        let drivers: std::collections::BTreeMap<_, _> = DRIVERS.into_iter().collect();
+        json!({
+            "source": TOOLS, "revision": REVISION, "managed_project": PROJECT, "dotnet_sdk": sdk,
+            "report_reader": {"revision": READER, "files": REPORT_FILES},
+            "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
+            "cache_regeneration": {"revision": PREPARE, "directory": PREPARE_ROOT, "drivers": drivers},
+            "inspector": {"revision": REVISION, "files": INSPECTOR_FILES},
+            "shard_reader": {"revision": SHARD, "files": [SHARD_FILE]},
+            "native_sha256": { (RUNTIME): runtime_hash, (PUBLICATION): publication_hash },
+        })
     }
 
     pub(super) fn run() -> ExitCode {
@@ -365,26 +362,39 @@ mod native {
         #[test]
         fn overrides_are_exact_and_recovery_is_separate() {
             let paths = manifest(FILES, FROZEN, ARCHIVE, RECOVERY).unwrap();
-            let mut readers = vec![];
-            let mut inspectors = vec![];
-            let mut shard = vec![];
-            for path in paths {
-                match source(
-                    REPORT_FILES.contains(&path),
-                    INSPECTOR_FILES.contains(&path),
-                    path == SHARD_FILE,
-                ) {
-                    Source::Runtime => (),
-                    Source::Reader => readers.push(path),
-                    Source::Inspector => inspectors.push(path),
-                    Source::Shard => shard.push(path),
-                }
-            }
+            let [(base, runtime), (reader, readers), (shard, shards)] = sources(&paths);
+            assert_eq!(base, "46ede580147cee8cf0cf0f717e274ee7b7e017a7");
+            assert!(runtime.contains(&"tools/lean-inspector/lakefile.lean"));
+            assert!(runtime.contains(&"tools/lean-inspector/Inspector.lean"));
+            assert!(runtime.contains(&"tools/lean-inspector/materials.py"));
+            assert!(runtime.contains(&"tools/lean-inspector/native.py"));
+            assert_eq!(reader, READER);
             assert_eq!(readers, REPORT_FILES);
-            assert_eq!(inspectors, INSPECTOR_FILES);
-            assert_eq!(shard, [SHARD_FILE]);
+            assert_eq!(shard, SHARD);
+            assert_eq!(shards, [SHARD_FILE]);
             assert_eq!(RECOVERY.lines().count(), 3);
             assert!(RECOVERY.lines().all(|p| !FILES.lines().any(|f| p == f)));
+        }
+
+        #[test]
+        fn provenance_keeps_the_shared_inspector_files_on_the_base_revision() {
+            let record = provenance("10.0.103", "runtime", "publication");
+            assert_eq!(
+                record["revision"],
+                "46ede580147cee8cf0cf0f717e274ee7b7e017a7"
+            );
+            assert_eq!(
+                record["inspector"],
+                json!({
+                    "revision": record["revision"],
+                    "files": [
+                        "tools/lean-inspector/Inspector.lean",
+                        "tools/lean-inspector/lakefile.lean",
+                        "tools/lean-inspector/materials.py",
+                        "tools/lean-inspector/native.py"
+                    ]
+                })
+            );
         }
 
         #[test]

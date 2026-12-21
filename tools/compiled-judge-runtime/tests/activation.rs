@@ -1406,8 +1406,190 @@ exit 41
         }
     }
 
+    fn inspector_transport() {
+        let f = Fixture::new();
+        let reader = f
+            .package
+            .join("tools/scripts/worktree/lean_generation_facets.py");
+        if !reader.exists() {
+            fs::write(reader, "# Report reader fixture").unwrap();
+        }
+        let venv = f.bin.parent().unwrap().join("probe venv");
+        let python = Command::new("python3")
+            .args(["-I", "-B", "-m", "venv", "--without-pip"])
+            .arg(&venv)
+            .output()
+            .unwrap();
+        assert!(python.status.success(), "{python:?}");
+        let path = env::join_paths([f.bin.as_path(), &venv.join("bin")]).unwrap();
+        symlink(env::current_exe().unwrap(), f.bin.join("dotnet")).unwrap();
+        let directory = f.host.join("tools/lean-inspector");
+        fs::create_dir_all(&directory).unwrap();
+        for file in ["native.py", "materials.py"] {
+            fs::write(
+                directory.join(file),
+                r#"import os, sys
+print("python", os.getcwd(), *sys.argv, sep="\n")
+sys.exit(37)
+"#,
+            )
+            .unwrap();
+        }
+        let publisher = f.package.join("trureturing-compiler-publication");
+        let script = f.host.join("probe.py");
+        fs::write(
+            &script,
+            r#"import os, signal, subprocess, sys
+root = os.getcwd()
+stage = os.environ["PATH"].split(os.pathsep)[0]
+bound = sys.argv[1] == "bound"
+assert os.path.islink(stage + "/python3") == bound
+venv = os.environ["PROBE_VENV"]
+interpreter = os.path.join(venv, "bin", "python3")
+assert sys.executable == interpreter and sys.prefix == venv != sys.base_prefix, (sys.executable, sys.prefix)
+if bound:
+    identity = "import sys; print(sys.executable, sys.prefix, sys.base_prefix, sep=chr(10))"
+    nested = ("import sys, subprocess; " + identity + "; sys.stdout.flush(); "
+              "subprocess.run([sys.executable, '-c', " + repr(identity) + "], check=True, timeout=8)")
+    for executable in [interpreter, "python3", os.path.join(stage, "python3")]:
+        result = subprocess.run([executable, "-c", nested], capture_output=True, timeout=12)
+        assert result.returncode == 0 and not result.stderr, result
+        assert result.stdout.decode().splitlines() == [interpreter, venv, sys.base_prefix] * 2, result
+    if sys.argv[2:] == ["identity-only"]:
+        sys.exit(0)
+native = "tools/lean-inspector/native.py"
+materials = "tools/lean-inspector/materials.py"
+absolute = os.path.join(root, native)
+def run(args, env=None, cwd=root):
+    return subprocess.run(["python3", *args], cwd=cwd, env=env, capture_output=True)
+def fallback(args, env=None, cwd=root):
+    result = run(args, env, cwd)
+    script_args = args[1:] if args[0] in ("-I", "-B") else args
+    assert result.returncode == 37 and not result.stderr, result
+    assert result.stdout.decode().splitlines() == ["python", cwd, *script_args], result
+if not bound:
+    fallback([absolute, "prepare", "untouched"])
+    fallback(["-I", materials, "stream", "spool"])
+    sys.exit(0)
+def routed(args, expected):
+    result = run(args)
+    assert result.returncode == 43 and result.stderr == b"publisher\n", result
+    assert result.stdout.decode().splitlines() == [root, *expected], result
+for operation in ["prepare", "module", "batch"]:
+    tail = ["two words", "", "--flag"]
+    routed([absolute, operation, *tail], ["inspector-" + operation, *tail])
+for script in [materials, os.path.join(root, materials)]:
+    routed(["-I", script, "stream", "my spool"], ["inspector-materials-stream", "my spool"])
+pipe = subprocess.run(["python3", "-I", materials, "stream", "pipe"],
+                      input=b"first\nsecond\n", capture_output=True)
+assert pipe.returncode == 0 and pipe.stdout == b"first\nsecond\n" and not pipe.stderr, pipe
+for args in [
+    [native, "prepare"], [absolute, "batch-size"], [absolute],
+    [root + "/./" + native, "module"], [root + "//" + native, "batch"],
+    ["-I", absolute, "module"], ["-B", absolute, "batch"],
+    [materials, "stream", "spool"], ["-I", "./" + materials, "stream", "spool"],
+    ["-I", materials, "compact", "spool"], ["-I", materials, "stream"],
+    ["-I", materials, "stream", "spool", "extra"],
+]:
+    fallback(args)
+fallback([absolute, "batch"], cwd=os.path.dirname(root))
+for reader, producer in [(None, "custom"), ("custom", None), ("custom", "custom")]:
+    env = dict(os.environ)
+    if reader: env["TRURETURING_SHARD_READER_DLL"] = reader
+    if producer: env["STRATALINT_LEAN_PRODUCER_DLL"] = producer
+    fallback([absolute, "module", "original"], env)
+    fallback(["-I", materials, "stream", "original"], env)
+fallback([absolute, "prepare"], {"PATH": os.environ["PATH"]})
+ordinary = run(["-c", "import sys; print(repr(sys.argv))", "", "two words"])
+assert ordinary.returncode == 0 and ordinary.stdout == b"['-c', '', 'two words']\n", ordinary
+for sig in (signal.SIGTERM, signal.SIGINT):
+    code = f"import os, signal; signal.signal({int(sig)}, signal.SIG_DFL); os.kill(os.getpid(), {int(sig)})"
+    for args in [[absolute, "module", sig.name], ["-c", code]]:
+        result = run(args)
+        assert result.returncode == -sig, result
+if not os.environ.get("NESTED"):
+    import shutil
+    package = os.environ["FAKE_PACKAGE"]
+    other = shutil.copytree(package, os.path.join(root, "other-worker"))
+    for location in (package, other):
+        runtime = os.path.join(location, "trureturing-compiled-judge-runtime")
+        subprocess.run([runtime, "--host-root", root, "report-worker", "run", __file__, "bound"],
+                       env=dict(os.environ, NESTED="1", FAKE_PACKAGE=location), timeout=15, check=True)
+"#,
+        )
+        .unwrap();
+        let probe = |mode| {
+            let result = f
+                .runtime()
+                .env("PATH", &path)
+                .env("PROBE_VENV", &venv)
+                .args(["report-worker", "run"])
+                .arg(&script)
+                .arg(mode)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        probe("missing");
+        let external = f.bin.join("publisher");
+        fs::write(
+            &external,
+            r#"#!/bin/sh
+case "$2" in
+    SIGTERM) kill -TERM $$ ;;
+    SIGINT) kill -INT $$ ;;
+    pipe) exec /bin/cat ;;
+esac
+printf '%s\n' "$PWD" "$@"
+echo publisher >&2
+exit 43
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&external, &publisher).unwrap();
+        probe("symlink");
+        fs::remove_file(&publisher).unwrap();
+        fs::rename(&external, &publisher).unwrap();
+        probe("bound");
+        // The macOS Framework launcher supplies the real executable even if
+        // argv[0] points at a proxy. Also exercise CPython without the launcher.
+        #[cfg(target_os = "macos")]
+        {
+            let original = Command::new("python3")
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import sys; print(getattr(sys, 'orig_argv', [sys.executable])[0])",
+                ])
+                .output()
+                .unwrap();
+            assert!(original.status.success());
+            let binary = String::from_utf8(original.stdout).unwrap();
+            if binary.trim().ends_with(".app/Contents/MacOS/Python") {
+                let interpreter = venv.join("bin/python3");
+                fs::remove_file(&interpreter).unwrap();
+                symlink(binary.trim(), interpreter).unwrap();
+                let result = f
+                    .runtime()
+                    .env("PATH", &path)
+                    .env("PROBE_VENV", &venv)
+                    .args(["report-worker", "run"])
+                    .arg(&script)
+                    .args(["bound", "identity-only"])
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+            }
+        }
+        fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
+        probe("historical");
+    }
+
     fn report_worker() {
         report_prepare();
+        inspector_transport();
         let f = Fixture::new();
         let reader = f
             .package
@@ -1429,6 +1611,7 @@ printf '%s\n' "$1"
                 "python3",
                 r#"#!/bin/sh
 if [ "$1" = -E ] && [ "$5" = restore ]; then
+    [ ! -e "${PATH%%:*}/python3" ] || exit 84
     exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input
 fi
 [ "$1" = -B ] && [ -f "$2" ] || exit 80

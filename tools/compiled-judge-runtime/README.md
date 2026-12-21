@@ -57,8 +57,9 @@ cargo +1.95.0 run --release --offline --locked --bin build-report-worker -- \
 ```
 
 The Harness-Lean repository must contain the worker and publication commits
-listed in `src/worker_build.rs`. The Tools repository needs the six inputs
-listed in `src/worker_package.rs`. Install Rust 1.95.0 and the pinned .NET SDK
+listed in `src/worker_build.rs`. The Tools repository needs the revisions
+listed in `src/worker_package.rs` and `src/worker_package_source.rs`.
+Install Rust 1.95.0 and the pinned .NET SDK
 and populate the Cargo cache for both lock files in advance. The two source
 trees and their build outputs stay in separate directories. Keep the absolute
 build location fixed when comparing rebuilds because the historical Lake seed
@@ -66,7 +67,9 @@ command embeds its compiler project directory.
 
 The command checks both Cargo locks, builds the pinned assembler and programs,
 then compares both executable members and their declared digests with the
-fresh builds. The `candidate` directory appears only after those checks.
+fresh builds. It checks both Inspector Lean files and both Python adapters
+individually against their Git blobs and verifies the recorded revisions
+and file list before creating the `candidate` directory.
 It contains `worker.tar.gz` and a separate `build.json` with the source
 revisions, platform, lock digests, program provenance and archive digest.
 The record describes a local build and supplies no publication credentials.
@@ -79,13 +82,17 @@ package-report-worker TOOLS_GIT RUNTIME_BINARY PUBLICATION_BINARY OUTPUT.tar.gz
 ```
 
 Use the platform's compiled judge runtime and compiler publication executables.
-The input repository must contain the original four tools commits,
-`13516b6b13d0df5a1f62001dafca2db525f1c493` for the two Inspector entry files,
-and `c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66` for the Report shard adapter.
+The input repository must contain the original four tools commits and
+`c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66` for the Report shard adapter.
+The shared `tools/lean-inspector` workspace uses `lakefile.lean`, `Inspector.lean`,
+`materials.py` and `native.py` from the base revision
+`46ede580147cee8cf0cf0f717e274ee7b7e017a7`. All four must match the installed
+workspace byte for byte. The compiler key includes the entire Lake file.
 Use a publication binary providing `pack-report-shard`.
 The candidate keeps the 181 runtime entries and the separate recovery list.
 The managed reader and its 39 files still serve older consumers.
-`provenance.json` records the Inspector inputs and both executable digests.
+`provenance.json` records the base revision and both executable digests.
+`inspector.revision` and `inspector.files` identify all four shared files.
 The packager uses Git, the pinned .NET SDK and system zlib, and installs the
 completed archive by hard link into an existing directory without replacement.
 The current release workflow continues to use `package.py`.
@@ -203,3 +210,13 @@ workspace. `report-worker run SCRIPT [ARGS...]` supplies the packaged
 reader and its managed DLL to the verified owner's report worker. The
 `STRATALINT_LEAN_PRODUCER_DLL` reader is packaged from Tools #214. The report
 inventory still checks the compiler plan against the selected checkout.
+
+On an independent checkout, `report-worker run` binds `python3` in its private
+command directory when the package includes the companion publisher. In the
+checkout root with both DLL variables pointing to the packaged reader, it
+routes `python3 <absolute-root>/tools/lean-inspector/native.py` for `prepare`,
+`module` and `batch` to the corresponding `inspector-*` commands. It also routes
+`python3 -I tools/lean-inspector/materials.py stream SPOOL` and its canonical
+absolute path to `inspector-materials-stream`. Other calls use the original
+interpreter. Standalone restore and historical workspaces retain their own
+Python commands.

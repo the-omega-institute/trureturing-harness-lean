@@ -3,10 +3,10 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok <==> runtime && publication && declared,
+    ok <==> first && second && declared,
 ))]
-fn paired(runtime: bool, publication: bool, declared: bool) -> bool {
-    runtime && publication && declared
+fn paired(first: bool, second: bool, declared: bool) -> bool {
+    first && second && declared
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -26,7 +26,8 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{member, paired, worker_package_source::extract};
+    use super::worker_package_source::{extract, pins::*};
+    use super::{member, paired};
     use flate2::read::GzDecoder;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
@@ -52,7 +53,7 @@ mod native {
     }
 
     const WORKER: Source = Source {
-        revision: "71d23de9db8b970f3bd2a8a2d0826a15159a12fe",
+        revision: "2eb241c10fd6ccfb5bc130be0d60c0768f3aec8e",
         lock: "fda3a0425d0f07eca46a3f0b4c15357c7ce056860fa8f176558e3539253ac0ad",
         project: "tools/compiled-judge-runtime",
         paths: &["tools/compiled-judge-runtime"],
@@ -117,22 +118,37 @@ mod native {
         }
     }
 
-    // Check the archive itself. A digest in the assembler's JSON alone cannot
-    // establish that both installed programs are the files just built.
-    fn verify(reader: impl Read, runtime: &str, publisher: &str) -> Result<Value> {
+    // Resolve these blobs independently of the assembler's source selection.
+    fn inspector_hashes(tools: &Path, root: &Path) -> Result<[String; 4]> {
+        let inputs = tempfile::tempdir_in(root)?;
+        extract(tools, inputs.path(), &INSPECTOR_FILES, REVISION)?;
+        let [inspector, lakefile, materials, native] =
+            INSPECTOR_FILES.map(|path| digest(File::open(inputs.path().join(path))?));
+        Ok([inspector?, lakefile?, materials?, native?])
+    }
+
+    fn verify(reader: impl Read, binaries: &[String; 2], sources: &[String; 4]) -> Result<Value> {
         let mut archive = tar::Archive::new(reader);
-        let mut actual = [None, None];
+        let mut actual = [None, None, None, None, None, None];
         let mut provenance: Option<Value> = None;
         for entry in archive.entries()? {
             let mut entry = entry?;
             let path = entry.path()?;
-            let Some(index) = [RUNTIME, PUBLISHER, "provenance.json"]
-                .iter()
-                .position(|key| path == Path::new(key))
-            else {
+            let Some(index) = [
+                RUNTIME,
+                PUBLISHER,
+                INSPECTOR_FILES[0],
+                INSPECTOR_FILES[1],
+                INSPECTOR_FILES[2],
+                INSPECTOR_FILES[3],
+                "provenance.json",
+            ]
+            .iter()
+            .position(|key| path == Path::new(key)) else {
                 continue;
             };
-            let seen = if index == 2 {
+            let metadata = index == actual.len();
+            let seen = if metadata {
                 provenance.is_some()
             } else {
                 actual[index].is_some()
@@ -141,12 +157,12 @@ mod native {
             if !member(
                 seen,
                 header.entry_type().is_file(),
-                index != 2,
+                index < binaries.len(),
                 header.mode()?,
             ) {
                 return Err(format!("invalid Report worker member: {}", path.display()).into());
             }
-            if index == 2 {
+            if metadata {
                 provenance = Some(serde_json::from_reader(&mut entry)?);
             } else {
                 actual[index] = Some(digest(&mut entry)?);
@@ -154,12 +170,27 @@ mod native {
         }
         let record = provenance.ok_or("missing Report worker provenance")?;
         if !paired(
-            actual[0].as_deref() == Some(runtime),
-            actual[1].as_deref() == Some(publisher),
-            record["native_sha256"][RUNTIME] == runtime
-                && record["native_sha256"][PUBLISHER] == publisher,
+            actual[0].as_ref() == Some(&binaries[0]),
+            actual[1].as_ref() == Some(&binaries[1]),
+            record["native_sha256"][RUNTIME] == binaries[0]
+                && record["native_sha256"][PUBLISHER] == binaries[1],
         ) {
             return Err("Report worker native programs differ from the pinned build".into());
+        }
+        if !paired(
+            actual[2].as_ref() == Some(&sources[0]),
+            actual[3].as_ref() == Some(&sources[1]),
+            record["revision"] == REVISION,
+        ) {
+            return Err("Report worker Inspector inputs differ from the pinned sources".into());
+        }
+        if !paired(
+            actual[4].as_ref() == Some(&sources[2]),
+            actual[5].as_ref() == Some(&sources[3]),
+            record["inspector"]["revision"] == REVISION
+                && record["inspector"]["files"] == json!(INSPECTOR_FILES),
+        ) {
+            return Err("Report worker Python adapters differ from the pinned sources".into());
         }
         Ok(record)
     }
@@ -191,7 +222,8 @@ mod native {
             return Err(format!("Report worker assembly failed: {status}").into());
         }
         let mut gzip = GzDecoder::new(File::open(&archive)?);
-        let provenance = verify(&mut gzip, &hashes[0], &hashes[1])?;
+        let sources = inspector_hashes(tools, &root)?;
+        let provenance = verify(&mut gzip, &hashes, &sources)?;
         io::copy(&mut gzip, &mut io::sink())?;
         let evidence = json!({
             "worker": {"revision": WORKER.revision, "cargo_lock_sha256": WORKER.lock},
@@ -241,14 +273,35 @@ mod native {
         fn requires_unique_executable_members_and_consistent_provenance() -> Result<()> {
             let r = digest(&b"runtime"[..])?;
             let p = digest(&b"publication"[..])?;
-            let doc = json!({"native_sha256":{(RUNTIME):r, (PUBLISHER):p}});
+            let doc = json!({
+                "revision": REVISION,
+                "inspector": {"revision": REVISION, "files": INSPECTOR_FILES},
+                "native_sha256":{(RUNTIME):r, (PUBLISHER):p}
+            });
+            let binaries = [r, p];
+            let sources = [
+                digest(&b"inspector"[..])?,
+                digest(&b"original lakefile"[..])?,
+                digest(&b"materials"[..])?,
+                digest(&b"native"[..])?,
+            ];
             let bytes = serde_json::to_vec(&doc)?;
-            let rows: [(&str, &[u8], u32); 3] = [
+            let rows: [(&str, &[u8], u32); 7] = [
                 (RUNTIME, b"runtime", 0o755),
                 (PUBLISHER, b"publication", 0o755),
                 ("provenance.json", &bytes, 0o644),
+                (
+                    "tools/lean-inspector/lakefile.lean",
+                    b"original lakefile",
+                    0o644,
+                ),
+                ("tools/lean-inspector/Inspector.lean", b"inspector", 0o644),
+                ("tools/lean-inspector/materials.py", b"materials", 0o644),
+                ("tools/lean-inspector/native.py", b"native", 0o644),
             ];
-            let inspect = |items: &[(&str, &[u8], u32)]| verify(archive(items)?.as_slice(), &r, &p);
+            let inspect = |items: &[(&str, &[u8], u32)]| {
+                verify(archive(items)?.as_slice(), &binaries, &sources)
+            };
             assert_eq!(inspect(&rows)?, doc);
             for i in 0..rows.len() {
                 let mut missing = rows.to_vec();
@@ -258,17 +311,30 @@ mod native {
                 duplicate.push(rows[i]);
                 assert!(inspect(&duplicate).is_err());
             }
-            for i in 0..2 {
+            for i in [0, 1, 3, 4, 5, 6] {
                 let mut altered = rows;
                 altered[i].1 = b"other";
-                assert!(inspect(&altered).is_err());
+                assert!(inspect(&altered).is_err(), "accepted altered {}", rows[i].0);
+            }
+            for i in 0..2 {
                 let mut stripped = rows;
                 stripped[i].2 = 0o644;
                 assert!(inspect(&stripped).is_err());
             }
-            let mut wrong = rows;
-            wrong[2].1 = br#"{"native_sha256":{}}"#;
-            assert!(inspect(&wrong).is_err());
+            for (pointer, value) in [
+                ("/native_sha256", json!({})),
+                ("/revision", json!("stale")),
+                ("/inspector/revision", json!("stale")),
+                ("/inspector/files", json!(&INSPECTOR_FILES[..2])),
+                ("/inspector/files", json!(&INSPECTOR_FILES[2..])),
+            ] {
+                let mut stale = doc.clone();
+                *stale.pointer_mut(pointer).unwrap() = value;
+                let invalid = serde_json::to_vec(&stale)?;
+                let mut wrong = rows;
+                wrong[2].1 = &invalid;
+                assert!(inspect(&wrong).is_err(), "{pointer}");
+            }
             Ok(())
         }
 

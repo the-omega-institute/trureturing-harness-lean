@@ -917,10 +917,13 @@ pub mod runtime {
             Self::named(parent, "lean-module-promotion")
         }
         pub(crate) fn named(parent: &std::path::Path, prefix: &str) -> Result<Self> {
-            use std::os::unix::fs::DirBuilderExt;
             let path = parent.join(format!("{prefix}-{}", std::process::id()));
-            fs::DirBuilder::new().mode(0o700).create(&path)?;
-            Ok(Self(path))
+            Ok(Self::create(&path)?)
+        }
+        pub(crate) fn create(path: &std::path::Path) -> std::io::Result<Self> {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+            Ok(Self(path.to_owned()))
         }
         fn git(&self, args: &[&str]) -> Result<String> {
             let output = Command::new("git")

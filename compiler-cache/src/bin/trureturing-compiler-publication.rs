@@ -778,7 +778,7 @@ fn request<T: DeserializeOwned>() -> Result<T> {
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
         [command] if command == "pack-report-shard" => {
-            Ok(report_shard_pack::runtime::pack(request()?)?)
+            Ok(report_shard_pack::runtime::command(request()?)?)
         }
         [command, root, version, module, admission] if command == "checkout" => {
             Ok(serde_json::to_value(checkout(

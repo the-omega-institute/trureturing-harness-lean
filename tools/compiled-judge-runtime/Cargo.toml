@@ -4,6 +4,11 @@ version = "0.1.0-alpha.1"
 edition = "2021"
 rust-version = "1.95"
 publish = false
+default-run = "trureturing-compiled-judge-runtime"
+
+[[bin]]
+name = "package-runtime"
+path = "src/package_runtime.rs"
 
 [dependencies]
 libc = "0.2"

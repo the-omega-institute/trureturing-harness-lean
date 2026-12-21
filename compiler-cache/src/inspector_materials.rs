@@ -323,6 +323,19 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn new_spool_with_trailing_dot_accepts_its_first_frame() -> Result<()> {
+            let dir =
+                std::env::temp_dir().join(format!("inspector-spool-{}", uuid::Uuid::new_v4()));
+            let spool = spool_path(dir.join(".").as_os_str());
+            let mut output = Vec::new();
+            stream(&mut b"1\nxdone\n".as_slice(), &mut output, &spool)?;
+            assert_eq!(output, b"ok\ndone\n");
+            assert!(dir.join("0.statement.gz").is_file());
+            fs::remove_dir_all(dir)?;
+            Ok(())
+        }
+
+        #[test]
         fn directory_is_detected_without_reading_a_frame() -> Result<()> {
             let dir = File::open(std::env::temp_dir())?;
             assert!(directory_input(&dir));

@@ -211,7 +211,11 @@ mod native {
 
     fn check_publish(directory: &Path) -> Result<()> {
         let mut files = Vec::new();
-        managed_files(directory, &mut files)?;
+        // pathlib.rglob yields no entries when publish created no directory.
+        // In that case the first missing member supplies the diagnostic.
+        if directory.is_dir() {
+            managed_files(directory, &mut files)?;
+        }
         for name in [
             "StrataLint.Lean.dll",
             "StrataLint.Lean.deps.json",
@@ -347,6 +351,16 @@ mod native {
     mod tests {
         use super::*;
         use std::os::unix::fs::symlink;
+
+        #[test]
+        fn successful_publish_without_a_directory_reports_the_missing_dll() {
+            let root = tempfile::tempdir().unwrap();
+            let managed = root.path().join("managed");
+            let expected = "dotnet publish is missing StrataLint.Lean.dll";
+            assert_eq!(check_publish(&managed).unwrap_err().to_string(), expected);
+            fs::write(&managed, []).unwrap();
+            assert_eq!(check_publish(&managed).unwrap_err().to_string(), expected);
+        }
 
         #[test]
         fn overrides_are_exact_and_recovery_is_separate() {

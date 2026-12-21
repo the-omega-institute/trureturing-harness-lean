@@ -474,6 +474,47 @@ mod commands {
         }))
     }
 
+    fn report_reader_path(tools: &Path, route: HostRoute, output: bool) -> Result<&str> {
+        let path = tools.to_str().ok_or(if output {
+            "tools path must be UTF-8"
+        } else {
+            "Report reader path must be UTF-8"
+        })?;
+        let multiline = path.contains(['\r', '\n']);
+        if !report_reader_allowed(route, multiline) {
+            if !multiline {
+                return Err("invalid Report workspace or reader path".into());
+            }
+            return Err(if output {
+                "tools path contains a newline"
+            } else {
+                "Report reader path contains a newline"
+            }
+            .into());
+        }
+        Ok(path)
+    }
+
+    #[test]
+    fn reader_path_uses_the_first_output_diagnostic() {
+        for (output, label) in [(true, "tools"), (false, "Report reader")] {
+            let check = |path| report_reader_path(path, HostRoute::Snapshot, output);
+            assert_eq!(check(Path::new("a b")).unwrap(), "a b");
+            for path in ["a\nb", "a\rb"] {
+                assert_eq!(
+                    check(Path::new(path)).unwrap_err().to_string(),
+                    format!("{label} path contains a newline")
+                );
+            }
+            assert_eq!(
+                check(Path::new(OsStr::from_bytes(b"a\xff")))
+                    .unwrap_err()
+                    .to_string(),
+                format!("{label} path must be UTF-8")
+            );
+        }
+    }
+
     fn report_worker(root: &Path, package: &Path, arguments: &[OsString]) -> Result<u8> {
         let tools = package.join("tools/scripts/worktree");
         require_file(&tools.join("lean_generation_facets.py"))?;
@@ -495,11 +536,11 @@ mod commands {
                 let _guard = prepare_snapshot(root, package, true)?;
                 directories(package, Path::new("tools/scripts/worktree"), false)?;
                 require_file(&tools.join("lean_generation_facets.py"))?;
-                let path = tools.to_str().ok_or("Report reader path must be UTF-8")?;
-                if !report_reader_allowed(check_host(root, &selected)?, path.contains(['\r', '\n']))
-                {
-                    return Err("invalid Report workspace or reader path".into());
-                }
+                let path = report_reader_path(
+                    &tools,
+                    check_host(root, &selected)?,
+                    env::var_os("GITHUB_OUTPUT").is_some(),
+                )?;
                 write_test_tools(&tools)?;
                 println!("{path}");
                 Ok(0)

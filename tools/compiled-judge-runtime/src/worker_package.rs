@@ -6,23 +6,19 @@ use vstd::prelude::*;
 pub enum Source {
     Runtime,
     Reader,
-    Inspector,
     Shard,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    (r == Source::Runtime) <==> (lakefile || (!reader && !inspector && !shard)),
-    (r == Source::Reader) <==> (!lakefile && reader),
-    (r == Source::Inspector) <==> (!lakefile && !reader && inspector),
-    (r == Source::Shard) <==> (!lakefile && !reader && !inspector && shard),
+    (r == Source::Runtime) <==> (inspector || (!reader && !shard)),
+    (r == Source::Reader) <==> (!inspector && reader),
+    (r == Source::Shard) <==> (!inspector && !reader && shard),
 ))]
-pub fn source(lakefile: bool, reader: bool, inspector: bool, shard: bool) -> Source {
-    if lakefile {
+pub fn source(inspector: bool, reader: bool, shard: bool) -> Source {
+    if inspector {
         Source::Runtime
     } else if reader {
         Source::Reader
-    } else if inspector {
-        Source::Inspector
     } else if shard {
         Source::Shard
     } else {
@@ -139,30 +135,22 @@ mod native {
         Ok(paths)
     }
 
-    fn sources<'a>(paths: &[&'a str]) -> [(&'static str, Vec<&'a str>); 4] {
+    fn sources<'a>(paths: &[&'a str]) -> [(&'static str, Vec<&'a str>); 3] {
         let mut runtime = Vec::new();
         let mut reader = Vec::new();
-        let mut inspector = Vec::new();
         let mut shard = Vec::new();
         for &path in paths {
             match source(
-                path == LAKEFILE,
+                INSPECTOR_FILES.contains(&path),
                 REPORT_FILES.contains(&path),
-                path == INSPECTOR_FILE,
                 path == SHARD_FILE,
             ) {
                 Source::Runtime => runtime.push(path),
                 Source::Reader => reader.push(path),
-                Source::Inspector => inspector.push(path),
                 Source::Shard => shard.push(path),
             }
         }
-        [
-            (REVISION, runtime),
-            (READER, reader),
-            (INSPECTOR, inspector),
-            (SHARD, shard),
-        ]
+        [(REVISION, runtime), (READER, reader), (SHARD, shard)]
     }
 
     fn inputs(repo: &Path, stage: &Path, payload: &Path, paths: &[&str]) -> Result<()> {
@@ -333,7 +321,7 @@ mod native {
             "report_reader": {"revision": READER, "files": REPORT_FILES},
             "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
             "cache_regeneration": {"revision": PREPARE, "directory": PREPARE_ROOT, "drivers": drivers},
-            "inspector": {"revision": INSPECTOR, "files": [INSPECTOR_FILE]},
+            "inspector": {"revision": REVISION, "files": INSPECTOR_FILES},
             "shard_reader": {"revision": SHARD, "files": [SHARD_FILE]},
             "native_sha256": { (RUNTIME): runtime_hash, (PUBLICATION): publication_hash },
         })
@@ -374,12 +362,12 @@ mod native {
         #[test]
         fn overrides_are_exact_and_recovery_is_separate() {
             let paths = manifest(FILES, FROZEN, ARCHIVE, RECOVERY).unwrap();
-            let [(base, runtime), (reader, readers), (inspector, inspectors), (shard, shards)] =
-                sources(&paths);
+            let [(base, runtime), (reader, readers), (shard, shards)] = sources(&paths);
             assert_eq!(base, "46ede580147cee8cf0cf0f717e274ee7b7e017a7");
             assert!(runtime.contains(&"tools/lean-inspector/lakefile.lean"));
-            assert_eq!(inspector, "13516b6b13d0df5a1f62001dafca2db525f1c493");
-            assert_eq!(inspectors, ["tools/lean-inspector/Inspector.lean"]);
+            assert!(runtime.contains(&"tools/lean-inspector/Inspector.lean"));
+            assert!(runtime.contains(&"tools/lean-inspector/materials.py"));
+            assert!(runtime.contains(&"tools/lean-inspector/native.py"));
             assert_eq!(reader, READER);
             assert_eq!(readers, REPORT_FILES);
             assert_eq!(shard, SHARD);
@@ -389,7 +377,7 @@ mod native {
         }
 
         #[test]
-        fn provenance_keeps_the_lakefile_in_the_base_revision() {
+        fn provenance_keeps_the_shared_inspector_files_on_the_base_revision() {
             let record = provenance("10.0.103", "runtime", "publication");
             assert_eq!(
                 record["revision"],
@@ -398,8 +386,13 @@ mod native {
             assert_eq!(
                 record["inspector"],
                 json!({
-                    "revision": "13516b6b13d0df5a1f62001dafca2db525f1c493",
-                    "files": ["tools/lean-inspector/Inspector.lean"]
+                    "revision": record["revision"],
+                    "files": [
+                        "tools/lean-inspector/Inspector.lean",
+                        "tools/lean-inspector/lakefile.lean",
+                        "tools/lean-inspector/materials.py",
+                        "tools/lean-inspector/native.py"
+                    ]
                 })
             );
         }
@@ -411,7 +404,7 @@ mod native {
                 (FILES, "tools/b\ntools/a", ARCHIVE, RECOVERY),
                 (FILES, "tools/a\ntools/a", ARCHIVE, RECOVERY),
                 (FILES, FROZEN, "tools/other", RECOVERY),
-                (FILES, FROZEN, ARCHIVE, INSPECTOR_FILE),
+                (FILES, FROZEN, ARCHIVE, INSPECTOR_FILES[0]),
                 (FILES, FROZEN, ARCHIVE, "tools/lean-inspector/a.py"),
             ] {
                 assert!(manifest(files, frozen, archive, recovery).is_err());

@@ -53,7 +53,7 @@ mod native {
     }
 
     const WORKER: Source = Source {
-        revision: "71d23de9db8b970f3bd2a8a2d0826a15159a12fe",
+        revision: "f9df7dd957622db7ba37743fa1ee4b93b51ebbca",
         lock: "fda3a0425d0f07eca46a3f0b4c15357c7ce056860fa8f176558e3539253ac0ad",
         project: "tools/compiled-judge-runtime",
         paths: &["tools/compiled-judge-runtime"],
@@ -119,18 +119,17 @@ mod native {
     }
 
     // Resolve these blobs independently of the assembler's source selection.
-    fn inspector_hashes(tools: &Path, root: &Path) -> Result<[String; 2]> {
+    fn inspector_hashes(tools: &Path, root: &Path) -> Result<[String; 4]> {
         let inputs = tempfile::tempdir_in(root)?;
-        let read = |path, revision| -> Result<String> {
-            extract(tools, inputs.path(), &[path], revision)?;
-            Ok(digest(File::open(inputs.path().join(path))?)?)
-        };
-        Ok([read(LAKEFILE, REVISION)?, read(INSPECTOR_FILE, INSPECTOR)?])
+        extract(tools, inputs.path(), &INSPECTOR_FILES, REVISION)?;
+        let [inspector, lakefile, materials, native] =
+            INSPECTOR_FILES.map(|path| digest(File::open(inputs.path().join(path))?));
+        Ok([inspector?, lakefile?, materials?, native?])
     }
 
-    fn verify(reader: impl Read, binaries: &[String; 2], sources: &[String; 2]) -> Result<Value> {
+    fn verify(reader: impl Read, binaries: &[String; 2], sources: &[String; 4]) -> Result<Value> {
         let mut archive = tar::Archive::new(reader);
-        let mut actual = [None, None, None, None];
+        let mut actual = [None, None, None, None, None, None];
         let mut provenance: Option<Value> = None;
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -138,8 +137,10 @@ mod native {
             let Some(index) = [
                 RUNTIME,
                 PUBLISHER,
-                LAKEFILE,
-                INSPECTOR_FILE,
+                INSPECTOR_FILES[0],
+                INSPECTOR_FILES[1],
+                INSPECTOR_FILES[2],
+                INSPECTOR_FILES[3],
                 "provenance.json",
             ]
             .iter()
@@ -179,11 +180,17 @@ mod native {
         if !paired(
             actual[2].as_ref() == Some(&sources[0]),
             actual[3].as_ref() == Some(&sources[1]),
-            record["revision"] == REVISION
-                && record["inspector"]["revision"] == INSPECTOR
-                && record["inspector"]["files"] == json!([INSPECTOR_FILE]),
+            record["revision"] == REVISION,
         ) {
             return Err("Report worker Inspector inputs differ from the pinned sources".into());
+        }
+        if !paired(
+            actual[4].as_ref() == Some(&sources[2]),
+            actual[5].as_ref() == Some(&sources[3]),
+            record["inspector"]["revision"] == REVISION
+                && record["inspector"]["files"] == json!(INSPECTOR_FILES),
+        ) {
+            return Err("Report worker Python adapters differ from the pinned sources".into());
         }
         Ok(record)
     }
@@ -268,16 +275,18 @@ mod native {
             let p = digest(&b"publication"[..])?;
             let doc = json!({
                 "revision": REVISION,
-                "inspector": {"revision": INSPECTOR, "files": [INSPECTOR_FILE]},
+                "inspector": {"revision": REVISION, "files": INSPECTOR_FILES},
                 "native_sha256":{(RUNTIME):r, (PUBLISHER):p}
             });
             let binaries = [r, p];
             let sources = [
-                digest(&b"original lakefile"[..])?,
                 digest(&b"inspector"[..])?,
+                digest(&b"original lakefile"[..])?,
+                digest(&b"materials"[..])?,
+                digest(&b"native"[..])?,
             ];
             let bytes = serde_json::to_vec(&doc)?;
-            let rows: [(&str, &[u8], u32); 5] = [
+            let rows: [(&str, &[u8], u32); 7] = [
                 (RUNTIME, b"runtime", 0o755),
                 (PUBLISHER, b"publication", 0o755),
                 ("provenance.json", &bytes, 0o644),
@@ -287,6 +296,8 @@ mod native {
                     0o644,
                 ),
                 ("tools/lean-inspector/Inspector.lean", b"inspector", 0o644),
+                ("tools/lean-inspector/materials.py", b"materials", 0o644),
+                ("tools/lean-inspector/native.py", b"native", 0o644),
             ];
             let inspect = |items: &[(&str, &[u8], u32)]| {
                 verify(archive(items)?.as_slice(), &binaries, &sources)
@@ -300,10 +311,10 @@ mod native {
                 duplicate.push(rows[i]);
                 assert!(inspect(&duplicate).is_err());
             }
-            for i in [0, 1, 3, 4] {
+            for i in [0, 1, 3, 4, 5, 6] {
                 let mut altered = rows;
                 altered[i].1 = b"other";
-                assert!(inspect(&altered).is_err());
+                assert!(inspect(&altered).is_err(), "accepted altered {}", rows[i].0);
             }
             for i in 0..2 {
                 let mut stripped = rows;
@@ -312,9 +323,10 @@ mod native {
             }
             for (pointer, value) in [
                 ("/native_sha256", json!({})),
-                ("/revision", json!(INSPECTOR)),
-                ("/inspector/revision", json!(REVISION)),
-                ("/inspector/files", json!([INSPECTOR_FILE, LAKEFILE])),
+                ("/revision", json!("stale")),
+                ("/inspector/revision", json!("stale")),
+                ("/inspector/files", json!(&INSPECTOR_FILES[..2])),
+                ("/inspector/files", json!(&INSPECTOR_FILES[2..])),
             ] {
                 let mut stale = doc.clone();
                 *stale.pointer_mut(pointer).unwrap() = value;

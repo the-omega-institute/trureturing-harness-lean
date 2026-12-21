@@ -196,6 +196,346 @@ mod installed {
         fixture
     }
 
+    fn identity_command(root: &std::path::Path, state: &str) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-cache"));
+        cmd.env_clear()
+            .current_dir(root)
+            .env("PATH", root.join("commands"))
+            .env("GITHUB_RUN_ID", "00017")
+            .env("GITHUB_RUN_ATTEMPT", "00")
+            .env("GITHUB_REF", "refs/heads/dev")
+            .args(["actions-shard-identity", ".", state]);
+        cmd
+    }
+
+    fn tool(root: &std::path::Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let commands = root.join("commands");
+        fs::create_dir_all(&commands).unwrap();
+        let file = commands.join(name);
+        fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn native_identity_registers_before_locking_and_preserves_empty_interface() {
+        let fixture = shard_checkout("native-complete");
+        let root = &fixture.0;
+        tool(
+            root,
+            "git",
+            r#"test "$*" = "rev-parse --verify HEAD"
+printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'"#,
+        );
+        let read = || {
+            let out = identity_command(root, "complete").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(out.stderr.is_empty());
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        };
+        let original = read();
+        assert_eq!(original["owner"]["attempt"], "00");
+        assert!(
+            original["prefix"]
+                .as_str()
+                .unwrap()
+                .starts_with("lean-shard-index-v2-")
+        );
+        let config = root.join(".config/mise/conf.d");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("reg-interface.toml"), "").unwrap();
+        fs::write(config.join("reg-workspace.toml"), "").unwrap();
+        fs::create_dir(root.join("Meta/checkpoint-workspace")).unwrap();
+        fs::write(root.join("Meta/checkpoint-workspace/mise.toml"), "").unwrap();
+        tool(root, "inventory", "printf '{}'");
+        tool(
+            root,
+            "mise",
+            r#"case "$3" in
+exec)
+    test "$9" = register-workspace
+    test "$MISE_OVERRIDE_CONFIG_FILENAMES" = mise.toml
+    test "$MISE_CEILING_PATHS" = "$PWD/Meta"
+    test "$MISE_TRUSTED_CONFIG_PATHS" = "$2:$PWD/.config/mise/conf.d"
+    test "$MISE_ACTIVATE_AGGRESSIVE" = 1
+    test ! -f build/tools-releases/install.lock
+    printf 'registered' > registration ;;
+which) printf '%s/commands/inventory\n' "$PWD" ;;
+*) exit 1 ;;
+esac"#,
+        );
+        assert_eq!(read(), original);
+        assert!(root.join("registration").is_file());
+        let lock = fs::File::open(root.join("build/tools-releases/install.lock")).unwrap();
+        lock.try_lock().unwrap();
+        fs::write(root.join("Meta/tools-release.json"), "{}").unwrap();
+        let busy = identity_command(root, "complete")
+            .env("GITHUB_RUN_ID", "invalid")
+            .output()
+            .unwrap();
+        assert_eq!(busy.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&busy.stderr).contains("tools installation guard is busy"));
+        assert!(busy.stdout.is_empty());
+        drop(lock);
+        assert_eq!(read(), original);
+        let empty = identity_command(root, "complete")
+            .env("LEAN_OPTS", "")
+            .output()
+            .unwrap();
+        let changed: serde_json::Value = serde_json::from_slice(&empty.stdout).unwrap();
+        assert_ne!(changed["prefix"], original["prefix"]);
+    }
+
+    #[test]
+    fn native_identity_preserves_registration_output_on_errors_only() {
+        let fixture = shard_checkout("native-registration");
+        let root = &fixture.0;
+        let profile = root.join("Meta/checkpoint-workspace");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "").unwrap();
+        tool(
+            root,
+            "git",
+            "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'",
+        );
+        tool(
+            root,
+            "mise",
+            r#"printf 'one\n'
+printf 'two\n' >&2
+printf 'three\n'
+printf '%131072s' ''
+printf 'end\n' >&2
+: > registered
+if test -f fail; then exit 7; fi"#,
+        );
+        let invoke = || identity_command(root, "complete").output().unwrap();
+        let ok = invoke();
+        assert!(ok.status.success());
+        assert!(ok.stderr.is_empty());
+        assert!(root.join("registered").is_file());
+        let prefix = format!(
+            "Actions shard identity: one\ntwo\nthree\n{}end\n",
+            " ".repeat(131072)
+        );
+        let failure = |out: std::process::Output| {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .strip_prefix(&prefix)
+                .unwrap()
+                .to_owned()
+        };
+        fs::write(root.join("lake-manifest.json"), r#"{"packages":[]}"#).unwrap();
+        let bad = identity_command(root, "complete")
+            .env("GITHUB_RUN_ID", "invalid")
+            .output()
+            .unwrap();
+        assert!(failure(bad).contains("exactly one mathlib"));
+        fs::write(root.join("fail"), "").unwrap();
+        assert!(failure(invoke()).contains("7"));
+    }
+
+    #[test]
+    fn native_identity_preserves_environment_bytes_and_invalid_pins() {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = shard_checkout("native-env");
+        let root = &fixture.0;
+        tool(
+            root,
+            "git",
+            "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'",
+        );
+        let bytes = std::ffi::OsStr::from_bytes(b"abc\xff\xef\xaa");
+        let complete = |key: &str, value: &std::ffi::OsStr| {
+            identity_command(root, "complete")
+                .env(key, value)
+                .output()
+                .unwrap()
+        };
+        let observed = complete("LEAN_OPTS", bytes);
+        assert!(observed.status.success());
+        assert_ne!(
+            observed.stdout,
+            complete("LEAN_OPTS", r"abc\udcff\udcef\udcaa".as_ref()).stdout
+        );
+        assert_eq!(complete("GITHUB_REF", bytes).status.code(), Some(1));
+        let mut cmd = identity_command(root, "resume");
+        cmd.envs([
+            ("GITHUB_REF_PROTECTED", "true"),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_REPOSITORY", "example/checkout"),
+            ("STRATALINT_CACHE_WRITES", "true"),
+        ])
+        .env("LEAN_OPTS", bytes);
+        assert!(cmd.output().unwrap().status.success());
+        for key in [
+            "STRATALINT_RELEASE_SEED_TAG",
+            "STRATALINT_RELEASE_SEED_PRODUCER",
+            "STRATALINT_SHARD_VERIFICATION",
+        ] {
+            let out = cmd.env(key, bytes).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            cmd.env_remove(key);
+        }
+    }
+
+    #[test]
+    fn native_identity_tracks_config_only_in_snapshot_and_legacy_addresses() {
+        let fixture = shard_checkout("native-config");
+        let root = &fixture.0;
+        tool(
+            root,
+            "git",
+            "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'",
+        );
+        let config = root.join(".config/mise/conf.d");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("reg-interface.toml"), "").unwrap();
+        tool(
+            root,
+            "mise",
+            r#"test "$2" = "$PWD/missing"
+test "$MISE_CEILING_PATHS" = "$PWD"
+printf '%s/commands/inventory\n' "$PWD""#,
+        );
+        tool(root, "inventory", r#"printf '{"config_dir":"./Reg/./"}'"#);
+        let mut cmd = identity_command(root, "complete");
+        cmd.env("TRURETURING_REG_CONFIG_DIR", "missing");
+        let read = |out: std::process::Output| {
+            assert!(out.status.success(), "{out:?}");
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        };
+        let before = read(cmd.output().unwrap());
+        fs::create_dir(root.join("Reg")).unwrap();
+        fs::write(root.join("Reg/lakefile.toml"), "name = 'reg'").unwrap();
+        let after = read(cmd.output().unwrap());
+        assert_eq!(before["prefix"], after["prefix"]);
+        assert_ne!(before["snapshot_prefix"], after["snapshot_prefix"]);
+        assert_ne!(before["legacy_prefix"], after["legacy_prefix"]);
+        tool(root, "inventory", r#"printf '{}'"#);
+        assert_eq!(read(cmd.output().unwrap()), after);
+        std::os::unix::fs::symlink("missing", root.join("lakefile.lean")).unwrap();
+        let dangling = cmd.output().unwrap();
+        assert_eq!(dangling.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&dangling.stderr)
+                .contains("Lake config is a symlink: lakefile.lean")
+        );
+    }
+
+    #[test]
+    fn native_identity_rejects_invalid_path_registrations_before_git() {
+        let fixture = shard_checkout("native-paths");
+        let root = &fixture.0;
+        tool(root, "git", ": > called");
+        let mut cmd = identity_command(root, "resume");
+        cmd.envs([
+            ("GITHUB_REF_PROTECTED", "true"),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_REPOSITORY", "example/checkout"),
+            ("STRATALINT_CACHE_WRITES", "true"),
+        ]);
+        let manifest = root.join("Meta/ci-cache-paths.json");
+        let valid = fs::read(&manifest).unwrap();
+        let mut reject = || {
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("cache path registration"));
+            assert!(!root.join("called").exists());
+        };
+        for input in [
+            r#"[1,{"dependency":[".lake/packages"],"project":[".lake/build"]}]"#,
+            r#"{"schema_version":1,"layers":[[".lake/packages"],[".lake/build"]]}"#,
+            r#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build"],"project":[".lake/build"]}}"#,
+            r#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build/../lib"]}}"#,
+            r#"{"schema_version":1,"layers":{"dependency":[".lake/packages",".lake/packages"],"project":[".lake/build"]}}"#,
+        ] {
+            fs::write(&manifest, input).unwrap();
+            reject();
+        }
+        fs::write(manifest, valid).unwrap();
+        fs::write(
+            root.join("Meta/FILEMAP.toml"),
+            r#"files = [{pattern = "Meta/ci-cache-paths.json"}, 0]"#,
+        )
+        .unwrap();
+        reject();
+    }
+
+    #[test]
+    fn native_identity_resume_checks_dispatch_and_observes_head_twice() {
+        let fixture = shard_checkout("native-resume");
+        let root = &fixture.0;
+        tool(
+            root,
+            "git",
+            r#"if test -f seen; then
+    printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n'
+else
+    printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+    : > seen
+fi"#,
+        );
+        let rejected = identity_command(root, "resume").output().unwrap();
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("authorized protected branch"));
+        assert!(!root.join("seen").exists());
+        let reference = "refs/heads/integration-ci-resume-tests";
+        let mut cmd = identity_command(root, "resume");
+        cmd.envs([
+            ("GITHUB_REF", reference),
+            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+            ("GITHUB_REPOSITORY", "example/checkout"),
+            ("GITHUB_REF_PROTECTED", "true"),
+            ("STRATALINT_CACHE_WRITES", "true"),
+            ("STRATALINT_CACHE_SOURCE_REF", reference),
+            ("STRATALINT_CACHE_SOURCE_VALIDATED", "true"),
+            ("STRATALINT_SHARD_VERIFICATION", "release-none"),
+            (
+                "STRATALINT_CACHE_SOURCE_COMMIT",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            (
+                "STRATALINT_CACHE_CHECKED_OUT_SHA",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            ("STRATALINT_RELEASE_SEED_TAG", "v1"),
+        ])
+        .env(
+            "GITHUB_WORKFLOW_REF",
+            format!("example/checkout/.github/workflows/ci-publication-verify.yml@{reference}"),
+        );
+        let missing = cmd.output().unwrap();
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("both Release pins"));
+        assert!(!root.join("seen").exists());
+        cmd.env(
+            "STRATALINT_RELEASE_SEED_PRODUCER",
+            "cccccccccccccccccccccccccccccccccccccccc",
+        );
+        let good = cmd.output().unwrap();
+        assert!(good.status.success(), "{good:?}");
+        let result: serde_json::Value = serde_json::from_slice(&good.stdout).unwrap();
+        assert_eq!(result["owner"]["commit"], "b".repeat(40));
+        assert!(result["legacy_prefix"].is_null());
+        assert!(
+            result["prefix"]
+                .as_str()
+                .unwrap()
+                .starts_with("lean-shard-index-v1-")
+        );
+        let invalid = cmd
+            .env("STRATALINT_SHARD_VERIFICATION", "scoped-eviction")
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("known scenario"));
+    }
+
     #[test]
     #[ignore = "requires the assembled compiler package"]
     fn actions_shard_identity() {

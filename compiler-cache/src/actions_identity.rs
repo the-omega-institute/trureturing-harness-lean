@@ -1,0 +1,605 @@
+//! Observe the checkout used by actions-shard-identity under the original shared guard.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (protected && writes && ((push && writer_ref) || validated_dispatch))
+))]
+fn resume_allowed(
+    protected: bool,
+    writes: bool,
+    push: bool,
+    writer_ref: bool,
+    validated_dispatch: bool,
+) -> bool {
+    protected && writes && ((push && writer_ref) || validated_dispatch)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (protected && integration && ((push && (release || eviction))
+        || (release && validated_dispatch && workflow)))
+))]
+fn verification_allowed(
+    protected: bool,
+    integration: bool,
+    push: bool,
+    release: bool,
+    eviction: bool,
+    validated_dispatch: bool,
+    workflow: bool,
+) -> bool {
+    protected
+        && integration
+        && ((push && (release || eviction)) || (release && validated_dispatch && workflow))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == ((!tag && !producer) || (tag && producer && validated_dispatch && valid))
+))]
+fn seed_allowed(tag: bool, producer: bool, validated_dispatch: bool, valid: bool) -> bool {
+    (!tag && !producer) || (tag && producer && validated_dispatch && valid)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod runtime {
+    use super::{resume_allowed, seed_allowed, verification_allowed};
+    use crate::observer_io::wire_json;
+    use serde_json::{Map, Value, json};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+    use std::env;
+    use std::fmt::Write;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    type Fields = Map<String, Value>;
+
+    // os.environ uses surrogateescape on Unix. An undecodable byte contributes
+    // a JSON escape to the digest, distinct from both U+FFFD and a literal '\'.
+    fn environment_value(value: &[u8]) -> Result<String> {
+        let mut wire = String::from("\"");
+        for chunk in value.utf8_chunks() {
+            let quoted = wire_json(&json!(chunk.valid()))?;
+            wire.push_str(&quoted[1..quoted.len() - 1]);
+            for byte in chunk.invalid() {
+                write!(wire, "\\udc{byte:02x}")?;
+            }
+        }
+        wire.push('"');
+        Ok(wire)
+    }
+
+    // Eligibility compares only ASCII tokens. Invalid bytes are never absence.
+    fn get(name: &str) -> String {
+        env::var_os(name)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn run(command: &mut Command) -> Result<Vec<u8>> {
+        let output = command.output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "{} failed: {}",
+                command.get_program().to_string_lossy(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+            .into());
+        }
+        Ok(output.stdout)
+    }
+
+    fn register(root: &Path, log: &mut Vec<u8>) -> Result<()> {
+        let profile = root.join("Meta/checkpoint-workspace");
+        if root.join("Meta/tools-release.json").is_file() || !profile.join("mise.toml").is_file() {
+            return Ok(());
+        }
+        let config = root.join(".config/mise/conf.d");
+        // The original observer directs both streams to its captured stderr.
+        let (mut reader, writer) = io::pipe()?;
+        let mut child = Command::new("mise")
+            .arg("-C")
+            .arg(&profile)
+            .args([
+                "exec",
+                "http:trureturing-compiled-judge-runtime",
+                "--",
+                "trureturing-compiled-judge-runtime",
+                "--host-root",
+            ])
+            .arg(root)
+            .arg("register-workspace")
+            .env("MISE_OVERRIDE_CONFIG_FILENAMES", "mise.toml")
+            .env("MISE_CEILING_PATHS", root.join("Meta"))
+            .env(
+                "MISE_TRUSTED_CONFIG_PATHS",
+                env::join_paths([&profile, &config])?,
+            )
+            .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
+            .spawn()?;
+        let read = reader.read_to_end(log);
+        drop(reader);
+        let status = child.wait()?;
+        read?;
+        if !status.success() {
+            return Err(format!("workspace registration failed: {status}").into());
+        }
+        Ok(())
+    }
+
+    fn config_dir(root: &Path) -> PathBuf {
+        env::var_os("TRURETURING_REG_CONFIG_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(".config/mise/conf.d"))
+    }
+
+    // Path.resolve(strict=False) also passes not-yet-created directories to mise.
+    fn resolve(path: &Path) -> Result<PathBuf> {
+        use std::path::Component;
+        let mut result = PathBuf::new();
+        for part in std::path::absolute(path)?.components() {
+            match part {
+                Component::ParentDir => {
+                    result.pop();
+                }
+                Component::CurDir => {}
+                _ => {
+                    result.push(part);
+                    if let Ok(real) = result.canonicalize() {
+                        result = real;
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn install_guard(root: &Path) -> Result<Option<File>> {
+        if !root.join("Meta/tools-release.json").is_file()
+            && !config_dir(root).join("reg-workspace.toml").is_file()
+        {
+            return Ok(None);
+        }
+        let cache = root.join("build/tools-releases");
+        for path in [root.join("build"), cache.clone()] {
+            if path.is_symlink() {
+                return Err(format!("unexpected symbolic link at {}", path.display()).into());
+            }
+            if let Err(error) = fs::create_dir(&path) {
+                if error.kind() != io::ErrorKind::AlreadyExists || !path.is_dir() {
+                    return Err(error.into());
+                }
+            }
+        }
+        let guard = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(cache.join("install.lock"))?;
+        match guard.try_lock_shared() {
+            Ok(()) => Ok(Some(guard)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err("tools installation guard is busy".into())
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    fn interface(root: &Path) -> Result<PathBuf> {
+        if !root
+            .join(".config/mise/conf.d/reg-interface.toml")
+            .is_file()
+        {
+            return Ok("tools/lean-inspector-interface".into());
+        }
+        let binary = match env::var_os("TRURETURING_INTERFACE_INVENTORY").filter(|s| !s.is_empty())
+        {
+            Some(path) => path,
+            None => {
+                let dir = resolve(&config_dir(root))?;
+                let bytes = run(Command::new("mise")
+                    .current_dir(root)
+                    .arg("-C")
+                    .arg(&dir)
+                    .args([
+                        "which",
+                        "trureturing-interface-inventory",
+                        "--tool",
+                        "http:trureturing-interface-inventory",
+                    ])
+                    .env("MISE_OVERRIDE_CONFIG_FILENAMES", "reg-interface.toml")
+                    .env("MISE_CEILING_PATHS", dir.parent().unwrap_or(&dir)))?;
+                std::str::from_utf8(&bytes)?.trim_end_matches('\n').into()
+            }
+        };
+        let data: Value =
+            serde_json::from_slice(&run(Command::new(binary).current_dir(root).arg(root))?)?;
+        if matches!(&data, Value::Null | Value::Bool(false))
+            || data.as_object().is_some_and(Map::is_empty)
+            || data.as_array().is_some_and(Vec::is_empty)
+            || data.as_str() == Some("")
+            || data.as_f64() == Some(0.0)
+        {
+            return Ok("tools/lean-inspector-interface".into());
+        }
+        let directory = Path::new(
+            data["config_dir"]
+                .as_str()
+                .ok_or("missing Reg config_dir")?,
+        );
+        Ok(directory
+            .components()
+            .filter(|part| *part != std::path::Component::CurDir)
+            .collect())
+    }
+
+    fn hash(value: &Value) -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(wire_json(value)?)))
+    }
+
+    fn file_hash(path: &Path) -> Result<Value> {
+        Ok(Value::String(format!(
+            "{:x}",
+            Sha256::digest(fs::read(path)?)
+        )))
+    }
+
+    struct Materials {
+        environment: String,
+        files: Fields,
+    }
+
+    impl Materials {
+        fn digest_with(&self, key: &str, value: &Value) -> Result<String> {
+            let wire = format!(
+                r#"{{"environment":{},"{}":{}}}"#,
+                self.environment,
+                key,
+                wire_json(value)?
+            );
+            Ok(format!("{:x}", Sha256::digest(wire)))
+        }
+
+        fn execution(&self) -> Result<String> {
+            self.digest_with("files", &Value::Object(self.files.clone()))
+        }
+
+        fn runtime(&self) -> Result<String> {
+            self.digest_with("toolchain", &self.files["lean-toolchain"])
+        }
+    }
+
+    fn materials(root: &Path) -> Result<Materials> {
+        let mut files = Fields::new();
+        for name in [
+            "lake-manifest.json",
+            "lean-toolchain",
+            "lakefile.toml",
+            "lakefile.lean",
+        ] {
+            let path = root.join(name);
+            if name == "lakefile.lean" && !path.exists() {
+                continue;
+            }
+            if path.is_symlink() || !path.is_file() {
+                return Err(format!("dependency save input is unavailable: {name}").into());
+            }
+            files.insert(name.to_string(), file_hash(&path)?);
+        }
+        let declaration: Value =
+            serde_json::from_slice(&fs::read(root.join("lean-report-inputs.json"))?)?;
+        const INVALID: &str = "dependency save environment registration is invalid";
+        let names = declaration["report_execution"]["environment"]
+            .as_array()
+            .ok_or(INVALID)?;
+        let mut keys = BTreeSet::new();
+        for name in names {
+            let key = name.as_str().filter(|k| !k.is_empty()).ok_or(INVALID)?;
+            if !keys.insert(key) {
+                return Err(INVALID.into());
+            }
+        }
+        let mut entries = Vec::new();
+        for key in keys {
+            let value = if key.contains(['\0', '=']) {
+                None
+            } else {
+                env::var_os(key)
+            };
+            let encoded = match value {
+                Some(s) => environment_value(s.as_encoded_bytes())?,
+                None => "null".to_owned(),
+            };
+            entries.push(format!("{}:{encoded}", wire_json(&json!(key))?));
+        }
+        Ok(Materials {
+            files,
+            environment: format!("{{{}}}", entries.join(",")),
+        })
+    }
+
+    fn configuration(root: &Path) -> Result<String> {
+        let mut paths = vec![PathBuf::from("lean-toolchain")];
+        for dir in [
+            PathBuf::new(),
+            "Reg".into(),
+            "tools/lean-inspector".into(),
+            "tools/lean-inspector-reg".into(),
+            interface(root)?,
+        ] {
+            for file in ["lakefile.lean", "lakefile.toml", "lake-manifest.json"] {
+                paths.push(dir.join(file));
+            }
+        }
+        let mut config = Fields::new();
+        for relative in paths {
+            let path = root.join(&relative);
+            if path.is_symlink() {
+                return Err(format!("Lake config is a symlink: {}", relative.display()).into());
+            }
+            if path.is_file() {
+                config.insert(
+                    relative
+                        .to_str()
+                        .ok_or("invalid Lake config path")?
+                        .to_owned(),
+                    file_hash(&path)?,
+                );
+            }
+        }
+        hash(&Value::Object(config))
+    }
+
+    fn registrations(root: &Path) -> Result<()> {
+        const FILE: &str = "Meta/ci-cache-paths.json";
+        // Flatten requires objects at both levels. Plain serde structs also
+        // accept positional arrays, which the registration format rejects.
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            schema_version: Value,
+            layers: Layers,
+            #[serde(flatten)]
+            extra: Fields,
+        }
+        #[derive(serde::Deserialize)]
+        struct Layers {
+            #[serde(default)]
+            dependency: Value,
+            #[serde(default)]
+            project: Value,
+            #[serde(flatten)]
+            extra: Fields,
+        }
+        let filemap: toml::Value =
+            toml::from_str(&fs::read_to_string(root.join("Meta/FILEMAP.toml"))?)?;
+        let rows = filemap
+            .get("files")
+            .and_then(toml::Value::as_array)
+            .filter(|rows| rows.iter().all(toml::Value::is_table));
+        if rows
+            .into_iter()
+            .flatten()
+            .filter(|row| row.get("pattern").and_then(toml::Value::as_str) == Some(FILE))
+            .count()
+            != 1
+        {
+            return Err("manifest must have one literal FILEMAP entry".into());
+        }
+        let manifest: Manifest = serde_json::from_slice(&fs::read(root.join(FILE))?)?;
+        if !manifest.extra.is_empty()
+            || !manifest.layers.extra.is_empty()
+            || (manifest.schema_version.as_f64() != Some(1.0) && manifest.schema_version != true)
+        {
+            return Err("invalid schema or layer".into());
+        }
+        for (name, base, paths) in [
+            ("dependency", ".lake/packages", manifest.layers.dependency),
+            ("project", ".lake/build", manifest.layers.project),
+        ] {
+            let paths = paths
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| format!("missing paths for {name}"))?;
+            let mut distinct = BTreeSet::new();
+            for value in paths {
+                let path = value.as_str().unwrap_or_default();
+                if !path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_./*-".contains(&b))
+                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    || !(path == base
+                        || path.strip_prefix(base).is_some_and(|s| s.starts_with('/')))
+                {
+                    return Err(format!("invalid path for {name}: '{path}'").into());
+                }
+                distinct.insert(path);
+            }
+            if distinct.len() != paths.len() {
+                return Err(format!("duplicate paths for {name}").into());
+            }
+        }
+        Ok(())
+    }
+
+    fn slug(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }
+    fn sha(s: &str) -> bool {
+        s.len() == 40
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    fn suffix(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+    }
+
+    fn mathlib(root: &Path) -> Result<String> {
+        const INVALID: &str =
+            "manifest requires exactly one mathlib package with a resolved 40-hex revision";
+        let manifest: Value = serde_json::from_slice(&fs::read(root.join("lake-manifest.json"))?)?;
+        let packages = manifest["packages"]
+            .as_array()
+            .filter(|a| a.iter().all(Value::is_object))
+            .ok_or("manifest packages must be an array of objects")?;
+        let mut matches = packages.iter().filter(|p| p["name"] == "mathlib");
+        let revision = matches
+            .next()
+            .and_then(|p| p["rev"].as_str())
+            .filter(|r| sha(r))
+            .ok_or(INVALID)?;
+        if matches.next().is_some() {
+            return Err(INVALID.into());
+        }
+        Ok(revision.to_string())
+    }
+
+    fn keys(root: &Path) -> Result<String> {
+        let revision = mathlib(root)?;
+        for name in ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"] {
+            let value = get(name);
+            if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) {
+                return Err("snapshot keys require GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT".into());
+            }
+        }
+        // partition_path observes the manifest again before returning the keys.
+        mathlib(root)?;
+        Ok(revision)
+    }
+
+    fn head(root: &Path) -> Result<String> {
+        let output =
+            run(Command::new("git")
+                .current_dir(root)
+                .args(["rev-parse", "--verify", "HEAD"]))?;
+        Ok(std::str::from_utf8(&output)?.trim().to_string())
+    }
+
+    fn resume(root: &Path, binding: &mut Value) -> Result<()> {
+        let revision = keys(root)?;
+        let reference = get("GITHUB_REF");
+        let protected = get("GITHUB_REF_PROTECTED") == "true";
+        let writer_ref = reference == "refs/heads/dev"
+            || reference
+                .strip_prefix("refs/heads/integration-")
+                .is_some_and(suffix);
+        let event = get("GITHUB_EVENT_NAME");
+        let source = get("STRATALINT_CACHE_SOURCE_COMMIT");
+        let dispatch = event == "workflow_dispatch"
+            && get("STRATALINT_CACHE_SOURCE_VALIDATED") == "true"
+            && writer_ref
+            && reference == get("STRATALINT_CACHE_SOURCE_REF")
+            && sha(&source)
+            && source != "0".repeat(40)
+            && source == get("STRATALINT_CACHE_CHECKED_OUT_SHA");
+        if !resume_allowed(
+            protected,
+            get("STRATALINT_CACHE_WRITES") == "true",
+            event == "push",
+            writer_ref,
+            dispatch,
+        ) {
+            return Err("producer resume requires an authorized protected branch".into());
+        }
+        let repo = get("GITHUB_REPOSITORY");
+        if !repo
+            .split_once('/')
+            .is_some_and(|(org, repo)| slug(org) && slug(repo))
+        {
+            return Err("producer repository is unavailable".into());
+        }
+        let mut producer = json!({"repository":repo,"ref":reference,"inputs":materials(root)?.execution()?,
+            "mathlib":revision,"os":binding["os"],"arch":binding["arch"]});
+        let tag = get("STRATALINT_RELEASE_SEED_TAG");
+        let prior = get("STRATALINT_RELEASE_SEED_PRODUCER");
+        if !seed_allowed(
+            !tag.is_empty(),
+            !prior.is_empty(),
+            dispatch,
+            slug(&tag) && sha(&prior) && prior != "0".repeat(40),
+        ) {
+            return Err(
+                "Release continuation requires a protected dispatch and both Release pins".into(),
+            );
+        }
+        if !tag.is_empty() {
+            producer["release_seed"] =
+                json!({"tag":tag,"producer":prior,"target":source,"run":get("GITHUB_RUN_ID")});
+        }
+        binding["producer_resume"] = json!(hash(&producer)?);
+        registrations(root)
+            .map_err(|e| format!("cache path registration Meta/ci-cache-paths.json: {e}"))?;
+        binding["source_commit"] = json!(head(root)?);
+        let scenario = get("STRATALINT_SHARD_VERIFICATION");
+        if !scenario.is_empty() {
+            let integration = reference
+                .strip_prefix("refs/heads/integration-ci-")
+                .and_then(|s| s.strip_suffix("-tests"))
+                .is_some_and(suffix);
+            if !verification_allowed(
+                protected,
+                integration,
+                event == "push",
+                matches!(scenario.as_str(), "release-none" | "release-partial"),
+                scenario == "scoped-eviction",
+                dispatch,
+                get("GITHUB_WORKFLOW_REF")
+                    == format!("{repo}/.github/workflows/ci-publication-verify.yml@{reference}"),
+            ) {
+                return Err("shard verification requires a protected integration event and a known scenario".into());
+            }
+            binding["verification"] = json!({"scenario":scenario,"run":get("GITHUB_RUN_ID")});
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe(root: &Path, state: &Path) -> Result<(Fields, Value)> {
+        let root = resolve(root)?;
+        let mut log = Vec::new();
+        register(&root, &mut log)
+            .and_then(|()| observe_registered(&root, state))
+            .map_err(|e| format!("{}{e}", String::from_utf8_lossy(&log)).into())
+    }
+
+    fn observe_registered(root: &Path, state: &Path) -> Result<(Fields, Value)> {
+        let _guard = install_guard(root)?;
+        let revision = keys(root)?;
+        let system = match env::consts::OS {
+            "macos" => "darwin",
+            s => s,
+        };
+        let arch = match env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" | "amd64" => "x64",
+            s => s,
+        };
+        let inputs = materials(root)?;
+        let mut binding = json!({"schema":"lean-actions-shards-v1","mathlib":revision,"os":system,
+            "arch":arch,"config":configuration(root)?,"execution":inputs.execution()?});
+        if state == Path::new("complete") {
+            binding["runtime"] = json!(inputs.runtime()?);
+        } else {
+            resume(root, &mut binding)?;
+        }
+        let commit = head(root)?;
+        let reference = env::var_os("GITHUB_REF").unwrap_or_default();
+        let owner = json!({"commit":commit,"ref":reference.to_str().ok_or("invalid Unicode in owner ref")?,
+            "run":get("GITHUB_RUN_ID"),"attempt":get("GITHUB_RUN_ATTEMPT")});
+        let Value::Object(fields) = binding else {
+            unreachable!()
+        };
+        Ok((fields, owner))
+    }
+}

@@ -362,8 +362,17 @@ mod commands {
         let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         let runtime = env::current_exe().ok()?.canonicalize().ok()?;
         let search = env::split_paths(&path).filter(|dir| {
-            let proxy = root.join(dir).join("python3");
-            fs::read_link(proxy).ok().as_ref() != Some(&runtime)
+            let stage = root.join(dir);
+            let Ok(target) = fs::read_link(stage.join("python3")) else {
+                return true;
+            };
+            // A second installation has a different runtime path. Its private
+            // stage binds both tools to the same binary, unlike a Python venv.
+            let other_worker = stage
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(REPORT_STAGE.as_bytes()))
+                && fs::read_link(stage.join("dotnet")).ok().as_ref() == Some(&target);
+            target != runtime && !other_worker
         });
         executable(root, &env::join_paths(search).ok()?, "python3").ok()
     }

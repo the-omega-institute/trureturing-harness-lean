@@ -1508,9 +1508,13 @@ for sig in (signal.SIGTERM, signal.SIGINT):
         result = run(args)
         assert result.returncode == -sig, result
 if not os.environ.get("NESTED"):
-    runtime = os.path.join(os.environ["FAKE_PACKAGE"], "trureturing-compiled-judge-runtime")
-    subprocess.run([runtime, "--host-root", root, "report-worker", "run", __file__, "bound"],
-                   env=dict(os.environ, NESTED="1"), timeout=15, check=True)
+    import shutil
+    package = os.environ["FAKE_PACKAGE"]
+    other = shutil.copytree(package, os.path.join(root, "other-worker"))
+    for location in (package, other):
+        runtime = os.path.join(location, "trureturing-compiled-judge-runtime")
+        subprocess.run([runtime, "--host-root", root, "report-worker", "run", __file__, "bound"],
+                       env=dict(os.environ, NESTED="1", FAKE_PACKAGE=location), timeout=15, check=True)
 "#,
         )
         .unwrap();

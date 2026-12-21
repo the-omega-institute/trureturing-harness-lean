@@ -62,31 +62,12 @@ fn report_member(input: &[u8], published: &[u8], group: &[u8], owner: &[u8]) -> 
     !input.is_empty() && equal_bytes(input, published) && equal_bytes(group, owner)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(best => requires loads@.len() > 0,
-    ensures best < loads@.len(),
-        forall|i: int| 0 <= i < loads@.len() ==> loads@[best as int] <= #[trigger] loads@[i],
-        forall|i: int| 0 <= i < best ==> loads@[best as int] < #[trigger] loads@[i]
-))]
-fn lightest(loads: &[u64]) -> usize {
-    let mut best = 0;
-    let mut i = 1;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant best < i, i <= loads@.len(),
-            forall|j:int| 0 <= j < i ==> loads@[best as int] <= #[trigger] loads@[j],
-            forall|j:int| 0 <= j < best ==> loads@[best as int] < #[trigger] loads@[j],
-        decreases loads@.len() - i
-    ))]
-    while i < loads.len() {
-        if loads[i] < loads[best] {
-            best = i;
-        }
-        i += 1;
-    }
-    best
-}
+#[path = "../../tools/compiled-judge-runtime/src/lane_distribution.rs"]
+mod lane_distribution;
 
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
+    pub(crate) use super::lane_distribution::distribute;
     use super::*;
     use crate::staged_compiler::runtime::fingerprint;
     use serde::Deserialize;
@@ -385,26 +366,6 @@ pub mod runtime {
         }
         let lanes = distribute(missing, req.workers)?;
         Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
-    }
-
-    pub(crate) fn distribute(
-        mut missing: Vec<(Reverse<u64>, String)>,
-        workers: usize,
-    ) -> Result<Vec<Vec<String>>> {
-        if workers == 0 {
-            return Err("missing workers".into());
-        }
-        missing.sort_unstable();
-        let mut loads = vec![0u64; workers.min(missing.len())];
-        let mut lanes = vec![Vec::new(); loads.len()];
-        for (Reverse(size), name) in missing {
-            let lane = lightest(&loads);
-            loads[lane] = loads[lane]
-                .checked_add(size)
-                .ok_or("worker load overflow")?;
-            lanes[lane].push(name);
-        }
-        Ok(lanes)
     }
 
     pub(crate) fn compiler_groups(request: Value) -> Result<Value> {

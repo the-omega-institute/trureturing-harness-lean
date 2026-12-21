@@ -373,6 +373,17 @@ mod native {
         )
     }
 
+    fn owner_lanes(request: Value) -> Result<Value, Box<dyn Error>> {
+        let (workers, groups): (usize, BTreeMap<String, u64>) = serde_json::from_value(request)?;
+        let weights = groups
+            .into_iter()
+            .map(|(owner, count)| (std::cmp::Reverse(count), owner))
+            .collect();
+        Ok(json!(crate::lane_distribution::distribute(
+            weights, workers
+        )?))
+    }
+
     fn progress_lanes(request: Value) -> Result<Value, Box<dyn Error>> {
         let (known, lanes): (BTreeSet<String>, Vec<Vec<String>>) = serde_json::from_value(request)?;
         if !super::progress_layout(lanes.len(), lanes.iter().all(|lane| !lane.is_empty())) {
@@ -951,6 +962,7 @@ mod native {
                 "report-workers" => workers(request).unwrap_or(Value::Null),
                 "report-wave" => wave(request).unwrap_or(Value::Null),
                 "report-lanes" => progress_lanes(request).unwrap_or(Value::Null),
+                "report-owner-lanes" => owner_lanes(request).unwrap_or(Value::Null),
                 "report-ready-wave" => crate::report_ready::assign(request).unwrap_or(Value::Null),
                 "report-address-page" => {
                     crate::report_inventory::addresses(request).unwrap_or(Value::Null)

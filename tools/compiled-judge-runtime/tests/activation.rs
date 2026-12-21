@@ -2227,6 +2227,18 @@ for line in sys.stdin:
         ] {
             check("report-lanes", request, expected);
         }
+        for (request, expected) in [
+            (json!([1, {}]), json!([])),
+            (json!([0, {"a": 1}]), json!(null)),
+            (json!([1, {"a": u64::MAX, "b": 1}]), json!(null)),
+            (json!([3, {"a": 1, "b": 2}]), json!([["b"], ["a"]])),
+            (
+                json!([2, {"z": 4, "b": 2, "a": 2, "c": 1}]),
+                json!([["z", "c"], ["a", "b"]]),
+            ),
+        ] {
+            check("report-owner-lanes", request, expected);
+        }
         let plan = "report-ready-wave";
         let mut request = json!([2, 4, {"a":["a"], "b":["b"], "c":["d"]}, ["a","b"], ["x"], ["y"],
             ["b"], {"shard":["a","x"], "done":["z"]}, ["done"],

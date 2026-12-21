@@ -489,22 +489,15 @@ mod commands {
             }
             _ => (ReportRequest::Invalid, None),
         };
-        // Report never installs a historical archive. Keep the same descriptor
-        // through route selection, snapshot activation and both outputs.
-        let installation = if matches!(request, ReportRequest::Prepare) {
-            let (cache, guard) = shared_guard(root)?;
-            read_guard(&guard, &selected)?;
-            Some((cache, guard))
-        } else {
-            None
-        };
-        let archived = installation.is_some() && source_pin(root)?;
+        // Historical sources are rejected before opening the installation lock.
+        let archived = matches!(request, ReportRequest::Prepare) && source_pin(root)?;
         match report_route(request, archived) {
             ReportRoute::HistoricalSource => {
                 Err("historical Report sources use their pinned workspace".into())
             }
             ReportRoute::PrepareWorkspace => {
-                let (cache, guard) = installation.ok_or("missing Report installation lock")?;
+                let (cache, guard) = shared_guard(root)?;
+                read_guard(&guard, &selected)?;
                 prepare_snapshot(root, package, &cache, &guard, true)?;
                 directories(package, Path::new("tools/scripts/worktree"), false)?;
                 require_file(&tools.join("lean_generation_facets.py"))?;

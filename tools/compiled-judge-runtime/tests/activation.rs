@@ -1367,6 +1367,9 @@ exit 41
         }
         fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
         refuse("historical Report sources");
+        lock.try_lock().unwrap();
+        refuse("historical Report sources");
+        lock.unlock().unwrap();
         assert!(!f.host.join("installer-called").exists());
     }
 

@@ -1,15 +1,17 @@
 //! Project the ordered Omega waves into chrono-ci's batch allocation request.
-use super::{policy, profile, Dag, Profile, Result};
+use super::{policy, profile, Dag, Profile, Result, Unit};
 use serde::de::{Error, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::value::RawValue;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 use std::{fmt, io};
 
 const MINIMUM_BATCH_SIZE: usize = 8;
 const AUDIT_WAVE: usize = 2;
 const DISPLACED_STAGE: u8 = 2;
+const STRICT_AUDIT_STAGE_MINIMUM: usize = 60;
 
 #[derive(Serialize)]
 struct Request {
@@ -99,6 +101,59 @@ fn schedule(request: &Request) -> Result<BTreeMap<String, Share>> {
     Ok(shares)
 }
 
+#[derive(Deserialize)]
+struct Dependencies {
+    deps: Option<Vec<String>>,
+}
+
+fn independent_batches(
+    groups: &[Vec<String>],
+    units: &BTreeMap<String, Box<RawValue>>,
+) -> Result<BTreeSet<usize>> {
+    let owners: BTreeMap<_, _> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(batch, keys)| keys.iter().map(move |key| (key.as_str(), batch)))
+        .collect();
+    if owners.len() != groups.iter().map(Vec::len).sum::<usize>() {
+        return Ok(BTreeSet::new());
+    }
+    let mut independent: BTreeSet<_> = (0..groups.len()).collect();
+    for (&key, &batch) in &owners {
+        let row = units
+            .get(key)
+            .ok_or_else(|| format!("unknown unit {key}"))?;
+        let Ok(Dependencies { deps: Some(deps) }) = serde_json::from_str(row.get()) else {
+            return Ok(BTreeSet::new());
+        };
+        for dep in &deps {
+            if let Some(&producer) = owners.get(dep.as_str()) {
+                if producer != batch {
+                    independent.remove(&batch);
+                    independent.remove(&producer);
+                }
+            }
+        }
+    }
+    Ok(independent)
+}
+
+fn is_strict_audit_batch(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<bool> {
+    if keys.len() < STRICT_AUDIT_STAGE_MINIMUM {
+        return Ok(false);
+    }
+    for key in keys {
+        let row = units
+            .get(key)
+            .ok_or_else(|| format!("unknown unit {key}"))?;
+        match serde_json::from_str::<Unit>(row.get())? {
+            Unit::Audit(audit) if audit.comparisons == ["strict"] => (),
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
     let remaining = remaining.parse::<f64>()?;
     if !policy::admitted_allowance(remaining.to_bits()) {
@@ -144,8 +199,13 @@ pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
     let mut shares = schedule(&request)?;
     let mut unassigned = request.seconds;
     for (wave, (groups, batches)) in waves.into_iter().zip(request.waves).enumerate() {
+        let independent = if wave == AUDIT_WAVE {
+            independent_batches(&groups, &dag.units)?
+        } else {
+            BTreeSet::new()
+        };
         let mut has_deferred = false;
-        for (keys, batch) in groups.into_iter().zip(batches) {
+        for (slot, (keys, batch)) in groups.into_iter().zip(batches).enumerate() {
             let share = shares
                 .remove(&batch.id)
                 .ok_or_else(|| format!("missing allocation for {}", batch.id))?;
@@ -159,13 +219,23 @@ pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
             )
             .ok_or_else(|| format!("invalid allowance or stage for {}", batch.id))?;
             has_deferred |= share.deferred;
+            // Isolated strict-only batches can reuse verified unused peer allowance.
+            let stage = if share.stage == 0
+                && !share.deferred
+                && independent.contains(&slot)
+                && is_strict_audit_batch(&keys, &dag.units)?
+            {
+                1
+            } else {
+                share.stage
+            };
             assignments.push((
                 batch.id,
                 Assignment {
                     wave,
                     keys,
                     seconds: share.seconds,
-                    audit_stage: (share.stage != 0).then_some(share.stage),
+                    audit_stage: (stage != 0).then_some(stage),
                     deferred: share.deferred,
                 },
             ));

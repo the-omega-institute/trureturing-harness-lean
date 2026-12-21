@@ -1,0 +1,44 @@
+name: Report writer signal comparison
+on:
+  pull_request:
+    branches: ['feature/692-report-worker-package']
+    paths: ['.github/workflows/report-signal-probe.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'test/710-group-signal'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2ef6592dbff7340b06c2c4838b87edcf359b9f76
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          program=$(cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --bin trureturing-compiled-judge-runtime --no-run --message-format=json | jq -r 'select(.executable != null)|.executable')
+          test -x "$program"
+          node - "$program" <<'JS'
+          const {spawnSync}=require('node:child_process')
+          const program=process.argv[2]
+          const result={}
+          for (const signal of ['INT','TERM']) for(const mode of ['$$','$PPID','0','guarded']) {
+           const expected=signal=='INT'?130:143
+           const script=(mode==='guarded'?"trap '' "+signal+"; ":"")+"printf ready; kill -"+signal+" "+(mode==='guarded'?'0':mode)+"; exec sleep 8";
+           const key=signal+mode
+           result[key]=0
+           for(let i=0;i<(mode==='0'||mode==='guarded'?100:10);i++){
+           const out=spawnSync(program,['--exact','runtime::native::report_command::tests::writer_probe','--nocapture'],{detached:true,env:{PATH:'/usr/bin:/bin',REPORT_COMMAND_TEST_MS:'4000',REPORT_COMMAND_TEST_ARGV:JSON.stringify(['/bin/sh','-c',script])},encoding:'utf8',timeout:6000})
+           if(out.status===expected && out.stdout.endsWith('ready') && out.stderr===(mode==='$$'?'':'LEAN_CACHE_INTERRUPTED exit='+expected+'\n'))result[key]++
+           else if (i-result[key] < 3) console.log({key,status:out.status,signal:out.signal,stdout:out.stdout,stderr:out.stderr})
+           }}
+          console.log(result)
+          JS

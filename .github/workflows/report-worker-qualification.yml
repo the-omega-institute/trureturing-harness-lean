@@ -1,0 +1,161 @@
+name: Report worker qualification
+on:
+  pull_request:
+    branches: ['feature/730-refresh-report-worker']
+    paths: ['.github/workflows/report-worker-qualification.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.head_ref == 'test/730-refresh-report-worker'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e56131d94ed0383f02d30a5e7587179114bcdd72
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f7fcbed6aab6e9026b0165c60d8f1b657ff0de64
+          path: publisher
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
+          path: pinned-tools-source
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
+        with:
+          dotnet-version: '10.0.103'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
+      - name: Build fixed inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/worker-target"
+          git -C pinned-tools-source fetch --depth=1 --no-tags origin \
+            beac0d256a8e748a1ec0ea8e37c4840190463162 \
+            50ebb299a24d9f9b46ba2c280def6783ae619cb4 \
+            e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4 \
+            13516b6b13d0df5a1f62001dafca2db525f1c493 \
+            c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66
+          rustup toolchain install 1.95.0 --profile minimal
+          git fetch --no-tags --depth=1 origin 5c48af2591459e041daab6ccbb400bdcd1eb2198 f7fcbed6aab6e9026b0165c60d8f1b657ff0de64
+          manifest=tools/compiled-judge-runtime/Cargo.toml
+          cargo +1.95.0 fetch --locked --manifest-path publisher/compiler-cache/Cargo.toml
+          cargo +1.95.0 build --release --locked --manifest-path "$manifest" --bin build-report-worker
+          cargo +1.95.0 test --release --locked --manifest-path "$manifest" --bin build-report-worker
+          build="$CARGO_TARGET_DIR/release/build-report-worker"
+          root="$RUNNER_TEMP/source-build"
+          "$build" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/pinned-tools-source" "$root"
+          if "$build" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/pinned-tools-source" "$root"; then exit 1; fi
+          if "$build" "$GITHUB_WORKSPACE/pinned-tools-source" "$GITHUB_WORKSPACE/pinned-tools-source" "$RUNNER_TEMP/missing"; then exit 1; fi
+          test ! -e "$RUNNER_TEMP/missing/candidate"
+          receipt="$root/candidate/build.json"
+          first="$root/candidate/worker.tar.gz"
+          test "$(jq -r .worker.revision "$receipt")" = "5c48af2591459e041daab6ccbb400bdcd1eb2198"
+          test "$(jq -r .publication.revision "$receipt")" = "f7fcbed6aab6e9026b0165c60d8f1b657ff0de64"
+          test "$(jq -r .archive_sha256 "$receipt")" = "$(shasum -a 256 "$first" | cut -d' ' -f1)"
+          test "$(jq -r .worker.cargo_lock_sha256 "$receipt")" = "$(shasum -a 256 "$root/worker/tools/compiled-judge-runtime/Cargo.lock" | cut -d' ' -f1)"
+          test "$(jq -r .publication.cargo_lock_sha256 "$receipt")" = "$(shasum -a 256 "$root/publication/compiler-cache/Cargo.lock" | cut -d' ' -f1)"
+          echo "candidate source checks passed"
+          bin="$root/worker/target/release"
+          runtime="$bin/trureturing-compiled-judge-runtime"
+          publication="$root/publication/target/release/trureturing-compiler-publication"
+          second="$RUNNER_TEMP/repeated.tar.gz"
+          "$bin/package-report-worker" pinned-tools-source "$runtime" "$publication" "$second"
+          cmp "$first" "$second"
+          export CARGO_TARGET_DIR="$root/worker/target"
+          manifest="$root/worker/tools/compiled-judge-runtime/Cargo.toml"
+          cargo +1.95.0 test --release --offline --locked --manifest-path "$manifest" --bins
+          cargo +1.95.0 test --release --offline --locked --target-dir "$root/publication/target" --manifest-path "$root/publication/compiler-cache/Cargo.toml" --bin trureturing-compiler-publication report_shard_
+          cargo +1.95.0 test --release --offline --locked --target-dir "$root/publication/target" --manifest-path "$root/publication/compiler-cache/Cargo.toml" --bin trureturing-compiler-publication inspector_materials
+          shasum -a 256 "$first"
+          export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/worker"
+          mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
+          tar -xzf "$first" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          installed="$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiler-publication"
+          cmp "$installed" "$publication"
+          cmp "$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiled-judge-runtime" "$runtime"
+          if "$installed" pack-report-shard <<<'{"root":".","modules":{},"members":[],"output":"absent.tar.gz","fingerprint":"bad"}' 2>"$RUNNER_TEMP/error"; then
+            exit 1
+          fi
+          grep -Fx 'invalid module shard fingerprint' "$RUNNER_TEMP/error"
+          test ! -e absent.tar.gz
+          export PYTHONPATH="$COMPILED_JUDGE_TEST_PAYLOAD/tools/scripts/worktree"
+          python -B - <<'PY'
+          import os, errno, json, subprocess
+          from unittest.mock import patch
+          from lean_module_shards import _pack_report
+          for number, kind in [(errno.EEXIST, FileExistsError), (errno.EACCES, PermissionError),
+                               (errno.EISDIR, IsADirectoryError), (errno.ENOENT, FileNotFoundError),
+                               (errno.EFBIG, OSError), (errno.ENOSPC, OSError), (None, ValueError)]:
+              path = 'input' if number else None
+              target = 'out' if number == errno.EISDIR else None
+              record = dict(errno=number, filename=path, filename2=target)
+              data = json.dumps(record).encode() if number else b''
+              with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1, data, b'invalid report ZIP\n')) as run:
+                  try:
+                      _pack_report('program', '.', {}, 'out', 'a'*64, [])
+                  except Exception as error:
+                      assert type(error) is kind, repr(error)
+                      if number:
+                          assert (error.errno, error.filename, error.filename2) == (number, path, target)
+                      else:
+                          assert str(error) == 'invalid report ZIP'
+                  else:
+                      raise AssertionError('accepted failure')
+                  run.assert_called_once()
+                  assert json.loads(run.call_args.kwargs['input'])['worker_os_errors'] is True
+          print('paired worker error mapping passed')
+          import tempfile
+          from pathlib import Path
+          from lean_module_shards import Module, pack_shard
+          reader = str(Path(os.environ['COMPILED_JUDGE_TEST_PAYLOAD']) / 'managed/StrataLint.Lean.dll')
+          os.environ['STRATALINT_LEAN_PRODUCER_DLL'] = reader
+          with tempfile.TemporaryDirectory() as scratch:
+              root = Path(scratch)
+              folder = root / '.lake/build/lean-inspector/modules'
+              folder.mkdir(parents=True)
+              for suffix in ('.zip', '.zip.hash'):
+                  (folder / ('A' + suffix)).write_bytes(b'')
+              mods = {'A':Module('trureturing', Path('A.lean'), Path('.lake/build'), report=True)}
+              output = root / 'output'
+              output.write_bytes(b'previous')
+              for trace in (b'{', b'{"a":', b'{}', b'{"a":1,"a":2}', b'\xff', b'{"a":\n  ]'):
+                  (folder/'A.zip.trace').write_bytes(trace)
+                  outcomes = []
+                  for ptr in ('',reader):
+                      os.environ['TRURETURING_SHARD_READER_DLL'] = ptr
+                      with patch('subprocess.run', wraps=subprocess.run) as call:
+                          try:
+                              pack_shard(root,mods,['A'],output,'a'*64,kind='report')
+                          except ValueError as exc:
+                              outcomes.append((type(exc), exc.args, str(exc), vars(exc)))
+                          else:
+                              raise AssertionError('unexpected acceptance')
+                          assert call.call_count == int(bool(ptr))
+                          assert output.read_bytes() == b'previous'
+                  assert outcomes[0] == outcomes[1], outcomes
+          print('paired trace exceptions passed')
+          PY
+          unset PYTHONPATH
+          cargo +1.95.0 test --release --locked --manifest-path "$manifest" --test activation -- --report-worker
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: report-worker-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/source-build/candidate/worker.tar.gz
+            ${{ runner.temp }}/source-build/candidate/build.json
+          if-no-files-found: error
+          retention-days: 3

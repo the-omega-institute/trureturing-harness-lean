@@ -2,6 +2,14 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(not(verus_keep_ghost))]
+pub(crate) mod pins {
+    pub(crate) const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
+    pub(crate) const INSPECTOR: &str = "13516b6b13d0df5a1f62001dafca2db525f1c493";
+    pub(crate) const LAKEFILE: &str = "tools/lean-inspector/lakefile.lean";
+    pub(crate) const INSPECTOR_FILE: &str = "tools/lean-inspector/Inspector.lean";
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok <==> (blob && regular && !absolute && !parent && !git && selected),
 ))]

@@ -58,7 +58,8 @@ cargo +1.95.0 run --release --offline --locked --bin build-report-worker -- \
 
 The Harness-Lean repository must contain the worker and publication commits
 listed in `src/worker_build.rs`. The Tools repository needs the six inputs
-listed in `src/worker_package.rs`. Install Rust 1.95.0 and the pinned .NET SDK
+listed in `src/worker_package.rs` and `src/worker_package_source.rs`.
+Install Rust 1.95.0 and the pinned .NET SDK
 and populate the Cargo cache for both lock files in advance. The two source
 trees and their build outputs stay in separate directories. Keep the absolute
 build location fixed when comparing rebuilds because the historical Lake seed
@@ -66,7 +67,9 @@ command embeds its compiler project directory.
 
 The command checks both Cargo locks, builds the pinned assembler and programs,
 then compares both executable members and their declared digests with the
-fresh builds. The `candidate` directory appears only after those checks.
+fresh builds. It checks the two Inspector files against their respective Git
+blobs and verifies the recorded revisions and override list before creating
+the `candidate` directory.
 It contains `worker.tar.gz` and a separate `build.json` with the source
 revisions, platform, lock digests, program provenance and archive digest.
 The record describes a local build and supplies no publication credentials.
@@ -80,12 +83,15 @@ package-report-worker TOOLS_GIT RUNTIME_BINARY PUBLICATION_BINARY OUTPUT.tar.gz
 
 Use the platform's compiled judge runtime and compiler publication executables.
 The input repository must contain the original four tools commits,
-`13516b6b13d0df5a1f62001dafca2db525f1c493` for the two Inspector entry files,
+`13516b6b13d0df5a1f62001dafca2db525f1c493` for `tools/lean-inspector/Inspector.lean`,
 and `c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66` for the Report shard adapter.
+The compiler key includes the full contents of `tools/lean-inspector/lakefile.lean`.
+This file comes from the base revision `46ede580147cee8cf0cf0f717e274ee7b7e017a7`.
 Use a publication binary providing `pack-report-shard`.
 The candidate keeps the 181 runtime entries and the separate recovery list.
 The managed reader and its 39 files still serve older consumers.
-`provenance.json` records the Inspector inputs and both executable digests.
+`provenance.json` records the base revision, the single `Inspector.lean`
+override in `inspector.files` and both executable digests.
 The packager uses Git, the pinned .NET SDK and system zlib, and installs the
 completed archive by hard link into an existing directory without replacement.
 The current release workflow continues to use `package.py`.

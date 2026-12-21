@@ -62,8 +62,8 @@ def open_workspace(binary, directory):
     sys.path.insert(0, str(scripts))
     return workspace
 
-
-def observe_checkout(binary, directory, state):
+# Keep the original call site in tracebacks. Rust encodes live observations.
+def observe_checkout(binary, directory, state, encode_binding=lambda value: value):
     workspace = open_workspace(binary, directory)
     from lean_actions_shards import binding, current_owner
     from lean_cache_release import tools_install_guard

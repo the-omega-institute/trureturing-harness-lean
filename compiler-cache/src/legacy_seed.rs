@@ -154,7 +154,7 @@ pub(super) mod runtime {
         restore_entry, seed_group, seed_shard, wire_reader,
     };
     use crate::digest;
-    use crate::observer_io::{receive, send};
+    use crate::observer_io::{receive, send, wire_json};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -208,6 +208,22 @@ pub(super) mod runtime {
     }
 
     impl Binding {
+        // Live bindings contain strings and nested string maps. Historical
+        // records still use the legacy codec for arbitrary JSON values.
+        fn from_checkout(value: serde_json::Map<String, Value>) -> Result<Self, Box<dyn Error>> {
+            let canonical = wire_json(&Value::Object(value.clone()))?;
+            let mut fields = Fields::new();
+            for (key, item) in &value {
+                let wire = format!("{}:{}", wire_json(&json!(key))?, wire_json(item)?);
+                fields.insert(key.clone(), wire);
+            }
+            Ok(Self {
+                canonical,
+                has_runtime: fields.contains_key("runtime"),
+                fields: Some(fields),
+            })
+        }
+
         fn addresses(&self) -> Result<Addresses, Box<dyn Error>> {
             if !self.has_runtime {
                 let prefix = format!("lean-shard-index-v1-{}-", sha(&self.canonical));
@@ -249,10 +265,62 @@ pub(super) mod runtime {
         }
     }
 
+    #[cfg(test)]
+    mod checkout_tests {
+        use super::*;
+
+        fn compare(binding: Value) {
+            let old = Command::new("python3")
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    concat!(
+                        include_str!("python_json_wire.py"),
+                        "\njson.dump(encode_binding(json.loads(sys.argv[1])), sys.stdout)\n"
+                    ),
+                ])
+                .arg(binding.to_string())
+                .output()
+                .unwrap();
+            assert!(
+                old.status.success(),
+                "{}",
+                String::from_utf8_lossy(&old.stderr)
+            );
+            let expected: Binding = serde_json::from_slice(&old.stdout).unwrap();
+            let actual = Binding::from_checkout(binding.as_object().unwrap().clone()).unwrap();
+            assert_eq!(actual.canonical, expected.canonical);
+            assert_eq!(actual.fields, expected.fields);
+            assert_eq!(actual.has_runtime, expected.has_runtime);
+            assert_eq!(
+                json!(actual.addresses().unwrap()),
+                json!(expected.addresses().unwrap())
+            );
+        }
+
+        #[test]
+        fn complete_addresses_match_the_original_field_encoding() {
+            compare(json!({
+                "runtime": "a", "schema": "lean-actions-shards-v1", "mathlib": "b",
+                "os": "macos", "arch": "aarch64", "execution": "c", "config": "d",
+            }));
+        }
+
+        #[test]
+        fn resume_keeps_nested_order_and_python_escaping() {
+            compare(json!({
+                "verification": {"scenario": "release-none", "run": "001"},
+                "producer_resume": "a", "source_commit": "b",
+                "\u{00e9}": "\u{7f}\n\u{0000}\u{1f4a1}\"\\",
+            }));
+        }
+    }
+
     pub(crate) fn checkout_identity(root: &Path, state: &Path) -> Result<String, Box<dyn Error>> {
         #[derive(Deserialize)]
         struct Observation {
-            binding: Binding,
+            binding: serde_json::Map<String, Value>,
             owner: Owner,
         }
         #[derive(Serialize)]
@@ -272,7 +340,7 @@ pub(super) mod runtime {
         }
         let observed: Observation = serde_json::from_slice(&output.stdout)?;
         Ok(serde_json::to_string(&Identity {
-            address: observed.binding.addresses()?,
+            address: Binding::from_checkout(observed.binding)?.addresses()?,
             owner: observed.owner,
         })?)
     }

@@ -58,7 +58,7 @@ package-report-worker TOOLS_GIT RUNTIME_BINARY PUBLICATION_BINARY OUTPUT.tar.gz
 Use the platform's compiled judge runtime and compiler publication executables.
 The input repository must contain the original four tools commits,
 `13516b6b13d0df5a1f62001dafca2db525f1c493` for the two Inspector entry files,
-and `05f38f8aa636f14c659672e27740d011e7f300fa` for the Report shard adapter.
+and `f4188eda5cdc6696846c2ac57818edc6f955eb38` for the Report shard adapter.
 Use a publication binary providing `pack-report-shard`.
 The candidate keeps the 181 runtime entries and the separate recovery list.
 The managed reader and its 39 files still serve older consumers.

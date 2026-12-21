@@ -1,9 +1,17 @@
 //! Native directory staging and its LEAN_CACHE receipt.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
 use std::fs;
+#[cfg(not(verus_keep_ghost))]
 use std::io;
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
+#[cfg(not(verus_keep_ghost))]
 use std::time::Duration;
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Default, Debug, Clone)]
 pub(super) struct Trace {
     pub(super) errnos: Vec<i32>,
@@ -12,6 +20,11 @@ pub(super) struct Trace {
 }
 
 // These are Darwin numbers, including when replaying a receipt on another OS.
+#[cfg_attr(verus_keep_ghost, verus_spec(retry => ensures
+    !retry <==> (errno == 1 || errno == 2 || errno == 11 || errno == 13 ||
+        errno == 17 || errno == 18 || errno == 20 || errno == 22 || errno == 28 ||
+        errno == 30 || errno == 45 || errno == 62 || errno == 63 || errno == 107),
+))]
 fn retryable(errno: i32) -> bool {
     !matches!(
         errno,
@@ -20,6 +33,7 @@ fn retryable(errno: i32) -> bool {
 }
 
 // Err means the call was never made. A completed call returns its optional errno.
+#[cfg(not(verus_keep_ghost))]
 fn clone_once(source: &Path, target: &Path) -> Result<Option<i32>, String> {
     for (name, path) in [("source", source), ("target", target)] {
         if path.to_str().is_some_and(|s| s.trim().is_empty()) {
@@ -54,6 +68,7 @@ fn clone_once(source: &Path, target: &Path) -> Result<Option<i32>, String> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn message(errno: i32) -> String {
     let error = io::Error::from_raw_os_error(errno).to_string();
     let description = error
@@ -62,6 +77,7 @@ fn message(errno: i32) -> String {
     format!("clonefile(2) failed: errno={errno} ({description})")
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn append(first: &mut Option<String>, second: String) {
     match first {
         Some(text) if !text.trim().is_empty() => {
@@ -74,6 +90,7 @@ fn append(first: &mut Option<String>, second: String) {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Trace {
     /// Each stage produces one receipt. The caller owns the final cleanup.
     pub(super) fn stage(&mut self, source: &Path, target: &Path) -> Result<(), String> {
@@ -136,6 +153,7 @@ impl Trace {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn remove(path: &Path) -> super::Result<()> {
     // Directory.Exists / File.Exists suppress lookup failures. A final
     // symlink is itself the partial entry, even if it points at a directory.
@@ -151,7 +169,7 @@ pub(super) fn remove(path: &Path) -> super::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

@@ -1,18 +1,48 @@
 //! RunCacheGet has two ownership modes. Only a fresh checkout is disposable.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+// None means the directory probe failed and the link probe was skipped.
+#[cfg_attr(verus_keep_ghost, verus_spec(error => ensures
+    error.is_none() <==> (link == Some(false)),
+    link.is_none() ==> error == Some("cache provisioning completed without creating .lake"),
+    link == Some(true) ==> error == Some("cache provisioning produced a forbidden .lake symlink"),
+))]
+fn directory_error(link: Option<bool>) -> Option<&'static str> {
+    match link {
+        None => Some("cache provisioning completed without creating .lake"),
+        Some(true) => Some("cache provisioning produced a forbidden .lake symlink"),
+        Some(false) => None,
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn private_directory_error(path: &Path) -> Option<&'static str> {
+    directory_error(path.is_dir().then(|| path.is_symlink()))
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use crate::policy::{may_build_after_fetch, FetchFailure};
+#[cfg(not(verus_keep_ghost))]
 use report_admission::Admission;
+#[cfg(not(verus_keep_ghost))]
 use std::io::Write;
+#[cfg(not(verus_keep_ghost))]
 use std::process::Output;
 
+#[cfg(not(verus_keep_ghost))]
 type Inventory = (Option<usize>, Vec<String>);
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 pub(in crate::runtime::native) struct Failure {
     pub(in crate::runtime::native) reason: String,
     pub(in crate::runtime::native) safe_to_continue: bool,
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn publish(lake: &Path, revision: &str, overwrite: bool) -> Result<()> {
     fs::create_dir_all(lake)?;
     let mut staged = tempfile::Builder::new()
@@ -46,6 +76,7 @@ pub(super) fn publish(lake: &Path, revision: &str, overwrite: bool) -> Result<()
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn cleanup(lake: &Path) -> io::Result<()> {
     if lake.is_symlink() || lake.is_file() {
         fs::remove_file(lake)
@@ -56,6 +87,7 @@ fn cleanup(lake: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn produce(
     lake: &Path,
     revision: &str,
@@ -77,17 +109,8 @@ fn produce(
             .to_owned(),
         ));
     }
-    if !lake.is_dir() {
-        return Err((
-            Directory,
-            "cache provisioning completed without creating .lake".into(),
-        ));
-    }
-    if lake.is_symlink() {
-        return Err((
-            Directory,
-            "cache provisioning produced a forbidden .lake symlink".into(),
-        ));
+    if let Some(message) = private_directory_error(lake) {
+        return Err((Directory, message.into()));
     }
     let result = inventory(lake);
     publish(lake, revision, true).map_err(|e| {
@@ -99,6 +122,7 @@ fn produce(
     Ok(result)
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Admission {
     pub(in crate::runtime::native) fn reproduce(
         &self,
@@ -162,7 +186,7 @@ impl Admission {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

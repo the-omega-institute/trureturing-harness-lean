@@ -1,12 +1,36 @@
 //! Optional inspector diagnostics for the Report cache reader and its children.
-#![cfg(not(verus_keep_ghost))]
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+enum Phase {
+    Reader,
+    Child,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(p => ensures
+    (p == Phase::Child) <==> command,
+    (p == Phase::Reader) <==> !command,
+))]
+fn phase(command: bool) -> Phase {
+    if command {
+        Phase::Child
+    } else {
+        Phase::Reader
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use serde::Serialize;
+#[cfg(not(verus_keep_ghost))]
 use std::borrow::Cow;
+#[cfg(not(verus_keep_ghost))]
 use std::io::Write;
 
 #[derive(Default, Clone)]
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Observation {
     phases: Option<PathBuf>,
     stdout: Option<PathBuf>,
@@ -15,16 +39,19 @@ pub(super) struct Observation {
 
 // A reader and its synchronous runner calls share the paths captured on entry.
 // Only the individual stream adapters cross into writer threads.
+#[cfg(not(verus_keep_ghost))]
 thread_local! {
     static READER: std::cell::RefCell<Option<Observation>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn reader_start() {
     let observation = Observation::from_environment();
     observation.boundary(None, "start", None, None);
     READER.set(Some(observation));
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn reader_finish(code: u8) {
     if let Some(observation) = READER.take() {
         observation.boundary(None, "finish", Some(code), None);
@@ -32,6 +59,7 @@ pub(super) fn reader_finish(code: u8) {
 }
 
 #[derive(Serialize)]
+#[cfg(not(verus_keep_ghost))]
 struct Event<'a> {
     phase: &'static str,
     boundary: &'static str,
@@ -43,6 +71,7 @@ struct Event<'a> {
     error: Option<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Observation {
     fn from_environment() -> Self {
         let var = |name| env::var_os(name).filter(|s| !s.is_empty());
@@ -112,7 +141,7 @@ impl Observation {
             return;
         }
         let event = Event {
-            phase: if cmd.is_some() {
+            phase: if matches!(phase(cmd.is_some()), Phase::Child) {
                 "cache-child"
             } else {
                 "cache-reader"
@@ -140,6 +169,7 @@ impl Observation {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn exception(cmd: &Command, e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::Interrupted => {
@@ -162,6 +192,7 @@ fn exception(cmd: &Command, e: &io::Error) -> String {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn launch_message(cmd: &Command, error: &io::Error) -> String {
     let message = error.to_string();
     if error.raw_os_error().is_none() {
@@ -176,10 +207,12 @@ pub(super) fn launch_message(cmd: &Command, error: &io::Error) -> String {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn unavailable(error: impl std::fmt::Display) {
     let _ = writeln!(io::stderr(), "LEAN_CACHE_DIAGNOSTIC_UNAVAILABLE {error}");
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn append(path: &Path, bytes: &[u8]) -> bool {
     let result = OpenOptions::new()
         .create(true)
@@ -203,11 +236,13 @@ fn append(path: &Path, bytes: &[u8]) -> bool {
     true
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Tee<W> {
     pub(super) stream: W,
     copy: Option<PathBuf>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl<W: Write> Write for Tee<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         // Console.OpenStandardOutput/Error tolerate a closed consumer.

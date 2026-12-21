@@ -1,14 +1,33 @@
 //! Select and hold a quiescent donor for the Report cache writer.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    !required ==> ok,
+    required ==> (ok == warm),
+))]
+fn project_eligible(required: bool, warm: bool) -> bool {
+    !required || warm
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::report_cache::{stamp, Stamp, Warmth};
+#[cfg(not(verus_keep_ghost))]
 use super::report_pins::Snapshot;
+#[cfg(not(verus_keep_ghost))]
 use super::report_worktrees::Location;
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use std::collections::HashSet;
+#[cfg(not(verus_keep_ghost))]
 use std::time::Duration;
 
 #[derive(Debug)]
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Guard(File);
 
+#[cfg(not(verus_keep_ghost))]
 impl Drop for Guard {
     fn drop(&mut self) {
         // The lock must end here even if a concurrent fork inherited the file.
@@ -17,6 +36,7 @@ impl Drop for Guard {
 }
 
 #[derive(Debug, Default)]
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Selection {
     pub(super) donor: Option<PathBuf>,
     pub(super) notice: Option<String>,
@@ -25,6 +45,7 @@ pub(super) struct Selection {
     pub(super) guard: Option<Guard>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Selection {
     fn unavailable(reason: impl Into<String>) -> Self {
         Self {
@@ -44,6 +65,7 @@ impl Selection {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn physical(path: &Path) -> PathBuf {
     if let Ok(path) = path.canonicalize() {
         return path;
@@ -58,6 +80,7 @@ fn physical(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn shared_in(lake: &Path, directory: &Path) -> Result<Option<Guard>> {
     let path = recovery::lake_guard_path(&physical(lake), directory)?;
     let file = match OpenOptions::new()
@@ -81,11 +104,13 @@ fn shared_in(lake: &Path, directory: &Path) -> Result<Option<Guard>> {
     Ok(file.try_lock_shared().ok().map(|()| Guard(file)))
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn shared(lake: &Path) -> Result<Option<Guard>> {
     let home = env::home_dir().unwrap_or_default();
     shared_in(lake, &home.join(".cache/stratalint-lean-cache-guards"))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn writer_cwd(root: &Path, stdout: &[u8]) -> bool {
     let mut writer = false;
     for line in String::from_utf8_lossy(stdout).split('\n') {
@@ -103,10 +128,12 @@ fn writer_cwd(root: &Path, stdout: &[u8]) -> bool {
     false
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn busy(root: &Path) -> Result<bool> {
     busy_with(root, report_dependencies::run)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn busy_with(
     root: &Path,
     run: impl FnOnce(&Path, &str, &[&str], Duration) -> Result<std::process::Output>,
@@ -150,6 +177,7 @@ fn busy_with(
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn stamp_reason(stamp: &Stamp) -> Option<&str> {
     match stamp {
         Stamp::Missing => Some("cache producer stamp is absent"),
@@ -162,6 +190,7 @@ pub(super) fn stamp_reason(stamp: &Stamp) -> Option<&str> {
 }
 
 #[derive(Default)]
+#[cfg(not(verus_keep_ghost))]
 struct Rejections {
     mismatch: bool,
     invalid_stamp: bool,
@@ -173,6 +202,7 @@ struct Rejections {
     cache: bool,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Rejections {
     fn finish(self) -> Selection {
         let details = || self.unreadable.join("; ");
@@ -205,6 +235,7 @@ impl Rejections {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn select(
     root: &Path,
     pins: &Snapshot,
@@ -231,6 +262,7 @@ pub(super) fn select(
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn candidates(
     target: &Path,
     revision: &str,
@@ -296,7 +328,7 @@ fn candidates(
             continue;
         }
         let project = Warmth::probe(&lake.join("build/lib/lean"));
-        if require_project_warm && project != Warmth::Warm {
+        if !project_eligible(require_project_warm, project == Warmth::Warm) {
             if let Warmth::Failed(reason) = project {
                 rejected.probe_failure = true;
                 rejected
@@ -312,10 +344,12 @@ fn candidates(
     Ok(rejected.finish())
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn select_main(location: &Location, pins: &Snapshot) -> Result<Selection> {
     main_donor(location, &pins.mathlib, shared, busy)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn main_donor(
     location: &Location,
     revision: &str,

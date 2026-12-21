@@ -1,16 +1,33 @@
 //! Non-prebuilt Report invocation while the writer retains the .lake lock.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> (nonempty && !reserved),
+))]
+fn valid_donor(nonempty: bool, reserved: bool) -> bool {
+    nonempty && !reserved
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use report_admission::Admission;
+#[cfg(not(verus_keep_ghost))]
 use report_cache::State;
+#[cfg(not(verus_keep_ghost))]
 use report_receipt::Receipt;
+#[cfg(not(verus_keep_ghost))]
 use std::io::Write;
 
+#[cfg(not(verus_keep_ghost))]
 fn refused(receipt: &[u8], reason: &str) -> Result<u8> {
     io::stdout().write_all(receipt)?;
     io::stderr().write_all(reason.as_bytes())?;
     Ok(2)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn execute(
     admission: &Admission,
     argv: &[OsString],
@@ -49,6 +66,7 @@ pub(super) fn execute(
 
 // The worker writes prebuilt into members.json. The launcher still sends
 // a regular reader command, optionally with its explicit donor repository.
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn shard_reader(args: &[OsString]) -> Option<(Option<&Path>, &[OsString])> {
     let [_, verb, rest @ ..] = args else {
         return None;
@@ -60,7 +78,10 @@ pub(super) fn shard_reader(args: &[OsString]) -> Option<(Option<&Path>, &[OsStri
         [sep, command @ ..] if sep == "--" => (None, command),
         [key, value, sep, command @ ..] if key == "--donor-repository" && sep == "--" => {
             let text = value.to_str()?;
-            if text.trim().is_empty() || matches!(text, "--path" | "--donor-repository" | "--") {
+            if !valid_donor(
+                !text.trim().is_empty(),
+                matches!(text, "--path" | "--donor-repository" | "--"),
+            ) {
                 return None;
             }
             (Some(Path::new(value)), command)
@@ -80,6 +101,7 @@ pub(super) fn shard_reader(args: &[OsString]) -> Option<(Option<&Path>, &[OsStri
     .then_some((donor, command))
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn shard(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> u8 {
     let mut maintenance = report_maintenance::Maintenance::start();
     let result = (|| -> Result<u8> {
@@ -103,6 +125,7 @@ pub(super) fn shard(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> u8 
     code
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn run(
     root: &Path,
     donor: Option<&Path>,

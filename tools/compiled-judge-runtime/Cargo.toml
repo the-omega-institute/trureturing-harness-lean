@@ -4,6 +4,11 @@ version = "0.1.0-beta.3"
 edition = "2021"
 rust-version = "1.95"
 publish = false
+default-run = "trureturing-compiled-judge-runtime"
+
+[[bin]]
+name = "package-report-worker"
+path = "src/worker_package.rs"
 
 [dependencies]
 libc = "0.2"

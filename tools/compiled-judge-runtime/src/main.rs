@@ -3,6 +3,12 @@
 mod policy;
 mod recovery;
 mod runtime;
+#[cfg(verus_keep_ghost)]
+mod worker_package_archive;
+#[cfg(verus_keep_ghost)]
+mod worker_package_policy;
+#[cfg(verus_keep_ghost)]
+mod worker_package_source;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

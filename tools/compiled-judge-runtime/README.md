@@ -46,6 +46,25 @@ COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
 
+### Assemble a Report worker candidate
+
+Build both binaries in this crate with `cargo build --release --locked`.
+Run the local packaging binary with four paths.
+
+```sh
+package-report-worker TOOLS_GIT RUNTIME_BINARY PUBLICATION_BINARY OUTPUT.tar.gz
+```
+
+Use the platform's compiled judge runtime and compiler publication executables.
+The input repository must contain the original four tools commits and
+`13516b6b13d0df5a1f62001dafca2db525f1c493` for the two Inspector entry files.
+The candidate keeps the 181 runtime entries and the separate recovery list.
+The managed reader and its 39 files still serve older consumers.
+`provenance.json` records the Inspector inputs and both executable digests.
+The packager uses Git, the pinned .NET SDK and system zlib, and installs the
+completed archive by hard link into an existing directory without replacement.
+The current release workflow continues to use `package.py`.
+
 ## Frozen refresh
 
 Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an installation with the aggregate pin absent. The runtime prepares the same source files and Reg workspace projections under the install lock. It installs and resolves the frozen driver from `HOST/Meta/frozen-refresh/mise.toml`, runs that driver with no arguments from the host root, and holds the shared lock until the child exits. The frozen driver selects its ledger and managed producer.

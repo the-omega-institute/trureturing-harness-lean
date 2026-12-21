@@ -1428,9 +1428,21 @@ printf '%s\n' "$1"
             (
                 "python3",
                 r#"#!/bin/sh
+if [ "$1" = -E ] && [ "$5" = restore ]; then
+    exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input
+fi
 [ "$1" = -B ] && [ -f "$2" ] || exit 80
 if [ "$3" = shard-probe ]; then
     exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" with-cache-reader -- lake -d tools/lean-inspector-reg script run "$4" members.json
+fi
+if [ "$3" = utility-probe ]; then
+    case "$4" in
+        custom) export TRURETURING_SHARD_READER_DLL="$PWD/custom.dll"
+                export STRATALINT_LEAN_PRODUCER_DLL="$TRURETURING_SHARD_READER_DLL" ;;
+        mismatch) export TRURETURING_SHARD_READER_DLL="$PWD/custom.dll" ;;
+        elsewhere) cd .. || exit 82 ;;
+    esac
+    exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input --targets "$4"
 fi
 [ "$3" = report-probe ] || exit 81
 "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input "${4:-}" || exit $?
@@ -1483,11 +1495,7 @@ fi
             String::from_utf8_lossy(&refused.stderr).contains("LEAN_CACHE "),
             "{refused:?}"
         );
-        for archived in [false, true] {
-            if archived {
-                fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
-                Fixture::assert_run(call(&["prepare"]), 1, "historical Report sources");
-            }
+        let managed_probe = || {
             let result = call(&["run", probe.to_str().unwrap(), "report-probe"]);
             assert_eq!(result.status.code(), Some(0), "{result:?}");
             assert_eq!(
@@ -1501,7 +1509,74 @@ fi
                     dll.display()
                 )
             );
+        };
+        managed_probe();
+        let utility = |arg: &str| call(&["run", probe.to_str().unwrap(), "utility-probe", arg]);
+        let publisher = f.package.join("trureturing-compiler-publication");
+        fs::write(
+            &publisher,
+            r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = lean-utility-input ] && [ "$2" = --targets ] || exit 83
+printf '%s\n' "$3"
+if [ "$3" = fail ]; then
+    echo 'utility failed' >&2
+    exit 41
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&publisher, fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = utility("cannot start");
+        assert!(refused.stdout.is_empty());
+        Fixture::assert_run(refused, 1, "module-shard-recovery dotnet:");
+        // A standalone restore may inherit the same producer, but owns its parser.
+        let restore = f
+            .runtime()
+            .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+            .args([
+                "module-shard-recovery",
+                "restore",
+                "report",
+                "false",
+                "",
+                "targets",
+                "D5.X",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            restore.stdout,
+            format!("{}\n", dll.display()).as_bytes(),
+            "{restore:?}"
+        );
+        Fixture::assert_run(restore, 0, "Report utility input read");
+        fs::set_permissions(&publisher, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = utility("Second First");
+        assert_eq!(result.stdout, b"Second First\n");
+        Fixture::assert_run(result, 0, &format!("StrataLint.Lean at {}", dll.display()));
+        let result = utility("fail");
+        assert_eq!(result.status.code(), Some(41));
+        assert_eq!(result.stdout, b"fail\n");
+        assert_eq!(result.stderr, b"utility failed\n");
+        for (arg, path) in [
+            ("custom", f.host.join("custom.dll")),
+            ("mismatch", dll.clone()),
+            ("elsewhere", dll.clone()),
+        ] {
+            let result = utility(arg);
+            assert_eq!(result.status.code(), Some(0), "{result:?}");
+            assert_eq!(result.stdout, format!("{}\n", path.display()).as_bytes());
         }
+
+        let external = f.bin.join("external");
+        fs::rename(&publisher, &external).unwrap();
+        symlink(&external, &publisher).unwrap();
+        managed_probe();
+        fs::remove_file(&publisher).unwrap();
+        fs::rename(&external, &publisher).unwrap();
+        fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
+        Fixture::assert_run(call(&["prepare"]), 1, "historical Report sources");
+        managed_probe();
         let result = call(&["run", probe.to_str().unwrap(), "report-probe", "fail"]);
         assert_eq!(result.status.code(), Some(39), "{result:?}");
         assert!(!String::from_utf8(result.stderr)

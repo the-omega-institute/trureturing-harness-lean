@@ -163,6 +163,13 @@ pub fn report_managed_call(in_checkout: bool, utility: bool, selected_dll: bool)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(native => ensures
+    native <==> (worker && snapshot && own_reader && paired),
+))]
+pub fn report_utility_call(worker: bool, snapshot: bool, own_reader: bool, paired: bool) -> bool {
+    worker && snapshot && own_reader && paired
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(native => ensures
     native <==> (in_checkout && selected_dll && full && shard_reader),
 ))]
 pub fn report_writer_call(

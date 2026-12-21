@@ -88,6 +88,7 @@ mod commands {
     const READER_DOTNET: &str = "TRURETURING_SHARD_READER_DOTNET";
     const READER_DLL: &str = "TRURETURING_SHARD_READER_DLL";
     const PRODUCER_DLL: &str = "STRATALINT_LEAN_PRODUCER_DLL";
+    const REPORT_STAGE: &str = ".report-worker-";
     const UTILITY_PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const UTILITY_DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 
@@ -373,6 +374,33 @@ mod commands {
         Ok(())
     }
 
+    // A historical checkout or an independently supplied DLL owns its parser.
+    // Resolve the companion from the running worker, never from PATH or the DLL.
+    fn utility_publisher(root: &Path, producer: &OsStr) -> Option<PathBuf> {
+        let runtime = env::current_exe().ok()?.canonicalize().ok()?;
+        let package = runtime.parent()?;
+        let publisher = package.join("trureturing-compiler-publication");
+        // Restore binds the same commands and can inherit the producer. Only
+        // the worker's own transport directory selects a native utility.
+        let proxy = executable(root, &env::var_os("PATH")?, "dotnet").ok()?;
+        let stage = proxy.parent()?;
+        let worker = stage.parent()? == root.join("build/tools-releases")
+            && stage
+                .file_name()?
+                .as_bytes()
+                .starts_with(REPORT_STAGE.as_bytes())
+            && fs::read_link(&proxy).ok()? == runtime;
+        let own_reader = env::var_os(READER_DLL).as_deref() == Some(producer)
+            && managed_reader(package).ok()?.as_os_str() == producer;
+        crate::policy::report_utility_call(
+            worker,
+            matches!(source_pin(root), Ok(false)),
+            own_reader,
+            require_file(&publisher).is_ok(),
+        )
+        .then_some(publisher)
+    }
+
     fn transport_command(name: &str, args: &[OsString], root: &Path) -> Result<u8> {
         let in_checkout = env::current_dir()? == root;
         if name == "git" {
@@ -437,7 +465,10 @@ mod commands {
             return Ok(report_writer::shard(root, donor, command));
         }
         if report_managed_call(in_checkout, utility, selected) {
-            let status = child.args(args).status()?;
+            let status = match utility_publisher(root, &args[0]) {
+                Some(publisher) => command(publisher).args(&args[1..]).status()?,
+                None => child.args(args).status()?,
+            };
             if status.success() {
                 eprintln!(
                     "Report utility input read by StrataLint.Lean at {}",
@@ -553,7 +584,7 @@ mod commands {
                 let (cache, guard) = shared_guard(root)?;
                 read_guard(&guard, &selected)?;
                 let stage = tempfile::Builder::new()
-                    .prefix(".report-worker-")
+                    .prefix(REPORT_STAGE)
                     .tempdir_in(cache)?;
                 let mut worker = command("python3");
                 worker

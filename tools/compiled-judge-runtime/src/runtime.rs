@@ -985,7 +985,7 @@ mod native {
                 }
             }
             [flag] if flag == "--help" => println!(
-                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-cache-inventory report-compose-facts report-archive-checks report-shard report-conflicts report-traces report-fingerprint report-source report-install report-row report-unit-row report-publication report-dispatch report-workers report-worker-owner report-wave report-ready-wave report-address-page report-group-reads report-plan-job report-plan-source report-session report-phase report-writer report-plan-artifact report-hash-stream report-index report-owners report-projections"
+                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-cache-inventory report-compose-facts report-archive-checks report-shard report-conflicts report-traces report-fingerprint report-source report-install report-row report-unit-row report-unit-writes report-publication report-dispatch report-workers report-worker-owner report-wave report-ready-wave report-address-page report-group-reads report-plan-job report-plan-source report-session report-phase report-writer report-plan-artifact report-hash-stream report-index report-owners report-projections"
             ),
             [flag] if flag == "--version" => {
                 println!(

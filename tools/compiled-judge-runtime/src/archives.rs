@@ -910,6 +910,7 @@ mod native {
                 "report-traces" => crate::report_trace::inspect(request).unwrap_or(Value::Null),
                 "report-row" => crate::inputs::shard_row(request).unwrap_or(Value::Null),
                 "report-unit-row" => crate::inputs::unit_row(request).unwrap_or(Value::Null),
+                "report-unit-writes" => crate::inputs::unit_writes(request).unwrap_or(Value::Null),
                 "report-publication" => publication(request).unwrap_or(Value::Null),
                 "report-dispatch" => dispatch(request).unwrap_or(Value::Null),
                 "report-workers" => workers(request).unwrap_or(Value::Null),

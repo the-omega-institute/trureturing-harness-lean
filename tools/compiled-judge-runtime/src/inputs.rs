@@ -32,6 +32,18 @@ pub fn report_key_length(characters: usize) -> bool {
     characters <= 512
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(batch => ensures
+    batch.is_some() <==> reports && facts,
+    batch.is_some() ==> batch.unwrap() * 16 <= selected < (batch.unwrap() + 1) * 16,
+))]
+fn write_batch(reports: bool, facts: bool, selected: usize) -> Option<usize> {
+    if reports && facts {
+        Some(selected / 16)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -172,6 +184,51 @@ mod native {
         let names: Vec<_> = members.into_iter().map(|(name, _)| name).collect();
         Ok(serde_json::json!({"members":names, "key":key, "asset":key,
                                "artifact_kind":"report", "fingerprint":digest}))
+    }
+
+    // Rows are ordered by the caller. Return positions, leaving IDs, paths
+    // and the distinction between absent and empty facts with the writer.
+    pub fn unit_writes(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+        type Row = (Names, Names);
+        let (rows, available, prepared): (Vec<Row>, Names, Names) =
+            serde_json::from_value(request)?;
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut selected = 0;
+        for (index, (reports, facts)) in rows.into_iter().enumerate() {
+            if let Some(batch) = super::write_batch(
+                reports.is_subset(&available),
+                facts.is_subset(&prepared),
+                selected,
+            ) {
+                if batch == batches.len() {
+                    batches.push(Vec::new());
+                }
+                batches[batch].push(index);
+                selected += 1;
+            }
+        }
+        Ok(serde_json::to_value(batches)?)
+    }
+
+    #[test]
+    fn unit_write_batches_count_only_complete_rows() {
+        use serde_json::json;
+        for count in [0, 1, 15, 16, 17, 31, 32, 33] {
+            let mut rows = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..count {
+                rows.push(json!([["missing"], []]));
+                rows.push(json!([["A"], ["B"]]));
+                expected.push(rows.len());
+                rows.push(if i % 2 == 0 {
+                    json!([["A", "A"], ["A"]])
+                } else {
+                    json!([["B"], []])
+                });
+            }
+            let result = unit_writes(json!([rows, ["A", "B"], ["A"]])).unwrap();
+            assert_eq!(result, json!(expected.chunks(16).collect::<Vec<_>>()));
+        }
     }
 
     pub fn unit_row(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {

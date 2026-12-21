@@ -2208,6 +2208,25 @@ for line in sys.stdin:
                 expected
             );
         };
+        for count in [0, 1, 64, 65, 256, 257] {
+            let groups = (0..count).map(|i| i.to_string()).collect::<Vec<_>>();
+            let lanes = groups.iter().rev().map(|name| [name]).collect::<Vec<_>>();
+            check(
+                "report-lanes",
+                json!([groups, lanes]),
+                json!(if count <= 256 { "admit" } else { "layout" }),
+            );
+        }
+        for (request, expected) in [
+            (json!([["a"], [[]]]), json!("layout")),
+            (json!([["a", "b"], [["a"], ["a"]]]), json!("assignment")),
+            (json!([["a", "b"], [["a"]]]), json!("assignment")),
+            (json!([["a"], [["unknown"]]]), json!("assignment")),
+            (json!([["a"], [[null]]]), json!(null)),
+            (json!([["a", "b"], [["b", "a"]]]), json!("admit")),
+        ] {
+            check("report-lanes", request, expected);
+        }
         let plan = "report-ready-wave";
         let mut request = json!([2, 4, {"a":["a"], "b":["b"], "c":["d"]}, ["a","b"], ["x"], ["y"],
             ["b"], {"shard":["a","x"], "done":["z"]}, ["done"],

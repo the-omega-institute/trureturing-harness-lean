@@ -117,6 +117,21 @@ fn wave_lane(count: usize, all_available: bool, owners_unique: bool) -> bool {
     count > 0 && all_available && owners_unique
 }
 
+// Durable progress lanes can be empty as a collection, unlike a live wave.
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid <==> (count <= 256 && all_nonempty),
+))]
+fn progress_layout(count: usize, all_nonempty: bool) -> bool {
+    count <= 256 && all_nonempty
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid <==> (assigned == groups && same_names),
+))]
+fn progress_coverage(assigned: usize, groups: usize, same_names: bool) -> bool {
+    assigned == groups && same_names
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
     allowed <==> (run > 0 && run == observed && 0 < produced <= current),
 ))]
@@ -355,6 +370,23 @@ mod native {
             json!({"active": live, "pending": pending, "cooldown": cooldown,
             "confirmed": matches, "completed": completed,
             "free": free, "occupied": occupied, "done": done}),
+        )
+    }
+
+    fn progress_lanes(request: Value) -> Result<Value, Box<dyn Error>> {
+        let (known, lanes): (BTreeSet<String>, Vec<Vec<String>>) = serde_json::from_value(request)?;
+        if !super::progress_layout(lanes.len(), lanes.iter().all(|lane| !lane.is_empty())) {
+            return Ok(json!("layout"));
+        }
+        let assigned = lanes.iter().map(Vec::len).sum::<usize>();
+        let same_names = assigned == known.len()
+            && lanes.into_iter().flatten().collect::<BTreeSet<_>>() == known;
+        Ok(
+            if super::progress_coverage(assigned, known.len(), same_names) {
+                json!("admit")
+            } else {
+                json!("assignment")
+            },
         )
     }
 
@@ -918,6 +950,7 @@ mod native {
                 "report-dispatch" => dispatch(request).unwrap_or(Value::Null),
                 "report-workers" => workers(request).unwrap_or(Value::Null),
                 "report-wave" => wave(request).unwrap_or(Value::Null),
+                "report-lanes" => progress_lanes(request).unwrap_or(Value::Null),
                 "report-ready-wave" => crate::report_ready::assign(request).unwrap_or(Value::Null),
                 "report-address-page" => {
                     crate::report_inventory::addresses(request).unwrap_or(Value::Null)

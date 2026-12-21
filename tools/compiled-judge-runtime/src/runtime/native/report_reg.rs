@@ -1,34 +1,56 @@
 //! Read the Reg workspace owner's selection without installing or preparing it.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use serde::de::{self, MapAccess, Visitor};
+#[cfg(not(verus_keep_ghost))]
 use std::fmt;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(probe => ensures
+    probe == !(issuer || local)
+))]
+fn probe_configured_pin(issuer: bool, local: bool) -> bool {
+    !issuer && !local
+}
+
+#[cfg(not(verus_keep_ghost))]
 const PIN: &str = "reg-workspace.toml";
+#[cfg(not(verus_keep_ghost))]
 const PROGRAM: &str = "trureturing-reg-workspace";
+#[cfg(not(verus_keep_ghost))]
 const TOOL: &str = "http:trureturing-reg-workspace";
+#[cfg(not(verus_keep_ghost))]
 const INVALID: &str = "invalid trureturing-reg-workspace check response";
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct Pins {
     pub(super) omega: Option<String>,
     pub(super) interface: Option<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn declared(root: &Path) -> bool {
     root.join("lake-manifest.json").is_file()
         && root.join(".config/mise/conf.d").join(PIN).is_file()
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn needs_guard(root: &Path, config: &Path) -> bool {
     let issuer = root.join(ISSUER).is_file();
     let local = !issuer && declared(root);
-    let configured = !issuer && !local && config.join(PIN).is_file();
+    let configured = probe_configured_pin(issuer, local) && config.join(PIN).is_file();
     crate::policy::report_install_guard(issuer, local, configured)
 }
 
 // Visit the wire map directly so escaped spellings cannot hide a duplicate.
+#[cfg(not(verus_keep_ghost))]
 struct WorkspacePins;
 
+#[cfg(not(verus_keep_ghost))]
 impl<'de> Visitor<'de> for WorkspacePins {
     type Value = Pins;
 
@@ -59,6 +81,7 @@ impl<'de> Visitor<'de> for WorkspacePins {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn parse(bytes: &[u8]) -> Result<Pins> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let pins = match serde::Deserializer::deserialize_map(&mut json, WorkspacePins) {
@@ -69,6 +92,7 @@ fn parse(bytes: &[u8]) -> Result<Pins> {
     Ok(pins)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn output(root: &Path, program: &str, cmd: &mut Command) -> Result<Vec<u8>> {
     let output = super::report_process::run(
         cmd.current_dir(root),
@@ -85,6 +109,7 @@ pub(super) fn output(root: &Path, program: &str, cmd: &mut Command) -> Result<Ve
     Ok(output.stdout)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn workspace(root: &Path, config: &Path) -> Result<Pins> {
     let path = output(
         root,
@@ -97,6 +122,7 @@ fn workspace(root: &Path, config: &Path) -> Result<Pins> {
     parse(&bytes)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn check(root: &Path, config: &Path) -> Result<Option<Pins>> {
     let failure = |error: Box<dyn std::error::Error>| {
         format!("Reg workspace check failed: {error}. Run make install-tools")
@@ -117,7 +143,7 @@ pub(super) fn check(root: &Path, config: &Path) -> Result<Option<Pins>> {
     Ok(Some(workspace(root, &config).map_err(failure)?))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

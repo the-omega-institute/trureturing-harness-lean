@@ -1,10 +1,26 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(clean => ensures
+    clean <==> (success && empty),
+))]
+fn verified_clean(success: bool, empty: bool) -> bool {
+    success && empty
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use std::process::Output;
+#[cfg(not(verus_keep_ghost))]
 use std::time::Duration;
 
+#[cfg(not(verus_keep_ghost))]
 const OMEGA: &str = "omegamath";
+#[cfg(not(verus_keep_ghost))]
 const INTERFACE: &str = "leanInspectorInterface";
 
+#[cfg(not(verus_keep_ghost))]
 fn timeout(value: Option<&str>) -> Duration {
     let seconds = value
         .and_then(|v| {
@@ -16,6 +32,7 @@ fn timeout(value: Option<&str>) -> Duration {
     Duration::from_secs(crate::policy::dependency_seconds(seconds))
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn fetch_budget() -> Duration {
     timeout(
         env::var("STRATALINT_LEAN_CACHE_TIMEOUT_SECONDS")
@@ -24,8 +41,10 @@ pub(super) fn fetch_budget() -> Duration {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 type Runner = fn(&Path, &str, &[&str], Duration) -> Result<Output>;
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn run(root: &Path, program: &str, args: &[&str], budget: Duration) -> Result<Output> {
     Ok(report_process::run_for(
         command(program).current_dir(root).args(args),
@@ -34,6 +53,7 @@ pub(super) fn run(root: &Path, program: &str, args: &[&str], budget: Duration) -
     )?)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn checkout(root: &Path, name: &str) -> Result<PathBuf> {
     let packages = root.join(".lake/packages");
     let dir = packages.join(name);
@@ -47,6 +67,7 @@ fn checkout(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn inspect_omega(root: &Path, revision: &str, invoke: Runner) -> Result<bool> {
     let dir = checkout(root, OMEGA)?;
     if !dir.exists() {
@@ -76,7 +97,7 @@ pub(super) fn inspect_omega(root: &Path, revision: &str, invoke: Runner) -> Resu
         ],
         limit,
     )?;
-    if !status.status.success() || !status.stdout.is_empty() {
+    if !verified_clean(status.status.success(), status.stdout.is_empty()) {
         return Err(format!(
             "Pinned Git dependency {OMEGA} could not be verified clean. Check {}",
             dir.display()
@@ -86,6 +107,7 @@ pub(super) fn inspect_omega(root: &Path, revision: &str, invoke: Runner) -> Resu
     Ok(actual == revision)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn omega(root: &Path, revision: &str, invoke: Runner) -> Result<()> {
     if inspect_omega(root, revision, invoke)? {
         return Ok(());
@@ -111,6 +133,7 @@ pub(super) fn omega(root: &Path, revision: &str, invoke: Runner) -> Result<()> {
 
 // The Report launcher passes no --prebuilt. The inventory checks the resolved
 // workspace even when the initial Git checkout already had the requested HEAD.
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn interface(root: &Path, revision: &str, invoke: Runner) -> Result<()> {
     let dir = checkout(root, INTERFACE)?;
     let valid = if dir.join(".git").exists() {

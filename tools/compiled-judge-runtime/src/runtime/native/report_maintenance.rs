@@ -1,20 +1,48 @@
 //! Optional maintenance observations for the Report cache reader.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> ((48 <= b && b <= 57) || (65 <= b && b <= 70) || (97 <= b && b <= 102)),
+))]
+fn session_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+#[test]
+fn session_digits_match_the_ascii_reader() {
+    for byte in u8::MIN..=u8::MAX {
+        assert_eq!(session_hex(byte), byte.is_ascii_hexdigit());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::report_admission::ReceiptFormat;
+#[cfg(not(verus_keep_ghost))]
 use serde::ser::{SerializeMap, Serializer};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
+#[cfg(not(verus_keep_ghost))]
 use std::env;
+#[cfg(not(verus_keep_ghost))]
 use std::fs;
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
+#[cfg(not(verus_keep_ghost))]
 use std::process::{self, Command, Stdio};
 
+#[cfg(not(verus_keep_ghost))]
 const RUN_ID: &str = "TRURETURING_MAINTENANCE_RUN_ID";
+#[cfg(not(verus_keep_ghost))]
 const INTERRUPTED: &str = concat!(
     r#"{"action":"cache-reader","operation":"cache-reader","status":"interrupted","#,
     r#""outcome":"interrupted","stage":"cache-reader","reason_code":"signal","error_type":null}"#,
 );
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Maintenance(Option<Session>);
 
+#[cfg(not(verus_keep_ghost))]
 struct Session {
     source: String,
     executable: String,
@@ -22,6 +50,7 @@ struct Session {
     fields: String,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Maintenance {
     /// Call before starting worker threads. The run ID is inherited by children.
     pub(super) fn start() -> Self {
@@ -65,6 +94,7 @@ impl Maintenance {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Session {
     fn begin() -> Option<Self> {
         let script = env::var("TRURETURING_MAINTENANCE_SCRIPT").ok()?;
@@ -120,6 +150,7 @@ impl Session {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn observe(program: &str, source: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .current_dir("/")
@@ -134,13 +165,15 @@ fn observe(program: &str, source: &str, args: &[&str]) -> Option<String> {
         .then(|| text(&output.stdout).trim().to_owned())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).into_owned()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn resolve(state: &str) -> Option<(&str, String)> {
     let (id, payload) = state.split_once(':')?;
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if id.len() != 32 || !id.bytes().all(session_hex) {
         return None;
     }
     let payload: Value = serde_json::from_slice(&decode(payload)?).ok()?;
@@ -151,6 +184,7 @@ fn resolve(state: &str) -> Option<(&str, String)> {
 }
 
 // Convert.FromBase64String skips space, horizontal tab, CR and LF.
+#[cfg(not(verus_keep_ghost))]
 fn decode(input: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut bits = 0u8;
@@ -181,6 +215,7 @@ fn decode(input: &str) -> Option<Vec<u8>> {
     (bits == padding * 2).then_some(bytes)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn failure_fields(payload: &[u8]) -> serde_json::Result<String> {
     let parsed = serde_json::from_slice::<Value>(payload);
     let mut output = Vec::new();

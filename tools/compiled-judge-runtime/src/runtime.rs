@@ -18,6 +18,20 @@ pub use native::main;
 #[cfg(verus_keep_ghost)]
 mod native {
     mod module_shard;
+    mod report_admission;
+    mod report_archive;
+    mod report_cache;
+    mod report_command;
+    mod report_dependencies;
+    mod report_donor;
+    mod report_maintenance;
+    mod report_observation;
+    mod report_pins;
+    mod report_process;
+    mod report_receipt;
+    mod report_reg;
+    mod report_worktrees;
+    mod report_writer;
 }
 
 #[cfg(not(verus_keep_ghost))]

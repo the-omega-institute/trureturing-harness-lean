@@ -1,8 +1,24 @@
 //! Add missing dependency and build entries without replacing local outputs.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+use super::Stamp;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == (*before == Stamp::Match || *before == Stamp::Missing),
+))]
+fn can_overlay(before: &Stamp) -> bool {
+    matches!(before, Stamp::Match | Stamp::Missing)
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use std::collections::HashSet;
+#[cfg(not(verus_keep_ghost))]
 use std::ffi::CString;
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn restore(
     admission: &report_admission::Admission,
     donor: &Path,
@@ -19,7 +35,7 @@ pub(super) fn restore(
         require_directory(&target)?;
     }
     let before = stamp(lake, &admission.pins.mathlib);
-    if !matches!(before, Stamp::Match | Stamp::Missing) {
+    if !can_overlay(&before) {
         return Err("dependency target stamp is incompatible or unreadable".into());
     }
 
@@ -69,6 +85,7 @@ pub(super) fn restore(
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn compatible(admission: &report_admission::Admission, donor: &Path) -> Result<()> {
     let lake = donor.join(".lake");
     require_directory(&lake)?;
@@ -94,6 +111,7 @@ pub(super) fn compatible(admission: &report_admission::Admission, donor: &Path) 
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn package_names(manifest: &Value) -> Result<Vec<&str>> {
     const INVALID: &str = "dependency restore requires unique resolved git packages";
     if manifest
@@ -120,6 +138,7 @@ fn package_names(manifest: &Value) -> Result<Vec<&str>> {
     Ok(names)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn require_directory(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(format!(
@@ -131,10 +150,12 @@ fn require_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn prepare_build(staged: &Path) -> Result<()> {
     prepare(staged, None)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn prepare(path: &Path, package: Option<&Path>) -> Result<()> {
     require_directory(path)?;
     for entry in fs::read_dir(path)? {
@@ -159,6 +180,7 @@ fn prepare(path: &Path, package: Option<&Path>) -> Result<()> {
 
 // Use the original components: "alias/../file" must reject a link at alias
 // before interpreting "..". For new links validate against the target tree.
+#[cfg(not(verus_keep_ghost))]
 fn require_link(path: &Path, package: Option<&Path>, source: &Path) -> Result<()> {
     let refuse = || {
         format!(
@@ -197,12 +219,14 @@ fn require_link(path: &Path, package: Option<&Path>, source: &Path) -> Result<()
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
 struct Counts {
     added: usize,
     retained: usize,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn merge_package(staged: &Path, target: &Path, counts: &mut Counts) -> Result<()> {
     if kind(target)?.is_some() {
         require_directory(target)?;
@@ -216,6 +240,7 @@ fn merge_package(staged: &Path, target: &Path, counts: &mut Counts) -> Result<()
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn add_material(
     staged: &Path,
     target: &Path,
@@ -258,12 +283,14 @@ fn add_material(
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn add_build(staged: &Path, target: &Path) -> Result<()> {
     add_missing(staged, target, &mut Counts::default(), None)
 }
 
 // The second package pass only publishes links. For builds the same walk
 // admits whole missing subtrees after prepare_build has checked their contents.
+#[cfg(not(verus_keep_ghost))]
 fn add_missing(
     staged: &Path,
     target: &Path,
@@ -315,6 +342,7 @@ fn add_missing(
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn move_new(staged: &Path, target: &Path) -> Result<()> {
     let from = CString::new(staged.as_os_str().as_bytes())?;
     let to = CString::new(target.as_os_str().as_bytes())?;
@@ -338,7 +366,7 @@ fn move_new(staged: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
     use serde_json::json;

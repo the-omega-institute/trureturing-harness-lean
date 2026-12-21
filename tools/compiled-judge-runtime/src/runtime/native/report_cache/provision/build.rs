@@ -1,10 +1,25 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+use super::super::Warmth;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(discard => ensures
+    !discard <==> (!busy && *project == Warmth::Warm),
+))]
+fn discard_staged_build(busy: bool, project: &Warmth) -> bool {
+    busy || !matches!(project, Warmth::Warm)
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) enum Attempt {
     Restored(Option<String>),
     Discarded(String),
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn changed(donor: &Path, revision: &str) -> Result<Option<String>> {
     let lake = donor.join(".lake");
     if !lake.is_dir() {
@@ -17,7 +32,7 @@ fn changed(donor: &Path, revision: &str) -> Result<Option<String>> {
     if let Some(reason) = report_donor::stamp_reason(&stamp(&lake, revision)) {
         return Ok(Some(reason.to_owned()));
     }
-    if report_donor::busy(donor)? || project != Warmth::Warm {
+    if discard_staged_build(report_donor::busy(donor)?, &project) {
         return Ok(Some(match project {
             Warmth::Failed(error) => error,
             _ => "donor changed or became busy after staging; discarded staging build".into(),
@@ -26,6 +41,7 @@ fn changed(donor: &Path, revision: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn can_publish(target: &Path, merge: bool, linked: bool) -> Result<bool> {
     if merge {
         private(target)?;
@@ -39,6 +55,7 @@ fn can_publish(target: &Path, merge: bool, linked: bool) -> Result<bool> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn restore(
     admission: &Admission,
     donor: &Path,
@@ -105,7 +122,7 @@ pub(super) fn restore(
     result.map_err(|e| cleanup_error(trace, &staged, None, warning, e.to_string()).into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

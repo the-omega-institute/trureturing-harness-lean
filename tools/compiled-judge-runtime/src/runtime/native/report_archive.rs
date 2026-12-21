@@ -1,16 +1,34 @@
 //! Decode the optional Release fetcher's final LEAN_CACHE_FETCH result.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> (!extra && hour < 24 && minute < 60 && second < 60),
+))]
+fn valid_time(extra: bool, hour: i128, minute: i128, second: i128) -> bool {
+    !extra && hour <= 23 && minute <= 59 && second <= 59
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::report_receipt::Receipt;
+#[cfg(not(verus_keep_ghost))]
 use super::{
     env, exit_status, fs, io, report_admission, report_process, Command, OsStr, OsStrExt, Path,
     Result,
 };
+#[cfg(not(verus_keep_ghost))]
 use crate::policy::{archive_consistent, ArchiveOutcome};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
+#[cfg(not(verus_keep_ghost))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(not(verus_keep_ghost))]
 const SCRIPT: &str = "tools/scripts/worktree/lean-cache-publish.sh";
+#[cfg(not(verus_keep_ghost))]
 const TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
 
+#[cfg(not(verus_keep_ghost))]
 fn valid_budget(raw: Option<&OsStr>) -> bool {
     raw.is_none_or(|raw| {
         raw.to_str().is_some_and(|value| {
@@ -20,6 +38,7 @@ fn valid_budget(raw: Option<&OsStr>) -> bool {
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn fetch(
     admission: &report_admission::Admission,
     refresh_stale: bool,
@@ -59,8 +78,10 @@ pub(super) fn fetch(
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 const TICKS: i128 = 10_000_000;
 
+#[cfg(not(verus_keep_ghost))]
 fn number(text: &str, max_len: usize) -> Option<i128> {
     if text.len() > max_len || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -70,6 +91,7 @@ fn number(text: &str, max_len: usize) -> Option<i128> {
 
 // DateTimeOffset bounds the offset to fourteen hours, independently of the
 // resulting UTC instant. A missing zone is UTC (AssumeUniversal).
+#[cfg(not(verus_keep_ghost))]
 fn offset(zone: &str) -> Option<i128> {
     let sign = match zone.as_bytes().first()? {
         b'+' => 1,
@@ -87,6 +109,7 @@ fn offset(zone: &str) -> Option<i128> {
     (minutes < 60 && total <= 840).then_some(sign * total * 60)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn clock(text: &str, iso: bool) -> Option<i128> {
     let (text, zone) = if let Some(index) = text.find(['+', '-']) {
         (text[..index].trim_end(), offset(&text[index..])?)
@@ -139,12 +162,13 @@ fn clock(text: &str, iso: bool) -> Option<i128> {
             }
         },
     };
-    if parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+    if !valid_time(parts.next().is_some(), hour, minute, second) {
         return None;
     }
     Some(((hour * 60 + minute) * 60 + second - zone) * TICKS + fraction)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn calendar(year: &str, month: &str, day: &str) -> Option<i128> {
     let y = number(year, 4)?;
     let m = number(month, 2)?;
@@ -178,6 +202,7 @@ fn calendar(year: &str, month: &str, day: &str) -> Option<i128> {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn timestamp(text: &str) -> Option<i128> {
     if !text.is_ascii() {
         return None;
@@ -302,6 +327,7 @@ fn timestamp(text: &str) -> Option<i128> {
 
 // File.ReadAllText detects byte-order marks. Accepted invariant marker
 // characters are ASCII, including in UTF-16 and UTF-32 files.
+#[cfg(not(verus_keep_ghost))]
 fn marker_time(bytes: &[u8]) -> Option<i128> {
     let (width, big_endian) = match bytes {
         [0xff, 0xfe, 0, 0, ..] => (4, false),
@@ -330,6 +356,7 @@ fn marker_time(bytes: &[u8]) -> Option<i128> {
     timestamp(text.trim())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn ticks(time: SystemTime) -> i128 {
     let nanos = match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos() as i128,
@@ -338,6 +365,7 @@ fn ticks(time: SystemTime) -> i128 {
     nanos.div_euclid(100)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn expired(root: &Path, now: SystemTime) -> Result<bool> {
     let build = root.join(".lake/build");
     let marker = build.join(".release-refreshed-at");
@@ -371,6 +399,7 @@ pub(super) fn expired(root: &Path, now: SystemTime) -> Result<bool> {
     Ok(oldest.is_none_or(|time| stale(ticks(time))))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn olean(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
     let suffix = b".olean";
@@ -379,6 +408,7 @@ fn olean(name: &OsStr) -> bool {
             && bytes[bytes.len().saturating_sub(suffix.len())..].eq_ignore_ascii_case(suffix))
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Attempt {
     pub(super) outcome: ArchiveOutcome,
     mode: Option<String>,
@@ -388,6 +418,7 @@ pub(super) struct Attempt {
     skip: Option<String>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Attempt {
     pub(super) fn not_attempted() -> Self {
         Self {
@@ -401,6 +432,7 @@ impl Attempt {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Attempt {
     pub(super) fn skipped(reason: impl Into<String>) -> Self {
         Self {

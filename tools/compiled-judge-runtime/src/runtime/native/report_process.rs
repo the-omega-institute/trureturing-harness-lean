@@ -1,34 +1,55 @@
 //! Child processes used only by Report admission.
-#![cfg(not(verus_keep_ghost))]
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> (drained && !failed),
+))]
+fn can_finish(drained: bool, failed: bool) -> bool {
+    drained && !failed
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use std::io::{Read, Write};
+#[cfg(not(verus_keep_ghost))]
 use std::process::{Child, Output};
+#[cfg(not(verus_keep_ghost))]
 use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(not(verus_keep_ghost))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(verus_keep_ghost))]
 const INACTIVE: i32 = -1;
+#[cfg(not(verus_keep_ghost))]
 static SIGNAL: AtomicI32 = AtomicI32::new(INACTIVE);
 
+#[cfg(not(verus_keep_ghost))]
 extern "C" fn record(signal: libc::c_int) {
     // Only a lock-free atomic operation is safe here. The waiter owns the child.
     let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn code(signal: i32) -> Option<u8> {
     (signal > 0).then_some((128 + signal) as u8)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn signal_exit() -> Option<u8> {
     code(SIGNAL.load(Ordering::Relaxed))
 }
 
 #[must_use]
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Scope {
     previous: Vec<(i32, libc::sigaction)>,
 }
 
 /// The CLI owns the process dispositions only during Report admission.
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn start() -> io::Result<Scope> {
     let mut scope = Scope {
         previous: Vec::with_capacity(2),
@@ -61,6 +82,7 @@ pub(super) fn start() -> io::Result<Scope> {
     Ok(scope)
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Scope {
     #[cfg(test)]
     pub(super) fn exit_code(&self) -> Option<u8> {
@@ -81,6 +103,7 @@ impl Scope {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Drop for Scope {
     fn drop(&mut self) {
         if !self.previous.is_empty() {
@@ -89,12 +112,14 @@ impl Drop for Scope {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) enum Check<'a> {
     Manifest(&'a [u8]),
     Workspace(&'a str),
     Archive,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Check<'_> {
     fn cancelled(&self) -> bool {
         // ValidateSnapshot has no cancellation token. Preserve its verdict
@@ -114,6 +139,7 @@ impl Check<'_> {
 // The validators share the foreground process group with the reader. Kill
 // only the validator's tree on cancellation, timeout or a failed pipe.
 #[cfg(target_os = "macos")]
+#[cfg(not(verus_keep_ghost))]
 fn children(parent: i32) -> Vec<i32> {
     const PROC_PPID_ONLY: u32 = 6; // Darwin libproc.h
     let mut pids = vec![0i32; 32];
@@ -137,6 +163,7 @@ fn children(parent: i32) -> Vec<i32> {
 }
 
 #[cfg(target_os = "macos")]
+#[cfg(not(verus_keep_ghost))]
 fn parent_of(pid: i32) -> Option<i32> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = std::mem::size_of_val(&info) as i32;
@@ -154,6 +181,7 @@ fn parent_of(pid: i32) -> Option<i32> {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(not(verus_keep_ghost))]
 fn children(parent: i32) -> Vec<i32> {
     let mut pids = Vec::new();
     // Each thread has a separate list of children.
@@ -171,6 +199,7 @@ fn children(parent: i32) -> Vec<i32> {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(not(verus_keep_ghost))]
 fn parent_of(pid: i32) -> Option<i32> {
     let status = fs::read(format!("/proc/{pid}/status")).ok()?;
     let value = status
@@ -180,6 +209,7 @@ fn parent_of(pid: i32) -> Option<i32> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(not(verus_keep_ghost))]
 fn stop_tree(root: i32) {
     // Suspend parents before enumerating their children. Recheck each edge
     // before signalling a descendant, and keep parents alive until last.
@@ -210,11 +240,13 @@ fn stop_tree(root: i32) {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Validator {
     child: Child,
     reaped: bool,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Validator {
     pub(super) fn new(child: Child) -> Self {
         Self {
@@ -244,12 +276,14 @@ impl Validator {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Drop for Validator {
     fn drop(&mut self) {
         let _ = self.settle();
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn pipe(fd: i32, events: i16) -> io::Result<libc::pollfd> {
     if fd >= 0 {
         // SAFETY: the caller owns this pipe end throughout polling.
@@ -267,6 +301,7 @@ fn pipe(fd: i32, events: i16) -> io::Result<libc::pollfd> {
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn read_pipe(
     poll: &mut libc::pollfd,
     stream: &mut impl Read,
@@ -286,6 +321,7 @@ fn read_pipe(
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn retry(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -293,11 +329,13 @@ fn retry(e: &io::Error) -> bool {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn run(cmd: &mut Command, check: Check<'_>) -> io::Result<Output> {
     let budget = (!matches!(check, Check::Archive)).then_some(Duration::from_secs(300));
     run_for(cmd, check, budget)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn run_for(
     cmd: &mut Command,
     check: Check<'_>,
@@ -317,6 +355,7 @@ pub(super) fn run_for(
     result
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn capture(
     cmd: &mut Command,
     check: Check<'_>,
@@ -354,7 +393,7 @@ fn capture(
         let drained = pipes.iter().all(|p| p.fd < 0);
         // A completed verdict may already be available when the foreground
         // group is interrupted. The caller still owns the signal exit code.
-        if drained && failure.is_none() {
+        if can_finish(drained, failure.is_some()) {
             if let Some(status) = validator.status()? {
                 return Ok(Output {
                     status,

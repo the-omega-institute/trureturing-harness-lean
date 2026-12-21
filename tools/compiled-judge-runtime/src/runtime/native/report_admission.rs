@@ -1,8 +1,22 @@
 //! Report preflight, in the order used by RunWithWriter in the #226 package.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
 
 mod retirement;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(literal => ensures
+    literal == (32 <= unit && unit <= 126 && unit != 38 && unit != 39 &&
+        unit != 43 && unit != 60 && unit != 62 && unit != 96)
+))]
+fn literal_fragment_unit(unit: u16) -> bool {
+    // Exclude ampersand, apostrophe, plus, angle brackets and backtick.
+    0x20 <= unit && unit <= 0x7e && !matches!(unit, 0x26 | 0x27 | 0x2b | 0x3c | 0x3e | 0x60)
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug, PartialEq)]
 pub(super) enum Failure {
     InstallBusy,
@@ -12,9 +26,11 @@ pub(super) enum Failure {
     Workspace(String),
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 struct Guard(File);
 
+#[cfg(not(verus_keep_ghost))]
 impl Drop for Guard {
     fn drop(&mut self) {
         // Unlock even when a concurrent fork temporarily inherits the descriptor.
@@ -23,6 +39,7 @@ impl Drop for Guard {
 }
 
 // Field drop order releases the writer first, then the installation.
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 pub(super) struct Admission {
     _writer: Guard,
@@ -32,6 +49,7 @@ pub(super) struct Admission {
     pub(super) workspace: Option<report_reg::Pins>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Admission {
     pub(super) fn owned_lake(&self) -> Result<&Path> {
         let target = self
@@ -84,6 +102,7 @@ impl Admission {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -93,6 +112,7 @@ fn lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn installation(root: &Path) -> Result<Guard> {
     let cache = Path::new("build/tools-releases");
     directories(root, cache, true)?;
@@ -105,6 +125,7 @@ fn installation(root: &Path) -> Result<Guard> {
     Ok(Guard(guard))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn writer(lake: &Path, guards: &Path) -> Result<Guard> {
     // A dangling .lake link still gets a writer before the symlink refusal.
     // The parent checkout passed to this function is already canonical.
@@ -114,6 +135,7 @@ fn writer(lake: &Path, guards: &Path) -> Result<Guard> {
     Ok(Guard(file))
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn enter(root: &Path) -> std::result::Result<Admission, Failure> {
     let config = env::var_os("TRURETURING_REG_CONFIG_DIR")
         .filter(|path| !path.is_empty())
@@ -127,6 +149,7 @@ pub(super) fn enter(root: &Path) -> std::result::Result<Admission, Failure> {
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn acquire(
     root: &Path,
     config: &Path,
@@ -154,8 +177,10 @@ pub(super) fn acquire(
 }
 
 // System.Text.Json's default encoder also escapes HTML-sensitive ASCII.
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct ReceiptFormat;
 
+#[cfg(not(verus_keep_ghost))]
 impl serde_json::ser::Formatter for ReceiptFormat {
     fn write_string_fragment<W: ?Sized + io::Write>(
         &mut self,
@@ -163,7 +188,7 @@ impl serde_json::ser::Formatter for ReceiptFormat {
         fragment: &str,
     ) -> io::Result<()> {
         for unit in fragment.encode_utf16() {
-            if (32..=126).contains(&unit) && !b"&'+<>\x60".contains(&(unit as u8)) {
+            if literal_fragment_unit(unit) {
                 out.write_all(&[unit as u8])?;
             } else {
                 write!(out, "\\u{unit:04X}")?;
@@ -186,6 +211,7 @@ impl serde_json::ser::Formatter for ReceiptFormat {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Failure {
     pub(super) fn render(&self, root: &Path) -> Result<Vec<u8>> {
         let (status, reason, pin) = match self {
@@ -213,9 +239,17 @@ impl Failure {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_units_match_the_receipt_encoder() {
+        for unit in u16::MIN..=u16::MAX {
+            let expected = (32..=126).contains(&unit) && !b"&'+<>\x60".contains(&(unit as u8));
+            assert_eq!(literal_fragment_unit(unit), expected, "{unit:04X}");
+        }
+    }
 
     #[test]
     fn preflight_receipt_matches_the_managed_reader() -> Result<()> {

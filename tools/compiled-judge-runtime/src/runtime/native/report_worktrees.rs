@@ -1,13 +1,32 @@
 //! Git observations for writer admission in the #226 Report worker.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use std::time::Duration;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(reason => ensures
+    message@.len() == 0 ==> reason == fallback,
+    message@.len() > 0 ==> reason == message
+))]
+fn git_failure<'a>(message: &'a str, fallback: &'a str) -> &'a str {
+    if message.is_empty() {
+        fallback
+    } else {
+        message
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug, PartialEq)]
 pub(super) struct Location {
     pub(super) linked: bool,
     pub(super) main: PathBuf,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn physical(path: &Path) -> PathBuf {
     if let Ok(found) = path.canonicalize() {
         return found;
@@ -21,21 +40,17 @@ fn physical(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn git(root: &Path, args: &[&str], fallback: &str) -> Result<String> {
     let output = report_dependencies::run(root, "git", args, Duration::from_secs(120))?;
     if output.status.success() {
         return Ok(String::from_utf8(output.stdout)?);
     }
     let message = std::str::from_utf8(&output.stderr)?.trim();
-    Err(if message.is_empty() {
-        fallback
-    } else {
-        message
-    }
-    .to_owned()
-    .into())
+    Err(git_failure(message, fallback).to_owned().into())
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn locate(root: &Path) -> Result<Location> {
     let marker = physical(root).join(".git");
     if !marker.is_file() {
@@ -65,6 +80,7 @@ pub(super) fn locate(root: &Path) -> Result<Location> {
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn roots(root: &Path) -> Result<Vec<PathBuf>> {
     let fields = git(
         root,
@@ -78,7 +94,7 @@ pub(super) fn roots(root: &Path) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

@@ -7,18 +7,22 @@ pub enum Source {
     Runtime,
     Reader,
     Inspector,
+    Shard,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     (r == Source::Reader) <==> reader,
     (r == Source::Inspector) <==> (!reader && inspector),
-    (r == Source::Runtime) <==> (!reader && !inspector),
+    (r == Source::Shard) <==> (!reader && !inspector && shard),
+    (r == Source::Runtime) <==> (!reader && !inspector && !shard),
 ))]
-pub fn source(reader: bool, inspector: bool) -> Source {
+pub fn source(reader: bool, inspector: bool, shard: bool) -> Source {
     if reader {
         Source::Reader
     } else if inspector {
         Source::Inspector
+    } else if shard {
+        Source::Shard
     } else {
         Source::Runtime
     }
@@ -59,6 +63,8 @@ mod native {
     const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
     const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
     const INSPECTOR: &str = "13516b6b13d0df5a1f62001dafca2db525f1c493";
+    const SHARD: &str = "05f38f8aa636f14c659672e27740d011e7f300fa";
+    const SHARD_FILE: &str = "tools/scripts/worktree/lean_module_shards.py";
     const REPORT_FILES: [&str; 2] = [
         "tools/scripts/worktree/lean_generation_facets.py",
         "tools/scripts/worktree/lean_module_remote.py",
@@ -141,16 +147,23 @@ mod native {
         let mut runtime = Vec::new();
         let mut reader = Vec::new();
         let mut inspector = Vec::new();
+        let mut shard = Vec::new();
         for path in paths {
-            match source(REPORT_FILES.contains(path), INSPECTOR_FILES.contains(path)) {
+            match source(
+                REPORT_FILES.contains(path),
+                INSPECTOR_FILES.contains(path),
+                *path == SHARD_FILE,
+            ) {
                 Source::Runtime => runtime.push(*path),
                 Source::Reader => reader.push(*path),
                 Source::Inspector => inspector.push(*path),
+                Source::Shard => shard.push(*path),
             }
         }
         extract(repo, payload, &runtime, REVISION)?;
         extract(repo, payload, &reader, READER)?;
         extract(repo, payload, &inspector, INSPECTOR)?;
+        extract(repo, payload, &shard, SHARD)?;
         extract(repo, &stage.join("source"), MANAGED, REVISION)?;
         let launcher = stage.join("launcher");
         extract(repo, &launcher, &[LAUNCHER], BUILD)?;
@@ -303,6 +316,7 @@ mod native {
             "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
             "cache_regeneration": {"revision": PREPARE, "directory": PREPARE_ROOT, "drivers": drivers},
             "inspector": {"revision": INSPECTOR, "files": INSPECTOR_FILES},
+            "shard_reader": {"revision": SHARD, "files": [SHARD_FILE]},
             "native_sha256": { (RUNTIME): runtime_hash, (PUBLICATION): publication_hash },
         });
         fs::write(payload.join("provenance.json"), format!("{provenance:#}\n"))?;
@@ -339,18 +353,22 @@ mod native {
             let paths = manifest(FILES, FROZEN, ARCHIVE, RECOVERY).unwrap();
             let mut readers = vec![];
             let mut inspectors = vec![];
+            let mut shard = vec![];
             for path in paths {
                 match source(
                     REPORT_FILES.contains(&path),
                     INSPECTOR_FILES.contains(&path),
+                    path == SHARD_FILE,
                 ) {
                     Source::Runtime => (),
                     Source::Reader => readers.push(path),
                     Source::Inspector => inspectors.push(path),
+                    Source::Shard => shard.push(path),
                 }
             }
             assert_eq!(readers, REPORT_FILES);
             assert_eq!(inspectors, INSPECTOR_FILES);
+            assert_eq!(shard, [SHARD_FILE]);
             assert_eq!(RECOVERY.lines().count(), 3);
             assert!(RECOVERY.lines().all(|p| !FILES.lines().any(|f| p == f)));
         }

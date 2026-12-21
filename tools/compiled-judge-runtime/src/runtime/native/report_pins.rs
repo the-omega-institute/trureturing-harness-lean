@@ -1,22 +1,42 @@
 //! Worktree pin agreement for the Report cache reader.
-#![cfg(not(verus_keep_ghost))]
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{json, Value};
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
 
 mod omega_override;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == ((48 <= byte && byte <= 57) || (97 <= byte && byte <= 102))
+))]
+fn revision_digit(byte: u8) -> bool {
+    (0x30 <= byte && byte <= 0x39) || (0x61 <= byte && byte <= 0x66)
+}
+
+#[cfg(not(verus_keep_ghost))]
 const MANIFEST: &str = "lake-manifest.json";
+#[cfg(not(verus_keep_ghost))]
 const COMPONENT: &str = ".config/mise/conf.d/reg-interface.toml";
+#[cfg(not(verus_keep_ghost))]
 const REG: &str = "Reg";
+#[cfg(not(verus_keep_ghost))]
 const HOST: &str = "tools/lean-inspector-reg";
+#[cfg(not(verus_keep_ghost))]
 const INSPECTOR: &str = "tools/lean-inspector";
+#[cfg(not(verus_keep_ghost))]
 const INTERFACE: &str = "tools/lean-inspector-interface";
+#[cfg(not(verus_keep_ghost))]
 const OMEGA: &str = "omegamath";
 
+#[cfg(not(verus_keep_ghost))]
 type PathPin<'a> = (&'a str, &'a str, &'a str, bool);
 
+#[cfg(not(verus_keep_ghost))]
 fn paths(workspace: &str) -> &'static [PathPin<'static>] {
     match workspace {
         REG => &[
@@ -53,10 +73,12 @@ fn paths(workspace: &str) -> &'static [PathPin<'static>] {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn invalid(message: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     format!("REG-MANIFEST-INVALID: {message}").into()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn string<'a>(item: &'a Value, field: &str) -> Result<&'a str> {
     item[field]
         .as_str()
@@ -64,6 +86,7 @@ fn string<'a>(item: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("{field} must be a nonempty string")))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn nullable<'a>(item: &'a Value, field: &str) -> Result<Option<&'a str>> {
     match item.get(field) {
         None => Err(invalid(format!("missing {field}"))),
@@ -72,6 +95,7 @@ fn nullable<'a>(item: &'a Value, field: &str) -> Result<Option<&'a str>> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn packages(manifest: &Value) -> Result<&[Value]> {
     let rows = manifest["packages"]
         .as_array()
@@ -84,13 +108,12 @@ fn packages(manifest: &Value) -> Result<&[Value]> {
     Ok(rows)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn revision(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 40 && value.bytes().all(revision_digit)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn omega<'a>(root: &Value, rows: &'a [Value]) -> Result<Option<&'a Value>> {
     let mut found = None;
     for row in rows {
@@ -110,6 +133,7 @@ fn omega<'a>(root: &Value, rows: &'a [Value]) -> Result<Option<&'a Value>> {
     Ok(Some(row))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn git_entry(row: &Value) -> Result<[Option<&str>; 7]> {
     Ok([
         Some(string(row, "name")?),
@@ -124,6 +148,7 @@ fn git_entry(row: &Value) -> Result<[Option<&str>; 7]> {
 
 // Sorting retains multiplicity. Null is a valid value only for the three
 // nullable fields, all of which must still be present.
+#[cfg(not(verus_keep_ghost))]
 fn git_entries(rows: &[Value], omit_omega: bool) -> Result<Vec<[Option<&str>; 7]>> {
     let mut entries = Vec::new();
     for row in rows.iter().filter(|row| row["type"] == "git") {
@@ -136,6 +161,7 @@ fn git_entries(rows: &[Value], omit_omega: bool) -> Result<Vec<[Option<&str>; 7]
     Ok(entries)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn path_entry(rows: &[Value], (name, dir, config, inherited): PathPin<'_>) -> Result<bool> {
     let mut count = 0;
     for row in rows.iter().filter(|row| row["type"] == "path") {
@@ -151,6 +177,7 @@ fn path_entry(rows: &[Value], (name, dir, config, inherited): PathPin<'_>) -> Re
     Ok(count == 1)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn agreement(root: &[Value], workspace: &str, text: &str, omit_omega: bool) -> Result<()> {
     let manifest: Value = serde_json::from_str(text).map_err(invalid)?;
     let directory = if workspace == REG {
@@ -200,6 +227,7 @@ fn agreement(root: &[Value], workspace: &str, text: &str, omit_omega: bool) -> R
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn optional_text(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
@@ -211,10 +239,12 @@ fn optional_text(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn missing(workspace: &str) -> Box<dyn std::error::Error> {
     format!("REG-MANIFEST-MISSING: {workspace} requires its lakefile and lake-manifest.json").into()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn required<'a>(workspace: &str, manifest: Option<&'a str>, lakefile: bool) -> Result<&'a str> {
     let text = manifest.ok_or_else(|| missing(workspace))?;
     if !lakefile {
@@ -223,6 +253,7 @@ fn required<'a>(workspace: &str, manifest: Option<&'a str>, lakefile: bool) -> R
     Ok(text)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn mathlib(rows: &[Value]) -> Result<&str> {
     let mut entries = rows.iter().filter(|row| row["name"] == "mathlib");
     let rev = entries.next().and_then(|row| row["rev"].as_str());
@@ -230,6 +261,7 @@ fn mathlib(rows: &[Value]) -> Result<&str> {
         .ok_or_else(|| "pin files are unreadable: manifest requires exactly one mathlib package with a resolved 40-hex revision".into())
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 pub(super) struct Snapshot {
     pub(super) identity: String,
@@ -239,6 +271,7 @@ pub(super) struct Snapshot {
     omega: Option<Value>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Snapshot {
     pub(super) fn same_bytes(&self, other: &Self) -> bool {
         self.toolchain == other.toolchain && self.manifest == other.manifest
@@ -256,6 +289,7 @@ impl Snapshot {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<Snapshot> {
     let toolchain = root.join("lean-toolchain");
     let manifest = root.join(MANIFEST);
@@ -315,10 +349,12 @@ fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn read(root: &Path) -> Result<Snapshot> {
     read_with(root, verify_snapshot)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn verify_snapshot(input: Vec<u8>) -> Result<()> {
     let program = env::var_os("TRURETURING_REG_MANIFEST")
         .filter(|s| !s.is_empty())
@@ -346,9 +382,17 @@ fn verify_snapshot(input: Vec<u8>) -> Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn revision_digits_match_lowercase_ascii_hex() {
+        for byte in u8::MIN..=u8::MAX {
+            let expected = byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+            assert_eq!(revision_digit(byte), expected, "{byte:02X}");
+        }
+    }
 
     fn git(name: &str) -> Value {
         json!({

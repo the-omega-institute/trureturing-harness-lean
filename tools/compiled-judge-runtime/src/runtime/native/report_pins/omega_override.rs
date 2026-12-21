@@ -1,11 +1,31 @@
 //! Validate the three installed Lake overrides against the root Omega entry.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(field => ensures
+    has_version ==> field == "version",
+    !has_version ==> field == "schemaVersion"
+))]
+fn schema_field(has_version: bool) -> &'static str {
+    if has_version {
+        "version"
+    } else {
+        "schemaVersion"
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 const OVERRIDE: &str = ".lake/package-overrides.json";
+#[cfg(not(verus_keep_ghost))]
 const SCHEMA: &str = "unsupported Lake package override schema";
+#[cfg(not(verus_keep_ghost))]
 const MISMATCH: &str =
     "expected a single Git entry matching the root omegamath pin with inherited: true";
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn check(root: &Path, pin: &Value) -> Result<()> {
     for workspace in [HOST, INSPECTOR, INTERFACE] {
         let relative = Path::new(workspace).join(OVERRIDE);
@@ -29,6 +49,7 @@ pub(super) fn check(root: &Path, pin: &Value) -> Result<()> {
 }
 
 // System.Version.ToString(3) must round-trip the original spelling.
+#[cfg(not(verus_keep_ghost))]
 fn schema(value: &str) -> bool {
     let component = |s: &str| s.parse::<i32>().is_ok_and(|n| n >= 0 && n.to_string() == s);
     let Some((minor, build)) = value.strip_prefix("1.").and_then(|s| s.split_once('.')) else {
@@ -37,6 +58,7 @@ fn schema(value: &str) -> bool {
     component(minor) && component(build)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn wrong_kind(expected: &str, value: &Value) -> Box<dyn std::error::Error> {
     let kind = match value {
         Value::Array(_) => "Array",
@@ -50,6 +72,7 @@ fn wrong_kind(expected: &str, value: &Value) -> Box<dyn std::error::Error> {
     format!("The requested operation requires an element of type '{expected}', but the target element has type '{kind}'.").into()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn scope(row: &Value) -> Result<&str> {
     match row.get("scope") {
         None => Ok(""),
@@ -59,16 +82,13 @@ fn scope(row: &Value) -> Result<&str> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn validate(pin: &Value, text: &str) -> Result<()> {
     let manifest: Value = serde_json::from_str(text)?;
     if !manifest.is_object() {
         return Err(wrong_kind("Object", &manifest));
     }
-    let field = if manifest.get("version").is_some() {
-        "version"
-    } else {
-        "schemaVersion"
-    };
+    let field = schema_field(manifest.get("version").is_some());
     if !schema(string(&manifest, field)?) {
         return Err(SCHEMA.into());
     }
@@ -96,7 +116,7 @@ fn validate(pin: &Value, text: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

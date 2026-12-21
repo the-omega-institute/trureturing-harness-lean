@@ -301,6 +301,77 @@ fn backlog_candidate(has_tag: bool, marker: bool) -> bool {
     has_tag && !marker
 }
 
+enum Publication {
+    Absent,
+    Published,
+    Unfinished,
+    Legacy,
+    Unknown,
+}
+
+enum ReleaseAction {
+    Skip,
+    Plan,
+    Ready,
+    Parent,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Some(ReleaseAction::Skip)) <==> (report == Publication::Published && !planned && compiler == Publication::Absent),
+    (result == Some(ReleaseAction::Plan)) <==> (report == Publication::Unfinished && !planned && compiler == Publication::Absent),
+    (result == Some(ReleaseAction::Ready)) <==> (report == Publication::Unfinished && planned && compiler == Publication::Published),
+    (result == Some(ReleaseAction::Parent)) <==> (report == Publication::Unfinished && planned &&
+        (compiler == Publication::Unfinished || compiler == Publication::Legacy)),
+))]
+fn release_action(
+    report: Publication,
+    planned: bool,
+    compiler: Publication,
+) -> Option<ReleaseAction> {
+    use Publication::*;
+    match (report, planned, compiler) {
+        (Published, false, Absent) => Some(ReleaseAction::Skip),
+        (Unfinished, false, Absent) => Some(ReleaseAction::Plan),
+        (Unfinished, true, Published) => Some(ReleaseAction::Ready),
+        (Unfinished, true, Unfinished | Legacy) => Some(ReleaseAction::Parent),
+        _ => None,
+    }
+}
+
+enum PendingReason {
+    Stale,
+    Active,
+    Failed,
+    Compiler,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() <==> (compiler == Publication::Unfinished || compiler == Publication::Legacy),
+    result.is_some() ==> ((result == Some(PendingReason::Stale)) <==> !valid),
+    result.is_some() ==> ((result == Some(PendingReason::Active)) <==> (valid && live)),
+    result.is_some() ==> ((result == Some(PendingReason::Failed)) <==> (valid && !live && failed)),
+    result.is_some() ==> ((result == Some(PendingReason::Compiler)) <==> (valid && !live && !failed)),
+))]
+fn pending_reason(
+    compiler: Publication,
+    valid: bool,
+    live: bool,
+    failed: bool,
+) -> Option<PendingReason> {
+    if !matches!(compiler, Publication::Unfinished | Publication::Legacy) {
+        return None;
+    }
+    Some(if !valid {
+        PendingReason::Stale
+    } else if live {
+        PendingReason::Active
+    } else if failed {
+        PendingReason::Failed
+    } else {
+        PendingReason::Compiler
+    })
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid <==> (run > 0 && attempt > 0 && (run != saved || attempt >= minimum)),
 ))]
@@ -668,6 +739,17 @@ mod native {
         Ok(json!(revisions.first()))
     }
 
+    fn publication_status(value: Option<&str>) -> super::Publication {
+        use super::Publication::*;
+        match value {
+            None => Absent,
+            Some("published") => Published,
+            Some("missing" | "staged") => Unfinished,
+            Some("legacy") => Legacy,
+            Some(_) => Unknown,
+        }
+    }
+
     // Drive lazy GitHub reads. Only inspect a younger release after ruling
     // out every older one, and never advance past a writer acquiring its pin.
     fn phase(request: Value) -> Result<Value, Box<dyn Error>> {
@@ -690,37 +772,46 @@ mod native {
             "release" => {
                 let (report, planned, compiler): (String, bool, Option<String>) =
                     serde_json::from_value(observations)?;
-                Ok(json!(
-                    match (report.as_str(), planned, compiler.as_deref()) {
-                        ("published", false, None) => "skip",
-                        ("missing" | "staged", false, None) => "plan",
-                        ("missing" | "staged", true, Some("published")) => "ready",
-                        ("missing" | "staged", true, Some("missing" | "staged" | "legacy")) =>
-                            "parent",
-                        _ => return Err("invalid report publication".into()),
-                    }
-                ))
+                use super::ReleaseAction;
+                let action = super::release_action(
+                    publication_status(Some(&report)),
+                    planned,
+                    publication_status(compiler.as_deref()),
+                );
+                Ok(json!(match action {
+                    Some(ReleaseAction::Skip) => "skip",
+                    Some(ReleaseAction::Plan) => "plan",
+                    Some(ReleaseAction::Ready) => "ready",
+                    Some(ReleaseAction::Parent) => "parent",
+                    None => return Err("invalid report publication".into()),
+                }))
             }
             "pending" => {
                 type Parent = (u64, u64, String, Option<String>);
                 let (compiler, saved, parent): (String, Option<(u64, u64)>, Option<Parent>) =
                     serde_json::from_value(observations)?;
-                if !matches!(compiler.as_str(), "missing" | "staged" | "legacy") {
-                    return Err("invalid pending compiler".into());
-                }
+                use super::PendingReason;
                 let (saved, minimum) = saved.unwrap_or((0, 0));
-                if let Some((run, attempt, status, conclusion)) = parent {
-                    if !super::parent_attempt(run, attempt, saved, minimum) {
-                        return Ok(json!("stale"));
-                    }
-                    if live_session(&status, conclusion.is_some()) {
-                        return Ok(json!("compiler-active"));
-                    }
-                    if status == "completed" && conclusion.as_deref() != Some("success") {
-                        return Ok(json!("compiler-failed"));
-                    }
+                let (valid, live, failed) = match parent {
+                    None => (true, false, false),
+                    Some((run, attempt, status, conclusion)) => (
+                        super::parent_attempt(run, attempt, saved, minimum),
+                        live_session(&status, conclusion.is_some()),
+                        status == "completed" && conclusion.as_deref() != Some("success"),
+                    ),
+                };
+                match super::pending_reason(
+                    publication_status(Some(&compiler)),
+                    valid,
+                    live,
+                    failed,
+                ) {
+                    Some(PendingReason::Stale) => Ok(json!("stale")),
+                    Some(PendingReason::Active) => Ok(json!("compiler-active")),
+                    Some(PendingReason::Failed) => Ok(json!("compiler-failed")),
+                    Some(PendingReason::Compiler) => Ok(json!(format!("compiler-{compiler}"))),
+                    None => Err("invalid pending compiler".into()),
                 }
-                Ok(json!(format!("compiler-{compiler}")))
             }
             "current" => {
                 let rows: Vec<(String, u64, u64)> = serde_json::from_value(observations)?;

@@ -29,6 +29,11 @@ fn report_bootstrap() -> &'static str {
     include_str!("../restore_pr_reports.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn release_service() -> &'static str {
+    include_str!("../../../tests/fixtures/lean_release_test_service.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -1166,6 +1171,12 @@ exit 72
         let bootstrap = readers.join("restore_pr_reports.py");
         fs::write(&bootstrap, super::report_bootstrap()).unwrap();
         fs::write(
+            shared.join("lean_release_test_service.py"),
+            super::release_service(),
+        )
+        .unwrap();
+        fs::write(shared.join("lean_module_remote.py"), "").unwrap();
+        fs::write(
             shared.join("lean_generation_facets.py"),
             "raise RuntimeError('loaded older shared reader')",
         )
@@ -1181,6 +1192,10 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path.cwd() / "tools/scripts/worktree"))
 from lean_generation_facets import value
+from lean_release_test_service import Service
+service = Service()
+release = service.api("releases", payload='{"tag_name":"fixture-report"}')
+assert service.api("releases/tags/fixture-report") == release
 assert value == 42 and sys.argv[1:] == ["--actions-only", "--report-selection", "protected selection"]
 sys.exit(17)
 "#).unwrap();

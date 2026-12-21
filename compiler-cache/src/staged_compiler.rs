@@ -56,12 +56,6 @@ verus_exec! {
         expected > 0 && expected <= 134217728 && actual == expected && digest_matches
     }
 
-    fn needs_ascii_escape(codepoint: u32) -> (escape: bool)
-        ensures escape == (codepoint >= 0x7f),
-    {
-        codepoint >= 0x7f
-    }
-
     fn candidate(candidate_uploaded: bool, index_uploaded: bool) -> (selected: u8)
         ensures
             ((selected == 1) == candidate_uploaded)
@@ -131,6 +125,7 @@ pub(crate) fn confirmation(
 pub mod runtime {
     use super::*;
     use crate::module_promotion::runtime::Scratch;
+    pub(crate) use crate::observer_io::wire_json;
     use crate::publication_policy::addressed_tag;
     use crate::release_catalog::runtime::Catalog;
     use crate::sparse_manifest::runtime::decode;
@@ -570,23 +565,6 @@ pub mod runtime {
             );
         }
         Ok(())
-    }
-
-    // Python's compact JSON encodes non-ASCII scalars as UTF-16 escape sequences.
-    pub(crate) fn wire_json(value: &Value) -> Result<String> {
-        let serialized = serde_json::to_string(value)?;
-        let mut encoded = String::with_capacity(serialized.len());
-        for character in serialized.chars() {
-            if needs_ascii_escape(character as u32) {
-                use std::fmt::Write;
-                for word in character.encode_utf16(&mut [0; 2]) {
-                    write!(encoded, "\\u{word:04x}")?;
-                }
-            } else {
-                encoded.push(character);
-            }
-        }
-        Ok(encoded)
     }
 
     pub(crate) fn fingerprint(value: &Value) -> Result<String> {

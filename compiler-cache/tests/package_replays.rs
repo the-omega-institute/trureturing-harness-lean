@@ -334,7 +334,11 @@ if test -f fail; then exit 7; fi"#,
             .unwrap();
         assert!(failure(bad).contains("exactly one mathlib"));
         fs::write(root.join("fail"), "").unwrap();
+        let config = root.join(".config/mise/conf.d");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("reg-workspace.toml"), "").unwrap();
         assert!(failure(invoke()).contains("7"));
+        assert!(!root.join("build").exists());
     }
 
     #[test]
@@ -553,55 +557,66 @@ fi"#,
     #[test]
     #[ignore = "requires the assembled compiler package"]
     fn actions_shard_identity() {
+        use std::os::unix::ffi::OsStrExt;
         let fixture = shard_checkout("shard-identity");
         let root = &fixture.0;
         let package = package();
         let executable = package.join("bin/trureturing-compiler-cache");
         let wire = package.join("lib/checkpoint/tools/scripts/worktree/lean_actions_shards.py");
-        let compare = |state: &str, run: &str, attempt: &str, expected: i32| {
-            let mut old = Command::new("python3");
-            old.arg("-B")
-                .arg(&wire)
-                .args(["identity", "--state", state]);
-            let mut new = Command::new(&executable);
-            new.arg("actions-shard-identity").arg(root).arg(state);
-            let results = [old, new].map(|mut command| {
-                command
-                    .current_dir(root)
-                    .envs([
-                        ("GITHUB_EVENT_NAME", "push"),
-                        ("GITHUB_REF_PROTECTED", "true"),
-                        (
-                            "GITHUB_REF",
-                            "refs/heads/integration-ci-shard-identity-tests",
-                        ),
-                        ("GITHUB_REPOSITORY", "the-omega-institute/trureturing"),
-                        ("STRATALINT_CACHE_WRITES", "true"),
-                        ("GITHUB_RUN_ID", run),
-                        ("GITHUB_RUN_ATTEMPT", attempt),
-                    ])
-                    .env_remove("STRATALINT_SHARD_VERIFICATION");
-                let output = command.output().unwrap();
-                assert_eq!(
-                    output.status.code(),
-                    Some(expected),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                if expected == 0 {
-                    Some(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap())
-                } else {
-                    None
-                }
-            });
-            assert_eq!(results[0], results[1]);
-        };
+        let compare =
+            |state: &str, run: &str, attempt: &str, expected: i32, opts: Option<&[u8]>| {
+                let mut old = Command::new("python3");
+                old.arg("-B")
+                    .arg(&wire)
+                    .args(["identity", "--state", state]);
+                let mut new = Command::new(&executable);
+                new.arg("actions-shard-identity").arg(root).arg(state);
+                let results = [old, new].map(|mut command| {
+                    command
+                        .current_dir(root)
+                        .envs([
+                            ("GITHUB_EVENT_NAME", "push"),
+                            ("GITHUB_REF_PROTECTED", "true"),
+                            (
+                                "GITHUB_REF",
+                                "refs/heads/integration-ci-shard-identity-tests",
+                            ),
+                            ("GITHUB_REPOSITORY", "the-omega-institute/trureturing"),
+                            ("STRATALINT_CACHE_WRITES", "true"),
+                            ("GITHUB_RUN_ID", run),
+                            ("GITHUB_RUN_ATTEMPT", attempt),
+                        ])
+                        .env_remove("STRATALINT_SHARD_VERIFICATION");
+                    if let Some(bytes) = opts {
+                        command.env("LEAN_OPTS", std::ffi::OsStr::from_bytes(bytes));
+                    }
+                    let output = command.output().unwrap();
+                    assert_eq!(
+                        output.status.code(),
+                        Some(expected),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    if expected == 0 {
+                        Some(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap())
+                    } else {
+                        None
+                    }
+                });
+                assert_eq!(results[0], results[1]);
+            };
         for state in ["complete", "resume"] {
-            compare(state, "17", "1", 0);
-            compare(state, "invalid", "1", 1);
-            compare(state, "17", "", 1);
+            compare(state, "17", "1", 0, None);
+            compare(state, "invalid", "1", 1, None);
+            compare(state, "17", "", 1, None);
+            compare(state, "17", "1", 0, Some(b"abc\xff\xef\xaa"));
         }
-        compare("invalid", "17", "1", 2);
+        compare("invalid", "17", "1", 2, None);
+        fs::create_dir(root.join("Reg")).unwrap();
+        fs::write(root.join("Reg/lakefile.toml"), "name = 'reg'").unwrap();
+        for state in ["complete", "resume"] {
+            compare(state, "17", "1", 0, None);
+        }
     }
 
     #[test]

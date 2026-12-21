@@ -48,6 +48,29 @@ COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
 
 ### Assemble a Report worker candidate
 
+To build both components from their pinned Git objects, run the following
+from the runtime project. The last argument must be a new directory.
+
+```sh
+cargo +1.95.0 run --release --offline --locked --bin build-report-worker -- \
+  /path/to/harness-lean /path/to/tools /path/to/new-build
+```
+
+The Harness-Lean repository must contain the worker and publication commits
+listed in `src/worker_build.rs`. The Tools repository needs the six inputs
+listed in `src/worker_package.rs`. Install Rust 1.95.0 and the pinned .NET SDK
+and populate the Cargo cache for both lock files in advance. The two source
+trees and their build outputs stay in separate directories. Keep the absolute
+build location fixed when comparing rebuilds because the historical Lake seed
+command embeds its compiler project directory.
+
+The command checks both Cargo locks, builds the pinned assembler and programs,
+then compares both executable members and their declared digests with the
+fresh builds. The `candidate` directory appears only after those checks.
+It contains `worker.tar.gz` and a separate `build.json` with the source
+revisions, platform, lock digests, program provenance and archive digest.
+The record describes a local build and supplies no publication credentials.
+
 Build both binaries in this crate with `cargo build --release --locked`.
 Run the local packaging binary with four paths.
 

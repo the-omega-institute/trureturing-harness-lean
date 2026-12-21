@@ -4,6 +4,8 @@ mod policy;
 mod recovery;
 mod runtime;
 #[cfg(verus_keep_ghost)]
+mod worker_build;
+#[cfg(verus_keep_ghost)]
 mod worker_package;
 #[cfg(verus_keep_ghost)]
 mod worker_package_archive;

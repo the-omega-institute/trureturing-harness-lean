@@ -63,7 +63,7 @@ mod native {
     const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
     const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
     const INSPECTOR: &str = "13516b6b13d0df5a1f62001dafca2db525f1c493";
-    const SHARD: &str = "f4188eda5cdc6696846c2ac57818edc6f955eb38";
+    const SHARD: &str = "c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66";
     const SHARD_FILE: &str = "tools/scripts/worktree/lean_module_shards.py";
     const REPORT_FILES: [&str; 2] = [
         "tools/scripts/worktree/lean_generation_facets.py",

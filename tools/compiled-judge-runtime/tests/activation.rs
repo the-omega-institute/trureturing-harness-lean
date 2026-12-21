@@ -2239,6 +2239,23 @@ for line in sys.stdin:
         ] {
             check("report-owner-lanes", request, expected);
         }
+        for (request, expected) in [
+            (json!([]), json!(false)),
+            (json!([[false, true]]), json!(false)),
+            (json!([[true, false]]), json!(false)),
+            (json!([[true, true], [false, false]]), json!(false)),
+            (json!([[false, true], [true, true]]), json!(true)),
+            (json!([[true, true], [true, true]]), json!(true)),
+            (json!(null), json!(null)),
+            (json!([true, true]), json!(null)),
+            (json!([[true]]), json!(null)),
+            (json!([[true, true, false]]), json!(null)),
+            (json!([[1, true]]), json!(null)),
+            (json!([[false, false], [true, null]]), json!(null)),
+            (json!([[true, true]]), json!(true)),
+        ] {
+            check("report-paired-shard", request, expected);
+        }
         let plan = "report-ready-wave";
         let mut request = json!([2, 4, {"a":["a"], "b":["b"], "c":["d"]}, ["a","b"], ["x"], ["y"],
             ["b"], {"shard":["a","x"], "done":["z"]}, ["done"],

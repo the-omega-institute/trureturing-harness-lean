@@ -132,6 +132,30 @@ fn progress_coverage(assigned: usize, groups: usize, same_names: bool) -> bool {
     assigned == groups && same_names
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(paired => ensures
+    paired <==> ((exists|j: int| 0 <= j < members@.len() && #[trigger] members@[j].0)
+        && (forall|j: int| 0 <= j < members@.len() ==> #[trigger] members@[j].1)),
+))]
+fn paired_shard(members: &[(bool, bool)]) -> bool {
+    let mut owned = false;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= members@.len(),
+            owned <==> (exists|j: int| 0 <= j < i && #[trigger] members@[j].0),
+            forall|j: int| 0 <= j < i ==> #[trigger] members@[j].1,
+        decreases members@.len() - i
+    ))]
+    while i < members.len() {
+        let (is_owned_report, receipt_matches) = members[i];
+        if !receipt_matches {
+            return false;
+        }
+        owned = owned || is_owned_report;
+        i += 1;
+    }
+    owned
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
     allowed <==> (run > 0 && run == observed && 0 < produced <= current),
 ))]
@@ -963,6 +987,9 @@ mod native {
                 "report-wave" => wave(request).unwrap_or(Value::Null),
                 "report-lanes" => progress_lanes(request).unwrap_or(Value::Null),
                 "report-owner-lanes" => owner_lanes(request).unwrap_or(Value::Null),
+                "report-paired-shard" => serde_json::from_value::<Vec<(bool, bool)>>(request)
+                    .map(|members| Value::Bool(super::paired_shard(&members)))
+                    .unwrap_or(Value::Null),
                 "report-ready-wave" => crate::report_ready::assign(request).unwrap_or(Value::Null),
                 "report-address-page" => {
                     crate::report_inventory::addresses(request).unwrap_or(Value::Null)

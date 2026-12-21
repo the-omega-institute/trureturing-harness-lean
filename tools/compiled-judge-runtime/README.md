@@ -200,10 +200,10 @@ publication failure returns a nonzero exit status.
 ### Protected report worker
 
 `report-worker prepare` materializes the independent Inspector workspace and
-prints the directory containing the Report reuse readers. Under the install
-lock it checks both package manifests, the staged sources and Reg overrides,
-then rechecks the installed files and host route before returning the same
-directory on stdout and in `GITHUB_OUTPUT` as `test_tools`. Recovery sources
+prints the directory containing the Report reuse readers. As in #226, the
+installer compares the staged Reg workspace with the host under its install
+lock. It then opens the shared guard again to select the reader directory
+for `GITHUB_OUTPUT` before printing the package reader path. Recovery sources
 stay separate from the compiler inventory. Prepare rejects historical sources
 without invoking an installer. The protected publisher supplies their pinned
 workspace. `report-worker run SCRIPT [ARGS...]` supplies the packaged

@@ -1347,7 +1347,7 @@ exit 41
         fs::rename(missing, reader).unwrap();
 
         for (fault, message) in [
-            ("source", "Report workspace differs from package"),
+            ("source", "runtime file collision at"),
             ("issuer", "requires the installed tools archive"),
         ] {
             fs::write(&output, "existing=1\n").unwrap();
@@ -1388,6 +1388,23 @@ exit 41
         assert!(!f.host.join("installer-called").exists());
 
         fs::remove_file(f.host.join("Meta/tools-release.json")).unwrap();
+        // On a cold install the original Reg output is the staged input.
+        let manifest = f.host.join("tools/lean-inspector/lake-manifest.json");
+        fs::remove_file(&manifest).unwrap();
+        let result = f
+            .runtime()
+            .args(["report-worker", "prepare"])
+            .env("REPORT_PREPARE_FAULT", "source")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            b"changed during Reg preparation"
+        );
+        refuse("runtime file collision at");
+        fs::remove_file(manifest).unwrap();
+        success();
         let multiline = f.package.with_file_name("package\nwith newline");
         fs::rename(&f.package, &multiline).unwrap();
         f.package = multiline;
@@ -1395,6 +1412,7 @@ exit 41
             (true, "tools path contains a newline"),
             (false, "Report reader path contains a newline"),
         ] {
+            fs::write(&output, "existing=1\n").unwrap();
             let mut command = f.runtime();
             if github {
                 command.env("GITHUB_OUTPUT", &output);
@@ -1782,6 +1800,11 @@ fi
         }
         let mut args = env::args_os().skip(1);
         let mode = args.next();
+        if mode.as_deref() == Some(OsStr::new("--report-prepare")) {
+            report_prepare();
+            println!("report preparation controls passed");
+            return;
+        }
         if mode.as_deref() == Some(OsStr::new("--report-worker")) {
             report_worker();
             println!("protected report worker activation controls passed");

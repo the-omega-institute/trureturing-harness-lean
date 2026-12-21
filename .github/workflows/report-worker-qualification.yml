@@ -1,0 +1,84 @@
+name: Report worker qualification
+on:
+  pull_request:
+    branches: ['feature/692-report-worker-package']
+    paths: ['.github/workflows/report-worker-qualification.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.head_ref == 'test/699-worker-qualification'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/worker-target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 35ae81062eaf7c0a5833cfa24fee184951064f5b
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: af0e9e08b008d8688f3d42389dead55631d98684
+          path: publisher
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/trureturing-tools
+          ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
+          path: pinned-tools-source
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
+        with:
+          dotnet-version: '10.0.103'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
+      - name: Build fixed inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C pinned-tools-source fetch --depth=1 --no-tags origin \
+            beac0d256a8e748a1ec0ea8e37c4840190463162 \
+            50ebb299a24d9f9b46ba2c280def6783ae619cb4 \
+            e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4 \
+            13516b6b13d0df5a1f62001dafca2db525f1c493 \
+            05f38f8aa636f14c659672e27740d011e7f300fa
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 build --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml
+          cargo +1.95.0 build --release --locked --manifest-path publisher/compiler-cache/Cargo.toml --bin trureturing-compiler-publication
+      - name: Exercise the worker package and both executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=tools/compiled-judge-runtime/Cargo.toml
+          cargo +1.95.0 test --release --locked --manifest-path "$manifest" --bin package-report-worker
+          bin="$CARGO_TARGET_DIR/release"
+          runtime="$bin/trureturing-compiled-judge-runtime"
+          publication="$bin/trureturing-compiler-publication"
+          assemble=("$bin/package-report-worker" pinned-tools-source "$runtime" "$publication")
+          first="$RUNNER_TEMP/worker.tar.gz"
+          second="$RUNNER_TEMP/repeated.tar.gz"
+          "${assemble[@]}" "$first"
+          "${assemble[@]}" "$second"
+          if "${assemble[@]}" "$first"; then exit 1; fi
+          cmp "$first" "$second"
+          shasum -a 256 "$first"
+          export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/worker"
+          mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
+          tar -xzf "$first" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          installed="$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiler-publication"
+          cmp "$installed" "$publication"
+          cmp "$COMPILED_JUDGE_TEST_PAYLOAD/trureturing-compiled-judge-runtime" "$runtime"
+          if "$installed" pack-report-shard <<<'{"root":".","modules":{},"members":[],"output":"absent.tar.gz","fingerprint":"bad"}' 2>"$RUNNER_TEMP/error"; then
+            exit 1
+          fi
+          grep -Fx 'invalid module shard fingerprint' "$RUNNER_TEMP/error"
+          test ! -e absent.tar.gz
+          cargo +1.95.0 test --release --locked --manifest-path "$manifest" --test activation -- --report-worker

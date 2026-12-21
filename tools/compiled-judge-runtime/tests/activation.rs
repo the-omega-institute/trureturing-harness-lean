@@ -1428,6 +1428,9 @@ printf '%s\n' "$1"
             (
                 "python3",
                 r#"#!/bin/sh
+if [ "$1" = -E ] && [ "$5" = restore ]; then
+    exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input
+fi
 [ "$1" = -B ] && [ -f "$2" ] || exit 80
 if [ "$3" = shard-probe ]; then
     exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" with-cache-reader -- lake -d tools/lean-inspector-reg script run "$4" members.json
@@ -1526,6 +1529,27 @@ fi
         let refused = utility("cannot start");
         assert!(refused.stdout.is_empty());
         Fixture::assert_run(refused, 1, "module-shard-recovery dotnet:");
+        // A standalone restore may inherit the same producer, but owns its parser.
+        let restore = f
+            .runtime()
+            .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+            .args([
+                "module-shard-recovery",
+                "restore",
+                "report",
+                "false",
+                "",
+                "targets",
+                "D5.X",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            restore.stdout,
+            format!("{}\n", dll.display()).as_bytes(),
+            "{restore:?}"
+        );
+        Fixture::assert_run(restore, 0, "Report utility input read");
         fs::set_permissions(&publisher, fs::Permissions::from_mode(0o755)).unwrap();
         let result = utility("Second First");
         assert_eq!(result.stdout, b"Second First\n");

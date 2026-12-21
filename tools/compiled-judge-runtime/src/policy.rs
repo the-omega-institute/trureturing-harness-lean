@@ -163,10 +163,10 @@ pub fn report_managed_call(in_checkout: bool, utility: bool, selected_dll: bool)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(native => ensures
-    native <==> (snapshot && own_reader && paired),
+    native <==> (worker && snapshot && own_reader && paired),
 ))]
-pub fn report_utility_call(snapshot: bool, own_reader: bool, paired: bool) -> bool {
-    snapshot && own_reader && paired
+pub fn report_utility_call(worker: bool, snapshot: bool, own_reader: bool, paired: bool) -> bool {
+    worker && snapshot && own_reader && paired
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(native => ensures

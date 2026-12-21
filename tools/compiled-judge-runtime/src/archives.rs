@@ -315,6 +315,42 @@ fn durable_writer(attempt: u64, pinned: bool, current: bool) -> bool {
     attempt == 1 && pinned && current
 }
 
+enum WriterAction {
+    Pin,
+    Session,
+    Admit,
+    Jobs,
+    Await,
+    Next,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action == WriterAction::Pin) <==> (started.is_none() && attempt == 1 && pinned.is_none() && current.is_none()),
+    (action == WriterAction::Session) <==> (started.is_none() && attempt == 1 && pinned == Some(true) && current.is_none()),
+    (action == WriterAction::Admit) <==> (started.is_none() && attempt == 1 && pinned == Some(true) && current == Some(true)),
+    (action == WriterAction::Jobs) <==> (started.is_none() && (attempt != 1 || pinned == Some(false)
+        || (pinned.is_none() && current.is_some()) || (pinned == Some(true) && current == Some(false)))),
+    (action == WriterAction::Await) <==> (started == Some(true)),
+    (action == WriterAction::Next) <==> (started == Some(false)),
+))]
+fn writer_action(
+    attempt: u64,
+    pinned: Option<bool>,
+    current: Option<bool>,
+    started: Option<bool>,
+) -> WriterAction {
+    match (attempt, pinned, current, started) {
+        (1, None, None, None) => WriterAction::Pin,
+        (1, Some(true), None, None) => WriterAction::Session,
+        (_, Some(pin), Some(active), None) if durable_writer(attempt, pin, active) => {
+            WriterAction::Admit
+        }
+        (_, _, _, None) => WriterAction::Jobs,
+        (_, _, _, Some(true)) => WriterAction::Await,
+        (_, _, _, Some(false)) => WriterAction::Next,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -747,16 +783,17 @@ mod native {
                 if attempt == 0 {
                     return Err("missing attempt".into());
                 }
-                Ok(json!(match (attempt, pinned, current, started) {
-                    (1, None, None, None) => "pin",
-                    (1, Some(true), None, None) => "session",
-                    (_, Some(pin), Some(active), None)
-                        if super::durable_writer(attempt, pin, active) =>
-                        "admit",
-                    (_, _, _, None) => "jobs",
-                    (_, _, _, Some(true)) => "await",
-                    (_, _, _, Some(false)) => "next",
-                }))
+                use super::WriterAction;
+                Ok(json!(
+                    match super::writer_action(attempt, pinned, current, started) {
+                        WriterAction::Pin => "pin",
+                        WriterAction::Session => "session",
+                        WriterAction::Admit => "admit",
+                        WriterAction::Jobs => "jobs",
+                        WriterAction::Await => "await",
+                        WriterAction::Next => "next",
+                    }
+                ))
             }
             _ => Err("invalid report phase".into()),
         }

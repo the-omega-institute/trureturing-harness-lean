@@ -6,6 +6,8 @@ mod composition;
 mod frontier;
 mod inputs;
 mod oom_guard;
+#[cfg(verus_keep_ghost)]
+mod package_runtime;
 mod policy;
 mod report_inventory;
 mod report_ready;
@@ -15,6 +17,10 @@ mod report_trace;
 mod runtime;
 #[path = "../../shared/scoped_install.rs"]
 mod scoped_install;
+#[cfg(verus_keep_ghost)]
+mod worker_package_archive;
+#[cfg(verus_keep_ghost)]
+mod worker_package_source;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

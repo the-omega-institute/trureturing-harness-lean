@@ -30,6 +30,13 @@ fn send_os_error(requested: bool, has_errno: bool) -> bool {
     requested && has_errno
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(send => ensures
+    send == (requested && decode_failed),
+))]
+fn send_trace_error(requested: bool, decode_failed: bool) -> bool {
+    requested && decode_failed
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{available, complete, unchanged};
@@ -37,7 +44,7 @@ pub(crate) mod runtime {
     use crate::inspector_prepare::runtime::FileError;
     use crate::module_promotion::runtime::Scratch;
     use crate::report_shard_projection::runtime::publication_evidence;
-    use crate::report_shard_verify::runtime::verify_report;
+    use crate::report_shard_verify::runtime::{TraceDecode, verify_report};
     use flate2::{Compression, GzBuilder};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -62,6 +69,7 @@ pub(crate) mod runtime {
         report_facts: BTreeSet<String>,
         assembly: Option<Value>,
         worker_os_errors: Option<Value>,
+        worker_trace_errors: Option<Value>,
     }
 
     fn os_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
@@ -75,8 +83,17 @@ pub(crate) mod runtime {
             .then(|| json!({"errno":errno, "filename":filename, "filename2":filename2}))
     }
 
+    fn trace_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
+        let failure = error.downcast_ref::<TraceDecode>();
+        if super::send_trace_error(requested, failure.is_some()) {
+            return Some(json!({"trace_bytes":failure?.bytes}));
+        }
+        None
+    }
+
     pub(crate) fn command(req: Request) -> Result<Value> {
         let requested = req.worker_os_errors == Some(Value::Bool(true));
+        let trace_requested = req.worker_trace_errors == Some(Value::Bool(true));
         if requested {
             // subprocess resets SIGXFSZ. Let write return EFBIG as in the Python caller
             // so the worker can drop its scratch directory and report the failure.
@@ -84,7 +101,9 @@ pub(crate) mod runtime {
             signal_hook::flag::register(libc::SIGXFSZ, Arc::new(AtomicBool::new(false)))?;
         }
         pack(req).inspect_err(|error| {
-            if let Some(record) = os_error(requested, error.as_ref()) {
+            if let Some(record) = os_error(requested, error.as_ref())
+                .or_else(|| trace_error(trace_requested, error.as_ref()))
+            {
                 println!("{record}");
             }
         })
@@ -446,6 +465,34 @@ pub(crate) mod runtime {
                 "members":["A"],"output":root.join("out"),"fingerprint":"a".repeat(64)
             }))
             .unwrap()
+        }
+
+        #[test]
+        fn worker_trace_errors_retain_only_the_failed_read() -> Result<()> {
+            let dir = temp()?;
+            let parent = dir.0.join(".lake/build/lean-inspector/modules");
+            fs::create_dir_all(&parent)?;
+            for ext in ["zip", "zip.hash"] {
+                fs::write(parent.join(format!("A.{ext}")), b"")?;
+            }
+            let path = parent.join("A.zip.trace");
+            for bytes in [b"{".as_slice(), b"{\"a\":", b"\xff", b"{\"a\":\n  ]"] {
+                fs::write(&path, bytes)?;
+                let error = pack(request(&dir.0)).unwrap_err();
+                fs::remove_file(&path)?;
+                assert_eq!(trace_error(false, error.as_ref()), None);
+                assert_eq!(os_error(true, error.as_ref()), None);
+                assert_eq!(
+                    trace_error(true, error.as_ref()),
+                    Some(json!({"trace_bytes":bytes}))
+                );
+            }
+            for bytes in [b"{}".as_slice(), br#"{"a":1,"a":2}"#] {
+                fs::write(&path, bytes)?;
+                let error = pack(request(&dir.0)).unwrap_err();
+                assert_eq!(trace_error(true, error.as_ref()), None);
+            }
+            Ok(())
         }
 
         #[test]

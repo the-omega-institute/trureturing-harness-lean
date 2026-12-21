@@ -67,13 +67,30 @@ pub(crate) mod runtime {
         fs::read(path).map_err(|e| FileError::reading(e, path).into())
     }
 
+    #[derive(Debug)]
+    pub(crate) struct TraceDecode {
+        pub bytes: Vec<u8>,
+        diagnostic: Box<dyn std::error::Error>,
+    }
+
+    impl std::fmt::Display for TraceDecode {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.diagnostic, f)
+        }
+    }
+
+    impl std::error::Error for TraceDecode {}
+
     fn trace(directory: &Path, name: &str) -> Result<String> {
         let data = read(&directory.join(format!("{name}.zip.trace")))?;
         let doc = read_json(&data).map_err(|e| {
             if let Some(key) = e.to_string().strip_prefix("duplicate JSON field: ") {
                 format!("lean-report-inputs.json: {key}: duplicate JSON field").into()
             } else {
-                e
+                Box::new(TraceDecode {
+                    bytes: data,
+                    diagnostic: e,
+                }) as Box<dyn std::error::Error>
             }
         })?;
         let hash = doc["outputs"].as_str().and_then(|s| s.strip_suffix(".zip"));

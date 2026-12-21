@@ -1985,7 +1985,51 @@ for line in sys.stdin:
             ),
             json!([2, 1, 0])
         );
-        assert!(phase("current", json!([["01", 0, 1]])).is_null());
+        // Equal (start, run) keys keep input order across attempts and exact duplicates.
+        let tied = json!([
+            ["new", 7, 2],
+            ["new", 8, 1],
+            ["new", 7, 1],
+            ["earlier", 9, 1],
+            ["new", 7, 3],
+            ["new", 7, 2]
+        ]);
+        assert_eq!(phase("current", tied), json!([1, 0, 2, 4, 5, 3]));
+
+        // Start strings sort lexically, while run IDs retain full unsigned precision.
+        let max = u64::MAX;
+        let rows = json!([
+            ["9", 1, max],
+            ["10", max, 1],
+            [" ", max, max],
+            ["9", max - 1, 1],
+            ["9", max, max]
+        ]);
+        assert_eq!(phase("current", rows), json!([4, 3, 0, 1, 2]));
+
+        for rows in [Value::Null, json!({}), json!(["start", 1, 1])] {
+            assert!(phase("current", rows.clone()).is_null(), "{rows}");
+        }
+        for tail in [
+            Value::Null,
+            json!({"start":"a","run":1,"attempt":1}),
+            json!(["a", 1]),
+            json!(["a", 1, 1, null]),
+            json!([1, 1, 1]),
+            json!(["", 1, 1]),
+            json!(["a", 0, 1]),
+            json!(["a", 1, 0]),
+            json!(["a", -1, 1]),
+            json!(["a", 1, -1]),
+            json!(["a", "1", 1]),
+            json!(["a", 1, true]),
+            json!(["a", 1.5, 1]),
+            json!(["a", 1, null]),
+        ] {
+            let rows = json!([["z", 2, 1], ["y", 1, 1], tail]);
+            assert!(phase("current", rows.clone()).is_null(), "{rows}");
+        }
+        assert_eq!(phase("current", json!([["start", 1, 1]])), json!([0]));
         for (row, outcome) in [
             (json!([1, null, null, null]), "pin"),
             (json!([1, true, null, null]), "session"),

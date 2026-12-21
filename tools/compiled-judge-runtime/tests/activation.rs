@@ -2256,6 +2256,47 @@ for line in sys.stdin:
         ] {
             check("report-paired-shard", request, expected);
         }
+        let prefix = "published compiler prerequisite unavailable: ";
+        for (request, expected) in [
+            (json!(format!("{prefix}A.B_2-c")), json!("A.B_2-c")),
+            (json!(prefix), json!(false)),
+            (
+                json!("published compiler prerequisite unavailable:A"),
+                json!(false),
+            ),
+            (json!(format!("other: {prefix}A")), json!(false)),
+            (json!(format!("{prefix}A..B")), json!(false)),
+            (json!(format!("{prefix}A: B")), json!(false)),
+            (json!(format!("{prefix}A\n")), json!(false)),
+            (json!(null), json!(null)),
+            (json!(["A"]), json!(null)),
+        ] {
+            check("report-repair-missing", request, expected);
+        }
+        let rows = json!([
+            ["Z", true, true],
+            ["B", false, true],
+            ["A", true, true],
+            ["C", true, false],
+            ["Z", true, true],
+            ["D", false, false]
+        ]);
+        for (request, expected) in [
+            (json!(["A", []]), json!(false)),
+            (json!(["B", rows]), json!(false)),
+            (json!(["C", rows]), json!(false)),
+            (json!(["absent", rows]), json!(false)),
+            (json!([1, rows]), json!(null)),
+            (json!(["A", [[1, true, true]]]), json!(null)),
+            (json!(["A", [["A", true]]]), json!(null)),
+            (
+                json!(["A", [["A", true, true], ["B", false, 1]]]),
+                json!(null),
+            ),
+            (json!(["A", rows]), json!(["Z", "A", "Z"])),
+        ] {
+            check("report-repair-members", request, expected);
+        }
         let plan = "report-ready-wave";
         let mut request = json!([2, 4, {"a":["a"], "b":["b"], "c":["d"]}, ["a","b"], ["x"], ["y"],
             ["b"], {"shard":["a","x"], "done":["z"]}, ["done"],

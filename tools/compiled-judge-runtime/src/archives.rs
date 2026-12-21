@@ -156,6 +156,53 @@ fn paired_shard(members: &[(bool, bool)]) -> bool {
     owned
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn repair_indices(members: Seq<(String, bool, bool)>, end: nat) -> Seq<usize>
+    decreases end
+{
+    if end == 0 {
+        Seq::empty()
+    } else {
+        let j = end - 1;
+        let prefix = repair_indices(members, j as nat);
+        if members[j].1 && members[j].2 { prefix.push(j as usize) } else { prefix }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.0@ == repair_indices(members@, members@.len()),
+    forall|k: int| 0 <= k < result.0@.len() ==> #[trigger] result.0@[k] < members@.len(),
+    forall|k: int, l: int| 0 <= k < l < result.0@.len() ==>
+        #[trigger] result.0@[k] < #[trigger] result.0@[l],
+    result.1 <==> (exists|j: int| 0 <= j < members@.len() &&
+        (#[trigger] members@[j]).1 && members@[j].2 && members@[j].0@ == missing@),
+))]
+fn repair_selection(missing: String, members: &[(String, bool, bool)]) -> (Vec<usize>, bool) {
+    let mut selected = Vec::<usize>::new();
+    let mut found = false;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= members@.len(),
+            selected@ == repair_indices(members@, i as nat),
+            forall|k: int| 0 <= k < selected@.len() ==> #[trigger] selected@[k] < i,
+            forall|k: int, l: int| 0 <= k < l < selected@.len() ==>
+                #[trigger] selected@[k] < #[trigger] selected@[l],
+            found <==> (exists|j: int| 0 <= j < i &&
+                (#[trigger] members@[j]).1 && members@[j].2 && members@[j].0@ == missing@),
+        decreases members@.len() - i
+    ))]
+    while i < members.len() {
+        if members[i].1 && members[i].2 {
+            selected.push(i);
+            found = found || members[i].0 == missing;
+        }
+        i += 1;
+    }
+    (selected, found)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
     allowed <==> (run > 0 && run == observed && 0 < produced <= current),
 ))]
@@ -395,6 +442,31 @@ mod native {
             "confirmed": matches, "completed": completed,
             "free": free, "occupied": occupied, "done": done}),
         )
+    }
+
+    fn repair_missing(request: Value) -> Value {
+        let Value::String(message) = request else {
+            return Value::Null;
+        };
+        match message.strip_prefix("published compiler prerequisite unavailable: ") {
+            Some(name) if crate::inputs::report_name(name) => Value::String(name.to_owned()),
+            _ => Value::Bool(false),
+        }
+    }
+
+    fn repair_members(request: Value) -> Result<Value, Box<dyn Error>> {
+        let (missing, mut members): (String, Vec<(String, bool, bool)>) =
+            serde_json::from_value(request)?;
+        let (selected, found) = super::repair_selection(missing, &members);
+        if !found {
+            return Ok(Value::Bool(false));
+        }
+        Ok(Value::Array(
+            selected
+                .into_iter()
+                .map(|i| Value::String(std::mem::take(&mut members[i].0)))
+                .collect(),
+        ))
     }
 
     fn owner_lanes(request: Value) -> Result<Value, Box<dyn Error>> {
@@ -990,6 +1062,8 @@ mod native {
                 "report-paired-shard" => serde_json::from_value::<Vec<(bool, bool)>>(request)
                     .map(|members| Value::Bool(super::paired_shard(&members)))
                     .unwrap_or(Value::Null),
+                "report-repair-missing" => repair_missing(request),
+                "report-repair-members" => repair_members(request).unwrap_or(Value::Null),
                 "report-ready-wave" => crate::report_ready::assign(request).unwrap_or(Value::Null),
                 "report-address-page" => {
                     crate::report_inventory::addresses(request).unwrap_or(Value::Null)

@@ -138,18 +138,13 @@ mod commands {
         Ok(true)
     }
 
-    fn prepare_snapshot(root: &Path, package: &Path, report: bool) -> Result<File> {
-        let selected = Entry::RecoverCompileLayer;
-        check_host(root, &selected)?;
-        let config = reg_config(root)?;
-        let interfaces = interface_tools(&config)?;
-        let (cache, guard) = shared_guard(root)?;
-        read_guard(&guard, &selected)?;
-        prepare_recovery_workspace(root, package, &config, &interfaces, &cache, &guard, report)?;
-        Ok(guard)
-    }
-
-    fn prepare(root: &Path, workflow: &Path, exact: bool, package: &Path) -> Result<u8> {
+    fn prepare(
+        root: &Path,
+        workflow: &Path,
+        exact: bool,
+        package: &Path,
+        report: bool,
+    ) -> Result<u8> {
         match module_shard_route(source_pin(root)?, exact) {
             ModuleShardRoute::SourceArchive => {
                 require_file(&root.join(INSTALL_TOOLS))?;
@@ -167,8 +162,24 @@ mod commands {
                 )?;
             }
             ModuleShardRoute::Standalone => {
-                let _guard = prepare_snapshot(root, package, false)?;
-                println!("Prepared independent module shard workspace");
+                let selected = Entry::RecoverCompileLayer;
+                check_host(root, &selected)?;
+                let config = reg_config(root)?;
+                let interfaces = interface_tools(&config)?;
+                let (cache, guard) = shared_guard(root)?;
+                read_guard(&guard, &selected)?;
+                prepare_recovery_workspace(
+                    root,
+                    package,
+                    &config,
+                    &interfaces,
+                    &cache,
+                    &guard,
+                    report,
+                )?;
+                if !report {
+                    println!("Prepared independent module shard workspace");
+                }
             }
         }
         let (_, guard) = shared_guard(root)?;
@@ -185,10 +196,7 @@ mod commands {
 
     fn write_test_tools(test_tools: &Path) -> Result<()> {
         if let Some(output) = env::var_os("GITHUB_OUTPUT") {
-            let test_tools = test_tools.to_str().ok_or("tools path must be UTF-8")?;
-            if test_tools.contains(['\r', '\n']) {
-                return Err("tools path contains a newline".into());
-            }
+            let test_tools = report_reader_path(test_tools, true)?;
             writeln!(
                 OpenOptions::new().append(true).create(true).open(output)?,
                 "test_tools={test_tools}"
@@ -631,17 +639,14 @@ mod commands {
         }))
     }
 
-    fn report_reader_path(tools: &Path, route: HostRoute, output: bool) -> Result<&str> {
+    fn report_reader_path(tools: &Path, output: bool) -> Result<&str> {
         let path = tools.to_str().ok_or(if output {
             "tools path must be UTF-8"
         } else {
             "Report reader path must be UTF-8"
         })?;
         let multiline = path.contains(['\r', '\n']);
-        if !report_reader_allowed(route, multiline) {
-            if !multiline {
-                return Err("invalid Report workspace or reader path".into());
-            }
+        if !report_reader_allowed(multiline) {
             return Err(if output {
                 "tools path contains a newline"
             } else {
@@ -655,7 +660,7 @@ mod commands {
     #[test]
     fn reader_path_uses_the_first_output_diagnostic() {
         for (output, label) in [(true, "tools"), (false, "Report reader")] {
-            let check = |path| report_reader_path(path, HostRoute::Snapshot, output);
+            let check = |path| report_reader_path(path, output);
             assert_eq!(check(Path::new("a b")).unwrap(), "a b");
             for path in ["a\nb", "a\rb"] {
                 assert_eq!(
@@ -690,15 +695,8 @@ mod commands {
                 Err("historical Report sources use their pinned workspace".into())
             }
             ReportRoute::PrepareWorkspace => {
-                let _guard = prepare_snapshot(root, package, true)?;
-                directories(package, Path::new("tools/scripts/worktree"), false)?;
-                require_file(&tools.join("lean_generation_facets.py"))?;
-                let path = report_reader_path(
-                    &tools,
-                    check_host(root, &selected)?,
-                    env::var_os("GITHUB_OUTPUT").is_some(),
-                )?;
-                write_test_tools(&tools)?;
+                prepare(root, root, false, package, true)?;
+                let path = report_reader_path(&tools, false)?;
                 println!("{path}");
                 Ok(0)
             }
@@ -756,7 +754,7 @@ mod commands {
         }
         match arguments {
             [entry, workflow, exact] if entry == "prepare" => {
-                prepare(&root, &root.join(workflow), boolean(exact)?, package)
+                prepare(&root, &root.join(workflow), boolean(exact)?, package, false)
             }
 
             [entry, target] if entry == "utility-inputs" => utility_inputs(&root, package, target),

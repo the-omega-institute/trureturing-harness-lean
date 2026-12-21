@@ -1999,7 +1999,37 @@ for line in sys.stdin:
         ] {
             assert_eq!(phase("writer", row), outcome);
         }
-        assert!(phase("writer", json!([0, null, null, null])).is_null());
+        // Replay the complete optional observation table from publisher #741.
+        let flags = [None, Some(true), Some(false)];
+        for attempt in [0, 1, 2, u64::MAX] {
+            for pin in flags {
+                for active in flags {
+                    for started in flags {
+                        let row = json!([attempt, pin, active, started]);
+                        let expected = match (attempt, pin, active, started) {
+                            (0, ..) => Value::Null,
+                            (_, _, _, Some(true)) => json!("await"),
+                            (_, _, _, Some(false)) => json!("next"),
+                            (1, None, None, _) => json!("pin"),
+                            (1, Some(true), None, _) => json!("session"),
+                            (1, Some(true), Some(true), _) => json!("admit"),
+                            _ => json!("jobs"),
+                        };
+                        assert_eq!(phase("writer", row.clone()), expected, "{row}");
+                    }
+                }
+            }
+        }
+        for row in [
+            json!([]),
+            json!([-1, null, null, null]),
+            json!([1, 2, 3, 4]),
+            json!(["2", true, true, null]),
+            json!({}),
+            Value::Null,
+        ] {
+            assert!(phase("writer", row).is_null());
+        }
         for status in ["requested", "queued", "pending", "waiting", "in_progress"] {
             assert_eq!(
                 check("report-session", json!([42, 2, 42, 2, status, null])),

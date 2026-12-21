@@ -911,6 +911,9 @@ mod native {
                 "report-row" => crate::inputs::shard_row(request).unwrap_or(Value::Null),
                 "report-unit-row" => crate::inputs::unit_row(request).unwrap_or(Value::Null),
                 "report-unit-writes" => crate::inputs::unit_writes(request).unwrap_or(Value::Null),
+                "report-backfill-units" => {
+                    crate::inputs::backfill_units(request).unwrap_or(Value::Null)
+                }
                 "report-publication" => publication(request).unwrap_or(Value::Null),
                 "report-dispatch" => dispatch(request).unwrap_or(Value::Null),
                 "report-workers" => workers(request).unwrap_or(Value::Null),

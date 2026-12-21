@@ -2696,6 +2696,12 @@ for line in sys.stdin:
         ] {
             writeln!(input, "{}", json!(["report-unit-writes", request])).unwrap();
         }
+        writeln!(
+            input,
+            "{}",
+            json!(["report-backfill-units", [rows, ["A", "B"], ["A"]]])
+        )
+        .unwrap();
         drop(input);
         let output = child.wait_with_output().unwrap();
         let replies = serde_json::Deserializer::from_slice(&output.stdout)
@@ -2710,7 +2716,11 @@ for line in sys.stdin:
                 json!([(1..=16).collect::<Vec<_>>(), [18]]),
                 json!({"batches": [(1..=16).collect::<Vec<_>>()], "error_at": 19}),
                 json!([]),
-                json!([[0]])
+                json!([[0]]),
+                json!({
+                    "plan": [(1..=16).collect::<Vec<_>>(), [18]],
+                    "expected": (1..=16).chain([18]).collect::<Vec<_>>()
+                })
             ]
         );
     }

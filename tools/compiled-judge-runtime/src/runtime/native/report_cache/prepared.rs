@@ -1,10 +1,29 @@
 //! Owned data collected while the cache writer is active.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+use super::Warmth;
+#[cfg(not(verus_keep_ghost))]
 use super::*;
 use crate::policy::ArchiveOutcome;
+#[cfg(not(verus_keep_ghost))]
 use report_admission::Admission;
+#[cfg(not(verus_keep_ghost))]
 use report_archive::Attempt;
+#[cfg(not(verus_keep_ghost))]
 use report_receipt::Receipt;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(check => ensures
+    check == (*mathlib != Some(Warmth::Warm) && *project == Warmth::Warm &&
+        outcome == ArchiveOutcome::Skipped),
+))]
+fn check_archive_age(mathlib: &Option<Warmth>, project: &Warmth, outcome: ArchiveOutcome) -> bool {
+    !matches!(mathlib, Some(Warmth::Warm))
+        && matches!(project, Warmth::Warm)
+        && matches!(outcome, ArchiveOutcome::Skipped)
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(in crate::runtime::native) struct Prepared {
     pub(in crate::runtime::native) status: &'static str,
     pub(in crate::runtime::native) method: &'static str,
@@ -19,6 +38,7 @@ pub(in crate::runtime::native) struct Prepared {
     pub(super) linked_donor: bool,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Prepared {
     pub(in crate::runtime::native) fn from_fetch(
         admission: &Admission,
@@ -234,10 +254,7 @@ impl Prepared {
         let linked = report_worktrees::locate(admission.root())?.linked;
         if linked {
             self.archive = Attempt::skipped("linked worktree: release archive disabled");
-        } else if !matches!(mathlib, Some(Warmth::Warm))
-            && self.project == Warmth::Warm
-            && matches!(self.archive.outcome, ArchiveOutcome::Skipped)
-        {
+        } else if check_archive_age(&mathlib, &self.project, self.archive.outcome) {
             match report_archive::expired(admission.root(), std::time::SystemTime::now()) {
                 Ok(true) => {
                     self.archive = report_archive::fetch(admission, true)?;
@@ -258,7 +275,7 @@ impl Prepared {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

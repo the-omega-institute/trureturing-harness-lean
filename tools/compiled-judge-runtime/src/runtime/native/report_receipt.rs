@@ -1,10 +1,31 @@
 //! Wire format for the Report worker's LEAN_CACHE line.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
 use super::report_admission::ReceiptFormat;
+#[cfg(not(verus_keep_ghost))]
 use super::report_cache::{State, Warmth};
+#[cfg(not(verus_keep_ghost))]
 use super::Result;
+#[cfg(not(verus_keep_ghost))]
 use serde::ser::{SerializeMap, Serializer};
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(errno => ensures
+    errnos.len() == 0 ==> errno == None::<i32>,
+    errnos.len() > 0 ==> errno == Some(errnos@.last())
+))]
+fn clonefile_errno(errnos: &[i32]) -> Option<i32> {
+    if errnos.is_empty() {
+        None
+    } else {
+        Some(errnos[errnos.len() - 1])
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Receipt<'a> {
     pub(super) status: &'a str,
     pub(super) worktree: &'a Path,
@@ -28,6 +49,7 @@ pub(super) struct Receipt<'a> {
     pub(super) cold_build_consent: bool,
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn warmth(value: &Warmth) -> (&'static str, Option<&str>) {
     match value {
         Warmth::Cold => ("cold", None),
@@ -36,6 +58,7 @@ fn warmth(value: &Warmth) -> (&'static str, Option<&str>) {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl<'a> Receipt<'a> {
     pub(super) fn new(status: &'a str, worktree: &'a Path, pin_sha256: Option<&'a str>) -> Self {
         Self {
@@ -74,7 +97,7 @@ impl<'a> Receipt<'a> {
         map.serialize_entry("reason", &self.reason)?;
         map.serialize_entry("stamp_miss", &self.stamp_miss)?;
         map.serialize_entry("pin_sha256", &self.pin_sha256)?;
-        map.serialize_entry("clonefile_errno", &self.clonefile_errnos.last())?;
+        map.serialize_entry("clonefile_errno", &clonefile_errno(self.clonefile_errnos))?;
         map.serialize_entry("clonefile_errnos", self.clonefile_errnos)?;
         map.serialize_entry("clonefile_attempts", &self.clonefile_attempts)?;
         map.serialize_entry("clonefile_cleanup_error", &self.clonefile_cleanup_error)?;
@@ -112,7 +135,7 @@ impl<'a> Receipt<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

@@ -1,7 +1,26 @@
 //! Retire products of the two libraries that moved to leanInspector.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use crate::policy::retired_report_library;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Ok::<bool, ()>(false)) == (directory == None::<bool>),
+    (result == Ok::<bool, ()>(true)) == (directory == Some(true)),
+    (result == Err::<bool, ()>(())) == (directory == Some(false))
+))]
+fn private_component(directory: Option<bool>) -> std::result::Result<bool, ()> {
+    match directory {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => Err(()),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn private_dir(lake: &Path, suffix: &Path) -> Result<bool> {
     // Suffixes are fixed output names. Check .lake itself and every ancestor.
     let mut path = lake.to_owned();
@@ -9,10 +28,10 @@ fn private_dir(lake: &Path, suffix: &Path) -> Result<bool> {
         if !part.is_empty() {
             path.push(part);
         }
-        match kind(&path)? {
-            None => return Ok(false),
-            Some(k) if k.is_dir() => (),
-            Some(_) => {
+        match private_component(kind(&path)?.map(|k| k.is_dir())) {
+            Ok(false) => return Ok(false),
+            Ok(true) => (),
+            Err(()) => {
                 return Err(format!(
                     "cache output is not a private directory: {}",
                     path.display()
@@ -24,6 +43,7 @@ fn private_dir(lake: &Path, suffix: &Path) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn validate(path: &Path) -> Result<()> {
     for item in fs::read_dir(path)? {
         let item = item?;
@@ -42,6 +62,7 @@ fn validate(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn obsolete(lake: &Path, config: &Path) -> Result<Vec<PathBuf>> {
     let mut outputs = Vec::new();
     if !config.is_file() {
@@ -82,6 +103,7 @@ fn obsolete(lake: &Path, config: &Path) -> Result<Vec<PathBuf>> {
     Ok(outputs)
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Admission {
     pub(in crate::runtime::native) fn retire(&self, state: &mut report_cache::State) -> Result<()> {
         self.retire_project(&mut state.project)
@@ -124,7 +146,7 @@ impl Admission {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
     use report_cache::{State, Warmth};

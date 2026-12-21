@@ -1,5 +1,18 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == ((48 <= c && c <= 57) || (65 <= c && c <= 90) ||
+        (97 <= c && c <= 122) || c == 95 || c == 45),
+))]
+fn release_suffix_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
 
+#[cfg(not(verus_keep_ghost))]
 fn absent(path: &Path) -> Result<()> {
     if path.exists() || path.is_symlink() {
         return Err(format!(
@@ -11,6 +24,7 @@ fn absent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn unavailable(donor: &Path, revision: &str, busy: &str) -> Result<Option<String>> {
     let current = stamp(&donor.join(".lake"), revision);
     if let Some(reason) = report_donor::stamp_reason(&current) {
@@ -19,6 +33,7 @@ fn unavailable(donor: &Path, revision: &str, busy: &str) -> Result<Option<String
     Ok(report_donor::busy(donor)?.then(|| busy.to_owned()))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn strip_release_dirs(staged: &Path) -> Result<()> {
     for entry in fs::read_dir(staged)? {
         let entry = entry?;
@@ -27,9 +42,7 @@ fn strip_release_dirs(staged: &Path) -> Result<()> {
             continue;
         };
         if !suffix.is_empty()
-            && suffix
-                .iter()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            && suffix.iter().all(|&c| release_suffix_byte(c))
             && entry.path().is_dir()
         {
             clonefile::remove(&entry.path())?;
@@ -38,6 +51,7 @@ fn strip_release_dirs(staged: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn install(
     admission: &Admission,
     donor: &Path,
@@ -96,9 +110,20 @@ pub(super) fn install(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_suffix_matches_ascii_rule_for_every_byte() {
+        for c in 0..=u8::MAX {
+            assert_eq!(
+                release_suffix_byte(c),
+                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'),
+                "byte {c}"
+            );
+        }
+    }
 
     #[test]
     fn lsof_cancellation_refuses_admission_and_cleans_staging() -> Result<()> {

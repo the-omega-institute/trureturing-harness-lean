@@ -1,6 +1,13 @@
 //! Live cache observations under the Report writer guard.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
-use crate::policy::{existing_cache, report_cache_probe, CacheProbe, ExistingCache, ExistingStamp};
+use crate::policy::ExistingStamp;
+#[cfg(not(verus_keep_ghost))]
+use crate::policy::{existing_cache, report_cache_probe, CacheProbe, ExistingCache};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 
 mod clonefile;
@@ -10,9 +17,12 @@ mod overlay;
 mod prepared;
 mod provision;
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) use ensure::{prepare, Preparation};
+#[cfg(not(verus_keep_ghost))]
 use prepared::Prepared;
 
+#[cfg(not(verus_keep_ghost))]
 fn stage_path(parent: &Path, prefix: &str) -> PathBuf {
     let name = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), prefix);
     let suffix = format!("{name:016x}");
@@ -23,13 +33,14 @@ fn stage_path(parent: &Path, prefix: &str) -> PathBuf {
     ))
 }
 
-#[derive(Debug, PartialEq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
 pub(super) enum Warmth {
     Cold,
     Warm,
     Failed(String),
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn inspect(path: &Path) -> io::Result<Option<FileType>> {
     match path.symlink_metadata() {
         Ok(info) => Ok(Some(info.file_type())),
@@ -45,6 +56,7 @@ fn inspect(path: &Path) -> io::Result<Option<FileType>> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn search(root: &Path) -> io::Result<bool> {
     match inspect(root)? {
         None => return Ok(false),
@@ -68,6 +80,7 @@ fn search(root: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Warmth {
     pub(super) fn probe(root: &Path) -> Self {
         match search(root) {
@@ -81,11 +94,13 @@ impl Warmth {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct State {
     pub(super) mathlib: Warmth,
     pub(super) project: Warmth,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl State {
     pub(super) fn inspect(lake: &Path) -> Self {
         Self {
@@ -137,10 +152,12 @@ impl State {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 const FILE: &str = ".stratalint-lean-cache-stamp.json";
 
 // The receipt distinguishes unavailable source inventory from zero missing
 // products. Enumeration failures do not veto an otherwise usable checkout.
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn inventory(lake: &Path) -> (Option<usize>, Vec<String>) {
     fn scan(mathlib: &Path) -> io::Result<(Option<usize>, Vec<String>)> {
         let build = mathlib.join(".lake/build/lib/lean");
@@ -171,19 +188,22 @@ pub(super) fn inventory(lake: &Path) -> (Option<usize>, Vec<String>) {
     }
     scan(&lake.join("packages/mathlib")).unwrap_or_default()
 }
+#[cfg(not(verus_keep_ghost))]
 const SCHEMA: &str = "stratalint-lean-cache-v2";
+#[cfg(not(verus_keep_ghost))]
 const OS: &str = if cfg!(target_os = "macos") {
     "darwin"
 } else {
     "linux"
 };
+#[cfg(not(verus_keep_ghost))]
 const ARCH: &str = if cfg!(target_arch = "aarch64") {
     "arm64"
 } else {
     "x64"
 };
 
-#[derive(Debug, PartialEq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
 pub(super) enum Stamp {
     Missing,
     Corrupt(String),
@@ -191,18 +211,29 @@ pub(super) enum Stamp {
     Match,
 }
 
-impl Stamp {
-    pub(super) fn route(&self, project: &Warmth, linked: bool) -> ExistingCache {
-        let current = match self {
-            Self::Missing => ExistingStamp::Missing,
-            Self::Corrupt(_) => ExistingStamp::Corrupt,
-            Self::Mismatch => ExistingStamp::Mismatch,
-            Self::Match => ExistingStamp::Match,
-        };
-        existing_cache(current, project == &Warmth::Cold, linked)
+#[cfg_attr(verus_keep_ghost, verus_spec(kind => ensures
+    (kind == ExistingStamp::Missing) <==> (*stamp == Stamp::Missing),
+    (kind == ExistingStamp::Corrupt) <==> (stamp is Corrupt),
+    (kind == ExistingStamp::Mismatch) <==> (*stamp == Stamp::Mismatch),
+    (kind == ExistingStamp::Match) <==> (*stamp == Stamp::Match),
+))]
+fn stamp_kind(stamp: &Stamp) -> ExistingStamp {
+    match stamp {
+        Stamp::Missing => ExistingStamp::Missing,
+        Stamp::Corrupt(_) => ExistingStamp::Corrupt,
+        Stamp::Mismatch => ExistingStamp::Mismatch,
+        Stamp::Match => ExistingStamp::Match,
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+impl Stamp {
+    pub(super) fn route(&self, project: &Warmth, linked: bool) -> ExistingCache {
+        existing_cache(stamp_kind(self), project == &Warmth::Cold, linked)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn stamp(lake: &Path, revision: &str) -> Stamp {
     let path = lake.join(FILE);
     if !path.is_file() {
@@ -237,7 +268,7 @@ pub(super) fn stamp(lake: &Path, revision: &str) -> Stamp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

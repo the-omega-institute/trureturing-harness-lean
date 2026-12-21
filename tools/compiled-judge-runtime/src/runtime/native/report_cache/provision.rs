@@ -1,22 +1,43 @@
 //! Donor copies in EnsureLocked. Selection owns the shared guard until
 //! staging completes. Only whole-tree publication can discard a new target.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+use crate::policy::DonorAction;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(reseed => ensures
+    (reseed == Some(false)) <==> (*action == DonorAction::Unavailable),
+    (reseed == Some(true)) <==> (*action == DonorAction::ReseedRequired),
+    reseed.is_none() <==> (*action == DonorAction::RestoreBuild ||
+        *action == DonorAction::Clone || *action == DonorAction::Replace),
+))]
+fn donor_refusal(action: &DonorAction) -> Option<bool> {
+    match action {
+        DonorAction::Unavailable => Some(false),
+        DonorAction::ReseedRequired => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use clonefile::Trace;
+#[cfg(not(verus_keep_ghost))]
 use report_admission::Admission;
 
 mod build;
 mod whole;
 
+#[cfg(not(verus_keep_ghost))]
 fn private(path: &Path) -> Result<()> {
-    if !path.is_dir() {
-        return Err("cache provisioning completed without creating .lake".into());
-    }
-    if path.is_symlink() {
-        return Err("cache provisioning produced a forbidden .lake symlink".into());
+    if let Some(message) = fetch::private_directory_error(path) {
+        return Err(message.into());
     }
     Ok(())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn cleanup_error(
     trace: &mut Trace,
     staged: &Path,
@@ -31,10 +52,12 @@ fn cleanup_error(
     ensure::join(Some(error), warning).unwrap_or_default()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn linked_failure(
     root: &Path,
     main: &Path,
@@ -57,6 +80,7 @@ pub(super) fn linked_failure(
     format!("{message}; for a scoped build from local Lake artifacts run: make -C {} lean LEAN_TARGETS=\"<nonempty module list>\"; full cache seeding requires make lean-cache-ensure FULL_BUILD=1", quote(root))
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Preparation {
     pub(in crate::runtime::native) fn finish(
         self,
@@ -78,7 +102,7 @@ impl Preparation {
     }
 
     fn resolve(self, admission: &Admission, program: &str) -> Result<Self> {
-        use crate::policy::{donor_action, DonorAction};
+        use crate::policy::donor_action;
         use report_archive::Attempt;
         let Self::Donor {
             mut source,
@@ -120,13 +144,11 @@ impl Preparation {
             linked_donor: linked,
         };
         let fail = |reason, reseed| Some(linked_failure(root, &location.main, reason, reseed));
-        let donor = match action {
-            DonorAction::Unavailable | DonorAction::ReseedRequired => {
-                result.reason = fail(source.notice, matches!(action, DonorAction::ReseedRequired));
-                return Ok(Self::Complete(result));
-            }
-            _ => source.donor.as_deref().expect("donor admitted"),
-        };
+        if let Some(reseed) = donor_refusal(&action) {
+            result.reason = fail(source.notice, reseed);
+            return Ok(Self::Complete(result));
+        }
+        let donor = source.donor.as_deref().expect("donor admitted");
         // In #226 the clone/build helper takes the lock from the selection.
         // Release it before any subsequent fetch or wrapped command.
         let guard = source.guard.take();

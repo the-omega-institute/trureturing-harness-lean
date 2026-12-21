@@ -1,14 +1,33 @@
 //! The FULL_BUILD writer inherits the admitted workspace and environment.
-#![cfg(not(verus_keep_ghost))]
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    signal.is_none() ==> code == 2,
+    signal.is_some() ==> code == signal.unwrap(),
+))]
+fn command_failure(signal: Option<u8>) -> u8 {
+    match signal {
+        Some(code) => code,
+        None => 2,
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use std::io::{Read, Write};
+#[cfg(not(verus_keep_ghost))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(verus_keep_ghost))]
 use std::sync::mpsc;
+#[cfg(not(verus_keep_ghost))]
 use std::time::{Duration, Instant};
 
 /// Keep Admission alive through this call. The enclosing signal scope owns the
 /// final exit override and the single LEAN_CACHE_INTERRUPTED diagnostic.
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn run(root: &Path, argv: &[OsString], receipt: &[u8], budget: Duration) -> u8 {
     let mut observation = report_observation::Observation::current();
     let (mut out, mut err) = observation.streams(io::stdout(), io::stderr());
@@ -27,11 +46,12 @@ pub(super) fn run(root: &Path, argv: &[OsString], receipt: &[u8], budget: Durati
             if error.kind() != io::ErrorKind::Interrupted {
                 let _ = writeln!(io::stderr(), "{error}");
             }
-            report_process::signal_exit().unwrap_or(2)
+            command_failure(report_process::signal_exit())
         }
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn invocation(root: &Path, argv: &[OsString]) -> io::Result<Command> {
     // Managed entrypoint arguments are UTF-8 strings, including replacement
     // characters for undecodable bytes. Never re-parse the command in a shell.
@@ -57,6 +77,7 @@ fn invocation(root: &Path, argv: &[OsString]) -> io::Result<Command> {
     Ok(cmd)
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn execute(
     cmd: &mut Command,
     budget: Duration,
@@ -133,6 +154,7 @@ fn execute(
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn timeout_error(
     cmd: &Command,
     budget: Duration,
@@ -169,6 +191,7 @@ fn timeout_error(
     )
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn copy_pipe(
     mut input: impl Read + AsRawFd,
     output: &mut impl Write,

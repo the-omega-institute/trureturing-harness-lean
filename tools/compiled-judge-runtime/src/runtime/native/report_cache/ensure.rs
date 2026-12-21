@@ -1,12 +1,31 @@
 //! FULL_BUILD preparation under the Report writer. A selected donor keeps
 //! its shared lock until the corresponding copy or overlay has settled.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+use super::{Stamp, Warmth};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(skip_lookup => ensures
+    skip_lookup == (*current == Stamp::Match && *project != Warmth::Cold),
+))]
+fn matching_without_lookup(current: &Stamp, project: &Warmth) -> bool {
+    matches!(current, Stamp::Match) && !matches!(project, Warmth::Cold)
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::*;
+#[cfg(not(verus_keep_ghost))]
 use crate::policy::CopyRoute;
+#[cfg(not(verus_keep_ghost))]
 use report_admission::Admission;
+#[cfg(not(verus_keep_ghost))]
 use report_donor::Selection;
+#[cfg(not(verus_keep_ghost))]
 use report_receipt::Receipt;
+#[cfg(not(verus_keep_ghost))]
 use report_worktrees::Location;
 
+#[cfg(not(verus_keep_ghost))]
 pub(in crate::runtime::native) enum Preparation {
     Complete(Prepared),
     Refused(Vec<u8>),
@@ -20,6 +39,7 @@ pub(in crate::runtime::native) enum Preparation {
     },
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn join(first: Option<String>, next: Option<String>) -> Option<String> {
     match (
         first.filter(|s| !s.trim().is_empty()),
@@ -30,6 +50,7 @@ pub(super) fn join(first: Option<String>, next: Option<String>) -> Option<String
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn failure(admission: &Admission, miss: Option<&str>, error: &str) -> Result<Preparation> {
     let mut receipt = Receipt::new("failed", admission.root(), Some(&admission.pins.identity));
     receipt.stamp_miss = miss;
@@ -37,6 +58,7 @@ fn failure(admission: &Admission, miss: Option<&str>, error: &str) -> Result<Pre
     Ok(Preparation::Refused(receipt.render()?))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn obstacle(lake: &Path) -> Option<String> {
     match inspect(&lake.join("build")) {
         Ok(None) => None,
@@ -45,6 +67,7 @@ fn obstacle(lake: &Path) -> Option<String> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(in crate::runtime::native) fn prepare(
     admission: &Admission,
     program: &str,
@@ -66,7 +89,7 @@ pub(in crate::runtime::native) fn prepare(
                 Stamp::Corrupt(_) => Some("corrupt"),
                 Stamp::Mismatch => Some("mismatch"),
             };
-            if current == Stamp::Match && project != Warmth::Cold {
+            if matching_without_lookup(&current, &project) {
                 return Ok(Preparation::Complete(Prepared::matching(
                     admission, project,
                 )?));
@@ -172,7 +195,7 @@ pub(in crate::runtime::native) fn prepare(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
 

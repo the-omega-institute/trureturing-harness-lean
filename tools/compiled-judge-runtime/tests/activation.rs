@@ -1241,7 +1241,7 @@ exit 41
     }
 
     fn report_prepare() {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
         let payload = env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").map(PathBuf::from);
         let recovery = "recovery-sources.txt";
         let sources = include_str!("../recovery-sources.txt");
@@ -1386,6 +1386,24 @@ exit 41
         refuse("historical Report sources");
         lock.unlock().unwrap();
         assert!(!f.host.join("installer-called").exists());
+
+        fs::remove_file(f.host.join("Meta/tools-release.json")).unwrap();
+        let multiline = f.package.with_file_name("package\nwith newline");
+        fs::rename(&f.package, &multiline).unwrap();
+        f.package = multiline;
+        for (github, message) in [
+            (true, "tools path contains a newline"),
+            (false, "Report reader path contains a newline"),
+        ] {
+            let mut command = f.runtime();
+            if github {
+                command.env("GITHUB_OUTPUT", &output);
+            }
+            let result = command.args(["report-worker", "prepare"]).output().unwrap();
+            assert!(result.stdout.is_empty());
+            Fixture::assert_run(result, 1, message);
+            assert_eq!(fs::read(&output).unwrap(), b"existing=1\n");
+        }
     }
 
     fn report_worker() {

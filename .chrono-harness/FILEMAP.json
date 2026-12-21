@@ -854,6 +854,24 @@
       }
     },
     {
+      "path": "tests/fixtures/LICENSE",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tests/fixtures/lean_release_test_service.py",
+      "owner": "host",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": []
+    },
+    {
       "path": "tests/fork_scope.py",
       "owner": "host",
       "surface": "product",

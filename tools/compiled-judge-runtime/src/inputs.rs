@@ -51,6 +51,13 @@ fn completed_batches(selected: usize) -> usize {
     selected / 16
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (!missing_report && !missing_fact),
+))]
+fn backfill_expected(missing_report: bool, missing_fact: bool) -> bool {
+    !missing_report && !missing_fact
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -225,6 +232,62 @@ mod native {
             }
         }
         Ok(serde_json::to_value(batches)?)
+    }
+
+    // Recompute from the inputs, never from the upload batches or acknowledgements.
+    fn expected_units(request: &serde_json::Value) -> Option<Vec<usize>> {
+        let [rows, available, prepared] = request.as_array()?.as_slice() else {
+            return None;
+        };
+        let available: Names = serde_json::from_value(available.clone()).ok()?;
+        let prepared: Names = serde_json::from_value(prepared.clone()).ok()?;
+        let mut expected = Vec::new();
+        for (index, row) in rows.as_array()?.iter().enumerate() {
+            let [reports, facts] = row.as_array()?.as_slice() else {
+                return None;
+            };
+            let missing_report = missing_name(reports, &available)?;
+            let missing_fact = !missing_report && missing_name(facts, &prepared)?;
+            if super::backfill_expected(missing_report, missing_fact) {
+                expected.push(index);
+            }
+        }
+        Some(expected)
+    }
+
+    fn missing_name(values: &serde_json::Value, known: &Names) -> Option<bool> {
+        let mut missing = false;
+        for value in values.as_array()? {
+            missing |= !known.contains(value.as_str()?);
+        }
+        Some(missing)
+    }
+
+    pub fn backfill_units(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+        let expected = expected_units(&request);
+        let plan = unit_writes(request)?;
+        // A malformed row is handled lazily by the caller, after any complete batches.
+        Ok(serde_json::json!({"plan": plan, "expected": expected}))
+    }
+
+    #[test]
+    fn backfill_expectations_do_not_depend_on_the_plan() {
+        use serde_json::json;
+        let rows = json!([[["A", "A"], []], [["B"], null], [["C"], ["C"]], [[], []]]);
+        let request = json!([rows, ["C", "A"], ["A"]]);
+        let response = backfill_units(request.clone()).unwrap();
+        assert_eq!(response["plan"], unit_writes(request).unwrap());
+        assert_eq!(response["expected"], json!([0, 3]));
+        for wrong in [json!([]), json!([0, 2, 3])] {
+            assert_ne!(response["expected"], wrong);
+        }
+        let mut broken = vec![json!([["A"], []]); 17];
+        broken.push(json!([["A"], null]));
+        let response = backfill_units(json!([broken, ["A"], []])).unwrap();
+        assert_eq!(response["plan"]["error_at"], 17);
+        assert_eq!(response["plan"]["batches"].as_array().unwrap().len(), 1);
+        assert!(response["expected"].is_null());
+        assert!(backfill_units(json!(null)).is_err());
     }
 
     #[test]

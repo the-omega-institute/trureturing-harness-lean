@@ -1313,6 +1313,21 @@ exit 41
         lock.unlock().unwrap();
         lock.try_lock().unwrap();
         refuse("tools installation guard is busy or unavailable");
+        for args in [
+            &["report-worker", "prepare"][..],
+            &["module-shard-recovery", "prepare", ".", "false"][..],
+        ] {
+            let result = f
+                .runtime()
+                .args(args)
+                .env(CONFIG, f.host.join("missing-config"))
+                .env("GITHUB_OUTPUT", &output)
+                .output()
+                .unwrap();
+            assert!(result.stdout.is_empty());
+            Fixture::assert_run(result, 1, "os error 2");
+            assert_eq!(fs::read(&output).unwrap(), b"existing=1\n");
+        }
         lock.unlock().unwrap();
 
         for (name, message) in [
@@ -1367,6 +1382,9 @@ exit 41
         }
         fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
         refuse("historical Report sources");
+        lock.try_lock().unwrap();
+        refuse("historical Report sources");
+        lock.unlock().unwrap();
         assert!(!f.host.join("installer-called").exists());
     }
 

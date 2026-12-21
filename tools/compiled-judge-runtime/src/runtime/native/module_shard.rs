@@ -99,17 +99,15 @@ mod commands {
         Ok(true)
     }
 
-    fn prepare_snapshot(
-        root: &Path,
-        package: &Path,
-        cache: &Path,
-        guard: &File,
-        report: bool,
-    ) -> Result<()> {
-        check_host(root, &Entry::RecoverCompileLayer)?;
+    fn prepare_snapshot(root: &Path, package: &Path, report: bool) -> Result<File> {
+        let selected = Entry::RecoverCompileLayer;
+        check_host(root, &selected)?;
         let config = reg_config(root)?;
         let interfaces = interface_tools(&config)?;
-        prepare_recovery_workspace(root, package, &config, &interfaces, cache, guard, report)
+        let (cache, guard) = shared_guard(root)?;
+        read_guard(&guard, &selected)?;
+        prepare_recovery_workspace(root, package, &config, &interfaces, &cache, &guard, report)?;
+        Ok(guard)
     }
 
     fn prepare(root: &Path, workflow: &Path, exact: bool, package: &Path) -> Result<u8> {
@@ -130,9 +128,7 @@ mod commands {
                 )?;
             }
             ModuleShardRoute::Standalone => {
-                let (cache, guard) = shared_guard(root)?;
-                read_guard(&guard, &Entry::RecoverCompileLayer)?;
-                prepare_snapshot(root, package, &cache, &guard, false)?;
+                let _guard = prepare_snapshot(root, package, false)?;
                 println!("Prepared independent module shard workspace");
             }
         }
@@ -489,23 +485,14 @@ mod commands {
             }
             _ => (ReportRequest::Invalid, None),
         };
-        // Report never installs a historical archive. Keep the same descriptor
-        // through route selection, snapshot activation and both outputs.
-        let installation = if matches!(request, ReportRequest::Prepare) {
-            let (cache, guard) = shared_guard(root)?;
-            read_guard(&guard, &selected)?;
-            Some((cache, guard))
-        } else {
-            None
-        };
-        let archived = installation.is_some() && source_pin(root)?;
+        // Historical sources are rejected before opening the installation lock.
+        let archived = matches!(request, ReportRequest::Prepare) && source_pin(root)?;
         match report_route(request, archived) {
             ReportRoute::HistoricalSource => {
                 Err("historical Report sources use their pinned workspace".into())
             }
             ReportRoute::PrepareWorkspace => {
-                let (cache, guard) = installation.ok_or("missing Report installation lock")?;
-                prepare_snapshot(root, package, &cache, &guard, true)?;
+                let _guard = prepare_snapshot(root, package, true)?;
                 directories(package, Path::new("tools/scripts/worktree"), false)?;
                 require_file(&tools.join("lean_generation_facets.py"))?;
                 let path = tools.to_str().ok_or("Report reader path must be UTF-8")?;

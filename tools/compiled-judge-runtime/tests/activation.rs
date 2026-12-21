@@ -1553,7 +1553,12 @@ exit 43
         #[cfg(target_os = "macos")]
         {
             let original = Command::new("python3")
-                .args(["-I", "-B", "-c", "import sys; print(sys.orig_argv[0])"])
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import sys; print(getattr(sys, 'orig_argv', [sys.executable])[0])",
+                ])
                 .output()
                 .unwrap();
             assert!(original.status.success());

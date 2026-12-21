@@ -866,10 +866,24 @@
     },
     {
       "path": "tests/fixtures/lean_release_test_service.py",
-      "owner": "host",
+      "owner": "compiled-judge-runtime",
       "surface": "test",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/main.rs",
+            "operation": "verify.compiled-judge-runtime-policy"
+          }
+        ]
+      }
     },
     {
       "path": "tests/fork_scope.py",

@@ -35,6 +35,17 @@ fn usable_origin(expected: &[u8], actual: &[u8], complete: bool, members: usize)
     complete && members > 0 && equal_bytes(expected, actual)
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(chosen => ensures
+    physical.is_some() ==> chosen == physical,
+    physical.is_none() ==> chosen == cached
+))]
+fn prefer_physical<T>(physical: Option<T>, cached: Option<T>) -> Option<T> {
+    match physical {
+        Some(output) => Some(output),
+        None => cached,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (known && !duplicate && selected==required)
 ))]
@@ -196,9 +207,8 @@ pub(crate) mod runtime {
                     key.to_owned()
                 };
                 let members = strings(&unit["members"])?;
-                if let Some(sha) = physical
-                    .select(key, &id, &members)
-                    .or_else(|| cache.get(&id))
+                if let Some(sha) =
+                    prefer_physical(physical.select(key, &id, &members), cache.get(&id))
                 {
                     selected.insert(key.to_owned(), (id, sha.clone()));
                 }
@@ -215,6 +225,77 @@ pub(crate) mod runtime {
             return Err("compiler dependency cycle".into());
         }
         Ok(selected)
+    }
+
+    // The report reader already observed both inventories. Do not poll again or
+    // apply the compiler inventory's address checks ahead of checked_receipts.
+    fn observed_selection(plan: &Value, entries: &Rows, parts: &mut [Value]) -> Option<Selected> {
+        for unit in units(plan).ok()?.values() {
+            if strings(&unit["members"]).ok()?.is_empty() {
+                return None;
+            }
+        }
+        let mut cache = Inventory::new();
+        for (id, entry) in entries {
+            cache.insert(id.clone(), entry["sha256"].as_str()?.to_owned());
+        }
+        let mut physical = Physical::default();
+        for (index, part) in parts.iter_mut().enumerate() {
+            part["asset"].as_str()?;
+            part["version"].as_str()?;
+            let members = strings(&part["members"]).ok()?;
+            for (key, origin) in part["origins"].as_object()? {
+                let [Value::String(id), Value::String(sha), size] = origin.as_array()?.as_slice()
+                else {
+                    return None;
+                };
+                physical
+                    .0
+                    .entry(key.clone())
+                    .or_default()
+                    .entry(id.clone())
+                    .or_default()
+                    .entry((sha.clone(), size.as_u64()?))
+                    .or_default()
+                    .extend(members.iter().map(|s| (*s).to_owned()));
+            }
+            part["index"] = json!(index);
+        }
+        // Cycles, missing vertices and duplicate edges need graphlib's semantics.
+        select(plan, &cache, &physical).ok()
+    }
+
+    pub(crate) fn observed(units: Value, entries: Value, physical: Value) -> Result<Option<Value>> {
+        let plan = json!({"compiler_dag": {"units": units}});
+        let (Some(entries), Value::Array(mut parts)) = (entries.as_object(), physical) else {
+            return Ok(None);
+        };
+        let Some(selected) = observed_selection(&plan, entries, &mut parts) else {
+            return Ok(None);
+        };
+        let sizes = Value::Array(
+            entries
+                .iter()
+                .map(|(id, entry)| json!({"id": id, "bytes": entry["bytes"]}))
+                .collect(),
+        );
+        let mut result = complete_rows(&plan, &selected, &sizes, &parts)?;
+        // Return references into the caller's snapshot. It retains the original
+        // cache fields, physical objects and graphlib insertion order.
+        for row in result
+            .as_object_mut()
+            .ok_or("invalid selected rows")?
+            .values_mut()
+        {
+            let indices: Vec<_> = row["physical"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|part| &part["index"])
+                .collect();
+            *row = json!([row["cache_id"], indices]);
+        }
+        Ok(Some(result))
     }
 
     fn seed<'a>(plan: &'a Value, name: &str) -> Result<&'a str> {
@@ -852,5 +933,58 @@ pub(crate) mod runtime {
             receipts.insert(key.to_owned(), row);
         }
         Ok(Value::Object(receipts))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn observed_complete_cover_binds_the_child_before_cache_fallback() {
+            let units = json!({
+                "P": {"deps": [], "members": ["a", "b"]},
+                "例😀": {"deps": ["P"], "context": "x", "members": ["c"]}
+            });
+            let child = "8383325228c5fee5c26241ee4c97723354cb735e49fceac9df4253049ce40d70";
+            let entries = json!({"P": {"sha256": "cached", "bytes": 1},
+                                 (child): {"sha256": "child", "bytes": 2}});
+            let part = |asset: &str, member: &str, sha: &str, size: u64| {
+                json!({"asset": asset, "version": "v", "members": [member],
+                       "origins": {"P": ["P", sha, size]}})
+            };
+            let mut parts = vec![
+                part("z", "a", "A", 3),
+                part("x", "b", "A", 2),
+                part("a", "b", "B", 3),
+            ];
+            let read = |rows: &[Value]| {
+                observed(units.clone(), entries.clone(), json!(rows))
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(read(&parts), json!({"P": ["P", []]}));
+            parts.extend([
+                part("x", "b", "A", 3),
+                part("x", "b", "A", 3),
+                part("a", "a", "B", 3),
+            ]);
+            assert_eq!(
+                read(&parts),
+                json!({"P": ["P", [3, 0]], "例😀": [child, []]})
+            );
+        }
+
+        #[test]
+        fn observed_missing_parent_blocks_children_and_invalid_graph_defers() {
+            let mut units = json!({"P": {"deps": [], "members": ["a"]},
+                                   "C": {"deps": ["P"], "members": ["b"]}});
+            let entries = json!({"C": {"sha256": "cached", "bytes": 1}});
+            assert_eq!(
+                observed(units.clone(), entries.clone(), json!([])).unwrap(),
+                Some(json!({}))
+            );
+            units["C"]["deps"] = json!(["P", "P"]);
+            assert_eq!(observed(units, entries, json!([])).unwrap(), None);
+        }
     }
 }

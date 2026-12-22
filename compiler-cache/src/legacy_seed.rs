@@ -215,7 +215,7 @@ pub(super) mod runtime {
         required: Fields<Vec<String>>,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Serialize)]
     struct Binding {
         canonical: String,
         fields: Option<Fields<String>>,
@@ -341,6 +341,33 @@ pub(super) mod runtime {
                 "\u{00e9}": "\u{7f}\n\u{0000}\u{1f4a1}\"\\",
             }));
         }
+    }
+
+    // The installed reader rejected unpaired surrogate escapes while decoding
+    // the full observation. Preserve serde's position in that original input.
+    pub(crate) fn decode_owner_ref(
+        fields: &serde_json::Map<String, Value>,
+        commit: &str,
+        reference: &str,
+        run: &str,
+        attempt: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        let binding = Binding::from_checkout(fields.clone())?;
+        let input = format!(
+            r#"{{"binding":{},"owner":{{"commit":{},"ref":{},"run":{},"attempt":{}}}}}"#,
+            wire_json(&serde_json::to_value(binding)?)?,
+            wire_json(&json!(commit))?,
+            reference,
+            wire_json(&json!(run))?,
+            wire_json(&json!(attempt))?,
+        );
+        #[derive(Deserialize)]
+        struct Observation {
+            owner: Owner,
+        }
+        Ok(serde_json::from_slice::<Observation>(input.as_bytes())?
+            .owner
+            .reference)
     }
 
     pub(crate) fn checkout_identity(root: &Path, state: &Path) -> Result<String, Box<dyn Error>> {

@@ -218,6 +218,42 @@ mod installed {
     }
 
     #[test]
+    fn native_identity_reports_the_original_owner_escape_position() {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = shard_checkout("native-owner-escape");
+        let root = &fixture.0;
+        tool(
+            root,
+            "git",
+            "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'",
+        );
+        // #322 includes os and arch twice in the encoded binding.
+        let base = 961
+            - if cfg!(target_os = "linux") { 2 } else { 0 }
+            - if cfg!(target_arch = "x86_64") { 4 } else { 0 };
+        for (reference, offset) in [
+            (&b"\xff"[..], 0),
+            (b"refs/heads/\x80", 11),
+            (b"abc\\\"\x80", 7),
+            (b"abc\xf0\x9f\x8d\x89\xff", 15),
+        ] {
+            let result = identity_command(root, "complete")
+                .env("GITHUB_REF", std::ffi::OsStr::from_bytes(reference))
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(result.stderr).unwrap(),
+                format!(
+                    "Actions shard identity: lone leading surrogate in hex escape at line 1 column {}\n",
+                    base + offset
+                )
+            );
+        }
+    }
+
+    #[test]
     fn native_identity_registers_before_locking_and_preserves_empty_interface() {
         let fixture = shard_checkout("native-complete");
         let root = &fixture.0;

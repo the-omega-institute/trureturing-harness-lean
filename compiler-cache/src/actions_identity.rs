@@ -603,11 +603,22 @@ pub(crate) mod runtime {
         }
         let commit = head(root, log)?;
         let reference = env::var_os("GITHUB_REF").unwrap_or_default();
-        let owner = json!({"commit":commit,"ref":reference.to_str().ok_or("invalid Unicode in owner ref")?,
-            "run":get("GITHUB_RUN_ID"),"attempt":get("GITHUB_RUN_ATTEMPT")});
         let Value::Object(fields) = binding else {
             unreachable!()
         };
+        let run = get("GITHUB_RUN_ID");
+        let attempt = get("GITHUB_RUN_ATTEMPT");
+        let reference = match reference.into_string() {
+            Ok(value) => value,
+            Err(raw) => crate::legacy_seed::runtime::decode_owner_ref(
+                &fields,
+                &commit,
+                &environment_value(raw.as_encoded_bytes())?,
+                &run,
+                &attempt,
+            )?,
+        };
+        let owner = json!({"commit":commit,"ref":reference,"run":run,"attempt":attempt});
         Ok((fields, owner))
     }
 }

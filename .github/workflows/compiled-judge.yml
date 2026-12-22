@@ -40,7 +40,7 @@ jobs:
           python3 -I -B tests/compiled_judge.py "$binary"
           test "$("$binary" --version)" = 'trureturing-compiled-judge 0.1.0-alpha.1'
           cp "$binary" "$RUNNER_TEMP/trureturing-compiled-judge-$PLATFORM"
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
         if: matrix.platform != 'linux-aarch64'
         with:
           version: 2026.11.12

@@ -23,30 +23,16 @@ fn payload(bundled: bool, matches: bool) -> Payload {
     }
 }
 
+// PurePosixPath validates the spelling before registration. A NUL in a
+// registered output is a separate filesystem error, after retired filtering.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (part.len() > 0 && !(part.len() == 1 && part@[0] == 46)
-        && !(part.len() == 2 && part@[0] == 46 && part@[1] == 46)
-        && forall|i:int| 0 <= i < part.len() ==> (#[trigger] part@[i]) != 0)
+        && !(part.len() == 2 && part@[0] == 46 && part@[1] == 46))
 ))]
 fn component(part: &[u8]) -> bool {
-    if part.is_empty()
-        || (part.len() == 1 && part[0] == 46)
-        || (part.len() == 2 && part[0] == 46 && part[1] == 46)
-    {
-        return false;
-    }
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= part.len(), forall|j:int| 0 <= j < i ==> (#[trigger] part@[j]) != 0,
-        decreases part.len() - i,
-    ))]
-    while i < part.len() {
-        if part[i] == 0 {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    !part.is_empty()
+        && !(part.len() == 1 && part[0] == 46)
+        && !(part.len() == 2 && part[0] == 46 && part[1] == 46)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
@@ -104,13 +90,13 @@ fn ordered_prefix(states: &[u8]) -> (usize, bool) {
 pub(crate) mod runtime {
     use super::{Payload, component, covers_required, member, ordered_prefix, payload};
     use crate::{actions_identity::runtime::file_error, legacy_seed::install_readers};
-    use flate2::bufread::GzDecoder;
+    use flate2::bufread::DeflateDecoder;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::fs::{self, File, Permissions};
-    use std::io::{self, BufRead, BufReader, Read, Seek};
+    use std::io::{self, BufRead, BufReader, Read, Seek, Write};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -239,14 +225,17 @@ pub(crate) mod runtime {
         }
     }
 
+    fn invalid_header(reason: &str) -> bool {
+        reason.contains("cksum") || reason.contains("checksum") || reason.contains("numeric field")
+    }
+
     fn tar_error(error: io::Error) -> String {
         let reason = error.to_string();
-        if reason.contains("cksum")
-            || reason.contains("checksum")
-            || reason.contains("numeric field")
-        {
+        if invalid_header(&reason) {
             "tarfile.ReadError: invalid header".into()
-        } else if error.kind() == io::ErrorKind::UnexpectedEof {
+        } else if error.kind() == io::ErrorKind::UnexpectedEof
+            || reason.contains("unexpected EOF during skip")
+        {
             "tarfile.ReadError: unexpected end of data".into()
         } else if error.kind() == io::ErrorKind::InvalidInput && reason.contains("deflate") {
             "tarfile.ReadError: invalid compressed data".into()
@@ -267,36 +256,165 @@ pub(crate) mod runtime {
         text
     }
 
-    fn extract(file: File, stage: &Stage<'_>, paths: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    // The issued r|gz reader consumes the first deflate stream. A trailer
+    // is not required. The whole file was already checked against its digest.
+    fn open_stream(file: File) -> Result<(impl Read, bool), String> {
         let mut input = BufReader::new(file);
-        let header = input.fill_buf().map_err(tar_error)?;
+        let mut header = Vec::with_capacity(10);
+        input
+            .by_ref()
+            .take(10)
+            .read_to_end(&mut header)
+            .map_err(tar_error)?;
         if !header.starts_with(&[0x1f, 0x8b]) {
             return Err("tarfile.ReadError: not a gzip file".into());
         }
         if header.get(2) != Some(&8) {
-            return Err("tarfile.CompressionError: unknown compression method".into());
+            return Err("tarfile.CompressionError: unsupported compression method".into());
         }
-        // The streaming reader requires a first header. A zero block is a
-        // valid empty tar, but a gzip stream with no tar bytes is not.
-        let mut gzip = GzDecoder::new(input);
+        const SHORT: &str = "TypeError: ord() expected a character, but string of length 0 found";
+        let flags = *header.get(3).ok_or(SHORT)?;
+        let extra = if flags & 4 != 0 {
+            let mut length = [0; 2];
+            input.read_exact(&mut length).map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    SHORT.into()
+                } else {
+                    tar_error(e)
+                }
+            })?;
+            u16::from_le_bytes(length)
+        } else {
+            0
+        };
+        let mut decoder = DeflateDecoder::new(input);
+        // In tarfile's streaming mode XLEN counts a *decompressed* read.
+        // It advances the tar offset even when the read is shorter than XLEN.
+        let mut advanced = false;
+        if extra != 0 {
+            let mut discard = Vec::new();
+            read_prefix(&mut decoder, u64::from(extra), &mut discard)?;
+            advanced = !discard.is_empty();
+        }
+        let input = decoder.get_mut();
+        for field in [8, 16] {
+            if flags & field != 0 {
+                input.skip_until(0).map_err(tar_error)?;
+            }
+        }
+        if flags & 2 != 0 {
+            io::copy(&mut input.by_ref().take(2), &mut io::sink()).map_err(tar_error)?;
+        }
+        Ok((decoder, advanced))
+    }
+
+    fn read_prefix(stream: &mut impl Read, limit: u64, data: &mut Vec<u8>) -> Result<(), String> {
+        match stream.take(limit).read_to_end(data) {
+            Ok(_) => Ok(()),
+            // The stream can end without a trailer. The member reader still
+            // requires all requested bytes and the final padding.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+            Err(e) => Err(tar_error(e)),
+        }
+    }
+
+    // TarInfo parses all numeric header fields even when only mode is
+    // applied. Empty fields are zero and GNU base-256 fields are signed.
+    fn number(field: &[u8]) -> Option<i128> {
+        if matches!(field[0], 0x80 | 0xff) {
+            let initial = if field[0] == 0xff { -1i128 } else { 0 };
+            return Some(
+                field[1..]
+                    .iter()
+                    .fold(initial, |n, &b| (n << 8) | i128::from(b)),
+            );
+        }
+        let text = std::str::from_utf8(field.split(|&b| b == 0).next()?)
+            .ok()?
+            .trim_ascii();
+        if text.is_empty() {
+            Some(0)
+        } else {
+            i128::from_str_radix(text, 8).ok()
+        }
+    }
+
+    fn header_mode(header: &tar::Header) -> Option<u32> {
+        let h = header.as_old();
+        for field in [&h.uid[..], &h.gid, &h.mtime, &h.size] {
+            number(field)?;
+        }
+        if let Some(u) = header.as_ustar() {
+            number(&u.dev_major)?;
+            number(&u.dev_minor)?;
+        }
+        Some((number(&h.mode)? & 0o777) as u32)
+    }
+
+    fn extract(file: File, stage: &Stage<'_>, paths: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+        let (mut gzip, advanced) = open_stream(file)?;
         let mut first = Vec::with_capacity(512);
-        gzip.by_ref()
-            .take(512)
-            .read_to_end(&mut first)
-            .map_err(tar_error)?;
+        read_prefix(&mut gzip, 512, &mut first)?;
         match first.len() {
+            n if n < 512 && advanced => return Ok(()),
             0 => return Err("tarfile.ReadError: empty file".into()),
             512 => (),
             _ => return Err("tarfile.ReadError: truncated header".into()),
         }
         let mut archive = tar::Archive::new(first.as_slice().chain(gzip));
-        for entry in archive.entries().map_err(tar_error)? {
-            let mut entry = entry.map_err(tar_error)?;
+        let mut global_name = None;
+        let mut buffer = Vec::new();
+        for (index, entry) in archive.entries().map_err(tar_error)?.enumerate() {
+            // A malformed initial header is fatal. After a complete member,
+            // the stream reader treats a short or invalid next header as EOF.
+            let mut entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    let reason = e.to_string();
+                    if (index > 0 || advanced)
+                        && (reason.contains("failed to read entire block")
+                            || invalid_header(&reason))
+                    {
+                        break;
+                    }
+                    return Err(tar_error(e));
+                }
+            };
+            let Some(mode) = header_mode(entry.header()) else {
+                if index > 0 || advanced {
+                    break;
+                }
+                return Err("tarfile.ReadError: invalid header".into());
+            };
             let kind = entry.header().entry_type();
-            let mode = entry.header().mode().map_err(tar_error)? & 0o777;
+            let global = kind.is_pax_global_extensions();
+            let mut local_name = None;
+            if let Some(fields) = entry.pax_extensions().map_err(tar_error)? {
+                for field in fields {
+                    let field = field.map_err(tar_error)?;
+                    if field.key_bytes() == b"path" {
+                        local_name = Some(field.value_bytes().to_vec());
+                    }
+                }
+            }
+            if global {
+                if local_name.is_some() {
+                    global_name = local_name;
+                }
+                continue;
+            }
             let bytes = entry.path_bytes();
-            let mut name = bytes.as_ref();
-            if kind.is_dir() {
+            let pax = local_name.as_ref().or(global_name.as_ref());
+            let mut name = pax.map_or(bytes.as_ref(), Vec::as_slice);
+            // The V7 type is inferred before a PAX path replaces the header name.
+            let raw = entry.header().as_old();
+            let old_dir = raw.linkflag[0] == 0
+                && raw
+                    .name
+                    .split(|&b| b == 0)
+                    .next()
+                    .is_some_and(|s| s.ends_with(b"/"));
+            if kind.is_dir() || old_dir || pax.is_some() {
                 while let Some(shorter) = name.strip_suffix(b"/") {
                     name = shorter;
                 }
@@ -309,7 +427,7 @@ pub(crate) mod runtime {
                 ));
             }
             let (valid, write) = member(
-                kind.is_file() || matches!(kind.as_byte(), b'7' | b'S'),
+                !old_dir && (kind.is_file() || matches!(kind.as_byte(), b'7' | b'S')),
                 tracked(stage.registrations, name),
                 paths.contains(path),
                 retired(name),
@@ -323,22 +441,25 @@ pub(crate) mod runtime {
             if !write {
                 continue;
             }
+            if name.contains(&0) {
+                return Err("ValueError: embedded null byte".into());
+            }
             let target = stage.unpacked.join(path);
             paths.insert(path.to_owned());
             let parent = target.parent().ok_or("ValueError: missing parent")?;
             fs::create_dir_all(parent).map_err(|e| file_error(parent.as_os_str(), e))?;
             let mut out =
                 File::create_new(&target).map_err(|e| file_error(target.as_os_str(), e))?;
-            let size = entry.size();
-            let copied = io::copy(&mut entry, &mut out).map_err(|e| {
-                if e.raw_os_error().is_some() {
-                    file_error(target.as_os_str(), e)
-                } else {
-                    tar_error(e)
-                }
-            })?;
-            if copied != size {
-                return Err("tarfile.ReadError: unexpected end of data".into());
+            // The original reader finishes each 1 MiB read before writing it.
+            // A truncated member must not leave a partial final chunk.
+            let mut remaining = entry.size();
+            while remaining != 0 {
+                let block = remaining.min(1024 * 1024) as usize;
+                buffer.resize(block, 0);
+                entry.read_exact(&mut buffer).map_err(tar_error)?;
+                out.write_all(&buffer)
+                    .map_err(|e| file_error(target.as_os_str(), e))?;
+                remaining -= block as u64;
             }
             out.set_permissions(Permissions::from_mode(mode))
                 .map_err(|e| file_error(target.as_os_str(), e))?;
@@ -546,6 +667,13 @@ pub(crate) mod runtime {
                     format!("ValueError: {reason}")
                 );
             }
+            let direct = with_path(b"lib/lean/D5/test.olean/");
+            let result = observe_batch(&stage, &direct).unwrap();
+            assert_eq!(
+                result.paths,
+                BTreeSet::from([PathBuf::from("lib/lean/D5/test.olean")])
+            );
+            fs::remove_dir_all(&output).unwrap();
             let name = format!("lib/lean/D5/{}Ω.olean", "x".repeat(100));
             let seen = observe_batch(&stage, &with_path(name.as_bytes())).unwrap();
             assert_eq!(seen.paths, BTreeSet::from([PathBuf::from(&name)]));
@@ -890,6 +1018,119 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn truncated_member_keeps_only_complete_read_blocks() {
+            let fixture = Fixture::new();
+            let rules = [".lake/build/lib".to_owned()];
+            let required = json!({});
+            const BLOCK: usize = 1 << 20;
+            for actual in [3, BLOCK - 1, BLOCK, BLOCK + 17] {
+                let mut header = tar::Header::new_ustar();
+                header.set_path("lib/output").unwrap();
+                header.set_mode(0o600);
+                header.set_size((actual + 1) as u64);
+                header.set_cksum();
+                let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+                gz.write_all(header.as_bytes()).unwrap();
+                gz.write_all(&vec![b'z'; actual]).unwrap();
+                let sha = fixture.put(&gz.finish().unwrap());
+                let output = fixture.0.join(format!("partial-{actual}"));
+                let stage = fixture.stage(&output, &rules, &required);
+                assert_eq!(
+                    observe_batch(&stage, &single(&sha)).unwrap_err(),
+                    "tarfile.ReadError: unexpected end of data"
+                );
+                assert_eq!(
+                    fs::metadata(output.join("lib/output")).unwrap().len() as usize,
+                    actual / BLOCK * BLOCK
+                );
+            }
+        }
+
+        #[test]
+        fn invalid_later_header_stops_before_the_required_file_check() {
+            let fixture = Fixture::new();
+            let rules = [".lake/build/lib".to_owned()];
+            let mut header = tar::Header::new_ustar();
+            header.set_path("lib/A").unwrap();
+            header.set_mode(0o751);
+            header.set_size(3);
+            header.set_cksum();
+            let mut bad = header.clone();
+            bad.as_old_mut().uid = *b"XXXXXXX\0";
+            bad.set_cksum();
+            let mut body = [0u8; 512];
+            body[..3].copy_from_slice(b"ABC");
+            for (i, tail) in [bad.as_bytes().as_slice(), &[42; 512], b"short"]
+                .into_iter()
+                .enumerate()
+            {
+                let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+                gz.write_all(header.as_bytes()).unwrap();
+                gz.write_all(&body).unwrap();
+                gz.write_all(tail).unwrap();
+                let selected = single(&fixture.put(&gz.finish().unwrap()));
+                for missing in [false, true] {
+                    let output = fixture.0.join(format!("attempt-{i}-{missing}"));
+                    let required = json!({"group":[if missing {"lib/B"} else {"lib/A"}]});
+                    let stage = fixture.stage(&output, &rules, &required);
+                    let result = observe_batch(&stage, &selected);
+                    if missing {
+                        assert_eq!(
+                            result.unwrap_err(),
+                            "ValueError: Actions payload omits a required compiler or report output"
+                        );
+                    } else {
+                        result.unwrap();
+                    }
+                    assert_eq!(fs::read(output.join("lib/A")).unwrap(), b"ABC");
+                }
+            }
+            let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+            gz.write_all(bad.as_bytes()).unwrap();
+            let output = fixture.0.join("first");
+            let required = json!({});
+            let stage = fixture.stage(&output, &rules, &required);
+            assert_eq!(
+                observe_batch(&stage, &single(&fixture.put(&gz.finish().unwrap()))).unwrap_err(),
+                "tarfile.ReadError: invalid header"
+            );
+        }
+
+        #[test]
+        fn issued_gzip_extra_length_advances_the_inflated_stream() {
+            let fixture = Fixture::new();
+            let rules = [".lake/build/lib".to_owned()];
+            let required = json!({"group":["lib/A"]});
+            let normal = archive(&[("lib/A", b'0', b"contents")]);
+            for (i, (extra, expected)) in [
+                (
+                    b"XY\x03\0abc".as_slice(),
+                    Some("tarfile.ReadError: invalid compressed data"),
+                ),
+                (b"\x03\x04\x01\0A", Some("tarfile.ReadError: empty file")),
+                (
+                    b"\x33\x34\x01\0A",
+                    Some("ValueError: Actions payload omits a required compiler or report output"),
+                ),
+                (b"", None),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut encoded = normal[..10].to_vec();
+                encoded[3] = 4;
+                encoded.extend((extra.len() as u16).to_le_bytes());
+                encoded.extend(extra);
+                encoded.extend(&normal[10..]);
+                let output = fixture.0.join(format!("extra-{i}"));
+                let stage = fixture.stage(&output, &rules, &required);
+                let result = observe_batch(&stage, &single(&fixture.put(&encoded)));
+                assert_eq!(result.err().as_deref(), expected);
+                assert_eq!(output.join("lib/A").exists(), expected.is_none());
+            }
+        }
+
+        #[test]
         fn empty_gzip_short_header_and_truncated_body_do_not_stage_successfully() {
             use std::io::Write;
             let fixture = Fixture::new();
@@ -934,8 +1175,13 @@ pub(crate) mod runtime {
                 ),
                 (
                     &[0x1f, 0x8b, 0],
-                    "tarfile.CompressionError: unknown compression method",
+                    "tarfile.CompressionError: unsupported compression method",
                 ),
+                (
+                    &[0x1f, 0x8b, 8],
+                    "TypeError: ord() expected a character, but string of length 0 found",
+                ),
+                (&[0x1f, 0x8b, 8, 0], "tarfile.ReadError: empty file"),
                 (
                     &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 7],
                     "tarfile.ReadError: invalid compressed data",

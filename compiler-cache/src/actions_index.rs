@@ -232,7 +232,9 @@ pub(crate) mod runtime {
                 match ch {
                     Ok(ch) => decoded.push(ch),
                     Err(_) => {
-                        return Err(syntax_error(&decoded, decoded.len(), true, INCOMPATIBLE).into());
+                        return Err(
+                            syntax_error(&decoded, decoded.len(), true, INCOMPATIBLE).into()
+                        );
                     }
                 }
             }

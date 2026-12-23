@@ -8,6 +8,8 @@ fn report_wire_reader() -> &'static str {
     concat!(
         "import sys\nif sys.path[:1] == ['']:\n    del sys.path[0]\n",
         include_str!("python_json_wire.py"),
+        "\n\n",
+        include_str!("python_json_writers.py"),
         "\nwrite_report_wire(sys.argv[1])\n"
     )
 }

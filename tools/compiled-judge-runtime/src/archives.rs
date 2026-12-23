@@ -210,6 +210,44 @@ fn plan_attempt(run: u64, current: u64, observed: u64, produced: u64) -> bool {
     run != 0 && run == observed && produced > 0 && produced <= current
 }
 
+enum PlanDecision {
+    Wait,
+    Ambiguous,
+    Invalid,
+    CheckConsumer(usize),
+}
+
+// Only the all-jobs history pass rejects bad attempts before resolving ties.
+// A current, unsuccessful plan must still wait even if its identity is bad.
+#[cfg_attr(verus_keep_ghost, verus_spec(decision => ensures
+    (decision == PlanDecision::Ambiguous) <==> duplicate,
+    (decision == PlanDecision::Wait) <==>
+        (!duplicate && (first.is_none() || !first.unwrap().3)),
+    (decision == PlanDecision::Invalid) <==>
+        (!duplicate && first.is_some() && first.unwrap().3 &&
+         !(0 < run == first.unwrap().1 && 0 < first.unwrap().2 <= current)),
+    (!duplicate && first.is_some() && first.unwrap().3 &&
+        0 < run == first.unwrap().1 && 0 < first.unwrap().2 <= current)
+        ==> decision == PlanDecision::CheckConsumer(first.unwrap().0),
+))]
+fn plan_decision(
+    run: u64,
+    current: u64,
+    first: Option<(usize, u64, u64, bool)>,
+    duplicate: bool,
+) -> PlanDecision {
+    if duplicate {
+        return PlanDecision::Ambiguous;
+    }
+    match first {
+        Some((index, id, produced, true)) if plan_attempt(run, current, id, produced) => {
+            PlanDecision::CheckConsumer(index)
+        }
+        Some((_, _, _, true)) => PlanDecision::Invalid,
+        _ => PlanDecision::Wait,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
     allowed <==> (0 < produced <= current && (produced == current || active)),
 ))]
@@ -301,6 +339,107 @@ fn backlog_candidate(has_tag: bool, marker: bool) -> bool {
     has_tag && !marker
 }
 
+enum Publication {
+    Absent,
+    Published,
+    Unfinished,
+    Legacy,
+    Unknown,
+}
+
+enum ReleaseAction {
+    Skip,
+    Plan,
+    Ready,
+    Parent,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Some(ReleaseAction::Skip)) <==> (report == Publication::Published && !planned && compiler == Publication::Absent),
+    (result == Some(ReleaseAction::Plan)) <==> (report == Publication::Unfinished && !planned && compiler == Publication::Absent),
+    (result == Some(ReleaseAction::Ready)) <==> (report == Publication::Unfinished && planned && compiler == Publication::Published),
+    (result == Some(ReleaseAction::Parent)) <==> (report == Publication::Unfinished && planned &&
+        (compiler == Publication::Unfinished || compiler == Publication::Legacy)),
+))]
+fn release_action(
+    report: Publication,
+    planned: bool,
+    compiler: Publication,
+) -> Option<ReleaseAction> {
+    use Publication::*;
+    match (report, planned, compiler) {
+        (Published, false, Absent) => Some(ReleaseAction::Skip),
+        (Unfinished, false, Absent) => Some(ReleaseAction::Plan),
+        (Unfinished, true, Published) => Some(ReleaseAction::Ready),
+        (Unfinished, true, Unfinished | Legacy) => Some(ReleaseAction::Parent),
+        _ => None,
+    }
+}
+
+enum PendingReason {
+    Stale,
+    Active,
+    Failed,
+    Compiler,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() <==> (compiler == Publication::Unfinished || compiler == Publication::Legacy),
+    result.is_some() ==> ((result == Some(PendingReason::Stale)) <==> !valid),
+    result.is_some() ==> ((result == Some(PendingReason::Active)) <==> (valid && live)),
+    result.is_some() ==> ((result == Some(PendingReason::Failed)) <==> (valid && !live && failed)),
+    result.is_some() ==> ((result == Some(PendingReason::Compiler)) <==> (valid && !live && !failed)),
+))]
+fn pending_reason(
+    compiler: Publication,
+    valid: bool,
+    live: bool,
+    failed: bool,
+) -> Option<PendingReason> {
+    if !matches!(compiler, Publication::Unfinished | Publication::Legacy) {
+        return None;
+    }
+    Some(if !valid {
+        PendingReason::Stale
+    } else if live {
+        PendingReason::Active
+    } else if failed {
+        PendingReason::Failed
+    } else {
+        PendingReason::Compiler
+    })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid <==> (forall|j: int| 0 <= j < rows@.len() ==>
+        (#[trigger] rows@[j]).0@.len() > 0 && rows@[j].1 > 0 && rows@[j].2 > 0),
+))]
+fn current_identities(rows: &[(String, u64, u64)]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows@.len(),
+            forall|j: int| 0 <= j < i ==>
+                (#[trigger] rows@[j]).0@.len() > 0 && rows@[j].1 > 0 && rows@[j].2 > 0,
+        decreases rows@.len() - i
+    ))]
+    while i < rows.len() {
+        let (start, run, attempt) = &rows[i];
+        if start.as_str().is_empty() || *run == 0 || *attempt == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Attempts must be valid but never break ties between otherwise equal runs.
+#[cfg_attr(verus_keep_ghost, verus_spec(key => ensures
+    key.0@ == row.0@ && key.1 == row.1,
+))]
+fn current_key(row: &(String, u64, u64)) -> (&String, u64) {
+    (&row.0, row.1)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid <==> (run > 0 && attempt > 0 && (run != saved || attempt >= minimum)),
 ))]
@@ -313,6 +452,42 @@ fn parent_attempt(run: u64, attempt: u64, saved: u64, minimum: u64) -> bool {
 ))]
 fn durable_writer(attempt: u64, pinned: bool, current: bool) -> bool {
     attempt == 1 && pinned && current
+}
+
+enum WriterAction {
+    Pin,
+    Session,
+    Admit,
+    Jobs,
+    Await,
+    Next,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action == WriterAction::Pin) <==> (started.is_none() && attempt == 1 && pinned.is_none() && current.is_none()),
+    (action == WriterAction::Session) <==> (started.is_none() && attempt == 1 && pinned == Some(true) && current.is_none()),
+    (action == WriterAction::Admit) <==> (started.is_none() && attempt == 1 && pinned == Some(true) && current == Some(true)),
+    (action == WriterAction::Jobs) <==> (started.is_none() && (attempt != 1 || pinned == Some(false)
+        || (pinned.is_none() && current.is_some()) || (pinned == Some(true) && current == Some(false)))),
+    (action == WriterAction::Await) <==> (started == Some(true)),
+    (action == WriterAction::Next) <==> (started == Some(false)),
+))]
+fn writer_action(
+    attempt: u64,
+    pinned: Option<bool>,
+    current: Option<bool>,
+    started: Option<bool>,
+) -> WriterAction {
+    match (attempt, pinned, current, started) {
+        (1, None, None, None) => WriterAction::Pin,
+        (1, Some(true), None, None) => WriterAction::Session,
+        (_, Some(pin), Some(active), None) if durable_writer(attempt, pin, active) => {
+            WriterAction::Admit
+        }
+        (_, _, _, None) => WriterAction::Jobs,
+        (_, _, _, Some(true)) => WriterAction::Await,
+        (_, _, _, Some(false)) => WriterAction::Next,
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -539,18 +714,23 @@ mod native {
                 matches!(name.as_str(), "publish / plan" | "writer / publish / plan")
                     && (!history || newest.get(name) == Some(produced))
             });
-        let Some((index, (name, id, produced, conclusion, _))) = plans.next() else {
-            return Ok(json!("wait"));
+        let first = plans.next();
+        let duplicate = first.is_some() && plans.next().is_some();
+        let observation = first.map(|(index, (_, id, produced, conclusion, _))| {
+            (
+                index,
+                *id,
+                *produced,
+                !duplicate && conclusion.as_deref() == Some("success"),
+            )
+        });
+        let index = match super::plan_decision(run, attempt, observation, duplicate) {
+            super::PlanDecision::Wait => return Ok(json!("wait")),
+            super::PlanDecision::Ambiguous => return Ok(json!("ambiguous")),
+            super::PlanDecision::Invalid => return Ok(json!("invalid")),
+            super::PlanDecision::CheckConsumer(index) => index,
         };
-        if plans.next().is_some() {
-            return Ok(json!("ambiguous"));
-        }
-        if conclusion.as_deref() != Some("success") {
-            return Ok(json!("wait"));
-        }
-        if !super::plan_attempt(run, attempt, *id, *produced) {
-            return Ok(json!("invalid"));
-        }
+        let (name, _, produced, ..) = &jobs[index];
         let consumer = format!("{}coordinate", name.trim_end_matches("plan"));
         let active = jobs.iter().any(|(job, id, current, _, status)| {
             job == &consumer
@@ -668,6 +848,17 @@ mod native {
         Ok(json!(revisions.first()))
     }
 
+    fn publication_status(value: Option<&str>) -> super::Publication {
+        use super::Publication::*;
+        match value {
+            None => Absent,
+            Some("published") => Published,
+            Some("missing" | "staged") => Unfinished,
+            Some("legacy") => Legacy,
+            Some(_) => Unknown,
+        }
+    }
+
     // Drive lazy GitHub reads. Only inspect a younger release after ruling
     // out every older one, and never advance past a writer acquiring its pin.
     fn phase(request: Value) -> Result<Value, Box<dyn Error>> {
@@ -690,37 +881,46 @@ mod native {
             "release" => {
                 let (report, planned, compiler): (String, bool, Option<String>) =
                     serde_json::from_value(observations)?;
-                Ok(json!(
-                    match (report.as_str(), planned, compiler.as_deref()) {
-                        ("published", false, None) => "skip",
-                        ("missing" | "staged", false, None) => "plan",
-                        ("missing" | "staged", true, Some("published")) => "ready",
-                        ("missing" | "staged", true, Some("missing" | "staged" | "legacy")) =>
-                            "parent",
-                        _ => return Err("invalid report publication".into()),
-                    }
-                ))
+                use super::ReleaseAction;
+                let action = super::release_action(
+                    publication_status(Some(&report)),
+                    planned,
+                    publication_status(compiler.as_deref()),
+                );
+                Ok(json!(match action {
+                    Some(ReleaseAction::Skip) => "skip",
+                    Some(ReleaseAction::Plan) => "plan",
+                    Some(ReleaseAction::Ready) => "ready",
+                    Some(ReleaseAction::Parent) => "parent",
+                    None => return Err("invalid report publication".into()),
+                }))
             }
             "pending" => {
                 type Parent = (u64, u64, String, Option<String>);
                 let (compiler, saved, parent): (String, Option<(u64, u64)>, Option<Parent>) =
                     serde_json::from_value(observations)?;
-                if !matches!(compiler.as_str(), "missing" | "staged" | "legacy") {
-                    return Err("invalid pending compiler".into());
-                }
+                use super::PendingReason;
                 let (saved, minimum) = saved.unwrap_or((0, 0));
-                if let Some((run, attempt, status, conclusion)) = parent {
-                    if !super::parent_attempt(run, attempt, saved, minimum) {
-                        return Ok(json!("stale"));
-                    }
-                    if live_session(&status, conclusion.is_some()) {
-                        return Ok(json!("compiler-active"));
-                    }
-                    if status == "completed" && conclusion.as_deref() != Some("success") {
-                        return Ok(json!("compiler-failed"));
-                    }
+                let (valid, live, failed) = match parent {
+                    None => (true, false, false),
+                    Some((run, attempt, status, conclusion)) => (
+                        super::parent_attempt(run, attempt, saved, minimum),
+                        live_session(&status, conclusion.is_some()),
+                        status == "completed" && conclusion.as_deref() != Some("success"),
+                    ),
+                };
+                match super::pending_reason(
+                    publication_status(Some(&compiler)),
+                    valid,
+                    live,
+                    failed,
+                ) {
+                    Some(PendingReason::Stale) => Ok(json!("stale")),
+                    Some(PendingReason::Active) => Ok(json!("compiler-active")),
+                    Some(PendingReason::Failed) => Ok(json!("compiler-failed")),
+                    Some(PendingReason::Compiler) => Ok(json!(format!("compiler-{compiler}"))),
+                    None => Err("invalid pending compiler".into()),
                 }
-                Ok(json!(format!("compiler-{compiler}")))
             }
             "current" => {
                 let rows: Vec<(String, u64, u64)> = serde_json::from_value(observations)?;
@@ -728,13 +928,10 @@ mod native {
                     return Ok(json!("published"));
                 }
                 let mut order: Vec<_> = (0..rows.len()).collect();
-                if rows
-                    .iter()
-                    .any(|(start, run, attempt)| start.is_empty() || *run == 0 || *attempt == 0)
-                {
+                if !super::current_identities(&rows) {
                     return Err("invalid compiler identity".into());
                 }
-                order.sort_by_key(|&i| std::cmp::Reverse((&rows[i].0, rows[i].1)));
+                order.sort_by_key(|&i| std::cmp::Reverse(super::current_key(&rows[i])));
                 Ok(json!(order))
             }
             "writer" => {
@@ -747,16 +944,17 @@ mod native {
                 if attempt == 0 {
                     return Err("missing attempt".into());
                 }
-                Ok(json!(match (attempt, pinned, current, started) {
-                    (1, None, None, None) => "pin",
-                    (1, Some(true), None, None) => "session",
-                    (_, Some(pin), Some(active), None)
-                        if super::durable_writer(attempt, pin, active) =>
-                        "admit",
-                    (_, _, _, None) => "jobs",
-                    (_, _, _, Some(true)) => "await",
-                    (_, _, _, Some(false)) => "next",
-                }))
+                use super::WriterAction;
+                Ok(json!(
+                    match super::writer_action(attempt, pinned, current, started) {
+                        WriterAction::Pin => "pin",
+                        WriterAction::Session => "session",
+                        WriterAction::Admit => "admit",
+                        WriterAction::Jobs => "jobs",
+                        WriterAction::Await => "await",
+                        WriterAction::Next => "next",
+                    }
+                ))
             }
             _ => Err("invalid report phase".into()),
         }

@@ -6,17 +6,33 @@ use vstd::prelude::*;
 fn wire_reader() -> &'static str {
     concat!(
         include_str!("python_json_wire.py"),
+        "\n\n",
+        include_str!("python_json_writers.py"),
         "\nwrite_seed_wire(sys.argv[1])\n"
     )
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn install_reader() -> &'static str {
+    // The action forwards this observer's stderr, including the source of
+    // the calling frame. Keep the released dispatcher separate from the
+    // seed and report writers so their changes cannot shift that frame.
     concat!(
         include_str!("actions_install.py"),
         "\n",
         include_str!("python_json_wire.py"),
-        "\nprint(json.dumps(observe_plan(*sys.argv[1:4], sys.argv[4:], install), separators=(',', ':')))\n"
+        r#"
+
+# The private install verb precedes the binary, workspace and state.
+if __name__ == "__main__":
+    installer = install
+    result = observe_plan(*sys.argv[2:5], sys.argv[5:], installer)
+
+    # The controller reads the timing record only after the transaction.
+    # Leave the final write outside the installer and its locks. Broken
+    # pipes here must retain the released caller in the traceback.
+    print(json.dumps(result, separators=(",", ":")))
+"#
     )
 }
 
@@ -63,11 +79,28 @@ pub fn installation(
     )
 }
 
+/// Empty selections bypass staging. Each other request uses at most four readers.
+#[cfg_attr(verus_keep_ghost, verus_spec(readers => ensures
+    readers == (if requested < 4 { requested } else { 4 }),
+    (readers == 0) == (requested == 0),
+))]
+fn install_readers(requested: usize) -> usize {
+    if requested < 4 { requested } else { 4 }
+}
+
+struct InstallOutcome {
+    commit: bool,
+    complete: bool,
+    restored: usize,
+    write_marker: bool,
+}
+
 /// Requests count keys. Available and missing count distinct digests independently.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result.0 == (requested > 0 && (!required || missing == 0)),
-    result.1 == (requested > 0 && complete && !scoped && missing == 0),
-    result.2 == (if result.0 { available } else { 0 }),
+    result.commit == (requested > 0 && (!required || missing == 0)),
+    result.complete == (requested > 0 && complete && !scoped && missing == 0),
+    result.restored == (if result.commit { available } else { 0 }),
+    result.write_marker == (!complete && result.commit && available > 0),
 ))]
 fn install_outcome(
     requested: usize,
@@ -76,9 +109,16 @@ fn install_outcome(
     required: bool,
     complete: bool,
     scoped: bool,
-) -> (bool, bool, usize) {
+) -> InstallOutcome {
     let (commit, recovered) = installation(requested > 0, required, missing > 0, complete, scoped);
-    (commit, recovered, if commit { available } else { 0 })
+    let restored = if commit { available } else { 0 };
+    InstallOutcome {
+        commit,
+        complete: recovered,
+        restored,
+        // Only a continuation can publish a marker, after the product writes succeed.
+        write_marker: !complete && restored > 0,
+    }
 }
 
 #[cfg(test)]
@@ -90,10 +130,9 @@ fn installation_distinguishes_commit_from_complete_recovery() {
         (2, 1, 0, true, true, (true, false, 1)),
         (2, 1, 0, false, false, (true, false, 1)),
     ] {
-        assert_eq!(
-            install_outcome(requested, available, missing, false, complete, scoped),
-            expected
-        );
+        let result = install_outcome(requested, available, missing, false, complete, scoped);
+        assert_eq!((result.commit, result.complete, result.restored), expected);
+        assert_eq!(result.write_marker, !complete && expected.2 > 0);
     }
 }
 
@@ -168,8 +207,8 @@ fn command_layout_sizes_match_seed_policy() {
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        address_membership, complete_seed, install_outcome, restore_entry, seed_group, seed_shard,
-        wire_reader,
+        address_membership, complete_seed, install_outcome, install_readers, restore_entry,
+        seed_group, seed_shard, wire_reader,
     };
     use crate::digest;
     use crate::observer_io::{receive, send, wire_json};
@@ -207,7 +246,7 @@ pub(super) mod runtime {
         required: Fields<Vec<String>>,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Serialize)]
     struct Binding {
         canonical: String,
         fields: Option<Fields<String>>,
@@ -295,6 +334,8 @@ pub(super) mod runtime {
                     "-c",
                     concat!(
                         include_str!("python_json_wire.py"),
+                        "\n\n",
+                        include_str!("python_json_writers.py"),
                         "\njson.dump(encode_binding(json.loads(sys.argv[1])), sys.stdout)\n"
                     ),
                 ])
@@ -333,6 +374,33 @@ pub(super) mod runtime {
                 "\u{00e9}": "\u{7f}\n\u{0000}\u{1f4a1}\"\\",
             }));
         }
+    }
+
+    // The installed reader rejected unpaired surrogate escapes while decoding
+    // the full observation. Preserve serde's position in that original input.
+    pub(crate) fn decode_owner_ref(
+        fields: &serde_json::Map<String, Value>,
+        commit: &str,
+        reference: &str,
+        run: &str,
+        attempt: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        let binding = Binding::from_checkout(fields.clone())?;
+        let input = format!(
+            r#"{{"binding":{},"owner":{{"commit":{},"ref":{},"run":{},"attempt":{}}}}}"#,
+            wire_json(&serde_json::to_value(binding)?)?,
+            wire_json(&json!(commit))?,
+            reference,
+            wire_json(&json!(run))?,
+            wire_json(&json!(attempt))?,
+        );
+        #[derive(Deserialize)]
+        struct Observation {
+            owner: Owner,
+        }
+        Ok(serde_json::from_slice::<Observation>(input.as_bytes())?
+            .owner
+            .reference)
     }
 
     pub(crate) fn checkout_identity(root: &Path, state: &Path) -> Result<String, Box<dyn Error>> {
@@ -424,7 +492,13 @@ pub(super) mod runtime {
         let required = request["require_complete"]
             .as_bool()
             .ok_or("missing installation mode")?;
-        send(writer, &json!({"entries": selected}))?;
+        let readers = install_readers(selected.len());
+        // Both reply envelopes keep the observer's call sites intact. Python
+        // includes the exact expressions in the action's forwarded errors.
+        send(
+            writer,
+            &json!({"entries":{"payloads":selected, "readers":readers}}),
+        )?;
         let staged = receive(reader)?;
         let verified: Fields<Option<String>> = serde_json::from_value(staged["verified"].clone())?;
         if !verified.keys().eq(selected.keys()) {
@@ -439,7 +513,7 @@ pub(super) mod runtime {
                 missing.insert(digest);
             }
         }
-        let (commit, complete, count) = install_outcome(
+        let outcome = install_outcome(
             selected.len(),
             available.len(),
             missing.len(),
@@ -447,11 +521,15 @@ pub(super) mod runtime {
             complete,
             scoped,
         );
-        let result = json!({"available":count, "missing":missing, "requested":selected.len(), "complete":complete});
-        send(writer, &json!({"install":commit, "result":result}))?;
+        send(
+            writer,
+            &json!({"install":outcome.commit, "result":{"write_marker":outcome.write_marker}}),
+        )?;
         let timing = receive(reader)?;
-        let receipt = json!({"layer":"shards", "status":"restore", "complete":complete,
-                             "restored":count, "missing":missing.len(), "requested":selected.len(),
+        let result = json!({"available":outcome.restored, "missing":missing,
+                            "requested":selected.len(), "complete":outcome.complete});
+        let receipt = json!({"layer":"shards", "status":"restore", "complete":outcome.complete,
+                             "restored":outcome.restored, "missing":missing.len(), "requested":selected.len(),
                              "extract_seconds":timing["extract_seconds"], "install_seconds":timing["install_seconds"]});
         Ok((result, receipt))
     }
@@ -459,6 +537,57 @@ pub(super) mod runtime {
     #[cfg(test)]
     mod install_tests {
         use super::*;
+
+        #[test]
+        fn install_observer_preserves_forwarded_error_frames() {
+            let command = install_command(
+                Path::new("cache"),
+                Path::new("work tree"),
+                Path::new("complete"),
+                &["--index".into(), "missing.json".into()],
+            );
+            assert_eq!(command.get_program(), "python3");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(&args[..3], &["-I", "-B", "-c"]);
+            assert_eq!(
+                &args[4..],
+                &[
+                    "install",
+                    "cache",
+                    "work tree",
+                    "complete",
+                    "--index",
+                    "missing.json"
+                ]
+            );
+            // The action inherits stderr. These positions and excerpts from
+            // the -c argument appear verbatim in the installed traceback.
+            let lines: Vec<_> = args[3].to_str().unwrap().lines().collect();
+            for (line, excerpt) in [
+                (81, r#"raise ValueError("Actions shard index missing")"#),
+                (
+                    87,
+                    r#"selected = exchange({"plan": observed, "require_complete": options.require_complete})["entries"]"#,
+                ),
+                (92, r#"summary = exchange({"verified": {}})["result"]"#),
+                (
+                    200,
+                    "return installer(workspace, state, options, requested, plan_inputs)",
+                ),
+                (
+                    214,
+                    "result = observe_plan(*sys.argv[2:5], sys.argv[5:], installer)",
+                ),
+                (219, r#"print(json.dumps(result, separators=(",", ":")))"#),
+            ] {
+                assert_eq!(lines[line - 1].trim(), excerpt);
+            }
+            // Failure before selection closes the observer without a plan.
+            let mut replies = Vec::new();
+            let error = authorize_install(&mut &b""[..], &mut replies, true).unwrap_err();
+            assert_eq!(error.to_string(), "cache observation stream closed");
+            assert!(replies.is_empty());
+        }
 
         #[test]
         fn receipt_counts_keys_and_distinct_digests_separately() {
@@ -480,8 +609,8 @@ pub(super) mod runtime {
                 let expected = json!({"available":restored,"missing":missing,
                                       "requested":3,"complete":complete});
                 assert_eq!(result, expected);
-                let selection = json!({"entries":entries});
-                let decision = json!({"install":install,"result":expected});
+                let selection = json!({"entries":{"payloads":entries,"readers":3}});
+                let decision = json!({"install":install,"result":{"write_marker":false}});
                 assert_eq!(output, format!("{selection}\n{decision}\n").as_bytes());
                 assert_eq!(
                     receipt,
@@ -489,6 +618,48 @@ pub(super) mod runtime {
                            "restored":restored,"missing":missing.len(),"requested":3,
                            "extract_seconds":0.125,"install_seconds":0.25})
                 );
+            }
+        }
+
+        #[test]
+        fn observer_receives_bounded_readers_and_marker_only_for_committed_resume() {
+            for (requested, complete, required, found, workers, marker) in [
+                (0, false, false, 0, 0, false),
+                (1, false, true, 1, 1, true),
+                (2, false, false, 0, 2, false),
+                (3, false, true, 2, 3, false),
+                (4, false, false, 2, 4, true),
+                (5, true, false, 5, 4, false),
+                (6, false, true, 6, 4, true),
+            ] {
+                let entries: Fields<_> = (0..requested)
+                    .map(|i| (i.to_string(), format!("digest{i}")))
+                    .collect();
+                let verified: Fields<_> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (key, digest))| (key.clone(), (i < found).then_some(digest)))
+                    .collect();
+                let plan = json!({"plan":{"entries":entries,"layout":{},"scope":null},
+                                  "require_complete":required});
+                let staged = json!({"verified":verified});
+                let timing = json!({"extract_seconds":0,"install_seconds":0});
+                let input = format!("{plan}\n{staged}\n{timing}\n");
+                let mut output = Vec::new();
+                let (result, _) =
+                    authorize_install(&mut input.as_bytes(), &mut output, complete).unwrap();
+                let mut replies = output.as_slice();
+                assert_eq!(
+                    receive(&mut replies).unwrap(),
+                    json!({"entries":{"payloads":entries, "readers":workers}})
+                );
+                assert_eq!(
+                    receive(&mut replies).unwrap()["result"]["write_marker"],
+                    marker
+                );
+                assert!(replies.is_empty());
+                assert_eq!(result["requested"], requested);
+                assert!(result.get("write_marker").is_none());
             }
         }
 
@@ -515,20 +686,30 @@ pub(super) mod runtime {
         }
     }
 
+    fn install_command(
+        binary: &Path,
+        root: &Path,
+        state: &Path,
+        args: &[std::path::PathBuf],
+    ) -> Command {
+        let mut command = Command::new("python3");
+        command
+            .args(["-I", "-B", "-c", super::install_reader(), "install"])
+            .arg(binary)
+            .arg(root)
+            .arg(state)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        command
+    }
+
     pub(crate) fn checkout_install(
         root: &Path,
         state: &Path,
         args: &[std::path::PathBuf],
     ) -> Result<ExitCode, Box<dyn Error>> {
-        let mut child = Command::new("python3")
-            .args(["-I", "-B", "-c", super::install_reader()])
-            .arg(std::env::current_exe()?)
-            .arg(root)
-            .arg(state)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut child = install_command(&std::env::current_exe()?, root, state, args).spawn()?;
         let result = {
             let mut reader = BufReader::new(
                 child

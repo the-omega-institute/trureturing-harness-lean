@@ -218,6 +218,42 @@ mod installed {
     }
 
     #[test]
+    fn native_identity_reports_the_original_owner_escape_position() {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = shard_checkout("native-owner-escape");
+        let root = &fixture.0;
+        tool(
+            root,
+            "git",
+            "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'",
+        );
+        // #322 includes os and arch twice in the encoded binding.
+        let base = 961
+            - if cfg!(target_os = "linux") { 2 } else { 0 }
+            - if cfg!(target_arch = "x86_64") { 4 } else { 0 };
+        for (reference, offset) in [
+            (&b"\xff"[..], 0),
+            (b"refs/heads/\x80", 11),
+            (b"abc\\\"\x80", 7),
+            (b"abc\xf0\x9f\x8d\x89\xff", 15),
+        ] {
+            let result = identity_command(root, "complete")
+                .env("GITHUB_REF", std::ffi::OsStr::from_bytes(reference))
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(result.stderr).unwrap(),
+                format!(
+                    "Actions shard identity: lone leading surrogate in hex escape at line 1 column {}\n",
+                    base + offset
+                )
+            );
+        }
+    }
+
+    #[test]
     fn native_identity_registers_before_locking_and_preserves_empty_interface() {
         let fixture = shard_checkout("native-complete");
         let root = &fixture.0;
@@ -1038,18 +1074,48 @@ cat headers.json
         );
     }
 
-    #[test]
-    #[ignore = "requires the extracted compiler archive and pinned historical tools"]
-    fn catalog() {
-        let mut arguments = vec![publication()];
-        for (variable, flag) in [
-            ("COMPILER_CACHE_CATALOG_TOOLS", "--archive"),
-            ("COMPILER_CACHE_CATALOG_OBJECTS", "--host-objects"),
-        ] {
-            if let Some(value) = env::var_os(variable) {
-                arguments.extend([flag.into(), value]);
+    // Match the independent #205 reference before executing any of its Python.
+    // The package being tested contains adapted readers, so use the recovered
+    // issuer and copy only its declared scripts into the fresh driver directory.
+    fn stage_catalog_reference(drivers: &Drivers) {
+        use sha2::{Digest, Sha256};
+
+        let root = PathBuf::from(env::var_os("LAKE_SEED_CURRENT").expect("set LAKE_SEED_CURRENT"));
+        // Both a source checkout and a recovered issuer supply the same scripts.
+        let manifest = include_str!("../lake-seed-inputs.sha256");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(manifest.as_bytes())),
+            "b5129cc4c46bc493aa37927cb23d8abea29285ae8a9fcc570eec6f4169b8713c",
+            "wrong catalog issuer manifest"
+        );
+        for row in manifest.lines() {
+            let (digest, name) = row.split_once("  ").unwrap();
+            if !name.starts_with("tools/scripts/") {
+                continue;
             }
+            let path = root.join(name);
+            assert!(fs::symlink_metadata(&path).unwrap().is_file(), "{name}");
+            let bytes = fs::read(path).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
+            let staged = drivers.0.join(name);
+            fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            fs::write(staged, bytes).unwrap();
         }
-        Drivers::stage("catalog", &catalog_drivers()).run("replay.py", &arguments);
+    }
+
+    #[test]
+    #[ignore = "requires the compiler archive and original catalog issuer inputs"]
+    fn catalog() {
+        let drivers = Drivers::stage("catalog", &catalog_drivers());
+        let mut arguments = vec![publication()];
+        if let Some(archive) = env::var_os("COMPILER_CACHE_CATALOG_TOOLS") {
+            arguments.extend(["--archive".into(), archive]);
+        } else {
+            stage_catalog_reference(&drivers);
+        }
+        if let Some(objects) = env::var_os("COMPILER_CACHE_CATALOG_OBJECTS") {
+            arguments.extend(["--host-objects".into(), objects]);
+        }
+        drivers.run("replay.py", &arguments);
     }
 }

@@ -4,6 +4,9 @@ mod actions_identity;
 mod actions_index;
 mod actions_plan;
 mod actions_scope;
+// Exercise the private reader before changing the install transaction.
+#[cfg(any(test, verus_keep_ghost))]
+mod actions_stage;
 mod leaf;
 mod legacy_seed;
 mod module_settings;

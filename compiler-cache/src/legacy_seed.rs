@@ -84,7 +84,7 @@ pub fn installation(
     readers == (if requested < 4 { requested } else { 4 }),
     (readers == 0) == (requested == 0),
 ))]
-fn install_readers(requested: usize) -> usize {
+pub(crate) fn install_readers(requested: usize) -> usize {
     if requested < 4 { requested } else { 4 }
 }
 

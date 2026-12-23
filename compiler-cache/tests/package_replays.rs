@@ -616,7 +616,8 @@ cat headers.json
         use sha2::{Digest, Sha256};
 
         let root = PathBuf::from(env::var_os("LAKE_SEED_CURRENT").expect("set LAKE_SEED_CURRENT"));
-        let manifest = fs::read_to_string(root.join("INPUTS.sha256")).unwrap();
+        // Both a source checkout and a recovered issuer supply the same scripts.
+        let manifest = include_str!("../lake-seed-inputs.sha256");
         assert_eq!(
             format!("{:x}", Sha256::digest(manifest.as_bytes())),
             "b5129cc4c46bc493aa37927cb23d8abea29285ae8a9fcc570eec6f4169b8713c",

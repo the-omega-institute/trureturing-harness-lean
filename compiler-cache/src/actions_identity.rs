@@ -279,15 +279,17 @@ pub(crate) mod runtime {
             }
             if let Err(error) = fs::create_dir(&path) {
                 if error.kind() != io::ErrorKind::AlreadyExists || !path.is_dir() {
-                    return Err(error.into());
+                    return Err(file_error(path.as_os_str(), error).into());
                 }
             }
         }
+        let lock = cache.join("install.lock");
         let guard = OpenOptions::new()
             .append(true)
             .create(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(cache.join("install.lock"))?;
+            .open(&lock)
+            .map_err(|e| file_error(lock.as_os_str(), e))?;
         match guard.try_lock_shared() {
             Ok(()) => Ok(Some(guard)),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -397,6 +399,205 @@ pub(crate) mod runtime {
         }
     }
 
+    fn json_error(before: &str, problem: &str) -> String {
+        let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+        let column = before
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1;
+        format!(
+            "json.decoder.JSONDecodeError: {problem}: line {line} column {column} (char {})",
+            before.chars().count()
+        )
+    }
+
+    pub(crate) fn diagnostic(
+        input: &str,
+        error: serde_json::Error,
+        invalid_string: &str,
+    ) -> String {
+        let offset = if error.is_eof() {
+            input.len()
+        } else {
+            let start = input
+                .split_inclusive('\n')
+                .take(error.line().saturating_sub(1))
+                .map(str::len)
+                .sum::<usize>();
+            input.floor_char_boundary((start + error.column()).saturating_sub(1))
+        };
+        syntax_error(input, offset, false, invalid_string)
+    }
+
+    pub(crate) fn syntax_error(
+        input: &str,
+        offset: usize,
+        surrogate: bool,
+        invalid_string: &str,
+    ) -> String {
+        // Only on failure, locate the token at serde's byte position. Python
+        // counts characters and reports the start of an incomplete token.
+        let before = &input[..offset];
+        let mut containers = Vec::new();
+        let mut quote = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (i, byte) in before.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match byte {
+                b'"' => {
+                    if !in_string {
+                        quote = i;
+                    }
+                    in_string = !in_string;
+                }
+                b'\\' if in_string => {
+                    escaped = true;
+                    match input.as_bytes().get(i + 1) {
+                        Some(b'u')
+                            if !input
+                                .as_bytes()
+                                .get(i + 2..i + 6)
+                                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) =>
+                        {
+                            return json_error(&input[..i + 1], r"Invalid \uXXXX escape");
+                        }
+                        None
+                        | Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u') => {}
+                        _ => return json_error(&input[..i], r"Invalid \escape"),
+                    }
+                }
+                b'{' | b'[' if !in_string => containers.push(byte),
+                b'}' | b']' if !in_string => {
+                    containers.pop();
+                }
+                _ => {}
+            }
+        }
+        if in_string {
+            // json.loads decodes bytes with surrogatepass. A lone surrogate
+            // outside a string is a syntax error, inside it is string data.
+            if input.as_bytes().get(offset).is_some_and(|&b| b < 0x20) {
+                return json_error(before, "Invalid control character at");
+            }
+            if surrogate
+                || (offset < input.len()
+                    && serde_json::from_str::<serde::de::IgnoredAny>(input).is_ok())
+            {
+                return invalid_string.to_owned();
+            }
+            return json_error(&input[..quote], "Unterminated string starting at");
+        }
+        let object = containers.last() == Some(&b'{');
+        let prefix = before.trim_end();
+        if let Some(comma) = prefix.strip_suffix(',') {
+            if input[offset..].starts_with(if object { '}' } else { ']' }) {
+                return json_error(
+                    comma,
+                    if object {
+                        "Illegal trailing comma before end of object"
+                    } else {
+                        "Illegal trailing comma before end of array"
+                    },
+                );
+            }
+        }
+        if object && prefix.ends_with(['{', ',']) {
+            return json_error(before, "Expecting property name enclosed in double quotes");
+        }
+        if object && prefix.ends_with('"') && input[..quote].trim_end().ends_with(['{', ',']) {
+            return json_error(before, "Expecting ':' delimiter");
+        }
+        if prefix.is_empty() || prefix.ends_with([':', '[', ',']) {
+            return json_error(before, "Expecting value");
+        }
+        let token = before
+            .rsplit([' ', '\n', '\r', '\t', ':', '[', ','])
+            .next()
+            .unwrap_or_default();
+        if matches!(
+            token,
+            "n" | "nu" | "nul" | "t" | "tr" | "tru" | "f" | "fa" | "fal" | "fals" | "-"
+        ) {
+            return json_error(&before[..before.len() - token.len()], "Expecting value");
+        }
+        let before = if matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+            before.trim_end_matches(['.', 'e', 'E', '+', '-'])
+        } else {
+            before
+        };
+        json_error(
+            before,
+            if containers.is_empty() {
+                "Extra data"
+            } else {
+                "Expecting ',' delimiter"
+            },
+        )
+    }
+
+    // Both dependency files were read in text mode. Decode before parsing,
+    // including newline translation and the text reader's BOM diagnostic.
+    fn text_json(path: &Path) -> Result<Value> {
+        let bytes = read_file(path)?;
+        let text = std::str::from_utf8(&bytes).map_err(|err| {
+            let i = err.valid_up_to();
+            let len = err.error_len().unwrap_or(bytes.len() - i);
+            let what = if len > 1 {
+                format!("bytes in position {i}-{}", i + len - 1)
+            } else {
+                format!("byte 0x{:02x} in position {i}", bytes[i])
+            };
+            let reason = match err.error_len() {
+                None => "unexpected end of data",
+                Some(_) if matches!(bytes[i], 0xc2..=0xf4) => "invalid continuation byte",
+                Some(_) => "invalid start byte",
+            };
+            format!("UnicodeDecodeError: 'utf-8' codec can't decode {what}: {reason}")
+        })?;
+        if text.starts_with('\u{feff}') {
+            return Err(json_error("", "Unexpected UTF-8 BOM (decode using utf-8-sig)").into());
+        }
+        let normalized;
+        let text = if text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            &normalized
+        } else {
+            text
+        };
+        Ok(serde_json::from_str(text)
+            .map_err(|e| diagnostic(text, e, "ValueError: invalid dependency input string"))?)
+    }
+
+    // The issued reader indexes both objects before validating the list.
+    // Absence and a present but invalid value have different diagnostics.
+    fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value> {
+        let kind = match value {
+            Value::Object(fields) => {
+                return fields
+                    .get(name)
+                    .ok_or_else(|| format!("KeyError: '{name}'").into());
+            }
+            Value::Array(_) => {
+                return Err("TypeError: list indices must be integers or slices, not str".into());
+            }
+            Value::String(_) => {
+                return Err("TypeError: string indices must be integers, not 'str'".into());
+            }
+            Value::Number(number) if number.is_f64() => "float",
+            Value::Number(_) => "int",
+            Value::Null => "NoneType",
+            Value::Bool(_) => "bool",
+        };
+        Err(format!("TypeError: '{kind}' object is not subscriptable").into())
+    }
+
     fn materials(root: &Path) -> Result<Materials> {
         let mut files = Fields::new();
         for name in [
@@ -416,12 +617,10 @@ pub(crate) mod runtime {
             }
             files.insert(name.to_string(), file_hash(&path)?);
         }
-        let declaration: Value =
-            serde_json::from_slice(&read_file(&root.join("lean-report-inputs.json"))?)?;
+        let declaration = text_json(&root.join("lean-report-inputs.json"))?;
         const INVALID: &str = "ValueError: dependency save environment registration is invalid";
-        let names = declaration["report_execution"]["environment"]
-            .as_array()
-            .ok_or(INVALID)?;
+        let execution = field(&declaration, "report_execution")?;
+        let names = field(execution, "environment")?.as_array().ok_or(INVALID)?;
         let mut keys = BTreeSet::new();
         for name in names {
             let key = name.as_str().filter(|k| !k.is_empty()).ok_or(INVALID)?;
@@ -573,8 +772,7 @@ pub(crate) mod runtime {
 
     fn mathlib(root: &Path) -> Result<String> {
         const INVALID: &str = "ValueError: manifest requires exactly one mathlib package with a resolved 40-hex revision";
-        let manifest: Value =
-            serde_json::from_slice(&read_file(&root.join("lake-manifest.json"))?)?;
+        let manifest = text_json(&root.join("lake-manifest.json"))?;
         let packages = manifest["packages"]
             .as_array()
             .filter(|a| a.iter().all(Value::is_object))

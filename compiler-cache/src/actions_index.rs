@@ -809,6 +809,23 @@ pub(crate) mod runtime {
 
         #[test]
         fn unpaired_code_units_keep_string_and_json_errors_separate() {
+            for (raw, err) in [
+                (
+                    b"\"\\ud800\0\"".as_slice(),
+                    "Invalid control character at: line 1 column 8 (char 7)",
+                ),
+                (
+                    b"\"\\ud800\xed\xa0\x80\"x",
+                    "Extra data: line 1 column 10 (char 9)",
+                ),
+            ] {
+                assert_eq!(
+                    decode(raw, &Value::Null, "complete")
+                        .unwrap_err()
+                        .to_string(),
+                    format!("json.decoder.JSONDecodeError: {err}")
+                );
+            }
             for input in [
                 b"\xff\xfe\"\x00\x00\xd8\"\x00".as_slice(),
                 br#""\ud800""#,

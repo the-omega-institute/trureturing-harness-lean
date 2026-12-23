@@ -275,6 +275,61 @@ pub(crate) mod runtime {
         (git, &[INSPECTOR, INTERFACE])
     }
 
+    // names.update(binding["sources"]) consumes dictionary keys. Iterating
+    // a string contributes only single characters, none with a .lean suffix.
+    fn inventory_sources(
+        data: &Value,
+        escaped: bool,
+        paths: &mut BTreeSet<OsString>,
+    ) -> Result<()> {
+        let mut insert = |name: &str| {
+            if let Some(path) = inventory_path(name, escaped) {
+                paths.insert(path.into_os_string());
+            }
+        };
+        let kind = |v: &Value| match v {
+            Value::Bool(_) => "bool",
+            Value::Null => "NoneType",
+            Value::Number(n) if n.is_f64() => "float",
+            Value::Number(_) => "int",
+            Value::Array(_) => "list",
+            Value::Object(_) => "dict",
+            Value::String(_) => "str",
+        };
+        match data.get("sources").ok_or("KeyError: 'sources'")? {
+            Value::Object(fields) => fields.keys().for_each(|name| insert(name)),
+            Value::String(_) => {}
+            Value::Array(items) => {
+                // All insertions precede sorting. The Git set includes a
+                // string even when stdout is empty (the trailing NUL field).
+                let mut invalid = None;
+                for item in items {
+                    match item {
+                        Value::String(name) => insert(name),
+                        Value::Array(_) | Value::Object(_) => {
+                            return Err(
+                                format!("TypeError: unhashable type: '{}'", kind(item)).into()
+                            );
+                        }
+                        _ => {
+                            invalid.get_or_insert(kind(item));
+                        }
+                    }
+                }
+                if let Some(ty) = invalid {
+                    return Err(format!(
+                        "TypeError: '<' not supported between instances of '{ty}' and 'str'"
+                    )
+                    .into());
+                }
+            }
+            other => {
+                return Err(format!("TypeError: '{}' object is not iterable", kind(other)).into());
+            }
+        }
+        Ok(())
+    }
+
     fn sources(root: &Path, log: &mut Vec<u8>) -> Result<(Option<PathBuf>, BTreeSet<OsString>)> {
         reg_declarations(root)?;
         let binding = interface_binding(root, log)?;
@@ -304,12 +359,7 @@ pub(crate) mod runtime {
             release_sources(root, &pin, binding.is_some(), &mut paths)?;
         }
         if let Some((data, escaped)) = binding {
-            for source in data["sources"].as_array().ok_or("KeyError: 'sources'")? {
-                let name = source.as_str().ok_or("invalid Reg source path")?;
-                if let Some(path) = inventory_path(name, escaped) {
-                    paths.insert(path.into_os_string());
-                }
-            }
+            inventory_sources(&data, escaped, &mut paths)?;
         }
         Ok((interface, paths))
     }
@@ -449,6 +499,60 @@ pub(crate) mod runtime {
     mod tests {
         use super::*;
         use serde_json::json;
+
+        #[test]
+        fn bound_sources_update_the_git_set_before_sorting() -> Result<()> {
+            let mut paths = BTreeSet::new();
+            for v in [json!(""), json!("ignore.lean"), json!({}), json!([])] {
+                inventory_sources(&json!({"sources":v}), false, &mut paths)?;
+            }
+            assert!(paths.is_empty());
+            for (v, reason) in [
+                (json!({}), "KeyError: 'sources'"),
+                (
+                    json!({"sources":null}),
+                    "TypeError: 'NoneType' object is not iterable",
+                ),
+                (
+                    json!({"sources":false}),
+                    "TypeError: 'bool' object is not iterable",
+                ),
+                (
+                    json!({"sources":3}),
+                    "TypeError: 'int' object is not iterable",
+                ),
+                (
+                    json!({"sources":[null, [], {}]}),
+                    "TypeError: unhashable type: 'list'",
+                ),
+                (
+                    json!({"sources":[3, {}, []]}),
+                    "TypeError: unhashable type: 'dict'",
+                ),
+                (
+                    json!({"sources":[null]}),
+                    "TypeError: '<' not supported between instances of 'NoneType' and 'str'",
+                ),
+            ] {
+                assert_eq!(
+                    inventory_sources(&v, false, &mut paths)
+                        .unwrap_err()
+                        .to_string(),
+                    reason
+                );
+            }
+            let v = json!({"sources":{"bound/Foo.lean":["ignored.lean"], "bound/Bar.lean":false}});
+            inventory_sources(&v, false, &mut paths)?;
+            inventory_sources(&json!({"sources":["bound/Foo.lean"]}), false, &mut paths)?;
+            assert_eq!(
+                paths,
+                BTreeSet::from([
+                    OsString::from("bound/Foo.lean"),
+                    OsString::from("bound/Bar.lean")
+                ])
+            );
+            Ok(())
+        }
 
         #[test]
         fn reg_globs_fail_before_source_discovery_and_recover() -> Result<()> {

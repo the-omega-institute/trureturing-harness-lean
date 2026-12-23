@@ -5925,6 +5925,43 @@
       }
     },
     {
+      "path": "compiler-cache/src/actions_stage/continuation.rs",
+      "owner": "compiler-cache-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "compile",
+          "to": "file:compiler-cache/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/actions_identity.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/actions_stage.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/main.rs",
+            "operation": "verify.compiler-cache-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/src/legacy_seed.rs",
       "owner": "compiler-cache-policy",
       "surface": "product",

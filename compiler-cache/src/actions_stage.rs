@@ -2,6 +2,9 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(any(test, verus_keep_ghost))]
+mod continuation;
+
 enum Payload {
     Miss,
     Reject,

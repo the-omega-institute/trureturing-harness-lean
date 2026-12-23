@@ -218,6 +218,89 @@ mod installed {
     }
 
     #[test]
+    fn native_identity_reads_both_environment_fields_before_list_validation() {
+        let fixture = shard_checkout("declaration");
+        let root = &fixture.0;
+        tool(root, "git", "echo called >> attempts; exit 9");
+        for (input, reason) in [
+            (&b"{}"[..], "KeyError: 'report_execution'"),
+            (br#"{"report_execution": {}}"#, "KeyError: 'environment'"),
+            (
+                br#"{"report_execution": null}"#,
+                "TypeError: 'NoneType' object is not subscriptable",
+            ),
+            (
+                br#"{"report_execution": []}"#,
+                "TypeError: list indices must be integers or slices, not str",
+            ),
+            (
+                br#"{"report_execution":{"environment":null}}"#,
+                "ValueError: dependency save environment registration is invalid",
+            ),
+            (
+                b"{\r\n",
+                "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 2 column 1 (char 2)",
+            ),
+            (
+                b"\xff",
+                "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte",
+            ),
+        ] {
+            fs::write(root.join("lean-report-inputs.json"), input).unwrap();
+            let out = identity_command(root, "complete").output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                out.stderr,
+                format!("Actions shard identity: {reason}\n\n").as_bytes()
+            );
+        }
+        assert!(!root.join("attempts").exists());
+    }
+
+    #[test]
+    fn native_identity_reports_install_guard_path_before_observing_git() {
+        let fixture = shard_checkout("lock-error");
+        let root = &fixture.0;
+        fs::write(root.join("Meta/tools-release.json"), "{}").unwrap();
+        tool(root, "git", "echo early >> attempts; exit 9");
+        let cache = root.join("build/tools-releases");
+        let lock = cache.join("install.lock");
+        let check = |path: &std::path::Path, reason: &str| {
+            let output = identity_command(root, "complete").output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let path = path
+                .parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join(path.file_name().unwrap());
+            assert_eq!(
+                output.stderr,
+                format!("Actions shard identity: {reason}: '{}'\n\n", path.display()).as_bytes()
+            );
+        };
+        fs::create_dir(root.join("build")).unwrap();
+        fs::write(&cache, "keep").unwrap();
+        check(&cache, "FileExistsError: [Errno 17] File exists");
+        assert_eq!(fs::read(&cache).unwrap(), b"keep");
+        fs::remove_file(&cache).unwrap();
+        fs::create_dir_all(&lock).unwrap();
+        check(&lock, "IsADirectoryError: [Errno 21] Is a directory");
+        assert!(!root.join("attempts").exists());
+        fs::remove_dir(&lock).unwrap();
+        tool(root, "git", "echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(
+            identity_command(root, "complete")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
     fn native_identity_preserves_command_failures_without_retry() {
         let fixture = shard_checkout("native-exit");
         let root = &fixture.0;

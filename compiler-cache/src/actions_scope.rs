@@ -24,7 +24,9 @@ fn visit(explicit: bool, local: bool, seen: bool) -> (bool, bool) {
 pub(crate) mod runtime {
     use super::{git_inspectors, visit};
     pub(crate) use crate::actions_identity::runtime::quoted;
-    use crate::actions_identity::runtime::{file_error, interface_binding, run, run_with_paths};
+    use crate::actions_identity::runtime::{
+        file_error, interface_binding, inventory_directory, inventory_path, run, run_with_paths,
+    };
     use flate2::read::GzDecoder;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -273,17 +275,15 @@ pub(crate) mod runtime {
         (git, &[INSPECTOR, INTERFACE])
     }
 
-    fn sources(root: &Path, log: &mut Vec<u8>) -> Result<(PathBuf, BTreeSet<OsString>)> {
+    fn sources(root: &Path, log: &mut Vec<u8>) -> Result<(Option<PathBuf>, BTreeSet<OsString>)> {
         reg_declarations(root)?;
         let binding = interface_binding(root, log)?;
-        let interface = if let Some(data) = &binding {
-            let source = data["source_dir"]
-                .as_str()
-                .ok_or("KeyError: 'source_dir'")?;
-            data["build"].as_str().ok_or("KeyError: 'build'")?;
-            normalized(Path::new(source))
+        let interface = if let Some((data, escaped)) = &binding {
+            let source = inventory_directory(data, "source_dir")?;
+            inventory_directory(data, "build")?;
+            inventory_path(source, *escaped).as_deref().map(normalized)
         } else {
-            PathBuf::from(INTERFACE)
+            Some(PathBuf::from(INTERFACE))
         };
         for dir in ["", "Reg", REG] {
             package(root, dir)?;
@@ -303,19 +303,23 @@ pub(crate) mod runtime {
         if packaged {
             release_sources(root, &pin, binding.is_some(), &mut paths)?;
         }
-        if let Some(data) = binding {
+        if let Some((data, escaped)) = binding {
             for source in data["sources"].as_array().ok_or("KeyError: 'sources'")? {
-                paths.insert(source.as_str().ok_or("invalid Reg source path")?.into());
+                let name = source.as_str().ok_or("invalid Reg source path")?;
+                if let Some(path) = inventory_path(name, escaped) {
+                    paths.insert(path.into_os_string());
+                }
             }
         }
         Ok((interface, paths))
     }
 
-    fn module_name(source: &Path, interface: &Path) -> Result<String> {
+    fn module_name(source: &Path, interface: Option<&Path>) -> Result<String> {
         let relative = source
             .strip_prefix(INSPECTOR)
-            .or_else(|_| source.strip_prefix(interface))
-            .or_else(|_| source.strip_prefix("src"))
+            .ok()
+            .or_else(|| source.strip_prefix(interface?).ok())
+            .or_else(|| source.strip_prefix("src").ok())
             .unwrap_or(source);
         Ok(relative
             .with_extension("")
@@ -326,7 +330,7 @@ pub(crate) mod runtime {
 
     fn modules(
         root: &Path,
-        interface: &Path,
+        interface: Option<&Path>,
         paths: BTreeSet<OsString>,
     ) -> Result<(Vec<String>, Vec<u8>)> {
         let mut names = Vec::new();
@@ -436,7 +440,7 @@ pub(crate) mod runtime {
         log: &mut Vec<u8>,
     ) -> Result<BTreeSet<String>> {
         let (interface, paths) = sources(root, log)?;
-        let (names, input) = modules(root, &interface, paths)?;
+        let (names, input) = modules(root, interface.as_deref(), paths)?;
         let readings = headers(root, &input, log)?;
         select(&names, &readings, requested)
     }
@@ -573,7 +577,10 @@ pub(crate) mod runtime {
                 ("Reg/Items.lean", "Reg.Items"),
                 ("src/Local.lean", "Local"),
             ] {
-                assert_eq!(module_name(Path::new(file), interface).unwrap(), expected);
+                assert_eq!(
+                    module_name(Path::new(file), Some(interface)).unwrap(),
+                    expected
+                );
             }
         }
 
@@ -632,7 +639,7 @@ pub(crate) mod runtime {
                 paths.insert(OsString::from(file));
             }
             paths.insert("D5/Deleted.lean".into());
-            let (names, input) = modules(&root, interface, paths.clone())?;
+            let (names, input) = modules(&root, Some(interface), paths.clone())?;
             assert_eq!(names, ["D5.A", "D5.A.B", "Reg.Z", "First"]);
             assert_eq!(
                 input,
@@ -641,7 +648,9 @@ pub(crate) mod runtime {
             fs::write(root.join("D5/A.B.lean"), "")?;
             paths.insert("D5/A.B.lean".into());
             assert_eq!(
-                modules(&root, interface, paths).unwrap_err().to_string(),
+                modules(&root, Some(interface), paths)
+                    .unwrap_err()
+                    .to_string(),
                 "ValueError: ambiguous module ownership: D5.A.B"
             );
             fs::remove_dir_all(root)?;

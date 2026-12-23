@@ -44,13 +44,13 @@ fn positive_id(value: &[u8]) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{compatible, coverage, positive_id};
-    use crate::actions_identity::runtime::{diagnostic, file_error, syntax_error};
+    use crate::actions_identity::runtime::{diagnostic, file_error, json_input};
     use crate::legacy_seed::{seed_group, seed_shard};
     use crate::observer_io::wire_json;
+    use json_input::{MARKER, display_path};
     use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
     use serde_json::{Map, Value};
     use sha2::{Digest, Sha256};
-    use std::borrow::Cow;
     use std::collections::BTreeSet;
     use std::fmt;
     use std::fs::File;
@@ -155,114 +155,6 @@ pub(crate) mod runtime {
         }
     }
 
-    fn unicode_error(codec: &str, bytes: &[u8], start: usize, len: usize, reason: &str) -> String {
-        let detail = if len == 1 {
-            format!("byte 0x{:02x} in position {start}", bytes[start])
-        } else {
-            format!("bytes in position {start}-{}", start + len - 1)
-        };
-        format!("UnicodeDecodeError: '{codec}' codec can't decode {detail}: {reason}")
-    }
-
-    // json.loads(bytes) recognizes a BOM and the zero bytes of a UTF-16/32 prefix.
-    fn text(bytes: &[u8]) -> Result<Cow<'_, str>> {
-        let (width, little, data) = match bytes {
-            [0, 0, 0xfe, 0xff, rest @ ..] => (4, false, rest),
-            [0xff, 0xfe, 0, 0, rest @ ..] => (4, true, rest),
-            [0xfe, 0xff, rest @ ..] => (2, false, rest),
-            [0xff, 0xfe, rest @ ..] => (2, true, rest),
-            [0, 0, _, _, ..] => (4, false, bytes),
-            [_, 0, 0, 0, ..] => (4, true, bytes),
-            [0, _, _, _, ..] | [0, _] => (2, false, bytes),
-            [_, 0, _, _, ..] | [_, 0] => (2, true, bytes),
-            _ => {
-                let utf8 = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-                let text = std::str::from_utf8(utf8).map_err(|error| {
-                    let start = error.valid_up_to();
-                    if matches!(utf8[start..], [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..]) {
-                        if let Ok(before) = std::str::from_utf8(&utf8[..start]) {
-                            return syntax_error(before, before.len(), true, INCOMPATIBLE);
-                        }
-                    }
-                    let reason = match error.error_len() {
-                        None => "unexpected end of data",
-                        Some(_) if matches!(utf8[start], 0xc2..=0xf4) => {
-                            "invalid continuation byte"
-                        }
-                        Some(_) => "invalid start byte",
-                    };
-                    let len = error.error_len().unwrap_or(utf8.len() - start);
-                    let mut message = unicode_error("utf-8", utf8, start, len, reason);
-                    if utf8.len() != bytes.len() {
-                        message.push_str("\ndecoding with 'utf-8-sig' codec failed");
-                    }
-                    message
-                })?;
-                return Ok(Cow::Borrowed(text));
-            }
-        };
-        let failure = |start, len, reason: &str| {
-            let codec = match (width, little) {
-                (2, true) => "utf-16-le",
-                (2, false) => "utf-16-be",
-                (_, true) => "utf-32-le",
-                (_, false) => "utf-32-be",
-            };
-            let mut message = unicode_error(codec, bytes, start, len, reason);
-            if data.len() == bytes.len() {
-                message.push_str(&format!("\ndecoding with '{codec}' codec failed"));
-            }
-            message
-        };
-        if !data.len().is_multiple_of(width) {
-            let rest = data.len() % width;
-            return Err(failure(bytes.len() - rest, rest, "truncated data").into());
-        }
-        let mut decoded = String::new();
-        if width == 2 {
-            let words = data.chunks_exact(2).map(|pair| {
-                let word = [pair[0], pair[1]];
-                if little {
-                    u16::from_le_bytes(word)
-                } else {
-                    u16::from_be_bytes(word)
-                }
-            });
-            for ch in char::decode_utf16(words) {
-                match ch {
-                    Ok(ch) => decoded.push(ch),
-                    Err(_) => {
-                        return Err(
-                            syntax_error(&decoded, decoded.len(), true, INCOMPATIBLE).into()
-                        );
-                    }
-                }
-            }
-        } else {
-            for (i, chunk) in data.chunks_exact(4).enumerate() {
-                let word = chunk.try_into()?;
-                let scalar = if little {
-                    u32::from_le_bytes(word)
-                } else {
-                    u32::from_be_bytes(word)
-                };
-                match char::try_from(scalar) {
-                    Ok(ch) => decoded.push(ch),
-                    Err(_) if scalar <= 0x10ffff => {
-                        return Err(
-                            syntax_error(&decoded, decoded.len(), true, INCOMPATIBLE).into()
-                        );
-                    }
-                    Err(_) => {
-                        let start = bytes.len() - data.len() + i * 4;
-                        return Err(failure(start, 4, "code point not in range(0x110000)").into());
-                    }
-                }
-            }
-        }
-        Ok(Cow::Owned(decoded))
-    }
-
     fn owner_valid(owner: &Value) -> bool {
         owner.as_object().is_some_and(|fields| fields.len() == 4)
             && owner["commit"].as_str().is_some_and(|id| {
@@ -306,11 +198,22 @@ pub(crate) mod runtime {
         compatible(exact, state == "complete", runtime, legacy)
     }
 
+    fn group_wire(group: &Value, quoted: bool) -> Result<String> {
+        if !quoted {
+            return wire_json(group);
+        }
+        // Restore escapes before expanding non-ASCII characters. A literal
+        // backslash followed by 'u' in a module name stays double escaped.
+        let encoded = serde_json::to_string(group)?.replace(MARKER, r"\u");
+        Ok(crate::observer_io::ascii_json(&encoded))
+    }
+
     fn check_required(
         value: &Value,
         keys: &[String],
         entries: &Map<String, Value>,
         state: &str,
+        quoted: bool,
     ) -> Result<()> {
         const INVALID: &str = "ValueError: invalid required Actions shard inventory";
         let required = value.as_object().ok_or(INVALID)?;
@@ -327,7 +230,11 @@ pub(crate) mod runtime {
             for path in paths {
                 let name = path.as_str().ok_or(INVALID)?;
                 if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
-                    return Err(format!("ValueError: invalid member path: {name}").into());
+                    return Err(format!(
+                        "ValueError: invalid member path: {}",
+                        display_path(name, quoted)
+                    )
+                    .into());
                 }
                 seen.insert(name);
             }
@@ -357,7 +264,13 @@ pub(crate) mod runtime {
         value.as_str().is_some_and(crate::digest)
     }
 
-    fn validate(record: &Value, order: &Order, binding: &Value, state: &str) -> Result<()> {
+    fn validate(
+        record: &Value,
+        order: &Order,
+        binding: &Value,
+        state: &str,
+        quoted: bool,
+    ) -> Result<()> {
         if record["state"] != state
             || !record.as_object().is_some_and(|fields| {
                 fields.len() == FIELDS.len() && FIELDS.iter().all(|&key| fields.contains_key(key))
@@ -389,7 +302,7 @@ pub(crate) mod runtime {
                 && shards
                     .iter()
                     .all(|s| s.as_array().is_some_and(|a| seed_shard(a.len())))
-                && format!("{:x}", Sha256::digest(wire_json(group)?)) == *key;
+                && format!("{:x}", Sha256::digest(group_wire(group, quoted)?)) == *key;
             if !seed_group(matches, shards.len()) {
                 return Err("ValueError: invalid Actions shard ID".into());
             }
@@ -414,7 +327,7 @@ pub(crate) mod runtime {
         }) {
             return Err("ValueError: invalid Actions shard fingerprint".into());
         }
-        check_required(&record["required"], &order.required, entries, state)?;
+        check_required(&record["required"], &order.required, entries, state, quoted)?;
         if sources.len() != used.len()
             || sources
                 .iter()
@@ -425,29 +338,79 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn decode(bytes: &[u8], binding: &Value, state: &str) -> Result<Value> {
+    fn parse(input: &str) -> serde_json::Result<(Value, Order)> {
+        let mut decoder = serde_json::Deserializer::from_str(input);
+        let mut order = Order::default();
+        let record = Reader::Root(&mut order).deserialize(&mut decoder)?;
+        decoder.end()?;
+        Ok((record, order))
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Index {
+        record: Value,
+        quoted_layout: Option<Vec<String>>,
+    }
+
+    pub(crate) enum Plan {
+        Values(Value),
+        Wire(String),
+    }
+
+    impl Index {
+        pub(crate) fn plan(mut self, scope: Option<BTreeSet<String>>) -> Result<Plan> {
+            let entries = self.record["entries"].take();
+            let layout = self.record["layout"].take();
+            let Some(keys) = self.quoted_layout else {
+                return Ok(Plan::Values(
+                    serde_json::json!({"entries":entries,"layout":layout,"scope":scope}),
+                ));
+            };
+            // The original consumer decoded the plan after scope discovery.
+            // Layout order affects the byte column of its first invalid name.
+            // Valid entry keys and digests are ASCII, so their order cannot
+            // affect that offset. Required paths never cross this boundary.
+            let mut wire = format!(r#"{{"entries":{},"layout":{{"#, entries);
+            for (i, key) in keys.iter().enumerate() {
+                if i != 0 {
+                    wire.push(',');
+                }
+                wire.push_str(&serde_json::to_string(key)?);
+                wire.push(':');
+                wire.push_str(&group_wire(&layout[key], true)?);
+            }
+            wire.push_str(r#"},"scope":"#);
+            wire.push_str(&wire_json(&serde_json::to_value(scope)?)?);
+            wire.push('}');
+            Ok(Plan::Wire(wire))
+        }
+    }
+
+    fn index_from_bytes(bytes: &[u8], binding: &Value, state: &str) -> Result<Index> {
         if bytes.len() > LIMIT {
             return Err("ValueError: Actions shard index too large".into());
         }
-        let input = text(bytes)?;
-        let mut decoder = serde_json::Deserializer::from_str(&input);
-        let mut order = Order::default();
-        let record = Reader::Root(&mut order)
-            .deserialize(&mut decoder)
-            .and_then(|value| decoder.end().map(|_| value))
-            .map_err(|error| {
-                // A data error in the index reader comes from the pairs hook.
-                if error.is_data() {
-                    DUPLICATE.to_owned()
-                } else {
-                    diagnostic(&input, error, INCOMPATIBLE)
-                }
-            })?;
-        validate(&record, &order, binding, state)?;
-        Ok(record)
+        let input = json_input::text(bytes)?;
+        let ((record, order), quoted) = json_input::parse(&input, parse).map_err(|error| {
+            if error.is_data() {
+                DUPLICATE.to_owned()
+            } else {
+                diagnostic(&input, error, INCOMPATIBLE)
+            }
+        })?;
+        validate(&record, &order, binding, state, quoted)?;
+        Ok(Index {
+            record,
+            quoted_layout: quoted.then_some(order.layout),
+        })
     }
 
-    pub(crate) fn read(path: &Path, binding: &Value, state: &str) -> Result<Value> {
+    #[cfg(test)]
+    fn decode(bytes: &[u8], binding: &Value, state: &str) -> Result<Value> {
+        Ok(index_from_bytes(bytes, binding, state)?.record)
+    }
+
+    pub(crate) fn read(path: &Path, binding: &Value, state: &str) -> Result<Index> {
         // Path.is_file() follows a link to a regular file and treats other kinds as missing.
         if !path.is_file() {
             return Err("ValueError: Actions shard index missing".into());
@@ -458,7 +421,7 @@ pub(crate) mod runtime {
             .take(LIMIT as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|e| file_error(path.as_os_str(), e))?;
-        decode(&data, binding, state)
+        index_from_bytes(&data, binding, state)
     }
 
     #[cfg(test)]
@@ -727,6 +690,124 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn lone_escapes_defer_to_the_consumer_after_index_checks() -> Result<()> {
+            let mut record = index("complete");
+            let binding = record["binding"].clone();
+            let key = record["layout"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            record["required"][&key] = json!(["lib/NAME.olean"]);
+            let raw = record.to_string().replace("NAME", r"\ud800");
+            decode(raw.as_bytes(), &binding, "complete")?;
+            let bad_path = raw.replace("lib/", "lib/../");
+            assert_eq!(
+                decode(bad_path.as_bytes(), &binding, "complete")
+                    .unwrap_err()
+                    .to_string(),
+                r"ValueError: invalid member path: lib/../\ud800.olean"
+            );
+            let malformed = raw.replace(r"\ud800", r"\ud800\uZ000");
+            assert!(
+                decode(malformed.as_bytes(), &binding, "complete")
+                    .unwrap_err()
+                    .to_string()
+                    .contains(r"Invalid \uXXXX escape")
+            );
+            for escape in [r"\ud800", r"\uDCFE"] {
+                let encoded = record
+                    .to_string()
+                    .replace(r#""A""#, &format!(r#""A{escape}""#));
+                assert_eq!(
+                    decode(encoded.as_bytes(), &binding, "complete")
+                        .unwrap_err()
+                        .to_string(),
+                    "ValueError: invalid Actions shard ID"
+                );
+                let compact = format!(
+                    r#"[["A{}","\u03a9","\ud83d\ude00","\u007f"]]"#,
+                    escape.to_ascii_lowercase()
+                );
+                let digest = format!("{:x}", Sha256::digest(compact));
+                let fixed = encoded.replace(&key, &digest);
+                decode(fixed.as_bytes(), &binding, "complete")?;
+                let wrong = fixed.replace(&format!(r#""A{escape}":"#), r#""A":"#);
+                assert_eq!(
+                    decode(wrong.as_bytes(), &binding, "complete")
+                        .unwrap_err()
+                        .to_string(),
+                    "ValueError: invalid Actions source membership"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn plan_wire_keeps_literal_markers_backslashes_and_layout_order() -> Result<()> {
+            // Compact ASCII groups and consumer columns from the issued restore plan.
+            let plain = r#"[["A","\u03a9","\ud83d\ude00","\u007f"]]"#;
+            let first = format!(r#""{:x}":{plain}"#, Sha256::digest(plain));
+            for (escape, group, reason, columns) in [
+                (
+                    r"\ud800",
+                    r#"[["\ue000d800","\\ud800","\ue000\\\ud800","\ud800"]]"#,
+                    "unexpected end of hex escape",
+                    [551, 659],
+                ),
+                (
+                    r"\udcfe",
+                    r#"[["\ue000d800","\\ud800","\ue000\\\udcfe","\udcfe"]]"#,
+                    "lone leading surrogate in hex escape",
+                    [550, 658],
+                ),
+            ] {
+                let mut record = index("complete");
+                let key = format!("{:x}", Sha256::digest(group));
+                record["entries"][&key] = json!("2".repeat(64));
+                record["fingerprints"][&key] = json!("3".repeat(64));
+                for name in ["\u{e000}d800", r"\ud800", "\u{e000}\\LONE", "LONE"] {
+                    record["sources"][name] = json!("1".repeat(64));
+                }
+                record["layout"] = json!({});
+                let template = record
+                    .to_string()
+                    .replace("LONE", escape)
+                    .replace('\u{e000}', r"\uE000");
+                let mixed = format!(r#""{key}":{group}"#);
+                for (pairs, column) in [
+                    (format!("{mixed},{first}"), columns[0]),
+                    (format!("{first},{mixed}"), columns[1]),
+                ] {
+                    let layout = format!(r#""layout":{{{pairs}}}"#);
+                    // The layout contains real U+E000, the source keys use its escape.
+                    let raw =
+                        template.replace(r#""layout":{}"#, &layout.replace(r"\ue000", "\u{e000}"));
+                    let parsed = index_from_bytes(raw.as_bytes(), &record["binding"], "complete")?;
+                    let Plan::Wire(wire) = parsed.plan(None)? else {
+                        panic!("a lone escape must reach the plan consumer");
+                    };
+                    assert_eq!(
+                        wire,
+                        format!(
+                            r#"{{"entries":{},{layout},"scope":null}}"#,
+                            record["entries"]
+                        )
+                    );
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(wire.as_bytes())
+                            .unwrap_err()
+                            .to_string(),
+                        format!("{reason} at line 1 column {column}")
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
         fn unpaired_code_units_keep_string_and_json_errors_separate() {
             for input in [
                 b"\xff\xfe\"\x00\x00\xd8\"\x00".as_slice(),
@@ -813,7 +894,7 @@ pub(crate) mod runtime {
             let mut bytes = serde_json::to_vec(&record)?;
             bytes.resize(LIMIT, b' ');
             fs::write(&file, bytes)?;
-            assert_eq!(read(&link, binding, "complete")?, record);
+            assert_eq!(read(&link, binding, "complete")?.record, record);
             File::options()
                 .write(true)
                 .open(&file)?
@@ -823,7 +904,7 @@ pub(crate) mod runtime {
                 "ValueError: Actions shard index too large"
             );
             fs::write(&file, serde_json::to_vec(&record)?)?;
-            assert_eq!(read(&link, binding, "complete")?, record);
+            assert_eq!(read(&link, binding, "complete")?.record, record);
             fs::remove_dir_all(dir)?;
             Ok(())
         }

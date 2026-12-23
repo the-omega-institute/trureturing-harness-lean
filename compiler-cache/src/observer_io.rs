@@ -18,19 +18,23 @@ fn needs_ascii_escape(codepoint: u32) -> bool {
 #[cfg(not(verus_keep_ghost))]
 // Python's compact JSON encodes non-ASCII scalars as UTF-16 escape sequences.
 pub(crate) fn wire_json(value: &Value) -> Result<String> {
-    let serialized = serde_json::to_string(value)?;
+    Ok(ascii_json(&serde_json::to_string(value)?))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn ascii_json(serialized: &str) -> String {
     let mut encoded = String::with_capacity(serialized.len());
     for character in serialized.chars() {
         if needs_ascii_escape(character as u32) {
             use std::fmt::Write;
             for word in character.encode_utf16(&mut [0; 2]) {
-                write!(encoded, "\\u{word:04x}")?;
+                write!(encoded, "\\u{word:04x}").expect("writing to a String");
             }
         } else {
             encoded.push(character);
         }
     }
-    Ok(encoded)
+    encoded
 }
 
 #[cfg(not(verus_keep_ghost))]

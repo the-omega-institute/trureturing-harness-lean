@@ -468,8 +468,10 @@ pub(super) mod runtime {
                 return Ok(ExitCode::from(2));
             }
         };
-        let observed = match options.observe(root, state) {
-            Ok(value) => serde_json::from_value::<PlanInputs>(value)?,
+        use crate::actions_index::runtime::Plan;
+        let observed: PlanInputs = match options.observe(root, state) {
+            Ok(Plan::Values(value)) => serde_json::from_value(value)?,
+            Ok(Plan::Wire(wire)) => serde_json::from_slice(wire.as_bytes())?,
             Err(reason) => {
                 eprintln!("{reason}");
                 return Ok(ExitCode::FAILURE);

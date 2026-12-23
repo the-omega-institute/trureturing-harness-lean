@@ -15,16 +15,19 @@ jobs:
             elan: elan-x86_64-unknown-linux-gnu.tar.gz
             elan_sha256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
             asset: chrono-cache-linux-x86_64
+            inputs_sha256: 071697d1a71a0413eba643a0f8b605e1e399bebd97f4ed260b3bb00db28d1aa6
             sha256: 31ee20c6477fa07ae4661ba7137b90f640718ec6d321459f6c41ef67c00a38d8
           - runner: ubuntu-24.04-arm
             elan: elan-aarch64-unknown-linux-gnu.tar.gz
             elan_sha256: bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
             asset: chrono-cache-linux-aarch64
+            inputs_sha256: 17807ec5b5d01d3b7981b0c9a1bf7f6768f17b65b48cbbfcc19dc889b28ae9af
             sha256: cb195f3fe4a0624eaf0f03c5979becdc27bc7195f8559a134e116d6393786568
           - runner: macos-15
             elan: elan-aarch64-apple-darwin.tar.gz
             elan_sha256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
             asset: chrono-cache-macos-aarch64
+            inputs_sha256: aef11099cabe2dcd8a728ca39ddca3df978026370d118e88f49d3c4f9b73ed49
             sha256: be2d6967deba24f47b3a56f9be2709b88664007b91cadfdf8f581653f6918b8b
     runs-on: ${{ matrix.runner }}
     steps:
@@ -69,80 +72,36 @@ jobs:
             root=$(basename "$source" .rs)
             "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 "$source" -o "$RUNNER_TEMP/$root.rlib"
           done
-      - name: Read the pinned Lake publication and recovery modules
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing-tools
-          ref: 18c9edf43bf3facb18eee17d9a4d2ddb77bd3f46
-          path: publication-observations
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /tools/scripts/maintenance_log.py
-            /tools/scripts/report/lean-report-selection.py
-            /tools/scripts/worktree/lean_artifact_inventory.py
-            /tools/scripts/worktree/lean_cache.py
-            /tools/scripts/worktree/lean_cache_release.py
-            /tools/scripts/worktree/lean_cache_release_io.py
-            /tools/scripts/worktree/lean_cache_topology.py
-            /tools/scripts/worktree/lean_generation_objects.py
-            /tools/scripts/worktree/lean_compile_layers.py
-            /tools/scripts/worktree/lean_release_index.py
-            /tools/scripts/worktree/lean_release_sparse.py
-            /tools/scripts/worktree/lean_release_sparse_pack.py
-            /tools/scripts/worktree/lean_release_volume_remote.py
-            /tools/scripts/worktree/lean_release_volumes.py
-      - name: Read the pinned Actions checkpoint wire and Lake observations
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing-tools
-          ref: cb8eea76a0b8df1d1b8ab99f31ed1920b83c8787
-          path: checkpoint-observations
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /tools/scripts/maintenance_log.py
-            /tools/scripts/report/lean-report-selection.py
-            /tools/scripts/worktree/cache_material.py
-            /tools/scripts/worktree/lean_actions.py
-            /tools/scripts/worktree/lean_actions_shards.py
-            /tools/scripts/worktree/lean_artifact_inventory.py
-            /tools/scripts/worktree/lean_cache.py
-            /tools/scripts/worktree/lean_cache_release.py
-            /tools/scripts/worktree/lean_cache_release_io.py
-            /tools/scripts/worktree/lean_cache_shards.py
-            /tools/scripts/worktree/lean_cache_topology.py
-            /tools/scripts/worktree/lean_release_index.py
-      - name: Read the pinned scoped Lake seed inputs
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing-tools
-          ref: 3965a19507e1736dfd1a6239cd9b0d0b4c12df32
-          path: lake-seed-observations
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /tools/scripts/maintenance_log.py
-            /tools/scripts/report/lean-report-selection.py
-            /tools/scripts/worktree/
-            /tools/lean-inspector/
-            /tools/lean-inspector-reg/
-            /tools/lean-inspector-interface/
-      - name: Read the pinned historical benchmark issuer
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing-tools
-          ref: 2357651bf339ec2e691a62f4a8dc8445a09276d4
-          path: lake-seed-historical
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /tools/scripts/maintenance_log.py
-            /tools/scripts/report/lean-report-selection.py
-            /tools/scripts/worktree/
-            /tools/lean-inspector/
-            /tools/lean-inspector-reg/
-            /tools/lean-inspector-interface/
+      - name: Recover the pinned compiler inputs from Lean release 660
+        env:
+          PLANNER_ASSET: ${{ matrix.asset }}
+          INPUTS_SHA256: ${{ matrix.inputs_sha256 }}
+        run: |
+          stage="$RUNNER_TEMP/issued-compiler-inputs"
+          mkdir "$stage"
+          asset="trureturing-compiler-cache-${PLANNER_ASSET#chrono-cache-}.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiler-cache-v0.1.0-alpha.138.pr.660/$asset" \
+            --output "$stage/$asset"
+          echo "$INPUTS_SHA256  $stage/$asset" | shasum -a 256 --check
+          tar -xzf "$stage/$asset" -C "$stage" trureturing-compiler-cache/{SOURCE_COMMIT,lib}
+          issued="$stage/trureturing-compiler-cache"
+          test "$(cat "$issued/SOURCE_COMMIT")" = a0254e68a576c02faebd7299344d2fe224f1cb0f
+          mv "$issued/lib/publication" publication-observations
+          mv "$issued/lib/checkpoint" checkpoint-observations
+          # The issued Lake readers include installation patches. Recover the original
+          # observations for both the independent replay and the normal packager.
+          recover_issuer() {
+            mv "$issued/lib/lake-seed/$1" "$2"
+            (
+              cd "$2"
+              patch -R -f -p1 -F 0 -i "$GITHUB_WORKSPACE/compiler-cache/$3.patch"
+              cmp INPUTS.sha256 "$GITHUB_WORKSPACE/compiler-cache/$3.sha256"
+              shasum -a 256 --check INPUTS.sha256
+            )
+          }
+          recover_issuer 3965a19507e1736dfd1a6239cd9b0d0b4c12df32 lake-seed-observations lake-seed-inputs
+          recover_issuer 2357651bf339ec2e691a62f4a8dc8445a09276d4 lake-seed-historical lake-seed-historical
       - name: Package the installed fetch command and admission inputs
         env:
           PLANNER_ASSET: ${{ matrix.asset }}
@@ -248,6 +207,7 @@ jobs:
           install_root="$RUNNER_TEMP/catalog-install"
           mkdir -p "$install_root"
           tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
+          LAKE_SEED_CURRENT="$PWD/lake-seed-observations" \
           COMPILER_CACHE_PACKAGE="$install_root/trureturing-compiler-cache" \
             cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
               --ignored --exact installed::catalog --nocapture

@@ -3714,6 +3714,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/lake_seed.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/package_replays.rs"
         }
       ],
       "verification": {

@@ -543,7 +543,11 @@ pub(crate) mod runtime {
                 .flatten()
         }
 
-        fn quote_words(mut input: &str, mut raw: &[(usize, u16)]) -> Option<String> {
+        fn quote_words(
+            mut input: &str,
+            mut raw: &[(usize, u16)],
+            positions: bool,
+        ) -> Option<String> {
             use std::fmt::Write;
             let size = input.len();
             let mut found = false;
@@ -552,7 +556,9 @@ pub(crate) mod runtime {
                 out.push_str(&input[..i]);
                 input = &input[i..];
                 if let Some(rest) = input.strip_prefix(MARKER) {
-                    if let Some((&(_, word), next)) = raw
+                    if positions {
+                        out.push(MARKER);
+                    } else if let Some((&(_, word), next)) = raw
                         .split_first()
                         .filter(|((offset, _), _)| *offset == size - input.len())
                     {
@@ -583,7 +589,11 @@ pub(crate) mod runtime {
                 }
                 if matches!(word, 0xd800..=0xe000) {
                     found |= word != 0xe000;
-                    write!(out, "{MARKER}{word:04x}").expect("writing to a String");
+                    if positions {
+                        out.push_str(r"\u0000");
+                    } else {
+                        write!(out, "{MARKER}{word:04x}").expect("writing to a String");
+                    }
                 } else {
                     out.push_str(&input[..6]);
                 }
@@ -627,44 +637,37 @@ pub(crate) mod runtime {
         ) -> serde_json::Result<(T, bool)> {
             let input = &*text.value;
             let raw = &text.raw;
-            if !raw.is_empty() {
-                let quoted = quote_words(input, raw).expect("raw words have markers");
-                return read(&quoted).map(|value| (value, true)).map_err(|error| {
-                    if error.is_data() {
-                        return error;
-                    }
-                    // Locate syntax errors before expanding each word to five characters.
-                    read(input).err().filter(|e| !e.is_data()).unwrap_or(error)
-                });
-            }
-            match read(input) {
-                Ok(value) => Ok((value, false)),
-                Err(error) => {
-                    if error.is_data() {
-                        return Err(error);
-                    }
-                    if let Some(escaped) = quote_words(input, &[]) {
-                        return read(&escaped).map(|value| (value, true)).map_err(|error| {
-                            if error.is_data() {
-                                return error;
-                            }
-                            serde_json::from_str::<serde::de::IgnoredAny>(input)
-                                .err()
-                                .unwrap_or(error)
-                        });
-                    }
-                    Err(error)
+            let quoted = if raw.is_empty() {
+                match read(input) {
+                    Ok(value) => return Ok((value, false)),
+                    Err(error) if error.is_data() => return Err(error),
+                    Err(error) => quote_words(input, raw, false).ok_or(error)?,
                 }
-            }
+            } else {
+                quote_words(input, raw, false).expect("raw words have markers")
+            };
+            read(&quoted).map(|value| (value, true)).map_err(|error| {
+                if error.is_data() {
+                    return error;
+                }
+                // Keep the original UTF-8 byte positions when locating a later
+                // syntax error. Mask an unpaired escape with a six-byte escape
+                // only for this diagnostic. Raw words already occupy one scalar.
+                let at = quote_words(input, raw, true);
+                serde_json::from_str::<serde_json::Value>(at.as_deref().unwrap_or(input))
+                    .err()
+                    .unwrap_or(error)
+            })
         }
     }
 
     fn inventory(bytes: &[u8]) -> Result<(Value, bool)> {
         let text = json_input::text(bytes)?;
-        Ok(
-            json_input::parse(&text, |s| serde_json::from_str::<Value>(s))
-                .map_err(|e| diagnostic(&text, e, "invalid inventory string"))?,
-        )
+        Ok(json_input::parse(&text, |s| {
+            let (wire, _) = observer_numbers(s);
+            serde_json::from_str::<Value>(&wire)
+        })
+        .map_err(|e| diagnostic(&text, e, "invalid inventory string"))?)
     }
 
     // A JSON path keeps its original spelling in the digest. Only the
@@ -1303,8 +1306,10 @@ pub(crate) mod runtime {
 
     // serde handles strings, numeric syntax and the full document. Preserve
     // Python-only or lossy numbers for repr in the visitor's encounter order.
-    // Padding keeps error offsets stable. Zero is never a valid path or version.
-    fn registration_numbers(input: &str) -> (String, Vec<Option<&str>>) {
+    // Inventory only observes type and truthiness. A padded numeric token
+    // preserves both and keeps offsets stable. Registration restores the repr
+    // before schema and path checks, including nested numbers.
+    fn observer_numbers(input: &str) -> (String, Vec<Option<&str>>) {
         let mut wire = input.to_owned();
         let mut numbers = Vec::new();
         let mut rest = input;
@@ -1347,7 +1352,12 @@ pub(crate) mod runtime {
                     continue;
                 }
             };
-            wire.replace_range(start..start + end, &format!("{:<end$}", 0));
+            let token = match repr {
+                "0" => "0",
+                "inf" | "-inf" | "nan" => "2.0",
+                _ => "2",
+            };
+            wire.replace_range(start..start + end, &format!("{token:<end$}"));
             numbers.push(Some(repr));
         }
         (wire, numbers)
@@ -1487,7 +1497,7 @@ pub(crate) mod runtime {
         const FILE: &str = "Meta/ci-cache-paths.json";
         check_filemap(root, FILE)?;
         let text = json_text(&root.join(FILE))?;
-        let (wire, numbers) = registration_numbers(&text);
+        let (wire, numbers) = observer_numbers(&text);
         let (mut manifest, escaped) = json_input::parse(&json_input::plain(&wire), |s| {
             serde_json::from_str::<Registration>(s)
         })

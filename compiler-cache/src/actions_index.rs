@@ -44,13 +44,13 @@ fn positive_id(value: &[u8]) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{compatible, coverage, positive_id};
-    use crate::actions_identity::runtime::{diagnostic, file_error, syntax_error};
+    use crate::actions_identity::runtime::{diagnostic, file_error, json_input};
     use crate::legacy_seed::{seed_group, seed_shard};
     use crate::observer_io::wire_json;
+    use json_input::{MARKER, display_path};
     use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
     use serde_json::{Map, Value};
     use sha2::{Digest, Sha256};
-    use std::borrow::Cow;
     use std::collections::BTreeSet;
     use std::fmt;
     use std::fs::File;
@@ -155,114 +155,6 @@ pub(crate) mod runtime {
         }
     }
 
-    fn unicode_error(codec: &str, bytes: &[u8], start: usize, len: usize, reason: &str) -> String {
-        let detail = if len == 1 {
-            format!("byte 0x{:02x} in position {start}", bytes[start])
-        } else {
-            format!("bytes in position {start}-{}", start + len - 1)
-        };
-        format!("UnicodeDecodeError: '{codec}' codec can't decode {detail}: {reason}")
-    }
-
-    // json.loads(bytes) recognizes a BOM and the zero bytes of a UTF-16/32 prefix.
-    fn text(bytes: &[u8]) -> Result<Cow<'_, str>> {
-        let (width, little, data) = match bytes {
-            [0, 0, 0xfe, 0xff, rest @ ..] => (4, false, rest),
-            [0xff, 0xfe, 0, 0, rest @ ..] => (4, true, rest),
-            [0xfe, 0xff, rest @ ..] => (2, false, rest),
-            [0xff, 0xfe, rest @ ..] => (2, true, rest),
-            [0, 0, _, _, ..] => (4, false, bytes),
-            [_, 0, 0, 0, ..] => (4, true, bytes),
-            [0, _, _, _, ..] | [0, _] => (2, false, bytes),
-            [_, 0, _, _, ..] | [_, 0] => (2, true, bytes),
-            _ => {
-                let utf8 = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-                let text = std::str::from_utf8(utf8).map_err(|error| {
-                    let start = error.valid_up_to();
-                    if matches!(utf8[start..], [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..]) {
-                        if let Ok(before) = std::str::from_utf8(&utf8[..start]) {
-                            return syntax_error(before, before.len(), true, INCOMPATIBLE);
-                        }
-                    }
-                    let reason = match error.error_len() {
-                        None => "unexpected end of data",
-                        Some(_) if matches!(utf8[start], 0xc2..=0xf4) => {
-                            "invalid continuation byte"
-                        }
-                        Some(_) => "invalid start byte",
-                    };
-                    let len = error.error_len().unwrap_or(utf8.len() - start);
-                    let mut message = unicode_error("utf-8", utf8, start, len, reason);
-                    if utf8.len() != bytes.len() {
-                        message.push_str("\ndecoding with 'utf-8-sig' codec failed");
-                    }
-                    message
-                })?;
-                return Ok(Cow::Borrowed(text));
-            }
-        };
-        let failure = |start, len, reason: &str| {
-            let codec = match (width, little) {
-                (2, true) => "utf-16-le",
-                (2, false) => "utf-16-be",
-                (_, true) => "utf-32-le",
-                (_, false) => "utf-32-be",
-            };
-            let mut message = unicode_error(codec, bytes, start, len, reason);
-            if data.len() == bytes.len() {
-                message.push_str(&format!("\ndecoding with '{codec}' codec failed"));
-            }
-            message
-        };
-        if !data.len().is_multiple_of(width) {
-            let rest = data.len() % width;
-            return Err(failure(bytes.len() - rest, rest, "truncated data").into());
-        }
-        let mut decoded = String::new();
-        if width == 2 {
-            let words = data.chunks_exact(2).map(|pair| {
-                let word = [pair[0], pair[1]];
-                if little {
-                    u16::from_le_bytes(word)
-                } else {
-                    u16::from_be_bytes(word)
-                }
-            });
-            for ch in char::decode_utf16(words) {
-                match ch {
-                    Ok(ch) => decoded.push(ch),
-                    Err(_) => {
-                        return Err(
-                            syntax_error(&decoded, decoded.len(), true, INCOMPATIBLE).into()
-                        );
-                    }
-                }
-            }
-        } else {
-            for (i, chunk) in data.chunks_exact(4).enumerate() {
-                let word = chunk.try_into()?;
-                let scalar = if little {
-                    u32::from_le_bytes(word)
-                } else {
-                    u32::from_be_bytes(word)
-                };
-                match char::try_from(scalar) {
-                    Ok(ch) => decoded.push(ch),
-                    Err(_) if scalar <= 0x10ffff => {
-                        return Err(
-                            syntax_error(&decoded, decoded.len(), true, INCOMPATIBLE).into()
-                        );
-                    }
-                    Err(_) => {
-                        let start = bytes.len() - data.len() + i * 4;
-                        return Err(failure(start, 4, "code point not in range(0x110000)").into());
-                    }
-                }
-            }
-        }
-        Ok(Cow::Owned(decoded))
-    }
-
     fn owner_valid(owner: &Value) -> bool {
         owner.as_object().is_some_and(|fields| fields.len() == 4)
             && owner["commit"].as_str().is_some_and(|id| {
@@ -306,63 +198,6 @@ pub(crate) mod runtime {
         compatible(exact, state == "complete", runtime, legacy)
     }
 
-    // Python accepts lone UTF-16 escapes as string data. On a failed
-    // decode only, quote those words into the scalar range. Quote the marker
-    // itself in both spellings so a real name cannot alias a surrogate.
-    const MARKER: char = '\u{e000}';
-
-    fn escaped_word(input: &str) -> Option<u16> {
-        let digits = input.strip_prefix(r"\u")?.get(..4)?;
-        digits
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-            .then(|| u16::from_str_radix(digits, 16).ok())
-            .flatten()
-    }
-
-    fn quote_words(mut input: &str) -> Option<String> {
-        use std::fmt::Write;
-        let mut found = false;
-        let mut out = String::with_capacity(input.len());
-        while let Some(i) = input.find(['\\', MARKER]) {
-            out.push_str(&input[..i]);
-            input = &input[i..];
-            if let Some(rest) = input.strip_prefix(MARKER) {
-                out.push_str("\u{e000}e000");
-                input = rest;
-                continue;
-            }
-            if input.starts_with(r"\\") {
-                out.push_str(r"\\");
-                input = &input[2..];
-                continue;
-            }
-            let Some(word) = escaped_word(input) else {
-                out.push('\\');
-                input = &input[1..];
-                continue;
-            };
-            let high = matches!(word, 0xd800..=0xdbff);
-            if high && matches!(escaped_word(&input[6..]), Some(0xdc00..=0xdfff)) {
-                out.push_str(&input[..12]);
-                input = &input[12..];
-                continue;
-            }
-            if matches!(word, 0xd800..=0xe000) {
-                found |= word != 0xe000;
-                write!(out, "{MARKER}{word:04x}").expect("writing to a String");
-            } else {
-                out.push_str(&input[..6]);
-            }
-            input = &input[6..];
-        }
-        if !found {
-            return None;
-        }
-        out.push_str(input);
-        Some(out)
-    }
-
     fn group_wire(group: &Value, quoted: bool) -> Result<String> {
         if !quoted {
             return wire_json(group);
@@ -371,24 +206,6 @@ pub(crate) mod runtime {
         // backslash followed by 'u' in a module name stays double escaped.
         let encoded = serde_json::to_string(group)?.replace(MARKER, r"\u");
         Ok(crate::observer_io::ascii_json(&encoded))
-    }
-
-    fn display_path(name: &str, quoted: bool) -> String {
-        if !quoted {
-            return name.to_owned();
-        }
-        let mut parts = name.split(MARKER);
-        let mut shown = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
-            if let Some(rest) = part.strip_prefix("e000") {
-                shown.push(MARKER);
-                shown.push_str(rest);
-            } else {
-                shown.push_str(r"\u");
-                shown.push_str(part);
-            }
-        }
-        shown
     }
 
     fn check_required(
@@ -573,26 +390,14 @@ pub(crate) mod runtime {
         if bytes.len() > LIMIT {
             return Err("ValueError: Actions shard index too large".into());
         }
-        let input = text(bytes)?;
-        let mut quoted = false;
-        let (record, order) = parse(&input)
-            .or_else(|error| {
-                if error.is_data() {
-                    return Err(error);
-                }
-                if let Some(escaped) = quote_words(&input) {
-                    quoted = true;
-                    return parse(&escaped);
-                }
-                Err(error)
-            })
-            .map_err(|error| {
-                if error.is_data() {
-                    DUPLICATE.to_owned()
-                } else {
-                    diagnostic(&input, error, INCOMPATIBLE)
-                }
-            })?;
+        let input = json_input::text(bytes)?;
+        let ((record, order), quoted) = json_input::parse(&input, parse).map_err(|error| {
+            if error.is_data() {
+                DUPLICATE.to_owned()
+            } else {
+                diagnostic(&input, error, INCOMPATIBLE)
+            }
+        })?;
         validate(&record, &order, binding, state, quoted)?;
         Ok(Index {
             record,

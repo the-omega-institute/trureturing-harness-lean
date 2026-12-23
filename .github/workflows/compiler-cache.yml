@@ -207,6 +207,7 @@ jobs:
           install_root="$RUNNER_TEMP/catalog-install"
           mkdir -p "$install_root"
           tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
+          LAKE_SEED_CURRENT="$PWD/lake-seed-observations" \
           COMPILER_CACHE_PACKAGE="$install_root/trureturing-compiler-cache" \
             cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
               --ignored --exact installed::catalog --nocapture

@@ -502,7 +502,12 @@ pub(super) mod runtime {
             .as_bool()
             .ok_or("missing installation mode")?;
         let readers = install_readers(selected.len());
-        send(writer, &json!({"entries": selected, "readers": readers}))?;
+        // Both reply envelopes keep the observer's call sites intact. Python
+        // includes the exact expressions in the action's forwarded errors.
+        send(
+            writer,
+            &json!({"entries":{"payloads":selected, "readers":readers}}),
+        )?;
         let staged = receive(reader)?;
         let verified: Fields<Option<String>> = serde_json::from_value(staged["verified"].clone())?;
         if !verified.keys().eq(selected.keys()) {
@@ -527,7 +532,7 @@ pub(super) mod runtime {
         );
         send(
             writer,
-            &json!({"install":outcome.commit, "write_marker":outcome.write_marker}),
+            &json!({"install":outcome.commit, "result":{"write_marker":outcome.write_marker}}),
         )?;
         let timing = receive(reader)?;
         let result = json!({"available":outcome.restored, "missing":missing,
@@ -570,6 +575,11 @@ pub(super) mod runtime {
             for (line, excerpt) in [
                 (81, r#"raise ValueError("Actions shard index missing")"#),
                 (
+                    87,
+                    r#"selected = exchange({"plan": observed, "require_complete": options.require_complete})["entries"]"#,
+                ),
+                (92, r#"summary = exchange({"verified": {}})["result"]"#),
+                (
                     200,
                     "return installer(workspace, state, options, requested, plan_inputs)",
                 ),
@@ -608,8 +618,8 @@ pub(super) mod runtime {
                 let expected = json!({"available":restored,"missing":missing,
                                       "requested":3,"complete":complete});
                 assert_eq!(result, expected);
-                let selection = json!({"entries":entries,"readers":3});
-                let decision = json!({"install":install,"write_marker":false});
+                let selection = json!({"entries":{"payloads":entries,"readers":3}});
+                let decision = json!({"install":install,"result":{"write_marker":false}});
                 assert_eq!(output, format!("{selection}\n{decision}\n").as_bytes());
                 assert_eq!(
                     receipt,
@@ -650,9 +660,12 @@ pub(super) mod runtime {
                 let mut replies = output.as_slice();
                 assert_eq!(
                     receive(&mut replies).unwrap(),
-                    json!({"entries":entries, "readers":workers})
+                    json!({"entries":{"payloads":entries, "readers":workers}})
                 );
-                assert_eq!(receive(&mut replies).unwrap()["write_marker"], marker);
+                assert_eq!(
+                    receive(&mut replies).unwrap()["result"]["write_marker"],
+                    marker
+                );
                 assert!(replies.is_empty());
                 assert_eq!(result["requested"], requested);
                 assert!(result.get("write_marker").is_none());

@@ -84,7 +84,7 @@ pub fn installation(
     readers == (if requested < 4 { requested } else { 4 }),
     (readers == 0) == (requested == 0),
 ))]
-fn install_readers(requested: usize) -> usize {
+pub(crate) fn install_readers(requested: usize) -> usize {
     if requested < 4 { requested } else { 4 }
 }
 
@@ -503,12 +503,31 @@ pub(super) mod runtime {
         )?;
         let staged = receive(reader)?;
         let verified: Fields<Option<String>> = serde_json::from_value(staged["verified"].clone())?;
+        let decision = decide_install(&selected, &verified, required, complete, scoped)?;
+        send(writer, &decision.reply())?;
+        let timing = receive(reader)?;
+        Ok(decision.finish(timing))
+    }
+
+    struct PendingInstall<'a> {
+        outcome: super::InstallOutcome,
+        requested: usize,
+        missing: BTreeSet<&'a String>,
+    }
+
+    fn decide_install<'a>(
+        selected: &'a Fields<String>,
+        verified: &Fields<Option<String>>,
+        required: bool,
+        complete: bool,
+        scoped: bool,
+    ) -> Result<PendingInstall<'a>, Box<dyn Error>> {
         if !verified.keys().eq(selected.keys()) {
             return Err("physical shard observations differ from the restore plan".into());
         }
         let mut available = BTreeSet::new();
         let mut missing = BTreeSet::new();
-        for (key, digest) in &selected {
+        for (key, digest) in selected {
             if verified[key].as_ref() == Some(digest) {
                 available.insert(digest);
             } else {
@@ -523,17 +542,31 @@ pub(super) mod runtime {
             complete,
             scoped,
         );
-        send(
-            writer,
-            &json!({"install":outcome.commit, "result":{"write_marker":outcome.write_marker}}),
-        )?;
-        let timing = receive(reader)?;
-        let result = json!({"available":outcome.restored, "missing":missing,
-                            "requested":selected.len(), "complete":outcome.complete});
-        let receipt = json!({"layer":"shards", "status":"restore", "complete":outcome.complete,
-                             "restored":outcome.restored, "missing":missing.len(), "requested":selected.len(),
+        Ok(PendingInstall {
+            outcome,
+            requested: selected.len(),
+            missing,
+        })
+    }
+
+    impl PendingInstall<'_> {
+        fn reply(&self) -> Value {
+            json!({"install":self.outcome.commit, "result":{"write_marker":self.outcome.write_marker}})
+        }
+
+        fn finish(self, timing: Value) -> (Value, Value) {
+            let Self {
+                outcome,
+                missing,
+                requested,
+            } = self;
+            let result = json!({"available":outcome.restored, "missing":missing,
+                            "requested":requested, "complete":outcome.complete});
+            let receipt = json!({"layer":"shards", "status":"restore", "complete":outcome.complete,
+                             "restored":outcome.restored, "missing":missing.len(), "requested":requested,
                              "extract_seconds":timing["extract_seconds"], "install_seconds":timing["install_seconds"]});
-        Ok((result, receipt))
+            (result, receipt)
+        }
     }
 
     #[cfg(test)]
@@ -663,6 +696,62 @@ pub(super) mod runtime {
                 assert_eq!(result["requested"], requested);
                 assert!(result.get("write_marker").is_none());
             }
+        }
+
+        #[test]
+        fn private_observations_feed_the_same_install_decision_and_timing_barrier()
+        -> Result<(), Box<dyn Error>> {
+            use crate::actions_stage::runtime::{Stage, observe_batch};
+            use flate2::{Compression, write::GzEncoder};
+            use std::fs;
+            let root = std::env::temp_dir().join(format!("physical-{}", uuid::Uuid::new_v4()));
+            let payload = root.join("build/lean-cache/shards/payload");
+            fs::create_dir_all(&payload)?;
+            let result = (|| -> Result<(), Box<dyn Error>> {
+                let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+                let mut header = tar::Header::new_ustar();
+                header.set_mode(0o644);
+                header.set_size(1);
+                header.set_cksum();
+                tar.append_data(&mut header, "lib/A", &b"a"[..])?;
+                let bytes = tar.into_inner()?.finish()?;
+                let digest = format!("{:x}", Sha256::digest(&bytes));
+                fs::write(payload.join(format!("{digest}.tar.gz")), bytes)?;
+                let missing = "f".repeat(64);
+                let selected =
+                    Fields::from([("group".into(), digest), ("extras".into(), missing.clone())]);
+                let stage = Stage {
+                    workspace: &root,
+                    preparation: None,
+                    unpacked: &root.join("private"),
+                    registrations: &[".lake/build/lib".into()],
+                    required: &json!({"group":["lib/A"]}),
+                    continuation: true,
+                };
+                let staged = observe_batch(&stage, &selected)?;
+                let timing = json!({"extract_seconds":0.75,"install_seconds":0.5});
+                for required in [false, true] {
+                    let pending =
+                        decide_install(&selected, &staged.verified, required, false, false)?;
+                    assert_eq!(
+                        pending.reply(),
+                        json!({"install":!required,"result":{"write_marker":!required}})
+                    );
+                    let request = json!({"plan":{"entries":selected,"layout":{},"scope":null},"require_complete":required});
+                    let response = json!({"verified":staged.verified});
+                    let input = format!("{request}\n{response}\n{timing}\n");
+                    let mut replies = Vec::new();
+                    let observed = authorize_install(&mut input.as_bytes(), &mut replies, false)?;
+                    assert_eq!(observed, pending.finish(timing.clone()));
+                    assert_eq!(observed.0["missing"], json!([missing]));
+                    assert_eq!(observed.1["install_seconds"], 0.5);
+                    assert_eq!(observed.1["restored"], if required { 0 } else { 1 });
+                }
+                assert!(!root.join(".lake/build").exists());
+                Ok(())
+            })();
+            fs::remove_dir_all(root)?;
+            result
         }
 
         #[test]

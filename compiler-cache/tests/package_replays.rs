@@ -796,10 +796,13 @@ fi"#,
                 String::from_utf8(out.stderr).unwrap()
             };
             // Targets are opened before registration, the index after it.
-            assert!(run(&targets).ends_with("No such file or directory: 'scope\\udcff'\n"));
+            assert_eq!(
+                run(&targets),
+                "FileNotFoundError: [Errno 2] No such file or directory: 'scope\\udcff'\n"
+            );
             assert!(!root.join("registered").exists());
             let missing = run(&[]);
-            assert!(missing.contains("Actions shard index missing"), "{missing}");
+            assert_eq!(missing, "ValueError: Actions shard index missing\n");
             fs::remove_file(root.join("registered")).unwrap();
         }
     }
@@ -971,7 +974,16 @@ cat headers.json
                     }
                     Err((_, diagnostic)) => {
                         assert!(output.stdout.is_empty(), "{context}");
-                        assert!(stderr.trim_end().ends_with(diagnostic), "{context}");
+                        if label == "package" && output.status.code() == Some(1) {
+                            assert_eq!(stderr, format!("{diagnostic}\n"), "{context}");
+                        } else {
+                            // The standalone script runs as __main__. The #296 binary
+                            // imports its exception from lean_actions_shards.
+                            let suffix = diagnostic
+                                .strip_prefix("lean_actions_shards.")
+                                .unwrap_or(diagnostic);
+                            assert!(stderr.trim_end().ends_with(suffix), "{context}");
+                        }
                     }
                 }
             }
@@ -1028,6 +1040,11 @@ cat headers.json
             assert_eq!(out.stdout, b"{}\n");
         }
         fs::write(root.join("empty.txt"), "").unwrap();
+        compare(
+            &["--index=./index.json/", "--targets-file=empty.txt/."],
+            Ok(json!({})),
+            "",
+        );
         compare(&["--targets-file", "empty.txt"], Ok(json!({})), "");
         fs::write(root.join("targets"), " \n\t\u{3000}").unwrap();
         compare(&["--targets-file", "targets"], Ok(json!({})), "");
@@ -1082,24 +1099,33 @@ cat headers.json
         fs::write(headers, broken.to_string()).unwrap();
         compare(
             &["--target", "D5.Unknown"],
-            Err((1, "invalid Lean module header for D5.Other: ['parse']")),
+            Err((
+                1,
+                "ValueError: invalid Lean module header for D5.Other: ['parse']",
+            )),
             &query,
         );
         fs::rename(&index, root.join("previous.json")).unwrap();
         compare(
             &["--target", "D5.Unknown"],
-            Err((1, "Actions shard index missing")),
+            Err((1, "ValueError: Actions shard index missing")),
             "",
         );
         record["binding"]["execution"] = json!("unexpected");
         save(&record);
-        let incompatible = Err((1, "incompatible Actions shard index binding"));
+        let incompatible = Err((
+            1,
+            "lean_actions_shards.IncompatibleShardBinding: incompatible Actions shard index binding",
+        ));
         compare(&[], incompatible.clone(), "");
         compare(&["--targets-file", "empty.txt"], incompatible.clone(), "");
         compare(&["--target", "D5.Unknown"], incompatible, "");
         compare(
             &["--targets-file", "missing.txt"],
-            Err((1, "No such file or directory: 'missing.txt'")),
+            Err((
+                1,
+                "FileNotFoundError: [Errno 2] No such file or directory: 'missing.txt'",
+            )),
             "",
         );
         compare(

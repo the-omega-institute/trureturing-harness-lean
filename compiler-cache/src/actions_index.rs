@@ -44,6 +44,7 @@ fn positive_id(value: &[u8]) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{compatible, coverage, positive_id};
+    use crate::actions_identity::runtime::file_error;
     use crate::legacy_seed::{seed_group, seed_shard};
     use crate::observer_io::wire_json;
     use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -58,7 +59,8 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const LIMIT: usize = 32 * 1024 * 1024;
-    const DUPLICATE: &str = "duplicate Actions shard index field";
+    const INCOMPATIBLE: &str = "ValueError: incompatible Actions shard index";
+    const DUPLICATE: &str = "ValueError: duplicate Actions shard index field";
     const FIELDS: [&str; 8] = [
         "binding",
         "state",
@@ -153,6 +155,15 @@ pub(crate) mod runtime {
         }
     }
 
+    fn unicode_error(codec: &str, bytes: &[u8], start: usize, len: usize, reason: &str) -> String {
+        let detail = if len == 1 {
+            format!("byte 0x{:02x} in position {start}", bytes[start])
+        } else {
+            format!("bytes in position {start}-{}", start + len - 1)
+        };
+        format!("UnicodeDecodeError: '{codec}' codec can't decode {detail}: {reason}")
+    }
+
     // json.loads(bytes) recognizes a BOM and the zero bytes of a UTF-16/32 prefix.
     fn text(bytes: &[u8]) -> Result<Cow<'_, str>> {
         let (width, little, data) = match bytes {
@@ -166,11 +177,46 @@ pub(crate) mod runtime {
             [_, 0, _, _, ..] | [_, 0] => (2, true, bytes),
             _ => {
                 let utf8 = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-                return Ok(Cow::Borrowed(std::str::from_utf8(utf8)?));
+                let text = std::str::from_utf8(utf8).map_err(|error| {
+                    let start = error.valid_up_to();
+                    if matches!(utf8[start..], [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..]) {
+                        if let Ok(before) = std::str::from_utf8(&utf8[..start]) {
+                            return syntax_error(before, before.len(), true);
+                        }
+                    }
+                    let reason = match error.error_len() {
+                        None => "unexpected end of data",
+                        Some(_) if matches!(utf8[start], 0xc2..=0xf4) => {
+                            "invalid continuation byte"
+                        }
+                        Some(_) => "invalid start byte",
+                    };
+                    let len = error.error_len().unwrap_or(utf8.len() - start);
+                    let mut message = unicode_error("utf-8", utf8, start, len, reason);
+                    if utf8.len() != bytes.len() {
+                        message.push_str("\ndecoding with 'utf-8-sig' codec failed");
+                    }
+                    message
+                })?;
+                return Ok(Cow::Borrowed(text));
             }
         };
+        let failure = |start, len, reason: &str| {
+            let codec = match (width, little) {
+                (2, true) => "utf-16-le",
+                (2, false) => "utf-16-be",
+                (_, true) => "utf-32-le",
+                (_, false) => "utf-32-be",
+            };
+            let mut message = unicode_error(codec, bytes, start, len, reason);
+            if data.len() == bytes.len() {
+                message.push_str(&format!("\ndecoding with '{codec}' codec failed"));
+            }
+            message
+        };
         if !data.len().is_multiple_of(width) {
-            return Err("truncated data".into());
+            let rest = data.len() % width;
+            return Err(failure(bytes.len() - rest, rest, "truncated data").into());
         }
         let mut decoded = String::new();
         if width == 2 {
@@ -183,87 +229,35 @@ pub(crate) mod runtime {
                 }
             });
             for ch in char::decode_utf16(words) {
-                decoded.push(ch?);
+                match ch {
+                    Ok(ch) => decoded.push(ch),
+                    Err(_) => return Err(syntax_error(&decoded, decoded.len(), true).into()),
+                }
             }
         } else {
-            for chunk in data.chunks_exact(4) {
+            for (i, chunk) in data.chunks_exact(4).enumerate() {
                 let word = chunk.try_into()?;
                 let scalar = if little {
                     u32::from_le_bytes(word)
                 } else {
                     u32::from_be_bytes(word)
                 };
-                decoded.push(char::try_from(scalar)?);
+                match char::try_from(scalar) {
+                    Ok(ch) => decoded.push(ch),
+                    Err(_) if scalar <= 0x10ffff => {
+                        return Err(syntax_error(&decoded, decoded.len(), true).into());
+                    }
+                    Err(_) => {
+                        let start = bytes.len() - data.len() + i * 4;
+                        return Err(failure(start, 4, "code point not in range(0x110000)").into());
+                    }
+                }
             }
         }
         Ok(Cow::Owned(decoded))
     }
 
-    fn diagnostic(input: &str, error: serde_json::Error) -> String {
-        let message = error.to_string();
-        if message.starts_with(DUPLICATE) {
-            return DUPLICATE.to_owned();
-        }
-        // JSONDecodeError positions count characters, serde_json columns count bytes.
-        let mut offset = if error.is_eof() {
-            input.len()
-        } else {
-            let start = input
-                .split_inclusive('\n')
-                .take(error.line().saturating_sub(1))
-                .map(str::len)
-                .sum::<usize>();
-            input.floor_char_boundary(start + error.column().saturating_sub(1))
-        };
-        // Python points at the opening quote for a truncated string. At object EOF
-        // the last completed string can be either a key or a value.
-        let unterminated = message.starts_with("EOF while parsing a string");
-        let mut key_without_colon = false;
-        if unterminated
-            || (message.starts_with("EOF while parsing an object")
-                && input.trim_end().ends_with('"'))
-        {
-            let mut quoted = false;
-            let mut escaped = false;
-            let mut start = 0;
-            for (i, b) in input.bytes().enumerate() {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    if !quoted {
-                        start = i;
-                    }
-                    quoted = !quoted;
-                }
-            }
-            if unterminated {
-                offset = start;
-            } else {
-                key_without_colon = input[..start].trim_end().ends_with(['{', ',']);
-            }
-        }
-        let before = &input[..offset];
-        let problem = if unterminated {
-            "Unterminated string starting at"
-        } else if message.starts_with("key must be a string")
-            || (error.is_eof() && before.trim_end().ends_with('{'))
-        {
-            "Expecting property name enclosed in double quotes"
-        } else if message.starts_with("expected value")
-            || message.starts_with("EOF while parsing a value")
-        {
-            "Expecting value"
-        } else if message.starts_with("trailing characters") {
-            "Extra data"
-        } else if message.starts_with("expected `:`") || key_without_colon {
-            "Expecting ':' delimiter"
-        } else if message.starts_with("expected `,`") || error.is_eof() {
-            "Expecting ',' delimiter"
-        } else {
-            return message;
-        };
+    fn json_error(before: &str, problem: &str) -> String {
         let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
         let column = before
             .rsplit('\n')
@@ -273,8 +267,131 @@ pub(crate) mod runtime {
             .count()
             + 1;
         format!(
-            "{problem}: line {line} column {column} (char {})",
+            "json.decoder.JSONDecodeError: {problem}: line {line} column {column} (char {})",
             before.chars().count()
+        )
+    }
+
+    fn diagnostic(input: &str, error: serde_json::Error) -> String {
+        // The pairs hook is the only data error raised by Reader. A syntax
+        // error before the end of that object still precedes duplicate keys.
+        if error.is_data() {
+            return DUPLICATE.to_owned();
+        }
+        let offset = if error.is_eof() {
+            input.len()
+        } else {
+            let start = input
+                .split_inclusive('\n')
+                .take(error.line().saturating_sub(1))
+                .map(str::len)
+                .sum::<usize>();
+            input.floor_char_boundary((start + error.column()).saturating_sub(1))
+        };
+        syntax_error(input, offset, false)
+    }
+
+    fn syntax_error(input: &str, offset: usize, surrogate: bool) -> String {
+        // Only on failure, locate the token at serde's byte position. Python
+        // counts characters and reports the start of an incomplete token.
+        let before = &input[..offset];
+        let mut containers = Vec::new();
+        let mut quote = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (i, byte) in before.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match byte {
+                b'"' => {
+                    if !in_string {
+                        quote = i;
+                    }
+                    in_string = !in_string;
+                }
+                b'\\' if in_string => {
+                    escaped = true;
+                    match input.as_bytes().get(i + 1) {
+                        Some(b'u')
+                            if !input
+                                .as_bytes()
+                                .get(i + 2..i + 6)
+                                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) =>
+                        {
+                            return json_error(&input[..i + 1], r"Invalid \uXXXX escape");
+                        }
+                        None
+                        | Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u') => {}
+                        _ => return json_error(&input[..i], r"Invalid \escape"),
+                    }
+                }
+                b'{' | b'[' if !in_string => containers.push(byte),
+                b'}' | b']' if !in_string => {
+                    containers.pop();
+                }
+                _ => {}
+            }
+        }
+        if in_string {
+            // json.loads decodes bytes with surrogatepass. A lone surrogate
+            // outside a string is a syntax error, inside it is string data.
+            if input.as_bytes().get(offset).is_some_and(|&b| b < 0x20) {
+                return json_error(before, "Invalid control character at");
+            }
+            if surrogate
+                || (offset < input.len() && serde_json::from_str::<de::IgnoredAny>(input).is_ok())
+            {
+                return INCOMPATIBLE.to_owned();
+            }
+            return json_error(&input[..quote], "Unterminated string starting at");
+        }
+        let object = containers.last() == Some(&b'{');
+        let prefix = before.trim_end();
+        if let Some(comma) = prefix.strip_suffix(',') {
+            if input[offset..].starts_with(if object { '}' } else { ']' }) {
+                return json_error(
+                    comma,
+                    if object {
+                        "Illegal trailing comma before end of object"
+                    } else {
+                        "Illegal trailing comma before end of array"
+                    },
+                );
+            }
+        }
+        if object && prefix.ends_with(['{', ',']) {
+            return json_error(before, "Expecting property name enclosed in double quotes");
+        }
+        if object && prefix.ends_with('"') && input[..quote].trim_end().ends_with(['{', ',']) {
+            return json_error(before, "Expecting ':' delimiter");
+        }
+        if prefix.is_empty() || prefix.ends_with([':', '[', ',']) {
+            return json_error(before, "Expecting value");
+        }
+        let token = before
+            .rsplit([' ', '\n', '\r', '\t', ':', '[', ','])
+            .next()
+            .unwrap_or_default();
+        if matches!(
+            token,
+            "n" | "nu" | "nul" | "t" | "tr" | "tru" | "f" | "fa" | "fal" | "fals" | "-"
+        ) {
+            return json_error(&before[..before.len() - token.len()], "Expecting value");
+        }
+        let before = if matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+            before.trim_end_matches(['.', 'e', 'E', '+', '-'])
+        } else {
+            before
+        };
+        json_error(
+            before,
+            if containers.is_empty() {
+                "Extra data"
+            } else {
+                "Expecting ',' delimiter"
+            },
         )
     }
 
@@ -327,7 +444,7 @@ pub(crate) mod runtime {
         entries: &Map<String, Value>,
         state: &str,
     ) -> Result<()> {
-        const INVALID: &str = "invalid required Actions shard inventory";
+        const INVALID: &str = "ValueError: invalid required Actions shard inventory";
         let required = value.as_object().ok_or(INVALID)?;
         let mut has_group = false;
         for key in keys {
@@ -342,7 +459,7 @@ pub(crate) mod runtime {
             for path in paths {
                 let name = path.as_str().ok_or(INVALID)?;
                 if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
-                    return Err(format!("invalid member path: {name}").into());
+                    return Err(format!("ValueError: invalid member path: {name}").into());
                 }
                 seen.insert(name);
             }
@@ -359,9 +476,9 @@ pub(crate) mod runtime {
             has_group,
         ) {
             return Err(if state == "resume" {
-                "incomplete Actions shard index claims required output coverage"
+                "ValueError: incomplete Actions shard index claims required output coverage"
             } else {
-                "complete Actions shard index lacks required outputs"
+                "ValueError: complete Actions shard index lacks required outputs"
             }
             .into());
         }
@@ -378,25 +495,27 @@ pub(crate) mod runtime {
                 fields.len() == FIELDS.len() && FIELDS.iter().all(|&key| fields.contains_key(key))
             })
         {
-            return Err("incompatible Actions shard index".into());
+            return Err(INCOMPATIBLE.into());
         }
         if !matches_binding(&record["binding"], binding, state) {
-            return Err("incompatible Actions shard index binding".into());
+            return Err("lean_actions_shards.IncompatibleShardBinding: incompatible Actions shard index binding".into());
         }
         if !owner_valid(&record["owner"]) {
-            return Err("invalid Actions shard owner".into());
+            return Err("ValueError: invalid Actions shard owner".into());
         }
         let (Some(layout), Some(entries), Some(sources)) = (
             record["layout"].as_object(),
             record["entries"].as_object(),
             record["sources"].as_object(),
         ) else {
-            return Err("invalid Actions shard layout".into());
+            return Err("ValueError: invalid Actions shard layout".into());
         };
         let mut used = BTreeSet::new();
         for key in &order.layout {
             let group = &layout[key.as_str()];
-            let shards = group.as_array().ok_or("invalid Actions shard ID")?;
+            let shards = group
+                .as_array()
+                .ok_or("ValueError: invalid Actions shard ID")?;
             // Reject malformed dimensions before serializing or hashing the group.
             let matches = (1..=8).contains(&shards.len())
                 && shards
@@ -404,12 +523,12 @@ pub(crate) mod runtime {
                     .all(|s| s.as_array().is_some_and(|a| seed_shard(a.len())))
                 && format!("{:x}", Sha256::digest(wire_json(group)?)) == *key;
             if !seed_group(matches, shards.len()) {
-                return Err("invalid Actions shard ID".into());
+                return Err("ValueError: invalid Actions shard ID".into());
             }
             for module in shards.iter().filter_map(Value::as_array).flatten() {
                 let name = module.as_str().unwrap_or_default();
                 if name.is_empty() || !used.insert(name) {
-                    return Err("invalid or duplicate Actions shard module".into());
+                    return Err("ValueError: invalid or duplicate Actions shard module".into());
                 }
             }
         }
@@ -417,7 +536,7 @@ pub(crate) mod runtime {
             !(layout.contains_key(key) || matches!(key.as_str(), "extras" | "report"))
                 || !valid_digest(value)
         }) {
-            return Err("invalid Actions shard entry".into());
+            return Err("ValueError: invalid Actions shard entry".into());
         }
         if !record["fingerprints"].as_object().is_some_and(|rows| {
             rows.len() == entries.len()
@@ -425,7 +544,7 @@ pub(crate) mod runtime {
                     .iter()
                     .all(|(k, v)| entries.contains_key(k) && valid_digest(v))
         }) {
-            return Err("invalid Actions shard fingerprint".into());
+            return Err("ValueError: invalid Actions shard fingerprint".into());
         }
         check_required(&record["required"], &order.required, entries, state)?;
         if sources.len() != used.len()
@@ -433,14 +552,14 @@ pub(crate) mod runtime {
                 .iter()
                 .any(|(k, v)| !used.contains(k.as_str()) || !valid_digest(v))
         {
-            return Err("invalid Actions source membership".into());
+            return Err("ValueError: invalid Actions source membership".into());
         }
         Ok(())
     }
 
     fn decode(bytes: &[u8], binding: &Value, state: &str) -> Result<Value> {
         if bytes.len() > LIMIT {
-            return Err("Actions shard index too large".into());
+            return Err("ValueError: Actions shard index too large".into());
         }
         let input = text(bytes)?;
         let mut decoder = serde_json::Deserializer::from_str(&input);
@@ -456,12 +575,14 @@ pub(crate) mod runtime {
     pub(crate) fn read(path: &Path, binding: &Value, state: &str) -> Result<Value> {
         // Path.is_file() follows a link to a regular file and treats other kinds as missing.
         if !path.is_file() {
-            return Err("Actions shard index missing".into());
+            return Err("ValueError: Actions shard index missing".into());
         }
         let mut data = Vec::new();
-        File::open(path)?
+        File::open(path)
+            .map_err(|e| file_error(path.as_os_str(), e))?
             .take(LIMIT as u64 + 1)
-            .read_to_end(&mut data)?;
+            .read_to_end(&mut data)
+            .map_err(|e| file_error(path.as_os_str(), e))?;
         decode(&data, binding, state)
     }
 
@@ -528,12 +649,12 @@ pub(crate) mod runtime {
                 }
                 assert_eq!(
                     check(&bad, &binding, state).unwrap_err().to_string(),
-                    "incompatible Actions shard index binding"
+                    "lean_actions_shards.IncompatibleShardBinding: incompatible Actions shard index binding"
                 );
                 bad["extra"] = Value::Null;
                 assert_eq!(
                     check(&bad, &binding, state).unwrap_err().to_string(),
-                    "incompatible Actions shard index"
+                    "ValueError: incompatible Actions shard index"
                 );
             }
             Ok(())
@@ -546,7 +667,7 @@ pub(crate) mod runtime {
             record["owner"]["ref"] = json!("refs/heads/integration-ci-a.b_1/x-tests");
             check(&record, &record["binding"], "resume")?;
             record["layout"] = Value::Null;
-            reject(&record, "invalid Actions shard layout");
+            reject(&record, "ValueError: invalid Actions shard layout");
             for (field, value) in [
                 ("run", json!("01")),
                 ("attempt", json!("0")),
@@ -559,7 +680,7 @@ pub(crate) mod runtime {
             ] {
                 let mut bad = record.clone();
                 bad["owner"][field] = value;
-                reject(&bad, "invalid Actions shard owner");
+                reject(&bad, "ValueError: invalid Actions shard owner");
             }
             Ok(())
         }
@@ -575,10 +696,10 @@ pub(crate) mod runtime {
             ] {
                 let key = format!("{:x}", Sha256::digest(group.to_string()));
                 record["layout"] = json!({(key): group});
-                reject(&record, "invalid Actions shard ID");
+                reject(&record, "ValueError: invalid Actions shard ID");
             }
             record["layout"] = json!({"wrong": [["x", "x"]]});
-            reject(&record, "invalid Actions shard ID");
+            reject(&record, "ValueError: invalid Actions shard ID");
             record["layout"] = json!({});
             let key = format!("{:x}", Sha256::digest(br#"[["x"],["x"]]"#));
             let raw = record.to_string().replace(
@@ -589,7 +710,7 @@ pub(crate) mod runtime {
                 decode(raw.as_bytes(), &record["binding"], "resume")
                     .unwrap_err()
                     .to_string(),
-                "invalid or duplicate Actions shard module"
+                "ValueError: invalid or duplicate Actions shard module"
             );
         }
 
@@ -600,13 +721,16 @@ pub(crate) mod runtime {
             record["fingerprints"] = json!({});
             check(&record, &record["binding"], "resume")?;
             record["sources"]["A"] = json!("A".repeat(64));
-            reject(&record, "invalid Actions source membership");
+            reject(&record, "ValueError: invalid Actions source membership");
             record["required"] = json!({"report": ["lib/A"]});
-            reject(&record, "invalid required Actions shard inventory");
+            reject(
+                &record,
+                "ValueError: invalid required Actions shard inventory",
+            );
             record["fingerprints"]["unknown"] = json!("a".repeat(64));
-            reject(&record, "invalid Actions shard fingerprint");
+            reject(&record, "ValueError: invalid Actions shard fingerprint");
             record["entries"]["unknown"] = json!("a".repeat(64));
-            reject(&record, "invalid Actions shard entry");
+            reject(&record, "ValueError: invalid Actions shard entry");
             Ok(())
         }
 
@@ -618,13 +742,13 @@ pub(crate) mod runtime {
                 record["required"] = inventory;
                 reject(
                     &record,
-                    "complete Actions shard index lacks required outputs",
+                    "ValueError: complete Actions shard index lacks required outputs",
                 );
             }
             record["state"] = json!("resume");
             reject(
                 &record,
-                "incomplete Actions shard index claims required output coverage",
+                "ValueError: incomplete Actions shard index claims required output coverage",
             );
             for paths in [
                 json!([]),
@@ -633,11 +757,14 @@ pub(crate) mod runtime {
                 Value::Null,
             ] {
                 record["required"] = json!({"report": paths});
-                reject(&record, "invalid required Actions shard inventory");
+                reject(
+                    &record,
+                    "ValueError: invalid required Actions shard inventory",
+                );
             }
             for path in ["", "/A", "a/../A", "a/./A", "a//A", "a/"] {
                 record["required"] = json!({"report": ["x", "x", path]});
-                reject(&record, &format!("invalid member path: {path}"));
+                reject(&record, &format!("ValueError: invalid member path: {path}"));
             }
             record["required"] = json!({});
             let raw = record.to_string().replace(
@@ -648,7 +775,7 @@ pub(crate) mod runtime {
                 decode(raw.as_bytes(), &record["binding"], "resume")
                     .unwrap_err()
                     .to_string(),
-                "invalid member path: ../bad"
+                "ValueError: invalid member path: ../bad"
             );
         }
 
@@ -662,31 +789,134 @@ pub(crate) mod runtime {
                 .flat_map(u16::to_le_bytes)
                 .collect();
             assert_eq!(decode(&bytes, binding, "resume")?, record);
-            for input in [r#"{"k":1,"k":2}"#, r#"{"x":[{"a":1,"\u0061":2}]}"#] {
+            for input in [
+                r#"{"k":1,"k":2}"#,
+                r#"{"x":[{"a":1,"\u0061":2}]}"#,
+                r#"{"k":1,"k":2}x"#,
+            ] {
                 assert_eq!(
                     decode(input.as_bytes(), binding, "resume")
                         .unwrap_err()
                         .to_string(),
-                    DUPLICATE
+                    "ValueError: duplicate Actions shard index field"
+                );
+            }
+            for (input, diagnostic) in [
+                ("", "Expecting value: line 1 column 1 (char 0)"),
+                (
+                    "{",
+                    "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+                ),
+                (
+                    r#"{"x":1,"k""#,
+                    "Expecting ':' delimiter: line 1 column 11 (char 10)",
+                ),
+                (
+                    r#"{"x":"bad"#,
+                    "Unterminated string starting at: line 1 column 6 (char 5)",
+                ),
+                (
+                    r#"{"k":1,"k":2, "e":}"#,
+                    "Expecting value: line 1 column 19 (char 18)",
+                ),
+                (
+                    r#"{"k":1,"k":2,}"#,
+                    "Illegal trailing comma before end of object: line 1 column 13 (char 12)",
+                ),
+                (r#"{"Ω":}"#, "Expecting value: line 1 column 6 (char 5)"),
+                (
+                    r#"{"a":"\q"}"#,
+                    r"Invalid \escape: line 1 column 7 (char 6)",
+                ),
+                (
+                    r#"{"a":"\uGG32"}"#,
+                    r"Invalid \uXXXX escape: line 1 column 8 (char 7)",
+                ),
+                (r#"{"a":nul}"#, "Expecting value: line 1 column 6 (char 5)"),
+                (
+                    "{\n \"a\":1\n \n @}",
+                    "Expecting ',' delimiter: line 4 column 2 (char 12)",
+                ),
+                ("[] xxx", "Extra data: line 1 column 4 (char 3)"),
+            ] {
+                assert_eq!(
+                    decode(input.as_bytes(), binding, "resume")
+                        .unwrap_err()
+                        .to_string(),
+                    format!("json.decoder.JSONDecodeError: {diagnostic}"),
+                    "{input:?}"
+                );
+            }
+            assert_eq!(check(&record, binding, "resume")?, record);
+            Ok(())
+        }
+
+        #[test]
+        fn unpaired_code_units_keep_string_and_json_errors_separate() {
+            for input in [
+                b"\xff\xfe\"\x00\x00\xd8\"\x00".as_slice(),
+                br#""\ud800""#,
+                br#"{"owner":"\ud800"}"#,
+            ] {
+                assert_eq!(
+                    decode(input, &Value::Null, "complete")
+                        .unwrap_err()
+                        .to_string(),
+                    "ValueError: incompatible Actions shard index"
+                );
+            }
+            for input in [
+                b"\xff\xfe\x00\xd8".as_slice(),
+                b"\xfe\xff\xd8\x00",
+                b"\x00\x00\xfe\xff\x00\x00\xd8\x00",
+                b"\xed\xa0\x80",
+            ] {
+                assert_eq!(
+                    decode(input, &Value::Null, "complete")
+                        .unwrap_err()
+                        .to_string(),
+                    "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
                 );
             }
             assert_eq!(
-                decode(b"{", binding, "resume").unwrap_err().to_string(),
-                "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
-            );
-            assert_eq!(
-                decode(br#"{"x":1,"k""#, binding, "resume")
+                decode(b"\xff\xfe{\x00\x00\xd8}\x00", &Value::Null, "complete")
                     .unwrap_err()
                     .to_string(),
-                "Expecting ':' delimiter: line 1 column 11 (char 10)"
+                "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
             );
-            assert_eq!(
-                decode(br#"{"x":"bad"#, binding, "resume")
-                    .unwrap_err()
-                    .to_string(),
-                "Unterminated string starting at: line 1 column 6 (char 5)"
-            );
-            Ok(())
+        }
+
+        #[test]
+        fn index_encoding_errors_precede_json_syntax() {
+            for (input, reason) in [
+                (
+                    b"\xff".as_slice(),
+                    "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte",
+                ),
+                (
+                    b"\xf0\x90",
+                    "'utf-8' codec can't decode bytes in position 0-1: unexpected end of data",
+                ),
+                (
+                    b"\xc2\xa3\xe1\x80\xfe",
+                    "'utf-8' codec can't decode bytes in position 2-3: invalid continuation byte",
+                ),
+                (
+                    b"\xff\xfe{",
+                    "'utf-16-le' codec can't decode byte 0x7b in position 2: truncated data",
+                ),
+                (
+                    b"\x00\x00\x00{\x00",
+                    "'utf-32-be' codec can't decode byte 0x00 in position 4: truncated data\ndecoding with 'utf-32-be' codec failed",
+                ),
+            ] {
+                assert_eq!(
+                    decode(input, &Value::Null, "complete")
+                        .unwrap_err()
+                        .to_string(),
+                    format!("UnicodeDecodeError: {reason}")
+                );
+            }
         }
 
         #[cfg(unix)]
@@ -702,7 +932,7 @@ pub(crate) mod runtime {
             for path in [&dir, &file, &link] {
                 assert_eq!(
                     read(path, binding, "complete").unwrap_err().to_string(),
-                    "Actions shard index missing"
+                    "ValueError: Actions shard index missing"
                 );
             }
             let mut bytes = serde_json::to_vec(&record)?;
@@ -715,8 +945,10 @@ pub(crate) mod runtime {
                 .set_len(LIMIT as u64 + 1)?;
             assert_eq!(
                 read(&link, binding, "complete").unwrap_err().to_string(),
-                "Actions shard index too large"
+                "ValueError: Actions shard index too large"
             );
+            fs::write(&file, serde_json::to_vec(&record)?)?;
+            assert_eq!(read(&link, binding, "complete")?, record);
             fs::remove_dir_all(dir)?;
             Ok(())
         }

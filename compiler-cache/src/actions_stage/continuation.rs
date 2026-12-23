@@ -42,7 +42,7 @@ fn same_file(entry: (u64, u64), source: (u64, u64)) -> bool {
 mod runtime {
     use super::{Destination, destination, same_file};
     use crate::actions_identity::runtime::{file_error, quoted};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashSet};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -77,11 +77,36 @@ mod runtime {
         Rmdir(&'a Path),
     }
 
+    // Path.mkdir(parents=True, exist_ok=True) retries a missing component
+    // only after creating its parent. Keep both paths if that attempt fails.
+    fn mkdir(path: &Path, parents: bool) -> Result {
+        match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = path.parent().filter(|_| parents) else {
+                    return Err(file_error(path.as_os_str(), e).into());
+                };
+                mkdir(parent, true)
+                    .and_then(|()| mkdir(path, false))
+                    .map_err(|error| {
+                        Failure::from(file_error(path.as_os_str(), e)).recover(Err(error))
+                    })
+            }
+            Err(e) => match is_dir(path) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(file_error(path.as_os_str(), e).into()),
+                Err(error) => {
+                    Err(Failure::from(file_error(path.as_os_str(), e)).recover(Err(error)))
+                }
+            },
+        }
+    }
+
     impl Change<'_> {
         fn apply(self) -> Result {
             use Change::*;
             let (path, result) = match self {
-                Mkdir(p) => (p, fs::create_dir_all(p)),
+                Mkdir(p) => return mkdir(p, true),
                 Rename(p, q) => (p, fs::rename(p, q)),
                 Link(p, q) => (p, fs::hard_link(p, q)),
                 Unlink(p) => (p, fs::remove_file(p)),
@@ -131,9 +156,42 @@ mod runtime {
         dirs
     }
 
-    fn unsafe_parent(dirs: &[PathBuf]) -> bool {
-        dirs.iter()
-            .any(|p| p.is_symlink() || (p.exists() && !p.is_dir()))
+    // Python 3.12 Path predicates propagate access failures. lexists is separate.
+    fn probe(path: &Path, follow: bool) -> std::result::Result<Option<fs::Metadata>, Failure> {
+        let result = if follow {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        match result {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::EBADF | libc::ELOOP)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(file_error(path.as_os_str(), e).into()),
+        }
+    }
+
+    fn is_dir(path: &Path) -> std::result::Result<bool, Failure> {
+        Ok(probe(path, true)?.is_some_and(|m| m.is_dir()))
+    }
+
+    fn is_link(path: &Path) -> std::result::Result<bool, Failure> {
+        Ok(probe(path, false)?.is_some_and(|m| m.is_symlink()))
+    }
+
+    fn unsafe_parent(dirs: &[PathBuf]) -> std::result::Result<bool, Failure> {
+        for p in dirs {
+            if is_link(p)? || (probe(p, true)?.is_some() && !is_dir(p)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn lexists(path: &Path) -> bool {
@@ -151,11 +209,13 @@ mod runtime {
         change: &mut impl FnMut(Change<'_>) -> Result,
     ) -> Result {
         use Change::{Link, Mkdir};
-        let mut missing = BTreeSet::new();
+        // The isolated installer collects parents in a set. A second
+        // interruption can expose either order among siblings.
+        let mut missing = HashSet::new();
         for &path in paths {
             let dirs = parents(target, path);
             let present = lexists(&target.join(path));
-            let unsafe_path = !present && unsafe_parent(&dirs);
+            let unsafe_path = !present && unsafe_parent(&dirs)?;
             if !matches!(
                 destination(true, unsafe_path, present, false),
                 Destination::Vacant
@@ -165,7 +225,11 @@ mod runtime {
                     path,
                 ));
             }
-            missing.extend(dirs.into_iter().filter(|p| !p.exists()));
+            for dir in dirs {
+                if probe(&dir, true)?.is_none() {
+                    missing.insert(dir);
+                }
+            }
         }
 
         let links = paths.iter().try_for_each(|path| {
@@ -183,7 +247,7 @@ mod runtime {
         target: &Path,
         unpacked: &Path,
         paths: &[&Path],
-        missing: BTreeSet<PathBuf>,
+        missing: impl IntoIterator<Item = PathBuf>,
         change: &mut impl FnMut(Change<'_>) -> Result,
     ) -> Result {
         use Change::*;
@@ -202,7 +266,7 @@ mod runtime {
         let mut dirs: Vec<_> = missing.into_iter().collect();
         dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for dir in dirs {
-            if dir.is_dir() && !dir.is_symlink() {
+            if is_dir(&dir)? && !is_link(&dir)? {
                 let first = fs::read_dir(&dir)
                     .and_then(|mut entries| entries.next().transpose())
                     .map_err(|e| file_error(dir.as_os_str(), e))?;
@@ -232,7 +296,7 @@ mod runtime {
         });
         let mut replacements = Vec::new();
         for &path in &paths {
-            let unsafe_path = unsafe_parent(&parents(target, path));
+            let unsafe_path = unsafe_parent(&parents(target, path))?;
             let dst = target.join(path);
             let present = !unsafe_path && lexists(&dst);
             let regular = present && lstat(&dst)?.is_file();
@@ -261,7 +325,7 @@ mod runtime {
             .map_err(|error| {
                 error.recover(replacements.iter().try_for_each(|path| {
                     let saved = backup.join(path);
-                    if saved.is_file() {
+                    if probe(&saved, true)?.is_some_and(|m| m.is_file()) {
                         change(Rename(&saved, &target.join(path)))?;
                     }
                     Ok(())
@@ -498,6 +562,76 @@ mod runtime {
         }
 
         #[test]
+        fn nested_mkdir_reports_the_failing_ancestor_and_keeps_the_originals() {
+            use rustix::io::Errno;
+            let mut f = Fixture::new();
+            let denied = f.live.join("lib/lean");
+            let relative = Path::new("lib/lean/extra/nested/C.olean");
+            let staged = f.staged.join(relative);
+            fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            fs::rename(f.staged.join(C), &staged).unwrap();
+            f.paths.remove(Path::new(C));
+            f.paths.insert(relative.to_owned());
+            let original = denied.metadata().unwrap().permissions();
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o555)).unwrap();
+            let result = f.run(|op| op.apply());
+            fs::set_permissions(&denied, original).unwrap();
+            if rustix::process::geteuid().is_root() && result.is_ok() {
+                assert_eq!(staged.metadata().unwrap().nlink(), 2);
+                return;
+            }
+            let extra = denied.join("extra");
+            assert_eq!(
+                result.unwrap_err().0,
+                [
+                    file_error(extra.join("nested").as_os_str(), Errno::NOENT.into()),
+                    file_error(extra.as_os_str(), Errno::ACCESS.into()),
+                ]
+            );
+            f.originals(2);
+            assert!(!extra.exists());
+            f.run(|op| op.apply()).unwrap();
+            assert_eq!(staged.metadata().unwrap().nlink(), 2);
+        }
+
+        #[test]
+        fn denied_parent_stops_the_first_pass_before_any_backup() {
+            let mut f = Fixture::new();
+            let dir = f.live.join("lib/lean/extra");
+            fs::create_dir(&dir).unwrap();
+            let relative = Path::new("lib/lean/extra/child/C.olean");
+            let staged = f.staged.join(relative);
+            fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            fs::rename(f.staged.join(C), &staged).unwrap();
+            f.paths.remove(Path::new(C));
+            f.paths.insert(relative.to_owned());
+            let original = dir.metadata().unwrap().permissions();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let mut changes = 0;
+            let result = f.run(|op| {
+                changes += 1;
+                op.apply()
+            });
+            fs::set_permissions(&dir, original).unwrap();
+            if rustix::process::geteuid().is_root() && result.is_ok() {
+                assert_eq!(staged.metadata().unwrap().nlink(), 2);
+                return;
+            }
+            let child = dir.join("child");
+            assert_eq!(
+                result.unwrap_err().0,
+                [file_error(
+                    child.as_os_str(),
+                    rustix::io::Errno::ACCESS.into()
+                )]
+            );
+            assert_eq!(changes, 0);
+            assert!(!f.base.exists());
+            f.originals(2);
+            f.run(|op| op.apply()).unwrap();
+        }
+
+        #[test]
         fn missing_staged_file_reports_both_paths_and_restores_earlier_links() {
             let f = Fixture::new();
             let src = f.staged.join(B);
@@ -553,6 +687,54 @@ mod runtime {
                 error.0,
                 [r"ValueError: Actions continuation has an unsafe parent: a/\udcff"]
             );
+        }
+
+        #[test]
+        fn interrupted_cleanup_keeps_the_unvisited_peer_and_retries_in_place() {
+            // Replay both set traversal orders observed with the isolated installer.
+            for reverse in [false, true] {
+                let f = Fixture::new();
+                fs::remove_dir_all(&f.live).unwrap();
+                let common = f.live.join("lib/lean");
+                let mut peers = [common.join("D5"), common.join("extra")];
+                if reverse {
+                    peers.reverse();
+                }
+                let paths = [A, B, C].map(Path::new);
+                for p in paths {
+                    fs::create_dir_all(f.live.join(p).parent().unwrap()).unwrap();
+                    fs::hard_link(f.staged.join(p), f.live.join(p)).unwrap();
+                }
+                // Put ancestors first in the input. Both deeper peers must
+                // precede them, even when the first removal is interrupted.
+                let missing = [
+                    f.live.clone(),
+                    common.clone(),
+                    peers[0].clone(),
+                    f.live.join("lib"),
+                    peers[1].clone(),
+                ];
+                let err = rollback_links(&f.live, &f.staged, &paths, missing, &mut |op| {
+                    op.apply()?;
+                    if let Change::Rmdir(p) = op {
+                        assert_eq!(p, peers[0]);
+                        return Err("second interrupt".to_owned().into());
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+                assert_eq!(err.0, ["second interrupt"]);
+                assert!(!peers[0].exists());
+                assert!(peers[1].is_dir());
+                for p in paths {
+                    assert!(!lexists(&f.live.join(p)));
+                    assert_eq!(f.staged.join(p).metadata().unwrap().nlink(), 1);
+                }
+                f.run(|op| op.apply()).unwrap();
+                for p in paths {
+                    assert_eq!(f.staged.join(p).metadata().unwrap().nlink(), 2);
+                }
+            }
         }
 
         #[test]

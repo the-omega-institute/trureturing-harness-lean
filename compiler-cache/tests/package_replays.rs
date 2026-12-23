@@ -158,15 +158,19 @@ mod installed {
         drivers.run("approved_seed_route.py", &[package().into()]);
     }
 
-    fn shard_checkout(name: &str) -> Drivers {
-        let fixture = Drivers::stage(name, &[
+    fn shard_workspace(name: &str) -> Drivers {
+        Drivers::stage(name, &[
             ("lean-toolchain", b"leanprover/lean4:v4.35.0"),
             ("lakefile.toml", b"name = 'fixture'"),
             ("Meta/FILEMAP.toml", br#"files = [{pattern = "Meta/ci-cache-paths.json"}]"#),
             ("Meta/ci-cache-paths.json", br#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build/lib"]}}"#),
             ("lake-manifest.json", br#"{"packages":[{"name":"mathlib","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#),
             ("lean-report-inputs.json", br#"{"report_execution":{"environment":["LEAN_OPTS"]}}"#),
-        ]);
+        ])
+    }
+
+    fn shard_checkout(name: &str) -> Drivers {
+        let fixture = shard_workspace(name);
         let root = &fixture.0;
         for args in [
             vec!["init", "--quiet"],
@@ -426,7 +430,16 @@ esac"#,
             .output()
             .unwrap();
         assert_eq!(busy.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&busy.stderr).contains("tools installation guard is busy"));
+        assert_eq!(
+            busy.stderr,
+            format!(
+                "Actions shard identity: BlockingIOError: [Errno {}] Resource temporarily unavailable\n\n\
+                 The above exception was the direct cause of the following exception:\n\n\
+                 OSError: tools installation guard is busy\n\n",
+                libc::EWOULDBLOCK
+            )
+            .as_bytes()
+        );
         assert!(busy.stdout.is_empty());
         drop(lock);
         assert_eq!(read(), original);
@@ -436,6 +449,111 @@ esac"#,
             .unwrap();
         let changed: serde_json::Value = serde_json::from_slice(&empty.stdout).unwrap();
         assert_ne!(changed["prefix"], original["prefix"]);
+    }
+
+    #[test]
+    fn native_identity_reads_inventory_bytes_and_reports_the_first_invalid_field() {
+        let fixture = shard_checkout("native-inventory");
+        let root = &fixture.0;
+        let config = root.join(".config/mise/conf.d");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("reg-interface.toml"), "").unwrap();
+        tool(
+            root,
+            "git",
+            "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'",
+        );
+        tool(root, "inventory", "/bin/cat reply");
+        let run = |input: &[u8]| {
+            fs::write(root.join("reply"), input).unwrap();
+            identity_command(root, "complete")
+                .env(
+                    "TRURETURING_INTERFACE_INVENTORY",
+                    root.join("commands/inventory"),
+                )
+                .output()
+                .unwrap()
+        };
+        let reference = run(b"{}");
+        assert!(reference.status.success(), "{reference:?}");
+        for (input, reason) in [
+            (
+                b"".as_slice(),
+                "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+            ),
+            (
+                br#"{"config_dir":"#,
+                "json.decoder.JSONDecodeError: Expecting value: line 1 column 15 (char 14)",
+            ),
+            (
+                b"\xff",
+                "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte",
+            ),
+            (
+                br#"{"config_dir":"valid","config_dir":null}"#,
+                "TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not 'NoneType'",
+            ),
+            (br#"{"other":1}"#, "KeyError: 'config_dir'"),
+            (
+                b"{\"config_dir\":\"\xed\xa0\x80\",\"a\":\"\xed\xbf\x81\xff",
+                "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 28: invalid start byte",
+            ),
+            (
+                b"{\"x\":\"\xed\xa0\x80\0\"}",
+                "json.decoder.JSONDecodeError: Invalid control character at: line 1 column 8 (char 7)",
+            ),
+            (
+                br#"{"x":"\ud800","y":!}"#,
+                "json.decoder.JSONDecodeError: Expecting value: line 1 column 19 (char 18)",
+            ),
+        ] {
+            let failure = run(input);
+            assert_eq!(failure.status.code(), Some(1));
+            assert!(failure.stdout.is_empty());
+            assert_eq!(
+                failure.stderr,
+                format!("Actions shard identity: {reason}\n\n").as_bytes()
+            );
+        }
+        // An escaped name must never read the internal marker from disk.
+        for name in ["\u{e000}d800", "\u{e000}dcfe", "\u{e000}e000"] {
+            let dir = root.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("lakefile.lean"), "poison").unwrap();
+        }
+        let marker = root.join("\u{e000}");
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("lakefile.lean"), "real").unwrap();
+        let direct = run(br#"{"config_dir":"\ue000"}"#);
+        assert!(direct.status.success());
+        assert_ne!(direct.stdout, reference.stdout);
+        let escaped = run(br#"{"config_dir":"\ue000","sources":["\ud800"]}"#);
+        assert_eq!(escaped.stdout, direct.stdout);
+        assert!(escaped.status.success());
+        std::os::unix::fs::symlink(root.join("lean-toolchain"), marker.join("lakefile.toml"))
+            .unwrap();
+        let failure = run(br#"{"config_dir":"\ue000","unused":"\ud800"}"#);
+        assert_eq!(failure.status.code(), Some(1));
+        assert_eq!(failure.stderr, "Actions shard identity: ValueError: Lake config is a symlink: \u{e000}/lakefile.toml\n\n".as_bytes());
+        for input in [
+            br#"{"config_dir":"\ud800"}"#.as_slice(),
+            b"{\"config_dir\":\"\xed\xa0\x80\"}",
+            b"{\"config_dir\":\"valid\",\"unused\":\"\xed\xb0\x80\"}",
+            br#"{"config_dir":"\udcfe"}"#,
+            br#"{"config_dir":"valid","source_dir":"\ud800","build":"\udfff"}"#,
+            b"\xef\xbb\xbf{}".as_slice(),
+            b"\xff\xfe{\0}\0",
+            b"\0{\0}",
+            b"\0\0\0{\0\0\0}",
+            b"{\0\0\0}\0\0\0",
+            br#"{"config_dir":null,"config_dir":"valid","unused":"\ud800"}"#,
+            b"{}",
+        ] {
+            let restored = run(input);
+            assert!(restored.status.success(), "{restored:?}");
+            assert_eq!(restored.stdout, reference.stdout);
+            assert!(restored.stderr.is_empty());
+        }
     }
 
     #[test]
@@ -604,9 +722,14 @@ printf '{}'"#,
 
     #[test]
     fn native_identity_rejects_invalid_path_registrations_before_git() {
-        let fixture = shard_checkout("native-paths");
+        let fixture = shard_workspace("native-paths");
         let root = &fixture.0;
-        tool(root, "git", ": > called");
+        tool(
+            root,
+            "git",
+            r#"printf '%s\n' "$@" >> called
+printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'"#,
+        );
         let mut cmd = identity_command(root, "resume");
         cmd.envs([
             ("GITHUB_REF_PROTECTED", "true"),
@@ -615,31 +738,183 @@ printf '{}'"#,
             ("STRATALINT_CACHE_WRITES", "true"),
         ]);
         let manifest = root.join("Meta/ci-cache-paths.json");
+        let filemap = root.join("Meta/FILEMAP.toml");
         let valid = fs::read(&manifest).unwrap();
-        let mut reject = || {
+        let registered = fs::read(&filemap).unwrap();
+        let mut reject = |kind: &str, reason: &str| {
             let out = cmd.output().unwrap();
             assert_eq!(out.status.code(), Some(1), "{out:?}");
             assert!(out.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&out.stderr).contains("cache path registration"));
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                format!(
+                    "Actions shard identity: {kind}: {reason}\n\nThe above exception was the direct cause of the following exception:\n\nlean_actions.CachePathRegistrationError: cache path registration Meta/ci-cache-paths.json: {reason}\n\n"
+                )
+            );
             assert!(!root.join("called").exists());
         };
-        for input in [
-            r#"[1,{"dependency":[".lake/packages"],"project":[".lake/build"]}]"#,
-            r#"{"schema_version":1,"layers":[[".lake/packages"],[".lake/build"]]}"#,
-            r#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build"],"project":[".lake/build"]}}"#,
-            r#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build/../lib"]}}"#,
-            r#"{"schema_version":1,"layers":{"dependency":[".lake/packages",".lake/packages"],"project":[".lake/build"]}}"#,
+        let schema = "invalid schema or layer";
+        for (input, reason) in [
+            (
+                r#"[1,{"dependency":[".lake/packages"],"project":[".lake/build"]}]"#,
+                schema,
+            ),
+            (
+                r#"{"schema_version":1,"layers":[[".lake/packages"],[".lake/build"]]}"#,
+                schema,
+            ),
+            (r#"{"schema_version":2,"layers":{}}"#, schema),
+            (
+                r#"{"schema_version":NaN,"layers":{"dependency":[".lake/packages"],"project":[".lake/build"]}}"#,
+                schema,
+            ),
+            (r#"{"a":Infinity,"a":-0}"#, "duplicate field: a"),
+            (r#"{"schema_version":1,"layers":{"other":[]}}"#, schema),
+            (r#"{"schema_version":1,"layers":{},"extra":0}"#, schema),
+            (
+                r#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build"],"project":[".lake/build"]}}"#,
+                "duplicate field: project",
+            ),
+            (
+                r#"{"unknown":{"a":0,"\u0061":1},"later":"#,
+                "duplicate field: a",
+            ),
+            (
+                r#"{"schema_version":1,"layers":{"project":[]}}"#,
+                "missing paths for dependency",
+            ),
+            (
+                r#"{"schema_version":1,"layers":{"project":[],"dependency":[".lake/packages",".lake/packages"]}}"#,
+                "duplicate paths for dependency",
+            ),
+            (
+                r#"{"schema_version":1,"layers":{"project":[],"dependency":[".lake/packages",".lake/packages",false]}}"#,
+                "invalid path for dependency: False",
+            ),
+            (
+                "{\r\n!",
+                "Expecting property name enclosed in double quotes: line 2 column 1 (char 2)",
+            ),
+            (
+                r#"{"x":1,}"#,
+                "Illegal trailing comma before end of object: line 1 column 7 (char 6)",
+            ),
+            (
+                "\u{feff}{}",
+                "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)",
+            ),
         ] {
             fs::write(&manifest, input).unwrap();
-            reject();
+            let kind = if reason.contains("(char ") {
+                "json.decoder.JSONDecodeError"
+            } else {
+                "ValueError"
+            };
+            reject(kind, reason);
         }
-        fs::write(manifest, valid).unwrap();
-        fs::write(
-            root.join("Meta/FILEMAP.toml"),
-            r#"files = [{pattern = "Meta/ci-cache-paths.json"}, 0]"#,
-        )
-        .unwrap();
-        reject();
+        for (project, reason) in [
+            ("null", "missing paths for project"),
+            ("[]", "missing paths for project"),
+            (
+                r#"[".lake/build",".lake/build"]"#,
+                "duplicate paths for project",
+            ),
+            (
+                r#"[".lake/build/../lib"]"#,
+                "invalid path for project: '.lake/build/../lib'",
+            ),
+            (r#"["a'b"]"#, r#"invalid path for project: "a'b""#),
+            (r#"["x\ny"]"#, r"invalid path for project: 'x\ny'"),
+            ("[1]", "invalid path for project: 1"),
+            (
+                "[900719925474099312345]",
+                "invalid path for project: 900719925474099312345",
+            ),
+            (
+                r#"[{"a":0,"b":-0}]"#,
+                "invalid path for project: {'a': 0, 'b': 0}",
+            ),
+            ("[NaN]", "invalid path for project: nan"),
+            ("[Infinity]", "invalid path for project: inf"),
+            ("[1e400]", "invalid path for project: inf"),
+            (
+                r#"[".lake/build/NaN",[-0.0,-Infinity,"1e400",-900719925474099312345]]"#,
+                "invalid path for project: [-0.0, -inf, '1e400', -900719925474099312345]",
+            ),
+            ("[true]", "invalid path for project: True"),
+            (r#"["\ud800"]"#, r"invalid path for project: '\ud800'"),
+            (r#"["\udcfe"]"#, r"invalid path for project: '\udcfe'"),
+            ("[null]", "invalid path for project: None"),
+            (
+                r#"[{"z":2,"a":["x",false,null]}]"#,
+                "invalid path for project: {'z': 2, 'a': ['x', False, None]}",
+            ),
+        ] {
+            fs::write(&manifest, format!(r#"{{"schema_version":1,"layers":{{"dependency":[".lake/packages"],"project":{project}}}}}"#)).unwrap();
+            reject("ValueError", reason);
+        }
+        // FILEMAP is checked before even opening the missing manifest.
+        fs::remove_file(&manifest).unwrap();
+        let literal = "manifest must have one literal FILEMAP entry";
+        for (input, reason) in [
+            ("", literal),
+            (r#"files = [{pattern = "Meta/*.json"}]"#, literal),
+            (
+                r#"files = [{pattern = "Meta/ci-cache-paths.json"}, {pattern = "Meta/ci-cache-paths.json"}]"#,
+                literal,
+            ),
+            (
+                r#"files = [{pattern = "Meta/ci-cache-paths.json"}, 0]"#,
+                "'int' object has no attribute 'get'",
+            ),
+            ("files = true", "'bool' object is not iterable"),
+            ("files = [", "Invalid value (at end of document)"),
+            (
+                "[[files]]\npattern = ?",
+                "Invalid value (at line 2, column 11)",
+            ),
+        ] {
+            fs::write(&filemap, input).unwrap();
+            let kind = match reason {
+                "'int' object has no attribute 'get'" => "AttributeError",
+                "'bool' object is not iterable" => "TypeError",
+                _ if reason == literal => "ValueError",
+                _ => "tomllib.TOMLDecodeError",
+            };
+            reject(kind, reason);
+        }
+        for (path, original) in [(&filemap, registered), (&manifest, valid)] {
+            fs::write(path, [0xff]).unwrap();
+            reject(
+                "UnicodeDecodeError",
+                "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte",
+            );
+            let absolute = path.canonicalize().unwrap();
+            fs::remove_file(path).unwrap();
+            reject(
+                "FileNotFoundError",
+                &format!(
+                    "[Errno 2] No such file or directory: '{}'",
+                    absolute.display()
+                ),
+            );
+            fs::create_dir(path).unwrap();
+            reject(
+                "IsADirectoryError",
+                &format!("[Errno 21] Is a directory: '{}'", absolute.display()),
+            );
+            fs::remove_dir(path).unwrap();
+            fs::write(path, original).unwrap();
+        }
+        let recovered = cmd.output().unwrap();
+        assert!(recovered.status.success(), "{recovered:?}");
+        assert!(recovered.stderr.is_empty());
+        let identity: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
+        assert_eq!(identity["owner"]["commit"], "a".repeat(40));
+        assert_eq!(
+            fs::read_to_string(root.join("called")).unwrap(),
+            "rev-parse\n--verify\nHEAD\n".repeat(2)
+        );
     }
 
     #[test]

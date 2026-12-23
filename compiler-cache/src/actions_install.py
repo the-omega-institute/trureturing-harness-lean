@@ -17,9 +17,9 @@ def exchange(fields):
     return json.loads(line)
 
 
-def stage(workspace, preparation, record, selected):
+def stage(workspace, preparation, record, plan):
     import lean_actions_shards as shards
-
+    selected = plan["entries"]
     registrations = shards.native_archive_paths(workspace, ["project"])["project"]
     lake = (preparation / "native" if preparation else workspace) / ".lake"
     if lake.is_symlink():
@@ -52,7 +52,7 @@ def stage(workspace, preparation, record, selected):
 
         start = time.monotonic()
         verified, paths = {}, set()
-        with ThreadPoolExecutor(max_workers=min(4, len(selected))) as workers:
+        with ThreadPoolExecutor(max_workers=plan["readers"]) as workers:
             for key, actual, extracted in workers.map(unpack, sorted(selected.items())):
                 verified[key] = actual
                 if continuation:
@@ -68,7 +68,7 @@ def stage(workspace, preparation, record, selected):
             elif unpacked.is_dir():
                 os.replace(unpacked, target)
         install_seconds = time.monotonic() - start
-    return decision["result"], extract_seconds, install_seconds
+    return decision, extract_seconds, install_seconds
 
 
 def install(workspace, state, options, requested, plan_inputs):
@@ -84,14 +84,14 @@ def install(workspace, state, options, requested, plan_inputs):
             if state == "resume":
                 (workspace / shards.RESUME_RECORD).unlink(missing_ok=True)
             observed = plan_inputs(workspace, record, requested)
-            selected = exchange({"plan": observed, "require_complete": options.require_complete})["entries"]
-            if selected:
+            selected = exchange({"plan": observed, "require_complete": options.require_complete})
+            if selected["entries"]:
                 with nullcontext() if state == "resume" else shards.cache_guard(workspace):
                     summary, extract_seconds, install_seconds = stage(workspace, options.preparation, record, selected)
             else:
-                summary = exchange({"verified": {}})["result"]
+                summary = exchange({"verified": {}})
                 extract_seconds = install_seconds = 0
-            if state == "resume" and summary["available"]:
+            if summary["write_marker"]:
                 shards.write_small_record(workspace / shards.RESUME_RECORD,
                                           {"binding": binding, "owner": shards.current_owner(workspace)})
             return {"extract_seconds": round(extract_seconds, 3), "install_seconds": round(install_seconds, 3)}

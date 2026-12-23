@@ -2,7 +2,7 @@
 
 The runtime supplies the compiler cache launcher, Inspector workspaces, compiled judge and typed-capacity test for trureturing. The existing PR #112 driver still runs the three stages and provides the four-target listing. The host pins both components and selects the runtime only when the aggregate `Meta/tools-release.json` entry is absent.
 
-The frozen entry also installs the compiler sources, project and lock files, build policy, and scripts listed in `frozen-inputs.txt`. The frozen report hashes these files through the host’s shared Lean producer registration. The archive takes them from the same pinned Git tree as the cache reader.
+The frozen entry also installs the compiler sources, project and lock files, build policy, and scripts listed in `frozen-inputs.txt`. The frozen report hashes these files through the host’s shared Lean producer registration. The shared files retain the original Tools snapshot even when the managed reader uses a different revision.
 
 ## Run
 
@@ -28,18 +28,38 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 ## Build a platform archive
 
-The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. The same local Git repository must contain public Make launcher revision `beac0d256a8e748a1ec0ea8e37c4840190463162`. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Build with Rust 1.95.0 and Python 3.12 or newer. The archive report reader uses the managed fetch adapter and two Python modules from tools revision `cce70baf8f653afdac1bd832a5c7ccbb2ea0999d`. The shared host paths keep the original snapshot so other pinned runtimes can reuse the same worktree.
+**[Candidate #788](https://github.com/the-omega-institute/trureturing-harness-lean/issues/788) is isolated and pending verification.** The original YamlDotNet 16.3.0 locks trigger NU1903 in Engine and Lean. Keep the locks and NuGet audit intact. Release remains blocked pending the separate [#787 build fix](https://github.com/the-omega-institute/trureturing-harness-lean/issues/787) and candidate verification.
+
+The candidate workflow uses Rust 1.95.0, Python 3.12.10 and .NET SDK 10.0.103. For local replay, set `RUNNER_TEMP` to an absolute path to a private temporary directory. Set `PLATFORM` to `linux-x86_64`, `linux-aarch64` or `macos-aarch64` for the build host. Place these two files in a fresh `$RUNNER_TEMP/issued-runtime` directory with their original names.
+
+- [Lean #777](https://github.com/the-omega-institute/trureturing-harness-lean/releases/tag/compiled-judge-runtime-v0.1.0-alpha.63.pr.777) supplies `trureturing-compiled-judge-runtime-$PLATFORM.tar.gz` from `b17be3f00d40781736739d10bdb50577d9cbadce`.
+- [Scribe FILEMAP alpha.1](https://github.com/the-omega-institute/trureturing-harness-scribe/releases/tag/scribe-filemap-v0.1.0-alpha.1) supplies `trureturing-scribe.tar.gz` from `13537bd6ab4953111cfe6e60b38a14d3b277bbbb`.
+
+The Rust packager must verify both archive SHA-256 digests. The 174 files in `managed-inputs.sha256` comprise 157 unchanged runtime sources, 16 build and project files supplied only by Scribe, and a private copy of `tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs`. The packager applies `lean-archive-fetch.patch` only to that copy to restore the reader from Tools `cce70baf8f653afdac1bd832a5c7ccbb2ea0999d`. It must verify the inputs before disabling SDK roll-forward in the staging directory. A locked publish of `StrataLint.Lean.csproj` must produce all 39 managed files without reusing the previous archive's binaries.
+
+Run from the repository root. Only the package tests use the two fixture variables. For a local test without release archives, omit `-- --include-ignored` and leave both fixture variables unset. The test report will mark the release replay as ignored.
 
 ```sh
-cargo +1.95.0 build --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --target-dir /absolute/build
-python3 -I -B tools/compiled-judge-runtime/package.py /absolute/tools-git \
-  /absolute/build/release/trureturing-compiled-judge-runtime \
-  /absolute/stage/trureturing-compiled-judge-runtime-PLATFORM.tar.gz
+export CARGO_TARGET_DIR="$RUNNER_TEMP/compiled-judge-runtime-target"
+manifest=tools/compiled-judge-runtime/Cargo.toml
+TRURETURING_ISSUED_FIXTURE="$RUNNER_TEMP/issued-runtime" TRURETURING_FIXTURE_PLATFORM="$PLATFORM" \
+  cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin package-runtime -- --include-ignored
+cargo +1.95.0 build --manifest-path "$manifest" --release --locked
+binary="$CARGO_TARGET_DIR/release/trureturing-compiled-judge-runtime"
+asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
+TRURETURING_RUNTIME_ISSUER="$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$RUNNER_TEMP/issued-runtime" "$binary" "$asset"
+```
+
+For explicit offline source replay, leave `TRURETURING_RUNTIME_ISSUER` unset and use the original three arguments. The local Tools Git repository must contain the shared snapshot `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, Make launcher `beac0d256a8e748a1ec0ea8e37c4840190463162`, cache drivers `50ebb299a24d9f9b46ba2c280def6783ae619cb4`, archive reader `cce70baf8f653afdac1bd832a5c7ccbb2ea0999d` and PR facets reader `e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4`. Offline publication also requires the SDK and locked dependencies locally. Use a new output path for each invocation.
+
+```sh
+env -u TRURETURING_RUNTIME_ISSUER "$CARGO_TARGET_DIR/release/package-runtime" \
+  /absolute/tools-git "$binary" "$RUNNER_TEMP/replay-$PLATFORM.tar.gz"
 ```
 
 The archive has a flat root with `trureturing-compiled-judge-runtime`, `runtime-files.txt`, `provenance.json`, the public Make launcher, and the 181 pinned source files under `tools/` and `LICENSE`. The 39 framework-dependent .NET publish files are under `managed/`. Keep the root layout and install .NET 10 on the host. The host supplies Bash, Git, Make, Python, its pinned Reg and Elan tools, and normal Lake compiler dependencies or caches. The original capacity fixture also requires the packaged `tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs`.
 
-CI builds Linux x86-64, Linux ARM64 and macOS ARM64 assets and uses the extracted executable in the activation controls. To run the same controls locally against an extracted archive, use the following command.
+The candidate workflow packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against an extracted archive, use the following command.
 
 ```sh
 COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
@@ -61,7 +81,7 @@ Named targets and empty target lists follow the original Make admission rules. A
 
 The Actions cache producer calls `make lean-cache-prepare FULL_BUILD=1`. With the workspace release installed, the corresponding command is `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST prepare-cache`. Pass `--regenerate` to rebuild module reports. The runtime activates the shared workspace and the 162 registered report inputs, then runs its original `build_inputs.py prepare-cache` from the host root under the installation lock. It honors a supplied managed reader and otherwise selects the bundled reader. The host's input selection, sparse plan, report workspace and invocation-local build-work record govern the result.
 
-Explicit report regeneration uses the two original tools #174 drivers from `50ebb299a24d9f9b46ba2c280def6783ae619cb4`. Prepare this Git revision in the local tools repository before packaging. The runtime installs the cache-specific preparation script alongside the historical scripts and resolves the new native regenerator from the verified release. Regeneration retains the compiled Reg interface required by the read-only Lake report workspace.
+Explicit report regeneration uses the two original tools #174 drivers from `50ebb299a24d9f9b46ba2c280def6783ae619cb4`. The runtime installs the cache-specific preparation script alongside the historical scripts and resolves the new native regenerator from the verified release. Regeneration retains the compiled Reg interface required by the read-only Lake report workspace.
 
 ## Ensure the compiler cache
 

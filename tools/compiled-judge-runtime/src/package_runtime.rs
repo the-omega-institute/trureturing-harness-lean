@@ -24,6 +24,8 @@ fn supplement(nonempty: bool, ordered: bool, disjoint_and_scoped: bool) -> bool 
 }
 
 #[cfg(not(verus_keep_ghost))]
+mod issued_inputs;
+#[cfg(not(verus_keep_ghost))]
 mod worker_package_archive;
 #[cfg(not(verus_keep_ghost))]
 mod worker_package_source;
@@ -47,29 +49,29 @@ mod native {
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, ExitStatus};
 
-    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     const TOOLS: &str = "https://github.com/the-omega-institute/trureturing-tools.git";
-    const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
-    const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
-    const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
-    const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
-    const REPORT: &str = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d";
+    pub(super) const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
+    pub(super) const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
+    pub(super) const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
+    pub(super) const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
+    pub(super) const REPORT: &str = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d";
     const FACETS: &str = "tools/scripts/worktree/lean_generation_facets.py";
     const INVENTORY: &str = "tools/scripts/worktree/lean_artifact_inventory.py";
-    const REPORT_SOURCES: [&str; 2] = [INVENTORY, FACETS];
-    const FETCH: &str = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs";
-    const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
+    pub(super) const REPORT_SOURCES: [&str; 2] = [INVENTORY, FACETS];
+    pub(super) const FETCH: &str = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs";
+    pub(super) const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
-    const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const PREPARE_ROOT: &str = "tools/lean-inspector";
-    const DRIVERS: [(&str, &str); 2] = [
+    pub(super) const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    pub(super) const PREPARE_ROOT: &str = "tools/lean-inspector";
+    pub(super) const DRIVERS: [(&str, &str); 2] = [
         ("build_inputs.py", "cache_prepare_inputs.py"),
         ("native.py", "cache_prepare_native.py"),
     ];
     const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
-    const MANAGED: &[&str] = &[
+    pub(super) const MANAGED: &[&str] = &[
         ".editorconfig",
         "Directory.Build.props",
         "Directory.Packages.props",
@@ -83,12 +85,16 @@ mod native {
         "tools/StrataLint.Runtime",
         "tools/Trureturing.Truth",
     ];
-    const FILES: &str = include_str!("../runtime-files.txt");
-    const FROZEN: &str = include_str!("../frozen-inputs.txt");
-    const ARCHIVE: &str = include_str!("../archive-inputs.txt");
+    pub(super) const FILES: &str = include_str!("../runtime-files.txt");
+    pub(super) const FROZEN: &str = include_str!("../frozen-inputs.txt");
+    pub(super) const ARCHIVE: &str = include_str!("../archive-inputs.txt");
     const RESTORE: &[u8] = include_bytes!("../restore_pr_reports.py");
 
-    fn manifest<'a>(files: &'a str, frozen: &'a str, archive: &'a str) -> Result<Vec<&'a str>> {
+    pub(super) fn manifest<'a>(
+        files: &'a str,
+        frozen: &'a str,
+        archive: &'a str,
+    ) -> Result<Vec<&'a str>> {
         let mut paths: Vec<_> = files.lines().collect();
         let mut used: HashSet<_> = paths.iter().copied().collect();
         if !runtime_manifest(
@@ -120,7 +126,7 @@ mod native {
         Ok(paths)
     }
 
-    fn inputs(
+    pub(super) fn inputs(
         stage: &Path,
         payload: &Path,
         paths: &[&str],
@@ -330,9 +336,20 @@ mod native {
         let stage = temp.path().canonicalize()?;
         let payload = stage.join("payload");
         let repo = repo.canonicalize().or_else(|_| std::path::absolute(repo))?;
-        inputs(&stage, &payload, &paths, |dest, paths, revision| {
-            extract(&repo, dest, paths, revision)
-        })?;
+        match env::var_os("TRURETURING_RUNTIME_ISSUER") {
+            Some(platform) => {
+                let issued = crate::issued_inputs::Issued::open(
+                    &repo,
+                    platform.to_str().ok_or("invalid issuer platform")?,
+                )?;
+                inputs(&stage, &payload, &paths, |dest, paths, revision| {
+                    issued.extract(dest, paths, revision)
+                })?;
+            }
+            None => inputs(&stage, &payload, &paths, |dest, paths, revision| {
+                extract(&repo, dest, paths, revision)
+            })?,
+        }
         let sdk = publish(&stage.join("source"), &payload)?;
         fs::write(payload.join("runtime-files.txt"), FILES)?;
         let installed = payload.join(RUNTIME);

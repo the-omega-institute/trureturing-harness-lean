@@ -6,6 +6,8 @@ use vstd::prelude::*;
 fn wire_reader() -> &'static str {
     concat!(
         include_str!("python_json_wire.py"),
+        "\n\n",
+        include_str!("python_json_writers.py"),
         "\nwrite_seed_wire(sys.argv[1])\n"
     )
 }
@@ -14,6 +16,8 @@ fn wire_reader() -> &'static str {
 fn identity_wire_reader() -> &'static str {
     concat!(
         include_str!("python_json_wire.py"),
+        "\n\n",
+        include_str!("python_json_writers.py"),
         "\njson.dump(observe_checkout(*sys.argv[1:]), sys.stdout, separators=(',', ':'))\n"
     )
 }
@@ -22,17 +26,33 @@ fn identity_wire_reader() -> &'static str {
 fn plan_wire_reader() -> &'static str {
     concat!(
         include_str!("python_json_wire.py"),
+        "\n\n",
+        include_str!("python_json_writers.py"),
         "\njson.dump(observe_plan(*sys.argv[1:4], sys.argv[4:]), sys.stdout, separators=(',', ':'))\n"
     )
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn install_reader() -> &'static str {
+    // The action forwards this observer's stderr, including the source of
+    // the calling frame. Keep the released dispatcher separate from the
+    // seed and report writers so their changes cannot shift that frame.
     concat!(
         include_str!("actions_install.py"),
         "\n",
         include_str!("python_json_wire.py"),
-        "\nprint(json.dumps(observe_plan(*sys.argv[1:4], sys.argv[4:], install), separators=(',', ':')))\n"
+        r#"
+
+# The private install verb precedes the binary, workspace and state.
+if __name__ == "__main__":
+    installer = install
+    result = observe_plan(*sys.argv[2:5], sys.argv[5:], installer)
+
+    # The controller reads the timing record only after the transaction.
+    # Leave the final write outside the installer and its locks. Broken
+    # pipes here must retain the released caller in the traceback.
+    print(json.dumps(result, separators=(",", ":")))
+"#
     )
 }
 
@@ -311,6 +331,8 @@ pub(super) mod runtime {
                     "-c",
                     concat!(
                         include_str!("python_json_wire.py"),
+                        "\n\n",
+                        include_str!("python_json_writers.py"),
                         "\njson.dump(encode_binding(json.loads(sys.argv[1])), sys.stdout)\n"
                     ),
                 ])
@@ -493,6 +515,52 @@ pub(super) mod runtime {
         use super::*;
 
         #[test]
+        fn install_observer_preserves_forwarded_error_frames() {
+            let command = install_command(
+                Path::new("cache"),
+                Path::new("work tree"),
+                Path::new("complete"),
+                &["--index".into(), "missing.json".into()],
+            );
+            assert_eq!(command.get_program(), "python3");
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(&args[..3], &["-I", "-B", "-c"]);
+            assert_eq!(
+                &args[4..],
+                &[
+                    "install",
+                    "cache",
+                    "work tree",
+                    "complete",
+                    "--index",
+                    "missing.json"
+                ]
+            );
+            // The action inherits stderr. These positions and excerpts from
+            // the -c argument appear verbatim in the installed traceback.
+            let lines: Vec<_> = args[3].to_str().unwrap().lines().collect();
+            for (line, excerpt) in [
+                (81, r#"raise ValueError("Actions shard index missing")"#),
+                (
+                    200,
+                    "return installer(workspace, state, options, requested, plan_inputs)",
+                ),
+                (
+                    214,
+                    "result = observe_plan(*sys.argv[2:5], sys.argv[5:], installer)",
+                ),
+                (219, r#"print(json.dumps(result, separators=(",", ":")))"#),
+            ] {
+                assert_eq!(lines[line - 1].trim(), excerpt);
+            }
+            // Failure before selection closes the observer without a plan.
+            let mut replies = Vec::new();
+            let error = authorize_install(&mut &b""[..], &mut replies, true).unwrap_err();
+            assert_eq!(error.to_string(), "cache observation stream closed");
+            assert!(replies.is_empty());
+        }
+
+        #[test]
         fn receipt_counts_keys_and_distinct_digests_separately() {
             let entries = json!({"a":"x","b":"x","c":"y"});
             let partial = json!({"a":"x","b":null,"c":"wrong"});
@@ -547,20 +615,30 @@ pub(super) mod runtime {
         }
     }
 
+    fn install_command(
+        binary: &Path,
+        root: &Path,
+        state: &Path,
+        args: &[std::path::PathBuf],
+    ) -> Command {
+        let mut command = Command::new("python3");
+        command
+            .args(["-I", "-B", "-c", super::install_reader(), "install"])
+            .arg(binary)
+            .arg(root)
+            .arg(state)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        command
+    }
+
     pub(crate) fn checkout_install(
         root: &Path,
         state: &Path,
         args: &[std::path::PathBuf],
     ) -> Result<ExitCode, Box<dyn Error>> {
-        let mut child = Command::new("python3")
-            .args(["-I", "-B", "-c", super::install_reader()])
-            .arg(std::env::current_exe()?)
-            .arg(root)
-            .arg(state)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut child = install_command(&std::env::current_exe()?, root, state, args).spawn()?;
         let result = {
             let mut reader = BufReader::new(
                 child

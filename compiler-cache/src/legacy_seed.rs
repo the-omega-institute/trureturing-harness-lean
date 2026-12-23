@@ -99,11 +99,28 @@ pub fn installation(
     )
 }
 
+/// Empty selections bypass staging. Each other request uses at most four readers.
+#[cfg_attr(verus_keep_ghost, verus_spec(readers => ensures
+    readers == (if requested < 4 { requested } else { 4 }),
+    (readers == 0) == (requested == 0),
+))]
+fn install_readers(requested: usize) -> usize {
+    if requested < 4 { requested } else { 4 }
+}
+
+struct InstallOutcome {
+    commit: bool,
+    complete: bool,
+    restored: usize,
+    write_marker: bool,
+}
+
 /// Requests count keys. Available and missing count distinct digests independently.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result.0 == (requested > 0 && (!required || missing == 0)),
-    result.1 == (requested > 0 && complete && !scoped && missing == 0),
-    result.2 == (if result.0 { available } else { 0 }),
+    result.commit == (requested > 0 && (!required || missing == 0)),
+    result.complete == (requested > 0 && complete && !scoped && missing == 0),
+    result.restored == (if result.commit { available } else { 0 }),
+    result.write_marker == (!complete && result.commit && available > 0),
 ))]
 fn install_outcome(
     requested: usize,
@@ -112,9 +129,16 @@ fn install_outcome(
     required: bool,
     complete: bool,
     scoped: bool,
-) -> (bool, bool, usize) {
+) -> InstallOutcome {
     let (commit, recovered) = installation(requested > 0, required, missing > 0, complete, scoped);
-    (commit, recovered, if commit { available } else { 0 })
+    let restored = if commit { available } else { 0 };
+    InstallOutcome {
+        commit,
+        complete: recovered,
+        restored,
+        // Only a continuation can publish a marker, after the product writes succeed.
+        write_marker: !complete && restored > 0,
+    }
 }
 
 #[cfg(test)]
@@ -126,10 +150,9 @@ fn installation_distinguishes_commit_from_complete_recovery() {
         (2, 1, 0, true, true, (true, false, 1)),
         (2, 1, 0, false, false, (true, false, 1)),
     ] {
-        assert_eq!(
-            install_outcome(requested, available, missing, false, complete, scoped),
-            expected
-        );
+        let result = install_outcome(requested, available, missing, false, complete, scoped);
+        assert_eq!((result.commit, result.complete, result.restored), expected);
+        assert_eq!(result.write_marker, !complete && expected.2 > 0);
     }
 }
 
@@ -204,8 +227,8 @@ fn command_layout_sizes_match_seed_policy() {
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        address_membership, complete_seed, identity_wire_reader, install_outcome, plan_wire_reader,
-        restore_entry, seed_group, seed_shard, wire_reader,
+        address_membership, complete_seed, identity_wire_reader, install_outcome, install_readers,
+        plan_wire_reader, restore_entry, seed_group, seed_shard, wire_reader,
     };
     use crate::digest;
     use crate::observer_io::{receive, send, wire_json};
@@ -478,7 +501,13 @@ pub(super) mod runtime {
         let required = request["require_complete"]
             .as_bool()
             .ok_or("missing installation mode")?;
-        send(writer, &json!({"entries": selected}))?;
+        let readers = install_readers(selected.len());
+        // Both reply envelopes keep the observer's call sites intact. Python
+        // includes the exact expressions in the action's forwarded errors.
+        send(
+            writer,
+            &json!({"entries":{"payloads":selected, "readers":readers}}),
+        )?;
         let staged = receive(reader)?;
         let verified: Fields<Option<String>> = serde_json::from_value(staged["verified"].clone())?;
         if !verified.keys().eq(selected.keys()) {
@@ -493,7 +522,7 @@ pub(super) mod runtime {
                 missing.insert(digest);
             }
         }
-        let (commit, complete, count) = install_outcome(
+        let outcome = install_outcome(
             selected.len(),
             available.len(),
             missing.len(),
@@ -501,11 +530,15 @@ pub(super) mod runtime {
             complete,
             scoped,
         );
-        let result = json!({"available":count, "missing":missing, "requested":selected.len(), "complete":complete});
-        send(writer, &json!({"install":commit, "result":result}))?;
+        send(
+            writer,
+            &json!({"install":outcome.commit, "result":{"write_marker":outcome.write_marker}}),
+        )?;
         let timing = receive(reader)?;
-        let receipt = json!({"layer":"shards", "status":"restore", "complete":complete,
-                             "restored":count, "missing":missing.len(), "requested":selected.len(),
+        let result = json!({"available":outcome.restored, "missing":missing,
+                            "requested":selected.len(), "complete":outcome.complete});
+        let receipt = json!({"layer":"shards", "status":"restore", "complete":outcome.complete,
+                             "restored":outcome.restored, "missing":missing.len(), "requested":selected.len(),
                              "extract_seconds":timing["extract_seconds"], "install_seconds":timing["install_seconds"]});
         Ok((result, receipt))
     }
@@ -541,6 +574,11 @@ pub(super) mod runtime {
             let lines: Vec<_> = args[3].to_str().unwrap().lines().collect();
             for (line, excerpt) in [
                 (81, r#"raise ValueError("Actions shard index missing")"#),
+                (
+                    87,
+                    r#"selected = exchange({"plan": observed, "require_complete": options.require_complete})["entries"]"#,
+                ),
+                (92, r#"summary = exchange({"verified": {}})["result"]"#),
                 (
                     200,
                     "return installer(workspace, state, options, requested, plan_inputs)",
@@ -580,8 +618,8 @@ pub(super) mod runtime {
                 let expected = json!({"available":restored,"missing":missing,
                                       "requested":3,"complete":complete});
                 assert_eq!(result, expected);
-                let selection = json!({"entries":entries});
-                let decision = json!({"install":install,"result":expected});
+                let selection = json!({"entries":{"payloads":entries,"readers":3}});
+                let decision = json!({"install":install,"result":{"write_marker":false}});
                 assert_eq!(output, format!("{selection}\n{decision}\n").as_bytes());
                 assert_eq!(
                     receipt,
@@ -589,6 +627,48 @@ pub(super) mod runtime {
                            "restored":restored,"missing":missing.len(),"requested":3,
                            "extract_seconds":0.125,"install_seconds":0.25})
                 );
+            }
+        }
+
+        #[test]
+        fn observer_receives_bounded_readers_and_marker_only_for_committed_resume() {
+            for (requested, complete, required, found, workers, marker) in [
+                (0, false, false, 0, 0, false),
+                (1, false, true, 1, 1, true),
+                (2, false, false, 0, 2, false),
+                (3, false, true, 2, 3, false),
+                (4, false, false, 2, 4, true),
+                (5, true, false, 5, 4, false),
+                (6, false, true, 6, 4, true),
+            ] {
+                let entries: Fields<_> = (0..requested)
+                    .map(|i| (i.to_string(), format!("digest{i}")))
+                    .collect();
+                let verified: Fields<_> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (key, digest))| (key.clone(), (i < found).then_some(digest)))
+                    .collect();
+                let plan = json!({"plan":{"entries":entries,"layout":{},"scope":null},
+                                  "require_complete":required});
+                let staged = json!({"verified":verified});
+                let timing = json!({"extract_seconds":0,"install_seconds":0});
+                let input = format!("{plan}\n{staged}\n{timing}\n");
+                let mut output = Vec::new();
+                let (result, _) =
+                    authorize_install(&mut input.as_bytes(), &mut output, complete).unwrap();
+                let mut replies = output.as_slice();
+                assert_eq!(
+                    receive(&mut replies).unwrap(),
+                    json!({"entries":{"payloads":entries, "readers":workers}})
+                );
+                assert_eq!(
+                    receive(&mut replies).unwrap()["result"]["write_marker"],
+                    marker
+                );
+                assert!(replies.is_empty());
+                assert_eq!(result["requested"], requested);
+                assert!(result.get("write_marker").is_none());
             }
         }
 

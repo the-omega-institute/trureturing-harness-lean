@@ -28,7 +28,7 @@ pub(crate) mod runtime {
     use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io::{self, Seek, Write};
     use std::os::unix::ffi::OsStrExt;
@@ -279,56 +279,66 @@ pub(crate) mod runtime {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    // KeyError and the header error list both use Python string repr.
-    fn quoted(text: &str) -> String {
+    // Python represents undecodable Unix argument bytes as surrogate escapes.
+    pub(crate) fn quoted(text: &OsStr) -> String {
         use std::fmt::Write;
         use unicode_general_category::{GeneralCategory::*, get_general_category};
 
-        let quote = if text.contains('\'') && !text.contains('"') {
+        let bytes = text.as_bytes();
+        let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
             '"'
         } else {
             '\''
         };
         let mut result = String::from(quote);
-        for c in text.chars() {
-            match c {
-                '\n' => result.push_str("\\n"),
-                '\r' => result.push_str("\\r"),
-                '\t' => result.push_str("\\t"),
-                '\\' => result.push_str("\\\\"),
-                _ if c == quote => {
-                    result.push('\\');
-                    result.push(c);
-                }
-                _ if c != ' '
-                    && matches!(
-                        get_general_category(c),
-                        Control
-                            | Format
-                            | Unassigned
-                            | PrivateUse
-                            | LineSeparator
-                            | ParagraphSeparator
-                            | SpaceSeparator
-                    ) =>
-                {
-                    let n = c as u32;
-                    if n <= 0xff {
-                        write!(result, "\\x{n:02x}").unwrap();
-                    } else if n <= 0xffff {
-                        write!(result, "\\u{n:04x}").unwrap();
-                    } else {
-                        write!(result, "\\U{n:08x}").unwrap();
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                match c {
+                    '\n' => result.push_str("\\n"),
+                    '\r' => result.push_str("\\r"),
+                    '\t' => result.push_str("\\t"),
+                    '\\' => result.push_str("\\\\"),
+                    _ if c == quote => {
+                        result.push('\\');
+                        result.push(c);
                     }
+                    _ if c != ' '
+                        && matches!(
+                            get_general_category(c),
+                            Control
+                                | Format
+                                | Unassigned
+                                | PrivateUse
+                                | LineSeparator
+                                | ParagraphSeparator
+                                | SpaceSeparator
+                        ) =>
+                    {
+                        let n = c as u32;
+                        if n <= 0xff {
+                            write!(result, "\\x{n:02x}").unwrap();
+                        } else if n <= 0xffff {
+                            write!(result, "\\u{n:04x}").unwrap();
+                        } else {
+                            write!(result, "\\U{n:08x}").unwrap();
+                        }
+                    }
+                    _ => result.push(c),
                 }
-                _ => result.push(c),
+            }
+            for byte in chunk.invalid() {
+                write!(result, "\\udc{byte:02x}").unwrap();
             }
         }
         result.push(quote);
         result
     }
 
-    fn select(names: &[String], headers: &Value, requested: &[String]) -> Result<BTreeSet<String>> {
+    fn select(
+        names: &[String],
+        headers: &Value,
+        requested: &[OsString],
+    ) -> Result<BTreeSet<String>> {
         let readings = headers["imports"].as_array().ok_or("KeyError: 'imports'")?;
         let mut graph = BTreeMap::new();
         // zip(strict=True) validates each paired header before detecting a length mismatch.
@@ -337,7 +347,11 @@ pub(crate) mod runtime {
             if !errors.is_empty() {
                 let messages = errors
                     .iter()
-                    .map(|e| e.as_str().map(quoted).unwrap_or_else(|| e.to_string()))
+                    .map(|e| {
+                        e.as_str()
+                            .map(|s| quoted(OsStr::new(s)))
+                            .unwrap_or_else(|| e.to_string())
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(format!("invalid Lean module header for {name}: [{messages}]").into());
@@ -356,17 +370,20 @@ pub(crate) mod runtime {
         if readings.len() > names.len() {
             return Err("zip() argument 2 is longer than argument 1".into());
         }
-        let mut pending: Vec<_> = requested.iter().map(|s| (s.as_str(), true)).collect();
+        let mut pending: Vec<_> = requested.iter().map(|s| (s.as_os_str(), true)).collect();
         let mut included = BTreeSet::new();
         while let Some((name, explicit)) = pending.pop() {
+            let Some(name) = name.to_str() else {
+                return Err(format!("KeyError: {}", quoted(name)).into());
+            };
             let edges = graph.get(name);
             let (unknown, expand) = visit(explicit, edges.is_some(), included.contains(name));
             if unknown {
-                return Err(format!("KeyError: {}", quoted(name)).into());
+                return Err(format!("KeyError: {}", quoted(OsStr::new(name))).into());
             }
             if expand {
                 included.insert(name.to_owned());
-                pending.extend(edges.into_iter().flatten().map(|&s| (s, false)));
+                pending.extend(edges.into_iter().flatten().map(|&s| (OsStr::new(s), false)));
             }
         }
         Ok(included)
@@ -374,7 +391,7 @@ pub(crate) mod runtime {
 
     pub(crate) fn closure(
         root: &Path,
-        requested: &[String],
+        requested: &[OsString],
         log: &mut Vec<u8>,
     ) -> Result<BTreeSet<String>> {
         let (interface, paths) = sources(root, log)?;
@@ -500,6 +517,14 @@ pub(crate) mod runtime {
                 .to_string(),
                 "KeyError: 'Init'"
             );
+        }
+
+        #[test]
+        fn invalid_target_bytes_cannot_select_a_replacement_character_module() {
+            let target = OsStr::from_bytes(b"D5.A\xff");
+            let headers = json!({"imports": [{"errors": [], "result": {"imports": []}}]});
+            let error = select(&["D5.A\u{fffd}".into()], &headers, &[target.into()]).unwrap_err();
+            assert_eq!(error.to_string(), r"KeyError: 'D5.A\udcff'");
         }
 
         #[test]

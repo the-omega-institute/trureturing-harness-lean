@@ -16,7 +16,9 @@ pub(crate) mod runtime {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use std::error::Error;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
     pub(crate) const USAGE: &str =
@@ -30,7 +32,7 @@ pub(crate) mod runtime {
     pub(crate) struct Options {
         index: PathBuf,
         file: Option<PathBuf>,
-        targets: Vec<String>,
+        targets: Vec<OsString>,
     }
 
     // argparse accepts single negative numeric tokens as values.
@@ -53,19 +55,19 @@ pub(crate) mod runtime {
         let mut file = None;
         let mut targets = Vec::new();
         let mut extra = Vec::new();
-        let mut words = args
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .peekable();
+        let mut words = args.iter().map(|path| path.as_os_str()).peekable();
         while let Some(word) = words.next() {
             if word == "--" {
                 extra.push(word);
                 extra.extend(words);
                 break;
             }
-            let (flag, inline) = word
-                .split_once('=')
-                .map_or((word.as_str(), None), |(f, v)| (f, Some(v)));
+            // Only the option name must be text. Never open the replacement
+            // character spelling of a non-UTF-8 index or target file.
+            let mut parts = word.as_bytes().splitn(2, |b| *b == b'=');
+            let flag = OsStr::from_bytes(parts.next().unwrap()).to_string_lossy();
+            let flag = flag.as_ref();
+            let inline = parts.next().map(OsStr::from_bytes);
             let options = ["--help", "--index", "--target", "--targets-file"];
             let name = if flag == "-h" || options.contains(&flag) {
                 flag
@@ -82,7 +84,8 @@ pub(crate) mod runtime {
                     }
                     _ => {
                         return Err(format!(
-                            "ambiguous option: {word} could match {}",
+                            "ambiguous option: {} could match {}",
+                            word.to_string_lossy(),
                             matches.join(", ")
                         ));
                     }
@@ -94,20 +97,21 @@ pub(crate) mod runtime {
             if matches!(name, "-h" | "--help") {
                 if let Some(v) = inline {
                     return Err(format!(
-                        "argument -h/--help: ignored explicit argument '{v}'"
+                        "argument -h/--help: ignored explicit argument '{}'",
+                        v.to_string_lossy()
                     ));
                 }
                 return Ok(Arguments::Help);
             }
             let value = match inline {
-                Some(v) => v.to_owned(),
+                Some(v) => v,
                 None => words
-                    .next_if(|s| !option(s))
+                    .next_if(|s| !option(&s.to_string_lossy()))
                     .ok_or_else(|| format!("argument {name}: expected one argument"))?,
             };
             match name {
                 "--index" => index = Some(PathBuf::from(value)),
-                "--target" if file.is_none() => targets.push(value),
+                "--target" if file.is_none() => targets.push(value.to_owned()),
                 "--targets-file" if targets.is_empty() => file = Some(PathBuf::from(value)),
                 _ => {
                     let other = if name == "--target" {
@@ -123,7 +127,10 @@ pub(crate) mod runtime {
         }
         let index = index.ok_or("the following arguments are required: --index")?;
         if !extra.is_empty() {
-            return Err(format!("unrecognized arguments: {}", extra.join(" ")));
+            return Err(format!(
+                "unrecognized arguments: {}",
+                extra.join(OsStr::new(" ")).to_string_lossy()
+            ));
         }
         Ok(Arguments::Plan(Options {
             index,
@@ -138,15 +145,16 @@ pub(crate) mod runtime {
             let supplied = self.file.is_some() || !self.targets.is_empty();
             let targets = if let Some(path) = self.file {
                 let text = fs::read_to_string(&path).map_err(|e| {
+                    let name = actions_scope::runtime::quoted(path.as_os_str());
                     if e.kind() == std::io::ErrorKind::NotFound {
-                        format!("No such file or directory: '{}'", path.display())
+                        format!("No such file or directory: {name}")
                     } else {
-                        format!("{e}: '{}'", path.display())
+                        format!("{e}: {name}")
                     }
                 })?;
                 text.split(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+                    .map(OsString::from)
                     .collect()
             } else {
                 self.targets

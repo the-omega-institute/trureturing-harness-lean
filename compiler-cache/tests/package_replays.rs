@@ -715,6 +715,56 @@ fi"#,
         assert!(root.join("registered").is_file());
     }
 
+    #[test]
+    fn native_plan_keeps_non_utf8_paths_distinct_from_replacement_characters() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let fixture = shard_checkout("native-plan-paths");
+        let root = &fixture.0;
+        let profile = root.join("Meta/checkpoint-workspace");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "").unwrap();
+        tool(root, "mise", ": > registered");
+        fs::write(root.join("index\u{fffd}"), b"invalid").unwrap();
+        fs::write(root.join("scope\u{fffd}"), b"").unwrap();
+
+        let raw = OsStr::from_bytes;
+        for (index, targets) in [
+            (
+                vec![raw(b"--index"), raw(b"index\xff")],
+                vec![raw(b"--targets-file"), raw(b"scope\xff")],
+            ),
+            (
+                vec![raw(b"--index=index\xff")],
+                vec![raw(b"--targets-file=scope\xff")],
+            ),
+        ] {
+            let run = |extra: &[&OsStr]| {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-cache"));
+                command
+                    .env_clear()
+                    .current_dir(root)
+                    .env("PATH", root.join("commands"))
+                    .env("GITHUB_RUN_ID", "17")
+                    .env("GITHUB_RUN_ATTEMPT", "1")
+                    .args(["actions-shard-restore-plan", ".", "complete"])
+                    .args(&index)
+                    .args(extra);
+                let out = command.output().unwrap();
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(out.stdout.is_empty());
+                String::from_utf8(out.stderr).unwrap()
+            };
+            // Targets are opened before registration, the index after it.
+            assert!(run(&targets).ends_with("No such file or directory: 'scope\\udcff'\n"));
+            assert!(!root.join("registered").exists());
+            let missing = run(&[]);
+            assert!(missing.contains("Actions shard index missing"), "{missing}");
+            fs::remove_file(root.join("registered")).unwrap();
+        }
+    }
+
     fn shard_scope_workspace(root: &std::path::Path) -> String {
         use serde_json::json;
         use std::os::unix::fs::PermissionsExt;
@@ -913,6 +963,31 @@ cat headers.json
         save(&record);
         let all: [&str; 4] = [&example, &shared, &leaf, &other];
         compare(&[], selected(&all), "");
+        // Linux permits raw byte names that macOS rejects at creation.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let raw = OsStr::from_bytes;
+            fs::copy(&index, root.join(raw(b"index\xff"))).unwrap();
+            fs::write(root.join(raw(b"scope\xff")), "").unwrap();
+            fs::write(root.join("index\u{fffd}"), "invalid").unwrap();
+            fs::write(root.join("scope\u{fffd}"), "D5.Unknown").unwrap();
+            let out = Command::new(&compiler)
+                .current_dir(root)
+                .envs(variables)
+                .arg("actions-shard-restore-plan")
+                .arg(root)
+                .args(["complete", "--index"])
+                .arg(raw(b"index\xff"))
+                .arg(raw(b"--targets-file=scope\xff"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(out.stderr.is_empty());
+            assert_eq!(out.stdout, b"{}\n");
+        }
         fs::write(root.join("empty.txt"), "").unwrap();
         compare(&["--targets-file", "empty.txt"], Ok(json!({})), "");
         fs::write(root.join("targets"), " \n\t\u{3000}").unwrap();

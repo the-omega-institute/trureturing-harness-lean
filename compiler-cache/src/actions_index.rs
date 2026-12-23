@@ -306,11 +306,97 @@ pub(crate) mod runtime {
         compatible(exact, state == "complete", runtime, legacy)
     }
 
+    // Python accepts lone UTF-16 escapes as string data. On a failed
+    // decode only, quote those words into the scalar range. Quote the marker
+    // itself in both spellings so a real name cannot alias a surrogate.
+    const MARKER: char = '\u{e000}';
+
+    fn escaped_word(input: &str) -> Option<u16> {
+        let digits = input.strip_prefix(r"\u")?.get(..4)?;
+        digits
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u16::from_str_radix(digits, 16).ok())
+            .flatten()
+    }
+
+    fn quote_words(mut input: &str) -> Option<String> {
+        use std::fmt::Write;
+        let mut found = false;
+        let mut out = String::with_capacity(input.len());
+        while let Some(i) = input.find(['\\', MARKER]) {
+            out.push_str(&input[..i]);
+            input = &input[i..];
+            if let Some(rest) = input.strip_prefix(MARKER) {
+                out.push_str("\u{e000}e000");
+                input = rest;
+                continue;
+            }
+            if input.starts_with(r"\\") {
+                out.push_str(r"\\");
+                input = &input[2..];
+                continue;
+            }
+            let Some(word) = escaped_word(input) else {
+                out.push('\\');
+                input = &input[1..];
+                continue;
+            };
+            let high = matches!(word, 0xd800..=0xdbff);
+            if high && matches!(escaped_word(&input[6..]), Some(0xdc00..=0xdfff)) {
+                out.push_str(&input[..12]);
+                input = &input[12..];
+                continue;
+            }
+            if matches!(word, 0xd800..=0xe000) {
+                found |= word != 0xe000;
+                write!(out, "{MARKER}{word:04x}").expect("writing to a String");
+            } else {
+                out.push_str(&input[..6]);
+            }
+            input = &input[6..];
+        }
+        if !found {
+            return None;
+        }
+        out.push_str(input);
+        Some(out)
+    }
+
+    fn group_wire(group: &Value, quoted: bool) -> Result<String> {
+        if !quoted {
+            return wire_json(group);
+        }
+        // Restore escapes before expanding non-ASCII characters. A literal
+        // backslash followed by 'u' in a module name stays double escaped.
+        let encoded = serde_json::to_string(group)?.replace(MARKER, r"\u");
+        Ok(crate::observer_io::ascii_json(&encoded))
+    }
+
+    fn display_path(name: &str, quoted: bool) -> String {
+        if !quoted {
+            return name.to_owned();
+        }
+        let mut parts = name.split(MARKER);
+        let mut shown = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            if let Some(rest) = part.strip_prefix("e000") {
+                shown.push(MARKER);
+                shown.push_str(rest);
+            } else {
+                shown.push_str(r"\u");
+                shown.push_str(part);
+            }
+        }
+        shown
+    }
+
     fn check_required(
         value: &Value,
         keys: &[String],
         entries: &Map<String, Value>,
         state: &str,
+        quoted: bool,
     ) -> Result<()> {
         const INVALID: &str = "ValueError: invalid required Actions shard inventory";
         let required = value.as_object().ok_or(INVALID)?;
@@ -327,7 +413,11 @@ pub(crate) mod runtime {
             for path in paths {
                 let name = path.as_str().ok_or(INVALID)?;
                 if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
-                    return Err(format!("ValueError: invalid member path: {name}").into());
+                    return Err(format!(
+                        "ValueError: invalid member path: {}",
+                        display_path(name, quoted)
+                    )
+                    .into());
                 }
                 seen.insert(name);
             }
@@ -357,7 +447,13 @@ pub(crate) mod runtime {
         value.as_str().is_some_and(crate::digest)
     }
 
-    fn validate(record: &Value, order: &Order, binding: &Value, state: &str) -> Result<()> {
+    fn validate(
+        record: &Value,
+        order: &Order,
+        binding: &Value,
+        state: &str,
+        quoted: bool,
+    ) -> Result<()> {
         if record["state"] != state
             || !record.as_object().is_some_and(|fields| {
                 fields.len() == FIELDS.len() && FIELDS.iter().all(|&key| fields.contains_key(key))
@@ -389,7 +485,7 @@ pub(crate) mod runtime {
                 && shards
                     .iter()
                     .all(|s| s.as_array().is_some_and(|a| seed_shard(a.len())))
-                && format!("{:x}", Sha256::digest(wire_json(group)?)) == *key;
+                && format!("{:x}", Sha256::digest(group_wire(group, quoted)?)) == *key;
             if !seed_group(matches, shards.len()) {
                 return Err("ValueError: invalid Actions shard ID".into());
             }
@@ -414,7 +510,7 @@ pub(crate) mod runtime {
         }) {
             return Err("ValueError: invalid Actions shard fingerprint".into());
         }
-        check_required(&record["required"], &order.required, entries, state)?;
+        check_required(&record["required"], &order.required, entries, state, quoted)?;
         if sources.len() != used.len()
             || sources
                 .iter()
@@ -425,29 +521,91 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn decode(bytes: &[u8], binding: &Value, state: &str) -> Result<Value> {
+    fn parse(input: &str) -> serde_json::Result<(Value, Order)> {
+        let mut decoder = serde_json::Deserializer::from_str(input);
+        let mut order = Order::default();
+        let record = Reader::Root(&mut order).deserialize(&mut decoder)?;
+        decoder.end()?;
+        Ok((record, order))
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Index {
+        record: Value,
+        quoted_layout: Option<Vec<String>>,
+    }
+
+    pub(crate) enum Plan {
+        Values(Value),
+        Wire(String),
+    }
+
+    impl Index {
+        pub(crate) fn plan(mut self, scope: Option<BTreeSet<String>>) -> Result<Plan> {
+            let entries = self.record["entries"].take();
+            let layout = self.record["layout"].take();
+            let Some(keys) = self.quoted_layout else {
+                return Ok(Plan::Values(
+                    serde_json::json!({"entries":entries,"layout":layout,"scope":scope}),
+                ));
+            };
+            // The original consumer decoded the plan after scope discovery.
+            // Layout order affects the byte column of its first invalid name.
+            // Valid entry keys and digests are ASCII, so their order cannot
+            // affect that offset. Required paths never cross this boundary.
+            let mut wire = format!(r#"{{"entries":{},"layout":{{"#, entries);
+            for (i, key) in keys.iter().enumerate() {
+                if i != 0 {
+                    wire.push(',');
+                }
+                wire.push_str(&serde_json::to_string(key)?);
+                wire.push(':');
+                wire.push_str(&group_wire(&layout[key], true)?);
+            }
+            wire.push_str(r#"},"scope":"#);
+            wire.push_str(&wire_json(&serde_json::to_value(scope)?)?);
+            wire.push('}');
+            Ok(Plan::Wire(wire))
+        }
+    }
+
+    fn index_from_bytes(bytes: &[u8], binding: &Value, state: &str) -> Result<Index> {
         if bytes.len() > LIMIT {
             return Err("ValueError: Actions shard index too large".into());
         }
         let input = text(bytes)?;
-        let mut decoder = serde_json::Deserializer::from_str(&input);
-        let mut order = Order::default();
-        let record = Reader::Root(&mut order)
-            .deserialize(&mut decoder)
-            .and_then(|value| decoder.end().map(|_| value))
+        let mut quoted = false;
+        let (record, order) = parse(&input)
+            .or_else(|error| {
+                if error.is_data() {
+                    return Err(error);
+                }
+                if let Some(escaped) = quote_words(&input) {
+                    quoted = true;
+                    return parse(&escaped);
+                }
+                Err(error)
+            })
             .map_err(|error| {
-                // A data error in the index reader comes from the pairs hook.
                 if error.is_data() {
                     DUPLICATE.to_owned()
                 } else {
                     diagnostic(&input, error, INCOMPATIBLE)
                 }
             })?;
-        validate(&record, &order, binding, state)?;
-        Ok(record)
+        validate(&record, &order, binding, state, quoted)?;
+        Ok(Index {
+            record,
+            quoted_layout: quoted.then_some(order.layout),
+        })
     }
 
-    pub(crate) fn read(path: &Path, binding: &Value, state: &str) -> Result<Value> {
+    #[cfg(test)]
+    fn decode(bytes: &[u8], binding: &Value, state: &str) -> Result<Value> {
+        Ok(index_from_bytes(bytes, binding, state)?.record)
+    }
+
+    pub(crate) fn read(path: &Path, binding: &Value, state: &str) -> Result<Index> {
         // Path.is_file() follows a link to a regular file and treats other kinds as missing.
         if !path.is_file() {
             return Err("ValueError: Actions shard index missing".into());
@@ -458,7 +616,7 @@ pub(crate) mod runtime {
             .take(LIMIT as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|e| file_error(path.as_os_str(), e))?;
-        decode(&data, binding, state)
+        index_from_bytes(&data, binding, state)
     }
 
     #[cfg(test)]
@@ -727,6 +885,124 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn lone_escapes_defer_to_the_consumer_after_index_checks() -> Result<()> {
+            let mut record = index("complete");
+            let binding = record["binding"].clone();
+            let key = record["layout"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            record["required"][&key] = json!(["lib/NAME.olean"]);
+            let raw = record.to_string().replace("NAME", r"\ud800");
+            decode(raw.as_bytes(), &binding, "complete")?;
+            let bad_path = raw.replace("lib/", "lib/../");
+            assert_eq!(
+                decode(bad_path.as_bytes(), &binding, "complete")
+                    .unwrap_err()
+                    .to_string(),
+                r"ValueError: invalid member path: lib/../\ud800.olean"
+            );
+            let malformed = raw.replace(r"\ud800", r"\ud800\uZ000");
+            assert!(
+                decode(malformed.as_bytes(), &binding, "complete")
+                    .unwrap_err()
+                    .to_string()
+                    .contains(r"Invalid \uXXXX escape")
+            );
+            for escape in [r"\ud800", r"\uDCFE"] {
+                let encoded = record
+                    .to_string()
+                    .replace(r#""A""#, &format!(r#""A{escape}""#));
+                assert_eq!(
+                    decode(encoded.as_bytes(), &binding, "complete")
+                        .unwrap_err()
+                        .to_string(),
+                    "ValueError: invalid Actions shard ID"
+                );
+                let compact = format!(
+                    r#"[["A{}","\u03a9","\ud83d\ude00","\u007f"]]"#,
+                    escape.to_ascii_lowercase()
+                );
+                let digest = format!("{:x}", Sha256::digest(compact));
+                let fixed = encoded.replace(&key, &digest);
+                decode(fixed.as_bytes(), &binding, "complete")?;
+                let wrong = fixed.replace(&format!(r#""A{escape}":"#), r#""A":"#);
+                assert_eq!(
+                    decode(wrong.as_bytes(), &binding, "complete")
+                        .unwrap_err()
+                        .to_string(),
+                    "ValueError: invalid Actions source membership"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn plan_wire_keeps_literal_markers_backslashes_and_layout_order() -> Result<()> {
+            // Compact ASCII groups and consumer columns from the issued restore plan.
+            let plain = r#"[["A","\u03a9","\ud83d\ude00","\u007f"]]"#;
+            let first = format!(r#""{:x}":{plain}"#, Sha256::digest(plain));
+            for (escape, group, reason, columns) in [
+                (
+                    r"\ud800",
+                    r#"[["\ue000d800","\\ud800","\ue000\\\ud800","\ud800"]]"#,
+                    "unexpected end of hex escape",
+                    [551, 659],
+                ),
+                (
+                    r"\udcfe",
+                    r#"[["\ue000d800","\\ud800","\ue000\\\udcfe","\udcfe"]]"#,
+                    "lone leading surrogate in hex escape",
+                    [550, 658],
+                ),
+            ] {
+                let mut record = index("complete");
+                let key = format!("{:x}", Sha256::digest(group));
+                record["entries"][&key] = json!("2".repeat(64));
+                record["fingerprints"][&key] = json!("3".repeat(64));
+                for name in ["\u{e000}d800", r"\ud800", "\u{e000}\\LONE", "LONE"] {
+                    record["sources"][name] = json!("1".repeat(64));
+                }
+                record["layout"] = json!({});
+                let template = record
+                    .to_string()
+                    .replace("LONE", escape)
+                    .replace('\u{e000}', r"\uE000");
+                let mixed = format!(r#""{key}":{group}"#);
+                for (pairs, column) in [
+                    (format!("{mixed},{first}"), columns[0]),
+                    (format!("{first},{mixed}"), columns[1]),
+                ] {
+                    let layout = format!(r#""layout":{{{pairs}}}"#);
+                    // The layout contains real U+E000, the source keys use its escape.
+                    let raw =
+                        template.replace(r#""layout":{}"#, &layout.replace(r"\ue000", "\u{e000}"));
+                    let parsed = index_from_bytes(raw.as_bytes(), &record["binding"], "complete")?;
+                    let Plan::Wire(wire) = parsed.plan(None)? else {
+                        panic!("a lone escape must reach the plan consumer");
+                    };
+                    assert_eq!(
+                        wire,
+                        format!(
+                            r#"{{"entries":{},{layout},"scope":null}}"#,
+                            record["entries"]
+                        )
+                    );
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(wire.as_bytes())
+                            .unwrap_err()
+                            .to_string(),
+                        format!("{reason} at line 1 column {column}")
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
         fn unpaired_code_units_keep_string_and_json_errors_separate() {
             for input in [
                 b"\xff\xfe\"\x00\x00\xd8\"\x00".as_slice(),
@@ -813,7 +1089,7 @@ pub(crate) mod runtime {
             let mut bytes = serde_json::to_vec(&record)?;
             bytes.resize(LIMIT, b' ');
             fs::write(&file, bytes)?;
-            assert_eq!(read(&link, binding, "complete")?, record);
+            assert_eq!(read(&link, binding, "complete")?.record, record);
             File::options()
                 .write(true)
                 .open(&file)?
@@ -823,7 +1099,7 @@ pub(crate) mod runtime {
                 "ValueError: Actions shard index too large"
             );
             fs::write(&file, serde_json::to_vec(&record)?)?;
-            assert_eq!(read(&link, binding, "complete")?, record);
+            assert_eq!(read(&link, binding, "complete")?.record, record);
             fs::remove_dir_all(dir)?;
             Ok(())
         }

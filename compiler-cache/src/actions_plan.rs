@@ -13,8 +13,8 @@ fn scope_mode(supplied: bool, targets: usize) -> (bool, bool) {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use crate::actions_identity::runtime::{file_error, quoted, with_binding};
+    use crate::actions_index::runtime::Plan;
     use crate::{actions_index, actions_scope};
-    use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::ffi::{OsStr, OsString};
@@ -219,7 +219,7 @@ pub(crate) mod runtime {
     }
 
     impl Options {
-        pub(crate) fn observe(self, root: &Path, state: &Path) -> Result<Value, Box<dyn Error>> {
+        pub(crate) fn observe(self, root: &Path, state: &Path) -> Result<Plan, Box<dyn Error>> {
             // The targets file is relative to the caller, before workspace registration.
             let supplied = self.file.is_some() || !self.targets.is_empty();
             let targets = if let Some(path) = self.file {
@@ -228,7 +228,7 @@ pub(crate) mod runtime {
                 self.targets
             };
             with_binding(root, state, |workspace, binding, log| {
-                let mut record = actions_index::runtime::read(
+                let record = actions_index::runtime::read(
                     &self.index,
                     &binding,
                     state.to_str().ok_or("invalid state")?,
@@ -239,9 +239,7 @@ pub(crate) mod runtime {
                 } else {
                     scoped.then(BTreeSet::new)
                 };
-                Ok(
-                    json!({"entries":record["entries"].take(),"layout":record["layout"].take(),"scope":scope}),
-                )
+                record.plan(scope)
             })
         }
     }

@@ -23,7 +23,8 @@ fn visit(explicit: bool, local: bool, seen: bool) -> (bool, bool) {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{git_inspectors, visit};
-    use crate::actions_identity::runtime::{interface_binding, run};
+    pub(crate) use crate::actions_identity::runtime::quoted;
+    use crate::actions_identity::runtime::{file_error, interface_binding, run};
     use flate2::read::GzDecoder;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -42,7 +43,7 @@ pub(crate) mod runtime {
 
     fn config(root: &Path, dir: &str) -> Result<toml::Table> {
         let path = root.join(dir).join("lakefile.toml");
-        let text = fs::read_to_string(&path).map_err(|e| format!("{e}: '{}'", path.display()))?;
+        let text = fs::read_to_string(&path).map_err(|e| file_error(path.as_os_str(), e))?;
         Ok(toml::from_str(&text)?)
     }
 
@@ -86,7 +87,7 @@ pub(crate) mod runtime {
         table.get("name").ok_or("KeyError: 'name'")?;
         if !path.starts_with(".lake/build") {
             return Err(format!(
-                "'{}' is not in the subpath of '.lake/build'",
+                "ValueError: '{}' is not in the subpath of '.lake/build'",
                 path.display()
             )
             .into());
@@ -121,10 +122,12 @@ pub(crate) mod runtime {
                     && s.bytes()
                         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
             })
-            .ok_or("invalid tools release digest")?;
-        let mut file = File::open(root.join(format!("build/tools-releases/{sha}.tar.gz")))?;
+            .ok_or("ValueError: invalid tools release digest")?;
+        let archive_path = root.join(format!("build/tools-releases/{sha}.tar.gz"));
+        let mut file =
+            File::open(&archive_path).map_err(|e| file_error(archive_path.as_os_str(), e))?;
         if digest(&file)? != sha {
-            return Err("tools release archive differs from its pin".into());
+            return Err("ValueError: tools release archive differs from its pin".into());
         }
         file.rewind()?;
         let mut archive = tar::Archive::new(GzDecoder::new(file));
@@ -143,12 +146,16 @@ pub(crate) mod runtime {
                 || installed.is_symlink()
                 || !installed.is_file()
             {
-                return Err(format!("invalid installed Lean source: {}", source.display()).into());
+                return Err(format!(
+                    "ValueError: invalid installed Lean source: {}",
+                    source.display()
+                )
+                .into());
             }
             let actual = File::open(installed)?;
             if digest(entry)? != digest(actual)? {
                 return Err(format!(
-                    "installed Lean source differs from its pin: {}",
+                    "ValueError: installed Lean source differs from its pin: {}",
                     source.display()
                 )
                 .into());
@@ -247,7 +254,7 @@ pub(crate) mod runtime {
             }
             let name = module_name(&path, interface)?;
             if !seen.insert(name.clone()) {
-                return Err(format!("ambiguous module ownership: {name}").into());
+                return Err(format!("ValueError: ambiguous module ownership: {name}").into());
             }
             names.push(name);
             input.extend_from_slice(path.as_os_str().as_bytes());
@@ -280,60 +287,6 @@ pub(crate) mod runtime {
     }
 
     // Python represents undecodable Unix argument bytes as surrogate escapes.
-    pub(crate) fn quoted(text: &OsStr) -> String {
-        use std::fmt::Write;
-        use unicode_general_category::{GeneralCategory::*, get_general_category};
-
-        let bytes = text.as_bytes();
-        let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
-            '"'
-        } else {
-            '\''
-        };
-        let mut result = String::from(quote);
-        for chunk in bytes.utf8_chunks() {
-            for c in chunk.valid().chars() {
-                match c {
-                    '\n' => result.push_str("\\n"),
-                    '\r' => result.push_str("\\r"),
-                    '\t' => result.push_str("\\t"),
-                    '\\' => result.push_str("\\\\"),
-                    _ if c == quote => {
-                        result.push('\\');
-                        result.push(c);
-                    }
-                    _ if c != ' '
-                        && matches!(
-                            get_general_category(c),
-                            Control
-                                | Format
-                                | Unassigned
-                                | PrivateUse
-                                | LineSeparator
-                                | ParagraphSeparator
-                                | SpaceSeparator
-                        ) =>
-                    {
-                        let n = c as u32;
-                        if n <= 0xff {
-                            write!(result, "\\x{n:02x}").unwrap();
-                        } else if n <= 0xffff {
-                            write!(result, "\\u{n:04x}").unwrap();
-                        } else {
-                            write!(result, "\\U{n:08x}").unwrap();
-                        }
-                    }
-                    _ => result.push(c),
-                }
-            }
-            for byte in chunk.invalid() {
-                write!(result, "\\udc{byte:02x}").unwrap();
-            }
-        }
-        result.push(quote);
-        result
-    }
-
     fn select(
         names: &[String],
         headers: &Value,
@@ -354,7 +307,10 @@ pub(crate) mod runtime {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(format!("invalid Lean module header for {name}: [{messages}]").into());
+                return Err(format!(
+                    "ValueError: invalid Lean module header for {name}: [{messages}]"
+                )
+                .into());
             }
             let result = header.get("result").ok_or("KeyError: 'result'")?;
             let imports = result["imports"].as_array().ok_or("KeyError: 'imports'")?;
@@ -365,10 +321,10 @@ pub(crate) mod runtime {
             graph.insert(name.as_str(), edges);
         }
         if readings.len() < names.len() {
-            return Err("zip() argument 2 is shorter than argument 1".into());
+            return Err("ValueError: zip() argument 2 is shorter than argument 1".into());
         }
         if readings.len() > names.len() {
-            return Err("zip() argument 2 is longer than argument 1".into());
+            return Err("ValueError: zip() argument 2 is longer than argument 1".into());
         }
         let mut pending: Vec<_> = requested.iter().map(|s| (s.as_os_str(), true)).collect();
         let mut included = BTreeSet::new();
@@ -452,7 +408,7 @@ pub(crate) mod runtime {
                 release_sources(&root, &pin, false, &mut paths)
                     .unwrap_err()
                     .to_string(),
-                format!("installed Lean source differs from its pin: {interface}")
+                format!("ValueError: installed Lean source differs from its pin: {interface}")
             );
             fs::remove_dir_all(root)?;
             Ok(())
@@ -487,7 +443,7 @@ pub(crate) mod runtime {
             paths.insert("D5/A.B.lean".into());
             assert_eq!(
                 modules(&root, interface, paths).unwrap_err().to_string(),
-                "ambiguous module ownership: D5.A.B"
+                "ValueError: ambiguous module ownership: D5.A.B"
             );
             fs::remove_dir_all(root)?;
             Ok(())
@@ -537,16 +493,16 @@ pub(crate) mod runtime {
             };
             assert_eq!(
                 error(json!({"imports": [{"errors": ["can't parse", "line\n2"]}]})),
-                r#"invalid Lean module header for Other: ["can't parse", 'line\n2']"#
+                r#"ValueError: invalid Lean module header for Other: ["can't parse", 'line\n2']"#
             );
             let good = json!({"errors": [], "result": {"imports": []}});
             assert_eq!(
                 error(json!({"imports": [good]})),
-                "zip() argument 2 is shorter than argument 1"
+                "ValueError: zip() argument 2 is shorter than argument 1"
             );
             assert_eq!(
                 error(json!({"imports": [good, good, {}]})),
-                "zip() argument 2 is longer than argument 1"
+                "ValueError: zip() argument 2 is longer than argument 1"
             );
         }
     }

@@ -227,11 +227,27 @@ pub(crate) mod runtime {
         format!("{kind}: {reason}: {}", quoted(path))
     }
 
-    fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
+    fn capture(log: &mut Vec<u8>, command: &mut Command) -> Result<std::process::Output> {
         let output = command
             .output()
             .map_err(|e| file_error(command.get_program(), e))?;
         log.extend_from_slice(&output.stderr);
+        Ok(output)
+    }
+
+    // check_output(text=True) decodes stdout even when the child failed.
+    // Byte-mode inventory queries must check the status before parsing JSON.
+    fn run_text(log: &mut Vec<u8>, command: &mut Command) -> Result<String> {
+        let output = capture(log, command)?;
+        let text = decode_text(output.stdout)?;
+        if !output.status.success() {
+            return Err(command_error(command, output.status).into());
+        }
+        Ok(text)
+    }
+
+    fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
+        let output = capture(log, command)?;
         if !output.status.success() {
             return Err(command_error(command, output.status).into());
         }
@@ -244,6 +260,11 @@ pub(crate) mod runtime {
             return Ok(());
         }
         let config = root.join(".config/mise/conf.d");
+        // The observer passes the literal colon-separated value to mise,
+        // including any colons already present in the checkout path.
+        let mut trusted = profile.as_os_str().to_owned();
+        trusted.push(":");
+        trusted.push(config);
         // The original observer directs both streams to its captured stderr.
         let (mut reader, writer) = io::pipe()?;
         let mut command = Command::new("mise");
@@ -261,10 +282,7 @@ pub(crate) mod runtime {
             .arg("register-workspace")
             .env("MISE_OVERRIDE_CONFIG_FILENAMES", "mise.toml")
             .env("MISE_CEILING_PATHS", root.join("Meta"))
-            .env(
-                "MISE_TRUSTED_CONFIG_PATHS",
-                env::join_paths([&profile, &config])?,
-            )
+            .env("MISE_TRUSTED_CONFIG_PATHS", trusted)
             .env("MISE_ACTIVATE_AGGRESSIVE", "1")
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
@@ -700,7 +718,7 @@ pub(crate) mod runtime {
             Some(path) => path,
             None => {
                 let dir = resolve(&config_dir(root))?;
-                let bytes = run(
+                let text = run_text(
                     log,
                     Command::new("mise")
                         .current_dir(root)
@@ -715,9 +733,7 @@ pub(crate) mod runtime {
                         .env("MISE_OVERRIDE_CONFIG_FILENAMES", "reg-interface.toml")
                         .env("MISE_CEILING_PATHS", dir.parent().unwrap_or(&dir)),
                 )?;
-                std::str::from_utf8(&bytes)?
-                    .trim_end_matches(['\r', '\n'])
-                    .into()
+                text.trim_end_matches('\n').into()
             }
         };
         let (data, escaped) =
@@ -918,7 +934,11 @@ pub(crate) mod runtime {
 
     // Path.read_text decodes the entire file before translating newlines.
     fn read_text(path: &Path) -> Result<String> {
-        let text = String::from_utf8(read_file(path)?).map_err(|error| {
+        decode_text(read_file(path)?)
+    }
+
+    fn decode_text(bytes: Vec<u8>) -> Result<String> {
+        let text = String::from_utf8(bytes).map_err(|error| {
             let err = error.utf8_error();
             let bytes = error.as_bytes();
             let i = err.valid_up_to();
@@ -1538,13 +1558,16 @@ pub(crate) mod runtime {
     }
 
     fn head(root: &Path, log: &mut Vec<u8>) -> Result<String> {
-        let output = run(
+        let output = run_text(
             log,
             Command::new("git")
                 .current_dir(root)
                 .args(["rev-parse", "--verify", "HEAD"]),
         )?;
-        Ok(std::str::from_utf8(&output)?.trim().to_string())
+        // str.strip also treats the ASCII information separators as whitespace.
+        Ok(output
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+            .to_string())
     }
 
     fn resume(root: &Path, binding: &mut Value, log: &mut Vec<u8>) -> Result<()> {

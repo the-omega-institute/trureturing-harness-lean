@@ -338,6 +338,70 @@ mod installed {
     }
 
     #[test]
+    fn native_identity_passes_registration_paths_with_colons_verbatim() {
+        let fixture = shard_checkout("native:registration");
+        let root = &fixture.0;
+        let commands = shard_workspace("registration-command-path");
+        fs::create_dir_all(root.join("Meta/checkpoint-workspace")).unwrap();
+        fs::write(root.join("Meta/checkpoint-workspace/mise.toml"), "").unwrap();
+        tool(
+            &commands.0,
+            "mise",
+            r#"test "$9" = register-workspace
+test "$MISE_TRUSTED_CONFIG_PATHS" = "$2:$PWD/.config/mise/conf.d"
+echo register >> calls"#,
+        );
+        tool(
+            &commands.0,
+            "git",
+            "echo git >> calls\necho aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let out = identity_command(root, "complete")
+            .env("PATH", commands.0.join("commands"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(root.join("calls")).unwrap(), b"register\ngit\n");
+    }
+
+    #[test]
+    fn native_identity_decodes_child_text_before_exit_status() {
+        let fixture = shard_checkout("child-text");
+        let root = &fixture.0;
+        let check = |program, script, reason| {
+            tool(root, program, script);
+            let out = identity_command(root, "complete").output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert_eq!(out.stderr, format!("Actions shard identity: UnicodeDecodeError: 'utf-8' codec can't decode {reason}\n\n").as_bytes());
+        };
+        check(
+            "git",
+            r"printf 'x\r\n\342\202'; exit 8",
+            "bytes in position 3-4: unexpected end of data",
+        );
+        let config = root.join(".config/mise/conf.d");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("reg-interface.toml"), "").unwrap();
+        check(
+            "mise",
+            r"printf '\377\n'",
+            "byte 0xff in position 0: invalid start byte",
+        );
+        tool(root, "mise", r#"printf '%s/commands/inventory\r\n' "$PWD""#);
+        tool(root, "inventory", "printf '{}'");
+        tool(
+            root,
+            "git",
+            r"printf ' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\034\r\n'",
+        );
+        let out = identity_command(root, "complete").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(!out.stdout.contains(&0x1c));
+        assert!(!String::from_utf8(out.stdout).unwrap().contains(r"\u001c"));
+    }
+
+    #[test]
     fn native_identity_reports_the_original_owner_escape_position() {
         use std::os::unix::ffi::OsStrExt;
         let fixture = shard_checkout("native-owner-escape");

@@ -48,12 +48,14 @@ pub(crate) mod runtime {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
     use std::env;
+    use std::ffi::OsStr;
     use std::fmt::Write;
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::{Command, ExitStatus, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Fields = Map<String, Value>;
@@ -81,16 +83,109 @@ pub(crate) mod runtime {
             .into_owned()
     }
 
+    pub(crate) fn quoted(text: &OsStr) -> String {
+        use std::fmt::Write;
+        use unicode_general_category::{GeneralCategory::*, get_general_category};
+
+        let bytes = text.as_bytes();
+        let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
+            '"'
+        } else {
+            '\''
+        };
+        let mut result = String::from(quote);
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                match c {
+                    '\n' => result.push_str("\\n"),
+                    '\r' => result.push_str("\\r"),
+                    '\t' => result.push_str("\\t"),
+                    '\\' => result.push_str("\\\\"),
+                    _ if c == quote => {
+                        result.push('\\');
+                        result.push(c);
+                    }
+                    _ if c != ' '
+                        && matches!(
+                            get_general_category(c),
+                            Control
+                                | Format
+                                | Unassigned
+                                | PrivateUse
+                                | LineSeparator
+                                | ParagraphSeparator
+                                | SpaceSeparator
+                        ) =>
+                    {
+                        let n = c as u32;
+                        if n <= 0xff {
+                            write!(result, "\\x{n:02x}").unwrap();
+                        } else if n <= 0xffff {
+                            write!(result, "\\u{n:04x}").unwrap();
+                        } else {
+                            write!(result, "\\U{n:08x}").unwrap();
+                        }
+                    }
+                    _ => result.push(c),
+                }
+            }
+            for byte in chunk.invalid() {
+                write!(result, "\\udc{byte:02x}").unwrap();
+            }
+        }
+        result.push(quote);
+        result
+    }
+
+    // Keep the observer's exception and exact argv, without inventing a traceback
+    // or running a failed command twice. Never include the child environment.
+    fn command_error(command: &Command, status: ExitStatus) -> String {
+        use std::os::unix::process::ExitStatusExt;
+        let argv = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(quoted)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reason = match status.signal() {
+            Some(signal) => match signal_hook::low_level::signal_name(signal) {
+                Some(name) => format!("died with <Signals.{name}: {signal}>."),
+                None => format!("died with unknown signal {signal}."),
+            },
+            None => format!("returned non-zero exit status {}.", status.code().unwrap()),
+        };
+        format!("subprocess.CalledProcessError: Command '[{argv}]' {reason}")
+    }
+
+    pub(crate) fn file_error(path: &OsStr, error: std::io::Error) -> String {
+        use std::io::ErrorKind;
+        let kind = match error.kind() {
+            ErrorKind::NotFound => "FileNotFoundError",
+            ErrorKind::PermissionDenied => "PermissionError",
+            ErrorKind::NotADirectory => "NotADirectoryError",
+            ErrorKind::IsADirectory => "IsADirectoryError",
+            ErrorKind::AlreadyExists => "FileExistsError",
+            _ => "OSError",
+        };
+        let message = error.to_string();
+        let reason = match error.raw_os_error() {
+            Some(code) => {
+                let text = message
+                    .strip_suffix(&format!(" (os error {code})"))
+                    .unwrap_or(&message);
+                format!("[Errno {code}] {text}")
+            }
+            None => message,
+        };
+        format!("{kind}: {reason}: {}", quoted(path))
+    }
+
     fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
-        let output = command.output()?;
+        let output = command
+            .output()
+            .map_err(|e| file_error(command.get_program(), e))?;
         log.extend_from_slice(&output.stderr);
         if !output.status.success() {
-            return Err(format!(
-                "{} failed: {}",
-                command.get_program().to_string_lossy(),
-                output.status
-            )
-            .into());
+            return Err(command_error(command, output.status).into());
         }
         Ok(output.stdout)
     }
@@ -103,7 +198,8 @@ pub(crate) mod runtime {
         let config = root.join(".config/mise/conf.d");
         // The original observer directs both streams to its captured stderr.
         let (mut reader, writer) = io::pipe()?;
-        let mut child = Command::new("mise")
+        let mut command = Command::new("mise");
+        command
             .arg("-C")
             .arg(&profile)
             .args([
@@ -124,14 +220,18 @@ pub(crate) mod runtime {
             .env("MISE_ACTIVATE_AGGRESSIVE", "1")
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
-            .stderr(writer)
-            .spawn()?;
+            .stderr(writer);
+        let mut child = command
+            .spawn()
+            .map_err(|e| file_error(command.get_program(), e))?;
+        // Close both parent writers before draining the pipe. Retain argv for errors.
+        command.stdout(Stdio::null()).stderr(Stdio::null());
         let read = reader.read_to_end(log);
         drop(reader);
         let status = child.wait()?;
         read?;
         if !status.success() {
-            return Err(format!("workspace registration failed: {status}").into());
+            return Err(command_error(&command, status).into());
         }
         Ok(())
     }
@@ -173,7 +273,9 @@ pub(crate) mod runtime {
         let cache = root.join("build/tools-releases");
         for path in [root.join("build"), cache.clone()] {
             if path.is_symlink() {
-                return Err(format!("unexpected symbolic link at {}", path.display()).into());
+                return Err(
+                    format!("ValueError: unexpected symbolic link at {}", path.display()).into(),
+                );
             }
             if let Err(error) = fs::create_dir(&path) {
                 if error.kind() != io::ErrorKind::AlreadyExists || !path.is_dir() {
@@ -189,7 +291,7 @@ pub(crate) mod runtime {
         match guard.try_lock_shared() {
             Ok(()) => Ok(Some(guard)),
             Err(std::fs::TryLockError::WouldBlock) => {
-                Err("tools installation guard is busy".into())
+                Err("OSError: tools installation guard is busy".into())
             }
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -240,7 +342,7 @@ pub(crate) mod runtime {
         let directory = Path::new(
             data["config_dir"]
                 .as_str()
-                .ok_or("missing Reg config_dir")?,
+                .ok_or("KeyError: 'config_dir'")?,
         );
         Ok(directory
             .components()
@@ -252,10 +354,14 @@ pub(crate) mod runtime {
         Ok(format!("{:x}", Sha256::digest(wire_json(value)?)))
     }
 
+    fn read_file(path: &Path) -> Result<Vec<u8>> {
+        Ok(fs::read(path).map_err(|e| file_error(path.as_os_str(), e))?)
+    }
+
     fn file_hash(path: &Path) -> Result<Value> {
         Ok(Value::String(format!(
             "{:x}",
-            Sha256::digest(fs::read(path)?)
+            Sha256::digest(read_file(path)?)
         )))
     }
 
@@ -297,13 +403,15 @@ pub(crate) mod runtime {
                 continue;
             }
             if path.is_symlink() || !path.is_file() {
-                return Err(format!("dependency save input is unavailable: {name}").into());
+                return Err(
+                    format!("ValueError: dependency save input is unavailable: {name}").into(),
+                );
             }
             files.insert(name.to_string(), file_hash(&path)?);
         }
         let declaration: Value =
-            serde_json::from_slice(&fs::read(root.join("lean-report-inputs.json"))?)?;
-        const INVALID: &str = "dependency save environment registration is invalid";
+            serde_json::from_slice(&read_file(&root.join("lean-report-inputs.json"))?)?;
+        const INVALID: &str = "ValueError: dependency save environment registration is invalid";
         let names = declaration["report_execution"]["environment"]
             .as_array()
             .ok_or(INVALID)?;
@@ -350,7 +458,11 @@ pub(crate) mod runtime {
         for relative in paths {
             let path = root.join(&relative);
             if path.is_symlink() {
-                return Err(format!("Lake config is a symlink: {}", relative.display()).into());
+                return Err(format!(
+                    "ValueError: Lake config is a symlink: {}",
+                    relative.display()
+                )
+                .into());
             }
             if path.is_file() {
                 config.insert(
@@ -400,7 +512,7 @@ pub(crate) mod runtime {
         {
             return Err("manifest must have one literal FILEMAP entry".into());
         }
-        let manifest: Manifest = serde_json::from_slice(&fs::read(root.join(FILE))?)?;
+        let manifest: Manifest = serde_json::from_slice(&read_file(&root.join(FILE))?)?;
         if !manifest.extra.is_empty()
             || !manifest.layers.extra.is_empty()
             || (manifest.schema_version.as_f64() != Some(1.0) && manifest.schema_version != true)
@@ -453,13 +565,13 @@ pub(crate) mod runtime {
     }
 
     fn mathlib(root: &Path) -> Result<String> {
-        const INVALID: &str =
-            "manifest requires exactly one mathlib package with a resolved 40-hex revision";
-        let manifest: Value = serde_json::from_slice(&fs::read(root.join("lake-manifest.json"))?)?;
+        const INVALID: &str = "ValueError: manifest requires exactly one mathlib package with a resolved 40-hex revision";
+        let manifest: Value =
+            serde_json::from_slice(&read_file(&root.join("lake-manifest.json"))?)?;
         let packages = manifest["packages"]
             .as_array()
             .filter(|a| a.iter().all(Value::is_object))
-            .ok_or("manifest packages must be an array of objects")?;
+            .ok_or("ValueError: manifest packages must be an array of objects")?;
         let mut matches = packages.iter().filter(|p| p["name"] == "mathlib");
         let revision = matches
             .next()
@@ -477,7 +589,9 @@ pub(crate) mod runtime {
         for name in ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"] {
             let value = get(name);
             if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) {
-                return Err("snapshot keys require GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT".into());
+                return Err(
+                    "ValueError: snapshot keys require GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT".into(),
+                );
             }
         }
         // partition_path observes the manifest again before returning the keys.
@@ -519,14 +633,16 @@ pub(crate) mod runtime {
             writer_ref,
             dispatch,
         ) {
-            return Err("producer resume requires an authorized protected branch".into());
+            return Err(
+                "ValueError: producer resume requires an authorized protected branch".into(),
+            );
         }
         let repo = get("GITHUB_REPOSITORY");
         if !repo
             .split_once('/')
             .is_some_and(|(org, repo)| slug(org) && slug(repo))
         {
-            return Err("producer repository is unavailable".into());
+            return Err("ValueError: producer repository is unavailable".into());
         }
         let mut producer = json!({"repository":repo,"ref":reference,"inputs":materials(root)?.execution()?,
             "mathlib":revision,"os":binding["os"],"arch":binding["arch"]});
@@ -539,7 +655,7 @@ pub(crate) mod runtime {
             slug(&tag) && sha(&prior) && prior != "0".repeat(40),
         ) {
             return Err(
-                "Release continuation requires a protected dispatch and both Release pins".into(),
+                "ValueError: Release continuation requires a protected dispatch and both Release pins".into(),
             );
         }
         if !tag.is_empty() {
@@ -548,7 +664,7 @@ pub(crate) mod runtime {
         }
         binding["producer_resume"] = json!(hash(&producer)?);
         registrations(root)
-            .map_err(|e| format!("cache path registration Meta/ci-cache-paths.json: {e}"))?;
+            .map_err(|e| format!("lean_actions.CachePathRegistrationError: cache path registration Meta/ci-cache-paths.json: {e}"))?;
         binding["source_commit"] = json!(head(root, log)?);
         let scenario = get("STRATALINT_SHARD_VERIFICATION");
         if !scenario.is_empty() {
@@ -566,7 +682,7 @@ pub(crate) mod runtime {
                 get("GITHUB_WORKFLOW_REF")
                     == format!("{repo}/.github/workflows/ci-publication-verify.yml@{reference}"),
             ) {
-                return Err("shard verification requires a protected integration event and a known scenario".into());
+                return Err("ValueError: shard verification requires a protected integration event and a known scenario".into());
             }
             binding["verification"] = json!({"scenario":scenario,"run":get("GITHUB_RUN_ID")});
         }
@@ -576,12 +692,32 @@ pub(crate) mod runtime {
     pub(crate) fn observe(root: &Path, state: &Path) -> Result<(Fields, Value)> {
         let root = resolve(root)?;
         let mut log = Vec::new();
-        register(&root, &mut log)
+        // The identity caller prints the failed observer's stderr with a
+        // trailing newline. Decoding errors belong to the caller itself.
+        let (fields, commit) = register(&root, &mut log)
             .and_then(|()| observe_registered(&root, state, &mut log))
-            .map_err(|e| format!("{}{e}", String::from_utf8_lossy(&log)).into())
+            .map_err(|e| format!("{}{e}\n", String::from_utf8_lossy(&log)))?;
+        let reference = env::var_os("GITHUB_REF").unwrap_or_default();
+        let run = get("GITHUB_RUN_ID");
+        let attempt = get("GITHUB_RUN_ATTEMPT");
+        let reference = match reference.into_string() {
+            Ok(value) => value,
+            Err(raw) => crate::legacy_seed::runtime::decode_owner_ref(
+                &fields,
+                &commit,
+                &environment_value(raw.as_encoded_bytes())?,
+                &run,
+                &attempt,
+            )?,
+        };
+        let owner = json!({"commit":commit,"ref":reference,"run":run,"attempt":attempt});
+        Ok((fields, owner))
     }
-
-    fn observe_registered(root: &Path, state: &Path, log: &mut Vec<u8>) -> Result<(Fields, Value)> {
+    fn observe_registered(
+        root: &Path,
+        state: &Path,
+        log: &mut Vec<u8>,
+    ) -> Result<(Fields, String)> {
         let _guard = install_guard(root)?;
         let revision = keys(root)?;
         let system = match env::consts::OS {
@@ -602,23 +738,9 @@ pub(crate) mod runtime {
             resume(root, &mut binding, log)?;
         }
         let commit = head(root, log)?;
-        let reference = env::var_os("GITHUB_REF").unwrap_or_default();
         let Value::Object(fields) = binding else {
             unreachable!()
         };
-        let run = get("GITHUB_RUN_ID");
-        let attempt = get("GITHUB_RUN_ATTEMPT");
-        let reference = match reference.into_string() {
-            Ok(value) => value,
-            Err(raw) => crate::legacy_seed::runtime::decode_owner_ref(
-                &fields,
-                &commit,
-                &environment_value(raw.as_encoded_bytes())?,
-                &run,
-                &attempt,
-            )?,
-        };
-        let owner = json!({"commit":commit,"ref":reference,"run":run,"attempt":attempt});
-        Ok((fields, owner))
+        Ok((fields, commit))
     }
 }

@@ -218,6 +218,39 @@ mod installed {
     }
 
     #[test]
+    fn native_identity_preserves_command_failures_without_retry() {
+        let fixture = shard_checkout("native-exit");
+        let root = &fixture.0;
+        tool(root, "git", "echo called >> attempts\nkill -TERM $$");
+        let check = |expected: &str| {
+            let out = identity_command(root, "complete").output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                out.stderr,
+                format!("Actions shard identity: {expected}\n\n").as_bytes()
+            );
+        };
+        check(
+            "subprocess.CalledProcessError: Command '['git', 'rev-parse', '--verify', 'HEAD']' died with <Signals.SIGTERM: 15>.",
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("attempts")).unwrap(),
+            "called\n"
+        );
+        fs::remove_file(root.join("commands/git")).unwrap();
+        check("FileNotFoundError: [Errno 2] No such file or directory: 'git'");
+        tool(root, "git", "echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(
+            identity_command(root, "complete")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
     fn native_identity_reports_the_original_owner_escape_position() {
         use std::os::unix::ffi::OsStrExt;
         let fixture = shard_checkout("native-owner-escape");
@@ -373,7 +406,14 @@ if test -f fail; then exit 7; fi"#,
         let config = root.join(".config/mise/conf.d");
         fs::create_dir_all(&config).unwrap();
         fs::write(config.join("reg-workspace.toml"), "").unwrap();
-        assert!(failure(invoke()).contains("7"));
+        let workspace = root.canonicalize().unwrap();
+        assert_eq!(
+            failure(invoke()),
+            format!(
+                "subprocess.CalledProcessError: Command '['mise', '-C', '{0}/Meta/checkpoint-workspace', 'exec', 'http:trureturing-compiled-judge-runtime', '--', 'trureturing-compiled-judge-runtime', '--host-root', '{0}', 'register-workspace']' returned non-zero exit status 7.\n\n",
+                workspace.display()
+            )
+        );
         assert!(!root.join("build").exists());
     }
 
@@ -466,10 +506,9 @@ printf '{}'"#,
         let git_error = cmd.output().unwrap();
         assert_eq!(git_error.status.code(), Some(1));
         assert!(git_error.stdout.is_empty());
-        assert!(
-            git_error
-                .stderr
-                .starts_with(b"Actions shard identity: inventory observed\ngit rejected\n")
+        assert_eq!(
+            git_error.stderr,
+            b"Actions shard identity: inventory observed\ngit rejected\nsubprocess.CalledProcessError: Command '['git', 'rev-parse', '--verify', 'HEAD']' returned non-zero exit status 8.\n\n"
         );
         std::os::unix::fs::symlink("missing", root.join("lakefile.lean")).unwrap();
         let dangling = cmd.output().unwrap();

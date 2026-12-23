@@ -24,7 +24,7 @@ fn visit(explicit: bool, local: bool, seen: bool) -> (bool, bool) {
 pub(crate) mod runtime {
     use super::{git_inspectors, visit};
     pub(crate) use crate::actions_identity::runtime::quoted;
-    use crate::actions_identity::runtime::{file_error, interface_binding, run};
+    use crate::actions_identity::runtime::{file_error, interface_binding, run, run_with_paths};
     use flate2::read::GzDecoder;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ pub(crate) mod runtime {
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::Command;
+    use toml::Value as Toml;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const INSPECTOR: &str = "tools/lean-inspector";
@@ -47,25 +48,100 @@ pub(crate) mod runtime {
         Ok(toml::from_str(&text)?)
     }
 
-    // The Reg glob pass precedes interface discovery. Ownership only changes
-    // package/build metadata, which is not part of the header query.
+    fn reg_type(value: &Toml) -> &'static str {
+        match value {
+            Toml::String(_) => "str",
+            Toml::Integer(_) => "int",
+            Toml::Boolean(_) => "bool",
+            Toml::Float(_) => "float",
+            Toml::Array(_) => "list",
+            Toml::Table(_) => "dict",
+            Toml::Datetime(d) if d.date.is_none() => "datetime.time",
+            Toml::Datetime(d) if d.time.is_none() => "datetime.date",
+            Toml::Datetime(_) => "datetime.datetime",
+        }
+    }
+
+    // String characters and table keys are already strings. Only arrays
+    // can yield elements that fail concatenation or insertion into the set.
+    fn reg_items(value: &Toml, unpack: bool) -> Result<&[Toml]> {
+        match value {
+            Toml::Array(items) => Ok(items),
+            Toml::String(_) | Toml::Table(_) => Ok(&[]),
+            _ if unpack => Err(format!(
+                "TypeError: Value after * must be an iterable, not {}",
+                reg_type(value)
+            )
+            .into()),
+            _ => Err(format!("TypeError: '{}' object is not iterable", reg_type(value)).into()),
+        }
+    }
+
+    fn reg_pattern(value: &Toml) -> Result<()> {
+        if matches!(value, Toml::Array(_) | Toml::Table(_)) {
+            return Err(format!("TypeError: unhashable type: '{}'", reg_type(value)).into());
+        }
+        Ok(())
+    }
+
+    // The original list expands globs first, then appends ".*" to every
+    // root before inserting any patterns into the set.
+    fn library_patterns(row: &toml::Table) -> Result<()> {
+        let globs = row.get("globs").map(|v| reg_items(v, true)).transpose()?;
+        let roots = match row.get("roots") {
+            Some(value) => reg_items(value, globs.is_none())?,
+            None => std::slice::from_ref(row.get("name").ok_or("KeyError: 'name'")?),
+        };
+        for name in roots {
+            if matches!(name, Toml::Array(_)) {
+                return Err(r#"TypeError: can only concatenate list (not "str") to list"#.into());
+            }
+            if !matches!(name, Toml::String(_)) {
+                return Err(format!(
+                    "TypeError: unsupported operand type(s) for +: '{}' and 'str'",
+                    reg_type(name)
+                )
+                .into());
+            }
+        }
+        globs.unwrap_or_default().iter().try_for_each(reg_pattern)
+    }
+
+    // Only the errors from the Reg glob pass affect the header query.
     fn reg_declarations(root: &Path) -> Result<()> {
         let table = config(root, REG)?;
         for key in ["lean_lib", "lean_exe"] {
             let Some(rows) = table.get(key) else {
                 continue;
             };
-            for row in rows.as_array().ok_or("invalid Reg declarations")? {
-                if key == "lean_lib" && row.get("roots").is_some() {
-                    for item in row["roots"].as_array().ok_or("invalid Reg roots")? {
-                        item.as_str().ok_or("invalid Reg root")?;
-                    }
+            let rows = match rows {
+                Toml::String(s) if !s.is_empty() => return Err(reg_row_error(key, "str").into()),
+                Toml::Table(t) if !t.is_empty() => return Err(reg_row_error(key, "str").into()),
+                _ => reg_items(rows, false)?,
+            };
+            for row in rows {
+                let row = row
+                    .as_table()
+                    .ok_or_else(|| reg_row_error(key, reg_type(row)))?;
+                if key == "lean_lib" {
+                    library_patterns(row)?;
                 } else {
-                    row.get("name").ok_or("KeyError: 'name'")?;
+                    // The default argument to get("root", exe["name"]) is eager.
+                    let name = row.get("name").ok_or("KeyError: 'name'")?;
+                    reg_pattern(row.get("root").unwrap_or(name))?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn reg_row_error(key: &str, kind: &str) -> String {
+        match (key, kind) {
+            ("lean_exe", _) => format!("AttributeError: '{kind}' object has no attribute 'get'"),
+            (_, "str") => "TypeError: string indices must be integers, not 'str'".into(),
+            (_, "list") => "TypeError: list indices must be integers or slices, not str".into(),
+            _ => format!("TypeError: argument of type '{kind}' is not iterable"),
+        }
     }
 
     fn package(root: &Path, dir: &str) -> Result<()> {
@@ -171,6 +247,32 @@ pub(crate) mod runtime {
             .collect()
     }
 
+    fn source_query(
+        root: &Path,
+        packaged: bool,
+        bound: bool,
+    ) -> (Command, &'static [&'static str]) {
+        let (inspector, bundled) = git_inspectors(packaged, bound);
+        let mut git = Command::new("git");
+        git.current_dir(root)
+            .args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+            ])
+            .args(["D5", "Reg", "src", "Trureturing.lean"]);
+        if inspector {
+            git.arg(INSPECTOR);
+        }
+        if bundled {
+            git.arg(INTERFACE);
+        }
+        (git, &[INSPECTOR, INTERFACE])
+    }
+
     fn sources(root: &Path, log: &mut Vec<u8>) -> Result<(PathBuf, BTreeSet<OsString>)> {
         reg_declarations(root)?;
         let binding = interface_binding(root, log)?;
@@ -191,26 +293,9 @@ pub(crate) mod runtime {
         }
         let pin = root.join("Meta/tools-release.json");
         let packaged = pin.is_file();
-        let (inspector, bundled) = git_inspectors(packaged, binding.is_some());
-        let mut git = Command::new("git");
-        git.current_dir(root)
-            .args([
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "--",
-            ])
-            .args(["D5", "Reg", "src", "Trureturing.lean"]);
-        if inspector {
-            git.arg(INSPECTOR);
-        }
-        if bundled {
-            git.arg(INTERFACE);
-        }
+        let (mut git, path_args) = source_query(root, packaged, binding.is_some());
         // Python sorts raw path strings, not path components or module names.
-        let mut paths: BTreeSet<_> = run(log, &mut git)?
+        let mut paths: BTreeSet<_> = run_with_paths(log, &mut git, path_args)?
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
             .map(|s| std::ffi::OsStr::from_bytes(s).to_owned())
@@ -360,6 +445,120 @@ pub(crate) mod runtime {
     mod tests {
         use super::*;
         use serde_json::json;
+
+        #[test]
+        fn reg_globs_fail_before_source_discovery_and_recover() -> Result<()> {
+            let root = std::env::temp_dir().join(format!("scope-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join(REG))?;
+            let file = root.join(REG).join("lakefile.toml");
+            let unpack = "TypeError: Value after * must be an iterable, not int";
+            for (input, expected) in [
+                ("[[lean_lib]]\nname='A'\nglobs=1", unpack),
+                ("lean_lib=[{globs=1}]", unpack),
+                (
+                    "lean_lib=[{name='A',globs=1,roots=[false]}]\nlean_exe=[{}]",
+                    unpack,
+                ),
+                ("lean_lib=[{roots=1}]", unpack),
+                (
+                    "lean_lib=[{roots=1,globs=[]}]",
+                    "TypeError: 'int' object is not iterable",
+                ),
+                (
+                    "lean_lib=[{roots=[false],globs=[[1]]}]",
+                    "TypeError: unsupported operand type(s) for +: 'bool' and 'str'",
+                ),
+                (
+                    "lean_lib=[{name=1}]",
+                    "TypeError: unsupported operand type(s) for +: 'int' and 'str'",
+                ),
+                (
+                    "lean_lib=[{globs=[[1]],roots=[]}]",
+                    "TypeError: unhashable type: 'list'",
+                ),
+                ("lean_lib=[{globs=[]}]", "KeyError: 'name'"),
+                (
+                    "lean_lib=[77]",
+                    "TypeError: argument of type 'int' is not iterable",
+                ),
+                (
+                    "lean_lib=[{roots=[[]]}]",
+                    r#"TypeError: can only concatenate list (not "str") to list"#,
+                ),
+                (
+                    "lean_exe=[1]",
+                    "AttributeError: 'int' object has no attribute 'get'",
+                ),
+                ("lean_exe=[{root='A'}]", "KeyError: 'name'"),
+                (
+                    "lean_exe=[{name='A',root={}}]",
+                    "TypeError: unhashable type: 'dict'",
+                ),
+            ] {
+                fs::write(&file, input)?;
+                let mut log = Vec::new();
+                assert_eq!(
+                    sources(&root, &mut log).unwrap_err().to_string(),
+                    expected,
+                    "{input}"
+                );
+                assert!(log.is_empty());
+            }
+            for valid in [
+                "lean_lib=[{roots='A',globs={a=1}},{roots=[],globs=[1]}]\nlean_exe=[{name=[],root='D'}]",
+                "lean_lib=[{roots=['A'],globs=['A.+']},{name='B'}]\nlean_exe=[{name='C',root='D'}]",
+            ] {
+                fs::write(&file, valid)?;
+                reg_declarations(&root)?;
+            }
+            fs::remove_dir_all(root)?;
+            Ok(())
+        }
+
+        #[test]
+        fn ls_files_keeps_only_inspector_arguments_as_paths() -> Result<()> {
+            // Run this Rust test as the failing Git stand-in, with the real
+            // ls-files arguments after the test harness option delimiter.
+            if std::env::args_os().any(|a| a == "mock-ls-files") {
+                eprintln!("git rejected");
+                std::process::exit(8);
+            }
+            let (_, test) = concat!(
+                module_path!(),
+                "::ls_files_keeps_only_inspector_arguments_as_paths"
+            )
+            .split_once("::")
+            .unwrap();
+            let root = Path::new("workspace with spaces");
+            for (packaged, bound, suffix) in [
+                (
+                    false,
+                    false,
+                    ", PosixPath('tools/lean-inspector'), PosixPath('tools/lean-inspector-interface')",
+                ),
+                (false, true, ", PosixPath('tools/lean-inspector')"),
+                (true, false, ""),
+                (true, true, ""),
+            ] {
+                let (git, paths) = source_query(root, packaged, bound);
+                assert_eq!(git.get_current_dir(), Some(root));
+                assert_eq!(git.get_program(), "git");
+                let mut mock = Command::new(std::env::current_exe()?);
+                mock.args(["--exact", test, "--nocapture", "--", "mock-ls-files"])
+                    .args(git.get_args());
+                let mut log = Vec::new();
+                let error = run_with_paths(&mut log, &mut mock, paths).unwrap_err();
+                assert_eq!(log, b"git rejected\n");
+                let program = quoted(mock.get_program());
+                let expected = format!(
+                    "subprocess.CalledProcessError: Command '[{program}, '--exact', '{test}', '--nocapture', '--', 'mock-ls-files', \
+                    'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', \
+                    'D5', 'Reg', 'src', 'Trureturing.lean'{suffix}]' returned non-zero exit status 8."
+                );
+                assert_eq!(error.to_string(), expected);
+            }
+            Ok(())
+        }
 
         #[test]
         fn inspector_sources_depend_on_pin_and_binding() {

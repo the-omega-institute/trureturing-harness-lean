@@ -44,7 +44,7 @@ fn positive_id(value: &[u8]) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{compatible, coverage, positive_id};
-    use crate::actions_identity::runtime::file_error;
+    use crate::actions_identity::runtime::{diagnostic, file_error, syntax_error};
     use crate::legacy_seed::{seed_group, seed_shard};
     use crate::observer_io::wire_json;
     use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -181,7 +181,7 @@ pub(crate) mod runtime {
                     let start = error.valid_up_to();
                     if matches!(utf8[start..], [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..]) {
                         if let Ok(before) = std::str::from_utf8(&utf8[..start]) {
-                            return syntax_error(before, before.len(), true);
+                            return syntax_error(before, before.len(), true, INCOMPATIBLE);
                         }
                     }
                     let reason = match error.error_len() {
@@ -231,7 +231,9 @@ pub(crate) mod runtime {
             for ch in char::decode_utf16(words) {
                 match ch {
                     Ok(ch) => decoded.push(ch),
-                    Err(_) => return Err(syntax_error(&decoded, decoded.len(), true).into()),
+                    Err(_) => {
+                        return Err(syntax_error(&decoded, decoded.len(), true, INCOMPATIBLE).into());
+                    }
                 }
             }
         } else {
@@ -245,7 +247,9 @@ pub(crate) mod runtime {
                 match char::try_from(scalar) {
                     Ok(ch) => decoded.push(ch),
                     Err(_) if scalar <= 0x10ffff => {
-                        return Err(syntax_error(&decoded, decoded.len(), true).into());
+                        return Err(
+                            syntax_error(&decoded, decoded.len(), true, INCOMPATIBLE).into()
+                        );
                     }
                     Err(_) => {
                         let start = bytes.len() - data.len() + i * 4;
@@ -255,144 +259,6 @@ pub(crate) mod runtime {
             }
         }
         Ok(Cow::Owned(decoded))
-    }
-
-    fn json_error(before: &str, problem: &str) -> String {
-        let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
-        let column = before
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .count()
-            + 1;
-        format!(
-            "json.decoder.JSONDecodeError: {problem}: line {line} column {column} (char {})",
-            before.chars().count()
-        )
-    }
-
-    fn diagnostic(input: &str, error: serde_json::Error) -> String {
-        // The pairs hook is the only data error raised by Reader. A syntax
-        // error before the end of that object still precedes duplicate keys.
-        if error.is_data() {
-            return DUPLICATE.to_owned();
-        }
-        let offset = if error.is_eof() {
-            input.len()
-        } else {
-            let start = input
-                .split_inclusive('\n')
-                .take(error.line().saturating_sub(1))
-                .map(str::len)
-                .sum::<usize>();
-            input.floor_char_boundary((start + error.column()).saturating_sub(1))
-        };
-        syntax_error(input, offset, false)
-    }
-
-    fn syntax_error(input: &str, offset: usize, surrogate: bool) -> String {
-        // Only on failure, locate the token at serde's byte position. Python
-        // counts characters and reports the start of an incomplete token.
-        let before = &input[..offset];
-        let mut containers = Vec::new();
-        let mut quote = 0;
-        let mut in_string = false;
-        let mut escaped = false;
-        for (i, byte) in before.bytes().enumerate() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match byte {
-                b'"' => {
-                    if !in_string {
-                        quote = i;
-                    }
-                    in_string = !in_string;
-                }
-                b'\\' if in_string => {
-                    escaped = true;
-                    match input.as_bytes().get(i + 1) {
-                        Some(b'u')
-                            if !input
-                                .as_bytes()
-                                .get(i + 2..i + 6)
-                                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) =>
-                        {
-                            return json_error(&input[..i + 1], r"Invalid \uXXXX escape");
-                        }
-                        None
-                        | Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u') => {}
-                        _ => return json_error(&input[..i], r"Invalid \escape"),
-                    }
-                }
-                b'{' | b'[' if !in_string => containers.push(byte),
-                b'}' | b']' if !in_string => {
-                    containers.pop();
-                }
-                _ => {}
-            }
-        }
-        if in_string {
-            // json.loads decodes bytes with surrogatepass. A lone surrogate
-            // outside a string is a syntax error, inside it is string data.
-            if input.as_bytes().get(offset).is_some_and(|&b| b < 0x20) {
-                return json_error(before, "Invalid control character at");
-            }
-            if surrogate
-                || (offset < input.len() && serde_json::from_str::<de::IgnoredAny>(input).is_ok())
-            {
-                return INCOMPATIBLE.to_owned();
-            }
-            return json_error(&input[..quote], "Unterminated string starting at");
-        }
-        let object = containers.last() == Some(&b'{');
-        let prefix = before.trim_end();
-        if let Some(comma) = prefix.strip_suffix(',') {
-            if input[offset..].starts_with(if object { '}' } else { ']' }) {
-                return json_error(
-                    comma,
-                    if object {
-                        "Illegal trailing comma before end of object"
-                    } else {
-                        "Illegal trailing comma before end of array"
-                    },
-                );
-            }
-        }
-        if object && prefix.ends_with(['{', ',']) {
-            return json_error(before, "Expecting property name enclosed in double quotes");
-        }
-        if object && prefix.ends_with('"') && input[..quote].trim_end().ends_with(['{', ',']) {
-            return json_error(before, "Expecting ':' delimiter");
-        }
-        if prefix.is_empty() || prefix.ends_with([':', '[', ',']) {
-            return json_error(before, "Expecting value");
-        }
-        let token = before
-            .rsplit([' ', '\n', '\r', '\t', ':', '[', ','])
-            .next()
-            .unwrap_or_default();
-        if matches!(
-            token,
-            "n" | "nu" | "nul" | "t" | "tr" | "tru" | "f" | "fa" | "fal" | "fals" | "-"
-        ) {
-            return json_error(&before[..before.len() - token.len()], "Expecting value");
-        }
-        let before = if matches!(token.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
-            before.trim_end_matches(['.', 'e', 'E', '+', '-'])
-        } else {
-            before
-        };
-        json_error(
-            before,
-            if containers.is_empty() {
-                "Extra data"
-            } else {
-                "Expecting ',' delimiter"
-            },
-        )
     }
 
     fn owner_valid(owner: &Value) -> bool {
@@ -567,7 +433,14 @@ pub(crate) mod runtime {
         let record = Reader::Root(&mut order)
             .deserialize(&mut decoder)
             .and_then(|value| decoder.end().map(|_| value))
-            .map_err(|error| diagnostic(&input, error))?;
+            .map_err(|error| {
+                // A data error in the index reader comes from the pairs hook.
+                if error.is_data() {
+                    DUPLICATE.to_owned()
+                } else {
+                    diagnostic(&input, error, INCOMPATIBLE)
+                }
+            })?;
         validate(&record, &order, binding, state)?;
         Ok(record)
     }

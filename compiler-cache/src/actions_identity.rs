@@ -139,11 +139,18 @@ pub(crate) mod runtime {
 
     // Keep the observer's exception and exact argv, without inventing a traceback
     // or running a failed command twice. Never include the child environment.
-    fn command_error(command: &Command, status: ExitStatus) -> String {
+    fn command_error(command: &Command, status: ExitStatus, path_args: &[&str]) -> String {
         use std::os::unix::process::ExitStatusExt;
         let argv = std::iter::once(command.get_program())
             .chain(command.get_args())
-            .map(quoted)
+            .map(|arg| {
+                let text = quoted(arg);
+                if path_args.iter().any(|p| arg == OsStr::new(p)) {
+                    format!("PosixPath({text})")
+                } else {
+                    text
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let reason = match status.signal() {
@@ -180,12 +187,22 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
+        run_with_paths(log, command, &[])
+    }
+
+    // subprocess keeps the original pathlib arguments in CalledProcessError.
+    // The child receives the unmodified OS strings in either case.
+    pub(crate) fn run_with_paths(
+        log: &mut Vec<u8>,
+        command: &mut Command,
+        path_args: &[&str],
+    ) -> Result<Vec<u8>> {
         let output = command
             .output()
             .map_err(|e| file_error(command.get_program(), e))?;
         log.extend_from_slice(&output.stderr);
         if !output.status.success() {
-            return Err(command_error(command, output.status).into());
+            return Err(command_error(command, output.status, path_args).into());
         }
         Ok(output.stdout)
     }
@@ -231,7 +248,7 @@ pub(crate) mod runtime {
         let status = child.wait()?;
         read?;
         if !status.success() {
-            return Err(command_error(&command, status).into());
+            return Err(command_error(&command, status, &[]).into());
         }
         Ok(())
     }

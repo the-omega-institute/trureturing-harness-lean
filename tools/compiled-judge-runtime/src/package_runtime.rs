@@ -84,7 +84,7 @@ mod native {
         ("build_inputs.py", "cache_prepare_inputs.py"),
         ("native.py", "cache_prepare_native.py"),
     ];
-    const RUNTIME: &str = "trureturing-compiled-judge-runtime";
+    pub(super) const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const YAML_DOTNET_OLD: &str = "16.3.0";
     const YAML_DOTNET_NEW: &str = "18.1.2";
@@ -473,27 +473,40 @@ mod native {
         let payload = stage.join("payload");
         let repo = repo.canonicalize().or_else(|_| std::path::absolute(repo))?;
         let issuer = env::var_os("TRURETURING_RUNTIME_ISSUER");
-        match &issuer {
-            Some(platform) => {
-                let issued = crate::issued_inputs::Issued::open(
-                    &repo,
-                    platform.to_str().ok_or("invalid issuer platform")?,
-                )?;
-                inputs(&stage, &payload, &paths, |dest, paths, revision| {
-                    issued.extract(dest, paths, revision)
-                })?;
-            }
-            None => inputs(&stage, &payload, &paths, |dest, paths, revision| {
+        let issuer = issuer
+            .as_deref()
+            .map(|s| s.to_str().ok_or("invalid issuer platform"))
+            .transpose()?;
+        let restore = issuer.and_then(|s| s.strip_prefix("restore633/"));
+        let source = stage.join("source");
+        if let Some(platform) = restore {
+            crate::issued_inputs::Issued::restore633(
+                &repo,
+                platform,
+                &executable,
+                &source,
+                &payload,
+            )?;
+        } else if let Some(platform) = issuer {
+            let issued = crate::issued_inputs::Issued::open(&repo, platform)?;
+            inputs(&stage, &payload, &paths, |dest, paths, revision| {
+                issued.extract(dest, paths, revision)
+            })?;
+        } else {
+            inputs(&stage, &payload, &paths, |dest, paths, revision| {
                 extract(&repo, dest, paths, revision)
-            })?,
+            })?;
         }
         let cache = issuer.map(|_| stage.join("nuget"));
-        let sdk = publish(&stage.join("source"), &payload, cache.as_deref())?;
-        fs::write(payload.join("runtime-files.txt"), FILES)?;
-        let installed = payload.join(RUNTIME);
-        fs::copy(&executable, &installed).map_err(|e| file_error(e, &executable))?;
-        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
-        fs::write(payload.join("provenance.json"), provenance(&sdk)?)?;
+        let sdk = publish(&source, &payload, cache.as_deref())?;
+        // The restore archive already contains its authenticated launcher and metadata.
+        if restore.is_none() {
+            fs::write(payload.join("runtime-files.txt"), FILES)?;
+            let installed = payload.join(RUNTIME);
+            fs::copy(&executable, &installed).map_err(|e| file_error(e, &executable))?;
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
+            fs::write(payload.join("provenance.json"), provenance(&sdk)?)?;
+        }
         let archive = stage.join("runtime.tar.gz");
         package(&payload, &archive)?;
         fs::hard_link(archive, output)?;
@@ -709,6 +722,76 @@ options:
                 }
             }
             assert!(patch_yaml_dotnet(&source).is_err());
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires the generic and restore release fixtures"]
+        fn restore633_checks_the_selected_issuer_and_frozen_locks() -> Result<()> {
+            let platform = env::var("TRURETURING_FIXTURE_PLATFORM")?;
+            let stage = tempfile::tempdir()?;
+            let source = stage.path().join("source");
+            let payload = stage.path().join("payload");
+            let generic =
+                PathBuf::from(env::var_os("TRURETURING_ISSUED_FIXTURE").ok_or("missing fixture")?);
+            let err = crate::issued_inputs::Issued::restore633(
+                &generic,
+                &platform,
+                &generic.join(RUNTIME),
+                &source,
+                &payload,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("archive digest mismatch"));
+            assert!(!source.exists() && !payload.exists());
+            let dir = PathBuf::from(
+                env::var_os("TRURETURING_633_FIXTURE").ok_or("missing restore fixture")?,
+            );
+            let binary = dir.join(RUNTIME);
+            let prepare = |p, file: &Path| {
+                crate::issued_inputs::Issued::restore633(&dir, p, file, &source, &payload)
+            };
+            assert!(prepare("../invalid", &binary).is_err());
+            assert!(prepare(&platform, &dir.join("trureturing-scribe.tar.gz")).is_err());
+            assert!(!payload.exists() && !source.exists());
+            prepare(&platform, &binary)?;
+            assert_eq!(fs::read(payload.join(RUNTIME))?, fs::read(binary)?);
+            assert_eq!(
+                fs::read(source.join(FETCH))?,
+                fs::read(payload.join(FETCH))?
+            );
+            for name in [
+                "lean_generation_facets.py",
+                "lean_artifact_inventory.py",
+                "restore_pr_reports.py",
+            ] {
+                assert!(payload.join("pr-report-readers").join(name).is_file());
+            }
+            let lean = source.join(YAML_DOTNET_INPUTS[2].0);
+            let old = fs::read(&lean)?;
+            let props = source.join(YAML_DOTNET_INPUTS[0].0);
+            let original = fs::read(&props)?;
+            fs::write(&lean, b"stale")?;
+            assert!(patch_yaml_dotnet(&source).is_err());
+            assert_eq!(fs::read(&props)?, original);
+            fs::write(&lean, old)?;
+            patch_yaml_dotnet(&source)?;
+            for row in crate::issued_inputs::MANIFEST.lines() {
+                let (old, path) = row.split_once("  ").unwrap();
+                if path == FETCH {
+                    assert_eq!(fs::read(source.join(path))?, fs::read(payload.join(path))?);
+                    continue;
+                }
+                let expected = YAML_DOTNET_INPUTS
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map_or(old, |(_, sha)| *sha);
+                let digest = |file| fs::read(file).map(|b| format!("{:x}", Sha256::digest(b)));
+                assert_eq!(digest(source.join(path))?, expected, "{path}");
+                if expected != old && path.ends_with("packages.lock.json") {
+                    assert_eq!(digest(payload.join(path))?, old, "{path}");
+                }
+            }
             Ok(())
         }
 

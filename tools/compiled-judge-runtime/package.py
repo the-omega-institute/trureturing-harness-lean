@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from contextlib import ExitStack
 import gzip
 import hashlib
 import json
@@ -70,15 +71,30 @@ def patch_yaml_dotnet(root):
         root / "tools/StrataLint.Engine/packages.lock.json",
         root / "tools/StrataLint.Lean/packages.lock.json",
     )
+    replacements = []
     for index, path in enumerate(paths):
         text = path.read_text()
         if YAML_DOTNET_OLD not in text or (index and YAML_DOTNET_OLD_HASH not in text):
             raise ValueError(f"managed input is missing the pinned YamlDotNet {YAML_DOTNET_OLD}: {path}")
+        if YAML_DOTNET_NEW in text or YAML_DOTNET_NEW_HASH in text:
+            raise ValueError(f"mixed YamlDotNet inputs: {path}")
         text = text.replace(YAML_DOTNET_OLD_HASH, YAML_DOTNET_NEW_HASH)
         text = text.replace(YAML_DOTNET_OLD, YAML_DOTNET_NEW)
         if YAML_DOTNET_OLD in text or YAML_DOTNET_OLD_HASH in text:
             raise ValueError(f"failed to replace the pinned YamlDotNet input: {path}")
-        path.write_text(text)
+        replacements.append((path, text))
+
+    # Keep the originals until all three replacements in the private source succeed.
+    with tempfile.TemporaryDirectory(dir=root) as temporary, ExitStack() as rollback:
+        staged = Path(temporary) / "updated"
+        for index, (path, text) in enumerate(replacements):
+            original = Path(temporary) / str(index)
+            os.link(path, original)
+            staged.write_text(text)
+            shutil.copymode(path, staged)
+            os.replace(staged, path)
+            rollback.callback(os.replace, original, path)
+        rollback.pop_all()
 
 
 def extract(source, destination, paths, revision=REVISION):

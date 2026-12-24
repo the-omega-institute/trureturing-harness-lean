@@ -107,6 +107,20 @@ class ProtectedInterface(unittest.TestCase):
                         self.assertEqual(result.stdout, b'')
                     self.assertFalse((Path(temp)/'.lake').exists())
 
+    def test_protected_ledger_rejects_mixed_lock_entries(self):
+        for profile in (PROFILE, REISSUED):
+            for snapshot, extra in [(git_snapshot(), {'dir': '../overlay'}), (SNAPSHOT, {'rev': REV})]:
+                with self.subTest(profile=profile, extra=extra):
+                    manifest = json.loads(snapshot['reg_manifest'])
+                    package = next(p for p in manifest['packages'] if p['name'] == 'leanInspectorInterface')
+                    package.update(extra)
+                    data = snapshot | dict(inspector_profile=profile.read_text(),
+                                           reg_manifest=json.dumps(manifest))
+                    result = call('--protected-ledger-sources', data=data)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, b'')
+                    self.assertIn(b'mixed Reg interface source declarations', result.stderr)
+
     def test_clean_git_ledger_needs_neither_lake_nor_a_checkout(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

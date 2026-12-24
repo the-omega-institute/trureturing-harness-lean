@@ -32,6 +32,11 @@ fn shard_adapter() -> &'static str {
     include_str!("../report-shard-adapter.py")
 }
 
+#[cfg(any(test, verus_keep_ghost))]
+fn adapter_test() -> &'static str {
+    include_str!("../tests/test_report_shard_adapter.py")
+}
+
 // The two insertion boundaries refer to the exact reader at REVISION.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok <==> matches_input && functions < dispatch && dispatch < length,
@@ -425,13 +430,31 @@ mod native {
         }
 
         #[test]
+        fn direct_reader_uses_the_worker_publisher() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let script = tmp.path().join("tests/test_report_shard_adapter.py");
+            fs::create_dir(tmp.path().join("tests"))?;
+            fs::write(&script, super::super::adapter_test())?;
+            fs::write(
+                tmp.path().join("report-shard-adapter.py"),
+                super::super::shard_adapter(),
+            )?;
+            assert!(Command::new("python3")
+                .args(["-I", "-B"])
+                .arg(script)
+                .status()?
+                .success());
+            Ok(())
+        }
+
+        #[test]
         fn reader_checks_both_digests_and_preserves_all_original_bytes() -> Result<()> {
             let base = [vec![b'a'; 14_420], vec![b'b'; 994], vec![b'c'; 7]].concat();
             let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
             let input = sha(&base);
             // Independent reconstruction with the issued adapter and the two
             // ZIP protocol changes. Distinct segments detect shifted insertions.
-            let output = "525f3f45ebedf90860ef747503bb405f1a7028cde39087481ea4a09e2da69708";
+            let output = "a294747c456987d331b0e6cbaecf99fd4ac2bba7d22f3bbdf41f971c6729fff4";
             let result = adapt_reader(&base, &input, output)?;
             assert_eq!(sha(&result), output);
             assert!(result.starts_with(&base[..14_420]));

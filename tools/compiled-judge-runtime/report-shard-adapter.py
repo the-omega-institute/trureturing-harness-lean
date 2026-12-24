@@ -3,14 +3,14 @@ def _worker_publication(root):
     package = Path(__file__).resolve().parents[3]
     reader = os.environ.get('TRURETURING_SHARD_READER_DLL')
     producer = os.environ.get('STRATALINT_LEAN_PRODUCER_DLL')
+    program = package / 'trureturing-compiler-publication'
     if reader is not None or producer is not None:
         if (reader != str(package / 'managed/StrataLint.Lean.dll')
                 or reader != producer):
             return None
-        program = package / 'trureturing-compiler-publication'
-    elif _direct_report(root, package):
-        program = Path(os.environ['TRURETURING_REPORT_TARGETS'])
-    else:
+    elif not _direct_report(root, package):
+        return None
+    elif not os.access(program, os.X_OK):
         return None
     return program if program.is_file() else None
 

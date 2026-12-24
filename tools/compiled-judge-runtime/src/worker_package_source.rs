@@ -9,7 +9,7 @@ pub(crate) mod pins {
     pub(crate) const SHARD_INPUT: &str =
         "9355bf26a58cd40a7c4aa275e34adb0512f1de0c0df5bf07ef7120c10cfd19db";
     pub(crate) const SHARD_OUTPUT: &str =
-        "123c3a323b831d5599900ab0d4e1a30733405bc31f62087fcd24b6a39b12d0fc";
+        "eaf636449fcf82fb22001bcc497235745413653e90f52f78e8acd78e9561f18f";
     pub(crate) const INSPECTOR_FILES: [&str; 4] = [
         "tools/lean-inspector/Inspector.lean",
         "tools/lean-inspector/lakefile.lean",

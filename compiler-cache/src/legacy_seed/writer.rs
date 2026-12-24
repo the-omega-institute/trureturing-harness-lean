@@ -3,6 +3,9 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg(any(test, verus_keep_ghost))]
+mod marker;
+
 use crate::actions_stage::guard::invalidate_before_plan;
 
 enum StageAccess {
@@ -650,5 +653,97 @@ mod tests {
         drop(peer);
         empty(Python312)?;
         f.released()
+    }
+
+    #[test]
+    fn resume_replaces_the_marker_after_install_under_both_locks() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = Fixture::new(false)?;
+        let original = f.marker.with_file_name("original");
+        let product = f.root.join("committed");
+        let source = json!({"schema":"lean-actions-shards-v1", "mathlib":"m", "os":"darwin",
+            "arch":"arm64", "config":"c", "execution":"e", "producer_resume":"p",
+            "source_commit":"initial", "verification":{"scenario":"release-none","run":"17"}});
+        let mut index: Value = serde_json::from_slice(&fs::read(&f.index)?)?;
+        index["binding"] = source.clone();
+        fs::write(&f.index, serde_json::to_vec(&index)?)?;
+        f.binding = source;
+        let publish = || {
+            f.request(false).run(
+                || Ok(f.binding.clone()),
+                || Ok(None),
+                |selected| {
+                    Ok(selected
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Some(v.clone())))
+                        .collect())
+                },
+                |commit| {
+                    assert!(commit);
+                    fs::write(&product, "new")?;
+                    Ok(json!({"extract_seconds":1,"install_seconds":2}))
+                },
+                || {
+                    Ok(|| {
+                        assert!(!f.marker.exists());
+                        fs::write(&original, "unchanged")?;
+                        std::os::unix::fs::symlink(&original, &f.marker)?;
+                        Ok(())
+                    })
+                },
+                |path, binding| {
+                    f.held()?;
+                    assert_eq!(fs::read(&product)?, b"new");
+                    use std::os::unix::process::ExitStatusExt;
+                    let mut log = Vec::new();
+                    super::marker::publish(
+                        &f.root,
+                        path,
+                        binding,
+                        &mut log,
+                        |cmd| {
+                            assert_eq!(cmd.get_program(), "git");
+                            assert_eq!(cmd.get_current_dir(), Some(f.root.as_path()));
+                            assert!(cmd.get_args().eq(["rev-parse", "--verify", "HEAD"]));
+                            Ok(std::process::Output {
+                                status: std::process::ExitStatus::from_raw(0),
+                                stdout: b" latest\n".to_vec(),
+                                stderr: b"warning".to_vec(),
+                            })
+                        },
+                        |key| {
+                            Some(
+                                match key {
+                                    "GITHUB_REF" => "ref/β",
+                                    "GITHUB_RUN_ID" => "17",
+                                    "GITHUB_RUN_ATTEMPT" => "2",
+                                    _ => panic!(),
+                                }
+                                .into(),
+                            )
+                        },
+                    )?;
+                    assert_eq!(log, b"warning");
+                    Ok(())
+                },
+            )
+        };
+        let (summary, _) = publish()?;
+        assert_eq!(summary["available"], 1);
+        f.released()?;
+        assert!(!f.marker.is_symlink());
+        assert_eq!(fs::read(&original)?, b"unchanged");
+        assert_eq!(fs::metadata(&f.marker)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read_to_string(&f.marker)?,
+            concat!(
+                r#"{"binding": {"schema": "lean-actions-shards-v1", "mathlib": "m", "os": "darwin", "arch": "arm64", "#,
+                r#""config": "c", "execution": "e", "producer_resume": "p", "source_commit": "initial", "#,
+                r#""verification": {"scenario": "release-none", "run": "17"}}, "#,
+                r#""owner": {"commit": "latest", "ref": "ref/\u03b2", "run": "17", "attempt": "2"}}"#,
+                "\n"
+            )
+        );
+        Ok(())
     }
 }

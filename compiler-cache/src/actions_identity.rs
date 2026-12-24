@@ -107,7 +107,7 @@ pub(crate) mod runtime {
 
     // os.environ uses surrogateescape on Unix. An undecodable byte contributes
     // a JSON escape to the digest, distinct from both U+FFFD and a literal '\'.
-    fn environment_value(value: &[u8]) -> Result<String> {
+    pub(crate) fn environment_value(value: &[u8]) -> Result<String> {
         let mut wire = String::from("\"");
         for chunk in value.utf8_chunks() {
             let quoted = wire_json(&json!(chunk.valid()))?;
@@ -187,13 +187,13 @@ pub(crate) mod runtime {
 
     // Keep the observer's exception and exact argv, without inventing a traceback
     // or running a failed command twice. Never include the child environment.
-    fn command_error(command: &Command, status: ExitStatus, path_args: &[&str]) -> String {
+    pub(crate) fn command_error(command: &Command, status: ExitStatus, paths: &[&str]) -> String {
         use std::os::unix::process::ExitStatusExt;
         let argv = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|arg| {
                 let text = quoted(arg);
-                if path_args.iter().any(|p| arg == OsStr::new(p)) {
+                if paths.iter().any(|p| arg == OsStr::new(p)) {
                     format!("PosixPath({text})")
                 } else {
                     text
@@ -211,7 +211,7 @@ pub(crate) mod runtime {
         format!("subprocess.CalledProcessError: Command '[{argv}]' {reason}")
     }
 
-    pub(crate) fn file_error(path: &OsStr, error: std::io::Error) -> String {
+    fn os_error(error: std::io::Error) -> (&'static str, String) {
         use std::io::ErrorKind;
         let kind = match error.kind() {
             ErrorKind::NotFound => "FileNotFoundError",
@@ -231,7 +231,7 @@ pub(crate) mod runtime {
             }
             None => message,
         };
-        format!("{kind}: {reason}: {}", quoted(path))
+        (kind, reason)
     }
 
     pub(crate) fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
@@ -944,8 +944,8 @@ pub(crate) mod runtime {
     }
 
     // Path.read_text decodes the entire file before translating newlines.
-    fn read_text(path: &Path) -> Result<String> {
-        let text = String::from_utf8(read_file(path)?).map_err(|error| {
+    pub(crate) fn decode_text(bytes: Vec<u8>) -> Result<String> {
+        let text = String::from_utf8(bytes).map_err(|error| {
             let err = error.utf8_error();
             let bytes = error.as_bytes();
             let i = err.valid_up_to();
@@ -1717,5 +1717,20 @@ pub(crate) mod runtime {
         };
         let owner = json!({"commit":commit,"ref":reference,"run":run,"attempt":attempt});
         Ok((fields, owner))
+    }
+
+    fn read_text(path: &Path) -> Result<String> {
+        decode_text(read_file(path)?)
+    }
+
+    pub(crate) fn file_error(path: &OsStr, error: std::io::Error) -> String {
+        let (kind, reason) = os_error(error);
+        format!("{kind}: {reason}: {}", quoted(path))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_error(error: std::io::Error) -> String {
+        let (kind, reason) = os_error(error);
+        format!("{kind}: {reason}")
     }
 }

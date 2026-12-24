@@ -3,7 +3,7 @@
 use vstd::prelude::*;
 
 #[cfg(any(test, verus_keep_ghost))]
-mod continuation;
+pub(crate) mod continuation;
 #[cfg(any(test, verus_keep_ghost))]
 pub(crate) mod guard;
 

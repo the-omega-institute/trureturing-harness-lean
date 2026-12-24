@@ -39,7 +39,7 @@ fn same_file(entry: (u64, u64), source: (u64, u64)) -> bool {
 }
 
 #[cfg(test)]
-mod runtime {
+pub(crate) mod runtime {
     use super::{Destination, destination, same_file};
     use crate::actions_identity::runtime::{file_error, quoted};
     use std::collections::{BTreeSet, HashSet};
@@ -50,7 +50,7 @@ mod runtime {
 
     // Preserve the original error and any later cleanup failures in order.
     #[derive(Debug)]
-    struct Failure(Vec<String>);
+    pub(crate) struct Failure(pub(crate) Vec<String>);
     type Result = std::result::Result<(), Failure>;
 
     impl From<String> for Failure {
@@ -69,7 +69,7 @@ mod runtime {
     }
 
     #[derive(Clone, Copy, Debug)]
-    enum Change<'a> {
+    pub(crate) enum Change<'a> {
         Mkdir(&'a Path),
         Rename(&'a Path, &'a Path),
         Link(&'a Path, &'a Path),
@@ -103,7 +103,7 @@ mod runtime {
     }
 
     impl Change<'_> {
-        fn apply(self) -> Result {
+        pub(crate) fn apply(self) -> Result {
             use Change::*;
             let (path, result) = match self {
                 Mkdir(p) => return mkdir(p, true),

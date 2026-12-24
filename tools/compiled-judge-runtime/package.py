@@ -37,7 +37,7 @@ MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
 YAML_DOTNET_OLD = "16.3.0"
 YAML_DOTNET_NEW = "18.1.2"
 YAML_DOTNET_OLD_HASH = "SgMOdxbz8X65z8hraIs6hOEdnkH6hESTAIUa7viEngHOYaH+6q5XJmwr1+yb9vJpNQ19hCQY69xbFsLtXpobQA=="
-YAML_DOTNET_NEW_HASH = "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w=="
+YAML_DOTNET_NEW_HASH = "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ=="
 MANAGED_INPUTS = (
     ".editorconfig",
     "Directory.Build.props",

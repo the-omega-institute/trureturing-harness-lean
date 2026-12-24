@@ -46,29 +46,62 @@ fn member_type(outer: bool, directory: bool, kind: u32) -> bool {
         }
 }
 
-// An older directory can belong to the embedded materials. Only classify
-// the last record the decoder actually read, never an assumed outer offset.
+// A ZIP64 locator addresses the end of the directory, even when a
+// prefix precedes the archive. The record occupies the rest of the gap.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (disks == 0 && entries > 0 && entries < 65535 && entries == total
-        && size >= 46 * (entries as int) && size < 4294967295
-        && offset < 4294967295 && offset + size <= end),
+    ok == (offset + size == relative && length + 12 == available),
 ))]
-fn ordinary_directory(
-    disks: u32,
-    entries: u16,
-    total: u16,
-    size: u32,
-    offset: u32,
-    end: u64,
+fn valid_record(offset: u64, size: u64, relative: u64, length: u64, available: u64) -> bool {
+    offset <= relative
+        && size == relative - offset
+        && length <= available
+        && available - length == 12
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (cursor == end && (wide || entries <= 65535) && (!outer || entries == 3)),
+))]
+fn complete_directory(cursor: u64, end: u64, entries: u64, wide: bool, outer: bool) -> bool {
+    cursor == end && (wide || entries <= 65535) && (!outer || entries == 3)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    next.is_some() == (cursor + 46 + name + extra + comment <= end),
+    next.is_some() ==> next.unwrap() == cursor + 46 + name + extra + comment,
+    next.is_some() ==> cursor < next.unwrap() <= end,
+))]
+fn advance_header(cursor: u64, end: u64, name: u16, extra: u16, comment: u16) -> Option<u64> {
+    let step = 46 + u64::from(name) + u64::from(extra) + u64::from(comment);
+    if cursor <= end && step <= end - cursor {
+        Some(cursor + step)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(start => ensures
+    start.is_some() == (size + offset <= end),
+    start.is_some() ==> start.unwrap() + size == end && start.unwrap() >= offset,
+))]
+fn directory_start(end: u64, size: u64, offset: u64) -> Option<u64> {
+    if size <= end && end - size >= offset {
+        Some(end - size)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (observed_start == start && (duplicates || observed_entries == entries)),
+))]
+fn same_directory(
+    start: u64,
+    entries: u64,
+    observed_start: u64,
+    observed_entries: u64,
+    duplicates: bool,
 ) -> bool {
-    disks == 0
-        && entries > 0
-        && entries < u16::MAX
-        && entries == total
-        && size >= 46 * u32::from(entries)
-        && size != u32::MAX
-        && offset != u32::MAX
-        && u64::from(offset) + u64::from(size) <= end
+    start == observed_start && (duplicates || observed_entries == entries)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -203,64 +236,25 @@ pub(crate) mod runtime {
         #[default]
         Done,
         Tail,
-        Header(u64),
-        Short,
-        BadMagic,
+        Invalid(&'static str),
+        WrongMembers,
+        Count {
+            footer: u64,
+            wide: Option<u64>,
+            start: u64,
+            entries: u64,
+        },
     }
 
-    impl Directory {
-        fn observe(self, at: u64, bytes: &[u8], end: u64) -> Self {
-            if let Self::Header(offset) = self {
-                let Some(magic) = offset
-                    .checked_sub(at)
-                    .and_then(|i| bytes.get(i as usize..))
-                    .and_then(|rest| rest.get(..4))
-                else {
-                    return self;
-                };
-                return if magic == b"PK\x01\x02" {
-                    Self::Done
-                } else {
-                    Self::BadMagic
-                };
-            }
-            if !matches!(self, Self::Tail) || at + bytes.len() as u64 != end {
-                return self;
-            }
-            // Match the reader's unambiguous no-comment record first. A
-            // signature in its fields must not count as a truncated trailer.
-            let Some(record) = bytes
-                .len()
-                .checked_sub(22)
-                .map(|i| &bytes[i..])
-                .filter(|e| e.starts_with(b"PK\x05\x06") && e.ends_with(&[0, 0]))
-            else {
-                return if bytes
-                    .windows(4)
-                    .rposition(|w| w == b"PK\x05\x06")
-                    .is_some_and(|i| bytes.len() - i < 22)
-                {
-                    Self::Short
-                } else {
-                    Self::Done
-                };
-            };
-            let word = |i| u16::from_le_bytes([record[i], record[i + 1]]);
-            let long =
-                |i| u32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
-            let size = long(12);
-            if super::ordinary_directory(long(4), word(8), word(10), size, long(16), end - 22) {
-                Self::Header(end - 22 - u64::from(size)).observe(at, bytes, end)
-            } else {
-                Self::Done
-            }
-        }
-
-        fn cause(self) -> Option<&'static str> {
-            match self {
-                Self::Short => Some("File is not a zip file"),
-                Self::BadMagic => Some("Bad magic number for central directory"),
-                _ => None,
+    // Only the decoder sees these fields. The file supplied to Lake and the
+    // bytes included in the shard are never rewritten.
+    fn overlay(buf: &mut [u8], at: u64, position: u64, bytes: &[u8]) {
+        for (i, &value) in bytes.iter().enumerate() {
+            if let Some(byte) = (position + i as u64)
+                .checked_sub(at)
+                .and_then(|index| buf.get_mut(index as usize))
+            {
+                *byte = value;
             }
         }
     }
@@ -269,7 +263,131 @@ pub(crate) mod runtime {
         file: File,
         position: u64,
         end: u64,
+        outer: bool,
         directory: Option<Rc<Cell<Directory>>>,
+    }
+
+    // Python's ZipFile walks the declared directory length. The locked
+    // decoder walks the reported count and may fall back to an embedded ZIP.
+    // Use its first tail read, fetching only missing directory metadata.
+    fn paired_directory(file: &File, bytes: &[u8], at: u64, outer: bool) -> io::Result<Directory> {
+        let magic = b"PK\x05\x06";
+        let mut tail = Vec::new();
+        let (bytes, at) = if bytes.windows(4).any(|w| w == magic) || at == 0 {
+            (bytes, at)
+        } else {
+            let previous = at.min((65535 + 22usize).saturating_sub(bytes.len()) as u64);
+            tail.resize(previous as usize, 0);
+            file.read_exact_at(&mut tail, at - previous)?;
+            tail.extend_from_slice(bytes);
+            (tail.as_slice(), at - previous)
+        };
+        let footer = bytes
+            .len()
+            .checked_sub(22)
+            .filter(|&i| bytes[i..].starts_with(magic) && bytes.ends_with(&[0, 0]))
+            .or_else(|| bytes.windows(4).rposition(|w| w == magic));
+        let Some(index) = footer.filter(|i| bytes.len() - i >= 22) else {
+            return Ok(Directory::Invalid("File is not a zip file"));
+        };
+        let record = &bytes[index..index + 22];
+        let footer = at + index as u64;
+        let read = |position: u64, buf: &mut [u8]| -> io::Result<()> {
+            if position >= at {
+                let index = (position - at) as usize;
+                buf.copy_from_slice(&bytes[index..index + buf.len()]);
+                Ok(())
+            } else {
+                file.read_exact_at(buf, position)
+            }
+        };
+        let long = |bytes: &[u8], i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let quad = |bytes: &[u8], i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+
+        let mut locator = [0; 20];
+        if footer >= 20 {
+            read(footer - 20, &mut locator)?;
+        }
+        let (wide, size, offset) = if locator.starts_with(b"PK\x06\x07") {
+            if long(&locator, 4) != 0 || long(&locator, 16) > 1 {
+                return Ok(Directory::Invalid(
+                    "zipfiles that span multiple disks are not supported",
+                ));
+            }
+            let relative = quad(&locator, 8);
+            let Some(last) = footer.checked_sub(76).filter(|&p| p >= relative) else {
+                return Ok(Directory::Invalid(
+                    "Corrupt zip64 end of central directory locator",
+                ));
+            };
+            let mut wide = [0; 56];
+            let mut location = relative;
+            read(location, &mut wide)?;
+            if !wide.starts_with(b"PK\x06\x06") && relative != last {
+                location = last;
+                read(location, &mut wide)?;
+            }
+            if !wide.starts_with(b"PK\x06\x06") {
+                return Ok(Directory::Invalid(
+                    "Zip64 end of central directory record not found",
+                ));
+            }
+            let size = quad(&wide, 40);
+            let offset = quad(&wide, 48);
+            if !super::valid_record(
+                offset,
+                size,
+                relative,
+                quad(&wide, 4),
+                footer - 20 - location,
+            ) {
+                return Ok(Directory::Invalid(
+                    "Corrupt zip64 end of central directory record",
+                ));
+            }
+            (Some(location), size, offset)
+        } else {
+            (
+                None,
+                u64::from(long(record, 12)),
+                u64::from(long(record, 16)),
+            )
+        };
+        let end = wide.unwrap_or(footer);
+        let Some(start) = super::directory_start(end, size, offset) else {
+            return Ok(Directory::Invalid("Bad offset for central directory"));
+        };
+        let mut cursor = start;
+        let mut entries = 0u64;
+        while cursor < end {
+            if end - cursor < 46 {
+                return Ok(Directory::Invalid("Truncated central directory"));
+            }
+            let mut header = [0; 46];
+            read(cursor, &mut header)?;
+            if !header.starts_with(b"PK\x01\x02") {
+                return Ok(Directory::Invalid("Bad magic number for central directory"));
+            }
+            let field = |i| u16::from_le_bytes([header[i], header[i + 1]]);
+            let Some(next) = super::advance_header(cursor, end, field(28), field(30), field(32))
+            else {
+                return Ok(Directory::Invalid("Truncated central directory"));
+            };
+            cursor = next;
+            entries += 1;
+        }
+        Ok(
+            if super::complete_directory(cursor, end, entries, wide.is_some(), outer) {
+                Directory::Count {
+                    footer,
+                    wide,
+                    start,
+                    entries,
+                }
+            } else {
+                Directory::WrongMembers
+            },
+        )
     }
 
     impl Seek for ZipInput {
@@ -286,7 +404,47 @@ pub(crate) mod runtime {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let count = self.file.read(buf)?;
             if let Some(state) = &self.directory {
-                state.set(state.get().observe(self.position, &buf[..count], self.end));
+                let bytes = &mut buf[..count];
+                if matches!(state.get(), Directory::Tail)
+                    && self.position + count as u64 == self.end
+                {
+                    state.set(paired_directory(
+                        &self.file,
+                        bytes,
+                        self.position,
+                        self.outer,
+                    )?);
+                }
+                if let Directory::Count {
+                    footer,
+                    wide,
+                    entries,
+                    ..
+                } = state.get()
+                {
+                    if let Some(position) = wide {
+                        // Request the validated ZIP64 record even when the
+                        // writer did not saturate the ZIP32 fallback count.
+                        overlay(bytes, self.position, footer + 8, &[255; 4]);
+                        for field in [24, 32] {
+                            overlay(
+                                bytes,
+                                self.position,
+                                position + field,
+                                &entries.to_le_bytes(),
+                            );
+                        }
+                    } else {
+                        // The entire directory is present in this one file.
+                        let [lo, hi] = (entries as u16).to_le_bytes();
+                        overlay(
+                            bytes,
+                            self.position,
+                            footer + 4,
+                            &[0, 0, 0, 0, lo, hi, lo, hi],
+                        );
+                    }
+                }
             }
             self.position += count as u64;
             Ok(count)
@@ -368,19 +526,28 @@ pub(crate) mod runtime {
     }
 
     impl Bundle {
-        fn open(file: File, name: &str, paired: bool) -> Result<Self> {
+        fn open(file: File, name: &str, paired: bool, outer: bool) -> Result<Self> {
             let directory = paired.then(|| Rc::new(Cell::new(Directory::Tail)));
             let zip = ZipArchive::new(ZipInput {
                 file: file.try_clone()?,
                 position: 0,
                 end: 0,
                 directory: directory.clone(),
+                outer,
             });
             // Even a complete older directory cannot repair a broken final
             // record. Keep system and unsupported-format failures separate.
-            let cause = directory.and_then(|d| d.take().cause());
+            let observed = directory.map(|d| d.take()).unwrap_or_default();
             if matches!(&zip, Ok(_) | Err(ZipError::InvalidArchive(_))) {
-                if let Some(cause) = cause {
+                if matches!(observed, Directory::WrongMembers) {
+                    return Err(if outer {
+                        "invalid native artifact members"
+                    } else {
+                        "duplicate, missing, or unreferenced material"
+                    }
+                    .into());
+                }
+                if let Directory::Invalid(cause) = observed {
                     return Err(ZipDecode::diagnostic(name, cause));
                 }
             }
@@ -398,6 +565,19 @@ pub(crate) mod runtime {
                 }
                 Failure::from(format!("invalid report ZIP for {name}"))
             })?;
+            // The decoder counts unique names. Leave duplicates to the
+            // outer and materials checks, which report different errors.
+            if let Directory::Count { start, entries, .. } = observed {
+                if !super::same_directory(
+                    start,
+                    entries,
+                    zip.central_directory_start(),
+                    zip.len() as u64,
+                    zip.has_duplicate_names(),
+                ) {
+                    return Err(format!("invalid report ZIP for {name}").into());
+                }
+            }
             Ok(Self { file, zip, paired })
         }
 
@@ -447,6 +627,25 @@ pub(crate) mod runtime {
             work: impl FnOnce(&mut dyn Read) -> Result<T>,
         ) -> Result<T> {
             let invalid = || format!("invalid report ZIP for {name}");
+            if self.paired {
+                let index = self
+                    .zip
+                    .index_for_name_raw(key.as_bytes())
+                    .ok_or_else(invalid)?;
+                let data = self
+                    .zip
+                    .by_index_data(index)
+                    .map_err(|e| ZipDecode::member(name, e))?;
+                if self
+                    .file
+                    .metadata()?
+                    .len()
+                    .saturating_sub(data.header_start())
+                    < 30
+                {
+                    return Err(ZipDecode::diagnostic(name, "Truncated file header"));
+                }
+            }
             let mut entry = self
                 .zip
                 .by_name(key)
@@ -491,7 +690,7 @@ pub(crate) mod runtime {
 
         fn outer(path: &Path, name: &str, paired: bool) -> Result<Self> {
             let file = File::open(path).map_err(|e| FileError::reading(e, path))?;
-            let mut bundle = Self::open(file, name, paired)?;
+            let mut bundle = Self::open(file, name, paired, true)?;
             let expected = [RAW, MATERIALS, ORIGIN];
             if bundle.zip.has_duplicate_names()
                 || bundle.zip.len() != expected.len()
@@ -527,7 +726,7 @@ pub(crate) mod runtime {
             })?;
             let origin = bundle.document(ORIGIN, name)?;
             spool.rewind()?;
-            let materials = Self::open(spool, name, paired)?;
+            let materials = Self::open(spool, name, paired, false)?;
             if materials.zip.has_duplicate_names() {
                 return Err("duplicate, missing, or unreferenced material".into());
             }
@@ -772,8 +971,8 @@ pub(crate) mod runtime {
 
     /// Return the claimed Lake artifact hash and the authenticated projection.
     /// The shard caller submits the ZIP and its trace to ModuleArtifactHashes.
-    pub(crate) fn provenance(path: &Path, name: &str) -> Result<Value> {
-        let mut bundle = Bundle::outer(path, name, false)?;
+    pub(crate) fn provenance(path: &Path, name: &str, paired: bool) -> Result<Value> {
+        let mut bundle = Bundle::outer(path, name, paired)?;
         read_json(&bundle.document(ORIGIN, name)?)
     }
 
@@ -897,12 +1096,16 @@ pub(crate) mod runtime {
                     )?;
                 }
                 inner.finish()?;
+                self.pack()?;
+                Ok(projection)
+            }
+
+            fn pack(&self) -> Result<()> {
                 let mut outer = Writer::new(&self.modules.join("A.zip"))?;
                 for key in [RAW, MATERIALS, ORIGIN] {
                     outer.store(key, &self.root.join(key))?;
                 }
-                outer.finish()?;
-                Ok(projection)
+                outer.finish()
             }
         }
 
@@ -941,6 +1144,221 @@ pub(crate) mod runtime {
             let record = &data[data.len() - 22..];
             assert!(record.starts_with(b"PK\x05\x06"));
             u32::from_le_bytes(record[16..20].try_into().unwrap()) as usize
+        }
+
+        fn set_count(bytes: &mut [u8], count: u16) {
+            let at = bytes.len() - 14;
+            for pos in [at, at + 2] {
+                bytes[pos..pos + 2].copy_from_slice(&count.to_le_bytes());
+            }
+        }
+
+        #[test]
+        fn paired_directory_uses_the_members_even_if_the_footer_count_is_stale() -> Result<()> {
+            let f = Fixture::new()?;
+            f.write(f.row()?, None, false)?;
+            let path = f.modules.join("A.zip");
+            let good = fs::read(&path)?;
+            let expected = f.check(None)?;
+            for count in [2, 4] {
+                let mut bytes = good.clone();
+                set_count(&mut bytes, count);
+                fs::write(&path, &bytes)?;
+                assert!(Bundle::outer(&path, "A", false).is_err());
+                assert_eq!(f.check(None)?, expected);
+                assert_eq!(fs::read(&path)?, bytes);
+            }
+            fs::write(path, good)?;
+            assert_eq!(f.check(None)?, expected);
+            Ok(())
+        }
+
+        #[test]
+        fn paired_directory_rejects_unlisted_and_duplicate_central_entries() -> Result<()> {
+            let f = Fixture::new()?;
+            f.write(f.row()?, None, false)?;
+            let path = f.modules.join("A.zip");
+            for hidden in [RAW, "extra"] {
+                let mut writer = Writer::new(&path)?;
+                for key in [RAW, MATERIALS, ORIGIN, hidden] {
+                    writer.store(key, &f.root.join(RAW))?;
+                }
+                writer.finish()?;
+                let mut bytes = fs::read(&path)?;
+                set_count(&mut bytes, 3);
+                fs::write(&path, &bytes)?;
+                let e = Bundle::outer(&path, "A", true).err().expect("extra member");
+                assert_eq!(e.to_string(), "invalid native artifact members");
+                assert_eq!(fs::read(&path)?, bytes);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn paired_directory_checks_the_actual_set_even_with_a_disk_field_or_comment() -> Result<()>
+        {
+            let f = Fixture::new()?;
+            let path = f.modules.join("A.zip");
+            f.write(f.row()?, None, false)?;
+            let original = fs::read(&path)?;
+            let expected = f.check(None)?;
+            for n in [2, 3, 4] {
+                let mut writer = Writer::new(&path)?;
+                for key in [RAW, MATERIALS, ORIGIN, RAW].into_iter().take(n) {
+                    writer.store(key, &f.root.join(key))?;
+                }
+                writer.finish()?;
+                let mut bytes = fs::read(&path)?;
+                let first = directory_start(&bytes);
+                bytes[first + 34] = 1;
+                set_count(&mut bytes, if n == 3 { 2 } else { 3 });
+                for length in [0u16, 1004, 1600, u16::MAX] {
+                    let mut commented = bytes[..bytes.len() - 2].to_vec();
+                    commented.extend_from_slice(&length.to_le_bytes());
+                    commented.resize(commented.len() + usize::from(length), b'c');
+                    fs::write(&path, &commented)?;
+                    if n == 3 {
+                        assert_eq!(f.check(None)?, expected);
+                    } else {
+                        assert_eq!(
+                            f.check(None).unwrap_err().to_string(),
+                            "invalid native artifact members"
+                        );
+                    }
+                    assert_eq!(fs::read(&path)?, commented);
+                }
+            }
+            fs::write(&path, original)?;
+            assert_eq!(f.check(None)?, expected);
+            Ok(())
+        }
+
+        #[test]
+        fn material_counts_cannot_hide_an_unreferenced_member() -> Result<()> {
+            let f = Fixture::new()?;
+            let path = f.root.join(MATERIALS);
+            f.write(f.row()?, None, false)?;
+            let expected = f.check(None)?;
+            let mut empty = fs::read(&path)?;
+            set_count(&mut empty, 2);
+            fs::write(&path, empty)?;
+            f.pack()?;
+            assert_eq!(f.check(None)?, expected);
+            f.write(f.row()?, Some(b"Nat"), false)?;
+            let mut hidden = fs::read(&path)?;
+            set_count(&mut hidden, 0);
+            fs::write(&path, hidden)?;
+            f.pack()?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "duplicate, missing, or unreferenced material"
+            );
+            f.write(f.row()?, None, false)?;
+            assert_eq!(f.check(None)?, expected);
+            Ok(())
+        }
+
+        #[test]
+        fn paired_directory_keeps_truncation_and_offset_errors_distinct() -> Result<()> {
+            let f = Fixture::new()?;
+            let path = f.modules.join("A.zip");
+            f.write(f.row()?, None, false)?;
+            let original = fs::read(&path)?;
+            let first = directory_start(&original);
+            let end = original.len() - 22;
+            let mut offset = original.clone();
+            offset[first + 42..first + 46]
+                .copy_from_slice(&(original.len() as u32 + 2).to_le_bytes());
+            let residual = |length: usize| {
+                let mut bytes = original[..end].to_vec();
+                bytes.resize(end + length, b'x');
+                bytes.extend_from_slice(&original[end..]);
+                bytes[end + length + 12..end + length + 16]
+                    .copy_from_slice(&((end - first + length) as u32).to_le_bytes());
+                bytes
+            };
+            for (damaged, cause) in [
+                (offset, "Truncated file header"),
+                (residual(2), "Truncated central directory"),
+                (residual(46), "Bad magic number for central directory"),
+            ] {
+                fs::write(&path, &damaged)?;
+                let error = f.check(None).unwrap_err();
+                assert_eq!(error.downcast_ref::<ZipDecode>().unwrap().cause(), cause);
+                assert_eq!(fs::read(&path)?, damaged);
+            }
+            fs::write(path, original)?;
+            f.check(None)?;
+            Ok(())
+        }
+
+        #[test]
+        fn zip64_counts_use_the_directory_and_a_split_locator_is_never_accepted() -> Result<()> {
+            let f = Fixture::new()?;
+            let path = f.modules.join("A.zip");
+            f.write(f.row()?, None, false)?;
+            let expected = f.check(None)?;
+            let original = fs::read(&path)?;
+            let end = original.len() - 22;
+            let start = directory_start(&original);
+            for count in [2u64, 4] {
+                let mut wide = original[..end].to_vec();
+                wide.extend_from_slice(b"PK\x06\x06");
+                wide.extend_from_slice(&44u64.to_le_bytes());
+                wide.extend_from_slice(&[45, 0, 45, 0]);
+                wide.extend_from_slice(&[0; 8]);
+                for value in [count, count, (end - start) as u64, start as u64] {
+                    wide.extend_from_slice(&value.to_le_bytes());
+                }
+                wide.extend_from_slice(b"PK\x06\x07");
+                wide.extend_from_slice(&[0; 4]);
+                wide.extend_from_slice(&(end as u64).to_le_bytes());
+                wide.extend_from_slice(&1u32.to_le_bytes());
+                wide.extend_from_slice(&original[end..]);
+                for sentinel in [3, u16::MAX] {
+                    set_count(&mut wide, sentinel);
+                    fs::write(&path, &wide)?;
+                    assert_eq!(f.check(None)?, expected);
+                    assert_eq!(fs::read(&path)?, wide);
+                }
+                wide[end + 72] = 2;
+                fs::write(&path, &wide)?;
+                let error = f.check(None).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<ZipDecode>().unwrap().cause(),
+                    "zipfiles that span multiple disks are not supported"
+                );
+            }
+            fs::write(path, original)?;
+            assert_eq!(f.check(None)?, expected);
+            Ok(())
+        }
+
+        #[test]
+        fn duplicate_names_keep_the_membership_error_after_recounting() -> Result<()> {
+            let f = Fixture::new()?;
+            f.write(f.row()?, None, false)?;
+            let mut writer = Writer::new(&f.modules.join("A.zip"))?;
+            for key in [RAW, RAW, ORIGIN] {
+                writer.store(key, &f.root.join(key))?;
+            }
+            writer.finish()?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "invalid native artifact members"
+            );
+            f.write(f.row()?, None, false)?;
+            let mut writer = Writer::new(&f.root.join(MATERIALS))?;
+            for _ in 0..2 {
+                writer.store("duplicate", &f.root.join(RAW))?;
+            }
+            writer.finish()?;
+            f.pack()?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "duplicate, missing, or unreferenced material"
+            );
+            Ok(())
         }
 
         #[test]
@@ -987,8 +1405,10 @@ pub(crate) mod runtime {
                 let mut bytes = original.clone();
                 bytes.extend_from_slice(b"PK\x05\x06");
                 fs::write(&path, bytes)?;
-                Bundle::open(File::open(&path)?, "A", false)?;
-                let error = Bundle::open(File::open(&path)?, "A", true).err().unwrap();
+                Bundle::open(File::open(&path)?, "A", false, false)?;
+                let error = Bundle::open(File::open(&path)?, "A", true, false)
+                    .err()
+                    .unwrap();
                 assert_eq!(
                     error.downcast_ref::<ZipDecode>().unwrap().cause(),
                     "File is not a zip file"

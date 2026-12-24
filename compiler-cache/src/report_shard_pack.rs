@@ -453,7 +453,12 @@ pub(crate) mod runtime {
             if facts {
                 paths.push(fact_path(name)?);
             }
-            let classification = publication_evidence(&build, name, &build.join(&paths[0]));
+            let classification = publication_evidence(
+                &build,
+                name,
+                &build.join(&paths[0]),
+                req.worker_zip_errors == Some(Value::Bool(true)),
+            );
             paths.sort_unstable();
             index.insert(
                 name,

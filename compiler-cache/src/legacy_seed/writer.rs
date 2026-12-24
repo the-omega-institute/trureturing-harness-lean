@@ -50,7 +50,7 @@ fn finish<T>(first: Result<T>, last: Result<()>) -> Result<T> {
 mod tests {
     use super::{StageAccess, invalidate_before_plan, stage_access};
     use crate::actions_identity::runtime::{file_error, install_guard};
-    use crate::actions_index::runtime::{Plan, read};
+    use crate::actions_index::runtime::{Plan, read_checked};
     use crate::actions_stage::guard;
     use crate::legacy_seed::runtime::{Fields, PlanInputs, decide_install};
     use serde_json::{Value, json};
@@ -61,6 +61,17 @@ mod tests {
 
     use super::Result;
     const MARKER: &str = "build/lean-cache/shards/resumed.json";
+
+    #[derive(Debug)]
+    struct ControllerError(Box<dyn std::error::Error>);
+
+    impl std::fmt::Display for ControllerError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.0, f)
+        }
+    }
+
+    impl std::error::Error for ControllerError {}
 
     struct Request<'a> {
         root: &'a Path,
@@ -108,9 +119,37 @@ mod tests {
             refresh_owner_and_write: impl FnOnce(&Path, &Value) -> Result<()>,
         ) -> Result<(Value, Value)> {
             let _shared = install_guard(self.root)?;
-            let binding = binding()?;
+            self.execute_guarded(
+                binding()?,
+                scope,
+                begin,
+                observe,
+                finish,
+                refresh_owner_and_write,
+            )
+        }
+
+        fn execute_guarded<S, Cleanup: FnOnce() -> Result<()>>(
+            &self,
+            binding: Value,
+            scope: impl FnOnce() -> Result<Option<BTreeSet<String>>>,
+            begin: impl FnOnce() -> Result<(S, Cleanup)>,
+            observe: impl FnOnce(
+                &mut S,
+                &Fields<String>,
+                &Value,
+                bool,
+            ) -> Result<Fields<Option<String>>>,
+            finish: impl FnOnce(S, bool) -> Result<Value>,
+            refresh_owner_and_write: impl FnOnce(&Path, &Value) -> Result<()>,
+        ) -> Result<(Value, Value)> {
             let state = if self.complete { "complete" } else { "resume" };
-            let mut record = read(self.index, &binding, state)?;
+            let mut record = read_checked(
+                self.index,
+                &binding,
+                state,
+                self.semantics.is_file(self.index)?,
+            )?;
             let marker = self.root.join(MARKER);
             let _continuation = if invalidate_before_plan(self.complete) {
                 let writer = guard::acquire(self.root, self.home, self.semantics)?;
@@ -133,7 +172,8 @@ mod tests {
                     // would omit the eight-byte prefix from the diagnostic column.
                     let request =
                         format!(r#"{{"plan":{wire},"require_complete":{}}}"#, self.strict);
-                    let mut message = crate::observer_io::receive(&mut request.as_bytes())?;
+                    let mut message = crate::observer_io::receive(&mut request.as_bytes())
+                        .map_err(ControllerError)?;
                     serde_json::from_value(message["plan"].take())?
                 }
             };
@@ -1275,5 +1315,470 @@ mod tests {
         assert_ne!(fs::metadata(&build)?.ino(), old);
         assert_eq!(fs::read(build.join("lib/A.olean"))?, b"new");
         assert_no_private(&lake)
+    }
+
+    // Test-only composition. Preserve observer diagnostics separately from
+    // the controller's response. The issued installation still owns frames.
+    fn install_cli(
+        root: &Path,
+        state: &Path,
+        args: &[PathBuf],
+        home: &Path,
+        semantics: guard::Resolve,
+    ) -> (i32, Vec<u8>, Vec<u8>) {
+        use super::stage::Private;
+        use crate::actions_identity::runtime::{mock_output, with_install_binding};
+        use crate::actions_plan::runtime::{InstallError, USAGE, parse_install, scope};
+        const PREFIX: &str = "Actions shard actions-shard-install: ";
+        let fail = |status, error: String| (status, Vec::new(), format!("{error}\n").into_bytes());
+        let closed = |reason: String| {
+            fail(
+                1,
+                format!("{reason}\n{PREFIX}cache observation stream closed"),
+            )
+        };
+        let complete = match state.to_str() {
+            Some("complete") => true,
+            Some("resume") => false,
+            _ => return fail(2, "expected complete or resume shard state".into()),
+        };
+        let options = match parse_install(args, complete) {
+            Ok(Some(request)) => request,
+            Ok(None) => return fail(1, format!("{PREFIX}expected value at line 1 column 1")),
+            Err(InstallError::Usage(reason)) => {
+                return fail(
+                    2,
+                    format!(
+                        "{USAGE}\n          [--preparation PREPARATION] [--require-complete]\n-c: error: {reason}"
+                    ),
+                );
+            }
+            Err(InstallError::Targets(reason)) => return closed(reason),
+        };
+        let mut stderr = Vec::new();
+        let result = with_install_binding(root, state, &mut stderr, |workspace, binding, log| {
+            let request = Request {
+                root: workspace,
+                home,
+                index: &options.index,
+                complete,
+                strict: options.strict,
+                semantics,
+            };
+            // with_install_binding already holds the shared guard. The writer
+            // invalidates a continuation before it asks for the import graph.
+            let output = std::cell::RefCell::new(log);
+            request.execute_guarded(
+                binding,
+                || {
+                    scope(
+                        workspace,
+                        options.targets.as_deref(),
+                        &mut output.borrow_mut(),
+                    )
+                },
+                || {
+                    Private::begin(
+                        workspace,
+                        options.preparation.as_deref(),
+                        complete,
+                        semantics,
+                    )
+                },
+                Private::observe,
+                |stage, commit| stage.finish(commit, |_| Ok(())),
+                |marker, binding| {
+                    super::marker::publish(
+                        workspace,
+                        marker,
+                        binding,
+                        &mut output.borrow_mut(),
+                        |cmd| mock_output(cmd, &[]).expect("expected a mock for the current owner"),
+                        |name| std::env::var_os(name),
+                    )
+                },
+            )
+        });
+        match result {
+            Ok((summary, receipt)) => {
+                let mut stdout = String::new();
+                if summary["requested"] != 0 {
+                    stdout.push_str(&format!("LEAN_ACTIONS_CACHE {receipt}\n"));
+                }
+                stdout.push_str(&format!("{summary}\n"));
+                (0, stdout.into_bytes(), stderr)
+            }
+            Err(e) => {
+                // A controller decode failure closes the request pipe. The
+                // observer reports its own EOF before the controller exits.
+                let message = if e.is::<ControllerError>() {
+                    format!("ValueError: Actions shard installation closed\n{PREFIX}{e}\n")
+                } else {
+                    format!("{e}\n{PREFIX}cache observation stream closed\n")
+                };
+                stderr.extend_from_slice(message.as_bytes());
+                (1, Vec::new(), stderr)
+            }
+        }
+    }
+
+    #[test]
+    fn install_usage_and_empty_file_precede_workspace_observation() -> Result<()> {
+        let f = Fixture::new(true)?;
+        let targets = f.root.join("empty");
+        fs::write(&targets, b"")?;
+        let check = |state: &str, args: &[PathBuf], code, stderr: &str| {
+            assert_eq!(
+                install_cli(
+                    &f.root,
+                    Path::new(state),
+                    args,
+                    &f.home,
+                    guard::Resolve::Python312
+                ),
+                (code, vec![], stderr.as_bytes().to_vec()),
+            );
+            assert!(!f.tools.exists());
+        };
+        check(
+            "invalid",
+            &["-h".into()],
+            2,
+            "expected complete or resume shard state\n",
+        );
+        check(
+            "complete",
+            &["--h".into()],
+            1,
+            "Actions shard actions-shard-install: expected value at line 1 column 1\n",
+        );
+        let args = [
+            "--i=i".into(),
+            "--targets".into(),
+            targets.clone(),
+            "--p=p".into(),
+        ];
+        let rejected = concat!(
+            "usage: -c [-h] --index INDEX [--target TARGET | --targets-file TARGETS_FILE]\n",
+            "          [--preparation PREPARATION] [--require-complete]\n",
+            "-c: error: preparation requires a complete, unscoped install\n"
+        );
+        check("complete", &args, 2, rejected);
+        // A host restore may supply both the root module and a strict
+        // preparation directory. Reject the invocation before loading its index.
+        check(
+            "complete",
+            &[
+                "--index",
+                "payload/project.json",
+                "--target",
+                "Trureturing",
+                "--preparation",
+                "scratch with spaces",
+                "--require-complete",
+            ]
+            .map(PathBuf::from),
+            2,
+            rejected,
+        );
+        fs::write(&targets, b"ok\xff")?;
+        check(
+            "resume",
+            &args,
+            1,
+            concat!(
+                "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 2: invalid start byte\n",
+                "Actions shard actions-shard-install: cache observation stream closed\n"
+            ),
+        );
+        assert_eq!(fs::read(&f.marker)?, b"stale");
+        Ok(())
+    }
+
+    fn command_reply(
+        cmd: &std::process::Command,
+        input: &[u8],
+    ) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        let root = cmd.get_current_dir().unwrap();
+        let argv: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        let tool = fs::File::open(root.join("build/tools-releases/install.lock"))?;
+        assert!(matches!(tool.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        let marker = root.join(MARKER);
+        let mut status = 0;
+        let mut stderr = Vec::new();
+        let stdout = match (cmd.get_program().to_str().unwrap(), argv.as_slice()) {
+            ("git", ["rev-parse", "--verify", "HEAD"]) => {
+                assert!(input.is_empty());
+                let id = if root.join(".lake/build/lib/A.olean").exists() && !marker.exists() {
+                    assert_no_private(&root.join(".lake")).unwrap();
+                    "b"
+                } else {
+                    "a"
+                };
+                format!("{}\n", id.repeat(40)).into_bytes()
+            }
+            (
+                "git",
+                [
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    "D5",
+                    "Reg",
+                    "src",
+                    "Trureturing.lean",
+                    "tools/lean-inspector",
+                    "tools/lean-inspector-interface",
+                ],
+            ) => {
+                assert!(input.is_empty());
+                if root.join("resume").is_file() {
+                    assert!(!marker.exists());
+                    assert!(
+                        guard::acquire(root, &root.join("home"), guard::Resolve::Python314)
+                            .unwrap_err()
+                            .to_string()
+                            .starts_with("BlockingIOError:")
+                    );
+                } else {
+                    assert_eq!(fs::read(&marker)?, b"stale");
+                    drop(
+                        guard::acquire(root, &root.join("home"), guard::Resolve::Python314)
+                            .unwrap(),
+                    );
+                }
+                b"D5/Thing.lean\0D5/Other.lean\0D5/Root.lean\0".to_vec()
+            }
+            ("lean", ["--deps-json", "--stdin"]) => {
+                assert_eq!(input, b"D5/Other.lean\nD5/Root.lean\nD5/Thing.lean\n");
+                if root.join("bad-headers").is_file() {
+                    status = 8;
+                    stderr = b"invalid inputs\xff\n".to_vec();
+                }
+                serde_json::to_vec(&json!({"imports":[
+                    {"errors":[],"result":{"imports":[]}},
+                    {"errors":[],"result":{"imports":[{"module":"D5.Thing"},{"module":"Mathlib"}]}},
+                    {"errors":[],"result":{"imports":[]}}
+                ]}))?
+            }
+            _ => panic!("unexpected command {cmd:?}"),
+        };
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(status << 8),
+            stdout,
+            stderr,
+        })
+    }
+
+    impl Fixture {
+        fn bound(complete: bool) -> Result<Self> {
+            let f = Self::registered(complete)?;
+            fs::remove_file(f.root.join("Meta/tools-release.json"))?;
+            let config = f.root.join(".config/mise/conf.d");
+            fs::create_dir_all(&config)?;
+            fs::write(config.join("reg-workspace.toml"), "")?;
+            fs::write(
+                f.root.join("lake-manifest.json"),
+                json!({"packages":[{"name":"mathlib","rev":"a".repeat(40)}]}).to_string(),
+            )?;
+            fs::write(f.root.join("lean-toolchain"), "leanprover/lean4:v4.35.0")?;
+            fs::write(
+                f.root.join("lean-report-inputs.json"),
+                r#"{"report_execution":{"environment":["LEAN_OPTS"]}}"#,
+            )?;
+            for (dir, prefix) in [
+                ("", ""),
+                ("Reg", "../"),
+                ("tools/lean-inspector-reg", "../../"),
+                ("tools/lean-inspector-interface", "../../"),
+            ] {
+                let dir = f.root.join(dir);
+                fs::create_dir_all(&dir)?;
+                fs::write(
+                    dir.join("lakefile.toml"),
+                    format!("name = 'fixture'\nbuildDir = '{prefix}.lake/build'\n"),
+                )?;
+            }
+            fs::create_dir(f.root.join("D5"))?;
+            for name in ["Other", "Root", "Thing"] {
+                fs::write(f.root.join(format!("D5/{name}.lean")), "")?;
+            }
+            if !complete {
+                fs::write(f.root.join("resume"), "")?;
+            }
+            let state = if complete { "complete" } else { "resume" };
+            let mut record: Value = serde_json::from_slice(&fs::read(&f.index)?)?;
+            record["binding"] = crate::actions_identity::runtime::with_binding(
+                &f.root,
+                Path::new(state),
+                |_, binding, _| Ok(binding),
+            )?;
+            fs::write(&f.index, serde_json::to_vec(&record)?)?;
+            f.payload(&[("lib/A.olean", b'0', b"fresh")])?;
+            Ok(f)
+        }
+
+        fn cli(&self, args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
+            let mut options = vec!["--index".into(), self.index.clone()];
+            options.extend(args.iter().map(PathBuf::from));
+            let state = if self.root.join("resume").is_file() {
+                "resume"
+            } else {
+                "complete"
+            };
+            install_cli(
+                &self.root,
+                Path::new(state),
+                &options,
+                &self.home,
+                guard::Resolve::Python314,
+            )
+        }
+    }
+
+    #[test]
+    fn install_request_observes_the_index_scope_and_owner_under_their_guards() -> Result<()> {
+        use crate::actions_identity::runtime::RESPONDER;
+        if !std::env::args_os().any(|a| a == "mock-install-request") {
+            let (_, test) = concat!(
+                module_path!(),
+                "::install_request_observes_the_index_scope_and_owner_under_their_guards"
+            )
+            .split_once("::")
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .env_clear()
+                .envs([
+                    ("GITHUB_RUN_ID", "17"),
+                    ("GITHUB_RUN_ATTEMPT", "1"),
+                    ("GITHUB_REF", "refs/heads/dev"),
+                    ("GITHUB_REF_PROTECTED", "true"),
+                    ("GITHUB_EVENT_NAME", "push"),
+                    ("STRATALINT_CACHE_WRITES", "true"),
+                    ("GITHUB_REPOSITORY", "a/b"),
+                ])
+                .args(["--exact", test, "--nocapture", "--", "mock-install-request"])
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8(output.stdout)?.contains("1 passed"));
+            return Ok(());
+        }
+        RESPONDER.set(Some(command_reply));
+        for complete in [true, false] {
+            let f = Fixture::bound(complete)?;
+            let original = fs::read_to_string(&f.index)?;
+            let invalid = original
+                .replace(
+                    "4048a291cf3657f0dead80002fe3461cda7ac52f5a88cc6e7fa739f29c6b2d69",
+                    "27b61a4369fa3318b3c328ce4f31c74a8720cffa395fdfe6cacdf40a7ad9d64c",
+                )
+                .replace("D5.Thing", r"D5.Thing\ud800");
+            fs::write(&f.index, invalid)?;
+            let (status, out, err) = f.cli(&[]);
+            assert_eq!((status, out), (1, vec![]));
+            assert_eq!(
+                String::from_utf8(err)?,
+                concat!(
+                    "ValueError: Actions shard installation closed\n",
+                    "Actions shard actions-shard-install: unexpected end of hex escape at line 1 column 250\n"
+                )
+            );
+            assert_eq!(f.marker.exists(), complete);
+            assert!(!f.root.join(".lake/build").exists());
+            f.released()?;
+            fs::write(&f.index, original)?;
+            assert_eq!(f.cli(&[]).0, 0);
+            assert_eq!(fs::read(f.root.join(".lake/build/lib/A.olean"))?, b"fresh");
+        }
+        for complete in [true, false] {
+            let f = Fixture::bound(complete)?;
+            let scoped = ["--target=D5.Root", "--require-complete"];
+            let toolchain = f.root.join("lean-toolchain");
+            let original = fs::read(&toolchain)?;
+            fs::write(&toolchain, "changed")?;
+            let (status, out, err) = f.cli(&scoped);
+            assert_eq!(status, 1);
+            assert!(out.is_empty());
+            assert!(
+                String::from_utf8(err)?
+                    .starts_with("lean_actions_shards.IncompatibleShardBinding:")
+            );
+            assert_eq!(fs::read(&f.marker)?, b"stale");
+            fs::write(toolchain, original)?;
+            let empty = f.root.join("empty");
+            fs::write(&empty, "\u{3000}\u{1c}\t")?;
+            let zero = (
+                0,
+                b"{\"available\":0,\"complete\":false,\"missing\":[],\"requested\":0}\n".to_vec(),
+                vec![],
+            );
+            assert_eq!(f.cli(&["--targets-file", empty.to_str().unwrap()]), zero);
+            assert_eq!(f.marker.exists(), complete);
+            assert_eq!(f.cli(&["--target=D5.Other"]), zero);
+            fs::write(&f.marker, "stale")?;
+            let bad = f.root.join("bad-headers");
+            fs::write(&bad, "")?;
+            let (status, out, err) = f.cli(&scoped);
+            assert_eq!(status, 1);
+            assert!(out.is_empty());
+            assert_eq!(
+                err.strip_prefix(b"invalid inputs\xff\n").unwrap(),
+                concat!(
+                    "subprocess.CalledProcessError: Command '['lean', '--deps-json', '--stdin']' returned non-zero exit status 8.\n",
+                    "Actions shard actions-shard-install: cache observation stream closed\n"
+                ).as_bytes()
+            );
+            assert_eq!(f.marker.exists(), complete);
+            assert!(!f.root.join(".lake/build").exists());
+            f.released()?;
+            fs::remove_file(bad)?;
+            let (status, out, err) = f.cli(&scoped);
+            assert_eq!((status, err), (0, vec![]));
+            let out = String::from_utf8(out)?;
+            assert!(out.starts_with("LEAN_ACTIONS_CACHE "));
+            assert!(out.ends_with(
+                "\n{\"available\":1,\"complete\":false,\"missing\":[],\"requested\":1}\n"
+            ));
+            assert_eq!(fs::read(f.root.join(".lake/build/lib/A.olean"))?, b"fresh");
+            if complete {
+                assert_eq!(fs::read(&f.marker)?, b"stale");
+            } else {
+                let published: Value = serde_json::from_slice(&fs::read(&f.marker)?)?;
+                assert_eq!(published["binding"]["source_commit"], "a".repeat(40));
+                assert_eq!(published["owner"]["commit"], "b".repeat(40));
+                assert_eq!(published["owner"]["run"], "17");
+            }
+            f.released()?;
+        }
+        let f = Fixture::bound(true)?;
+        let prep = f.root.join("prep");
+        let args = [
+            "--preparation",
+            prep.to_str().unwrap(),
+            "--require-complete",
+        ];
+        let (status, out, err) = f.cli(&args);
+        assert_eq!((status, err), (0, vec![]));
+        assert!(
+            String::from_utf8(out)?.ends_with(
+                "\n{\"available\":1,\"complete\":true,\"missing\":[],\"requested\":1}\n"
+            )
+        );
+        assert_eq!(
+            fs::read(prep.join("native/.lake/build/lib/A.olean"))?,
+            b"fresh"
+        );
+        assert!(!f.root.join(".lake/build").exists());
+        f.released()?;
+        Ok(())
     }
 }

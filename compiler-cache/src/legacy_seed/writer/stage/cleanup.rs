@@ -238,12 +238,21 @@ mod runtime {
             Ok(unlinkat(&self.parent.dir, self.name(), flags)?)
         }
 
-        fn repair(&self, child: bool) -> io::Result<()> {
+        fn repair(&mut self, child: bool) -> io::Result<()> {
             // The outer .lake is not owned. Never chmod a link or a product
             // which may have been hard-linked into the published build.
             if child {
                 self.parent.origin.as_ref().ok_or_else(changed)?.verify()?;
                 reset(&self.parent.dir)?;
+            }
+            if self.kind == FileType::Unknown {
+                // An unsearchable parent may have hidden the type during
+                // enumeration. Match the original dirent before any reset.
+                let found = Self::new(self.parent.clone(), self.path.clone())?;
+                if found.id != self.id {
+                    return Err(changed());
+                }
+                self.kind = found.kind;
             }
             self.verify()?;
             let directory = self.kind == FileType::Directory;
@@ -586,6 +595,39 @@ mod runtime {
             assert!(!leaf.exists());
             assert!(child.is_dir());
             remove_private(&private, Python314)
+        }
+
+        #[test]
+        fn unknown_type_after_parent_repair_still_requires_the_same_inode() -> Result<()> {
+            for swap in [false, true] {
+                let f = Tree::new();
+                let private = f.stage();
+                let origin = Entry::new(anchor(&f.0)?, private.clone())?;
+                let parent = Rc::new(Parent {
+                    dir: origin.open(DIRECTORY | OFlags::RDONLY)?,
+                    origin: Some(origin),
+                });
+                let path = private.join("unknown");
+                fs::write(&path, "old")?;
+                let mut child = Entry::new(parent, path.clone())?;
+                child.kind = FileType::Unknown;
+                if swap {
+                    fs::rename(&path, private.join("old"))?;
+                    fs::write(&path, "new")?;
+                    set(&path, 0o400);
+                }
+                set(&private, 0o400);
+                let repaired = child.repair(true);
+                if swap {
+                    assert_eq!(repaired.unwrap_err().to_string(), changed().to_string());
+                    assert_eq!(mode(&path), 0o400);
+                } else {
+                    repaired?;
+                    child.unlink(false)?;
+                    assert!(!path.exists());
+                }
+            }
+            Ok(())
         }
 
         #[test]

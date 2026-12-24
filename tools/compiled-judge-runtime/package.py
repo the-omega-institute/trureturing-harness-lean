@@ -2,7 +2,9 @@
 """Package the original compiled-judge inputs and managed cache reader."""
 
 import argparse
+import base64
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +36,11 @@ RUNTIME = "trureturing-compiled-judge-runtime"
 MANAGED_COUNT = 39
 SOURCE_COUNT = 181
 MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
+YAML_DOTNET_OLD = "16.3.0"
+YAML_DOTNET_NEW = "18.1.2"
+YAML_DOTNET_OLD_HASH = "SgMOdxbz8X65z8hraIs6hOEdnkH6hESTAIUa7viEngHOYaH+6q5XJmwr1+yb9vJpNQ19hCQY69xbFsLtXpobQA=="
+YAML_DOTNET_NEW_HASH = "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w=="
+YAML_DOTNET_ARCHIVE_SHA512 = "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ=="
 MANAGED_INPUTS = (
     ".editorconfig",
     "Directory.Build.props",
@@ -48,6 +55,30 @@ MANAGED_INPUTS = (
     "tools/StrataLint.Runtime",
     "tools/Trureturing.Truth",
 )
+
+
+def patch_yaml_dotnet(root):
+    """Apply the audited YamlDotNet security fix to the frozen managed inputs.
+
+    The Tools source and its archive digest remain fixed.  Only the package
+    version and lock-file content hash are changed in the private managed
+    source before the locked publish.  An incomplete or already-patched input
+    is rejected instead of silently producing a mixed package.
+    """
+    paths = (
+        root / "Directory.Packages.props",
+        root / "tools/StrataLint.Engine/packages.lock.json",
+        root / "tools/StrataLint.Lean/packages.lock.json",
+    )
+    for index, path in enumerate(paths):
+        text = path.read_text()
+        if YAML_DOTNET_OLD not in text or (index and YAML_DOTNET_OLD_HASH not in text):
+            raise ValueError(f"managed input is missing the pinned YamlDotNet {YAML_DOTNET_OLD}: {path}")
+        text = text.replace(YAML_DOTNET_OLD_HASH, YAML_DOTNET_NEW_HASH)
+        text = text.replace(YAML_DOTNET_OLD, YAML_DOTNET_NEW)
+        if YAML_DOTNET_OLD in text or YAML_DOTNET_OLD_HASH in text:
+            raise ValueError(f"failed to replace the pinned YamlDotNet input: {path}")
+        path.write_text(text)
 
 
 def extract(source, destination, paths, revision=REVISION):
@@ -107,17 +138,32 @@ def publish(root, payload):
     sdk = subprocess.check_output(["dotnet", "--version"], cwd=root, text=True).strip()
     if sdk != version:
         raise ValueError(f"expected .NET SDK {version}, selected {sdk}")
-    subprocess.run(
-        [
-            "dotnet", "publish", MANAGED_PROJECT, "--configuration", "Release",
-            "--self-contained", "false", "-p:UseAppHost=false", "-p:RestoreLockedMode=true",
-            "-p:ContinuousIntegrationBuild=true",
-            f"-p:PathMap={root}=/trureturing-tools", "--output", payload / "managed",
-        ],
-        cwd=root,
-        env=dict(os.environ, MSBUILDDISABLENODEREUSE="1"),
-        check=True,
-    )
+    # A runner can retain a package with a different bytes/hash pair in its
+    # global NuGet cache after a package is republished.  Locked restore must
+    # validate the package downloaded for this source, so use fresh package
+    # and HTTP caches for each archive build instead of accepting stale bytes.
+    with tempfile.TemporaryDirectory(prefix=".compiled-judge-nuget-", dir=root.parent) as cache:
+        cache_root = Path(cache)
+        subprocess.run(
+            [
+                "dotnet", "publish", MANAGED_PROJECT, "--configuration", "Release",
+                "--self-contained", "false", "-p:UseAppHost=false", "-p:RestoreLockedMode=true",
+                "-p:ContinuousIntegrationBuild=true",
+                f"-p:PathMap={root}=/trureturing-tools", "--output", payload / "managed",
+            ],
+            cwd=root,
+            env=dict(os.environ, MSBUILDDISABLENODEREUSE="1",
+                     NUGET_PACKAGES=str(cache_root / "packages"),
+                     NUGET_HTTP_CACHE_PATH=str(cache_root / "http-cache")),
+            check=True,
+        )
+        archive = cache_root / "packages" / "yamldotnet" / YAML_DOTNET_NEW.lower() \
+            / f"yamldotnet.{YAML_DOTNET_NEW}.nupkg"
+        if not archive.is_file():
+            raise ValueError(f"locked publish did not download {archive}")
+        archive_hash = base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+        if archive_hash != YAML_DOTNET_ARCHIVE_SHA512:
+            raise ValueError(f"unexpected YamlDotNet {YAML_DOTNET_NEW} archive hash: {archive_hash}")
     for debug_info in (payload / "managed").rglob("*.pdb"):
         debug_info.unlink()
     for name in ("StrataLint.Lean.dll", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
@@ -195,8 +241,16 @@ def main():
                     revision=PREPARE_REVISION)
             for source, name in PREPARE_DRIVERS.items():
                 (prepare_source / PREPARE_ROOT / source).rename(payload / PREPARE_ROOT / name)
+            patch_yaml_dotnet(managed_source)
             sdk = publish(managed_source, payload)
-            provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT, "dotnet_sdk": sdk}
+            provenance = {"source": SOURCE, "revision": REVISION, "managed_project": MANAGED_PROJECT,
+                          "dotnet_sdk": sdk, "yaml_dotnet": {"from": YAML_DOTNET_OLD,
+                                                               "to": YAML_DOTNET_NEW,
+                                                               "content_hash": YAML_DOTNET_NEW_HASH,
+                                                               "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                                                               "scope": ["Directory.Packages.props",
+                                                                         "tools/StrataLint.Engine/packages.lock.json",
+                                                                         "tools/StrataLint.Lean/packages.lock.json"]}}
             provenance["report_reader"] = {"revision": REPORT_REVISION, "files": REPORT_INPUTS}
             provenance["build_launcher"] = {"revision": BUILD_REVISION, "source_path": str(LAUNCHER),
                                             "installed_path": str(BUILD_LAUNCHER)}

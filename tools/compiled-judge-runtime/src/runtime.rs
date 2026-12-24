@@ -518,6 +518,7 @@ mod native {
             .env("TRURETURING_REPORT_SOURCE", &runtime)
             .env("TRURETURING_REPORT_INSTALL", &runtime)
             .env("TRURETURING_REPORT_ROW", &runtime)
+            .env("TRURETURING_REPORT_UNIT_ROW", &runtime)
             .env("TRURETURING_REPORT_HASH_STREAM", &runtime)
             .env("TRURETURING_REPORT_INDEX", &runtime)
             .env("TRURETURING_REPORT_OWNERS", &runtime)
@@ -749,7 +750,7 @@ mod native {
                 }
             }
             [flag] if flag == "--help" => println!(
-                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts report-archive-checks report-shard report-conflicts report-traces report-fingerprint report-source report-install report-row report-hash-stream report-index report-owners report-projections"
+                "{USAGE}\nJSON commands: report-fact-inputs report-assigned-facts report-frontiers report-compose-facts report-archive-checks report-shard report-conflicts report-traces report-fingerprint report-source report-install report-row report-unit-row report-hash-stream report-index report-owners report-projections"
             ),
             [flag] if flag == "--version" => {
                 println!(

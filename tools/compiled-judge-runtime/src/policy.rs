@@ -206,6 +206,23 @@ pub fn report_shard_inputs(members: usize, duplicate: bool, valid: bool) -> bool
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result <==> (valid_receipt && bytes > 0 && (facts.is_none() || (facts != Some(0usize) && bound))),
+))]
+pub fn report_unit_inputs(
+    valid_receipt: bool,
+    bytes: u64,
+    facts: Option<usize>,
+    bound: bool,
+) -> bool {
+    valid_receipt
+        && bytes > 0
+        && match facts {
+            None => true,
+            Some(count) => count > 0 && bound,
+        }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (characters <= 512),
 ))]
 pub fn report_key_length(characters: usize) -> bool {

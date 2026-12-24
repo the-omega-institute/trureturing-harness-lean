@@ -1769,6 +1769,62 @@ for line in sys.stdin:
         assert!(replies[3..].iter().all(|value| value.is_null()));
     }
 
+    fn report_unit_rows() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let key = "a".repeat(64);
+        let origin = json!(["c".repeat(64), "d".repeat(64), 123]);
+        let members = json!([["B", "2".repeat(64)], ["A", "1".repeat(64)]]);
+        let partial = json!({"A":"e".repeat(64)});
+        let full = json!({"B":"f".repeat(64),"A":"e".repeat(64)});
+        let mut input = child.stdin.take().unwrap();
+        for (receipt, facts) in [
+            (origin.clone(), json!(null)),
+            (origin.clone(), partial.clone()),
+            (origin.clone(), full.clone()),
+            (origin.clone(), json!({})),
+            (origin.clone(), json!({"C":"a".repeat(64)})),
+            (origin.clone(), json!({"A":"bad"})),
+            (json!([key, key, 0]), json!(null)),
+            (json!([key, "bad", 1]), json!(null)),
+        ] {
+            writeln!(
+                input,
+                "{}",
+                json!([
+                    "report-unit-row",
+                    [key, receipt, "v4.35-\u{1f603}", members, facts]
+                ])
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(replies.len(), 8);
+        let mut row = json!({"members":["A","B"],"compiler_receipt":origin,
+            "fingerprint":"75cc226b18c11504c3b66eb1996d5d671d5646645a2adf8724aba08ab479a2dc",
+            "id":"5a81a590214eb54fec0d1f109d6f2b486ca78c7addea0bc0c13b01c310246500"});
+        assert_eq!(replies[0], row);
+        row["facts"] = partial;
+        row["id"] = json!("5feed5626e4061c97857ea3d4a2cee4dab61f996420b0af9a3665f6304b2ec4c");
+        assert_eq!(replies[1], row);
+        row["facts"] = full;
+        row["id"] = json!("56c994f77241a5901736f9f80fbf8c94bea13b9800b3d267e28ee03b0af77377");
+        assert_eq!(replies[2], row);
+        assert!(replies[3..].iter().all(|reply| reply.is_null()));
+    }
+
     fn report_fingerprints() {
         use serde_json::json;
         use sha2::{Digest, Sha256};
@@ -1999,6 +2055,7 @@ for line in sys.stdin:
             report_rows_and_hash_stream,
             published_report_selection,
             compiler_owner_selection,
+            report_unit_rows,
             report_traces,
             report_shards,
         ] {

@@ -142,6 +142,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             "report-traces" => crate::report_trace::inspect(request).unwrap_or(Value::Null),
             "report-row" => crate::inputs::shard_row(request).unwrap_or(Value::Null),
+            "report-unit-row" => crate::inputs::unit_row(request).unwrap_or(Value::Null),
             "report-index" => published_reports(request).unwrap_or(Value::Null),
             "report-owners" => compiler_owners(request).unwrap_or(Value::Null),
             "report-hash-stream" => {

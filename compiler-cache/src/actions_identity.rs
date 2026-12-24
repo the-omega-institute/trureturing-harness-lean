@@ -244,7 +244,7 @@ pub(crate) mod runtime {
 
     // check_output(text=True) decodes stdout even when the child failed.
     // Byte-mode inventory queries must check the status before parsing JSON.
-    fn run_text(log: &mut Vec<u8>, command: &mut Command) -> Result<String> {
+    pub(crate) fn run_text(log: &mut Vec<u8>, command: &mut Command) -> Result<String> {
         let output = capture(log, command)?;
         let text = decode_text(output.stdout)?;
         if !output.status.success() {

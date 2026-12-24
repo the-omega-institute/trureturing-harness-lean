@@ -204,9 +204,6 @@ fn command_layout_sizes_match_seed_policy() {
     }
 }
 
-#[cfg(any(test, verus_keep_ghost))]
-mod writer;
-
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
@@ -935,3 +932,7 @@ pub(super) mod runtime {
         index.snapshot_key()
     }
 }
+
+// Keep this test module after the controller to preserve its diagnostic locations.
+#[cfg(any(test, verus_keep_ghost))]
+mod writer;

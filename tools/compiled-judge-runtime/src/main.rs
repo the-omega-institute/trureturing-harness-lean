@@ -5,6 +5,8 @@ mod bindonly;
 mod composition;
 mod frontier;
 mod inputs;
+#[cfg(verus_keep_ghost)]
+mod issued_inputs;
 mod lane_distribution;
 mod oom_guard;
 #[cfg(verus_keep_ghost)]

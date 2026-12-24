@@ -37,7 +37,7 @@ fn blob_end(start: usize, size: usize, length: usize) -> Option<usize> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::{extract, file_error};
+pub(crate) use runtime::{extract, file_error, write_blob};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -176,7 +176,7 @@ mod runtime {
         format!("[Errno {n}] {reason}: '{}'", path.display())
     }
 
-    fn write_blob(target: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    pub(crate) fn write_blob(target: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         let parent = target.parent().ok_or("missing source parent")?;
         fs::create_dir_all(parent).map_err(|e| file_error(e, parent))?;
         let mut file = File::create_new(target).map_err(|e| file_error(e, target))?;

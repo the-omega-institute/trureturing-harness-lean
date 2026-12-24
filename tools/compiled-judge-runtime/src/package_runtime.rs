@@ -23,6 +23,22 @@ fn supplement(nonempty: bool, ordered: bool, disjoint_and_scoped: bool) -> bool 
     nonempty && ordered && disjoint_and_scoped
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (mode == 0o644u32 && original && upgraded),
+))]
+fn locked_input(mode: u32, original: bool, upgraded: bool) -> bool {
+    mode == 0o644 && original && upgraded
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (engine && runtime && lock),
+))]
+fn yaml_dependencies(engine: bool, runtime: bool, lock: bool) -> bool {
+    engine && runtime && lock
+}
+
+#[cfg(not(verus_keep_ghost))]
+mod issued_inputs;
 #[cfg(not(verus_keep_ghost))]
 mod worker_package_archive;
 #[cfg(not(verus_keep_ghost))]
@@ -39,6 +55,7 @@ mod native {
     use crate::worker_package_archive::package;
     use crate::worker_package_source::{extract, file_error};
     use serde_json::{json, Value};
+    use sha2::{Digest, Sha256, Sha512};
     use std::collections::HashSet;
     use std::env;
     use std::fs;
@@ -47,29 +64,54 @@ mod native {
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, ExitStatus};
 
-    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     const TOOLS: &str = "https://github.com/the-omega-institute/trureturing-tools.git";
-    const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
-    const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
-    const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
-    const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
-    const REPORT: &str = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d";
+    pub(super) const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
+    pub(super) const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
+    pub(super) const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
+    pub(super) const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
+    pub(super) const REPORT: &str = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d";
     const FACETS: &str = "tools/scripts/worktree/lean_generation_facets.py";
     const INVENTORY: &str = "tools/scripts/worktree/lean_artifact_inventory.py";
-    const REPORT_SOURCES: [&str; 2] = [INVENTORY, FACETS];
-    const FETCH: &str = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs";
-    const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
+    pub(super) const REPORT_SOURCES: [&str; 2] = [INVENTORY, FACETS];
+    pub(super) const FETCH: &str = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs";
+    pub(super) const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
-    const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const PREPARE_ROOT: &str = "tools/lean-inspector";
-    const DRIVERS: [(&str, &str); 2] = [
+    pub(super) const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
+    pub(super) const PREPARE_ROOT: &str = "tools/lean-inspector";
+    pub(super) const DRIVERS: [(&str, &str); 2] = [
         ("build_inputs.py", "cache_prepare_inputs.py"),
         ("native.py", "cache_prepare_native.py"),
     ];
     const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
-    const MANAGED: &[&str] = &[
+    const YAML_DOTNET_OLD: &str = "16.3.0";
+    const YAML_DOTNET_NEW: &str = "18.1.2";
+    const YAML_DOTNET_OLD_HASH: &str =
+        "SgMOdxbz8X65z8hraIs6hOEdnkH6hESTAIUa7viEngHOYaH+6q5XJmwr1+yb9vJpNQ19hCQY69xbFsLtXpobQA==";
+    const YAML_DOTNET_NEW_HASH: &str =
+        "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w==";
+    const YAML_DOTNET_ARCHIVE_SHA512_HEX: &str =
+        "951d735fb1db2a534cca319767cde8361a9d20187b1ac1b0ed3662d0ee924a652dcbf0044a2fb15a651e4caaf25f4dd9580fa69709b4f9a3ecfe7738ebf25445";
+    const YAML_DOTNET_DLL_SHA256: &str =
+        "e8540564580cf8cf319dcfe6273a871e27a1a829067180a2495b9688d5863c18";
+    // Exact private build inputs from Tools 3015b12a. The payload keeps REVISION.
+    const YAML_DOTNET_INPUTS: [(&str, &str); 3] = [
+        (
+            "Directory.Packages.props",
+            "ad9ad78e2e4f7c9d50352f51c215364fd6bd9a75fe5ac8f89b15d0fb0204376b",
+        ),
+        (
+            "tools/StrataLint.Engine/packages.lock.json",
+            "ef6f02bff6f0e3504bd7f64b60b3a4027b121231a8ce264bb8adea22b7d10da1",
+        ),
+        (
+            "tools/StrataLint.Lean/packages.lock.json",
+            "60433f5d73844d74e014ce0871742ea5735b18b50d3170469f8a811b1c2a6470",
+        ),
+    ];
+    pub(super) const MANAGED: &[&str] = &[
         ".editorconfig",
         "Directory.Build.props",
         "Directory.Packages.props",
@@ -83,12 +125,16 @@ mod native {
         "tools/StrataLint.Runtime",
         "tools/Trureturing.Truth",
     ];
-    const FILES: &str = include_str!("../runtime-files.txt");
-    const FROZEN: &str = include_str!("../frozen-inputs.txt");
-    const ARCHIVE: &str = include_str!("../archive-inputs.txt");
+    pub(super) const FILES: &str = include_str!("../runtime-files.txt");
+    pub(super) const FROZEN: &str = include_str!("../frozen-inputs.txt");
+    pub(super) const ARCHIVE: &str = include_str!("../archive-inputs.txt");
     const RESTORE: &[u8] = include_bytes!("../restore_pr_reports.py");
 
-    fn manifest<'a>(files: &'a str, frozen: &'a str, archive: &'a str) -> Result<Vec<&'a str>> {
+    pub(super) fn manifest<'a>(
+        files: &'a str,
+        frozen: &'a str,
+        archive: &'a str,
+    ) -> Result<Vec<&'a str>> {
         let mut paths: Vec<_> = files.lines().collect();
         let mut used: HashSet<_> = paths.iter().copied().collect();
         if !runtime_manifest(
@@ -120,7 +166,7 @@ mod native {
         Ok(paths)
     }
 
-    fn inputs(
+    pub(super) fn inputs(
         stage: &Path,
         payload: &Path,
         paths: &[&str],
@@ -184,7 +230,7 @@ mod native {
         Ok(())
     }
 
-    fn check_publish(directory: &Path) -> Result<()> {
+    fn check_publish_structure(directory: &Path) -> Result<()> {
         let mut files = Vec::new();
         // pathlib.rglob yields no entries when publish created no directory.
         // In that case the first missing member supplies the diagnostic.
@@ -195,6 +241,7 @@ mod native {
             "StrataLint.Lean.dll",
             "StrataLint.Lean.deps.json",
             "StrataLint.Lean.runtimeconfig.json",
+            "YamlDotNet.dll",
         ] {
             if !directory.join(name).is_file() {
                 return Err(format!("dotnet publish is missing {name}").into());
@@ -208,7 +255,116 @@ mod native {
         Ok(())
     }
 
-    fn publish(root: &Path, payload: &Path) -> Result<String> {
+    fn check_publish(directory: &Path) -> Result<()> {
+        check_publish_structure(directory)?;
+        let dll = fs::read(directory.join("YamlDotNet.dll"))?;
+        if format!("{:x}", Sha256::digest(dll)) != YAML_DOTNET_DLL_SHA256 {
+            return Err("published YamlDotNet.dll does not match the audited package".into());
+        }
+        let deps: Value =
+            serde_json::from_reader(fs::File::open(directory.join("StrataLint.Lean.deps.json"))?)?;
+        check_dependencies(&deps)
+    }
+
+    fn check_dependencies(deps: &Value) -> Result<()> {
+        let target = deps["runtimeTarget"]["name"]
+            .as_str()
+            .ok_or("missing runtime target in StrataLint.Lean.deps.json")?;
+        let key = format!("YamlDotNet/{YAML_DOTNET_NEW}");
+        let runtime = &deps["targets"][target];
+        if !super::yaml_dependencies(
+            runtime["StrataLint.Engine/1.0.0"]["dependencies"]["YamlDotNet"] == YAML_DOTNET_NEW,
+            runtime[&key]["runtime"]["lib/net10.0/YamlDotNet.dll"].is_object(),
+            deps["libraries"][&key]["sha512"] == format!("sha512-{YAML_DOTNET_NEW_HASH}"),
+        ) {
+            return Err("published YamlDotNet dependencies are not locked to 18.1.2".into());
+        }
+        Ok(())
+    }
+
+    fn patch_yaml_dotnet(root: &Path) -> Result<()> {
+        let mut patched = Vec::new();
+        for (relative, expected) in YAML_DOTNET_INPUTS {
+            let path = root.join(relative);
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() {
+                return Err(format!("expected a regular managed input: {relative}").into());
+            }
+            let original = fs::read_to_string(&path)?;
+            let text = original
+                .replace(YAML_DOTNET_OLD_HASH, YAML_DOTNET_NEW_HASH)
+                .replace(YAML_DOTNET_OLD, YAML_DOTNET_NEW);
+            let row = format!("{:x}  {relative}", Sha256::digest(&original));
+            if !super::locked_input(
+                meta.permissions().mode() & 0o7777,
+                crate::issued_inputs::MANIFEST
+                    .lines()
+                    .any(|line| line == row),
+                format!("{:x}", Sha256::digest(&text)) == expected,
+            ) {
+                return Err(format!("unexpected YamlDotNet input: {relative}").into());
+            }
+            patched.push((path, text));
+        }
+        for (path, text) in patched {
+            fs::write(path, text)?;
+        }
+        Ok(())
+    }
+
+    fn check_archive(root: &Path, cache: Option<&Path>) -> Result<()> {
+        let packages = if let Some(cache) = cache {
+            cache.join("packages")
+        } else {
+            // The offline Git replay uses the caller's local NuGet configuration.
+            let assets = root.join(PROJECT).with_file_name("obj/project.assets.json");
+            let assets: Value = serde_json::from_reader(fs::File::open(assets)?)?;
+            PathBuf::from(
+                assets["project"]["restore"]["packagesPath"]
+                    .as_str()
+                    .ok_or("missing NuGet packages path")?,
+            )
+        };
+        let archive = packages.join(format!(
+            "yamldotnet/{YAML_DOTNET_NEW}/yamldotnet.{YAML_DOTNET_NEW}.nupkg"
+        ));
+        let mut hash = Sha512::new();
+        std::io::copy(
+            &mut fs::File::open(&archive).map_err(|e| file_error(e, &archive))?,
+            &mut hash,
+        )?;
+        if format!("{:x}", hash.finalize()) != YAML_DOTNET_ARCHIVE_SHA512_HEX {
+            return Err("unexpected YamlDotNet archive SHA-512".into());
+        }
+        Ok(())
+    }
+
+    fn publish_command(root: &Path, managed: &Path, cache: Option<&Path>) -> Command {
+        let mut cmd = Command::new("dotnet");
+        if let Some(cache) = cache {
+            cmd.env("NUGET_PACKAGES", cache.join("packages"))
+                .env("NUGET_HTTP_CACHE_PATH", cache.join("http-cache"));
+        }
+        cmd.current_dir(root)
+            .env("MSBUILDDISABLENODEREUSE", "1")
+            .args([
+                "publish",
+                PROJECT,
+                "--configuration",
+                "Release",
+                "--self-contained",
+                "false",
+                "-p:UseAppHost=false",
+                "-p:RestoreLockedMode=true",
+                "-p:ContinuousIntegrationBuild=true",
+            ])
+            .arg(format!("-p:PathMap={}=/trureturing-tools", root.display()))
+            .arg("--output")
+            .arg(managed);
+        cmd
+    }
+
+    fn publish(root: &Path, payload: &Path, cache: Option<&Path>) -> Result<String> {
         let global = root.join("global.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&global)?)?;
         let version = config["sdk"]["version"]
@@ -228,28 +384,14 @@ mod native {
         if sdk != version {
             return Err(format!("expected .NET SDK {version}, selected {sdk}").into());
         }
+        patch_yaml_dotnet(root)?;
         let managed = payload.join("managed");
-        let status = Command::new("dotnet")
-            .current_dir(root)
-            .env("MSBUILDDISABLENODEREUSE", "1")
-            .args([
-                "publish",
-                PROJECT,
-                "--configuration",
-                "Release",
-                "--self-contained",
-                "false",
-                "-p:UseAppHost=false",
-                "-p:RestoreLockedMode=true",
-                "-p:ContinuousIntegrationBuild=true",
-            ])
-            .arg(format!("-p:PathMap={}=/trureturing-tools", root.display()))
-            .arg("--output")
-            .arg(&managed)
+        let status = publish_command(root, &managed, cache)
             .status()
             .map_err(|e| file_error(e, Path::new("dotnet")))?;
         dotnet_ok(status)?;
         check_publish(&managed)?;
+        check_archive(root, cache)?;
         Ok(version)
     }
 
@@ -330,10 +472,23 @@ mod native {
         let stage = temp.path().canonicalize()?;
         let payload = stage.join("payload");
         let repo = repo.canonicalize().or_else(|_| std::path::absolute(repo))?;
-        inputs(&stage, &payload, &paths, |dest, paths, revision| {
-            extract(&repo, dest, paths, revision)
-        })?;
-        let sdk = publish(&stage.join("source"), &payload)?;
+        let issuer = env::var_os("TRURETURING_RUNTIME_ISSUER");
+        match &issuer {
+            Some(platform) => {
+                let issued = crate::issued_inputs::Issued::open(
+                    &repo,
+                    platform.to_str().ok_or("invalid issuer platform")?,
+                )?;
+                inputs(&stage, &payload, &paths, |dest, paths, revision| {
+                    issued.extract(dest, paths, revision)
+                })?;
+            }
+            None => inputs(&stage, &payload, &paths, |dest, paths, revision| {
+                extract(&repo, dest, paths, revision)
+            })?,
+        }
+        let cache = issuer.map(|_| stage.join("nuget"));
+        let sdk = publish(&stage.join("source"), &payload, cache.as_deref())?;
         fs::write(payload.join("runtime-files.txt"), FILES)?;
         let installed = payload.join(RUNTIME);
         fs::copy(&executable, &installed).map_err(|e| file_error(e, &executable))?;
@@ -511,12 +666,151 @@ options:
         }
 
         #[test]
+        #[ignore = "requires pinned runtime and Scribe release archives"]
+        fn upgrade_only_the_three_private_build_inputs() -> Result<()> {
+            let dir = env::var_os("TRURETURING_ISSUED_FIXTURE").ok_or("missing fixture")?;
+            let platform = env::var("TRURETURING_FIXTURE_PLATFORM")?;
+            let issued = crate::issued_inputs::Issued::open(Path::new(&dir), &platform)?;
+            let stage = tempfile::tempdir()?;
+            let payload = stage.path().join("payload");
+            let paths = manifest(FILES, FROZEN, ARCHIVE)?;
+            inputs(stage.path(), &payload, &paths, |dest, names, rev| {
+                issued.extract(dest, names, rev)
+            })?;
+            let source = stage.path().join("source");
+            let props = source.join(YAML_DOTNET_INPUTS[0].0);
+            let original = fs::read(&props)?;
+            let last = source.join(YAML_DOTNET_INPUTS[2].0);
+            let lock = fs::read_to_string(&last)?;
+            for invalid in [
+                lock.replace(YAML_DOTNET_OLD, YAML_DOTNET_NEW),
+                lock.replace(YAML_DOTNET_OLD_HASH, YAML_DOTNET_NEW_HASH),
+                format!("{lock} "),
+            ] {
+                fs::write(&last, invalid)?;
+                assert!(patch_yaml_dotnet(&source).is_err());
+                assert_eq!(fs::read(&props)?, original);
+            }
+            fs::write(&last, lock)?;
+            fs::set_permissions(&last, fs::Permissions::from_mode(0o755))?;
+            assert!(patch_yaml_dotnet(&source).is_err());
+            fs::set_permissions(&last, fs::Permissions::from_mode(0o644))?;
+            patch_yaml_dotnet(&source)?;
+            for row in crate::issued_inputs::MANIFEST.lines() {
+                let (old, path) = row.split_once("  ").unwrap();
+                let expected = YAML_DOTNET_INPUTS
+                    .iter()
+                    .find(|(name, _)| *name == path)
+                    .map_or(old, |(_, hash)| *hash);
+                let digest = |file| fs::read(file).map(|b| format!("{:x}", Sha256::digest(b)));
+                assert_eq!(digest(source.join(path))?, expected, "{path}");
+                if expected != old && FROZEN.lines().any(|p| p == path) {
+                    assert_eq!(digest(payload.join(path))?, old, "{path}");
+                }
+            }
+            assert!(patch_yaml_dotnet(&source).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn published_dependency_must_match_the_engine_runtime_and_lock() -> Result<()> {
+            let deps = json!({
+                "runtimeTarget": {"name": "net10"},
+                "targets": {"net10": {
+                    "StrataLint.Engine/1.0.0": {"dependencies": {"YamlDotNet": "18.1.2"}},
+                    "YamlDotNet/18.1.2": {"runtime": {"lib/net10.0/YamlDotNet.dll": {}}}
+                }},
+                "libraries": {"YamlDotNet/18.1.2": {"sha512": format!("sha512-{YAML_DOTNET_NEW_HASH}")}}
+            });
+            check_dependencies(&deps)?;
+            for key in [
+                "/runtimeTarget/name",
+                "/targets/net10/StrataLint.Engine~11.0.0/dependencies/YamlDotNet",
+                "/targets/net10/YamlDotNet~118.1.2/runtime/lib~1net10.0~1YamlDotNet.dll",
+                "/libraries/YamlDotNet~118.1.2/sha512",
+            ] {
+                let mut wrong = deps.clone();
+                *wrong.pointer_mut(key).unwrap() = json!("16.3.0");
+                assert!(check_dependencies(&wrong).is_err(), "{key}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn only_issued_builds_override_the_offline_nuget_cache() {
+            let root = Path::new("private stage/source");
+            let managed = Path::new("private stage/payload/managed");
+            for cache in [None, Some(Path::new("private stage/nuget"))] {
+                let cmd = publish_command(root, managed, cache);
+                assert_eq!(cmd.get_program(), "dotnet");
+                assert_eq!(cmd.get_current_dir(), Some(root));
+                assert!(cmd.get_args().eq([
+                    "publish",
+                    PROJECT,
+                    "--configuration",
+                    "Release",
+                    "--self-contained",
+                    "false",
+                    "-p:UseAppHost=false",
+                    "-p:RestoreLockedMode=true",
+                    "-p:ContinuousIntegrationBuild=true",
+                    "-p:PathMap=private stage/source=/trureturing-tools",
+                    "--output",
+                    "private stage/payload/managed",
+                ]));
+                let mut expected = vec![("MSBUILDDISABLENODEREUSE", Some("1"))];
+                if cache.is_some() {
+                    expected.extend([
+                        (
+                            "NUGET_HTTP_CACHE_PATH",
+                            Some("private stage/nuget/http-cache"),
+                        ),
+                        ("NUGET_PACKAGES", Some("private stage/nuget/packages")),
+                    ]);
+                }
+                let mut vars: Vec<_> = cmd
+                    .get_envs()
+                    .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|p| p.to_str())))
+                    .collect();
+                vars.sort_unstable();
+                assert_eq!(vars, expected);
+            }
+        }
+
+        #[test]
+        fn stale_archive_in_the_selected_offline_cache_is_rejected() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let assets = dir
+                .path()
+                .join(PROJECT)
+                .with_file_name("obj/project.assets.json");
+            fs::create_dir_all(assets.parent().unwrap())?;
+            let cache = dir.path().join("offline cache");
+            let archive = cache.join("yamldotnet/18.1.2/yamldotnet.18.1.2.nupkg");
+            fs::create_dir_all(archive.parent().unwrap())?;
+            fs::write(
+                &assets,
+                json!({"project":{"restore":{"packagesPath":cache}}}).to_string(),
+            )?;
+            assert!(check_archive(dir.path(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("yamldotnet.18.1.2.nupkg"));
+            fs::write(archive, b"stale")?;
+            assert_eq!(
+                check_archive(dir.path(), None).unwrap_err().to_string(),
+                "unexpected YamlDotNet archive SHA-512"
+            );
+            Ok(())
+        }
+
+        #[test]
         fn debug_symbols_are_removed_before_counting() {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             let nested = root.join("sub");
             fs::create_dir(&nested).unwrap();
-            for i in 0..36 {
+            for i in 0..35 {
                 fs::write(nested.join(i.to_string()), []).unwrap();
             }
             fs::write(nested.join("debug.pdb"), []).unwrap();
@@ -524,11 +818,16 @@ options:
                 "StrataLint.Lean.dll",
                 "StrataLint.Lean.deps.json",
                 "StrataLint.Lean.runtimeconfig.json",
+                "YamlDotNet.dll",
             ] {
                 assert!(check_publish(root).unwrap_err().to_string().ends_with(name));
                 fs::write(root.join(name), []).unwrap();
             }
-            check_publish(root).unwrap();
+            check_publish_structure(root).unwrap();
+            assert_eq!(
+                check_publish(root).unwrap_err().to_string(),
+                "published YamlDotNet.dll does not match the audited package"
+            );
             assert!(!nested.join("debug.pdb").exists());
             fs::write(root.join("extra"), []).unwrap();
             assert!(check_publish(root)

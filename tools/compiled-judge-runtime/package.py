@@ -2,7 +2,9 @@
 """Package the original compiled-judge inputs and managed cache reader."""
 
 import argparse
+import base64
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,7 +39,8 @@ MANAGED_PROJECT = "tools/StrataLint.Lean/StrataLint.Lean.csproj"
 YAML_DOTNET_OLD = "16.3.0"
 YAML_DOTNET_NEW = "18.1.2"
 YAML_DOTNET_OLD_HASH = "SgMOdxbz8X65z8hraIs6hOEdnkH6hESTAIUa7viEngHOYaH+6q5XJmwr1+yb9vJpNQ19hCQY69xbFsLtXpobQA=="
-YAML_DOTNET_NEW_HASH = "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ=="
+YAML_DOTNET_NEW_HASH = "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w=="
+YAML_DOTNET_ARCHIVE_SHA512 = "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ=="
 MANAGED_INPUTS = (
     ".editorconfig",
     "Directory.Build.props",
@@ -154,6 +157,13 @@ def publish(root, payload):
                      NUGET_HTTP_CACHE_PATH=str(cache_root / "http-cache")),
             check=True,
         )
+        archive = cache_root / "packages" / "yamldotnet" / YAML_DOTNET_NEW.lower() \
+            / f"yamldotnet.{YAML_DOTNET_NEW}.nupkg"
+        if not archive.is_file():
+            raise ValueError(f"locked publish did not download {archive}")
+        archive_hash = base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+        if archive_hash != YAML_DOTNET_ARCHIVE_SHA512:
+            raise ValueError(f"unexpected YamlDotNet {YAML_DOTNET_NEW} archive hash: {archive_hash}")
     for debug_info in (payload / "managed").rglob("*.pdb"):
         debug_info.unlink()
     for name in ("StrataLint.Lean.dll", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):
@@ -237,6 +247,7 @@ def main():
                           "dotnet_sdk": sdk, "yaml_dotnet": {"from": YAML_DOTNET_OLD,
                                                                "to": YAML_DOTNET_NEW,
                                                                "content_hash": YAML_DOTNET_NEW_HASH,
+                                                               "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
                                                                "scope": ["Directory.Packages.props",
                                                                          "tools/StrataLint.Engine/packages.lock.json",
                                                                          "tools/StrataLint.Lean/packages.lock.json"]}}

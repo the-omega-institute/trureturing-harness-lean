@@ -28,28 +28,39 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 ## Build a platform archive
 
-**[Candidate #788](https://github.com/the-omega-institute/trureturing-harness-lean/issues/788) is isolated and pending verification.** For the [#787 locked build](https://github.com/the-omega-institute/trureturing-harness-lean/issues/787), the Rust packager upgrades YamlDotNet from 16.3.0 to 18.1.2 only in the private copy of `Directory.Packages.props` and the Engine and Lean locks. It verifies the original files and the three resulting SHA-256 digests against the pinned inputs and Tools `3015b12a`. Frozen workspace sources and locks stay unchanged.
+For the [#787 locked build](https://github.com/the-omega-institute/trureturing-harness-lean/issues/787), the Rust packager upgrades YamlDotNet from 16.3.0 to 18.1.2 only in the private copy of `Directory.Packages.props` and the Engine and Lean locks. It verifies the original files and the three resulting SHA-256 digests against the pinned inputs and Tools `3015b12a`. Frozen workspace sources and locks stay unchanged.
 
 Issued builds use fresh NuGet package and HTTP caches. Offline Git builds use the configured local caches. Both keep NuGet audit and locked restore enabled and check the package archive, published DLL and dependency manifest before creating the archive.
 
-The candidate workflow uses Rust 1.95.0, Python 3.12.10 and .NET SDK 10.0.103. For local replay, set `RUNNER_TEMP` to an absolute path to a private temporary directory. Set `PLATFORM` to `linux-x86_64`, `linux-aarch64` or `macos-aarch64` for the build host. Place these two files in a fresh `$RUNNER_TEMP/issued-runtime` directory with their original names.
+The workflow uses Rust 1.95.0, Python 3.12.10 and .NET SDK 10.0.103. For local replay, set `RUNNER_TEMP` to an absolute path to a private temporary directory. Set `PLATFORM` to `linux-x86_64`, `linux-aarch64` or `macos-aarch64` for the build host. Place these two files in a fresh `$RUNNER_TEMP/issued-runtime` directory with their original names.
 
 - [Lean #777](https://github.com/the-omega-institute/trureturing-harness-lean/releases/tag/compiled-judge-runtime-v0.1.0-alpha.63.pr.777) supplies `trureturing-compiled-judge-runtime-$PLATFORM.tar.gz` from `b17be3f00d40781736739d10bdb50577d9cbadce`.
 - [Scribe FILEMAP alpha.1](https://github.com/the-omega-institute/trureturing-harness-scribe/releases/tag/scribe-filemap-v0.1.0-alpha.1) supplies `trureturing-scribe.tar.gz` from `13537bd6ab4953111cfe6e60b38a14d3b277bbbb`.
 
 The Rust packager must verify both archive SHA-256 digests. The 174 files in `managed-inputs.sha256` comprise 157 unchanged runtime sources, 16 build and project files supplied only by Scribe, and a private copy of `tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs`. The packager applies `lean-archive-fetch.patch` only to that copy to restore the reader from Tools `cce70baf8f653afdac1bd832a5c7ccbb2ea0999d`. It must verify the inputs before disabling SDK roll-forward in the staging directory. A locked publish of `StrataLint.Lean.csproj` must produce all 39 managed files without reusing the previous archive's binaries.
 
-Run from the repository root. Only the package tests use the two fixture variables. For a local test without release archives, omit `-- --include-ignored` and leave both fixture variables unset. The test report will mark the release replay as ignored.
+For [#836](https://github.com/the-omega-institute/trureturing-harness-lean/issues/836), place the matching [#633 archive](https://github.com/the-omega-institute/trureturing-harness-lean/releases/tag/compiled-judge-runtime-v0.1.0-alpha.50.pr.633) and the same Scribe archive in a separate `$RUNNER_TEMP/restore-runtime` directory. Copy its executable into that directory with the original name and executable mode. The restore package needs the original `restore-compilers` command and all three private readers. Its managed build uses the frozen `46ede580` fetcher. Only the generic build applies the reader patch.
+
+Run from the repository root. The package tests also need the restore inputs described below. For a local test without release archives, omit `-- --include-ignored` and leave the fixture variables unset. The test report will mark the release replay as ignored.
 
 ```sh
 export CARGO_TARGET_DIR="$RUNNER_TEMP/compiled-judge-runtime-target"
 manifest=tools/compiled-judge-runtime/Cargo.toml
+TRURETURING_633_FIXTURE="$RUNNER_TEMP/restore-runtime" \
 TRURETURING_ISSUED_FIXTURE="$RUNNER_TEMP/issued-runtime" TRURETURING_FIXTURE_PLATFORM="$PLATFORM" \
   cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin package-runtime -- --include-ignored
 cargo +1.95.0 build --manifest-path "$manifest" --release --locked
 binary="$CARGO_TARGET_DIR/release/trureturing-compiled-judge-runtime"
 asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
 TRURETURING_RUNTIME_ISSUER="$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$RUNNER_TEMP/issued-runtime" "$binary" "$asset"
+```
+
+Build the restore distribution separately. The packager checks both archives and the platform launcher against their pinned digests before staging. It preserves the original source provenance and rebuilds all 39 managed files. The new release identifies the dependency upgrade. To roll back, select the original #633 archive and digest together.
+
+```sh
+restore="$RUNNER_TEMP/restore-runtime"
+TRURETURING_RUNTIME_ISSUER="restore633/$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" \
+  "$restore" "$restore/trureturing-compiled-judge-runtime" "$RUNNER_TEMP/restore-$PLATFORM.tar.gz"
 ```
 
 For explicit offline source replay, leave `TRURETURING_RUNTIME_ISSUER` unset and use the original three arguments. The local Tools Git repository must contain the shared snapshot `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, Make launcher `beac0d256a8e748a1ec0ea8e37c4840190463162`, cache drivers `50ebb299a24d9f9b46ba2c280def6783ae619cb4`, archive reader `cce70baf8f653afdac1bd832a5c7ccbb2ea0999d` and PR facets reader `e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4`. Offline publication also requires the SDK and locked dependencies locally. Use a new output path for each invocation.
@@ -61,7 +72,7 @@ env -u TRURETURING_RUNTIME_ISSUER "$CARGO_TARGET_DIR/release/package-runtime" \
 
 The archive has a flat root with `trureturing-compiled-judge-runtime`, `runtime-files.txt`, `provenance.json`, the public Make launcher, and the 181 pinned source files under `tools/` and `LICENSE`. The 39 framework-dependent .NET publish files are under `managed/`. Keep the root layout and install .NET 10 on the host. The host supplies Bash, Git, Make, Python, its pinned Reg and Elan tools, and normal Lake compiler dependencies or caches. The original capacity fixture also requires the packaged `tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs`.
 
-The candidate workflow packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against an extracted archive, use the following command.
+The workflow packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against an extracted archive, use the following command.
 
 ```sh
 COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \

@@ -25,6 +25,13 @@ fn complete(total: usize, from_scribe: usize, patched: usize, all_match: bool) -
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (launcher_matches && files == 368 && readers == 3),
+))]
+fn restore_layout(launcher_matches: bool, files: usize, readers: usize) -> bool {
+    launcher_matches && files == 368 && readers == 3
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (root_file || engineering || runtime),
 ))]
 fn supplement(root_file: bool, engineering: bool, runtime: bool) -> bool {
@@ -214,13 +221,22 @@ mod release {
             }
             patched_text.extend(lines);
             fs::write(dest.join(FETCH), patched_text)?;
+            Self::verify_managed(dest, false)
+        }
+
+        fn verify_managed(dest: &Path, frozen: bool) -> Result<()> {
             let mut count = 0;
             let mut from_scribe = 0;
-            let mut patched = 0;
+            let mut fetchers = 0;
             let mut matches = true;
             use std::os::unix::fs::PermissionsExt;
             for row in MANIFEST.lines() {
                 let (expected, name) = row.split_once("  ").ok_or("invalid managed input row")?;
+                let expected = if frozen && name == FETCH {
+                    FROZEN_FETCH
+                } else {
+                    expected
+                };
                 let path = dest.join(name);
                 let metadata = fs::symlink_metadata(&path)?;
                 matches &= metadata.is_file()
@@ -228,12 +244,61 @@ mod release {
                     && digest(&fs::read(&path)?) == expected;
                 count += 1;
                 from_scribe += usize::from(scribe_input(name));
-                patched += usize::from(name == FETCH);
+                fetchers += usize::from(name == FETCH);
             }
-            if !complete(count, from_scribe, patched, matches) {
+            if !complete(count, from_scribe, fetchers, matches) {
                 return Err("managed inputs differ from pinned inventory".into());
             }
             Ok(())
+        }
+
+        // #633 compiled the frozen fetcher and used cce70baf only for its
+        // private Python inventory. The source archive owns the complete
+        // non-managed layout, including provenance and all three readers.
+        pub(crate) fn restore633(
+            dir: &Path,
+            platform: &str,
+            executable: &Path,
+            source: &Path,
+            payload: &Path,
+        ) -> Result<()> {
+            let (pin, launcher) = match platform {
+                "macos-aarch64" => (
+                    "0ce9c602a766a4e430dfcadf7dc8fed2792c0a711b8e1ffd8ab9ae9014cf2aab",
+                    "34129439701e3446fa002621d65b9c9201819e42e5748414bd1c74af74fcdaf7",
+                ),
+                "linux-x86_64" => (
+                    "2d292bb8aafbcc10432e9ef16cba35fe328a69540891b7ccf235ada321023e6a",
+                    "26e2c674696456e286a0699b0c1239abef2118e307431f627334f2bd25699232",
+                ),
+                "linux-aarch64" => (
+                    "db0be98d7af5da85a84dc3bdd2e599e6b9525ae43f6a29f3afa49f32dbc8d24a",
+                    "e2c44b7aa8e008253d74f893e928626abd8fa0b30fbc2eb85297323136cd256b",
+                ),
+                _ => return Err(format!("unknown restore issuer platform: {platform}").into()),
+            };
+            let runtime = dir.join(format!(
+                "trureturing-compiled-judge-runtime-{platform}.tar.gz"
+            ));
+            let issued = Self {
+                runtime: archive(&runtime, pin, false)?,
+                scribe: archive(&dir.join("trureturing-scribe.tar.gz"), SCRIBE, true)?,
+            };
+            let binary = fs::read(executable)?;
+            let readers = issued
+                .runtime
+                .keys()
+                .filter(|name| name.starts_with("pr-report-readers/"))
+                .count();
+            if !super::restore_layout(digest(&binary) == launcher, issued.runtime.len(), readers) {
+                return Err("unexpected #633 launcher or layout".into());
+            }
+            issued.managed(source)?;
+            Self::verify_managed(source, true)?;
+            for (name, (bytes, mode)) in issued.runtime {
+                write_blob(&payload.join(name), &bytes, mode)?;
+            }
+            write_blob(&payload.join(crate::native::RUNTIME), &binary, 0o755)
         }
 
         pub(crate) fn extract(&self, dest: &Path, paths: &[&str], revision: &str) -> Result<()> {
@@ -271,6 +336,10 @@ mod release {
 
         #[test]
         fn rejects_untrusted_inputs_and_incomplete_inventories() {
+            assert!(super::super::restore_layout(true, 368, 3));
+            assert!(!super::super::restore_layout(false, 368, 3));
+            assert!(!super::super::restore_layout(true, 367, 3));
+            assert!(!super::super::restore_layout(true, 368, 2));
             for name in [
                 "/absolute",
                 "tools/../outside",

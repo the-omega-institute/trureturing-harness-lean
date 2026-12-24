@@ -217,8 +217,51 @@ mod installed {
         let commands = root.join("commands");
         fs::create_dir_all(&commands).unwrap();
         let file = commands.join(name);
-        fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        // A concurrent test may fork while this executable is open for
+        // writing. On Linux the inherited writer can cause ETXTBSY. Keep
+        // the writable descriptor in a child and wait for it to close.
+        let contents = format!("#!/bin/sh\nset -eu\n{body}\n");
+        let written = Command::new(env::current_exe().unwrap())
+            .current_dir(&commands)
+            .args([
+                "--exact",
+                "installed::fixture_writer_preserves_bytes",
+                "--",
+                "write-shard-fixture",
+            ])
+            .env_clear()
+            .env("SHARD_FIXTURE", &contents)
+            .output()
+            .unwrap();
+        assert!(written.status.success(), "{written:?}");
+        let staged = commands.join("fixture.tmp");
+        assert_eq!(fs::read(&staged).unwrap(), contents.as_bytes());
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(staged, file).unwrap();
+    }
+
+    #[test]
+    fn fixture_writer_preserves_bytes() {
+        if env::args_os().any(|arg| arg == "write-shard-fixture") {
+            let contents = env::var("SHARD_FIXTURE").unwrap();
+            let mut file = fs::File::create_new("fixture.tmp").unwrap();
+            std::io::Write::write_all(&mut file, contents.as_bytes()).unwrap();
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = shard_workspace("writer with space");
+        let path = fixture.0.join("commands/inventory");
+        for data in ["$PWD\n中", r"\000 $$ '"] {
+            tool(&fixture.0, "inventory", data);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!("#!/bin/sh\nset -eu\n{data}\n")
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
     }
 
     #[test]

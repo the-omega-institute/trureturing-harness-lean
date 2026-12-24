@@ -1553,6 +1553,12 @@ mod tests {
             fs::File::open(root.join("build/tools-releases/install.lock"))?
                 .try_lock()
                 .unwrap();
+            if root.join("missing-mise").is_file() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+            }
+            if root.join("bad-registration").is_file() {
+                return response(7, b"", b"one\ntwo\xff\nthree\n");
+            }
             return response(0, b"", b"registered\n");
         };
         let tool = fs::File::open(root.join("build/tools-releases/install.lock"))?;
@@ -1651,11 +1657,48 @@ mod tests {
         RESPONDER.set(Some(inventory_reply));
         let scoped = ["--target=D5.Root", "--require-complete"];
         let flag = f.root.join("inventory-read");
+        let missing = f.root.join("missing-mise");
+        fs::write(&missing, "")?;
+        let (code, out, err) = f.cli(&scoped);
+        assert_eq!((code, out), (1, vec![]));
+        assert_eq!(
+            String::from_utf8(err)?,
+            concat!(
+                "FileNotFoundError: [Errno 2] No such file or directory: 'mise'\n",
+                "Actions shard actions-shard-install: cache observation stream closed\n"
+            )
+        );
+        assert_eq!(fs::read(&f.marker)?, b"stale");
+        assert!(!flag.exists());
+        f.released()?;
+        fs::remove_file(missing)?;
+        let registration = f.root.join("bad-registration");
+        fs::write(&registration, "")?;
+        let (code, out, err) = f.cli(&scoped);
+        assert_eq!((code, out), (1, vec![]));
+        assert_eq!(
+            err.strip_prefix(b"one\ntwo\xff\nthree\n").unwrap(),
+            format!(
+                "subprocess.CalledProcessError: Command '['mise', '-C', '{0}/Meta/checkpoint-workspace', 'exec', 'http:trureturing-compiled-judge-runtime', '--', 'trureturing-compiled-judge-runtime', '--host-root', '{0}', 'register-workspace']' returned non-zero exit status 7.\nActions shard actions-shard-install: cache observation stream closed\n",
+                f.root.display()
+            ).as_bytes()
+        );
+        assert_eq!(fs::read(&f.marker)?, b"stale");
+        assert!(!flag.exists());
+        assert!(!f.root.join(".lake/build").exists());
+        f.released()?;
+        fs::remove_file(registration)?;
         let lookup = f.root.join("bad-lookup");
         fs::write(&lookup, "")?;
         let (code, out, err) = f.cli(&scoped);
         assert_eq!((code, out), (1, vec![]));
-        assert!(err.starts_with(b"registered\nwhich\nUnicodeDecodeError: "));
+        assert_eq!(
+            String::from_utf8(err)?,
+            concat!(
+                "registered\nwhich\nUnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte\n",
+                "Actions shard actions-shard-install: cache observation stream closed\n"
+            )
+        );
         assert_eq!(fs::read(&f.marker)?, b"stale");
         assert!(!flag.exists());
         f.released()?;
@@ -1783,6 +1826,8 @@ mod tests {
                     status = 9;
                     stderr = b"lean:\xff\0\r\n".to_vec();
                     vec![0xff]
+                } else if root.join("invalid-json").is_file() {
+                    b"{".to_vec()
                 } else {
                     serde_json::to_vec(&rows)?
                 }
@@ -1950,6 +1995,10 @@ mod tests {
             assert_eq!(f.cli(&["--target=D5.Other"]), zero);
             fs::write(&f.marker, "stale")?;
             let bad = f.root.join("bad-headers");
+            // Decoding works. A failing command wins over malformed JSON,
+            // and the same output is a JSON error after a successful exit.
+            let invalid = f.root.join("invalid-json");
+            fs::write(&invalid, "")?;
             fs::write(&bad, "")?;
             let (status, out, err) = f.cli(&scoped);
             assert_eq!(status, 1);
@@ -1965,6 +2014,19 @@ mod tests {
             assert!(!f.root.join(".lake/build").exists());
             f.released()?;
             fs::remove_file(bad)?;
+            let (status, out, err) = f.cli(&scoped);
+            assert_eq!((status, out), (1, vec![]));
+            assert_eq!(
+                String::from_utf8(err)?,
+                concat!(
+                    "json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\n",
+                    "Actions shard actions-shard-install: cache observation stream closed\n"
+                )
+            );
+            assert_eq!(f.marker.exists(), complete);
+            assert!(!f.root.join(".lake/build").exists());
+            f.released()?;
+            fs::remove_file(invalid)?;
             // A text-mode command decodes stdout before its exit status.
             // The diagnostic stream passes through without UTF-8 conversion.
             let mixed = f.root.join("mixed");

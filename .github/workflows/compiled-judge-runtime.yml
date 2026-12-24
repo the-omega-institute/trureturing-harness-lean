@@ -67,52 +67,41 @@ jobs:
       - name: Build and exercise the pinned Report worker
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
-          PLATFORM: ${{ matrix.platform }}
         shell: bash
         run: |
           set -euo pipefail
           project=tools/compiled-judge-runtime
           manifest="$project/Cargo.toml"
-          worker_revision="$(sed -n 's/.*revision: "\([0-9a-f]\{40\}\)".*/\1/p' "$project/src/worker_build.rs" | head -1)"
-          publication_revision="$(sed -n 's/.*revision: "\([0-9a-f]\{40\}\)".*/\1/p' "$project/src/worker_build.rs" | sed -n '2p')"
-          test "$worker_revision" != ""
-          test "$publication_revision" != ""
-          git fetch --depth=1 --no-tags origin "$worker_revision" "$publication_revision"
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/trureturing-harness-lean"$'\x1f'"--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$RUNNER_TEMP=/build"
+          cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin build-report-worker --bin package-report-worker
 
-          # The Report builder intentionally uses offline Cargo builds. Fetch
-          # both pinned lock files before it extracts their source trees.
+          # Fetch the two exact source trees used by the offline builder.
+          worker_revision=c9244bdd9f1134b5d4d4c55779a96fb60d4e733a
+          publication_revision=af457969f92d9d6fd9567bfc79b7ab618bf699c3
+          git fetch --depth=1 --no-tags origin "$worker_revision" "$publication_revision"
           prefetch="$RUNNER_TEMP/report-worker-prefetch"
-          mkdir -p "$prefetch/worker/tools/compiled-judge-runtime" "$prefetch/publication/compiler-cache"
-          git show "$worker_revision:tools/compiled-judge-runtime/Cargo.toml" > "$prefetch/worker/tools/compiled-judge-runtime/Cargo.toml"
-          git show "$worker_revision:tools/compiled-judge-runtime/Cargo.lock" > "$prefetch/worker/tools/compiled-judge-runtime/Cargo.lock"
-          git show "$publication_revision:compiler-cache/Cargo.toml" > "$prefetch/publication/compiler-cache/Cargo.toml"
-          git show "$publication_revision:compiler-cache/Cargo.lock" > "$prefetch/publication/compiler-cache/Cargo.lock"
-          cargo +1.95.0 fetch --locked --manifest-path "$prefetch/worker/tools/compiled-judge-runtime/Cargo.toml"
-          cargo +1.95.0 fetch --locked --manifest-path "$prefetch/publication/compiler-cache/Cargo.toml"
+          mkdir "$prefetch"
+          git archive "$worker_revision" "$project" | tar -x -C "$prefetch"
+          git archive "$publication_revision" compiler-cache | tar -x -C "$prefetch"
+          cargo +1.95.0 fetch --locked --manifest-path "$prefetch/$manifest"
+          cargo +1.95.0 fetch --locked --manifest-path "$prefetch/compiler-cache/Cargo.toml"
 
           build_root="$RUNNER_TEMP/report-worker-build"
-          cargo +1.95.0 run --release --locked --manifest-path "$manifest" --bin build-report-worker -- \
-            "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/pinned-tools-source" "$build_root"
-          assembler="$build_root/worker/target/release/package-report-worker"
-          runtime="$build_root/worker/target/release/trureturing-compiled-judge-runtime"
-          publication="$build_root/publication/target/release/trureturing-compiler-publication"
-          asset="$RUNNER_TEMP/trureturing-report-worker-$PLATFORM.tar.gz"
-          repeat="$RUNNER_TEMP/trureturing-report-worker-$PLATFORM-repeat.tar.gz"
-          "$assembler" "$GITHUB_WORKSPACE/pinned-tools-source" "$runtime" "$publication" "$asset"
-          "$assembler" "$GITHUB_WORKSPACE/pinned-tools-source" "$runtime" "$publication" "$repeat"
-          cmp "$asset" "$repeat"
-          cp "$build_root/candidate/build.json" "$asset.json"
-          mkdir "$RUNNER_TEMP/report-worker-payload"
-          tar -xzf "$asset" -C "$RUNNER_TEMP/report-worker-payload"
-      - name: Upload the pinned Report worker candidate
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: trureturing-report-worker-${{ matrix.platform }}
-          path: |
-            ${{ runner.temp }}/trureturing-report-worker-${{ matrix.platform }}.tar.gz
-            ${{ runner.temp }}/trureturing-report-worker-${{ matrix.platform }}.tar.gz.json
-          if-no-files-found: error
-          retention-days: 3
+          tools="$GITHUB_WORKSPACE/pinned-tools-source"
+          "$CARGO_TARGET_DIR/release/build-report-worker" "$GITHUB_WORKSPACE" "$tools" "$build_root"
+          candidate="$build_root/candidate"
+          jq -e --arg worker "$worker_revision" --arg publisher "$publication_revision" \
+            '.worker.revision == $worker and .publication.revision == $publisher' "$candidate/build.json"
+
+          # Reuse the exact native pair. The Lake seed embeds its build directory.
+          bins="$build_root/worker/target/release"
+          "$bins/package-report-worker" "$tools" "$bins/trureturing-compiled-judge-runtime" \
+            "$build_root/publication/target/release/trureturing-compiler-publication" "$RUNNER_TEMP/worker-repeat.tar.gz"
+          cmp "$candidate/worker.tar.gz" "$RUNNER_TEMP/worker-repeat.tar.gz"
+          payload="$RUNNER_TEMP/report-worker-payload"
+          mkdir "$payload"
+          tar -xzf "$candidate/worker.tar.gz" -C "$payload"
+          diff -qr "$RUNNER_TEMP/compiled-judge-runtime/managed" "$payload/managed"
       - name: Execute the packaged report worker routing controls
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
@@ -204,6 +193,15 @@ jobs:
           jq -n --arg source "$(git rev-parse HEAD)" --arg workflow_sha "$GITHUB_WORKFLOW_SHA" \
             --arg sha256 "$digest" --arg name "${asset##*/}" \
             '{source:$source, workflow_sha:$workflow_sha, sha256:$sha256, name:$name}' > "$asset.json"
+      - name: Upload the pinned Report worker candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-report-worker-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/report-worker-build/candidate/worker.tar.gz
+            ${{ runner.temp }}/report-worker-build/candidate/build.json
+          if-no-files-found: error
+          retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-compiled-judge-runtime-${{ matrix.platform }}

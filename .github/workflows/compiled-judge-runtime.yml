@@ -82,8 +82,11 @@ jobs:
           git fetch --depth=1 --no-tags origin "$worker_revision" "$publication_revision"
           prefetch="$RUNNER_TEMP/report-worker-prefetch"
           mkdir "$prefetch"
-          git archive "$worker_revision" "$project" | tar -x -C "$prefetch"
-          git archive "$publication_revision" compiler-cache | tar -x -C "$prefetch"
+          # bsdtar can close a pipe before Git finishes writing the final padding.
+          git archive --output="$prefetch/worker.tar" "$worker_revision" "$project"
+          tar -xf "$prefetch/worker.tar" -C "$prefetch"
+          git archive --output="$prefetch/publication.tar" "$publication_revision" compiler-cache
+          tar -xf "$prefetch/publication.tar" -C "$prefetch"
           cargo +1.95.0 fetch --locked --manifest-path "$prefetch/$manifest"
           cargo +1.95.0 fetch --locked --manifest-path "$prefetch/compiler-cache/Cargo.toml"
 

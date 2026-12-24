@@ -113,10 +113,10 @@ impl Inputs {
         if revision != original && revision != reissued {
             return Err("Inspector source revision differs from the release".into());
         }
-        if legacy
-            && ["url", "rev", "inputRev", "subDir"]
-                .iter()
-                .any(|k| owner.get(k).is_some())
+        // The typed manifest drops fields from the other variant. Check the raw entry.
+        let git_fields = ["url", "rev", "inputRev", "subDir"];
+        if (legacy && git_fields.iter().any(|k| owner.get(k).is_some()))
+            || (!legacy && owner.get("dir").is_some())
         {
             return Err("mixed Reg interface source declarations".into());
         }

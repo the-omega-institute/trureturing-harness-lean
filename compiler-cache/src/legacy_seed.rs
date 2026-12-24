@@ -325,8 +325,8 @@ pub(super) mod runtime {
     #[cfg(test)]
     mod checkout_tests {
         use super::*;
-
         fn compare(binding: Value) {
+            let child = crate::TEST_PROCESS.write().unwrap();
             let old = Command::new("python3")
                 .args([
                     "-I",
@@ -342,6 +342,7 @@ pub(super) mod runtime {
                 .arg(binding.to_string())
                 .output()
                 .unwrap();
+            drop(child);
             assert!(
                 old.status.success(),
                 "{}",
@@ -357,7 +358,6 @@ pub(super) mod runtime {
                 json!(expected.addresses().unwrap())
             );
         }
-
         #[test]
         fn complete_addresses_match_the_original_field_encoding() {
             compare(json!({

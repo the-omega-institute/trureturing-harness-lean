@@ -226,6 +226,7 @@ mod tests {
     // Use a real index and both filesystem locks. External observations and
     // product writes are controlled independently of the decision under test.
     struct Fixture {
+        _process: std::sync::RwLockReadGuard<'static, ()>,
         root: PathBuf,
         home: PathBuf,
         marker: PathBuf,
@@ -240,6 +241,7 @@ mod tests {
             fs::create_dir(&path)?;
             let root = path.canonicalize()?;
             let f = Self {
+                _process: crate::TEST_PROCESS.read().unwrap(),
                 home: root.join("home"),
                 marker: root.join(MARKER),
                 index: root.join("index"),
@@ -1650,6 +1652,7 @@ mod tests {
             )
             .split_once("::")
             .unwrap();
+            let _child = crate::TEST_PROCESS.write().unwrap();
             let output = std::process::Command::new(std::env::current_exe()?)
                 .env_clear()
                 .envs([

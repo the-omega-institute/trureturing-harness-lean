@@ -666,7 +666,10 @@ pub(crate) mod runtime {
                 mock.args(["--exact", test, "--nocapture", "--", "mock-ls-files"])
                     .args(git.get_args());
                 let mut log = Vec::new();
-                let error = run_with_paths(&mut log, &mut mock, paths).unwrap_err();
+                let error = {
+                    let _child = crate::TEST_PROCESS.write().unwrap();
+                    run_with_paths(&mut log, &mut mock, paths).unwrap_err()
+                };
                 assert_eq!(log, b"git rejected\n");
                 let program = quoted(mock.get_program());
                 let expected = format!(

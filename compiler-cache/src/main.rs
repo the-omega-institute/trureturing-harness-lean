@@ -369,3 +369,9 @@ fn main() -> std::process::ExitCode {
         }
     }
 }
+
+// A child can transiently inherit another test's file locks before exec
+// closes its descriptors. File-lock fixtures share the read side so they
+// can still run together. Take the write side only for test child calls.
+#[cfg(test)]
+static TEST_PROCESS: std::sync::RwLock<()> = std::sync::RwLock::new(());

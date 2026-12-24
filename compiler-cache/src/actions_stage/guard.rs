@@ -261,6 +261,7 @@ mod runtime {
         fn either_holder_blocks_the_writer_and_drop_releases_it() -> Result<()> {
             use rustix::fs::{FlockOperation::*, flock};
 
+            let _process = crate::TEST_PROCESS.read().unwrap();
             let f = Fixture::new();
             let lake = f.0.join(".lake");
             let path = f.guard(&lake);
@@ -286,6 +287,7 @@ mod runtime {
 
         #[test]
         fn linked_and_missing_lakes_use_the_resolved_address_only() -> Result<()> {
+            let _process = crate::TEST_PROCESS.read().unwrap();
             let f = Fixture::new();
             let physical = f.0.join("actual");
             let alias = f.0.join("alias");
@@ -316,6 +318,7 @@ mod runtime {
 
         #[test]
         fn append_update_follows_the_lock_link_and_preserves_existing_bytes() -> Result<()> {
+            let _process = crate::TEST_PROCESS.read().unwrap();
             let f = Fixture::new();
             let path = f.guard(&f.0.join(".lake"));
             fs::create_dir_all(path.parent().unwrap())?;
@@ -338,6 +341,7 @@ mod runtime {
 
         #[test]
         fn directory_precedes_encoding_and_open_errors_recover() -> Result<()> {
+            let _process = crate::TEST_PROCESS.read().unwrap();
             let f = Fixture::new();
             let home = f.home();
             let lake = f.0.join(".lake");

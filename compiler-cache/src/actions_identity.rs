@@ -329,7 +329,7 @@ pub(crate) mod runtime {
         Ok(result)
     }
 
-    fn install_guard(root: &Path) -> Result<Option<File>> {
+    pub(crate) fn install_guard(root: &Path) -> Result<Option<File>> {
         if !root.join("Meta/tools-release.json").is_file()
             && !config_dir(root).join("reg-workspace.toml").is_file()
         {

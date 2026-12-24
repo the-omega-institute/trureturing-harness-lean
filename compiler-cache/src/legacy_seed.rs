@@ -221,7 +221,7 @@ pub(super) mod runtime {
     use std::path::Path;
     use std::process::{Command, ExitCode, Stdio};
 
-    type Fields<T> = BTreeMap<String, T>;
+    pub(super) type Fields<T> = BTreeMap<String, T>;
 
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -418,13 +418,13 @@ pub(super) mod runtime {
     }
 
     #[derive(Deserialize)]
-    struct PlanInputs {
+    pub(super) struct PlanInputs {
         entries: Fields<String>,
         layout: Fields<Vec<Vec<String>>>,
         scope: Option<BTreeSet<String>>,
     }
     impl PlanInputs {
-        fn select(self) -> Fields<String> {
+        pub(super) fn select(self) -> Fields<String> {
             let observed = self;
             observed
                 .entries
@@ -509,13 +509,13 @@ pub(super) mod runtime {
         Ok(decision.finish(timing))
     }
 
-    struct PendingInstall<'a> {
-        outcome: super::InstallOutcome,
+    pub(super) struct PendingInstall<'a> {
+        pub(super) outcome: super::InstallOutcome,
         requested: usize,
         missing: BTreeSet<&'a String>,
     }
 
-    fn decide_install<'a>(
+    pub(super) fn decide_install<'a>(
         selected: &'a Fields<String>,
         verified: &Fields<Option<String>>,
         required: bool,
@@ -554,7 +554,7 @@ pub(super) mod runtime {
             json!({"install":self.outcome.commit, "result":{"write_marker":self.outcome.write_marker}})
         }
 
-        fn finish(self, timing: Value) -> (Value, Value) {
+        pub(super) fn finish(self, timing: Value) -> (Value, Value) {
             let Self {
                 outcome,
                 missing,
@@ -932,3 +932,7 @@ pub(super) mod runtime {
         index.snapshot_key()
     }
 }
+
+// Keep this test module after the controller to preserve its diagnostic locations.
+#[cfg(any(test, verus_keep_ghost))]
+mod writer;

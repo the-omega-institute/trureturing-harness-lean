@@ -105,7 +105,7 @@ jobs:
           mkdir "$RUNNER_TEMP/report-worker-payload"
           tar -xzf "$asset" -C "$RUNNER_TEMP/report-worker-payload"
       - name: Upload the pinned Report worker candidate
-        uses: actions/upload-artifact@cf4303e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-report-worker-${{ matrix.platform }}
           path: |

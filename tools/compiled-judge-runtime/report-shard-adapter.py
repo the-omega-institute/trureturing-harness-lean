@@ -20,11 +20,9 @@ def _pack_report(program, root, selected, output, fingerprint, facts):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
         if result.returncode == 1 and result.stdout:
-            failure = json.loads(result.stdout)
-            if 'bad_zip_file' in failure:
+            if 'bad_zip_file' in (failure := json.loads(result.stdout)):
                 raise ValueError(result.stderr.decode().removesuffix('\n')) from zipfile.BadZipFile(failure['bad_zip_file'])
             if 'trace_bytes' in failure:
-                # Recover the decoder's document and position from the original failed read.
                 json.loads(bytes(failure['trace_bytes']), object_pairs_hook=report_selection.unique_object)
             else:
                 number = failure['errno']

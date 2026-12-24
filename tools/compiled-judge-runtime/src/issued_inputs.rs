@@ -32,7 +32,7 @@ fn supplement(root_file: bool, engineering: bool, runtime: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use release::Issued;
+pub(crate) use release::{Issued, MANIFEST};
 
 #[cfg(not(verus_keep_ghost))]
 mod release {
@@ -46,7 +46,7 @@ mod release {
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
-    const MANIFEST: &str = include_str!("../managed-inputs.sha256");
+    pub(crate) const MANIFEST: &str = include_str!("../managed-inputs.sha256");
     const FROZEN_FETCH: &str = "6ff45e57d111792d8e577eaae165493cbc88d94cfe94f079791a97772ec655dd";
     const SCRIBE: &str = "24b85ffb6864c13f9a664880792698b4f533d20034d190099fea5161a9fa3259";
     type Files = BTreeMap<String, (Vec<u8>, u32)>;

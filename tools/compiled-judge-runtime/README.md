@@ -28,7 +28,9 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 ## Build a platform archive
 
-**[Candidate #788](https://github.com/the-omega-institute/trureturing-harness-lean/issues/788) is isolated and pending verification.** The original YamlDotNet 16.3.0 locks trigger NU1903 in Engine and Lean. Keep the locks and NuGet audit intact. Release remains blocked pending the separate [#787 build fix](https://github.com/the-omega-institute/trureturing-harness-lean/issues/787) and candidate verification.
+**[Candidate #788](https://github.com/the-omega-institute/trureturing-harness-lean/issues/788) is isolated and pending verification.** For the [#787 locked build](https://github.com/the-omega-institute/trureturing-harness-lean/issues/787), the Rust packager upgrades YamlDotNet from 16.3.0 to 18.1.2 only in the private copy of `Directory.Packages.props` and the Engine and Lean locks. It verifies the original files and the three resulting SHA-256 digests against the pinned inputs and Tools `3015b12a`. Frozen workspace sources and locks stay unchanged.
+
+Issued builds use fresh NuGet package and HTTP caches. Offline Git builds use the configured local caches. Both keep NuGet audit and locked restore enabled and check the package archive, published DLL and dependency manifest before creating the archive.
 
 The candidate workflow uses Rust 1.95.0, Python 3.12.10 and .NET SDK 10.0.103. For local replay, set `RUNNER_TEMP` to an absolute path to a private temporary directory. Set `PLATFORM` to `linux-x86_64`, `linux-aarch64` or `macos-aarch64` for the build host. Place these two files in a fresh `$RUNNER_TEMP/issued-runtime` directory with their original names.
 

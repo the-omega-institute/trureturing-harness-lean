@@ -100,7 +100,7 @@ pub(crate) mod runtime {
     }
 
     fn zip_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
-        let cause = error.downcast_ref::<ZipDecode>().and_then(ZipDecode::cause);
+        let cause = error.downcast_ref::<ZipDecode>().map(ZipDecode::cause);
         if super::send_zip_error(requested, cause.is_some()) {
             return Some(json!({"bad_zip_file":cause?}));
         }
@@ -275,8 +275,14 @@ pub(crate) mod runtime {
                 return Err(format!("missing module report, hash or trace: {name}").into());
             }
             let m = &modules[name];
-            let (expected, _) =
-                verify_report(&req.root, build, name, &m.source, m.report_utility.as_ref())?;
+            let (expected, _) = verify_report(
+                &req.root,
+                build,
+                name,
+                &m.source,
+                m.report_utility.as_ref(),
+                req.worker_zip_errors == Some(Value::Bool(true)),
+            )?;
             hashes.push((std::path::absolute(build.join(archive))?, expected));
             traces.push(std::path::absolute(build.join(trace))?);
         }

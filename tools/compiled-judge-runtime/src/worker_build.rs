@@ -43,6 +43,17 @@ mod native {
     const PUBLISHER: &str = "trureturing-compiler-publication";
     const ASSEMBLER: &str = "package-report-worker";
     const RUST: &str = "1.95.0";
+    const YAML_DOTNET_OLD: &str = "16.3.0";
+    const YAML_DOTNET_NEW: &str = "18.1.2";
+    const YAML_DOTNET_LOCK_HASH: &str =
+        "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w==";
+    const YAML_DOTNET_ARCHIVE_SHA512: &str =
+        "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ==";
+    const YAML_DOTNET_SCOPE: [&str; 3] = [
+        "Directory.Packages.props",
+        "tools/StrataLint.Engine/packages.lock.json",
+        "tools/StrataLint.Lean/packages.lock.json",
+    ];
 
     struct Source {
         revision: &'static str,
@@ -209,6 +220,15 @@ mod native {
         ) {
             return Err("Report shard reader differs from the pinned adapter".into());
         }
+        let yaml = &record["yaml_dotnet"];
+        if yaml["from"] != YAML_DOTNET_OLD
+            || yaml["to"] != YAML_DOTNET_NEW
+            || yaml["content_hash"] != YAML_DOTNET_LOCK_HASH
+            || yaml["archive_sha512"] != YAML_DOTNET_ARCHIVE_SHA512
+            || yaml["scope"] != json!(YAML_DOTNET_SCOPE)
+        {
+            return Err("Report worker YamlDotNet provenance is not the pinned upgrade".into());
+        }
         Ok(record)
     }
 
@@ -292,6 +312,10 @@ mod native {
             let p = digest(&b"publication"[..])?;
             let shard = digest(&b"reader"[..])?;
             let doc = json!({
+                "yaml_dotnet": {"from": YAML_DOTNET_OLD, "to": YAML_DOTNET_NEW,
+                    "content_hash": YAML_DOTNET_LOCK_HASH,
+                    "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                    "scope": YAML_DOTNET_SCOPE},
                 "shard_reader": {"revision": REVISION, "files": [SHARD_FILE],
                     "original_sha256": SHARD_INPUT, "installed_sha256": shard},
                 "revision": REVISION,
@@ -347,6 +371,7 @@ mod native {
             }
             for (pointer, value) in [
                 ("/native_sha256", json!({})),
+                ("/yaml_dotnet", json!({})),
                 ("/revision", json!("stale")),
                 ("/shard_reader/revision", json!("stale")),
                 ("/shard_reader/files", json!([])),

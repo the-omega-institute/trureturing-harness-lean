@@ -63,10 +63,11 @@ mod native {
     use crate::worker_package_source::{extract, pins::*};
     use crate::{worker_package_archive, worker_package_policy};
     use serde_json::{json, Value};
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha256, Sha512};
     use std::collections::HashSet;
     use std::env;
     use std::fs;
+    use std::io::{self, Read};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
@@ -92,6 +93,23 @@ mod native {
     const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const PUBLICATION: &str = "trureturing-compiler-publication";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
+    const YAML_DOTNET_OLD: &str = "16.3.0";
+    const YAML_DOTNET_NEW: &str = "18.1.2";
+    // This is NuGet's packages.lock.json contentHash. It is distinct from
+    // the SHA-512 of the downloaded .nupkg, which is checked separately.
+    const YAML_DOTNET_OLD_HASH: &str =
+        "SgMOdxbz8X65z8hraIs6hOEdnkH6hESTAIUa7viEngHOYaH+6q5XJmwr1+yb9vJpNQ19hCQY69xbFsLtXpobQA==";
+    const YAML_DOTNET_NEW_HASH: &str =
+        "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w==";
+    const YAML_DOTNET_ARCHIVE_SHA512: &str =
+        "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ==";
+    const YAML_DOTNET_ARCHIVE_SHA512_HEX: &str =
+        "951d735fb1db2a534cca319767cde8361a9d20187b1ac1b0ed3662d0ee924a652dcbf0044a2fb15a651e4caaf25f4dd9580fa69709b4f9a3ecfe7738ebf25445";
+    const YAML_DOTNET_SCOPE: [&str; 3] = [
+        "Directory.Packages.props",
+        "tools/StrataLint.Engine/packages.lock.json",
+        "tools/StrataLint.Lean/packages.lock.json",
+    ];
     const MANAGED: &[&str] = &[
         ".editorconfig",
         "Directory.Build.props",
@@ -280,6 +298,35 @@ mod native {
         Ok(())
     }
 
+    fn patch_yaml_dotnet(root: &Path) -> Result<()> {
+        for (index, relative) in YAML_DOTNET_SCOPE.iter().enumerate() {
+            let path = root.join(relative);
+            let mut text = fs::read_to_string(&path)?;
+            if text.contains(YAML_DOTNET_NEW)
+                || text.contains(YAML_DOTNET_NEW_HASH)
+                || !text.contains(YAML_DOTNET_OLD)
+                || (index > 0 && !text.contains(YAML_DOTNET_OLD_HASH))
+            {
+                return Err(format!("invalid YamlDotNet input at {}", path.display()).into());
+            }
+            text = text.replace(YAML_DOTNET_OLD_HASH, YAML_DOTNET_NEW_HASH);
+            text = text.replace(YAML_DOTNET_OLD, YAML_DOTNET_NEW);
+            if text.contains(YAML_DOTNET_OLD) || text.contains(YAML_DOTNET_OLD_HASH) {
+                return Err(
+                    format!("failed to patch YamlDotNet input at {}", path.display()).into(),
+                );
+            }
+            fs::write(path, text)?;
+        }
+        Ok(())
+    }
+
+    fn sha512_hex(mut input: impl Read) -> io::Result<String> {
+        let mut hash = Sha512::new();
+        io::copy(&mut input, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
     fn publish(root: &Path, payload: &Path) -> Result<String> {
         let global = root.join("global.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&global)?)?;
@@ -299,10 +346,16 @@ mod native {
         if sdk != version {
             return Err(format!("expected .NET SDK {version}, selected {sdk}").into());
         }
+        patch_yaml_dotnet(root)?;
         let managed = payload.join("managed");
+        let cache = tempfile::Builder::new()
+            .prefix(".compiled-judge-nuget-")
+            .tempdir_in(root.parent().ok_or("missing managed source parent")?)?;
         let status = Command::new("dotnet")
             .current_dir(root)
             .env("MSBUILDDISABLENODEREUSE", "1")
+            .env("NUGET_PACKAGES", cache.path().join("packages"))
+            .env("NUGET_HTTP_CACHE_PATH", cache.path().join("http-cache"))
             .args([
                 "publish",
                 PROJECT,
@@ -319,6 +372,16 @@ mod native {
             .arg(&managed)
             .status()?;
         dotnet_ok(status)?;
+        let archive = cache
+            .path()
+            .join("packages/yamldotnet/18.1.2/yamldotnet.18.1.2.nupkg");
+        if !archive.is_file() {
+            return Err(format!("locked publish did not download {}", archive.display()).into());
+        }
+        let archive_hash = sha512_hex(fs::File::open(archive)?)?;
+        if archive_hash != YAML_DOTNET_ARCHIVE_SHA512_HEX {
+            return Err(format!("unexpected YamlDotNet archive hash: {archive_hash}").into());
+        }
         check_publish(&managed)?;
         Ok(version)
     }
@@ -372,6 +435,9 @@ mod native {
         let drivers: std::collections::BTreeMap<_, _> = DRIVERS.into_iter().collect();
         json!({
             "source": TOOLS, "revision": REVISION, "managed_project": PROJECT, "dotnet_sdk": sdk,
+            "yaml_dotnet": {"from": YAML_DOTNET_OLD, "to": YAML_DOTNET_NEW,
+                "content_hash": YAML_DOTNET_NEW_HASH, "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                "scope": YAML_DOTNET_SCOPE},
             "report_reader": {"revision": READER, "files": REPORT_FILES},
             "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
             "cache_regeneration": {"revision": PREPARE, "directory": PREPARE_ROOT, "drivers": drivers},
@@ -496,6 +562,76 @@ mod native {
                     ]
                 })
             );
+            assert_eq!(
+                record["yaml_dotnet"],
+                json!({
+                    "from": YAML_DOTNET_OLD,
+                    "to": YAML_DOTNET_NEW,
+                    "content_hash": YAML_DOTNET_NEW_HASH,
+                    "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                    "scope": YAML_DOTNET_SCOPE
+                })
+            );
+        }
+
+        #[test]
+        fn yaml_dotnet_patch_is_bounded_and_fails_closed() -> Result<()> {
+            fn fixture(root: &Path, values: [&str; 3]) -> Result<()> {
+                for (relative, value) in YAML_DOTNET_SCOPE.iter().zip(values) {
+                    let path = root.join(relative);
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(path, value)?;
+                }
+                Ok(())
+            }
+
+            let temp = tempfile::tempdir()?;
+            let old = [
+                YAML_DOTNET_OLD,
+                &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+                &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+            ];
+            fixture(temp.path(), old)?;
+            patch_yaml_dotnet(temp.path())?;
+            for relative in YAML_DOTNET_SCOPE {
+                let text = fs::read_to_string(temp.path().join(relative))?;
+                assert!(text.contains(YAML_DOTNET_NEW));
+                assert!(!text.contains(YAML_DOTNET_OLD));
+            }
+
+            for (name, values) in [
+                (
+                    "missing",
+                    [
+                        YAML_DOTNET_NEW,
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+                    ],
+                ),
+                (
+                    "already-patched",
+                    [
+                        YAML_DOTNET_NEW,
+                        &format!("{YAML_DOTNET_NEW}{YAML_DOTNET_NEW_HASH}"),
+                        &format!("{YAML_DOTNET_NEW}{YAML_DOTNET_NEW_HASH}"),
+                    ],
+                ),
+                (
+                    "mixed",
+                    [
+                        YAML_DOTNET_OLD,
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_NEW_HASH}"),
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+                    ],
+                ),
+            ] {
+                let root = temp.path().join(name);
+                fixture(&root, values)?;
+                assert!(patch_yaml_dotnet(&root).is_err(), "accepted {name} input");
+            }
+            Ok(())
         }
 
         #[test]

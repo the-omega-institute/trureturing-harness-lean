@@ -25,6 +25,11 @@ fn packager() -> &'static str {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
+fn package_test() -> &'static str {
+    include_str!("test_package.py")
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn recovery_fixture() -> &'static str {
     include_str!("recovery-fixture.py")
 }
@@ -508,43 +513,19 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         }
     }
 
-    // Run the actual Python archive writer with ordinary fixture files. External
-    // Git and dotnet are only used by the separately registered packaging workflow.
-    fn packed_layout() {
+    fn package_controls() {
         let temp = tempfile::tempdir().unwrap();
-        let src = temp.path().join("package.py");
-        fs::write(&src, super::packager()).unwrap();
-        let payload = temp.path().join("payload");
-        fs::create_dir_all(payload.join("managed")).unwrap();
-        fs::write(payload.join(RUNTIME), b"native").unwrap();
-        fs::set_permissions(payload.join(RUNTIME), fs::Permissions::from_mode(0o750)).unwrap();
-        fs::write(payload.join("managed/logic.dll"), b"fixture").unwrap();
+        let tests = temp.path().join("tests");
+        fs::create_dir(&tests).unwrap();
+        fs::write(temp.path().join("package.py"), super::packager()).unwrap();
+        let script = tests.join("test_package.py");
+        fs::write(&script, super::package_test()).unwrap();
         let status = Command::new("python3")
-            .args([
-                "-I",
-                "-B",
-                "-c",
-                r#"
-from pathlib import Path
-import runpy, sys, tarfile
-root = Path(sys.argv[1])
-write = runpy.run_path(str(root / 'package.py'))['package']
-first, second = root / 'first.tgz', root / 'second.tgz'
-for dest in (first, second):
-    write(root / 'payload', dest)
-assert first.read_bytes() == second.read_bytes()
-with tarfile.open(first) as archive:
-    assert archive.getnames() == ['managed/logic.dll', 'trureturing-compiled-judge-runtime']
-    for entry, expected, mode in zip(archive, [b'fixture', b'native'], [0o644, 0o755]):
-        assert entry.isfile() and entry.mode == mode
-        assert entry.mtime == entry.uid == entry.gid == 0
-        assert archive.extractfile(entry).read() == expected
-"#,
-            ])
-            .arg(temp.path())
+            .args(["-I", "-B"])
+            .arg(script)
             .status()
             .unwrap();
-        assert!(status.success());
+        assert!(status.success(), "package tests failed: {status}");
     }
 
     fn cold_warm_clean() {
@@ -1819,7 +1800,7 @@ fi
             panic!("start the compiler layer recovery fixture: {err}");
         }
         for test in [
-            packed_layout,
+            package_controls,
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,

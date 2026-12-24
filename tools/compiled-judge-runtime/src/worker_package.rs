@@ -26,6 +26,25 @@ pub fn source(inspector: bool, reader: bool, shard: bool) -> Source {
     }
 }
 
+// Use the same compiler input for the packager and the verification root.
+#[cfg_attr(verus_keep_ghost, verus_spec(s => ensures s == include_str!("../report-shard-adapter.py")))]
+fn shard_adapter() -> &'static str {
+    include_str!("../report-shard-adapter.py")
+}
+
+#[cfg(any(test, verus_keep_ghost))]
+fn adapter_test() -> &'static str {
+    include_str!("../tests/test_report_shard_adapter.py")
+}
+
+// The two insertion boundaries refer to the exact reader at REVISION.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> matches_input && functions < dispatch && dispatch < length,
+))]
+fn reader_layout(matches_input: bool, functions: usize, dispatch: usize, length: usize) -> bool {
+    matches_input && functions < dispatch && dispatch < length
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod worker_package_archive;
 #[cfg(not(verus_keep_ghost))]
@@ -40,14 +59,15 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{source, Source};
+    use super::{reader_layout, source, Source};
     use crate::worker_package_source::{extract, pins::*};
     use crate::{worker_package_archive, worker_package_policy};
     use serde_json::{json, Value};
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha256, Sha512};
     use std::collections::HashSet;
     use std::env;
     use std::fs;
+    use std::io::{self, Read};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
@@ -59,8 +79,6 @@ mod native {
     const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
     const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
     const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
-    const SHARD: &str = "c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66";
-    const SHARD_FILE: &str = "tools/scripts/worktree/lean_module_shards.py";
     const REPORT_FILES: [&str; 2] = [
         "tools/scripts/worktree/lean_generation_facets.py",
         "tools/scripts/worktree/lean_module_remote.py",
@@ -75,6 +93,10 @@ mod native {
     const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const PUBLICATION: &str = "trureturing-compiler-publication";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
+    const YAML_DOTNET_OLD_HASH: &str =
+        "SgMOdxbz8X65z8hraIs6hOEdnkH6hESTAIUa7viEngHOYaH+6q5XJmwr1+yb9vJpNQ19hCQY69xbFsLtXpobQA==";
+    const YAML_DOTNET_ARCHIVE_SHA512_HEX: &str =
+        "951d735fb1db2a534cca319767cde8361a9d20187b1ac1b0ed3662d0ee924a652dcbf0044a2fb15a651e4caaf25f4dd9580fa69709b4f9a3ecfe7738ebf25445";
     const MANAGED: &[&str] = &[
         ".editorconfig",
         "Directory.Build.props",
@@ -135,7 +157,7 @@ mod native {
         Ok(paths)
     }
 
-    fn sources<'a>(paths: &[&'a str]) -> [(&'static str, Vec<&'a str>); 3] {
+    fn sources<'a>(paths: &[&'a str]) -> [Vec<&'a str>; 3] {
         let mut runtime = Vec::new();
         let mut reader = Vec::new();
         let mut shard = Vec::new();
@@ -150,13 +172,50 @@ mod native {
                 Source::Shard => shard.push(path),
             }
         }
-        [(REVISION, runtime), (READER, reader), (SHARD, shard)]
+        [runtime, reader, shard]
+    }
+
+    // Keep the historical implementation and both original call boundaries.
+    // Only the paired Report path delegates to the native publisher.
+    fn adapt_reader(base: &[u8], input: &str, output: &str) -> Result<Vec<u8>> {
+        const FUNCTIONS: usize = 14_420; // after checked_shard_files
+        const DISPATCH: usize = 15_414; // after pack_shard validates facts
+        const CALL: &[u8] = b"    if kind == 'report' and assembly is None and (program := _worker_publication(root)) is not None:\n        return _pack_report(program, root, selected, output, fingerprint, facts)\n";
+        let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        if !reader_layout(digest(base) == input, FUNCTIONS, DISPATCH, base.len()) {
+            return Err("unexpected original Report shard reader".into());
+        }
+        let reader = [
+            &base[..FUNCTIONS],
+            b"\n",
+            super::shard_adapter().as_bytes(),
+            &base[FUNCTIONS..DISPATCH],
+            CALL,
+            &base[DISPATCH..],
+        ]
+        .concat();
+        if digest(&reader) != output {
+            return Err("unexpected assembled Report shard reader".into());
+        }
+        Ok(reader)
     }
 
     fn inputs(repo: &Path, stage: &Path, payload: &Path, paths: &[&str]) -> Result<()> {
-        for (revision, files) in sources(paths) {
-            extract(repo, payload, &files, revision)?;
-        }
+        let [runtime, readers, shard] = sources(paths);
+        extract(repo, payload, &runtime, REVISION)?;
+        extract(repo, payload, &readers, READER)?;
+        let original = stage.join("shard");
+        extract(repo, &original, &shard, REVISION)?;
+        let reader = adapt_reader(
+            &fs::read(original.join(SHARD_FILE))?,
+            SHARD_INPUT,
+            SHARD_OUTPUT,
+        )?;
+        crate::worker_package_source::runtime::write_blob(
+            &payload.join(SHARD_FILE),
+            &reader,
+            0o644,
+        )?;
         extract(repo, &stage.join("source"), MANAGED, REVISION)?;
         let launcher = stage.join("launcher");
         extract(repo, &launcher, &[LAUNCHER], BUILD)?;
@@ -203,6 +262,19 @@ mod native {
     }
 
     fn check_publish(directory: &Path) -> Result<()> {
+        check_publish_structure(directory)?;
+        let yaml_hash = sha256_hex(fs::File::open(directory.join("YamlDotNet.dll"))?)?;
+        if yaml_hash != YAML_DOTNET_DLL_SHA256 {
+            return Err(format!("unexpected YamlDotNet.dll SHA-256: {yaml_hash}").into());
+        }
+        let deps = fs::File::open(directory.join("StrataLint.Lean.deps.json"))?;
+        if !yaml_dependencies(&serde_json::from_reader(deps)?) {
+            return Err("unexpected YamlDotNet dependencies in StrataLint.Lean.deps.json".into());
+        }
+        Ok(())
+    }
+
+    fn check_publish_structure(directory: &Path) -> Result<()> {
         let mut files = Vec::new();
         // pathlib.rglob yields no entries when publish created no directory.
         // In that case the first missing member supplies the diagnostic.
@@ -213,6 +285,7 @@ mod native {
             "StrataLint.Lean.dll",
             "StrataLint.Lean.deps.json",
             "StrataLint.Lean.runtimeconfig.json",
+            "YamlDotNet.dll",
         ] {
             if !directory.join(name).is_file() {
                 return Err(format!("dotnet publish is missing {name}").into());
@@ -224,6 +297,45 @@ mod native {
             );
         }
         Ok(())
+    }
+
+    fn patch_yaml_dotnet(root: &Path) -> Result<()> {
+        let mut patched = Vec::new();
+        for (index, relative) in YAML_DOTNET_SCOPE.iter().enumerate() {
+            let path = root.join(relative);
+            let mut text = fs::read_to_string(&path)?;
+            if text.contains(YAML_DOTNET_NEW)
+                || text.contains(YAML_DOTNET_LOCK_HASH)
+                || !text.contains(YAML_DOTNET_OLD)
+                || (index > 0 && !text.contains(YAML_DOTNET_OLD_HASH))
+            {
+                return Err(format!("invalid YamlDotNet input at {}", path.display()).into());
+            }
+            text = text.replace(YAML_DOTNET_OLD_HASH, YAML_DOTNET_LOCK_HASH);
+            text = text.replace(YAML_DOTNET_OLD, YAML_DOTNET_NEW);
+            if text.contains(YAML_DOTNET_OLD) || text.contains(YAML_DOTNET_OLD_HASH) {
+                return Err(
+                    format!("failed to patch YamlDotNet input at {}", path.display()).into(),
+                );
+            }
+            patched.push((path, text));
+        }
+        for (path, text) in patched {
+            fs::write(path, text)?;
+        }
+        Ok(())
+    }
+
+    fn sha512_hex(mut input: impl Read) -> io::Result<String> {
+        let mut hash = Sha512::new();
+        io::copy(&mut input, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    fn sha256_hex(mut input: impl Read) -> io::Result<String> {
+        let mut hash = Sha256::new();
+        io::copy(&mut input, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     fn publish(root: &Path, payload: &Path) -> Result<String> {
@@ -245,10 +357,27 @@ mod native {
         if sdk != version {
             return Err(format!("expected .NET SDK {version}, selected {sdk}").into());
         }
+        patch_yaml_dotnet(root)?;
+        // Exact managed file contents from Tools #625 (3015b12a). No extra
+        // source checkout is needed and the original payload stays frozen.
+        for (path, expected) in YAML_DOTNET_SCOPE.into_iter().zip([
+            "ad9ad78e2e4f7c9d50352f51c215364fd6bd9a75fe5ac8f89b15d0fb0204376b",
+            "ef6f02bff6f0e3504bd7f64b60b3a4027b121231a8ce264bb8adea22b7d10da1",
+            "60433f5d73844d74e014ce0871742ea5735b18b50d3170469f8a811b1c2a6470",
+        ]) {
+            if sha256_hex(fs::File::open(root.join(path))?)? != expected {
+                return Err(format!("unexpected upgraded managed input: {path}").into());
+            }
+        }
         let managed = payload.join("managed");
+        let cache = tempfile::Builder::new()
+            .prefix(".compiled-judge-nuget-")
+            .tempdir_in(root.parent().ok_or("missing managed source parent")?)?;
         let status = Command::new("dotnet")
             .current_dir(root)
             .env("MSBUILDDISABLENODEREUSE", "1")
+            .env("NUGET_PACKAGES", cache.path().join("packages"))
+            .env("NUGET_HTTP_CACHE_PATH", cache.path().join("http-cache"))
             .args([
                 "publish",
                 PROJECT,
@@ -265,6 +394,16 @@ mod native {
             .arg(&managed)
             .status()?;
         dotnet_ok(status)?;
+        let archive = cache.path().join(format!(
+            "packages/yamldotnet/{YAML_DOTNET_NEW}/yamldotnet.{YAML_DOTNET_NEW}.nupkg"
+        ));
+        if !archive.is_file() {
+            return Err(format!("locked publish did not download {}", archive.display()).into());
+        }
+        let archive_hash = sha512_hex(fs::File::open(archive)?)?;
+        if archive_hash != YAML_DOTNET_ARCHIVE_SHA512_HEX {
+            return Err(format!("unexpected YamlDotNet archive hash: {archive_hash}").into());
+        }
         check_publish(&managed)?;
         Ok(version)
     }
@@ -282,9 +421,7 @@ mod native {
         let installed = payload.join(name);
         fs::copy(binary, &installed)?;
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
-        let mut digest = Sha256::new();
-        std::io::copy(&mut fs::File::open(installed)?, &mut digest)?;
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(sha256_hex(fs::File::open(installed)?)?)
     }
 
     fn assemble(repo: &Path, runtime: &Path, publication: &Path, output: &Path) -> Result<()> {
@@ -318,11 +455,16 @@ mod native {
         let drivers: std::collections::BTreeMap<_, _> = DRIVERS.into_iter().collect();
         json!({
             "source": TOOLS, "revision": REVISION, "managed_project": PROJECT, "dotnet_sdk": sdk,
+            "yaml_dotnet": {"from": YAML_DOTNET_OLD, "to": YAML_DOTNET_NEW,
+                "content_hash": YAML_DOTNET_LOCK_HASH, "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                "dll_sha256": YAML_DOTNET_DLL_SHA256,
+                "scope": YAML_DOTNET_SCOPE},
             "report_reader": {"revision": READER, "files": REPORT_FILES},
             "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
             "cache_regeneration": {"revision": PREPARE, "directory": PREPARE_ROOT, "drivers": drivers},
             "inspector": {"revision": REVISION, "files": INSPECTOR_FILES},
-            "shard_reader": {"revision": SHARD, "files": [SHARD_FILE]},
+            "shard_reader": {"revision": REVISION, "files": [SHARD_FILE],
+                "original_sha256": SHARD_INPUT, "installed_sha256": SHARD_OUTPUT},
             "native_sha256": { (RUNTIME): runtime_hash, (PUBLICATION): publication_hash },
         })
     }
@@ -362,18 +504,64 @@ mod native {
         #[test]
         fn overrides_are_exact_and_recovery_is_separate() {
             let paths = manifest(FILES, FROZEN, ARCHIVE, RECOVERY).unwrap();
-            let [(base, runtime), (reader, readers), (shard, shards)] = sources(&paths);
-            assert_eq!(base, "46ede580147cee8cf0cf0f717e274ee7b7e017a7");
+            let [runtime, readers, shards] = sources(&paths);
+            assert_eq!(REVISION, "46ede580147cee8cf0cf0f717e274ee7b7e017a7");
             assert!(runtime.contains(&"tools/lean-inspector/lakefile.lean"));
             assert!(runtime.contains(&"tools/lean-inspector/Inspector.lean"));
             assert!(runtime.contains(&"tools/lean-inspector/materials.py"));
             assert!(runtime.contains(&"tools/lean-inspector/native.py"));
-            assert_eq!(reader, READER);
             assert_eq!(readers, REPORT_FILES);
-            assert_eq!(shard, SHARD);
             assert_eq!(shards, [SHARD_FILE]);
             assert_eq!(RECOVERY.lines().count(), 3);
             assert!(RECOVERY.lines().all(|p| !FILES.lines().any(|f| p == f)));
+        }
+
+        #[test]
+        fn direct_reader_uses_the_worker_publisher() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let script = tmp.path().join("tests/test_report_shard_adapter.py");
+            fs::create_dir(tmp.path().join("tests"))?;
+            fs::write(&script, super::super::adapter_test())?;
+            fs::write(
+                tmp.path().join("report-shard-adapter.py"),
+                super::super::shard_adapter(),
+            )?;
+            assert!(Command::new("python3")
+                .args(["-I", "-B"])
+                .arg(script)
+                .status()?
+                .success());
+            Ok(())
+        }
+
+        #[test]
+        fn reader_checks_both_digests_and_preserves_all_original_bytes() -> Result<()> {
+            let base = [vec![b'a'; 14_420], vec![b'b'; 994], vec![b'c'; 7]].concat();
+            let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+            let input = sha(&base);
+            // Independent reconstruction with the issued adapter and the two
+            // ZIP protocol changes. Distinct segments detect shifted insertions.
+            let output = "a294747c456987d331b0e6cbaecf99fd4ac2bba7d22f3bbdf41f971c6729fff4";
+            let result = adapt_reader(&base, &input, output)?;
+            assert_eq!(sha(&result), output);
+            assert!(result.starts_with(&base[..14_420]));
+            assert!(result.ends_with(&base[15_414..]));
+            for len in [0, 14_419, 14_420, 15_413, 15_414] {
+                let short = &base[..len];
+                assert!(adapt_reader(short, &sha(short), output)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("original"));
+            }
+            assert!(adapt_reader(&base, SHARD_INPUT, output)
+                .unwrap_err()
+                .to_string()
+                .contains("original"));
+            assert!(adapt_reader(&base, &input, SHARD_OUTPUT)
+                .unwrap_err()
+                .to_string()
+                .contains("assembled"));
+            Ok(())
         }
 
         #[test]
@@ -395,6 +583,81 @@ mod native {
                     ]
                 })
             );
+            assert_eq!(
+                record["yaml_dotnet"],
+                json!({
+                    "from": YAML_DOTNET_OLD,
+                    "to": YAML_DOTNET_NEW,
+                    "content_hash": YAML_DOTNET_LOCK_HASH,
+                    "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                    "dll_sha256": YAML_DOTNET_DLL_SHA256,
+                    "scope": YAML_DOTNET_SCOPE
+                })
+            );
+        }
+
+        #[test]
+        fn yaml_dotnet_patch_is_bounded_and_fails_closed() -> Result<()> {
+            fn fixture(root: &Path, values: [&str; 3]) -> Result<()> {
+                for (relative, value) in YAML_DOTNET_SCOPE.iter().zip(values) {
+                    let path = root.join(relative);
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(path, value)?;
+                }
+                Ok(())
+            }
+
+            let temp = tempfile::tempdir()?;
+            let old = [
+                YAML_DOTNET_OLD,
+                &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+                &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+            ];
+            fixture(temp.path(), old)?;
+            patch_yaml_dotnet(temp.path())?;
+            for relative in YAML_DOTNET_SCOPE {
+                let text = fs::read_to_string(temp.path().join(relative))?;
+                assert!(text.contains(YAML_DOTNET_NEW));
+                assert!(!text.contains(YAML_DOTNET_OLD));
+            }
+
+            for (name, values) in [
+                (
+                    "missing",
+                    [
+                        YAML_DOTNET_NEW,
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+                    ],
+                ),
+                (
+                    "already-patched",
+                    [
+                        YAML_DOTNET_NEW,
+                        &format!("{YAML_DOTNET_NEW}{YAML_DOTNET_LOCK_HASH}"),
+                        &format!("{YAML_DOTNET_NEW}{YAML_DOTNET_LOCK_HASH}"),
+                    ],
+                ),
+                (
+                    "mixed",
+                    [
+                        YAML_DOTNET_OLD,
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_LOCK_HASH}"),
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
+                    ],
+                ),
+            ] {
+                let root = temp.path().join(name);
+                fixture(&root, values)?;
+                assert!(patch_yaml_dotnet(&root).is_err(), "accepted {name} input");
+                assert_eq!(
+                    fs::read_to_string(root.join(YAML_DOTNET_SCOPE[0]))?,
+                    values[0]
+                );
+            }
+            Ok(())
         }
 
         #[test]
@@ -417,7 +680,7 @@ mod native {
             let root = tmp.path();
             let nested = root.join("sub");
             fs::create_dir(&nested).unwrap();
-            for i in 0..36 {
+            for i in 0..35 {
                 fs::write(nested.join(i.to_string()), []).unwrap();
             }
             fs::write(nested.join("debug.pdb"), []).unwrap();
@@ -425,14 +688,20 @@ mod native {
                 "StrataLint.Lean.dll",
                 "StrataLint.Lean.deps.json",
                 "StrataLint.Lean.runtimeconfig.json",
+                "YamlDotNet.dll",
             ] {
-                assert!(check_publish(root).unwrap_err().to_string().ends_with(name));
+                assert!(check_publish_structure(root)
+                    .unwrap_err()
+                    .to_string()
+                    .ends_with(name));
                 fs::write(root.join(name), []).unwrap();
             }
-            check_publish(root).unwrap();
+            check_publish_structure(root).unwrap();
+            let error = check_publish(root).unwrap_err().to_string();
+            assert!(error.contains("unexpected YamlDotNet.dll SHA-256"));
             assert!(!nested.join("debug.pdb").exists());
             fs::write(root.join("extra"), []).unwrap();
-            assert!(check_publish(root)
+            assert!(check_publish_structure(root)
                 .unwrap_err()
                 .to_string()
                 .ends_with("found 40"));

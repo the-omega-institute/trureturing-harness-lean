@@ -85,6 +85,26 @@ fn registration_component(part: &[u8]) -> bool {
     true
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(errors => ensures
+    errors.0 == (name.len() == 0),
+    errors.1 == (exists|i:int| 0 <= i < name.len() && name@[i] == 0),
+    !(errors.0 && errors.1),
+))]
+fn inventory_command_errors(name: &[u8]) -> (bool, bool) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= name.len(), forall|j:int| 0 <= j < i ==> name@[j] != 0,
+        decreases name.len() - i,
+    ))]
+    while i < name.len() {
+        if name[i] == 0 {
+            return (false, true);
+        }
+        i += 1;
+    }
+    (name.is_empty(), false)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{resume_allowed, seed_allowed, verification_allowed};
@@ -693,6 +713,34 @@ pub(crate) mod runtime {
         Some(OsStr::from_bytes(&bytes).into())
     }
 
+    // Python rejects NUL before exec. With an empty name, its PATH
+    // search finds the directory that supplied mise and fails with EACCES.
+    fn inventory_command(text: &str) -> Result<&str> {
+        let name = text.trim_end_matches('\n');
+        match super::inventory_command_errors(name.as_bytes()) {
+            (_, true) => Err("ValueError: embedded null byte".into()),
+            (true, _) => Err("PermissionError: [Errno 13] Permission denied: ''".into()),
+            _ => Ok(name),
+        }
+    }
+
+    #[test]
+    fn inventory_command_preserves_lookup_errors_and_valid_path_bytes() {
+        for input in ["", "\n", "\n\n"] {
+            assert_eq!(
+                inventory_command(input).unwrap_err().to_string(),
+                "PermissionError: [Errno 13] Permission denied: ''"
+            );
+        }
+        for input in ["\0", "bad\0path\n", "bad\0"] {
+            assert_eq!(
+                inventory_command(input).unwrap_err().to_string(),
+                "ValueError: embedded null byte"
+            );
+        }
+        assert_eq!(inventory_command(" 路 径 \n\n").unwrap(), " 路 径 ");
+    }
+
     fn config_directory(data: &Value) -> Result<&Path> {
         let kind = match field(data, "config_dir")? {
             Value::String(s) => return Ok(Path::new(s)),
@@ -733,7 +781,7 @@ pub(crate) mod runtime {
                         .env("MISE_OVERRIDE_CONFIG_FILENAMES", "reg-interface.toml")
                         .env("MISE_CEILING_PATHS", dir.parent().unwrap_or(&dir)),
                 )?;
-                text.trim_end_matches('\n').into()
+                inventory_command(&text)?.into()
             }
         };
         let (data, escaped) =

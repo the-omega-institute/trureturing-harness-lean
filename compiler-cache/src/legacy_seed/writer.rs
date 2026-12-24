@@ -54,13 +54,13 @@ mod tests {
     impl Request<'_> {
         // The caller has read targets and registered the resolved workspace.
         // Keep index validation separate from plan decoding, including wire errors.
-        fn run(
+        fn run<Cleanup: FnOnce() -> Result<()>>(
             &self,
             binding: impl FnOnce() -> Result<Value>,
             scope: impl FnOnce() -> Result<Option<BTreeSet<String>>>,
             observe: impl FnOnce(&Fields<String>) -> Result<Fields<Option<String>>>,
             finish_stage: impl FnOnce(bool) -> Result<Value>,
-            cleanup: impl FnOnce() -> Result<()>,
+            begin_stage: impl FnOnce() -> Result<Cleanup>,
             refresh_owner_and_write: impl FnOnce(&Path, &Value) -> Result<()>,
         ) -> Result<(Value, Value)> {
             let _shared = install_guard(self.root)?;
@@ -111,6 +111,9 @@ mod tests {
                         }
                         _ => None,
                     };
+                    // Registration, build checks and directory creation can fail
+                    // before the installer owns any temporary state.
+                    let cleanup = begin_stage()?;
                     let result = (|| -> Result<_> {
                         let verified = observe(&selected)?;
                         let decision = decide_install(
@@ -230,6 +233,10 @@ mod tests {
         }
     }
 
+    fn no_stage() -> Result<fn() -> Result<()>> {
+        panic!("no private stage")
+    }
+
     #[test]
     fn zero_readers_still_decide_without_staging() -> Result<()> {
         for complete in [false, true] {
@@ -254,7 +261,7 @@ mod tests {
                 },
                 |_| panic!("empty selection entered staging"),
                 |_| panic!("no staging to finish"),
-                || unreachable!(),
+                no_stage,
                 |_, _| panic!("no products to publish"),
             )?;
             assert_eq!(
@@ -283,7 +290,7 @@ mod tests {
                     scope,
                     |_| panic!("busy writer"),
                     |_| unreachable!(),
-                    || panic!("no private stage"),
+                    no_stage,
                     |_, _| unreachable!(),
                 )
             };
@@ -318,7 +325,7 @@ mod tests {
                 || Ok(Some(BTreeSet::new())),
                 |_| unreachable!(),
                 |_| unreachable!(),
-                || panic!("no private stage"),
+                no_stage,
                 |_, _| unreachable!(),
             );
             assert_eq!(empty.is_ok(), complete);
@@ -329,7 +336,7 @@ mod tests {
                         || Err("scope".into()),
                         |_| unreachable!(),
                         |_| unreachable!(),
-                        || panic!("no private stage"),
+                        no_stage,
                         |_, _| unreachable!(),
                     )
                     .unwrap_err()
@@ -371,7 +378,10 @@ mod tests {
                 fs::write(native.join("product"), "installed")?;
                 Ok(json!({"extract_seconds":0.5,"install_seconds":0.125}))
             },
-            || f.held(),
+            || {
+                f.held()?;
+                Ok(|| f.held())
+            },
             |_, _| panic!("complete published a marker"),
         )?;
         assert_eq!(result["complete"], true);
@@ -409,7 +419,10 @@ mod tests {
                     assert_eq!(commit, !strict);
                     Ok(json!({"extract_seconds":0.5,"install_seconds":0.125}))
                 },
-                || f.held(),
+                || {
+                    f.held()?;
+                    Ok(|| f.held())
+                },
                 |_, _| panic!("missing payload published a marker"),
             )?;
             assert_eq!(
@@ -435,7 +448,7 @@ mod tests {
                     || Err("scope".into()),
                     |_| unreachable!(),
                     |_| unreachable!(),
-                    || panic!("no private stage"),
+                    no_stage,
                     |_, _| unreachable!(),
                 )
                 .unwrap_err()
@@ -460,8 +473,8 @@ mod tests {
         let product = f.root.join("product");
         let private = f.root.join(".shards-test");
         for fault in [
-            "binding", "observe", "both", "decision", "install", "cleanup", "owner", "write",
-            "none",
+            "binding", "create", "observe", "both", "decision", "install", "cleanup", "owner",
+            "write", "none",
         ] {
             fs::write(&f.marker, "stale")?;
             let probe = |step| -> Result<()> {
@@ -483,7 +496,7 @@ mod tests {
                 },
                 |selected| {
                     f.held()?;
-                    fs::create_dir(&private)?;
+                    assert!(private.is_dir());
                     probe("observe")?;
                     if fault == "decision" {
                         return Ok(Fields::new());
@@ -502,8 +515,13 @@ mod tests {
                 },
                 || {
                     f.held()?;
-                    fs::remove_dir(&private)?;
-                    probe("cleanup")
+                    probe("create")?;
+                    fs::create_dir(&private)?;
+                    Ok(|| {
+                        f.held()?;
+                        fs::remove_dir(&private)?;
+                        probe("cleanup")
+                    })
                 },
                 |path, binding| {
                     assert!(!private.exists());
@@ -571,7 +589,7 @@ mod tests {
                 },
                 |_| panic!("invalid plan reached staging"),
                 |_| unreachable!(),
-                || panic!("no private stage"),
+                no_stage,
                 |_, _| unreachable!(),
             )
             .unwrap_err();
@@ -599,7 +617,7 @@ mod tests {
                 || Ok(Some(BTreeSet::new())),
                 |_| unreachable!(),
                 |_| unreachable!(),
-                || panic!("no private stage"),
+                no_stage,
                 |_, _| unreachable!(),
             )
         };

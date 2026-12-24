@@ -96,7 +96,10 @@ fn ordered_prefix(states: &[u8]) -> (usize, bool) {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{Payload, component, covers_required, member, ordered_prefix, payload};
-    use crate::{actions_identity::runtime::file_error, legacy_seed::install_readers};
+    use crate::{
+        actions_identity::runtime::{file_error, stream_error},
+        legacy_seed::install_readers,
+    };
     use flate2::bufread::DeflateDecoder;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -360,6 +363,26 @@ pub(crate) mod runtime {
         Some((number(&h.mode)? & 0o777) as u32)
     }
 
+    // Finish each 1 MiB read before writing it. A truncated member must not
+    // leave a partial final chunk, even if a write would also fail.
+    fn copy_member(
+        input: &mut impl Read,
+        out: &mut impl Write,
+        buffer: &mut Vec<u8>,
+        mut remaining: u64,
+    ) -> Result<(), String> {
+        while remaining != 0 {
+            let block = remaining.min(1024 * 1024) as usize;
+            buffer.resize(block, 0);
+            input.read_exact(buffer).map_err(tar_error)?;
+            // The open stream reports errno alone. Opening the file and
+            // setting its mode still report the destination path.
+            out.write_all(buffer).map_err(stream_error)?;
+            remaining -= block as u64;
+        }
+        Ok(())
+    }
+
     fn extract(file: File, stage: &Stage<'_>, paths: &mut BTreeSet<PathBuf>) -> Result<(), String> {
         let (mut gzip, advanced) = open_stream(file)?;
         let mut first = Vec::with_capacity(512);
@@ -459,17 +482,8 @@ pub(crate) mod runtime {
             fs::create_dir_all(parent).map_err(|e| file_error(parent.as_os_str(), e))?;
             let mut out =
                 File::create_new(&target).map_err(|e| file_error(target.as_os_str(), e))?;
-            // The original reader finishes each 1 MiB read before writing it.
-            // A truncated member must not leave a partial final chunk.
-            let mut remaining = entry.size();
-            while remaining != 0 {
-                let block = remaining.min(1024 * 1024) as usize;
-                buffer.resize(block, 0);
-                entry.read_exact(&mut buffer).map_err(tar_error)?;
-                out.write_all(&buffer)
-                    .map_err(|e| file_error(target.as_os_str(), e))?;
-                remaining -= block as u64;
-            }
+            let size = entry.size();
+            copy_member(&mut entry, &mut out, &mut buffer, size)?;
             out.set_permissions(Permissions::from_mode(mode))
                 .map_err(|e| file_error(target.as_os_str(), e))?;
         }
@@ -1077,6 +1091,43 @@ pub(crate) mod runtime {
             };
             assert_eq!(observe_batch(&stage, &selected).unwrap_err(), omitted);
             assert_eq!(fs::read(retry.join("lib/a")).unwrap(), b"ok");
+        }
+
+        #[test]
+        fn short_write_reports_the_stream_error_without_the_private_path() {
+            struct Limited(Vec<u8>);
+            impl Write for Limited {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    if !self.0.is_empty() {
+                        return Err(io::Error::from_raw_os_error(libc::EFBIG));
+                    }
+                    let n = bytes.len().min(8);
+                    self.0.extend_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let data = b"compiler product";
+            let size = data.len() as u64;
+            let mut buffer = Vec::new();
+            let mut out = Limited(Vec::new());
+            assert_eq!(
+                copy_member(&mut &data[..8], &mut out, &mut buffer, size).unwrap_err(),
+                "tarfile.ReadError: unexpected end of data"
+            );
+            assert!(out.0.is_empty());
+            assert_eq!(
+                copy_member(&mut &data[..], &mut out, &mut buffer, size).unwrap_err(),
+                "OSError: [Errno 27] File too large"
+            );
+            assert_eq!(out.0, &data[..8]);
+            let mut retry = Vec::new();
+            copy_member(&mut &data[..], &mut retry, &mut buffer, size).unwrap();
+            assert_eq!(retry, data);
         }
 
         #[test]

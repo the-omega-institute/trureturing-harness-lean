@@ -170,7 +170,7 @@ mod native {
     fn adapt_reader(base: &[u8], input: &str, output: &str) -> Result<Vec<u8>> {
         const FUNCTIONS: usize = 14_420; // after checked_shard_files
         const DISPATCH: usize = 15_414; // after pack_shard validates facts
-        const CALL: &[u8] = b"    if kind == 'report' and assembly is None and (program := _worker_publication()) is not None:\n        return _pack_report(program, root, selected, output, fingerprint, facts)\n";
+        const CALL: &[u8] = b"    if kind == 'report' and assembly is None and (program := _worker_publication(root)) is not None:\n        return _pack_report(program, root, selected, output, fingerprint, facts)\n";
         let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         if !reader_layout(digest(base) == input, FUNCTIONS, DISPATCH, base.len()) {
             return Err("unexpected original Report shard reader".into());
@@ -431,7 +431,7 @@ mod native {
             let input = sha(&base);
             // Independent reconstruction with the issued adapter and the two
             // ZIP protocol changes. Distinct segments detect shifted insertions.
-            let output = "ca908536e87d028355f5fd3ba005e29aeea3931a164bb78cdee220114716ebc5";
+            let output = "4a89f1eb93e9b4c8ff7f424362b08b768427e6eebab237db8a9110a6435c9318";
             let result = adapt_reader(&base, &input, output)?;
             assert_eq!(sha(&result), output);
             assert!(result.starts_with(&base[..14_420]));

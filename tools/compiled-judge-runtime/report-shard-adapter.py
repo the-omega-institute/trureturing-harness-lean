@@ -1,12 +1,54 @@
 # Harness-Lean modified the Tools c3c1b87c adapter to restore the ZIP error cause.
-def _worker_publication():
+def _worker_publication(root):
     package = Path(__file__).resolve().parents[3]
     reader = os.environ.get('TRURETURING_SHARD_READER_DLL')
-    if (reader != str(package / 'managed/StrataLint.Lean.dll')
-            or reader != os.environ.get('STRATALINT_LEAN_PRODUCER_DLL')):
+    producer = os.environ.get('STRATALINT_LEAN_PRODUCER_DLL')
+    if reader is not None or producer is not None:
+        if (reader != str(package / 'managed/StrataLint.Lean.dll')
+                or reader != producer):
+            return None
+        program = package / 'trureturing-compiler-publication'
+    elif _direct_report(root, package):
+        program = Path(os.environ['TRURETURING_REPORT_TARGETS'])
+    else:
         return None
-    program = package / 'trureturing-compiler-publication'
     return program if program.is_file() else None
+
+
+def _direct_report(root, package):
+    env = os.environ
+    script = {
+        'backfill': 'report_cache_backfill.py',
+        'reuse': 'report_progress_reuse.py',
+    }.get(env.get('INPUT_OPERATION'))
+    if script is None:
+        return False
+    if env.get('TRURETURING_SHARD_READER_DLL') is not None:
+        return False
+    if env.get('STRATALINT_LEAN_PRODUCER_DLL') is not None:
+        return False
+    if env.get('PYTHONPATH') != str(package / 'tools/scripts/worktree'):
+        return False
+    if env.get('GITHUB_WORKSPACE') != str(root):
+        return False
+    bridge = env.get('LEAN_REPORT_CACHE_BRIDGE')
+    if not bridge or not bridge.endswith('/.github/actions/lean-report-cache/run.mjs'):
+        return False
+    if Path(sys.argv[0]).resolve() != (root / '.github/scripts' / script).resolve():
+        return False
+    if env.get('GITHUB_REPOSITORY') != 'the-omega-institute/trureturing':
+        return False
+    if env.get('GITHUB_REF') != 'refs/heads/dev' or env.get('GITHUB_REF_PROTECTED') != 'true':
+        return False
+    if env.get('GITHUB_WORKFLOW_REF') != (
+            'the-omega-institute/trureturing/.github/workflows/report-release-publish.yml@refs/heads/dev'):
+        return False
+    if env.get('GITHUB_EVENT_NAME') not in ('workflow_run', 'schedule', 'workflow_dispatch'):
+        return False
+    if env.get('STRATALINT_CACHE_WRITES') != 'true':
+        return False
+    program = env.get('TRURETURING_REPORT_TARGETS')
+    return bool(program) and Path(program).is_file() and os.access(program, os.X_OK)
 
 
 def _pack_report(program, root, selected, output, fingerprint, facts):

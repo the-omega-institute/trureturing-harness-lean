@@ -67,6 +67,7 @@ jobs:
       - name: Build and exercise the pinned Report worker
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
+          PLATFORM: ${{ matrix.platform }}
         shell: bash
         run: |
           set -euo pipefail

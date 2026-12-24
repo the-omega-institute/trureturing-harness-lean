@@ -60,6 +60,17 @@ pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: b
     }
     true
 }
+/// A revision cannot authorize the selector or variables of another release.
+#[allow(dead_code)]
+pub fn paired_inspector(source: &[u8], original: &[u8], reissued: &[u8],
+    original_bound: bool, reissued_bound: bool) -> (ok: bool)
+    ensures ok == ((source@ == original@ && original_bound)
+        || (source@ == reissued@ && reissued_bound)),
+{
+    (same_bytes(source, original) && original_bound)
+        || (same_bytes(source, reissued) && reissued_bound)
+}
+
 /// A projected interface must have one supported, declared source and the matching release identity.
 #[allow(dead_code)]
 pub fn authenticated_interface(legacy: bool, certified_git: bool, pinned: bool) -> (ok: bool)

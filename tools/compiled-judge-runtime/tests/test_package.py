@@ -35,8 +35,12 @@ NEW = inputs("18.1.2", NEW_HASH)
 
 
 class PackageTests(unittest.TestCase):
+    def setUp(self):
+        self._temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary.cleanup)
+        self.root = Path(self._temporary.name)
+
     def write_inputs(self, files):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name, text in files.items():
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -97,7 +101,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), {p: text.encode() for p, text in NEW.items()})
 
     def test_packed_layout(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = self.root
         payload = root / "payload"
         (payload / "managed").mkdir(parents=True)
         native = payload / "trureturing-compiled-judge-runtime"
@@ -110,7 +114,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(first.read_bytes(), second.read_bytes())
         with tarfile.open(first) as archive:
             self.assertEqual(archive.getnames(), ["managed/logic.dll", native.name])
-            for entry, expected, mode in zip(archive, [b"fixture", b"native"], [0o644, 0o755], strict=True):
+            for entry, expected, mode in zip(archive, [b"fixture", b"native"], [0o644, 0o755]):
                 self.assertTrue(entry.isfile())
                 self.assertEqual(entry.mode, mode)
                 self.assertEqual((entry.mtime, entry.uid, entry.gid), (0, 0, 0))

@@ -296,7 +296,7 @@ pub(crate) mod runtime {
     struct Bundle {
         file: File,
         zip: ZipArchive<ZipInput>,
-        directory: Option<Directory>,
+        paired: bool,
     }
 
     #[derive(Debug)]
@@ -376,12 +376,16 @@ pub(crate) mod runtime {
                 end: 0,
                 directory: directory.clone(),
             });
-            let directory = directory.map(|d| d.take());
+            // Even a complete older directory cannot repair a broken final
+            // record. Keep system and unsupported-format failures separate.
+            let cause = directory.and_then(|d| d.take().cause());
+            if matches!(&zip, Ok(_) | Err(ZipError::InvalidArchive(_))) {
+                if let Some(cause) = cause {
+                    return Err(ZipDecode::diagnostic(name, cause));
+                }
+            }
             let zip = zip.map_err(|error| {
                 if let ZipError::InvalidArchive(reason) = error {
-                    if let Some(cause) = directory.and_then(Directory::cause) {
-                        return ZipDecode::diagnostic(name, cause);
-                    }
                     if reason == "Invalid Central Directory header" {
                         return ZipDecode::diagnostic(
                             name,
@@ -394,18 +398,14 @@ pub(crate) mod runtime {
                 }
                 Failure::from(format!("invalid report ZIP for {name}"))
             })?;
-            Ok(Self {
-                file,
-                zip,
-                directory,
-            })
+            Ok(Self { file, zip, paired })
         }
 
         fn check_type(&mut self, key: &str, outer: bool, name: &str) -> Result<()> {
             // The paired reader checks every central entry before opening
             // any local header. A later header must not mask an earlier CRC.
             let raw;
-            let entry = if self.directory.is_some() {
+            let entry = if self.paired {
                 let index = self
                     .zip
                     .index_for_name_raw(key.as_bytes())
@@ -500,9 +500,6 @@ pub(crate) mod runtime {
                     .file_names()
                     .any(|key| !key.is_ok_and(|s| expected.contains(&s.as_ref())))
             {
-                if let Some(cause) = bundle.directory.and_then(Directory::cause) {
-                    return Err(ZipDecode::diagnostic(name, cause));
-                }
                 return Err("invalid native artifact members".into());
             }
             for key in expected {
@@ -976,6 +973,28 @@ pub(crate) mod runtime {
                 }
             }
             fs::write(path, data)?;
+            f.check(None)?;
+            Ok(())
+        }
+
+        #[test]
+        fn partial_trailer_after_a_valid_directory_is_not_ignored_by_the_paired_reader()
+        -> Result<()> {
+            let f = Fixture::new()?;
+            f.write(f.row()?, None, false)?;
+            for path in [f.modules.join("A.zip"), f.root.join(MATERIALS)] {
+                let original = fs::read(&path)?;
+                let mut bytes = original.clone();
+                bytes.extend_from_slice(b"PK\x05\x06");
+                fs::write(&path, bytes)?;
+                Bundle::open(File::open(&path)?, "A", false)?;
+                let error = Bundle::open(File::open(&path)?, "A", true).err().unwrap();
+                assert_eq!(
+                    error.downcast_ref::<ZipDecode>().unwrap().cause(),
+                    "File is not a zip file"
+                );
+                fs::write(path, original)?;
+            }
             f.check(None)?;
             Ok(())
         }

@@ -132,6 +132,14 @@ mod runtime {
         lake: &Path,
         semantics: Resolve,
     ) -> Result<(PathBuf, impl FnOnce() -> Result<()> + use<>)> {
+        create_with(lake, semantics, |entry| entry.open(search()))
+    }
+
+    fn create_with<F: FnOnce(&Entry) -> io::Result<File>>(
+        lake: &Path,
+        semantics: Resolve,
+        hold: F,
+    ) -> Result<(PathBuf, impl FnOnce() -> Result<()> + use<F>)> {
         let parent = anchor(lake).map_err(|e| diagnostic(lake, e))?;
         for _ in 0..libc::TMP_MAX {
             let name = format!(".shards-{}", super::super::super::marker::suffix());
@@ -145,7 +153,21 @@ mod runtime {
                     }
                     // Retain the opened directory so its inode cannot be
                     // reused if it is removed before the cleanup callback.
-                    let held = entry.open(search()).map_err(|e| diagnostic(&path, e))?;
+                    let held = match hold(&entry) {
+                        Ok(file) => file,
+                        Err(e) => {
+                            // No contents have been staged yet. Never recurse
+                            // or remove an unrecognized replacement here.
+                            let first = diagnostic(&path, e);
+                            return match entry.unlink(true) {
+                                Err(last) if last.kind() != ErrorKind::NotFound => {
+                                    Err(format!("{first}{CONTEXT}{}", diagnostic(&path, last))
+                                        .into())
+                                }
+                                _ => Err(first.into()),
+                            };
+                        }
+                    };
                     return Ok((path, move || {
                         let _held = held;
                         remove(entry, semantics, |_, _| Ok(()))
@@ -233,6 +255,11 @@ mod runtime {
             let flags = if directory { DIRECTORY } else { OPEN };
             let file = match self.open(flags | OFlags::RDONLY) {
                 Ok(file) => file,
+                Err(e) if regular && e.kind() == ErrorKind::PermissionDenied => {
+                    // The owned parent is now writable. Unlink needs no
+                    // read access to the leaf, even for a mode-zero file.
+                    return self.verify();
+                }
                 Err(e) if e.kind() == ErrorKind::PermissionDenied && directory => {
                     // Never turn a failed open into a path-based chmod.
                     let dir = self.open(search())?;
@@ -288,30 +315,33 @@ mod runtime {
             });
             let mut files = Vec::new();
             let mut dirs = Vec::new();
-            for item in Dir::read_from(&parent.dir)? {
+            // Reopening "." requires search permission. This fresh fd
+            // belongs to the walk, so its listing can share the offset.
+            for item in Dir::new(parent.dir.try_clone()?)? {
                 let item = item?;
                 let name = item.file_name().to_bytes();
                 if matches!(name, b"." | b"..") {
                     continue;
                 }
                 let path = entry.path.join(OsStr::from_bytes(name));
-                // In #296 a metadata denial on a product did not add a
-                // second error during cleanup. A known leaf needs its inode
-                // only if an unlink fails and repair is considered.
-                let kind = item.file_type();
-                if !matches!(kind, FileType::Directory | FileType::Unknown) {
-                    files.push(Entry {
-                        parent: parent.clone(),
-                        path,
-                        id: (entry.id.0, item.ino() as u64),
-                        kind,
-                    });
-                    continue;
-                }
-                let child = match Entry::new(parent.clone(), path) {
-                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    result => result?,
+                // Defer directory metadata to its own Open task. A denial
+                // there belongs to that child, after the sibling unlinks.
+                // For an unknown d_type, match the observer's is_dir
+                // fallback to unlink. A failed lookup never grants permission
+                // to follow the entry or reset it by path.
+                let mut child = Entry {
+                    parent: parent.clone(),
+                    path,
+                    id: (entry.id.0, item.ino() as u64),
+                    kind: item.file_type(),
                 };
+                if child.kind == FileType::Unknown {
+                    match Entry::new(parent.clone(), child.path.clone()) {
+                        Ok(found) if found.id == child.id => child = found,
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        _ => {}
+                    }
+                }
                 if child.kind == FileType::Directory {
                     dirs.push(child);
                 } else {
@@ -476,6 +506,86 @@ mod runtime {
 
         fn denied() -> io::Error {
             io::Error::from_raw_os_error(libc::EPERM)
+        }
+
+        #[test]
+        fn failed_hold_removes_only_the_identified_empty_directory() -> Result<()> {
+            for swap in [false, true] {
+                let f = Tree::new();
+                let moved = f.0.join("moved");
+                let mut name = PathBuf::new();
+                let exhausted = || io::Error::from_raw_os_error(libc::EMFILE);
+                let result = create_with(&f.0, Python312, |entry| {
+                    name = entry.path.clone();
+                    if swap {
+                        fs::rename(&name, &moved)?;
+                        fs::create_dir(&name)?;
+                    }
+                    Err(exhausted())
+                });
+                let error = result
+                    .err()
+                    .expect("failed descriptor acquisition")
+                    .to_string();
+                assert_eq!(
+                    error.split(CONTEXT).next().unwrap(),
+                    diagnostic(&name, exhausted())
+                );
+                assert_eq!(name.exists(), swap);
+                assert_eq!(moved.exists(), swap);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn listing_does_not_require_child_metadata_before_unlinking_siblings() -> Result<()> {
+            let f = Tree::new();
+            let private = f.stage();
+            let child = private.join("locked");
+            fs::create_dir(&child)?;
+            fs::write(private.join("file"), "staged")?;
+            let task = Task {
+                entry: Entry::new(anchor(&f.0)?, private.clone())?,
+                op: Op::Open,
+                child: false,
+                repeated: false,
+                depth: 0,
+            };
+            let mut stack = Vec::new();
+            set(&private, 0o400);
+            let listed = task.run(&mut stack);
+            set(&private, 0o700);
+            listed?;
+            assert_eq!(stack.pop().unwrap().op, Op::Unlink);
+            let next = stack.pop().unwrap();
+            assert_eq!(next.entry.path, child);
+            assert_eq!(next.op, Op::Open);
+            Ok(())
+        }
+
+        #[test]
+        fn child_metadata_failure_belongs_to_the_child_after_sibling_unlink() -> Result<()> {
+            let f = Tree::new();
+            let private = f.stage();
+            let lib = private.join("lib");
+            let child = lib.join("locked");
+            let leaf = lib.join("file");
+            fs::create_dir_all(&child)?;
+            fs::write(&leaf, "staged")?;
+            let failure = || io::Error::from_raw_os_error(libc::EIO);
+            let result = clean(&private, Python314, |op, path| {
+                if op == Op::Open && path == child {
+                    return Err(failure());
+                }
+                Ok(())
+            });
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                diagnostic(&child, failure())
+            );
+            assert!(!leaf.exists());
+            assert!(child.is_dir());
+            remove_private(&private, Python314)
         }
 
         #[test]
@@ -701,16 +811,34 @@ mod runtime {
 
         #[test]
         fn read_only_directory_and_an_unreadable_leaf_are_cleaned_in_place() -> Result<()> {
+            for semantics in [Python312, Python314] {
+                for linked in [false, true] {
+                    check_unreadable_leaf(semantics, linked)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn check_unreadable_leaf(semantics: Resolve, linked: bool) -> Result<()> {
             let f = Tree::new();
             let private = f.stage();
             let dir = private.join("lib");
             fs::create_dir(&dir)?;
             let path = dir.join("x");
             fs::write(&path, "content")?;
-            set(&path, 0o400);
+            set(&path, 0o000);
+            let published = f.0.join("published");
+            let id = fs::metadata(&path)?.ino();
+            if linked {
+                fs::hard_link(&path, &published)?;
+            }
             set(&dir, 0o500);
-            remove_private(&private, Python312)?;
+            remove_private(&private, semantics)?;
             assert!(!private.exists());
+            if linked {
+                assert_eq!(fs::metadata(&published)?.ino(), id);
+                assert_eq!(mode(&published), 0);
+            }
             Ok(())
         }
     }

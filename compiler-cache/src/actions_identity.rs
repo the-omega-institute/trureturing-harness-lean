@@ -85,6 +85,26 @@ fn registration_component(part: &[u8]) -> bool {
     true
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(errors => ensures
+    errors.0 == (name.len() == 0),
+    errors.1 == (exists|i:int| 0 <= i < name.len() && name@[i] == 0),
+    !(errors.0 && errors.1),
+))]
+fn inventory_command_errors(name: &[u8]) -> (bool, bool) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= name.len(), forall|j:int| 0 <= j < i ==> name@[j] != 0,
+        decreases name.len() - i,
+    ))]
+    while i < name.len() {
+        if name[i] == 0 {
+            return (false, true);
+        }
+        i += 1;
+    }
+    (name.is_empty(), false)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{resume_allowed, seed_allowed, verification_allowed};
@@ -234,6 +254,30 @@ pub(crate) mod runtime {
         (kind, reason)
     }
 
+    fn capture(log: &mut Vec<u8>, command: &mut Command) -> Result<std::process::Output> {
+        let output = command_output(command).map_err(|e| file_error(command.get_program(), e))?;
+        log.extend_from_slice(&output.stderr);
+        Ok(output)
+    }
+
+    // check_output(text=True) decodes stdout even when the child failed.
+    // Byte-mode inventory queries must check the status before parsing JSON.
+    pub(crate) fn run_text(log: &mut Vec<u8>, command: &mut Command) -> Result<String> {
+        let output = capture(log, command)?;
+        decode_command(command, output)
+    }
+
+    pub(crate) fn decode_command(
+        command: &Command,
+        output: std::process::Output,
+    ) -> Result<String> {
+        let text = decode_text(output.stdout)?;
+        if !output.status.success() {
+            return Err(command_error(command, output.status, &[]).into());
+        }
+        Ok(text)
+    }
+
     pub(crate) fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
         run_with_paths(log, command, &[])
     }
@@ -245,10 +289,7 @@ pub(crate) mod runtime {
         command: &mut Command,
         path_args: &[&str],
     ) -> Result<Vec<u8>> {
-        // Keep command launch errors separate from a command that ran
-        // and returned a failing status with its own diagnostic stream.
-        let output = capture(command).map_err(|e| file_error(command.get_program(), e))?;
-        log.extend_from_slice(&output.stderr);
+        let output = capture(log, command)?;
         if !output.status.success() {
             return Err(command_error(command, output.status, path_args).into());
         }
@@ -261,6 +302,11 @@ pub(crate) mod runtime {
             return Ok(());
         }
         let config = root.join(".config/mise/conf.d");
+        // The observer passes the literal colon-separated value to mise,
+        // including any colons already present in the checkout path.
+        let mut trusted = profile.as_os_str().to_owned();
+        trusted.push(":");
+        trusted.push(config);
         // The original observer directs both streams to its captured stderr.
         let (mut reader, writer) = io::pipe()?;
         let mut command = Command::new("mise");
@@ -278,14 +324,22 @@ pub(crate) mod runtime {
             .arg("register-workspace")
             .env("MISE_OVERRIDE_CONFIG_FILENAMES", "mise.toml")
             .env("MISE_CEILING_PATHS", root.join("Meta"))
-            .env(
-                "MISE_TRUSTED_CONFIG_PATHS",
-                env::join_paths([&profile, &config])?,
-            )
+            .env("MISE_TRUSTED_CONFIG_PATHS", trusted)
             .env("MISE_ACTIVATE_AGGRESSIVE", "1")
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
             .stderr(writer);
+        #[cfg(test)]
+        if let Some(reply) = mock_output(&command, &[]) {
+            // The mock supplies both streams in pipe order on stderr.
+            let output = reply.map_err(|e| file_error(command.get_program(), e))?;
+            assert!(output.stdout.is_empty());
+            log.extend_from_slice(&output.stderr);
+            if !output.status.success() {
+                return Err(command_error(&command, output.status, &[]).into());
+            }
+            return Ok(());
+        }
         let mut child = command
             .spawn()
             .map_err(|e| file_error(command.get_program(), e))?;
@@ -692,6 +746,34 @@ pub(crate) mod runtime {
         Some(OsStr::from_bytes(&bytes).into())
     }
 
+    // Python rejects NUL before exec. With an empty name, its PATH
+    // search finds the directory that supplied mise and fails with EACCES.
+    fn inventory_command(text: &str) -> Result<&str> {
+        let name = text.trim_end_matches('\n');
+        match super::inventory_command_errors(name.as_bytes()) {
+            (_, true) => Err("ValueError: embedded null byte".into()),
+            (true, _) => Err("PermissionError: [Errno 13] Permission denied: ''".into()),
+            _ => Ok(name),
+        }
+    }
+
+    #[test]
+    fn inventory_command_preserves_lookup_errors_and_valid_path_bytes() {
+        for input in ["", "\n", "\n\n"] {
+            assert_eq!(
+                inventory_command(input).unwrap_err().to_string(),
+                "PermissionError: [Errno 13] Permission denied: ''"
+            );
+        }
+        for input in ["\0", "bad\0path\n", "bad\0"] {
+            assert_eq!(
+                inventory_command(input).unwrap_err().to_string(),
+                "ValueError: embedded null byte"
+            );
+        }
+        assert_eq!(inventory_command(" 路 径 \n\n").unwrap(), " 路 径 ");
+    }
+
     pub(crate) fn inventory_directory<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
         let kind = match field(data, key)? {
             Value::String(s) => return Ok(s),
@@ -720,7 +802,7 @@ pub(crate) mod runtime {
             Some(path) => path,
             None => {
                 let dir = resolve(&config_dir(root))?;
-                let bytes = run(
+                let text = run_text(
                     log,
                     Command::new("mise")
                         .current_dir(root)
@@ -735,9 +817,7 @@ pub(crate) mod runtime {
                         .env("MISE_OVERRIDE_CONFIG_FILENAMES", "reg-interface.toml")
                         .env("MISE_CEILING_PATHS", dir.parent().unwrap_or(&dir)),
                 )?;
-                std::str::from_utf8(&bytes)?
-                    .trim_end_matches(['\r', '\n'])
-                    .into()
+                inventory_command(&text)?.into()
             }
         };
         let (data, escaped) =
@@ -1565,13 +1645,16 @@ pub(crate) mod runtime {
     }
 
     fn head(root: &Path, log: &mut Vec<u8>) -> Result<String> {
-        let output = run(
+        let output = run_text(
             log,
             Command::new("git")
                 .current_dir(root)
                 .args(["rev-parse", "--verify", "HEAD"]),
         )?;
-        Ok(std::str::from_utf8(&output)?.trim().to_string())
+        // str.strip also treats the ASCII information separators as whitespace.
+        Ok(output
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+            .to_string())
     }
 
     fn resume(root: &Path, binding: &mut Value, log: &mut Vec<u8>) -> Result<()> {
@@ -1778,7 +1861,7 @@ pub(crate) mod runtime {
         consume_binding(&resolve(root)?, state, log, consume)
     }
 
-    fn capture(command: &mut Command) -> std::io::Result<std::process::Output> {
+    fn command_output(command: &mut Command) -> std::io::Result<std::process::Output> {
         #[cfg(test)]
         if let Some(reply) = mock_output(command, &[]) {
             return reply;

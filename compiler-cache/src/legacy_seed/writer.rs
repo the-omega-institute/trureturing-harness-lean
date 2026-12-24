@@ -1497,6 +1497,215 @@ mod tests {
         Ok(())
     }
 
+    // The registration command runs before acquiring the shared guard. Each
+    // later observation must be made under that guard, including the lookup
+    // performed after a resume has invalidated its previous marker.
+    fn inventory_reply(
+        cmd: &std::process::Command,
+        input: &[u8],
+    ) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        let response = |code, out: &[u8], err: &[u8]| {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: out.to_vec(),
+                stderr: err.to_vec(),
+            })
+        };
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let env = |key: &str| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == key)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let Some(root) = cmd.get_current_dir() else {
+            assert!(input.is_empty());
+            assert_eq!(cmd.get_program(), "mise");
+            let root = Path::new(args[7]);
+            let profile = root.join("Meta/checkpoint-workspace");
+            assert_eq!(
+                args,
+                [
+                    "-C",
+                    profile.to_str().unwrap(),
+                    "exec",
+                    "http:trureturing-compiled-judge-runtime",
+                    "--",
+                    "trureturing-compiled-judge-runtime",
+                    "--host-root",
+                    root.to_str().unwrap(),
+                    "register-workspace"
+                ]
+            );
+            assert_eq!(env("MISE_OVERRIDE_CONFIG_FILENAMES"), "mise.toml");
+            assert_eq!(env("MISE_CEILING_PATHS"), root.join("Meta"));
+            assert_eq!(
+                env("MISE_TRUSTED_CONFIG_PATHS"),
+                std::ffi::OsStr::new(&format!(
+                    "{}:{}",
+                    profile.display(),
+                    root.join(".config/mise/conf.d").display()
+                ))
+            );
+            assert_eq!(env("MISE_ACTIVATE_AGGRESSIVE"), "1");
+            fs::File::open(root.join("build/tools-releases/install.lock"))?
+                .try_lock()
+                .unwrap();
+            return response(0, b"", b"registered\n");
+        };
+        let tool = fs::File::open(root.join("build/tools-releases/install.lock"))?;
+        assert!(matches!(tool.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        match cmd.get_program().to_str().unwrap() {
+            "mise" => {
+                assert!(input.is_empty());
+                let dir = root.join(".config/mise/conf.d");
+                assert_eq!(
+                    args,
+                    [
+                        "-C",
+                        dir.to_str().unwrap(),
+                        "which",
+                        "trureturing-interface-inventory",
+                        "--tool",
+                        "http:trureturing-interface-inventory"
+                    ]
+                );
+                assert_eq!(env("MISE_OVERRIDE_CONFIG_FILENAMES"), "reg-interface.toml");
+                assert_eq!(env("MISE_CEILING_PATHS"), dir.parent().unwrap());
+                if root.join("bad-lookup").is_file() {
+                    return response(9, b"\xff", b"which\n");
+                }
+                response(0, b"inventory tool\r\n", b"which\n")
+            }
+            "inventory tool" => {
+                assert!(input.is_empty());
+                assert_eq!(args, [root.to_str().unwrap()]);
+                let flag = root.join("inventory-read");
+                if !flag.exists() {
+                    fs::write(flag, "")?;
+                    if root.join("resume").is_file() && root.join("retry").is_file() {
+                        assert!(!root.join(MARKER).exists());
+                    } else {
+                        assert_eq!(fs::read(root.join(MARKER))?, b"stale");
+                    }
+                    return response(
+                        0,
+                        br#"{"config_dir":"tools/lean-inspector-interface"}"#,
+                        b"binding\n",
+                    );
+                }
+                let resume = root.join("resume").is_file();
+                assert_ne!(root.join(MARKER).exists(), resume);
+                let peer = guard::acquire(root, &root.join("home"), guard::Resolve::Python314);
+                if resume {
+                    assert!(
+                        peer.unwrap_err()
+                            .to_string()
+                            .starts_with("BlockingIOError:")
+                    );
+                } else {
+                    drop(peer.unwrap());
+                }
+                if root.join("bad-inventory").is_file() {
+                    return response(9, b"\xff", b"scope\n");
+                }
+                response(
+                    0,
+                    br#"{"source_dir":"bound","build":"build","sources":["D5/Thing.lean"]}"#,
+                    b"scope\n",
+                )
+            }
+            "git" if args.first() == Some(&"ls-files") => {
+                assert!(input.is_empty());
+                assert_eq!(
+                    args,
+                    [
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "--",
+                        "D5",
+                        "Reg",
+                        "src",
+                        "Trureturing.lean",
+                        "tools/lean-inspector"
+                    ]
+                );
+                // Only the second inventory supplies the imported Thing.
+                response(0, b"D5/Root.lean\0D5/Other.lean\0", b"git\n")
+            }
+            _ => command_reply(cmd, input),
+        }
+    }
+
+    fn check_inventory(complete: bool) -> Result<()> {
+        use crate::actions_identity::runtime::RESPONDER;
+        let f = Fixture::bound(complete)?;
+        fs::create_dir(f.root.join("Meta/checkpoint-workspace"))?;
+        fs::write(f.root.join("Meta/checkpoint-workspace/mise.toml"), "")?;
+        fs::write(f.root.join(".config/mise/conf.d/reg-interface.toml"), "")?;
+        RESPONDER.set(Some(inventory_reply));
+        let scoped = ["--target=D5.Root", "--require-complete"];
+        let flag = f.root.join("inventory-read");
+        let lookup = f.root.join("bad-lookup");
+        fs::write(&lookup, "")?;
+        let (code, out, err) = f.cli(&scoped);
+        assert_eq!((code, out), (1, vec![]));
+        assert!(err.starts_with(b"registered\nwhich\nUnicodeDecodeError: "));
+        assert_eq!(fs::read(&f.marker)?, b"stale");
+        assert!(!flag.exists());
+        f.released()?;
+        fs::remove_file(lookup)?;
+        let empty = f.root.join("empty");
+        fs::write(&empty, "")?;
+        let (code, _, err) = f.cli(&["--targets-file", empty.to_str().unwrap()]);
+        assert_eq!((code, err), (0, b"registered\nwhich\nbinding\n".to_vec()));
+        assert_eq!(f.marker.exists(), complete);
+        f.released()?;
+        fs::remove_file(&flag)?;
+        fs::write(&f.marker, "stale")?;
+        let bad = f.root.join("bad-inventory");
+        fs::write(&bad, "")?;
+        let (code, out, err) = f.cli(&scoped);
+        assert_eq!((code, out), (1, vec![]));
+        assert_eq!(
+            String::from_utf8(err)?,
+            format!(
+                "registered\nwhich\nbinding\nwhich\nscope\nsubprocess.CalledProcessError: Command '['inventory tool', '{}']' returned non-zero exit status 9.\nActions shard actions-shard-install: cache observation stream closed\n",
+                f.root.display()
+            )
+        );
+        assert_eq!(f.marker.exists(), complete);
+        assert!(!f.root.join(".lake/build").exists());
+        f.released()?;
+        fs::remove_file(bad)?;
+        fs::remove_file(flag)?;
+        fs::write(f.root.join("retry"), "")?;
+        let (code, out, err) = f.cli(&scoped);
+        assert_eq!(
+            (code, err),
+            (
+                0,
+                b"registered\nwhich\nbinding\nwhich\nscope\ngit\n".to_vec()
+            )
+        );
+        assert!(out.starts_with(b"LEAN_ACTIONS_CACHE "));
+        assert_eq!(fs::read(f.root.join(".lake/build/lib/A.olean"))?, b"fresh");
+        if complete {
+            assert_eq!(fs::read(&f.marker)?, b"stale");
+        } else {
+            let published: Value = serde_json::from_slice(&fs::read(&f.marker)?)?;
+            assert_eq!(published["owner"]["commit"], "b".repeat(40));
+        }
+        f.released()?;
+        RESPONDER.set(Some(command_reply));
+        Ok(())
+    }
+
     fn command_reply(
         cmd: &std::process::Command,
         input: &[u8],
@@ -1557,15 +1766,26 @@ mod tests {
             }
             ("lean", ["--deps-json", "--stdin"]) => {
                 assert_eq!(input, b"D5/Other.lean\nD5/Root.lean\nD5/Thing.lean\n");
+                let mut rows = json!({"imports":[
+                    {"errors":[],"result":{"imports":[]}},
+                    {"errors":[],"result":{"imports":[{"module":"D5.Thing"},{"module":"Mathlib"}]}},
+                    {"errors":[],"result":{"imports":[]}}
+                ]});
                 if root.join("bad-headers").is_file() {
                     status = 8;
                     stderr = b"invalid inputs\xff\n".to_vec();
                 }
-                serde_json::to_vec(&json!({"imports":[
-                    {"errors":[],"result":{"imports":[]}},
-                    {"errors":[],"result":{"imports":[{"module":"D5.Thing"},{"module":"Mathlib"}]}},
-                    {"errors":[],"result":{"imports":[]}}
-                ]}))?
+                if root.join("null-errors").is_file() {
+                    rows["imports"][1]["errors"] = Value::Null;
+                    stderr = b"lean:\xff\0\r\n".to_vec();
+                }
+                if root.join("mixed").is_file() {
+                    status = 9;
+                    stderr = b"lean:\xff\0\r\n".to_vec();
+                    vec![0xff]
+                } else {
+                    serde_json::to_vec(&rows)?
+                }
             }
             _ => panic!("unexpected command {cmd:?}"),
         };
@@ -1677,6 +1897,7 @@ mod tests {
         }
         RESPONDER.set(Some(command_reply));
         for complete in [true, false] {
+            check_inventory(complete)?;
             let f = Fixture::bound(complete)?;
             let original = fs::read_to_string(&f.index)?;
             let invalid = original
@@ -1744,8 +1965,25 @@ mod tests {
             assert!(!f.root.join(".lake/build").exists());
             f.released()?;
             fs::remove_file(bad)?;
+            // A text-mode command decodes stdout before its exit status.
+            // The diagnostic stream passes through without UTF-8 conversion.
+            let mixed = f.root.join("mixed");
+            fs::write(&mixed, "")?;
             let (status, out, err) = f.cli(&scoped);
-            assert_eq!((status, err), (0, vec![]));
+            assert_eq!((status, out), (1, vec![]));
+            assert_eq!(err.strip_prefix(b"lean:\xff\0\r\n").unwrap(),
+                concat!(
+                    "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte\n",
+                    "Actions shard actions-shard-install: cache observation stream closed\n"
+                ).as_bytes());
+            assert_eq!(f.marker.exists(), complete);
+            assert!(!f.root.join(".lake/build").exists());
+            f.released()?;
+            fs::remove_file(mixed)?;
+            // A present, falsey errors field still has a usable result.
+            fs::write(f.root.join("null-errors"), "")?;
+            let (status, out, err) = f.cli(&scoped);
+            assert_eq!((status, err), (0, b"lean:\xff\0\r\n".to_vec()));
             let out = String::from_utf8(out)?;
             assert!(out.starts_with("LEAN_ACTIONS_CACHE "));
             assert!(out.ends_with(

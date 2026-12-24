@@ -25,7 +25,8 @@ pub(crate) mod runtime {
     use super::{git_inspectors, visit};
     pub(crate) use crate::actions_identity::runtime::quoted;
     use crate::actions_identity::runtime::{
-        file_error, interface_binding, inventory_directory, inventory_path, run, run_with_paths,
+        diagnostic, file_error, interface_binding, inventory_directory, inventory_path, json_input,
+        run_text, run_with_paths,
     };
     use flate2::read::GzDecoder;
     use serde_json::Value;
@@ -402,71 +403,331 @@ pub(crate) mod runtime {
         Ok((names, input))
     }
 
-    fn headers(root: &Path, input: &[u8], log: &mut Vec<u8>) -> Result<Value> {
+    fn headers(root: &Path, input: &[u8], log: &mut Vec<u8>) -> Result<(Header, bool)> {
         let mut command = Command::new("lean");
         command.current_dir(root).args(["--deps-json", "--stdin"]);
         #[cfg(test)]
         if let Some(reply) = crate::actions_identity::runtime::mock_output(&command, input) {
             let output = reply.map_err(|e| file_error(command.get_program(), e))?;
             log.extend_from_slice(&output.stderr);
-            if !output.status.success() {
-                return Err(crate::actions_identity::runtime::command_error(
-                    &command,
-                    output.status,
-                    &[],
-                )
-                .into());
-            }
-            return Ok(serde_json::from_slice(&output.stdout)?);
+            let text = crate::actions_identity::runtime::decode_command(&command, output)?;
+            return parse_headers(&text);
         }
         let (reader, mut writer) = io::pipe()?;
-        let bytes = std::thread::scope(|scope| -> Result<Vec<u8>> {
+        let text = std::thread::scope(|scope| -> Result<String> {
             let send = scope.spawn(move || writer.write_all(input));
             // Drop the command's copy of the reader before joining the writer,
             // including when Lean exits without consuming the entire input.
-            let bytes = run(log, command.stdin(reader))?;
+            let text = run_text(log, command.stdin(reader))?;
             drop(command);
             if let Err(e) = send.join().map_err(|_| "Lean input writer failed")? {
                 if e.kind() != io::ErrorKind::BrokenPipe {
                     return Err(e.into());
                 }
             }
-            Ok(bytes)
+            Ok(text)
         })?;
-        Ok(serde_json::from_slice(&bytes)?)
+        parse_headers(&text)
     }
 
-    // Python represents undecodable Unix argument bytes as surrogate escapes.
+    // json.loads accepts non-finite constants. Keep the exact numeric spellings
+    // for diagnostics, without shifting the following token or masking syntax.
+    fn header_numbers(input: &str) -> (String, Vec<&str>) {
+        let mut wire = input.to_owned();
+        let mut numbers = Vec::new();
+        let mut rest = input;
+        let separators = [' ', '\t', '\r', '\n', '[', ']', '{', '}', ',', ':'];
+        while !rest.is_empty() {
+            rest = rest.trim_start_matches(separators);
+            if rest.starts_with('"') {
+                let mut string =
+                    serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+                if !matches!(string.next(), Some(Ok(_))) {
+                    break;
+                }
+                rest = &rest[string.byte_offset()..];
+                continue;
+            }
+            let end = rest.find(separators).unwrap_or(rest.len());
+            let (token, next) = rest.split_at(end);
+            let start = input.len() - rest.len();
+            rest = next;
+            match token {
+                "" | "true" | "false" | "null" => continue,
+                "NaN" | "Infinity" | "-Infinity" => (),
+                _ if serde_json::from_str::<serde::de::IgnoredAny>(token).is_err() => break,
+                _ => (),
+            }
+            numbers.push(token);
+            wire.replace_range(start..start + end, &format!("{:<end$}", 0));
+        }
+        (wire, numbers)
+    }
+
+    // Repeated keys replace the value without changing its position in a diagnostic.
+    enum Header {
+        Object(Vec<(String, Self)>),
+        Array(Vec<Self>),
+        String(String),
+        Bool(bool),
+        Null,
+        Number(String),
+    }
+
+    struct Reader<'a, 'b>(&'a mut std::slice::Iter<'b, &'b str>);
+
+    impl<'de> serde::de::DeserializeSeed<'de> for Reader<'_, '_> {
+        type Value = Header;
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            d: D,
+        ) -> std::result::Result<Header, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> serde::de::Visitor<'de> for Reader<'_, '_> {
+        type Value = Header;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("Lean header JSON")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Header, M::Error> {
+            let mut entries = Vec::<(String, Header)>::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let value = map.next_value_seed(Reader(self.0))?;
+                if let Some((_, entry)) = entries.iter_mut().find(|(k, _)| k == &key) {
+                    *entry = value;
+                } else {
+                    entries.push((key, value));
+                }
+            }
+            Ok(Header::Object(entries))
+        }
+
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: S,
+        ) -> std::result::Result<Header, S::Error> {
+            let mut items = Vec::new();
+            while let Some(v) = seq.next_element_seed(Reader(self.0))? {
+                items.push(v);
+            }
+            Ok(Header::Array(items))
+        }
+
+        fn visit_str<E>(self, s: &str) -> std::result::Result<Header, E> {
+            Ok(Header::String(s.into()))
+        }
+
+        fn visit_bool<E>(self, b: bool) -> std::result::Result<Header, E> {
+            Ok(Header::Bool(b))
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Header, E> {
+            Ok(Header::Null)
+        }
+        // For malformed tokens such as 0true, let serde finish the numeric
+        // prefix so the syntax error points at the character after it.
+        fn visit_i64<E>(self, n: i64) -> std::result::Result<Header, E> {
+            Ok(Header::Number(n.to_string()))
+        }
+
+        fn visit_f64<E>(self, n: f64) -> std::result::Result<Header, E> {
+            Ok(Header::Number(format!("{n:?}")))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, n: u64) -> std::result::Result<Header, E> {
+            let Some(&token) = self.0.next() else {
+                return Ok(Header::Number(n.to_string()));
+            };
+            let n = match token {
+                "NaN" => "nan".into(),
+                "Infinity" => "inf".into(),
+                "-Infinity" => "-inf".into(),
+                "-0" => "0".into(),
+                _ if token.contains(['.', 'e', 'E']) => {
+                    let value = token.parse::<f64>().map_err(E::custom)?;
+                    let text = format!("{value:?}");
+                    match text.split_once('e') {
+                        Some((m, e)) => format!("{m}e{:+03}", e.parse::<i32>().map_err(E::custom)?),
+                        _ => text,
+                    }
+                }
+                _ => token.into(),
+            };
+            Ok(Header::Number(n))
+        }
+    }
+
+    fn parse_headers(text: &str) -> Result<(Header, bool)> {
+        use serde::de::DeserializeSeed;
+        // --deps-json is captured with text=True. json.loads(str) rejects a BOM.
+        if text.starts_with('\u{feff}') {
+            return Err("json.decoder.JSONDecodeError: Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)".into());
+        }
+        let (wire, numbers) = header_numbers(text);
+        Ok(json_input::parse(&json_input::plain(&wire), |s| {
+            let mut d = serde_json::Deserializer::from_str(s);
+            let value = Reader(&mut numbers.iter()).deserialize(&mut d)?;
+            d.end()?;
+            Ok(value)
+        })
+        .map_err(|e| {
+            let message = e.to_string();
+            diagnostic(text, e, &message)
+        })?)
+    }
+
+    impl Header {
+        fn kind(&self) -> &'static str {
+            match self {
+                Header::Object(_) => "dict",
+                Header::Array(_) => "list",
+                Header::Number(n)
+                    if n.contains(['.', 'e']) || matches!(n.as_str(), "inf" | "-inf" | "nan") =>
+                {
+                    "float"
+                }
+                Header::Number(_) => "int",
+                Header::String(_) => "str",
+                Header::Null => "NoneType",
+                Header::Bool(_) => "bool",
+            }
+        }
+
+        fn field(&self, key: &str) -> Result<&Self> {
+            match self {
+                Header::Object(m) => m
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| format!("KeyError: '{key}'").into()),
+                Header::Array(_) => {
+                    Err("TypeError: list indices must be integers or slices, not str".into())
+                }
+                Header::String(_) => {
+                    Err("TypeError: string indices must be integers, not 'str'".into())
+                }
+                _ => {
+                    Err(format!("TypeError: '{}' object is not subscriptable", self.kind()).into())
+                }
+            }
+        }
+
+        fn imports(&self, paired: bool) -> Result<&[Self]> {
+            let value = self.field("imports")?;
+            match value {
+                Header::Array(a) => Ok(a),
+                Header::Object(_) | Header::String(_) if !value.truthy() => Ok(&[]),
+                Header::Object(_) | Header::String(_) if !paired => {
+                    Err("ValueError: zip() argument 2 is longer than argument 1".into())
+                }
+                Header::Object(_) | Header::String(_) => {
+                    Err("TypeError: string indices must be integers, not 'str'".into())
+                }
+                _ => Err(format!("TypeError: '{}' object is not iterable", value.kind()).into()),
+            }
+        }
+
+        fn truthy(&self) -> bool {
+            match self {
+                Header::Array(a) => !a.is_empty(),
+                Header::Object(m) => !m.is_empty(),
+                Header::Number(n) => !matches!(n.as_str(), "0" | "0.0" | "-0.0"),
+                Header::String(s) => !s.is_empty(),
+                Header::Bool(b) => *b,
+                Header::Null => false,
+            }
+        }
+    }
+
+    fn header_repr(v: &Header, escaped: bool) -> String {
+        let string = |s: &str| {
+            let text = quoted(OsStr::new(s));
+            if !escaped || !s.contains(json_input::MARKER) {
+                return text;
+            }
+            let mut repr = String::new();
+            let mut rest = text.as_str();
+            while let Some(i) = rest.find('\\') {
+                repr.push_str(&rest[..i]);
+                rest = &rest[i..];
+                if let Some(tail) = rest.strip_prefix(r"\ue000") {
+                    repr.push_str(r"\u");
+                    rest = tail;
+                } else {
+                    repr.push_str(&rest[..2]);
+                    rest = &rest[2..];
+                }
+            }
+            repr.push_str(rest);
+            repr
+        };
+        match v {
+            Header::String(s) => string(s),
+            Header::Null => "None".into(),
+            Header::Bool(b) => if *b { "True" } else { "False" }.into(),
+            Header::Number(n) => n.to_string(),
+            Header::Array(a) => format!(
+                "[{}]",
+                a.iter()
+                    .map(|v| header_repr(v, escaped))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Header::Object(m) => format!(
+                "{{{}}}",
+                m.iter()
+                    .map(|(k, v)| format!("{}: {}", string(k), header_repr(v, escaped)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
     fn select(
         names: &[String],
-        headers: &Value,
+        headers: &Header,
+        escaped: bool,
         requested: &[OsString],
     ) -> Result<BTreeSet<String>> {
-        let readings = headers["imports"].as_array().ok_or("KeyError: 'imports'")?;
+        let readings = headers.imports(!names.is_empty())?;
         let mut graph = BTreeMap::new();
-        // zip(strict=True) validates each paired header before detecting a length mismatch.
+        // zip(strict=True) checks each pair before the length or explicit targets.
         for (name, header) in names.iter().zip(readings) {
-            let errors = header["errors"].as_array().ok_or("KeyError: 'errors'")?;
-            if !errors.is_empty() {
-                let messages = errors
-                    .iter()
-                    .map(|e| {
-                        e.as_str()
-                            .map(|s| quoted(OsStr::new(s)))
-                            .unwrap_or_else(|| e.to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            let errors = header.field("errors")?;
+            if errors.truthy() {
+                let message = match errors {
+                    Header::String(s) => json_input::display_path(s, escaped),
+                    _ => header_repr(errors, escaped),
+                };
                 return Err(format!(
-                    "ValueError: invalid Lean module header for {name}: [{messages}]"
+                    "ValueError: invalid Lean module header for {name}: {message}"
                 )
                 .into());
             }
-            let result = header.get("result").ok_or("KeyError: 'result'")?;
-            let imports = result["imports"].as_array().ok_or("KeyError: 'imports'")?;
-            let mut edges = Vec::with_capacity(imports.len());
-            for item in imports {
-                edges.push(item["module"].as_str().ok_or("KeyError: 'module'")?);
+            let mut edges = Vec::new();
+            for item in header.field("result")?.imports(true)? {
+                match item.field("module")? {
+                    // An unpaired word cannot match a UTF-8 workspace module.
+                    Header::String(s)
+                        if !escaped
+                            || s.split(json_input::MARKER)
+                                .skip(1)
+                                .all(|part| part.starts_with("e000")) =>
+                    {
+                        edges.push(json_input::display_path(s, escaped));
+                    }
+                    bad @ (Header::Array(_) | Header::Object(_)) => {
+                        let ty = bad.kind();
+                        return Err(format!("TypeError: cannot use '{ty}' as a set element (unhashable type: '{ty}')").into());
+                    }
+                    _ => (), // Other hashable scalars cannot intersect modules.keys().
+                }
             }
             graph.insert(name.as_str(), edges);
         }
@@ -489,7 +750,7 @@ pub(crate) mod runtime {
             }
             if expand {
                 included.insert(name.to_owned());
-                pending.extend(edges.into_iter().flatten().map(|&s| (OsStr::new(s), false)));
+                pending.extend(edges.into_iter().flatten().map(|s| (OsStr::new(s), false)));
             }
         }
         Ok(included)
@@ -502,8 +763,8 @@ pub(crate) mod runtime {
     ) -> Result<BTreeSet<String>> {
         let (interface, paths) = sources(root, log)?;
         let (names, input) = modules(root, interface.as_deref(), paths)?;
-        let readings = headers(root, &input, log)?;
-        select(&names, &readings, requested)
+        let (readings, escaped) = headers(root, &input, log)?;
+        select(&names, &readings, escaped, requested)
     }
 
     #[cfg(test)]
@@ -773,6 +1034,147 @@ pub(crate) mod runtime {
             );
             fs::remove_dir_all(root)?;
             Ok(())
+        }
+
+        #[test]
+        fn lean_text_diagnostics_count_characters_before_inspecting_headers() {
+            for (text, reason) in [
+                ("0true", "Extra data: line 1 column 2 (char 1)"),
+                (
+                    r#"{"i":0j}"#,
+                    "Expecting ',' delimiter: line 1 column 7 (char 6)",
+                ),
+                ("", "Expecting value: line 1 column 1 (char 0)"),
+                (
+                    "{",
+                    "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+                ),
+                (
+                    "\u{feff}{}",
+                    "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)",
+                ),
+                (
+                    "{\"é\":\"中𐀀\", \"imports\": }",
+                    "Expecting value: line 1 column 23 (char 22)",
+                ),
+                (
+                    "{\n\"α\":true,\n\"imports\": [x]}",
+                    "Expecting value: line 3 column 13 (char 24)",
+                ),
+                (
+                    r#"{"x":"\ud800","imports" }"#,
+                    "Expecting ':' delimiter: line 1 column 25 (char 24)",
+                ),
+                (
+                    r#"{"imports":[{"errors":["bad"]}]} []"#,
+                    "Extra data: line 1 column 34 (char 33)",
+                ),
+            ] {
+                let e = parse_headers(text).err().expect("invalid header JSON");
+                assert_eq!(
+                    e.to_string(),
+                    format!("json.decoder.JSONDecodeError: {reason}"),
+                    "{text}"
+                );
+            }
+        }
+
+        #[test]
+        fn header_types_and_paired_errors_precede_length_and_selection() -> Result<()> {
+            let check = |text: &str| {
+                let (headers, escaped) = parse_headers(text)?;
+                super::select(
+                    &["D5.Thing".into()],
+                    &headers,
+                    escaped,
+                    &["D5.Thing".into()],
+                )
+            };
+            for (text, reason) in [
+                (
+                    "[]",
+                    "TypeError: list indices must be integers or slices, not str",
+                ),
+                ("{}", "KeyError: 'imports'"),
+                (
+                    r#"{"imports":null}"#,
+                    "TypeError: 'NoneType' object is not iterable",
+                ),
+                (
+                    r#"{"imports":[null,{}]}"#,
+                    "TypeError: 'NoneType' object is not subscriptable",
+                ),
+                (r#"{"imports":[{},{}]}"#, "KeyError: 'errors'"),
+                (r#"{"imports":[{"errors":null}]}"#, "KeyError: 'result'"),
+                (
+                    r#"{"imports":[{"errors":0,"result":{}}]}"#,
+                    "KeyError: 'imports'",
+                ),
+                (
+                    r#"{"imports":[{"errors":false,"result":{"imports":true}}]}"#,
+                    "TypeError: 'bool' object is not iterable",
+                ),
+                (
+                    r#"{"imports":[{"errors":"","result":{"imports":[{}]}}]}"#,
+                    "KeyError: 'module'",
+                ),
+                (
+                    r#"{"imports":[{"errors":"bad"},{}]}"#,
+                    "ValueError: invalid Lean module header for D5.Thing: bad",
+                ),
+                (
+                    r#"{"imports":[{"errors":{"z":[true,false,null],"a":"oops"}}]}"#,
+                    "ValueError: invalid Lean module header for D5.Thing: {'z': [True, False, None], 'a': 'oops'}",
+                ),
+                (
+                    r#"{"imports":[{"errors":["","\\ud800","\ud800"]}]}"#,
+                    r"ValueError: invalid Lean module header for D5.Thing: ['\ue000', '\\ud800', '\ud800']",
+                ),
+                (
+                    r#"{"imports":[{"errors":[NaN,-Infinity,-0,1e400,456789012345678901234567890]}]}"#,
+                    "ValueError: invalid Lean module header for D5.Thing: [nan, -inf, 0, inf, 456789012345678901234567890]",
+                ),
+                (
+                    r#"{"imports":[{"errors":[],"result":{"imports":[{"module":[]},{}]}}]}"#,
+                    "TypeError: cannot use 'list' as a set element (unhashable type: 'list')",
+                ),
+            ] {
+                assert_eq!(check(text).unwrap_err().to_string(), reason, "{text}");
+            }
+            for text in [
+                r#"{"imports":[{"errors":null,"result":{"imports":[]}}]}"#,
+                r#"{"imports":[{"errors":["bad"],"errors":false,"result":{"imports":{}}}]}"#,
+                r#"{"imports":[{"errors":[],"result":{"imports":[{"module":true},{"module":null},{"module":42}]}}]}"#,
+            ] {
+                assert_eq!(check(text)?, BTreeSet::from(["D5.Thing".to_owned()]));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn escaped_words_cannot_select_literal_backslash_modules() -> Result<()> {
+            let names = ["Root".into(), r"\ud800".into(), "\u{e000}".into()];
+            let (headers, escaped) = parse_headers(
+                r#"{"imports":[
+                {"errors":null,"result":{"imports":[{"module":"\ud800"},{"module":"\ue000"}]}},
+                {"errors":[],"result":{"imports":[]}},
+                {"errors":[],"result":{"imports":[]}}
+            ]}"#,
+            )?;
+            assert_eq!(
+                super::select(&names, &headers, escaped, &["Root".into()])?,
+                BTreeSet::from(["Root".into(), "\u{e000}".into()])
+            );
+            Ok(())
+        }
+
+        fn select(
+            names: &[String],
+            headers: &Value,
+            requested: &[OsString],
+        ) -> Result<BTreeSet<String>> {
+            let (data, escaped) = parse_headers(&headers.to_string())?;
+            super::select(names, &data, escaped, requested)
         }
 
         #[test]

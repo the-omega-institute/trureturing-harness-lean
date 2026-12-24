@@ -93,23 +93,10 @@ mod native {
     const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const PUBLICATION: &str = "trureturing-compiler-publication";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
-    const YAML_DOTNET_OLD: &str = "16.3.0";
-    const YAML_DOTNET_NEW: &str = "18.1.2";
-    // This is NuGet's packages.lock.json contentHash. It is distinct from
-    // the SHA-512 of the downloaded .nupkg, which is checked separately.
     const YAML_DOTNET_OLD_HASH: &str =
         "SgMOdxbz8X65z8hraIs6hOEdnkH6hESTAIUa7viEngHOYaH+6q5XJmwr1+yb9vJpNQ19hCQY69xbFsLtXpobQA==";
-    const YAML_DOTNET_NEW_HASH: &str =
-        "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w==";
-    const YAML_DOTNET_ARCHIVE_SHA512: &str =
-        "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ==";
     const YAML_DOTNET_ARCHIVE_SHA512_HEX: &str =
         "951d735fb1db2a534cca319767cde8361a9d20187b1ac1b0ed3662d0ee924a652dcbf0044a2fb15a651e4caaf25f4dd9580fa69709b4f9a3ecfe7738ebf25445";
-    const YAML_DOTNET_SCOPE: [&str; 3] = [
-        "Directory.Packages.props",
-        "tools/StrataLint.Engine/packages.lock.json",
-        "tools/StrataLint.Lean/packages.lock.json",
-    ];
     const MANAGED: &[&str] = &[
         ".editorconfig",
         "Directory.Build.props",
@@ -275,6 +262,19 @@ mod native {
     }
 
     fn check_publish(directory: &Path) -> Result<()> {
+        check_publish_structure(directory)?;
+        let yaml_hash = sha256_hex(fs::File::open(directory.join("YamlDotNet.dll"))?)?;
+        if yaml_hash != YAML_DOTNET_DLL_SHA256 {
+            return Err(format!("unexpected YamlDotNet.dll SHA-256: {yaml_hash}").into());
+        }
+        let deps = fs::File::open(directory.join("StrataLint.Lean.deps.json"))?;
+        if !yaml_dependencies(&serde_json::from_reader(deps)?) {
+            return Err("unexpected YamlDotNet dependencies in StrataLint.Lean.deps.json".into());
+        }
+        Ok(())
+    }
+
+    fn check_publish_structure(directory: &Path) -> Result<()> {
         let mut files = Vec::new();
         // pathlib.rglob yields no entries when publish created no directory.
         // In that case the first missing member supplies the diagnostic.
@@ -285,6 +285,7 @@ mod native {
             "StrataLint.Lean.dll",
             "StrataLint.Lean.deps.json",
             "StrataLint.Lean.runtimeconfig.json",
+            "YamlDotNet.dll",
         ] {
             if !directory.join(name).is_file() {
                 return Err(format!("dotnet publish is missing {name}").into());
@@ -299,23 +300,27 @@ mod native {
     }
 
     fn patch_yaml_dotnet(root: &Path) -> Result<()> {
+        let mut patched = Vec::new();
         for (index, relative) in YAML_DOTNET_SCOPE.iter().enumerate() {
             let path = root.join(relative);
             let mut text = fs::read_to_string(&path)?;
             if text.contains(YAML_DOTNET_NEW)
-                || text.contains(YAML_DOTNET_NEW_HASH)
+                || text.contains(YAML_DOTNET_LOCK_HASH)
                 || !text.contains(YAML_DOTNET_OLD)
                 || (index > 0 && !text.contains(YAML_DOTNET_OLD_HASH))
             {
                 return Err(format!("invalid YamlDotNet input at {}", path.display()).into());
             }
-            text = text.replace(YAML_DOTNET_OLD_HASH, YAML_DOTNET_NEW_HASH);
+            text = text.replace(YAML_DOTNET_OLD_HASH, YAML_DOTNET_LOCK_HASH);
             text = text.replace(YAML_DOTNET_OLD, YAML_DOTNET_NEW);
             if text.contains(YAML_DOTNET_OLD) || text.contains(YAML_DOTNET_OLD_HASH) {
                 return Err(
                     format!("failed to patch YamlDotNet input at {}", path.display()).into(),
                 );
             }
+            patched.push((path, text));
+        }
+        for (path, text) in patched {
             fs::write(path, text)?;
         }
         Ok(())
@@ -323,6 +328,12 @@ mod native {
 
     fn sha512_hex(mut input: impl Read) -> io::Result<String> {
         let mut hash = Sha512::new();
+        io::copy(&mut input, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    fn sha256_hex(mut input: impl Read) -> io::Result<String> {
+        let mut hash = Sha256::new();
         io::copy(&mut input, &mut hash)?;
         Ok(format!("{:x}", hash.finalize()))
     }
@@ -347,6 +358,17 @@ mod native {
             return Err(format!("expected .NET SDK {version}, selected {sdk}").into());
         }
         patch_yaml_dotnet(root)?;
+        // Exact managed file contents from Tools #625 (3015b12a). No extra
+        // source checkout is needed and the original payload stays frozen.
+        for (path, expected) in YAML_DOTNET_SCOPE.into_iter().zip([
+            "ad9ad78e2e4f7c9d50352f51c215364fd6bd9a75fe5ac8f89b15d0fb0204376b",
+            "ef6f02bff6f0e3504bd7f64b60b3a4027b121231a8ce264bb8adea22b7d10da1",
+            "60433f5d73844d74e014ce0871742ea5735b18b50d3170469f8a811b1c2a6470",
+        ]) {
+            if sha256_hex(fs::File::open(root.join(path))?)? != expected {
+                return Err(format!("unexpected upgraded managed input: {path}").into());
+            }
+        }
         let managed = payload.join("managed");
         let cache = tempfile::Builder::new()
             .prefix(".compiled-judge-nuget-")
@@ -372,9 +394,9 @@ mod native {
             .arg(&managed)
             .status()?;
         dotnet_ok(status)?;
-        let archive = cache
-            .path()
-            .join("packages/yamldotnet/18.1.2/yamldotnet.18.1.2.nupkg");
+        let archive = cache.path().join(format!(
+            "packages/yamldotnet/{YAML_DOTNET_NEW}/yamldotnet.{YAML_DOTNET_NEW}.nupkg"
+        ));
         if !archive.is_file() {
             return Err(format!("locked publish did not download {}", archive.display()).into());
         }
@@ -399,9 +421,7 @@ mod native {
         let installed = payload.join(name);
         fs::copy(binary, &installed)?;
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
-        let mut digest = Sha256::new();
-        std::io::copy(&mut fs::File::open(installed)?, &mut digest)?;
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(sha256_hex(fs::File::open(installed)?)?)
     }
 
     fn assemble(repo: &Path, runtime: &Path, publication: &Path, output: &Path) -> Result<()> {
@@ -436,7 +456,8 @@ mod native {
         json!({
             "source": TOOLS, "revision": REVISION, "managed_project": PROJECT, "dotnet_sdk": sdk,
             "yaml_dotnet": {"from": YAML_DOTNET_OLD, "to": YAML_DOTNET_NEW,
-                "content_hash": YAML_DOTNET_NEW_HASH, "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                "content_hash": YAML_DOTNET_LOCK_HASH, "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                "dll_sha256": YAML_DOTNET_DLL_SHA256,
                 "scope": YAML_DOTNET_SCOPE},
             "report_reader": {"revision": READER, "files": REPORT_FILES},
             "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
@@ -567,8 +588,9 @@ mod native {
                 json!({
                     "from": YAML_DOTNET_OLD,
                     "to": YAML_DOTNET_NEW,
-                    "content_hash": YAML_DOTNET_NEW_HASH,
+                    "content_hash": YAML_DOTNET_LOCK_HASH,
                     "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                    "dll_sha256": YAML_DOTNET_DLL_SHA256,
                     "scope": YAML_DOTNET_SCOPE
                 })
             );
@@ -614,15 +636,15 @@ mod native {
                     "already-patched",
                     [
                         YAML_DOTNET_NEW,
-                        &format!("{YAML_DOTNET_NEW}{YAML_DOTNET_NEW_HASH}"),
-                        &format!("{YAML_DOTNET_NEW}{YAML_DOTNET_NEW_HASH}"),
+                        &format!("{YAML_DOTNET_NEW}{YAML_DOTNET_LOCK_HASH}"),
+                        &format!("{YAML_DOTNET_NEW}{YAML_DOTNET_LOCK_HASH}"),
                     ],
                 ),
                 (
                     "mixed",
                     [
                         YAML_DOTNET_OLD,
-                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_NEW_HASH}"),
+                        &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_LOCK_HASH}"),
                         &format!("{YAML_DOTNET_OLD}{YAML_DOTNET_OLD_HASH}"),
                     ],
                 ),
@@ -630,6 +652,10 @@ mod native {
                 let root = temp.path().join(name);
                 fixture(&root, values)?;
                 assert!(patch_yaml_dotnet(&root).is_err(), "accepted {name} input");
+                assert_eq!(
+                    fs::read_to_string(root.join(YAML_DOTNET_SCOPE[0]))?,
+                    values[0]
+                );
             }
             Ok(())
         }
@@ -654,7 +680,7 @@ mod native {
             let root = tmp.path();
             let nested = root.join("sub");
             fs::create_dir(&nested).unwrap();
-            for i in 0..36 {
+            for i in 0..35 {
                 fs::write(nested.join(i.to_string()), []).unwrap();
             }
             fs::write(nested.join("debug.pdb"), []).unwrap();
@@ -662,14 +688,20 @@ mod native {
                 "StrataLint.Lean.dll",
                 "StrataLint.Lean.deps.json",
                 "StrataLint.Lean.runtimeconfig.json",
+                "YamlDotNet.dll",
             ] {
-                assert!(check_publish(root).unwrap_err().to_string().ends_with(name));
+                assert!(check_publish_structure(root)
+                    .unwrap_err()
+                    .to_string()
+                    .ends_with(name));
                 fs::write(root.join(name), []).unwrap();
             }
-            check_publish(root).unwrap();
+            check_publish_structure(root).unwrap();
+            let error = check_publish(root).unwrap_err().to_string();
+            assert!(error.contains("unexpected YamlDotNet.dll SHA-256"));
             assert!(!nested.join("debug.pdb").exists());
             fs::write(root.join("extra"), []).unwrap();
-            assert!(check_publish(root)
+            assert!(check_publish_structure(root)
                 .unwrap_err()
                 .to_string()
                 .ends_with("found 40"));

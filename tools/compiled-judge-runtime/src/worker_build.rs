@@ -43,18 +43,6 @@ mod native {
     const PUBLISHER: &str = "trureturing-compiler-publication";
     const ASSEMBLER: &str = "package-report-worker";
     const RUST: &str = "1.95.0";
-    const YAML_DOTNET_OLD: &str = "16.3.0";
-    const YAML_DOTNET_NEW: &str = "18.1.2";
-    const YAML_DOTNET_LOCK_HASH: &str =
-        "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w==";
-    const YAML_DOTNET_ARCHIVE_SHA512: &str =
-        "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ==";
-    const YAML_DOTNET_SCOPE: [&str; 3] = [
-        "Directory.Packages.props",
-        "tools/StrataLint.Engine/packages.lock.json",
-        "tools/StrataLint.Lean/packages.lock.json",
-    ];
-
     struct Source {
         revision: &'static str,
         lock: &'static str,
@@ -143,49 +131,51 @@ mod native {
         binaries: &[String; 2],
         sources: &[String; 4],
         expected_shard: &str,
+        expected_yaml_dll: &str,
     ) -> Result<Value> {
         let mut archive = tar::Archive::new(reader);
-        let mut actual = [None, None, None, None, None, None, None];
+        const MEMBERS: [&str; 8] = [
+            RUNTIME,
+            PUBLISHER,
+            INSPECTOR_FILES[0],
+            INSPECTOR_FILES[1],
+            INSPECTOR_FILES[2],
+            INSPECTOR_FILES[3],
+            SHARD_FILE,
+            "managed/YamlDotNet.dll",
+        ];
+        const DEPS: &str = "managed/StrataLint.Lean.deps.json";
+        let mut actual = MEMBERS.map(|_| None);
+        let mut dependencies = None;
         let mut provenance: Option<Value> = None;
         for entry in archive.entries()? {
             let mut entry = entry?;
             let path = entry.path()?;
-            let Some(index) = [
-                RUNTIME,
-                PUBLISHER,
-                INSPECTOR_FILES[0],
-                INSPECTOR_FILES[1],
-                INSPECTOR_FILES[2],
-                INSPECTOR_FILES[3],
-                SHARD_FILE,
-                "provenance.json",
-            ]
-            .iter()
-            .position(|key| path == Path::new(key)) else {
-                continue;
+            let header = entry.header();
+            let index = MEMBERS.iter().position(|name| path == Path::new(name));
+            let seen = match index {
+                Some(i) => actual[i].is_some(),
+                None if path == Path::new(DEPS) => dependencies.is_some(),
+                None if path == Path::new("provenance.json") => provenance.is_some(),
+                None => continue,
             };
-            if index == 6 && entry.header().mode()? != 0o644 {
+            if index == Some(6) && header.mode()? != 0o644 {
                 return Err("unexpected Report shard reader permissions".into());
             }
-            let metadata = index == actual.len();
-            let seen = if metadata {
-                provenance.is_some()
-            } else {
-                actual[index].is_some()
-            };
-            let header = entry.header();
             if !member(
                 seen,
                 header.entry_type().is_file(),
-                index < binaries.len(),
+                index.is_some_and(|i| i < binaries.len()),
                 header.mode()?,
             ) {
                 return Err(format!("invalid Report worker member: {}", path.display()).into());
             }
-            if metadata {
-                provenance = Some(serde_json::from_reader(&mut entry)?);
-            } else {
-                actual[index] = Some(digest(&mut entry)?);
+            match index {
+                Some(i) => actual[i] = Some(digest(&mut entry)?),
+                None if path == Path::new(DEPS) => {
+                    dependencies = Some(serde_json::from_reader(&mut entry)?)
+                }
+                None => provenance = Some(serde_json::from_reader(&mut entry)?),
             }
         }
         let record = provenance.ok_or("missing Report worker provenance")?;
@@ -219,6 +209,13 @@ mod native {
             shard["revision"] == REVISION && shard["files"] == json!([SHARD_FILE]),
         ) {
             return Err("Report shard reader differs from the pinned adapter".into());
+        }
+        if !paired(
+            actual[7].as_deref() == Some(expected_yaml_dll),
+            dependencies.as_ref().is_some_and(yaml_dependencies),
+            record["yaml_dotnet"]["dll_sha256"] == expected_yaml_dll,
+        ) {
+            return Err("Report worker YamlDotNet.dll differs from the pinned assembly".into());
         }
         let yaml = &record["yaml_dotnet"];
         if yaml["from"] != YAML_DOTNET_OLD
@@ -260,7 +257,13 @@ mod native {
         }
         let mut gzip = GzDecoder::new(File::open(&archive)?);
         let sources = inspector_hashes(tools, &root)?;
-        let provenance = verify(&mut gzip, &hashes, &sources, SHARD_OUTPUT)?;
+        let provenance = verify(
+            &mut gzip,
+            &hashes,
+            &sources,
+            SHARD_OUTPUT,
+            YAML_DOTNET_DLL_SHA256,
+        )?;
         io::copy(&mut gzip, &mut io::sink())?;
         let evidence = json!({
             "worker": {"revision": WORKER.revision, "cargo_lock_sha256": WORKER.lock},
@@ -311,10 +314,12 @@ mod native {
             let r = digest(&b"runtime"[..])?;
             let p = digest(&b"publication"[..])?;
             let shard = digest(&b"reader"[..])?;
+            let yaml_dll = digest(&b"yaml dll"[..])?;
             let doc = json!({
                 "yaml_dotnet": {"from": YAML_DOTNET_OLD, "to": YAML_DOTNET_NEW,
                     "content_hash": YAML_DOTNET_LOCK_HASH,
                     "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
+                    "dll_sha256": yaml_dll,
                     "scope": YAML_DOTNET_SCOPE},
                 "shard_reader": {"revision": REVISION, "files": [SHARD_FILE],
                     "original_sha256": SHARD_INPUT, "installed_sha256": shard},
@@ -330,7 +335,16 @@ mod native {
                 digest(&b"native"[..])?,
             ];
             let bytes = serde_json::to_vec(&doc)?;
-            let rows: [(&str, &[u8], u32); 8] = [
+            let deps = json!({
+                "runtimeTarget": {"name": "test"},
+                "targets": {"test": {
+                    "StrataLint.Engine/1.0.0": {"dependencies": {"YamlDotNet": "18.1.2"}},
+                    "YamlDotNet/18.1.2": {"runtime": {"lib/net10.0/YamlDotNet.dll": {}}}
+                }},
+                "libraries": {"YamlDotNet/18.1.2": {"sha512": format!("sha512-{YAML_DOTNET_LOCK_HASH}")}}
+            });
+            let deps_bytes = serde_json::to_vec(&deps)?;
+            let rows: [(&str, &[u8], u32); 10] = [
                 (RUNTIME, b"runtime", 0o755),
                 (PUBLISHER, b"publication", 0o755),
                 ("provenance.json", &bytes, 0o644),
@@ -343,9 +357,17 @@ mod native {
                 ("tools/lean-inspector/materials.py", b"materials", 0o644),
                 ("tools/lean-inspector/native.py", b"native", 0o644),
                 (SHARD_FILE, b"reader", 0o644),
+                ("managed/YamlDotNet.dll", b"yaml dll", 0o644),
+                ("managed/StrataLint.Lean.deps.json", &deps_bytes, 0o644),
             ];
             let inspect = |items: &[(&str, &[u8], u32)]| {
-                verify(archive(items)?.as_slice(), &binaries, &sources, &shard)
+                verify(
+                    archive(items)?.as_slice(),
+                    &binaries,
+                    &sources,
+                    &shard,
+                    &yaml_dll,
+                )
             };
             assert_eq!(inspect(&rows)?, doc);
             for i in 0..rows.len() {
@@ -359,7 +381,20 @@ mod native {
             let mut executable = rows;
             executable[7].2 = 0o755;
             assert!(inspect(&executable).is_err());
-            for i in [0, 1, 3, 4, 5, 6, 7] {
+            for pointer in [
+                "/targets/test/StrataLint.Engine~11.0.0/dependencies/YamlDotNet",
+                "/targets/test/YamlDotNet~118.1.2/runtime/lib~1net10.0~1YamlDotNet.dll",
+                "/libraries/YamlDotNet~118.1.2/sha512",
+                "/runtimeTarget/name",
+            ] {
+                let mut stale = deps.clone();
+                *stale.pointer_mut(pointer).unwrap() = json!("16.3.0");
+                let invalid = serde_json::to_vec(&stale)?;
+                let mut wrong = rows;
+                wrong[9].1 = &invalid;
+                assert!(inspect(&wrong).is_err(), "{pointer}");
+            }
+            for i in [0, 1, 3, 4, 5, 6, 7, 8, 9] {
                 let mut altered = rows;
                 altered[i].1 = b"other";
                 assert!(inspect(&altered).is_err(), "accepted altered {}", rows[i].0);
@@ -372,6 +407,14 @@ mod native {
             for (pointer, value) in [
                 ("/native_sha256", json!({})),
                 ("/yaml_dotnet", json!({})),
+                (
+                    "/yaml_dotnet/content_hash",
+                    json!(YAML_DOTNET_ARCHIVE_SHA512),
+                ),
+                ("/yaml_dotnet/archive_sha512", json!(YAML_DOTNET_LOCK_HASH)),
+                ("/yaml_dotnet/dll_sha256", json!("stale")),
+                ("/yaml_dotnet/scope", json!([])),
+                ("/yaml_dotnet/to", json!("16.3.0")),
                 ("/revision", json!("stale")),
                 ("/shard_reader/revision", json!("stale")),
                 ("/shard_reader/files", json!([])),

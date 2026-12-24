@@ -10,6 +10,34 @@ pub(crate) mod pins {
         "9355bf26a58cd40a7c4aa275e34adb0512f1de0c0df5bf07ef7120c10cfd19db";
     pub(crate) const SHARD_OUTPUT: &str =
         "eaf636449fcf82fb22001bcc497235745413653e90f52f78e8acd78e9561f18f";
+    // Both programs use the same pins. NuGet's lock hash and the raw archive
+    // digest describe different byte sequences.
+    pub(crate) const YAML_DOTNET_OLD: &str = "16.3.0";
+    pub(crate) const YAML_DOTNET_NEW: &str = "18.1.2";
+    pub(crate) const YAML_DOTNET_LOCK_HASH: &str =
+        "tICOyA2dfHxfaz1zYUQuos988sMUk/EMjmZ+BR97Y0I6vdjwSdAsIiZM5ev8abxYc+8Sbej1mYCYT2J3sjJ98w==";
+    pub(crate) const YAML_DOTNET_ARCHIVE_SHA512: &str =
+        "lR1zX7HbKlNMyjGXZ83oNhqdIBh7GsGw7TZi0O6SSmUty/AESi+xWmUeTKryX03ZWA+mlwm0+aPs/nc46/JURQ==";
+    pub(crate) const YAML_DOTNET_DLL_SHA256: &str =
+        "e8540564580cf8cf319dcfe6273a871e27a1a829067180a2495b9688d5863c18";
+    pub(crate) const YAML_DOTNET_SCOPE: [&str; 3] = [
+        "Directory.Packages.props",
+        "tools/StrataLint.Engine/packages.lock.json",
+        "tools/StrataLint.Lean/packages.lock.json",
+    ];
+
+    pub(crate) fn yaml_dependencies(deps: &serde_json::Value) -> bool {
+        let Some(target) = deps["runtimeTarget"]["name"].as_str() else {
+            return false;
+        };
+        let runtime = &deps["targets"][target];
+        let key = format!("YamlDotNet/{YAML_DOTNET_NEW}");
+        let library = &deps["libraries"][&key];
+        runtime["StrataLint.Engine/1.0.0"]["dependencies"]["YamlDotNet"] == YAML_DOTNET_NEW
+            && runtime[&key]["runtime"]["lib/net10.0/YamlDotNet.dll"].is_object()
+            && library["sha512"] == format!("sha512-{YAML_DOTNET_LOCK_HASH}")
+    }
+
     pub(crate) const INSPECTOR_FILES: [&str; 4] = [
         "tools/lean-inspector/Inspector.lean",
         "tools/lean-inspector/lakefile.lean",

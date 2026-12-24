@@ -6,6 +6,8 @@ use vstd::prelude::*;
 pub(crate) mod continuation;
 #[cfg(any(test, verus_keep_ghost))]
 pub(crate) mod guard;
+#[cfg(any(test, verus_keep_ghost))]
+pub(crate) mod native;
 
 enum Payload {
     Miss,
@@ -119,6 +121,7 @@ pub(crate) mod runtime {
         pub(crate) registrations: &'a [String],
         pub(crate) required: &'a Value,
         pub(crate) continuation: bool,
+        pub(crate) semantics: super::guard::Resolve,
     }
 
     #[derive(Debug, Default)]
@@ -249,7 +252,7 @@ pub(crate) mod runtime {
         }
     }
 
-    fn display_name(name: &[u8]) -> String {
+    pub(super) fn display_name(name: &[u8]) -> String {
         use std::fmt::Write;
         let mut text = String::new();
         for chunk in name.utf8_chunks() {
@@ -477,10 +480,13 @@ pub(crate) mod runtime {
             return Err("ValueError: invalid Actions shard entry".into());
         }
         let name = format!("{expected}.tar.gz");
-        let bundled = stage
-            .preparation
-            .map(|p| p.join("shards").join(&name))
-            .filter(|p| p.is_file());
+        let bundled = match stage.preparation {
+            Some(p) => {
+                let file = p.join("shards").join(&name);
+                stage.semantics.is_file(&file)?.then_some(file)
+            }
+            None => None,
+        };
         let is_bundled = bundled.is_some();
         let path = bundled.unwrap_or_else(|| {
             stage
@@ -492,7 +498,7 @@ pub(crate) mod runtime {
             actual: None,
             paths: BTreeSet::new(),
         };
-        let input = if path.is_file() {
+        let input = if stage.semantics.is_file(&path)? {
             let error = |e| file_error(path.as_os_str(), e);
             let mut file = File::open(&path).map_err(error)?;
             let mut hasher = Sha256::new();
@@ -569,7 +575,7 @@ pub(crate) mod runtime {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use flate2::{Compression, write::GzEncoder};
         use serde_json::json;
@@ -602,6 +608,7 @@ pub(crate) mod runtime {
                     registrations: rules,
                     required,
                     continuation: required == &json!({}),
+                    semantics: crate::actions_stage::guard::Resolve::Python312,
                 }
             }
 
@@ -623,7 +630,7 @@ pub(crate) mod runtime {
             }
         }
 
-        fn archive(rows: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        pub(crate) fn archive(rows: &[(&str, u8, &[u8])]) -> Vec<u8> {
             let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
             for &(name, kind, bytes) in rows {
                 let mut header = tar::Header::new_ustar();

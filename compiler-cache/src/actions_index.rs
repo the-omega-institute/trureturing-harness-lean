@@ -406,6 +406,14 @@ pub(crate) mod runtime {
     }
 
     #[cfg(test)]
+    impl Index {
+        // The required inventory belongs to physical extraction, not the plan wire.
+        pub(crate) fn take_required(&mut self) -> Value {
+            self.record["required"].take()
+        }
+    }
+
+    #[cfg(test)]
     fn decode(bytes: &[u8], binding: &Value, state: &str) -> Result<Value> {
         Ok(index_from_bytes(bytes, binding, state)?.record)
     }

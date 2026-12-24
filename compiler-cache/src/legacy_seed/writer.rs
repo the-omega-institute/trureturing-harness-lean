@@ -5,6 +5,8 @@ use vstd::prelude::*;
 
 #[cfg(any(test, verus_keep_ghost))]
 mod marker;
+#[cfg(any(test, verus_keep_ghost))]
+mod stage;
 
 use crate::actions_stage::guard::invalidate_before_plan;
 
@@ -30,6 +32,21 @@ fn stage_access(complete: bool, selected: usize) -> StageAccess {
 }
 
 #[cfg(test)]
+const CONTEXT: &str = "\n\nDuring handling of the above exception, another exception occurred:\n\n";
+
+#[cfg(test)]
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(test)]
+fn finish<T>(first: Result<T>, last: Result<()>) -> Result<T> {
+    match (first, last) {
+        (Err(a), Err(b)) => Err(format!("{a}{CONTEXT}{b}").into()),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{StageAccess, invalidate_before_plan, stage_access};
     use crate::actions_identity::runtime::{file_error, install_guard};
@@ -42,7 +59,7 @@ mod tests {
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
 
-    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    use super::Result;
     const MARKER: &str = "build/lean-cache/shards/resumed.json";
 
     struct Request<'a> {
@@ -66,10 +83,29 @@ mod tests {
             begin_stage: impl FnOnce() -> Result<Cleanup>,
             refresh_owner_and_write: impl FnOnce(&Path, &Value) -> Result<()>,
         ) -> Result<(Value, Value)> {
+            self.execute(
+                binding,
+                scope,
+                || Ok(((), begin_stage()?)),
+                |_, selected, _| observe(selected),
+                |_, commit| finish_stage(commit),
+                refresh_owner_and_write,
+            )
+        }
+
+        fn execute<S, Cleanup: FnOnce() -> Result<()>>(
+            &self,
+            binding: impl FnOnce() -> Result<Value>,
+            scope: impl FnOnce() -> Result<Option<BTreeSet<String>>>,
+            begin: impl FnOnce() -> Result<(S, Cleanup)>,
+            observe: impl FnOnce(&mut S, &Fields<String>, &Value) -> Result<Fields<Option<String>>>,
+            finish: impl FnOnce(S, bool) -> Result<Value>,
+            refresh_owner_and_write: impl FnOnce(&Path, &Value) -> Result<()>,
+        ) -> Result<(Value, Value)> {
             let _shared = install_guard(self.root)?;
             let binding = binding()?;
             let state = if self.complete { "complete" } else { "resume" };
-            let record = read(self.index, &binding, state)?;
+            let mut record = read(self.index, &binding, state)?;
             let marker = self.root.join(MARKER);
             let _continuation = if invalidate_before_plan(self.complete) {
                 let writer = guard::acquire(self.root, self.home, self.semantics)?;
@@ -84,6 +120,7 @@ mod tests {
             };
             let scope = scope()?;
             let scoped = scope.is_some();
+            let required = record.take_required();
             let plan: PlanInputs = match record.plan(scope)? {
                 Plan::Values(value) => serde_json::from_value(value)?,
                 Plan::Wire(wire) => {
@@ -116,9 +153,9 @@ mod tests {
                     };
                     // Registration, build checks and directory creation can fail
                     // before the installer owns any temporary state.
-                    let cleanup = begin_stage()?;
+                    let (mut private, cleanup) = begin()?;
                     let result = (|| -> Result<_> {
-                        let verified = observe(&selected)?;
+                        let verified = observe(&mut private, &selected, &required)?;
                         let decision = decide_install(
                             &selected,
                             &verified,
@@ -126,19 +163,12 @@ mod tests {
                             self.complete,
                             scoped,
                         )?;
-                        let timing = finish_stage(decision.outcome.commit)?;
+                        let timing = finish(private, decision.outcome.commit)?;
                         Ok((decision, timing))
                     })();
                     // TemporaryDirectory exits before marker publication and lock release.
                     // Keep the primary error if cleanup also fails.
-                    match (result, cleanup()) {
-                        (Err(first), Err(last)) => {
-                            let cause = "During handling of the above exception, another exception occurred:";
-                            return Err(format!("{first}\n\n{cause}\n\n{last}").into());
-                        }
-                        (Err(e), _) | (_, Err(e)) => return Err(e),
-                        (Ok(staged), Ok(())) => staged,
-                    }
+                    super::finish(result, cleanup())?
                 }
             };
             if decision.outcome.write_marker {
@@ -414,6 +444,7 @@ mod tests {
                         registrations: &[],
                         required: &json!({}),
                         continuation: true,
+                        semantics: request.semantics,
                     };
                     Ok(observe_batch(&stage, selected)?.verified)
                 },
@@ -745,5 +776,426 @@ mod tests {
             )
         );
         Ok(())
+    }
+
+    impl Fixture {
+        fn payload(&self, rows: &[(&str, u8, &[u8])]) -> Result<PathBuf> {
+            use sha2::{Digest, Sha256};
+            let data = crate::actions_stage::runtime::tests::archive(rows);
+            let hash = format!("{:x}", Sha256::digest(&data));
+            let dir = self.root.join("build/lean-cache/shards/payload");
+            fs::create_dir_all(&dir)?;
+            let file = dir.join(format!("{hash}.tar.gz"));
+            fs::write(&file, data)?;
+            let mut index: Value = serde_json::from_slice(&fs::read(&self.index)?)?;
+            *index["entries"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap() = json!(hash);
+            fs::write(&self.index, serde_json::to_vec(&index)?)?;
+            Ok(file)
+        }
+
+        fn registered(complete: bool) -> Result<Self> {
+            let mut f = Self::new(complete)?;
+            let mut idx: Value = serde_json::from_slice(&fs::read(&f.index)?)?;
+            f.binding = json!({"schema":"lean-actions-shards-v1","mathlib":"m","os":"darwin",
+                "arch":"arm64","config":"c","execution":"e","producer_resume":"p","source_commit":"before"});
+            idx["binding"] = f.binding.clone();
+            fs::write(&f.index, serde_json::to_vec(&idx)?)?;
+            fs::write(
+                f.root.join("Meta/FILEMAP.toml"),
+                "[[files]]\npattern = 'Meta/ci-cache-paths.json'\n",
+            )?;
+            fs::write(
+                f.root.join("Meta/ci-cache-paths.json"),
+                r#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build/lib",".lake/build/bin"]}}"#,
+            )?;
+            Ok(f)
+        }
+
+        fn restore(
+            &self,
+            complete: bool,
+            strict: bool,
+            preparation: Option<&Path>,
+            check: impl FnOnce(&Path) -> Result<()>,
+        ) -> Result<(Value, Value)> {
+            use super::stage::Private;
+            use std::os::unix::process::ExitStatusExt;
+            let mut request = self.request(complete);
+            request.strict = strict;
+            let result = request.execute(
+                || Ok(self.binding.clone()),
+                || Ok(None),
+                || {
+                    self.held()?;
+                    Private::begin(&self.root, preparation, complete, request.semantics)
+                },
+                Private::observe,
+                |stage, commit| {
+                    stage.finish(commit, |build| {
+                        self.held()?;
+                        check(build)
+                    })
+                },
+                |path, binding| {
+                    self.held()?;
+                    assert!(!complete);
+                    let lake = preparation
+                        .map_or_else(|| self.root.join(".lake"), |p| p.join("native/.lake"));
+                    assert_no_private(&lake)?;
+                    super::marker::publish(
+                        &self.root,
+                        path,
+                        binding,
+                        &mut Vec::new(),
+                        |_| {
+                            Ok(std::process::Output {
+                                status: std::process::ExitStatus::from_raw(0),
+                                stderr: Vec::new(),
+                                stdout: b"after\n".to_vec(),
+                            })
+                        },
+                        |name| {
+                            Some(
+                                if name == "GITHUB_REF" {
+                                    "refs/heads/dev"
+                                } else {
+                                    "1"
+                                }
+                                .into(),
+                            )
+                        },
+                    )
+                },
+            );
+            self.released()?;
+            result
+        }
+    }
+
+    fn assert_no_private(lake: &Path) -> Result<()> {
+        for e in fs::read_dir(lake)? {
+            assert!(!e?.file_name().as_encoded_bytes().starts_with(b".shards-"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_replaces_empty_destination_after_reading_the_required_inventory() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::registered(true)?;
+        let lake = f.root.join(".lake");
+        let target = lake.join("build");
+        fs::create_dir_all(&target)?;
+        let old = fs::metadata(&target)?.ino();
+        f.payload(&[("lib/not-A.olean", b'0', b"other")])?;
+        let error = f
+            .restore(true, true, None, |_| panic!("missing required product"))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ValueError: Actions payload omits a required compiler or report output"
+        );
+        assert_no_private(&lake)?;
+        assert_eq!(fs::metadata(&target)?.ino(), old);
+        f.payload(&[("lib/A.olean", b'0', b"fresh")])?;
+        let mut staged = None;
+        let (result, receipt) = f.restore(true, true, None, |unpacked| {
+            staged = Some(fs::metadata(unpacked)?.ino());
+            let dir = unpacked.parent().unwrap();
+            assert!(
+                dir.file_name()
+                    .unwrap()
+                    .as_encoded_bytes()
+                    .starts_with(b".shards-")
+            );
+            assert_eq!(fs::metadata(dir)?.mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&target)?.ino(), old);
+            assert_eq!(fs::read(unpacked.join("lib/A.olean"))?, b"fresh");
+            Ok(())
+        })?;
+        assert_ne!(fs::metadata(&target)?.ino(), old);
+        assert_eq!(Some(fs::metadata(&target)?.ino()), staged);
+        assert_eq!(
+            fs::metadata(target.join("lib/A.olean"))?.mode() & 0o7777,
+            0o751
+        );
+        assert_eq!(fs::read(target.join("lib/A.olean"))?, b"fresh");
+        assert_eq!(fs::read(&f.marker)?, b"stale");
+        assert_eq!(
+            result,
+            json!({"available":1,"requested":1,"missing":[],"complete":true})
+        );
+        assert_eq!(receipt["status"], "restore");
+        assert!(receipt["extract_seconds"].is_f64() && receipt["install_seconds"].is_f64());
+        assert_no_private(&lake)
+    }
+
+    #[test]
+    fn resume_preflights_before_replacement_then_publishes_only_the_new_owner() -> Result<()> {
+        let f = Fixture::registered(false)?;
+        let lake = f.root.join(".lake");
+        let lib = lake.join("build/lib");
+        fs::create_dir_all(&lib)?;
+        fs::write(lib.join("A.olean"), b"old")?;
+        fs::write(lib.join("unchanged"), b"other")?;
+        fs::create_dir(lib.join("B.olean"))?;
+        f.payload(&[
+            ("lib/A.olean", b'0', b"new"),
+            ("lib/B.olean", b'0', b"added"),
+        ])?;
+        let failed = f.restore(false, false, None, |_| Ok(())).unwrap_err();
+        assert!(
+            failed
+                .to_string()
+                .contains("conflicts with a local artifact path")
+        );
+        assert_eq!(fs::read(lib.join("A.olean"))?, b"old");
+        assert!(!f.marker.exists());
+        assert_no_private(&lake)?;
+        fs::remove_dir(lib.join("B.olean"))?;
+        let (result, _) = f.restore(false, false, None, |_| Ok(()))?;
+        assert_eq!(result["available"], 1);
+        assert_eq!(result["complete"], false);
+        assert_eq!(fs::read(lib.join("A.olean"))?, b"new");
+        assert_eq!(fs::read(lib.join("B.olean"))?, b"added");
+        assert_eq!(fs::read(lib.join("unchanged"))?, b"other");
+        let marker: Value = serde_json::from_slice(&fs::read(&f.marker)?)?;
+        assert_eq!(marker["binding"], f.binding);
+        assert_eq!(marker["owner"]["commit"], "after");
+        assert_no_private(&lake)
+    }
+
+    #[test]
+    fn bad_registration_precedes_directory_and_target_checks() -> Result<()> {
+        let f = Fixture::registered(true)?;
+        let lake = f.root.join(".lake");
+        let manifest = f.root.join("Meta/ci-cache-paths.json");
+        let good = fs::read(&manifest)?;
+        fs::write(&manifest, "{}")?;
+        let failure = || {
+            f.restore(true, false, None, |_| {
+                panic!("must not reach product check")
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(failure().contains("CachePathRegistrationError"));
+        assert!(!lake.exists());
+        std::os::unix::fs::symlink("missing", &lake)?;
+        assert!(failure().contains("CachePathRegistrationError"));
+        fs::write(&manifest, &good)?;
+        assert_eq!(
+            failure(),
+            "ValueError: Actions shards require a private build"
+        );
+        fs::remove_file(&lake)?;
+        fs::create_dir(&lake)?;
+        let target = lake.join("build");
+        std::os::unix::fs::symlink("missing", &target)?;
+        assert_eq!(
+            failure(),
+            "ValueError: Actions shards require a private build directory"
+        );
+        assert!(target.is_symlink());
+        fs::remove_file(&target)?;
+        fs::create_dir(&target)?;
+        fs::write(target.join("old"), "old")?;
+        assert_eq!(
+            failure(),
+            "ValueError: Actions shards require an empty build destination"
+        );
+        assert_eq!(fs::read(target.join("old"))?, b"old");
+        assert_no_private(&lake)
+    }
+
+    #[test]
+    fn preparation_isolated_from_the_workspace_and_retry_uses_the_bundled_payload() -> Result<()> {
+        let f = Fixture::registered(true)?;
+        let workspace = f.root.join(".lake/build");
+        fs::create_dir_all(&workspace)?;
+        fs::write(workspace.join("keep"), b"keep")?;
+        let prep = f.root.join("preparation");
+        let lake = prep.join("native/.lake");
+        fs::create_dir_all(prep.join("shards"))?;
+        let payload = f.payload(&[("lib/A.olean", b'0', b"from prep")])?;
+        let bundled = prep.join("shards").join(payload.file_name().unwrap());
+        fs::write(&bundled, b"corrupt")?;
+        let failure = f
+            .restore(true, true, Some(&prep), |_| unreachable!())
+            .unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("bundled preparation shard SHA-256 mismatch")
+        );
+        assert!(!lake.join("build").exists());
+        assert_no_private(&lake)?;
+        fs::rename(payload, bundled)?;
+        f.restore(true, true, Some(&prep), |_| Ok(()))?;
+        assert_eq!(fs::read(lake.join("build/lib/A.olean"))?, b"from prep");
+        assert_eq!(fs::read(workspace.join("keep"))?, b"keep");
+        assert!(!workspace.join("lib").exists());
+        assert_no_private(&lake)
+    }
+
+    #[test]
+    fn verified_empty_or_retired_payload_does_not_create_or_replace_a_build() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::registered(true)?;
+        let lake = f.root.join(".lake");
+        let build = lake.join("build");
+        let mut idx: Value = serde_json::from_slice(&fs::read(&f.index)?)?;
+        idx["entries"]["extras"] = json!("e".repeat(64));
+        idx["fingerprints"]["extras"] = json!("f".repeat(64));
+        let mut probe = |rows: &[(&str, u8, &[u8])]| -> Result<()> {
+            let file = f.payload(rows)?;
+            idx["entries"]["extras"] = json!(
+                file.file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches(".tar")
+            );
+            fs::write(&f.index, serde_json::to_vec(&idx)?)?;
+            Ok(())
+        };
+        // Without required outputs the extras entry can verify without
+        // materializing a file. The required group's payload is absent.
+        probe(&[])?;
+        for exists in [false, true] {
+            let before = if exists {
+                fs::create_dir(&build)?;
+                Some(fs::metadata(&build)?.ino())
+            } else {
+                None
+            };
+            let (result, _) = f.restore(true, false, None, |_| panic!("no unpacked directory"))?;
+            assert_eq!(result["available"], 1);
+            assert_eq!(result["complete"], false);
+            assert_eq!(fs::metadata(&build).ok().map(|m| m.ino()), before);
+            assert_no_private(&lake)?;
+        }
+        fs::remove_dir(&build)?;
+        probe(&[("lean-inspector/inputs.json", b'0', b"retired")])?;
+        let err = f.restore(true, true, None, |_| unreachable!()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ValueError: invalid archived Actions shard path: lean-inspector/inputs.json"
+        );
+        fs::write(
+            f.root.join("Meta/ci-cache-paths.json"),
+            r#"{"schema_version":1,"layers":{"dependency":null,"project":[".lake/build/lean-inspector"]}}"#,
+        )?;
+        let (result, _) = f.restore(true, false, None, |_| unreachable!())?;
+        assert_eq!(result["available"], 1);
+        assert!(!build.exists());
+        assert_no_private(&lake)
+    }
+
+    #[test]
+    fn strict_miss_suppresses_product_checks_but_does_not_skip_the_target_guard() -> Result<()> {
+        let f = Fixture::registered(true)?;
+        f.payload(&[
+            ("lib/A.olean", b'0', b"valid"),
+            ("bin/run", b'0', b"\xcf\xfa\xed\xfe"),
+        ])?;
+        let mut idx: Value = serde_json::from_slice(&fs::read(&f.index)?)?;
+        idx["entries"]["extras"] = json!("e".repeat(64));
+        idx["fingerprints"]["extras"] = json!("f".repeat(64));
+        fs::write(&f.index, serde_json::to_vec(&idx)?)?;
+        let lake = f.root.join(".lake");
+        let build = lake.join("build");
+        let (result, _) = f.restore(true, true, None, |_| {
+            panic!("strict rejection checked products")
+        })?;
+        assert_eq!(result["available"], 0);
+        assert!(!build.exists());
+        let error = f
+            .restore(true, false, None, |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("ValueError: foreign native Lake product for "));
+        assert!(error.ends_with(": bin/run"));
+        assert_no_private(&lake)?;
+        f.payload(&[("lib/A.olean", b'0', b"valid")])?;
+        assert!(!build.exists());
+        let (result, _) = f.restore(true, false, None, |_| Ok(()))?;
+        assert_eq!(result["available"], 1);
+        assert_eq!(fs::read(build.join("lib/A.olean"))?, b"valid");
+        let blocked = f.restore(true, true, None, |_| unreachable!()).unwrap_err();
+        assert_eq!(
+            blocked.to_string(),
+            "ValueError: Actions shards require an empty build destination"
+        );
+        assert_no_private(&lake)
+    }
+
+    #[test]
+    fn failed_cleanup_after_complete_commit_leaves_the_new_build_and_prevents_overwrite()
+    -> Result<()> {
+        use super::stage::Private;
+        let f = Fixture::registered(true)?;
+        f.payload(&[("lib/A.olean", b'0', b"installed")])?;
+        let result = f.request(true).execute(
+            || Ok(f.binding.clone()),
+            || Ok(None),
+            || {
+                let (private, cleanup) =
+                    Private::begin(&f.root, None, true, guard::Resolve::Python314)?;
+                Ok((private, || {
+                    cleanup()?;
+                    f.held()?;
+                    Err("cleanup".into())
+                }))
+            },
+            Private::observe,
+            |stage, commit| stage.finish(commit, |_| Ok(())),
+            |_, _| panic!("unexpected marker"),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "cleanup");
+        f.released()?;
+        let build = f.root.join(".lake/build");
+        assert_eq!(fs::read(build.join("lib/A.olean"))?, b"installed");
+        let error = f.restore(true, true, None, |_| unreachable!()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ValueError: Actions shards require an empty build destination"
+        );
+        fs::rename(&build, f.root.join("previous"))?;
+        f.restore(true, true, None, |_| Ok(()))?;
+        assert_eq!(fs::read(build.join("lib/A.olean"))?, b"installed");
+        Ok(())
+    }
+
+    #[test]
+    fn resume_rejects_foreign_products_before_moving_existing_outputs() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::registered(false)?;
+        let lake = f.root.join(".lake");
+        let dst = lake.join("build/lib/plugin.so.1");
+        fs::create_dir_all(dst.parent().unwrap())?;
+        fs::write(&dst, b"old")?;
+        let inode = fs::metadata(&dst)?.ino();
+        f.payload(&[("lib/plugin.so.1", b'0', b"\xcf\xfa\xed\xfe")])?;
+        let error = f
+            .restore(false, false, None, |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("ValueError: foreign native Lake product for "));
+        assert!(error.ends_with(": lib/plugin.so.1"));
+        assert_eq!(fs::metadata(&dst)?.ino(), inode);
+        assert_eq!(fs::read(&dst)?, b"old");
+        assert!(!f.marker.exists());
+        assert_no_private(&lake)?;
+        f.payload(&[("lib/plugin.so.1", b'0', b"recovered")])?;
+        f.restore(false, false, None, |_| Ok(()))?;
+        assert_eq!(fs::read(&dst)?, b"recovered");
+        assert!(f.marker.is_file());
+        assert_no_private(&lake)
     }
 }

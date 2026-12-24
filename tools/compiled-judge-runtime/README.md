@@ -69,7 +69,9 @@ The command checks both Cargo locks, builds the pinned assembler and programs,
 then compares both executable members and their declared digests with the
 fresh builds. It checks both Inspector Lean files and both Python adapters
 individually against their Git blobs and verifies the recorded revisions
-and file list before creating the `candidate` directory.
+and file list. Before creating the candidate directory it verifies that the
+archive contains one regular 0644 shard reader matching the pinned digest,
+original source and installed file record.
 It contains `worker.tar.gz` and a separate `build.json` with the source
 revisions, platform, lock digests, program provenance and archive digest.
 The record describes a local build and supplies no publication credentials.

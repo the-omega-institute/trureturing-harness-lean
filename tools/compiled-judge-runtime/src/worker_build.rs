@@ -53,7 +53,7 @@ mod native {
     }
 
     const WORKER: Source = Source {
-        revision: "666f8453fdc4d1d86e10e4200265a835b13e0b6d",
+        revision: "52543011296acff3d4aebf52dc896917e5804ca5",
         lock: "fda3a0425d0f07eca46a3f0b4c15357c7ce056860fa8f176558e3539253ac0ad",
         project: "tools/compiled-judge-runtime",
         paths: &["tools/compiled-judge-runtime"],
@@ -61,7 +61,7 @@ mod native {
     };
 
     const PUBLICATION: Source = Source {
-        revision: "f7fcbed6aab6e9026b0165c60d8f1b657ff0de64",
+        revision: "af457969f92d9d6fd9567bfc79b7ab618bf699c3",
         lock: "c68a992934f7b943cf17edd24e8cc40c2dd95e6daf90f1fe4e41977b6292e053",
         project: "compiler-cache",
         paths: &[
@@ -127,9 +127,14 @@ mod native {
         Ok([inspector?, lakefile?, materials?, native?])
     }
 
-    fn verify(reader: impl Read, binaries: &[String; 2], sources: &[String; 4]) -> Result<Value> {
+    fn verify(
+        reader: impl Read,
+        binaries: &[String; 2],
+        sources: &[String; 4],
+        expected_shard: &str,
+    ) -> Result<Value> {
         let mut archive = tar::Archive::new(reader);
-        let mut actual = [None, None, None, None, None, None];
+        let mut actual = [None, None, None, None, None, None, None];
         let mut provenance: Option<Value> = None;
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -141,12 +146,16 @@ mod native {
                 INSPECTOR_FILES[1],
                 INSPECTOR_FILES[2],
                 INSPECTOR_FILES[3],
+                SHARD_FILE,
                 "provenance.json",
             ]
             .iter()
             .position(|key| path == Path::new(key)) else {
                 continue;
             };
+            if index == 6 && entry.header().mode()? != 0o644 {
+                return Err("unexpected Report shard reader permissions".into());
+            }
             let metadata = index == actual.len();
             let seen = if metadata {
                 provenance.is_some()
@@ -192,6 +201,14 @@ mod native {
         ) {
             return Err("Report worker Python adapters differ from the pinned sources".into());
         }
+        let shard = &record["shard_reader"];
+        if !paired(
+            actual[6].as_deref() == Some(expected_shard),
+            shard["original_sha256"] == SHARD_INPUT && shard["installed_sha256"] == expected_shard,
+            shard["revision"] == REVISION && shard["files"] == json!([SHARD_FILE]),
+        ) {
+            return Err("Report shard reader differs from the pinned adapter".into());
+        }
         Ok(record)
     }
 
@@ -223,7 +240,7 @@ mod native {
         }
         let mut gzip = GzDecoder::new(File::open(&archive)?);
         let sources = inspector_hashes(tools, &root)?;
-        let provenance = verify(&mut gzip, &hashes, &sources)?;
+        let provenance = verify(&mut gzip, &hashes, &sources, SHARD_OUTPUT)?;
         io::copy(&mut gzip, &mut io::sink())?;
         let evidence = json!({
             "worker": {"revision": WORKER.revision, "cargo_lock_sha256": WORKER.lock},
@@ -273,7 +290,10 @@ mod native {
         fn requires_unique_executable_members_and_consistent_provenance() -> Result<()> {
             let r = digest(&b"runtime"[..])?;
             let p = digest(&b"publication"[..])?;
+            let shard = digest(&b"reader"[..])?;
             let doc = json!({
+                "shard_reader": {"revision": REVISION, "files": [SHARD_FILE],
+                    "original_sha256": SHARD_INPUT, "installed_sha256": shard},
                 "revision": REVISION,
                 "inspector": {"revision": REVISION, "files": INSPECTOR_FILES},
                 "native_sha256":{(RUNTIME):r, (PUBLISHER):p}
@@ -286,7 +306,7 @@ mod native {
                 digest(&b"native"[..])?,
             ];
             let bytes = serde_json::to_vec(&doc)?;
-            let rows: [(&str, &[u8], u32); 7] = [
+            let rows: [(&str, &[u8], u32); 8] = [
                 (RUNTIME, b"runtime", 0o755),
                 (PUBLISHER, b"publication", 0o755),
                 ("provenance.json", &bytes, 0o644),
@@ -298,9 +318,10 @@ mod native {
                 ("tools/lean-inspector/Inspector.lean", b"inspector", 0o644),
                 ("tools/lean-inspector/materials.py", b"materials", 0o644),
                 ("tools/lean-inspector/native.py", b"native", 0o644),
+                (SHARD_FILE, b"reader", 0o644),
             ];
             let inspect = |items: &[(&str, &[u8], u32)]| {
-                verify(archive(items)?.as_slice(), &binaries, &sources)
+                verify(archive(items)?.as_slice(), &binaries, &sources, &shard)
             };
             assert_eq!(inspect(&rows)?, doc);
             for i in 0..rows.len() {
@@ -311,7 +332,10 @@ mod native {
                 duplicate.push(rows[i]);
                 assert!(inspect(&duplicate).is_err());
             }
-            for i in [0, 1, 3, 4, 5, 6] {
+            let mut executable = rows;
+            executable[7].2 = 0o755;
+            assert!(inspect(&executable).is_err());
+            for i in [0, 1, 3, 4, 5, 6, 7] {
                 let mut altered = rows;
                 altered[i].1 = b"other";
                 assert!(inspect(&altered).is_err(), "accepted altered {}", rows[i].0);
@@ -324,6 +348,10 @@ mod native {
             for (pointer, value) in [
                 ("/native_sha256", json!({})),
                 ("/revision", json!("stale")),
+                ("/shard_reader/revision", json!("stale")),
+                ("/shard_reader/files", json!([])),
+                ("/shard_reader/original_sha256", json!("stale")),
+                ("/shard_reader/installed_sha256", json!("stale")),
                 ("/inspector/revision", json!("stale")),
                 ("/inspector/files", json!(&INSPECTOR_FILES[..2])),
                 ("/inspector/files", json!(&INSPECTOR_FILES[2..])),

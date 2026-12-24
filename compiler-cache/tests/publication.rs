@@ -452,6 +452,34 @@ fn missing_zip_end_record_is_private_to_paired_workers() {
     req["worker_os_errors"] = json!(true);
     req["worker_trace_errors"] = json!(true);
     assert_eq!(invoke(&req), detail);
+    // A damaged outer trailer with an intact, stored inner directory
+    // used to report an invalid member set even to the paired worker.
+    let mut nested = Vec::from(*b"PK\x05\x06");
+    nested.resize(22, 0);
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("raw-lean-report.json.materials.zip", stored)
+        .unwrap();
+    zip.write_all(&nested).unwrap();
+    let data = zip.finish().unwrap().into_inner();
+    fs::write(modules.join("A.zip"), &data[..data.len() - 4]).unwrap();
+    assert_eq!(invoke(&req), detail);
+    for disabled in [json!(false), json!("true"), json!(1), Value::Null] {
+        req["worker_zip_errors"] = disabled;
+        rejects(
+            run("pack-report-shard", &[], &req),
+            1,
+            "invalid native artifact members",
+        );
+    }
+    req.as_object_mut().unwrap().remove("worker_zip_errors");
+    rejects(
+        run("pack-report-shard", &[], &req),
+        1,
+        "invalid native artifact members",
+    );
+    assert_eq!(fs::read(&out).unwrap(), b"prior");
     fs::remove_dir_all(root).unwrap();
 }
 

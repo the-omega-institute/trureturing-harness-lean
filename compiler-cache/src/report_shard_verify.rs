@@ -46,6 +46,31 @@ fn member_type(outer: bool, directory: bool, kind: u32) -> bool {
         }
 }
 
+// An older directory can belong to the embedded materials. Only classify
+// the last record the decoder actually read, never an assumed outer offset.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (disks == 0 && entries > 0 && entries < 65535 && entries == total
+        && size >= 46 * (entries as int) && size < 4294967295
+        && offset < 4294967295 && offset + size <= end),
+))]
+fn ordinary_directory(
+    disks: u32,
+    entries: u16,
+    total: u16,
+    size: u32,
+    offset: u32,
+    end: u64,
+) -> bool {
+    disks == 0
+        && entries > 0
+        && entries < u16::MAX
+        && entries == total
+        && size >= 46 * u32::from(entries)
+        && size != u32::MAX
+        && offset != u32::MAX
+        && u64::from(offset) + u64::from(size) <= end
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{lake_hash, member_type, obligation_matches};
@@ -54,12 +79,14 @@ pub(crate) mod runtime {
     use crate::inspector_prepare::runtime::{FileError, read_json};
     use crate::{inspector_material, inspector_rows};
     use serde_json::Value;
+    use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File};
     use std::io::{self, Read, Seek};
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
-    use zip::ZipArchive;
+    use std::rc::Rc;
+    use zip::{ZipArchive, result::ZipError};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -169,15 +196,113 @@ pub(crate) mod runtime {
         Ok(())
     }
 
+    // zip 9.9 may try an earlier EOCD after a malformed one. Observe its
+    // own reads during open, with no second pass over the report or spool.
+    #[derive(Clone, Copy, Default)]
+    enum Directory {
+        #[default]
+        Done,
+        Tail,
+        Header(u64),
+        Short,
+        BadMagic,
+    }
+
+    impl Directory {
+        fn observe(self, at: u64, bytes: &[u8], end: u64) -> Self {
+            if let Self::Header(offset) = self {
+                let Some(magic) = offset
+                    .checked_sub(at)
+                    .and_then(|i| bytes.get(i as usize..))
+                    .and_then(|rest| rest.get(..4))
+                else {
+                    return self;
+                };
+                return if magic == b"PK\x01\x02" {
+                    Self::Done
+                } else {
+                    Self::BadMagic
+                };
+            }
+            if !matches!(self, Self::Tail) || at + bytes.len() as u64 != end {
+                return self;
+            }
+            // Match the reader's unambiguous no-comment record first. A
+            // signature in its fields must not count as a truncated trailer.
+            let Some(record) = bytes
+                .len()
+                .checked_sub(22)
+                .map(|i| &bytes[i..])
+                .filter(|e| e.starts_with(b"PK\x05\x06") && e.ends_with(&[0, 0]))
+            else {
+                return if bytes
+                    .windows(4)
+                    .rposition(|w| w == b"PK\x05\x06")
+                    .is_some_and(|i| bytes.len() - i < 22)
+                {
+                    Self::Short
+                } else {
+                    Self::Done
+                };
+            };
+            let word = |i| u16::from_le_bytes([record[i], record[i + 1]]);
+            let long =
+                |i| u32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
+            let size = long(12);
+            if super::ordinary_directory(long(4), word(8), word(10), size, long(16), end - 22) {
+                Self::Header(end - 22 - u64::from(size)).observe(at, bytes, end)
+            } else {
+                Self::Done
+            }
+        }
+
+        fn cause(self) -> Option<&'static str> {
+            match self {
+                Self::Short => Some("File is not a zip file"),
+                Self::BadMagic => Some("Bad magic number for central directory"),
+                _ => None,
+            }
+        }
+    }
+
+    struct ZipInput {
+        file: File,
+        position: u64,
+        end: u64,
+        directory: Option<Rc<Cell<Directory>>>,
+    }
+
+    impl Seek for ZipInput {
+        fn seek(&mut self, from: io::SeekFrom) -> io::Result<u64> {
+            self.position = self.file.seek(from)?;
+            if matches!(from, io::SeekFrom::End(0)) {
+                self.end = self.position;
+            }
+            Ok(self.position)
+        }
+    }
+
+    impl Read for ZipInput {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.file.read(buf)?;
+            if let Some(state) = &self.directory {
+                state.set(state.get().observe(self.position, &buf[..count], self.end));
+            }
+            self.position += count as u64;
+            Ok(count)
+        }
+    }
+
     struct Bundle {
         file: File,
-        zip: ZipArchive<File>,
+        zip: ZipArchive<ZipInput>,
+        directory: Option<Directory>,
     }
 
     #[derive(Debug)]
     pub(crate) struct ZipDecode {
         module: String,
-        error: zip::result::ZipError,
+        cause: String,
     }
 
     impl std::fmt::Display for ZipDecode {
@@ -188,35 +313,113 @@ pub(crate) mod runtime {
 
     impl std::error::Error for ZipDecode {}
 
+    type Failure = Box<dyn std::error::Error>;
+
     impl ZipDecode {
-        pub(crate) fn cause(&self) -> Option<&'static str> {
-            // Only the pinned decoder's missing end record has this diagnostic.
-            // Other directory errors and member failures have distinct causes.
-            match &self.error {
-                zip::result::ZipError::InvalidArchive(reason)
-                    if reason == "Could not find EOCD" =>
-                {
-                    Some("File is not a zip file")
-                }
-                _ => None,
+        pub(crate) fn cause(&self) -> &str {
+            &self.cause
+        }
+
+        fn diagnostic(name: &str, cause: impl Into<String>) -> Failure {
+            Box::new(Self {
+                module: name.to_owned(),
+                cause: cause.into(),
+            })
+        }
+
+        fn member(name: &str, error: ZipError) -> Failure {
+            if matches!(error, ZipError::InvalidArchive(ref reason) if reason == "Invalid local file header")
+            {
+                return Self::diagnostic(name, "Bad magic number for file header");
             }
+            format!("invalid report ZIP for {name}").into()
+        }
+
+        fn stream(name: &str, key: &str, error: io::Error) -> Failure {
+            // The pinned CRC reader emits this exact InvalidData on EOF.
+            if error.kind() == io::ErrorKind::InvalidData && error.to_string() == "Invalid checksum"
+            {
+                return Self::diagnostic(name, format!("Bad CRC-32 for file '{key}'"));
+            }
+            Box::new(FileError::stream(
+                error,
+                format!("invalid report ZIP for {name}"),
+            ))
         }
     }
 
+    fn bytes_repr(bytes: &[u8]) -> String {
+        let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
+            b'"'
+        } else {
+            b'\''
+        };
+        let mut text = String::from("b");
+        text.push(quote as char);
+        for &b in bytes {
+            if matches!(b, b'\'' | b'"') && b != quote {
+                text.push(b as char);
+            } else {
+                text.extend(std::ascii::escape_default(b).map(char::from));
+            }
+        }
+        text.push(quote as char);
+        text
+    }
+
     impl Bundle {
-        fn open(file: File, name: &str) -> Result<Self> {
-            let zip = ZipArchive::new(file.try_clone()?).map_err(|error| ZipDecode {
-                module: name.to_owned(),
-                error,
+        fn open(file: File, name: &str, paired: bool) -> Result<Self> {
+            let directory = paired.then(|| Rc::new(Cell::new(Directory::Tail)));
+            let zip = ZipArchive::new(ZipInput {
+                file: file.try_clone()?,
+                position: 0,
+                end: 0,
+                directory: directory.clone(),
+            });
+            let directory = directory.map(|d| d.take());
+            let zip = zip.map_err(|error| {
+                if let ZipError::InvalidArchive(reason) = error {
+                    if let Some(cause) = directory.and_then(Directory::cause) {
+                        return ZipDecode::diagnostic(name, cause);
+                    }
+                    if reason == "Invalid Central Directory header" {
+                        return ZipDecode::diagnostic(
+                            name,
+                            "Bad magic number for central directory",
+                        );
+                    }
+                    if reason == "Could not find EOCD" {
+                        return ZipDecode::diagnostic(name, "File is not a zip file");
+                    }
+                }
+                Failure::from(format!("invalid report ZIP for {name}"))
             })?;
-            Ok(Self { file, zip })
+            Ok(Self {
+                file,
+                zip,
+                directory,
+            })
         }
 
         fn check_type(&mut self, key: &str, outer: bool, name: &str) -> Result<()> {
-            let entry = self
-                .zip
-                .by_name_raw(key.as_bytes())
-                .map_err(|_| format!("invalid report ZIP for {name}"))?;
+            // The paired reader checks every central entry before opening
+            // any local header. A later header must not mask an earlier CRC.
+            let raw;
+            let entry = if self.directory.is_some() {
+                let index = self
+                    .zip
+                    .index_for_name_raw(key.as_bytes())
+                    .ok_or_else(|| format!("invalid report ZIP for {name}"))?;
+                self.zip
+                    .by_index_data(index)
+                    .map_err(|e| ZipDecode::member(name, e))?
+            } else {
+                raw = self
+                    .zip
+                    .by_name_raw(key.as_bytes())
+                    .map_err(|e| ZipDecode::member(name, e))?;
+                raw.entry()
+            };
             let kind = (entry.external_attributes() >> 16) & 0o170000;
             if !member_type(outer, key.ends_with('/'), kind) {
                 return Err(if outer {
@@ -244,7 +447,10 @@ pub(crate) mod runtime {
             work: impl FnOnce(&mut dyn Read) -> Result<T>,
         ) -> Result<T> {
             let invalid = || format!("invalid report ZIP for {name}");
-            let mut entry = self.zip.by_name(key).map_err(|_| invalid())?;
+            let mut entry = self
+                .zip
+                .by_name(key)
+                .map_err(|e| ZipDecode::member(name, e))?;
             // ZipFile.open compares the local name to the central-directory name.
             let offset = entry.header_start();
             let mut local = [0u8; 30];
@@ -257,10 +463,16 @@ pub(crate) mod runtime {
                 .read_exact_at(&mut bytes, offset.checked_add(30).ok_or_else(invalid)?)
                 .map_err(|_| invalid())?;
             if bytes != key.as_bytes() {
-                return Err(invalid().into());
+                return Err(ZipDecode::diagnostic(
+                    name,
+                    format!(
+                        "File name in directory '{key}' and header {} differ.",
+                        bytes_repr(&bytes)
+                    ),
+                ));
             }
             let result = work(&mut entry).map_err(|e| match e.downcast::<io::Error>() {
-                Ok(io) => Box::new(FileError::stream(*io, invalid())) as Box<dyn std::error::Error>,
+                Ok(io) => ZipDecode::stream(name, key, *io),
                 Err(other) => other,
             })?;
             if entry.read(&mut [0]).map_err(|_| invalid())? != 0 {
@@ -277,9 +489,9 @@ pub(crate) mod runtime {
             })
         }
 
-        fn outer(path: &Path, name: &str) -> Result<Self> {
+        fn outer(path: &Path, name: &str, paired: bool) -> Result<Self> {
             let file = File::open(path).map_err(|e| FileError::reading(e, path))?;
-            let mut bundle = Self::open(file, name)?;
+            let mut bundle = Self::open(file, name, paired)?;
             let expected = [RAW, MATERIALS, ORIGIN];
             if bundle.zip.has_duplicate_names()
                 || bundle.zip.len() != expected.len()
@@ -288,6 +500,9 @@ pub(crate) mod runtime {
                     .file_names()
                     .any(|key| !key.is_ok_and(|s| expected.contains(&s.as_ref())))
             {
+                if let Some(cause) = bundle.directory.and_then(Directory::cause) {
+                    return Err(ZipDecode::diagnostic(name, cause));
+                }
                 return Err("invalid native artifact members".into());
             }
             for key in expected {
@@ -296,8 +511,8 @@ pub(crate) mod runtime {
             Ok(bundle)
         }
 
-        fn unpack(path: &Path, name: &str) -> Result<(Vec<u8>, Self, Vec<u8>)> {
-            let mut bundle = Self::outer(path, name)?;
+        fn unpack(path: &Path, name: &str, paired: bool) -> Result<(Vec<u8>, Self, Vec<u8>)> {
+            let mut bundle = Self::outer(path, name, paired)?;
             let raw = bundle.document(RAW, name)?;
             let temp =
                 std::env::temp_dir().join(format!("report-materials-{}", uuid::Uuid::new_v4()));
@@ -315,7 +530,7 @@ pub(crate) mod runtime {
             })?;
             let origin = bundle.document(ORIGIN, name)?;
             spool.rewind()?;
-            let materials = Self::open(spool, name)?;
+            let materials = Self::open(spool, name, paired)?;
             if materials.zip.has_duplicate_names() {
                 return Err("duplicate, missing, or unreferenced material".into());
             }
@@ -561,7 +776,7 @@ pub(crate) mod runtime {
     /// Return the claimed Lake artifact hash and the authenticated projection.
     /// The shard caller submits the ZIP and its trace to ModuleArtifactHashes.
     pub(crate) fn provenance(path: &Path, name: &str) -> Result<Value> {
-        let mut bundle = Bundle::outer(path, name)?;
+        let mut bundle = Bundle::outer(path, name, false)?;
         read_json(&bundle.document(ORIGIN, name)?)
     }
 
@@ -571,6 +786,7 @@ pub(crate) mod runtime {
         name: &str,
         source: &Path,
         utility: Option<&Value>,
+        paired: bool,
     ) -> Result<(String, Value)> {
         let directory = build.join("lean-inspector/modules");
         let hash = trace(&directory, name)?;
@@ -583,7 +799,7 @@ pub(crate) mod runtime {
             return Err(format!("unsafe report source: {}", path.display()).into());
         }
         let (raw, mut materials, origin) =
-            Bundle::unpack(&directory.join(format!("{name}.zip")), name)?;
+            Bundle::unpack(&directory.join(format!("{name}.zip")), name, paired)?;
         let mismatch = || format!("report differs from the current module or source: {name}");
         let (row, _) = inspector_rows::validated_row(&raw)
             .map_err(|e| report_error(&raw, materials.zip.is_empty(), name, e))?;
@@ -638,7 +854,14 @@ pub(crate) mod runtime {
             }
 
             fn check(&self, utility: Option<&Value>) -> Result<(String, Value)> {
-                verify_report(&self.root, &self.root, "A", Path::new("A.lean"), utility)
+                verify_report(
+                    &self.root,
+                    &self.root,
+                    "A",
+                    Path::new("A.lean"),
+                    utility,
+                    true,
+                )
             }
 
             fn row(&self) -> Result<Value> {
@@ -696,7 +919,7 @@ pub(crate) mod runtime {
                 assert_eq!(error.to_string(), "invalid report ZIP for A");
                 assert_eq!(
                     error.downcast_ref::<ZipDecode>().unwrap().cause(),
-                    Some("File is not a zip file")
+                    "File is not a zip file"
                 );
             }
             f.write(f.row()?, None, false)?;
@@ -710,9 +933,136 @@ pub(crate) mod runtime {
             assert_eq!(error.to_string(), "invalid report ZIP for A");
             assert_eq!(
                 error.downcast_ref::<ZipDecode>().unwrap().cause(),
-                Some("File is not a zip file")
+                "File is not a zip file"
             );
             f.write(f.row()?, None, false)?;
+            f.check(None)?;
+            Ok(())
+        }
+
+        fn directory_start(data: &[u8]) -> usize {
+            let record = &data[data.len() - 22..];
+            assert!(record.starts_with(b"PK\x05\x06"));
+            u32::from_le_bytes(record[16..20].try_into().unwrap()) as usize
+        }
+
+        #[test]
+        fn rejected_outer_directory_does_not_lose_its_cause_to_the_embedded_zip() -> Result<()> {
+            let f = Fixture::new()?;
+            f.write(f.row()?, None, false)?;
+            let path = f.modules.join("A.zip");
+            let data = fs::read(&path)?;
+            let mut damaged = data.clone();
+            damaged[directory_start(&data)] ^= 1;
+            for (input, cause) in [
+                (&data[..data.len() - 4], Some("File is not a zip file")),
+                (&damaged[..], Some("Bad magic number for central directory")),
+                // Without an outer signature the reference reader also sees the inner ZIP.
+                (&data[..data.len() - 22], None),
+            ] {
+                fs::write(&path, input)?;
+                for paired in [false, true] {
+                    let error = Bundle::unpack(&path, "A", paired).err().unwrap();
+                    let actual = error.downcast_ref::<ZipDecode>().map(ZipDecode::cause);
+                    assert_eq!(actual, cause.filter(|_| paired));
+                    assert_eq!(
+                        error.to_string(),
+                        if actual.is_some() {
+                            "invalid report ZIP for A"
+                        } else {
+                            "invalid native artifact members"
+                        }
+                    );
+                }
+            }
+            fs::write(path, data)?;
+            f.check(None)?;
+            Ok(())
+        }
+
+        #[test]
+        fn member_diagnostics_use_the_original_name_and_decoder_failure() -> Result<()> {
+            let f = Fixture::new()?;
+            f.write(f.row()?, None, false)?;
+            let path = f.modules.join("A.zip");
+            let data = fs::read(&path)?;
+            let second = directory_start(&data) + 46 + RAW.len();
+            for (offset, cause) in [
+                (second, "Bad magic number for central directory"),
+                (0, "Bad magic number for file header"),
+                (
+                    30,
+                    "File name in directory 'raw-lean-report.json' and header b'saw-lean-report.json' differ.",
+                ),
+                (
+                    directory_start(&data) + 16,
+                    "Bad CRC-32 for file 'raw-lean-report.json'",
+                ),
+            ] {
+                let mut bad = data.clone();
+                bad[offset] ^= 1;
+                fs::write(&path, bad)?;
+                let error = f.check(None).unwrap_err();
+                assert_eq!(error.downcast_ref::<ZipDecode>().unwrap().cause(), cause);
+            }
+            let mut double = data.clone();
+            double[directory_start(&data) + 16] ^= 1;
+            let last = double.windows(4).rposition(|w| w == b"PK\x03\x04").unwrap();
+            double[last] ^= 1;
+            fs::write(&path, double)?;
+            let error = f.check(None).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ZipDecode>().unwrap().cause(),
+                "Bad CRC-32 for file 'raw-lean-report.json'"
+            );
+            assert_eq!(bytes_repr(b"'\t\n\\\xff"), "b\"'\\t\\n\\\\\\xff\"");
+            assert_eq!(bytes_repr(b"'\""), "b'\\'\"'");
+            fs::write(path, data)?;
+            f.check(None)?;
+            Ok(())
+        }
+
+        #[test]
+        fn material_damage_precedes_source_mismatch() -> Result<()> {
+            let f = Fixture::new()?;
+            let mut row = f.row()?;
+            let mut decl = json!({"kind":"def","name":"a","name_key":"a","axioms":[],"include_in_statement":false});
+            let (hash, id, _) = inspector_material::identities(&mut &b"Nat"[..], "A.lean", &decl)?;
+            let key = format!("sha256/{}", &hash[7..]);
+            decl["type_sha256"] = hash.into();
+            decl["statement_id"] = id.into();
+            row["declarations"] = json!([decl]);
+            f.write(row.clone(), Some(b"Nat"), false)?;
+            f.check(None)?;
+            let data = fs::read(f.root.join(MATERIALS))?;
+            fs::write(f.root.join("A.lean"), "changed")?;
+            let start = directory_start(&data);
+            for (offset, cause) in [
+                (Some(0), "Bad magic number for file header".to_owned()),
+                (
+                    Some(start),
+                    "Bad magic number for central directory".to_owned(),
+                ),
+                (Some(start + 16), format!("Bad CRC-32 for file '{key}'")),
+                (None, "File is not a zip file".to_owned()),
+            ] {
+                let mut bad = data.clone();
+                if let Some(at) = offset {
+                    bad[at] ^= 1;
+                } else {
+                    bad.truncate(data.len() - 1);
+                }
+                fs::write(f.root.join(MATERIALS), bad)?;
+                let mut outer = Writer::new(&f.modules.join("A.zip"))?;
+                for member in [RAW, MATERIALS, ORIGIN] {
+                    outer.store(member, &f.root.join(member))?;
+                }
+                outer.finish()?;
+                let error = f.check(None).unwrap_err();
+                assert_eq!(error.downcast_ref::<ZipDecode>().unwrap().cause(), cause);
+            }
+            fs::write(f.root.join("A.lean"), "source")?;
+            f.write(row, Some(b"Nat"), false)?;
             f.check(None)?;
             Ok(())
         }
@@ -721,7 +1071,7 @@ pub(crate) mod runtime {
         fn member_stream_preserves_os_error_and_zip_diagnostic() -> Result<()> {
             let f = Fixture::new()?;
             f.write(f.row()?, None, false)?;
-            let mut bundle = Bundle::outer(&f.modules.join("A.zip"), "A")?;
+            let mut bundle = Bundle::outer(&f.modules.join("A.zip"), "A", true)?;
             let failure = bundle
                 .with_member::<()>(MATERIALS, "A", |_| {
                     Err(io::Error::from_raw_os_error(libc::ENOSPC).into())

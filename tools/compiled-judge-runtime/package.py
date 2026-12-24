@@ -135,17 +135,25 @@ def publish(root, payload):
     sdk = subprocess.check_output(["dotnet", "--version"], cwd=root, text=True).strip()
     if sdk != version:
         raise ValueError(f"expected .NET SDK {version}, selected {sdk}")
-    subprocess.run(
-        [
-            "dotnet", "publish", MANAGED_PROJECT, "--configuration", "Release",
-            "--self-contained", "false", "-p:UseAppHost=false", "-p:RestoreLockedMode=true",
-            "-p:ContinuousIntegrationBuild=true",
-            f"-p:PathMap={root}=/trureturing-tools", "--output", payload / "managed",
-        ],
-        cwd=root,
-        env=dict(os.environ, MSBUILDDISABLENODEREUSE="1"),
-        check=True,
-    )
+    # A runner can retain a package with a different bytes/hash pair in its
+    # global NuGet cache after a package is republished.  Locked restore must
+    # validate the package downloaded for this source, so use fresh package
+    # and HTTP caches for each archive build instead of accepting stale bytes.
+    with tempfile.TemporaryDirectory(prefix=".compiled-judge-nuget-", dir=root.parent) as cache:
+        cache_root = Path(cache)
+        subprocess.run(
+            [
+                "dotnet", "publish", MANAGED_PROJECT, "--configuration", "Release",
+                "--self-contained", "false", "-p:UseAppHost=false", "-p:RestoreLockedMode=true",
+                "-p:ContinuousIntegrationBuild=true",
+                f"-p:PathMap={root}=/trureturing-tools", "--output", payload / "managed",
+            ],
+            cwd=root,
+            env=dict(os.environ, MSBUILDDISABLENODEREUSE="1",
+                     NUGET_PACKAGES=str(cache_root / "packages"),
+                     NUGET_HTTP_CACHE_PATH=str(cache_root / "http-cache")),
+            check=True,
+        )
     for debug_info in (payload / "managed").rglob("*.pdb"):
         debug_info.unlink()
     for name in ("StrataLint.Lean.dll", "StrataLint.Lean.deps.json", "StrataLint.Lean.runtimeconfig.json"):

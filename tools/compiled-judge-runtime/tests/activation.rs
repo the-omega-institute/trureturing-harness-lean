@@ -510,6 +510,66 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
 
     // Run the actual Python archive writer with ordinary fixture files. External
     // Git and dotnet are only used by the separately registered packaging workflow.
+    fn yaml_patch_controls() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("package.py");
+        fs::write(&src, super::packager()).unwrap();
+        let status = Command::new("python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                r#"
+from pathlib import Path
+import runpy, sys
+
+module = runpy.run_path(sys.argv[1])
+patch = module['patch_yaml_dotnet']
+old = module['YAML_DOTNET_OLD']
+new = module['YAML_DOTNET_NEW']
+old_hash = module['YAML_DOTNET_OLD_HASH']
+new_hash = module['YAML_DOTNET_NEW_HASH']
+base = Path(sys.argv[2])
+paths = (
+    Path('Directory.Packages.props'),
+    Path('tools/StrataLint.Engine/packages.lock.json'),
+    Path('tools/StrataLint.Lean/packages.lock.json'),
+)
+
+def make(name, values):
+    root = base / name
+    for path, value in zip(paths, values):
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(value)
+    return root
+
+def expect_error(root):
+    try:
+        patch(root)
+    except ValueError:
+        return
+    raise AssertionError(f'accepted invalid fixture {root}')
+
+valid = make('valid', (old, old + old_hash, old + old_hash))
+patch(valid)
+for path in paths:
+    text = (valid / path).read_text()
+    assert new in text and old not in text
+assert new_hash in (valid / paths[1]).read_text()
+
+expect_error(make('missing', (new, old + old_hash, old + old_hash)))
+expect_error(make('already-patched', (new, new + new_hash, new + new_hash)))
+expect_error(make('mixed', (old, old + new_hash, old + old_hash)))
+"#,
+            ])
+            .arg(&src)
+            .arg(temp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     fn packed_layout() {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("package.py");
@@ -1819,6 +1879,7 @@ fi
             panic!("start the compiler layer recovery fixture: {err}");
         }
         for test in [
+            yaml_patch_controls,
             packed_layout,
             cold_warm_clean,
             refusals_and_recovery,

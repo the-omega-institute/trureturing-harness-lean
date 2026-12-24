@@ -726,7 +726,9 @@ pub(super) mod runtime {
                     unpacked: &root.join("private"),
                     registrations: &[".lake/build/lib".into()],
                     required: &json!({"group":["lib/A"]}),
+                    quoted: false,
                     continuation: true,
+                    semantics: crate::actions_stage::guard::Resolve::Python312,
                 };
                 let staged = observe_batch(&stage, &selected)?;
                 let timing = json!({"extract_seconds":0.75,"install_seconds":0.5});

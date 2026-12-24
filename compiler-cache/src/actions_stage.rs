@@ -6,6 +6,8 @@ use vstd::prelude::*;
 pub(crate) mod continuation;
 #[cfg(any(test, verus_keep_ghost))]
 pub(crate) mod guard;
+#[cfg(any(test, verus_keep_ghost))]
+pub(crate) mod native;
 
 enum Payload {
     Miss,
@@ -118,7 +120,9 @@ pub(crate) mod runtime {
         pub(crate) unpacked: &'a Path,
         pub(crate) registrations: &'a [String],
         pub(crate) required: &'a Value,
+        pub(crate) quoted: bool,
         pub(crate) continuation: bool,
+        pub(crate) semantics: super::guard::Resolve,
     }
 
     #[derive(Debug, Default)]
@@ -249,7 +253,7 @@ pub(crate) mod runtime {
         }
     }
 
-    fn display_name(name: &[u8]) -> String {
+    pub(super) fn display_name(name: &[u8]) -> String {
         use std::fmt::Write;
         let mut text = String::new();
         for chunk in name.utf8_chunks() {
@@ -472,15 +476,40 @@ pub(crate) mod runtime {
         Ok(())
     }
 
+    // Compare Python strings. Quoting maps a literal U+E000 and a
+    // surrogate-escaped byte to different words. Decoding the requested
+    // path to Unix bytes instead would collapse adjacent surrogate words
+    // that happen to form valid UTF-8.
+    fn quoted_name(path: &Path) -> String {
+        use crate::actions_identity::runtime::json_input::MARKER;
+        use std::fmt::Write;
+        let mut name = String::new();
+        for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+            for c in chunk.valid().chars() {
+                name.push(c);
+                if c == MARKER {
+                    name.push_str("e000");
+                }
+            }
+            for byte in chunk.invalid() {
+                write!(name, "{MARKER}dc{byte:02x}").expect("writing to a String");
+            }
+        }
+        name
+    }
+
     fn observe_one(stage: &Stage<'_>, key: &str, expected: &str) -> Result<Observation, String> {
         if !crate::digest(expected) {
             return Err("ValueError: invalid Actions shard entry".into());
         }
         let name = format!("{expected}.tar.gz");
-        let bundled = stage
-            .preparation
-            .map(|p| p.join("shards").join(&name))
-            .filter(|p| p.is_file());
+        let bundled = match stage.preparation {
+            Some(p) => {
+                let file = p.join("shards").join(&name);
+                stage.semantics.is_file(&file)?.then_some(file)
+            }
+            None => None,
+        };
         let is_bundled = bundled.is_some();
         let path = bundled.unwrap_or_else(|| {
             stage
@@ -492,7 +521,7 @@ pub(crate) mod runtime {
             actual: None,
             paths: BTreeSet::new(),
         };
-        let input = if path.is_file() {
+        let input = if stage.semantics.is_file(&path)? {
             let error = |e| file_error(path.as_os_str(), e);
             let mut file = File::open(&path).map_err(error)?;
             let mut hasher = Sha256::new();
@@ -519,11 +548,20 @@ pub(crate) mod runtime {
             let required = paths
                 .as_array()
                 .ok_or("ValueError: invalid required Actions shard inventory")?;
+            let quoted = stage.quoted.then(|| {
+                result
+                    .paths
+                    .iter()
+                    .map(|p| quoted_name(p))
+                    .collect::<BTreeSet<_>>()
+            });
             let present: Vec<_> = required
                 .iter()
                 .map(|p| {
-                    p.as_str()
-                        .is_some_and(|s| result.paths.contains(Path::new(s)))
+                    p.as_str().is_some_and(|s| match &quoted {
+                        Some(names) => names.contains(s),
+                        None => result.paths.contains(Path::new(s)),
+                    })
                 })
                 .collect();
             if !covers_required(&present) {
@@ -569,7 +607,7 @@ pub(crate) mod runtime {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use flate2::{Compression, write::GzEncoder};
         use serde_json::json;
@@ -601,7 +639,9 @@ pub(crate) mod runtime {
                     unpacked: output,
                     registrations: rules,
                     required,
+                    quoted: false,
                     continuation: required == &json!({}),
+                    semantics: crate::actions_stage::guard::Resolve::Python312,
                 }
             }
 
@@ -623,7 +663,7 @@ pub(crate) mod runtime {
             }
         }
 
-        fn archive(rows: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        pub(crate) fn archive(rows: &[(&str, u8, &[u8])]) -> Vec<u8> {
             let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
             for &(name, kind, bytes) in rows {
                 let mut header = tar::Header::new_ustar();
@@ -684,6 +724,23 @@ pub(crate) mod runtime {
             assert_eq!(seen.paths, BTreeSet::from([PathBuf::from(&name)]));
             assert_eq!(fs::read(output.join(name)).unwrap(), b"A");
             assert!(!output.join("lib/fallback.olean").exists());
+        }
+
+        #[test]
+        fn required_paths_preserve_surrogateescaped_bytes_without_joining_them() {
+            use crate::actions_identity::runtime::json_input::MARKER;
+            let name = |bytes: &[u8]| quoted_name(Path::new(OsStr::from_bytes(bytes)));
+            assert_eq!(name(b"lib/\xff"), format!("lib/{MARKER}dcff"));
+            assert_ne!(name(b"lib/\xff"), name(br"lib/\udcff"));
+            assert_eq!(
+                name("lib/\u{e000}dcff".as_bytes()),
+                format!("lib/{MARKER}e000dcff")
+            );
+            assert_ne!(
+                name("lib/é".as_bytes()),
+                format!("lib/{MARKER}dcc3{MARKER}dca9")
+            );
+            assert_eq!(name("lib/é".as_bytes()), "lib/é");
         }
 
         #[test]

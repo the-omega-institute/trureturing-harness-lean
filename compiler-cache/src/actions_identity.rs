@@ -1460,7 +1460,7 @@ pub(crate) mod runtime {
             }
         }
 
-        fn check_layer(&self, name: &str, base: &str, escaped: bool) -> Result<()> {
+        fn paths(&self, name: &str, base: &str, escaped: bool) -> Result<BTreeSet<&String>> {
             let paths = match self.get(name) {
                 Some(Self::Array(paths)) if !paths.is_empty() => paths,
                 _ => return Err(format!("ValueError: missing paths for {name}").into()),
@@ -1489,11 +1489,13 @@ pub(crate) mod runtime {
             if distinct.len() != paths.len() {
                 return Err(format!("ValueError: duplicate paths for {name}").into());
             }
-            Ok(())
+            Ok(distinct)
         }
     }
 
-    fn registrations(root: &Path) -> Result<()> {
+    // Reopen the manifest for each phase. The project registration can
+    // change between binding and installation under the writer lock.
+    fn registration_data(root: &Path) -> Result<(Registration, bool)> {
         const FILE: &str = "Meta/ci-cache-paths.json";
         check_filemap(root, FILE)?;
         let text = json_text(&root.join(FILE))?;
@@ -1509,9 +1511,7 @@ pub(crate) mod runtime {
             diagnostic(&text, e, "ValueError: invalid schema or layer")
         })?;
         manifest.restore_numbers(&mut numbers.into_iter());
-        let layers = manifest.layers()?;
-        layers.check_layer("dependency", ".lake/packages", escaped)?;
-        layers.check_layer("project", ".lake/build", escaped)
+        Ok((manifest, escaped))
     }
 
     fn slug(s: &str) -> bool {
@@ -1726,6 +1726,28 @@ pub(crate) mod runtime {
     pub(crate) fn file_error(path: &OsStr, error: std::io::Error) -> String {
         let (kind, reason) = os_error(error);
         format!("{kind}: {reason}: {}", quoted(path))
+    }
+
+    fn registrations(root: &Path) -> Result<()> {
+        let (manifest, escaped) = registration_data(root)?;
+        let layers = manifest.layers()?;
+        layers.paths("dependency", ".lake/packages", escaped)?;
+        layers.paths("project", ".lake/build", escaped)?;
+        Ok(())
+    }
+
+    // The installation stage asks only for project paths. Resume eligibility
+    // previously checked both layers, before the writer was acquired.
+    #[cfg(test)]
+    pub(crate) fn project_paths(root: &Path) -> Result<Vec<String>> {
+        let load = || -> Result<Vec<String>> {
+            let (manifest, escaped) = registration_data(root)?;
+            let paths = manifest
+                .layers()?
+                .paths("project", ".lake/build", escaped)?;
+            Ok(paths.into_iter().cloned().collect())
+        };
+        Ok(load().map_err(registration_error)?)
     }
 
     #[cfg(test)]

@@ -32,7 +32,7 @@ fn may_replace(written: bool, closed: bool) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) use runtime::publish;
+pub(crate) use runtime::{publish, suffix};
 
 #[cfg(test)]
 mod runtime {
@@ -52,9 +52,7 @@ mod runtime {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
-    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    const CONTEXT: &str =
-        "\n\nDuring handling of the above exception, another exception occurred:\n\n";
+    use super::super::{CONTEXT, Result, finish};
 
     fn refresh(
         root: &Path,
@@ -143,7 +141,7 @@ mod runtime {
         Err("FileExistsError: [Errno 17] No usable temporary file name found".into())
     }
 
-    fn suffix() -> String {
+    pub(crate) fn suffix() -> String {
         const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
         let mut bits = uuid::Uuid::new_v4().as_u128() >> 80;
         (0..8)
@@ -163,14 +161,6 @@ mod runtime {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
-        }
-    }
-
-    fn finish(first: Result<()>, last: Result<()>) -> Result<()> {
-        match (first, last) {
-            (Err(a), Err(b)) => Err(format!("{a}{CONTEXT}{b}").into()),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-            _ => Ok(()),
         }
     }
 

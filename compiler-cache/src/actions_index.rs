@@ -406,6 +406,16 @@ pub(crate) mod runtime {
     }
 
     #[cfg(test)]
+    impl Index {
+        // The required inventory belongs to physical extraction, not the plan wire.
+        pub(crate) fn take_required(&mut self) -> (Value, bool) {
+            // Quoting is selected for the entire JSON document, including
+            // required paths which do not cross the controller wire.
+            (self.record["required"].take(), self.quoted_layout.is_some())
+        }
+    }
+
+    #[cfg(test)]
     fn decode(bytes: &[u8], binding: &Value, state: &str) -> Result<Value> {
         Ok(index_from_bytes(bytes, binding, state)?.record)
     }

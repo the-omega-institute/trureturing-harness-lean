@@ -9,6 +9,13 @@ pub(crate) fn invalidate_before_plan(complete: bool) -> bool {
     !complete
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(raise => ensures
+    raise == (python312 && !ignored),
+))]
+fn metadata_error(python312: bool, ignored: bool) -> bool {
+    python312 && !ignored
+}
+
 #[cfg(test)]
 pub(crate) use runtime::{Resolve, acquire};
 
@@ -107,6 +114,58 @@ mod runtime {
     pub(crate) enum Resolve {
         Python312,
         Python314,
+    }
+
+    impl Resolve {
+        pub(crate) fn is_dir(self, path: &Path) -> std::result::Result<bool, String> {
+            Ok(self.probe(path, true)?.is_some_and(|m| m.is_dir()))
+        }
+
+        pub(crate) fn is_file(self, path: &Path) -> std::result::Result<bool, String> {
+            Ok(self.probe(path, true)?.is_some_and(|m| m.is_file()))
+        }
+
+        pub(crate) fn is_link(self, path: &Path) -> std::result::Result<bool, String> {
+            Ok(self.probe(path, false)?.is_some_and(|m| m.is_symlink()))
+        }
+
+        // Path predicates in 3.12 propagate access errors. In 3.14 all
+        // metadata failures become false. Opening a file is not a predicate.
+        pub(crate) fn predicate(
+            self,
+            path: &Path,
+            result: io::Result<fs::Metadata>,
+        ) -> std::result::Result<Option<fs::Metadata>, String> {
+            match result {
+                Ok(meta) => Ok(Some(meta)),
+                Err(e) => {
+                    let ignored = matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOENT | libc::ENOTDIR | libc::EBADF | libc::ELOOP)
+                    );
+                    if super::metadata_error(matches!(self, Self::Python312), ignored) {
+                        Err(file_error(path.as_os_str(), e))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn probe(
+            self,
+            path: &Path,
+            follow: bool,
+        ) -> std::result::Result<Option<fs::Metadata>, String> {
+            self.predicate(
+                path,
+                if follow {
+                    fs::metadata(path)
+                } else {
+                    fs::symlink_metadata(path)
+                },
+            )
+        }
     }
 
     pub(crate) fn acquire(root: &Path, home: &Path, semantics: Resolve) -> Result<File> {

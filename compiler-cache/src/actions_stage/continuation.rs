@@ -42,6 +42,7 @@ fn same_file(entry: (u64, u64), source: (u64, u64)) -> bool {
 pub(crate) mod runtime {
     use super::{Destination, destination, same_file};
     use crate::actions_identity::runtime::{file_error, quoted};
+    use crate::actions_stage::guard::Resolve;
     use std::collections::{BTreeSet, HashSet};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
@@ -79,24 +80,24 @@ pub(crate) mod runtime {
 
     // Path.mkdir(parents=True, exist_ok=True) retries a missing component
     // only after creating its parent. Keep both paths if that attempt fails.
-    fn mkdir(path: &Path, parents: bool) -> Result {
+    fn mkdir(path: &Path, parents: bool, semantics: Resolve) -> Result {
         match fs::create_dir(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let Some(parent) = path.parent().filter(|_| parents) else {
                     return Err(file_error(path.as_os_str(), e).into());
                 };
-                mkdir(parent, true)
-                    .and_then(|()| mkdir(path, false))
+                mkdir(parent, true, semantics)
+                    .and_then(|()| mkdir(path, false, semantics))
                     .map_err(|error| {
                         Failure::from(file_error(path.as_os_str(), e)).recover(Err(error))
                     })
             }
-            Err(e) => match is_dir(path) {
+            Err(e) => match semantics.is_dir(path) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(file_error(path.as_os_str(), e).into()),
                 Err(error) => {
-                    Err(Failure::from(file_error(path.as_os_str(), e)).recover(Err(error)))
+                    Err(Failure::from(file_error(path.as_os_str(), e)).recover(Err(error.into())))
                 }
             },
         }
@@ -104,9 +105,13 @@ pub(crate) mod runtime {
 
     impl Change<'_> {
         pub(crate) fn apply(self) -> Result {
+            self.apply_with(Resolve::Python312)
+        }
+
+        pub(crate) fn apply_with(self, semantics: Resolve) -> Result {
             use Change::*;
             let (path, result) = match self {
-                Mkdir(p) => return mkdir(p, true),
+                Mkdir(p) => return mkdir(p, true, semantics),
                 Rename(p, q) => (p, fs::rename(p, q)),
                 Link(p, q) => (p, fs::hard_link(p, q)),
                 Unlink(p) => (p, fs::remove_file(p)),
@@ -156,38 +161,11 @@ pub(crate) mod runtime {
         dirs
     }
 
-    // Python 3.12 Path predicates propagate access failures. lexists is separate.
-    fn probe(path: &Path, follow: bool) -> std::result::Result<Option<fs::Metadata>, Failure> {
-        let result = if follow {
-            fs::metadata(path)
-        } else {
-            fs::symlink_metadata(path)
-        };
-        match result {
-            Ok(meta) => Ok(Some(meta)),
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::ENOENT | libc::ENOTDIR | libc::EBADF | libc::ELOOP)
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(file_error(path.as_os_str(), e).into()),
-        }
-    }
-
-    fn is_dir(path: &Path) -> std::result::Result<bool, Failure> {
-        Ok(probe(path, true)?.is_some_and(|m| m.is_dir()))
-    }
-
-    fn is_link(path: &Path) -> std::result::Result<bool, Failure> {
-        Ok(probe(path, false)?.is_some_and(|m| m.is_symlink()))
-    }
-
-    fn unsafe_parent(dirs: &[PathBuf]) -> std::result::Result<bool, Failure> {
+    fn unsafe_parent(dirs: &[PathBuf], semantics: Resolve) -> std::result::Result<bool, Failure> {
         for p in dirs {
-            if is_link(p)? || (probe(p, true)?.is_some() && !is_dir(p)?) {
+            if semantics.is_link(p)?
+                || (semantics.probe(p, true)?.is_some() && !semantics.is_dir(p)?)
+            {
                 return Ok(true);
             }
         }
@@ -206,6 +184,7 @@ pub(crate) mod runtime {
         target: &Path,
         unpacked: &Path,
         paths: &[&Path],
+        semantics: Resolve,
         change: &mut impl FnMut(Change<'_>) -> Result,
     ) -> Result {
         use Change::{Link, Mkdir};
@@ -215,7 +194,7 @@ pub(crate) mod runtime {
         for &path in paths {
             let dirs = parents(target, path);
             let present = lexists(&target.join(path));
-            let unsafe_path = !present && unsafe_parent(&dirs)?;
+            let unsafe_path = !present && unsafe_parent(&dirs, semantics)?;
             if !matches!(
                 destination(true, unsafe_path, present, false),
                 Destination::Vacant
@@ -226,7 +205,7 @@ pub(crate) mod runtime {
                 ));
             }
             for dir in dirs {
-                if probe(&dir, true)?.is_none() {
+                if semantics.probe(&dir, true)?.is_none() {
                     missing.insert(dir);
                 }
             }
@@ -238,7 +217,9 @@ pub(crate) mod runtime {
             change(Link(&unpacked.join(path), &dst))
         });
         links.map_err(|error| {
-            error.recover(rollback_links(target, unpacked, paths, missing, change))
+            error.recover(rollback_links(
+                target, unpacked, paths, missing, semantics, change,
+            ))
         })
     }
 
@@ -248,6 +229,7 @@ pub(crate) mod runtime {
         unpacked: &Path,
         paths: &[&Path],
         missing: impl IntoIterator<Item = PathBuf>,
+        semantics: Resolve,
         change: &mut impl FnMut(Change<'_>) -> Result,
     ) -> Result {
         use Change::*;
@@ -266,7 +248,7 @@ pub(crate) mod runtime {
         let mut dirs: Vec<_> = missing.into_iter().collect();
         dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for dir in dirs {
-            if is_dir(&dir)? && !is_link(&dir)? {
+            if semantics.is_dir(&dir)? && !semantics.is_link(&dir)? {
                 let first = fs::read_dir(&dir)
                     .and_then(|mut entries| entries.next().transpose())
                     .map_err(|e| file_error(dir.as_os_str(), e))?;
@@ -280,11 +262,12 @@ pub(crate) mod runtime {
 
     // The caller owns the private unpacked and backup trees. Only validated
     // relative paths returned by the continuation reader reach this point.
-    fn install_continuation(
+    pub(crate) fn install_continuation(
         target: &Path,
         unpacked: &Path,
         paths: &BTreeSet<PathBuf>,
         backup: &Path,
+        semantics: Resolve,
         change: &mut impl FnMut(Change<'_>) -> Result,
     ) -> Result {
         use Change::*;
@@ -296,7 +279,7 @@ pub(crate) mod runtime {
         });
         let mut replacements = Vec::new();
         for &path in &paths {
-            let unsafe_path = unsafe_parent(&parents(target, path))?;
+            let unsafe_path = unsafe_parent(&parents(target, path), semantics)?;
             let dst = target.join(path);
             let present = !unsafe_path && lexists(&dst);
             let regular = present && lstat(&dst)?.is_file();
@@ -321,11 +304,11 @@ pub(crate) mod runtime {
                 change(Mkdir(saved.parent().unwrap()))?;
                 change(Rename(&target.join(path), &saved))
             })
-            .and_then(|()| install_scoped(target, unpacked, &paths, change))
+            .and_then(|()| install_scoped(target, unpacked, &paths, semantics, change))
             .map_err(|error| {
                 error.recover(replacements.iter().try_for_each(|path| {
                     let saved = backup.join(path);
-                    if probe(&saved, true)?.is_some_and(|m| m.is_file()) {
+                    if semantics.is_file(&saved)? {
                         change(Rename(&saved, &target.join(path)))?;
                     }
                     Ok(())
@@ -384,6 +367,7 @@ pub(crate) mod runtime {
                     &self.staged,
                     &self.paths,
                     &self.base,
+                    Resolve::Python312,
                     &mut change,
                 )
             }
@@ -632,6 +616,52 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn newer_predicates_allow_backup_then_recover_after_mkdir_denial() {
+            let mut f = Fixture::new();
+            let dir = f.live.join("lib/lean/locked");
+            let path = Path::new("lib/lean/locked/child/C.olean");
+            let staged = f.staged.join(path);
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            fs::rename(f.staged.join(C), &staged).unwrap();
+            f.paths.remove(Path::new(C));
+            f.paths.insert(path.to_owned());
+            let original = dir.metadata().unwrap().permissions();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let mut saved = 0;
+            let semantics = Resolve::Python314;
+            let result = install_continuation(
+                &f.live,
+                &f.staged,
+                &f.paths,
+                &f.base,
+                semantics,
+                &mut |op| {
+                    op.apply_with(semantics)?;
+                    if matches!(op, Change::Rename(_,dest) if dest.starts_with(&f.base)) {
+                        saved += 1;
+                    }
+                    Ok(())
+                },
+            );
+            fs::set_permissions(&dir, original).unwrap();
+            assert_eq!(saved, 2);
+            if rustix::process::geteuid().is_root() && result.is_ok() {
+                assert_eq!(staged.metadata().unwrap().nlink(), 2);
+                return;
+            }
+            assert_eq!(
+                result.unwrap_err().0,
+                [file_error(
+                    dir.join("child").as_os_str(),
+                    rustix::io::Errno::ACCESS.into()
+                )]
+            );
+            f.originals(2);
+            f.run(|op| op.apply()).unwrap();
+        }
+
+        #[test]
         fn missing_staged_file_reports_both_paths_and_restores_earlier_links() {
             let f = Fixture::new();
             let src = f.staged.join(B);
@@ -714,14 +744,21 @@ pub(crate) mod runtime {
                     f.live.join("lib"),
                     peers[1].clone(),
                 ];
-                let err = rollback_links(&f.live, &f.staged, &paths, missing, &mut |op| {
-                    op.apply()?;
-                    if let Change::Rmdir(p) = op {
-                        assert_eq!(p, peers[0]);
-                        return Err("second interrupt".to_owned().into());
-                    }
-                    Ok(())
-                })
+                let err = rollback_links(
+                    &f.live,
+                    &f.staged,
+                    &paths,
+                    missing,
+                    Resolve::Python312,
+                    &mut |op| {
+                        op.apply()?;
+                        if let Change::Rmdir(p) = op {
+                            assert_eq!(p, peers[0]);
+                            return Err("second interrupt".to_owned().into());
+                        }
+                        Ok(())
+                    },
+                )
                 .unwrap_err();
                 assert_eq!(err.0, ["second interrupt"]);
                 assert!(!peers[0].exists());

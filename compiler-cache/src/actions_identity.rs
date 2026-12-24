@@ -207,11 +207,18 @@ pub(crate) mod runtime {
 
     // Keep the observer's exception and exact argv, without inventing a traceback
     // or running a failed command twice. Never include the child environment.
-    fn command_error(command: &Command, status: ExitStatus) -> String {
+    fn command_error(command: &Command, status: ExitStatus, path_args: &[&str]) -> String {
         use std::os::unix::process::ExitStatusExt;
         let argv = std::iter::once(command.get_program())
             .chain(command.get_args())
-            .map(quoted)
+            .map(|arg| {
+                let text = quoted(arg);
+                if path_args.iter().any(|p| arg == OsStr::new(p)) {
+                    format!("PosixPath({text})")
+                } else {
+                    text
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let reason = match status.signal() {
@@ -257,19 +264,29 @@ pub(crate) mod runtime {
 
     // check_output(text=True) decodes stdout even when the child failed.
     // Byte-mode inventory queries must check the status before parsing JSON.
-    fn run_text(log: &mut Vec<u8>, command: &mut Command) -> Result<String> {
+    pub(crate) fn run_text(log: &mut Vec<u8>, command: &mut Command) -> Result<String> {
         let output = capture(log, command)?;
         let text = decode_text(output.stdout)?;
         if !output.status.success() {
-            return Err(command_error(command, output.status).into());
+            return Err(command_error(command, output.status, &[]).into());
         }
         Ok(text)
     }
 
-    fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
+    pub(crate) fn run(log: &mut Vec<u8>, command: &mut Command) -> Result<Vec<u8>> {
+        run_with_paths(log, command, &[])
+    }
+
+    // subprocess keeps the original pathlib arguments in CalledProcessError.
+    // The child receives the unmodified OS strings in either case.
+    pub(crate) fn run_with_paths(
+        log: &mut Vec<u8>,
+        command: &mut Command,
+        path_args: &[&str],
+    ) -> Result<Vec<u8>> {
         let output = capture(log, command)?;
         if !output.status.success() {
-            return Err(command_error(command, output.status).into());
+            return Err(command_error(command, output.status, path_args).into());
         }
         Ok(output.stdout)
     }
@@ -317,7 +334,7 @@ pub(crate) mod runtime {
         let status = child.wait()?;
         read?;
         if !status.success() {
-            return Err(command_error(&command, status).into());
+            return Err(command_error(&command, status, &[]).into());
         }
         Ok(())
     }
@@ -741,9 +758,9 @@ pub(crate) mod runtime {
         assert_eq!(inventory_command(" 路 径 \n\n").unwrap(), " 路 径 ");
     }
 
-    fn config_directory(data: &Value) -> Result<&Path> {
-        let kind = match field(data, "config_dir")? {
-            Value::String(s) => return Ok(Path::new(s)),
+    pub(crate) fn inventory_directory<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
+        let kind = match field(data, key)? {
+            Value::String(s) => return Ok(s),
             Value::Null => "NoneType",
             Value::Bool(_) => "bool",
             Value::Array(_) => "list",
@@ -754,12 +771,15 @@ pub(crate) mod runtime {
         Err(format!("TypeError: argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{kind}'").into())
     }
 
-    fn interface(root: &Path, log: &mut Vec<u8>) -> Result<(PathBuf, bool)> {
+    pub(crate) fn interface_binding(
+        root: &Path,
+        log: &mut Vec<u8>,
+    ) -> Result<Option<(Value, bool)>> {
         if !root
             .join(".config/mise/conf.d/reg-interface.toml")
             .is_file()
         {
-            return Ok(("tools/lean-inspector-interface".into(), false));
+            return Ok(None);
         }
         let binary = match env::var_os("TRURETURING_INTERFACE_INVENTORY").filter(|s| !s.is_empty())
         {
@@ -792,9 +812,16 @@ pub(crate) mod runtime {
             || data.as_str() == Some("")
             || data.as_f64() == Some(0.0)
         {
-            return Ok(("tools/lean-inspector-interface".into(), false));
+            return Ok(None);
         }
-        let directory = config_directory(&data)?;
+        Ok(Some((data, escaped)))
+    }
+
+    fn interface(root: &Path, log: &mut Vec<u8>) -> Result<(PathBuf, bool)> {
+        let Some((data, escaped)) = interface_binding(root, log)? else {
+            return Ok(("tools/lean-inspector-interface".into(), false));
+        };
+        let directory = Path::new(inventory_directory(&data, "config_dir")?);
         Ok((
             directory
                 .components()
@@ -1697,36 +1724,23 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    pub(crate) fn observe(root: &Path, state: &Path) -> Result<(Fields, Value)> {
-        let root = resolve(root)?;
-        let mut log = Vec::new();
-        // The identity caller prints the failed observer's stderr with a
-        // trailing newline. Decoding errors belong to the caller itself.
-        let (fields, commit) = register(&root, &mut log)
-            .and_then(|()| observe_registered(&root, state, &mut log))
-            .map_err(|e| format!("{}{e}\n", String::from_utf8_lossy(&log)))?;
-        let reference = env::var_os("GITHUB_REF").unwrap_or_default();
-        let run = get("GITHUB_RUN_ID");
-        let attempt = get("GITHUB_RUN_ATTEMPT");
-        let reference = match reference.into_string() {
-            Ok(value) => value,
-            Err(raw) => crate::legacy_seed::runtime::decode_owner_ref(
-                &fields,
-                &commit,
-                &environment_value(raw.as_encoded_bytes())?,
-                &run,
-                &attempt,
-            )?,
-        };
-        let owner = json!({"commit":commit,"ref":reference,"run":run,"attempt":attempt});
-        Ok((fields, owner))
-    }
-    fn observe_registered(
+    pub(crate) fn with_binding<T>(
         root: &Path,
         state: &Path,
-        log: &mut Vec<u8>,
-    ) -> Result<(Fields, String)> {
-        let _guard = install_guard(root)?;
+        consume: impl FnOnce(&Path, Value, &mut Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
+        let root = resolve(root)?;
+        let mut log = Vec::new();
+        register(&root, &mut log)
+            .and_then(|()| {
+                let _guard = install_guard(&root)?;
+                let observed = binding(&root, state, &mut log)?;
+                consume(&root, observed, &mut log)
+            })
+            .map_err(|e| format!("{}{e}", String::from_utf8_lossy(&log)).into())
+    }
+
+    fn binding(root: &Path, state: &Path, log: &mut Vec<u8>) -> Result<Value> {
         let revision = keys(root)?;
         let system = match env::consts::OS {
             "macos" => "darwin",
@@ -1745,10 +1759,34 @@ pub(crate) mod runtime {
         } else {
             resume(root, &mut binding, log)?;
         }
-        let commit = head(root, log)?;
-        let Value::Object(fields) = binding else {
-            unreachable!()
+        Ok(binding)
+    }
+
+    pub(crate) fn observe(root: &Path, state: &Path) -> Result<(Fields, Value)> {
+        // Identity reports the observer's terminating newline. The plan caller
+        // prints stderr directly, and decode errors originate outside the guard.
+        let (fields, commit) = with_binding(root, state, |root, binding, log| {
+            let commit = head(root, log)?;
+            let Value::Object(fields) = binding else {
+                unreachable!()
+            };
+            Ok((fields, commit))
+        })
+        .map_err(|e| format!("{e}\n"))?;
+        let reference = env::var_os("GITHUB_REF").unwrap_or_default();
+        let run = get("GITHUB_RUN_ID");
+        let attempt = get("GITHUB_RUN_ATTEMPT");
+        let reference = match reference.into_string() {
+            Ok(value) => value,
+            Err(raw) => crate::legacy_seed::runtime::decode_owner_ref(
+                &fields,
+                &commit,
+                &environment_value(raw.as_encoded_bytes())?,
+                &run,
+                &attempt,
+            )?,
         };
-        Ok((fields, commit))
+        let owner = json!({"commit":commit,"ref":reference,"run":run,"attempt":attempt});
+        Ok((fields, owner))
     }
 }

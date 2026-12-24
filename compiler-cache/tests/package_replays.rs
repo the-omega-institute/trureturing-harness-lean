@@ -1180,6 +1180,119 @@ fi"#,
         }
     }
 
+    #[test]
+    fn native_plan_observes_arguments_before_registration_and_skips_owner() {
+        let fixture = shard_checkout("native-plan");
+        let root = &fixture.0;
+        let profile = root.join("Meta/checkpoint-workspace");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "").unwrap();
+        tool(
+            root,
+            "mise",
+            "test \"$9\" = register-workspace\n: > registered",
+        );
+        tool(root, "git", ": > read-owner\nexit 1");
+        let invoke = |args: &[&str], status: i32, reason: &str| {
+            let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-cache"))
+                .env_clear()
+                .current_dir(root)
+                .env("PATH", root.join("commands"))
+                .env("GITHUB_RUN_ID", "17")
+                .env("GITHUB_RUN_ATTEMPT", "1")
+                .args(["actions-shard-restore-plan", ".", "complete"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(status), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .trim_end()
+                    .ends_with(reason),
+                "{out:?}"
+            );
+            assert!(!root.join("read-owner").exists());
+        };
+        invoke(&[], 2, "the following arguments are required: --index");
+        invoke(&["--help"], 1, "expected value at line 1 column 1");
+        invoke(
+            &["--index", "i", "--tar", "A"],
+            2,
+            "ambiguous option: --tar could match --target, --targets-file",
+        );
+        invoke(
+            &["--targets-file", "bad", "--target", "A"],
+            2,
+            "argument --target: not allowed with argument --targets-file",
+        );
+        invoke(
+            &["--index=i", "--targets-f=bad"],
+            1,
+            "No such file or directory: 'bad'",
+        );
+        assert!(!root.join("registered").exists());
+        invoke(
+            &["--ind", "i", "--target=A"],
+            1,
+            "Actions shard index missing",
+        );
+        assert!(root.join("registered").is_file());
+    }
+
+    #[test]
+    fn native_plan_keeps_non_utf8_paths_distinct_from_replacement_characters() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let fixture = shard_checkout("native-plan-paths");
+        let root = &fixture.0;
+        let profile = root.join("Meta/checkpoint-workspace");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "").unwrap();
+        tool(root, "mise", ": > registered");
+        fs::write(root.join("index\u{fffd}"), b"invalid").unwrap();
+        fs::write(root.join("scope\u{fffd}"), b"").unwrap();
+
+        let raw = OsStr::from_bytes;
+        for (index, targets) in [
+            (
+                vec![raw(b"--index"), raw(b"index\xff")],
+                vec![raw(b"--targets-file"), raw(b"scope\xff")],
+            ),
+            (
+                vec![raw(b"--index=index\xff")],
+                vec![raw(b"--targets-file=scope\xff")],
+            ),
+        ] {
+            let run = |extra: &[&OsStr]| {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-cache"));
+                command
+                    .env_clear()
+                    .current_dir(root)
+                    .env("PATH", root.join("commands"))
+                    .env("GITHUB_RUN_ID", "17")
+                    .env("GITHUB_RUN_ATTEMPT", "1")
+                    .args(["actions-shard-restore-plan", ".", "complete"])
+                    .args(&index)
+                    .args(extra);
+                let out = command.output().unwrap();
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(out.stdout.is_empty());
+                String::from_utf8(out.stderr).unwrap()
+            };
+            // Targets are opened before registration, the index after it.
+            assert_eq!(
+                run(&targets),
+                "FileNotFoundError: [Errno 2] No such file or directory: 'scope\\udcff'\n"
+            );
+            assert!(!root.join("registered").exists());
+            let missing = run(&[]);
+            assert_eq!(missing, "ValueError: Actions shard index missing\n");
+            fs::remove_file(root.join("registered")).unwrap();
+        }
+    }
+
     fn shard_scope_workspace(root: &std::path::Path) -> String {
         use serde_json::json;
         use std::os::unix::fs::PermissionsExt;
@@ -1347,7 +1460,16 @@ cat headers.json
                     }
                     Err((_, diagnostic)) => {
                         assert!(output.stdout.is_empty(), "{context}");
-                        assert!(stderr.trim_end().ends_with(diagnostic), "{context}");
+                        if label == "package" && output.status.code() == Some(1) {
+                            assert_eq!(stderr, format!("{diagnostic}\n"), "{context}");
+                        } else {
+                            // The standalone script runs as __main__. The #296 binary
+                            // imports its exception from lean_actions_shards.
+                            let suffix = diagnostic
+                                .strip_prefix("lean_actions_shards.")
+                                .unwrap_or(diagnostic);
+                            assert!(stderr.trim_end().ends_with(suffix), "{context}");
+                        }
                     }
                 }
             }
@@ -1378,7 +1500,37 @@ cat headers.json
         save(&record);
         let all: [&str; 4] = [&example, &shared, &leaf, &other];
         compare(&[], selected(&all), "");
+        // Linux permits raw byte names that macOS rejects at creation.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let raw = OsStr::from_bytes;
+            fs::copy(&index, root.join(raw(b"index\xff"))).unwrap();
+            fs::write(root.join(raw(b"scope\xff")), "").unwrap();
+            fs::write(root.join("index\u{fffd}"), "invalid").unwrap();
+            fs::write(root.join("scope\u{fffd}"), "D5.Unknown").unwrap();
+            let out = Command::new(&compiler)
+                .current_dir(root)
+                .envs(variables)
+                .arg("actions-shard-restore-plan")
+                .arg(root)
+                .args(["complete", "--index"])
+                .arg(raw(b"index\xff"))
+                .arg(raw(b"--targets-file=scope\xff"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(out.stderr.is_empty());
+            assert_eq!(out.stdout, b"{}\n");
+        }
         fs::write(root.join("empty.txt"), "").unwrap();
+        compare(
+            &["--index=./index.json/", "--targets-file=empty.txt/."],
+            Ok(json!({})),
+            "",
+        );
         compare(&["--targets-file", "empty.txt"], Ok(json!({})), "");
         fs::write(root.join("targets"), " \n\t\u{3000}").unwrap();
         compare(&["--targets-file", "targets"], Ok(json!({})), "");
@@ -1433,24 +1585,33 @@ cat headers.json
         fs::write(headers, broken.to_string()).unwrap();
         compare(
             &["--target", "D5.Unknown"],
-            Err((1, "invalid Lean module header for D5.Other: ['parse']")),
+            Err((
+                1,
+                "ValueError: invalid Lean module header for D5.Other: ['parse']",
+            )),
             &query,
         );
         fs::rename(&index, root.join("previous.json")).unwrap();
         compare(
             &["--target", "D5.Unknown"],
-            Err((1, "Actions shard index missing")),
+            Err((1, "ValueError: Actions shard index missing")),
             "",
         );
         record["binding"]["execution"] = json!("unexpected");
         save(&record);
-        let incompatible = Err((1, "incompatible Actions shard index binding"));
+        let incompatible = Err((
+            1,
+            "lean_actions_shards.IncompatibleShardBinding: incompatible Actions shard index binding",
+        ));
         compare(&[], incompatible.clone(), "");
         compare(&["--targets-file", "empty.txt"], incompatible.clone(), "");
         compare(&["--target", "D5.Unknown"], incompatible, "");
         compare(
             &["--targets-file", "missing.txt"],
-            Err((1, "No such file or directory: 'missing.txt'")),
+            Err((
+                1,
+                "FileNotFoundError: [Errno 2] No such file or directory: 'missing.txt'",
+            )),
             "",
         );
         compare(

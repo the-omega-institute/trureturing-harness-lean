@@ -26,6 +26,12 @@ pub fn source(inspector: bool, reader: bool, shard: bool) -> Source {
     }
 }
 
+// Use the same compiler input for the packager and the verification root.
+#[cfg_attr(verus_keep_ghost, verus_spec(s => ensures s == include_str!("../report-shard-adapter.py")))]
+fn shard_adapter() -> &'static str {
+    include_str!("../report-shard-adapter.py")
+}
+
 // The two insertion boundaries refer to the exact reader at REVISION.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok <==> matches_input && functions < dispatch && dispatch < length,
@@ -164,7 +170,6 @@ mod native {
     fn adapt_reader(base: &[u8], input: &str, output: &str) -> Result<Vec<u8>> {
         const FUNCTIONS: usize = 14_420; // after checked_shard_files
         const DISPATCH: usize = 15_414; // after pack_shard validates facts
-        const BRIDGE: &[u8] = include_bytes!("../report-shard-adapter.py");
         const CALL: &[u8] = b"    if kind == 'report' and assembly is None and (program := _worker_publication()) is not None:\n        return _pack_report(program, root, selected, output, fingerprint, facts)\n";
         let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         if !reader_layout(digest(base) == input, FUNCTIONS, DISPATCH, base.len()) {
@@ -173,7 +178,7 @@ mod native {
         let reader = [
             &base[..FUNCTIONS],
             b"\n",
-            BRIDGE,
+            super::shard_adapter().as_bytes(),
             &base[FUNCTIONS..DISPATCH],
             CALL,
             &base[DISPATCH..],

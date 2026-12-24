@@ -26,6 +26,14 @@ pub fn source(inspector: bool, reader: bool, shard: bool) -> Source {
     }
 }
 
+// The two insertion boundaries refer to the exact reader at REVISION.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> matches_input && functions < dispatch && dispatch < length,
+))]
+fn reader_layout(matches_input: bool, functions: usize, dispatch: usize, length: usize) -> bool {
+    matches_input && functions < dispatch && dispatch < length
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod worker_package_archive;
 #[cfg(not(verus_keep_ghost))]
@@ -40,7 +48,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{source, Source};
+    use super::{reader_layout, source, Source};
     use crate::worker_package_source::{extract, pins::*};
     use crate::{worker_package_archive, worker_package_policy};
     use serde_json::{json, Value};
@@ -59,8 +67,6 @@ mod native {
     const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
     const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
     const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
-    const SHARD: &str = "c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66";
-    const SHARD_FILE: &str = "tools/scripts/worktree/lean_module_shards.py";
     const REPORT_FILES: [&str; 2] = [
         "tools/scripts/worktree/lean_generation_facets.py",
         "tools/scripts/worktree/lean_module_remote.py",
@@ -135,7 +141,7 @@ mod native {
         Ok(paths)
     }
 
-    fn sources<'a>(paths: &[&'a str]) -> [(&'static str, Vec<&'a str>); 3] {
+    fn sources<'a>(paths: &[&'a str]) -> [Vec<&'a str>; 3] {
         let mut runtime = Vec::new();
         let mut reader = Vec::new();
         let mut shard = Vec::new();
@@ -150,13 +156,51 @@ mod native {
                 Source::Shard => shard.push(path),
             }
         }
-        [(REVISION, runtime), (READER, reader), (SHARD, shard)]
+        [runtime, reader, shard]
+    }
+
+    // Keep the historical implementation and both original call boundaries.
+    // Only the paired Report path delegates to the native publisher.
+    fn adapt_reader(base: &[u8], input: &str, output: &str) -> Result<Vec<u8>> {
+        const FUNCTIONS: usize = 14_420; // after checked_shard_files
+        const DISPATCH: usize = 15_414; // after pack_shard validates facts
+        const BRIDGE: &[u8] = include_bytes!("../report-shard-adapter.py");
+        const CALL: &[u8] = b"    if kind == 'report' and assembly is None and (program := _worker_publication()) is not None:\n        return _pack_report(program, root, selected, output, fingerprint, facts)\n";
+        let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        if !reader_layout(digest(base) == input, FUNCTIONS, DISPATCH, base.len()) {
+            return Err("unexpected original Report shard reader".into());
+        }
+        let reader = [
+            &base[..FUNCTIONS],
+            b"\n",
+            BRIDGE,
+            &base[FUNCTIONS..DISPATCH],
+            CALL,
+            &base[DISPATCH..],
+        ]
+        .concat();
+        if digest(&reader) != output {
+            return Err("unexpected assembled Report shard reader".into());
+        }
+        Ok(reader)
     }
 
     fn inputs(repo: &Path, stage: &Path, payload: &Path, paths: &[&str]) -> Result<()> {
-        for (revision, files) in sources(paths) {
-            extract(repo, payload, &files, revision)?;
-        }
+        let [runtime, readers, shard] = sources(paths);
+        extract(repo, payload, &runtime, REVISION)?;
+        extract(repo, payload, &readers, READER)?;
+        let original = stage.join("shard");
+        extract(repo, &original, &shard, REVISION)?;
+        let reader = adapt_reader(
+            &fs::read(original.join(SHARD_FILE))?,
+            SHARD_INPUT,
+            SHARD_OUTPUT,
+        )?;
+        crate::worker_package_source::runtime::write_blob(
+            &payload.join(SHARD_FILE),
+            &reader,
+            0o644,
+        )?;
         extract(repo, &stage.join("source"), MANAGED, REVISION)?;
         let launcher = stage.join("launcher");
         extract(repo, &launcher, &[LAUNCHER], BUILD)?;
@@ -322,7 +366,8 @@ mod native {
             "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
             "cache_regeneration": {"revision": PREPARE, "directory": PREPARE_ROOT, "drivers": drivers},
             "inspector": {"revision": REVISION, "files": INSPECTOR_FILES},
-            "shard_reader": {"revision": SHARD, "files": [SHARD_FILE]},
+            "shard_reader": {"revision": REVISION, "files": [SHARD_FILE],
+                "original_sha256": SHARD_INPUT, "installed_sha256": SHARD_OUTPUT},
             "native_sha256": { (RUNTIME): runtime_hash, (PUBLICATION): publication_hash },
         })
     }
@@ -362,18 +407,46 @@ mod native {
         #[test]
         fn overrides_are_exact_and_recovery_is_separate() {
             let paths = manifest(FILES, FROZEN, ARCHIVE, RECOVERY).unwrap();
-            let [(base, runtime), (reader, readers), (shard, shards)] = sources(&paths);
-            assert_eq!(base, "46ede580147cee8cf0cf0f717e274ee7b7e017a7");
+            let [runtime, readers, shards] = sources(&paths);
+            assert_eq!(REVISION, "46ede580147cee8cf0cf0f717e274ee7b7e017a7");
             assert!(runtime.contains(&"tools/lean-inspector/lakefile.lean"));
             assert!(runtime.contains(&"tools/lean-inspector/Inspector.lean"));
             assert!(runtime.contains(&"tools/lean-inspector/materials.py"));
             assert!(runtime.contains(&"tools/lean-inspector/native.py"));
-            assert_eq!(reader, READER);
             assert_eq!(readers, REPORT_FILES);
-            assert_eq!(shard, SHARD);
             assert_eq!(shards, [SHARD_FILE]);
             assert_eq!(RECOVERY.lines().count(), 3);
             assert!(RECOVERY.lines().all(|p| !FILES.lines().any(|f| p == f)));
+        }
+
+        #[test]
+        fn reader_checks_both_digests_and_preserves_all_original_bytes() -> Result<()> {
+            let base = [vec![b'a'; 14_420], vec![b'b'; 994], vec![b'c'; 7]].concat();
+            let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+            let input = sha(&base);
+            // Independent reconstruction with the issued adapter and the two
+            // ZIP protocol changes. Distinct segments detect shifted insertions.
+            let output = "b38ab748045a7f4938d91a33b0c21743efd61ee25f8ecb7b8b3b7a5b13f85d80";
+            let result = adapt_reader(&base, &input, output)?;
+            assert_eq!(sha(&result), output);
+            assert!(result.starts_with(&base[..14_420]));
+            assert!(result.ends_with(&base[15_414..]));
+            for len in [0, 14_419, 14_420, 15_413, 15_414] {
+                let short = &base[..len];
+                assert!(adapt_reader(short, &sha(short), output)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("original"));
+            }
+            assert!(adapt_reader(&base, SHARD_INPUT, output)
+                .unwrap_err()
+                .to_string()
+                .contains("original"));
+            assert!(adapt_reader(&base, &input, SHARD_OUTPUT)
+                .unwrap_err()
+                .to_string()
+                .contains("assembled"));
+            Ok(())
         }
 
         #[test]

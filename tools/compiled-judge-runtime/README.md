@@ -82,8 +82,14 @@ package-report-worker TOOLS_GIT RUNTIME_BINARY PUBLICATION_BINARY OUTPUT.tar.gz
 ```
 
 Use the platform's compiled judge runtime and compiler publication executables.
-The input repository must contain the original four tools commits and
-`c3c1b87c3b8240c29b5dbafa5c024db6f8a6dc66` for the Report shard adapter.
+The input repository must contain the four original Tools commits.
+The assembler reads the shard module from the base revision and checks its
+SHA-256 before adding the worker adapter at two fixed byte boundaries.
+The adapter comes from Tools c3c1b87c (Apache-2.0) with a change to preserve
+the BadZipFile cause from the paired publisher. The original module still
+handles other callers. No code is rewritten at runtime. The assembler
+checks the full result before staging it. The shard_reader record gives
+the base revision, original_sha256 and installed_sha256.
 The shared `tools/lean-inspector` workspace uses `lakefile.lean`, `Inspector.lean`,
 `materials.py` and `native.py` from the base revision
 `46ede580147cee8cf0cf0f717e274ee7b7e017a7`. All four must match the installed

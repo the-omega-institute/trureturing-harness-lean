@@ -64,10 +64,66 @@ jobs:
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
+      - name: Build and exercise the pinned Report worker
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=tools/compiled-judge-runtime
+          manifest="$project/Cargo.toml"
+          worker_revision="$(sed -n 's/.*revision: "\([0-9a-f]\{40\}\)".*/\1/p' "$project/src/worker_build.rs" | head -1)"
+          publication_revision="$(sed -n 's/.*revision: "\([0-9a-f]\{40\}\)".*/\1/p' "$project/src/worker_build.rs" | sed -n '2p')"
+          test "$worker_revision" != ""
+          test "$publication_revision" != ""
+          git fetch --depth=1 --no-tags origin "$worker_revision" "$publication_revision"
+
+          # The Report builder intentionally uses offline Cargo builds. Fetch
+          # both pinned lock files before it extracts their source trees.
+          prefetch="$RUNNER_TEMP/report-worker-prefetch"
+          mkdir -p "$prefetch/worker/tools/compiled-judge-runtime" "$prefetch/publication/compiler-cache"
+          git show "$worker_revision:tools/compiled-judge-runtime/Cargo.toml" > "$prefetch/worker/tools/compiled-judge-runtime/Cargo.toml"
+          git show "$worker_revision:tools/compiled-judge-runtime/Cargo.lock" > "$prefetch/worker/tools/compiled-judge-runtime/Cargo.lock"
+          git show "$publication_revision:compiler-cache/Cargo.toml" > "$prefetch/publication/compiler-cache/Cargo.toml"
+          git show "$publication_revision:compiler-cache/Cargo.lock" > "$prefetch/publication/compiler-cache/Cargo.lock"
+          cargo +1.95.0 fetch --locked --manifest-path "$prefetch/worker/tools/compiled-judge-runtime/Cargo.toml"
+          cargo +1.95.0 fetch --locked --manifest-path "$prefetch/publication/compiler-cache/Cargo.toml"
+
+          build_root="$RUNNER_TEMP/report-worker-build"
+          cargo +1.95.0 run --release --locked --manifest-path "$manifest" --bin build-report-worker -- \
+            "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/pinned-tools-source" "$build_root"
+          assembler="$build_root/worker/target/release/package-report-worker"
+          runtime="$build_root/worker/target/release/trureturing-compiled-judge-runtime"
+          publication="$build_root/publication/target/release/trureturing-compiler-publication"
+          asset="$RUNNER_TEMP/trureturing-report-worker-$PLATFORM.tar.gz"
+          repeat="$RUNNER_TEMP/trureturing-report-worker-$PLATFORM-repeat.tar.gz"
+          "$assembler" "$GITHUB_WORKSPACE/pinned-tools-source" "$runtime" "$publication" "$asset"
+          "$assembler" "$GITHUB_WORKSPACE/pinned-tools-source" "$runtime" "$publication" "$repeat"
+          cmp "$asset" "$repeat"
+          cp "$build_root/candidate/build.json" "$asset.json"
+          mkdir "$RUNNER_TEMP/report-worker-payload"
+          tar -xzf "$asset" -C "$RUNNER_TEMP/report-worker-payload"
+      - name: Upload the pinned Report worker candidate
+        uses: actions/upload-artifact@cf4303e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-report-worker-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/trureturing-report-worker-${{ matrix.platform }}.tar.gz
+            ${{ runner.temp }}/trureturing-report-worker-${{ matrix.platform }}.tar.gz.json
+          if-no-files-found: error
+          retention-days: 3
       - name: Execute the packaged report worker routing controls
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
           COMPILED_JUDGE_TEST_PAYLOAD: ${{ runner.temp }}/compiled-judge-runtime
+        run: |
+          cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml \
+            --test activation -- --report-worker
+      - name: Execute the pinned Report worker routing controls
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
+          COMPILED_JUDGE_TEST_PAYLOAD: ${{ runner.temp }}/report-worker-payload
         run: |
           cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml \
             --test activation -- --report-worker

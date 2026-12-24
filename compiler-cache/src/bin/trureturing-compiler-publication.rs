@@ -777,6 +777,13 @@ fn request<T: DeserializeOwned>() -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
+        [command] if command == "report-observed-receipts" => {
+            let (units, entries, physical) = request()?;
+            match compiler_receipts::runtime::observed(units, entries, physical)? {
+                Some(rows) => Ok(rows),
+                None => unsupported("report receipts require the rolling reader"),
+            }
+        }
         [command] if command == "pack-report-shard" => {
             Ok(report_shard_pack::runtime::command(request()?)?)
         }

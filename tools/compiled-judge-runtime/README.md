@@ -30,6 +30,8 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. The same local Git repository must contain public Make launcher revision `beac0d256a8e748a1ec0ea8e37c4840190463162`. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Build with Rust 1.95.0 and Python 3.12 or newer.
 
+The frozen managed source restores YamlDotNet 16.3.0, which the enabled NuGet audit rejects as GHSA-r5w3-c3gf-w53h. Before the locked publish, the packager changes only `Directory.Packages.props`, `tools/StrataLint.Engine/packages.lock.json` and `tools/StrataLint.Lean/packages.lock.json` to YamlDotNet 18.1.2 and its verified content hash. Missing or already-patched input is an error. The Tools archive, source revision, audit settings and all other managed inputs remain unchanged. `provenance.json` records this bounded substitution.
+
 ```sh
 cargo +1.95.0 build --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --target-dir /absolute/build
 python3 -I -B tools/compiled-judge-runtime/package.py /absolute/tools-git \

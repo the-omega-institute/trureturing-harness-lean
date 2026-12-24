@@ -6052,7 +6052,7 @@
       }
     },
     {
-      "path": "compiler-cache/src/legacy_seed/runtime/writer.rs",
+      "path": "compiler-cache/src/legacy_seed/writer.rs",
       "owner": "compiler-cache-policy",
       "surface": "test",
       "cost": "unmeasured",

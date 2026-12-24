@@ -431,7 +431,7 @@ mod native {
             let input = sha(&base);
             // Independent reconstruction with the issued adapter and the two
             // ZIP protocol changes. Distinct segments detect shifted insertions.
-            let output = "4a89f1eb93e9b4c8ff7f424362b08b768427e6eebab237db8a9110a6435c9318";
+            let output = "525f3f45ebedf90860ef747503bb405f1a7028cde39087481ea4a09e2da69708";
             let result = adapt_reader(&base, &input, output)?;
             assert_eq!(sha(&result), output);
             assert!(result.starts_with(&base[..14_420]));

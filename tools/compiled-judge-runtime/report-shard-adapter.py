@@ -34,7 +34,10 @@ def _direct_report(root, package):
     bridge = env.get('LEAN_REPORT_CACHE_BRIDGE')
     if not bridge or not bridge.endswith('/.github/actions/lean-report-cache/run.mjs'):
         return False
-    if Path(sys.argv[0]).resolve() != (root / '.github/scripts' / script).resolve():
+    controller = Path(bridge).resolve().parents[3]
+    if controller.name != 'report-workflow':
+        return False
+    if Path(sys.argv[0]).resolve() != (controller / '.github/scripts' / script).resolve():
         return False
     if env.get('GITHUB_REPOSITORY') != 'the-omega-institute/trureturing':
         return False

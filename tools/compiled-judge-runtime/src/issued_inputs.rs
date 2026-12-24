@@ -39,7 +39,7 @@ fn supplement(root_file: bool, engineering: bool, runtime: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use release::{Issued, MANIFEST};
+pub(crate) use release::{original, Issued, MANIFEST};
 
 #[cfg(not(verus_keep_ghost))]
 mod release {
@@ -56,7 +56,7 @@ mod release {
     pub(crate) const MANIFEST: &str = include_str!("../managed-inputs.sha256");
     const FROZEN_FETCH: &str = "6ff45e57d111792d8e577eaae165493cbc88d94cfe94f079791a97772ec655dd";
     const SCRIBE: &str = "24b85ffb6864c13f9a664880792698b4f533d20034d190099fea5161a9fa3259";
-    type Files = BTreeMap<String, (Vec<u8>, u32)>;
+    pub(crate) type Files = BTreeMap<String, (Vec<u8>, u32)>;
 
     fn digest(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
@@ -78,6 +78,14 @@ mod release {
     }
 
     fn archive(path: &Path, expected: &str, scribe: bool) -> Result<Files> {
+        read_archive(path, expected, scribe, false)
+    }
+
+    pub(crate) fn original(path: &Path, expected: &str) -> Result<Files> {
+        read_archive(path, expected, false, true)
+    }
+
+    fn read_archive(path: &Path, expected: &str, scribe: bool, full: bool) -> Result<Files> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Err(format!("expected a regular archive: {}", path.display()).into());
         }
@@ -105,7 +113,10 @@ mod release {
                 }
                 name
             } else {
-                if name.starts_with("managed/") || name == "trureturing-compiled-judge-runtime" {
+                if !full
+                    && (name.starts_with("managed/")
+                        || name == "trureturing-compiled-judge-runtime")
+                {
                     continue;
                 }
                 name
@@ -252,6 +263,18 @@ mod release {
             Ok(())
         }
 
+        // Reconstruct the complete private source even for early profiles
+        // that shipped only scripts. The public files come from each profile.
+        pub(crate) fn profile_source(&self, dest: &Path, archive_reader: bool) -> Result<()> {
+            self.managed(dest)?;
+            Self::verify_managed(dest, true)?;
+            if archive_reader {
+                fs::remove_file(dest.join(FETCH))?;
+                self.reader(dest)?;
+            }
+            Ok(())
+        }
+
         // #633 compiled the frozen fetcher and used cce70baf only for its
         // private Python inventory. The source archive owns the complete
         // non-managed layout, including provenance and all three readers.
@@ -293,8 +316,7 @@ mod release {
             if !super::restore_layout(digest(&binary) == launcher, issued.runtime.len(), readers) {
                 return Err("unexpected #633 launcher or layout".into());
             }
-            issued.managed(source)?;
-            Self::verify_managed(source, true)?;
+            issued.profile_source(source, false)?;
             for (name, (bytes, mode)) in issued.runtime {
                 write_blob(&payload.join(name), &bytes, mode)?;
             }

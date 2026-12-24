@@ -79,6 +79,30 @@ COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
 
+### Rebuild the remaining pinned profiles
+
+Use the same authenticated generic inputs and SDK as above. Each row of
+`profile-inputs.tsv` gives the complete original version, reader selection,
+managed file count and original archive SHA-256 for Linux x86-64, Linux ARM64
+and macOS ARM64 in order. Place the matching platform's original release
+archives in `$originals` as `<version>.tar.gz`. The output directory must be new.
+
+```sh
+TRURETURING_RUNTIME_ISSUER="profiles/$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" \
+  "$RUNNER_TEMP/issued-runtime" "$originals" "$profiles"
+```
+
+The issuer rebuilds the private projects once per reader variant using three
+separate locked restores. The base uses the frozen fetcher. #448, #451 and
+#526 compile the archive reader. #299 supplies its own checked snapshot
+reader. #180, #279 and #459 keep three symbols from the matching build.
+The issuer copies each original launcher's bytes, permissions, provenance,
+source and scripts unchanged. It replaces only existing managed entries.
+A digest, layout or build error returns failure without publishing a partial
+directory. A successful directory contains a separate archive per original
+version. The published host pins must select distinct versions so that mise
+can cache them independently. Keep the previous pins for per-profile rollback.
+
 ## Frozen refresh
 
 Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an installation with the aggregate pin absent. The runtime prepares the same source files and Reg workspace projections under the install lock. It installs and resolves the frozen driver from `HOST/Meta/frozen-refresh/mise.toml`, runs that driver with no arguments from the host root, and holds the shared lock until the child exits. The frozen driver selects its ledger and managed producer.

@@ -40,6 +40,8 @@ fn yaml_dependencies(engine: bool, runtime: bool, lock: bool) -> bool {
 #[cfg(not(verus_keep_ghost))]
 mod issued_inputs;
 #[cfg(not(verus_keep_ghost))]
+mod profile_package;
+#[cfg(not(verus_keep_ghost))]
 mod worker_package_archive;
 #[cfg(not(verus_keep_ghost))]
 mod worker_package_source;
@@ -364,7 +366,12 @@ mod native {
         cmd
     }
 
-    fn publish(root: &Path, payload: &Path, cache: Option<&Path>) -> Result<String> {
+    pub(super) fn publish(
+        root: &Path,
+        payload: &Path,
+        cache: Option<&Path>,
+        symbols: Option<&Path>,
+    ) -> Result<String> {
         let global = root.join("global.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&global)?)?;
         let version = config["sdk"]["version"]
@@ -390,6 +397,17 @@ mod native {
             .status()
             .map_err(|e| file_error(e, Path::new("dotnet")))?;
         dotnet_ok(status)?;
+        if let Some(symbols) = symbols {
+            // check_publish removes debug files from the 39-file layout.
+            fs::create_dir(symbols)?;
+            for name in [
+                "StrataLint.Engine.pdb",
+                "StrataLint.Lean.pdb",
+                "Trureturing.Truth.pdb",
+            ] {
+                fs::rename(managed.join(name), symbols.join(name))?;
+            }
+        }
         check_publish(&managed)?;
         check_archive(root, cache)?;
         Ok(version)
@@ -454,6 +472,14 @@ mod native {
 
     fn assemble(repo: &Path, runtime: &Path, output: &Path) -> Result<()> {
         let output = std::path::absolute(output)?;
+        let issuer = env::var_os("TRURETURING_RUNTIME_ISSUER");
+        let issuer = issuer
+            .as_deref()
+            .map(|s| s.to_str().ok_or("invalid issuer platform"))
+            .transpose()?;
+        if let Some(platform) = issuer.and_then(|s| s.strip_prefix("profiles/")) {
+            return crate::profile_package::assemble(repo, runtime, &output, platform);
+        }
         let paths = manifest(FILES, FROZEN, ARCHIVE)?;
         let executable = runtime.canonicalize().map_err(|e| file_error(e, runtime))?;
         let meta = executable.metadata()?;
@@ -472,11 +498,6 @@ mod native {
         let stage = temp.path().canonicalize()?;
         let payload = stage.join("payload");
         let repo = repo.canonicalize().or_else(|_| std::path::absolute(repo))?;
-        let issuer = env::var_os("TRURETURING_RUNTIME_ISSUER");
-        let issuer = issuer
-            .as_deref()
-            .map(|s| s.to_str().ok_or("invalid issuer platform"))
-            .transpose()?;
         let restore = issuer.and_then(|s| s.strip_prefix("restore633/"));
         let source = stage.join("source");
         if let Some(platform) = restore {
@@ -498,7 +519,7 @@ mod native {
             })?;
         }
         let cache = issuer.map(|_| stage.join("nuget"));
-        let sdk = publish(&source, &payload, cache.as_deref())?;
+        let sdk = publish(&source, &payload, cache.as_deref(), None)?;
         // The restore archive already contains its authenticated launcher and metadata.
         if restore.is_none() {
             fs::write(payload.join("runtime-files.txt"), FILES)?;

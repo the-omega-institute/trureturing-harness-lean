@@ -174,10 +174,41 @@ pub(crate) mod runtime {
         zip: ZipArchive<File>,
     }
 
+    #[derive(Debug)]
+    pub(crate) struct ZipDecode {
+        module: String,
+        error: zip::result::ZipError,
+    }
+
+    impl std::fmt::Display for ZipDecode {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "invalid report ZIP for {}", self.module)
+        }
+    }
+
+    impl std::error::Error for ZipDecode {}
+
+    impl ZipDecode {
+        pub(crate) fn cause(&self) -> Option<&'static str> {
+            // Only the pinned decoder's missing end record has this diagnostic.
+            // Other directory errors and member failures have distinct causes.
+            match &self.error {
+                zip::result::ZipError::InvalidArchive(reason)
+                    if reason == "Could not find EOCD" =>
+                {
+                    Some("File is not a zip file")
+                }
+                _ => None,
+            }
+        }
+    }
+
     impl Bundle {
         fn open(file: File, name: &str) -> Result<Self> {
-            let zip = ZipArchive::new(file.try_clone()?)
-                .map_err(|_| format!("invalid report ZIP for {name}"))?;
+            let zip = ZipArchive::new(file.try_clone()?).map_err(|error| ZipDecode {
+                module: name.to_owned(),
+                error,
+            })?;
             Ok(Self { file, zip })
         }
 
@@ -653,6 +684,37 @@ pub(crate) mod runtime {
                 outer.finish()?;
                 Ok(projection)
             }
+        }
+
+        #[test]
+        fn missing_end_record_in_report_and_materials_keeps_the_original_cause() -> Result<()> {
+            let f = Fixture::new()?;
+            let path = f.modules.join("A.zip");
+            for bytes in [b"".as_slice(), b"bad zip", b"PK\x03\x04"] {
+                fs::write(&path, bytes)?;
+                let error = f.check(None).unwrap_err();
+                assert_eq!(error.to_string(), "invalid report ZIP for A");
+                assert_eq!(
+                    error.downcast_ref::<ZipDecode>().unwrap().cause(),
+                    Some("File is not a zip file")
+                );
+            }
+            f.write(f.row()?, None, false)?;
+            fs::write(f.root.join(MATERIALS), "bad zip")?;
+            let mut outer = Writer::new(&path)?;
+            for key in [RAW, MATERIALS, ORIGIN] {
+                outer.store(key, &f.root.join(key))?;
+            }
+            outer.finish()?;
+            let error = f.check(None).unwrap_err();
+            assert_eq!(error.to_string(), "invalid report ZIP for A");
+            assert_eq!(
+                error.downcast_ref::<ZipDecode>().unwrap().cause(),
+                Some("File is not a zip file")
+            );
+            f.write(f.row()?, None, false)?;
+            f.check(None)?;
+            Ok(())
         }
 
         #[test]

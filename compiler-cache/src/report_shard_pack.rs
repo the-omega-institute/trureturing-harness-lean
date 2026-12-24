@@ -37,6 +37,13 @@ fn send_trace_error(requested: bool, decode_failed: bool) -> bool {
     requested && decode_failed
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(send => ensures
+    send == (requested && known_cause),
+))]
+fn send_zip_error(requested: bool, known_cause: bool) -> bool {
+    requested && known_cause
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{available, complete, unchanged};
@@ -44,7 +51,7 @@ pub(crate) mod runtime {
     use crate::inspector_prepare::runtime::FileError;
     use crate::module_promotion::runtime::Scratch;
     use crate::report_shard_projection::runtime::publication_evidence;
-    use crate::report_shard_verify::runtime::{TraceDecode, verify_report};
+    use crate::report_shard_verify::runtime::{TraceDecode, ZipDecode, verify_report};
     use flate2::{Compression, GzBuilder};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -70,6 +77,7 @@ pub(crate) mod runtime {
         assembly: Option<Value>,
         worker_os_errors: Option<Value>,
         worker_trace_errors: Option<Value>,
+        worker_zip_errors: Option<Value>,
     }
 
     fn os_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
@@ -91,9 +99,18 @@ pub(crate) mod runtime {
         None
     }
 
+    fn zip_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
+        let cause = error.downcast_ref::<ZipDecode>().and_then(ZipDecode::cause);
+        if super::send_zip_error(requested, cause.is_some()) {
+            return Some(json!({"bad_zip_file":cause?}));
+        }
+        None
+    }
+
     pub(crate) fn command(req: Request) -> Result<Value> {
         let requested = req.worker_os_errors == Some(Value::Bool(true));
         let trace_requested = req.worker_trace_errors == Some(Value::Bool(true));
+        let zip_requested = req.worker_zip_errors == Some(Value::Bool(true));
         if requested {
             // subprocess resets SIGXFSZ. Let write return EFBIG as in the Python caller
             // so the worker can drop its scratch directory and report the failure.
@@ -103,6 +120,7 @@ pub(crate) mod runtime {
         pack(req).inspect_err(|error| {
             if let Some(record) = os_error(requested, error.as_ref())
                 .or_else(|| trace_error(trace_requested, error.as_ref()))
+                .or_else(|| zip_error(zip_requested, error.as_ref()))
             {
                 println!("{record}");
             }
@@ -465,6 +483,42 @@ pub(crate) mod runtime {
                 "members":["A"],"output":root.join("out"),"fingerprint":"a".repeat(64)
             }))
             .unwrap()
+        }
+
+        #[test]
+        fn worker_zip_details_require_opt_in_and_the_original_decode_failure() -> Result<()> {
+            let dir = temp()?;
+            let parent = dir.0.join(".lake/build/lean-inspector/modules");
+            fs::create_dir_all(&parent)?;
+            fs::write(dir.0.join("A.lean"), "source")?;
+            fs::write(parent.join("A.zip.hash"), "0123456789abcdef")?;
+            fs::write(
+                parent.join("A.zip.trace"),
+                br#"{"outputs":"0123456789abcdef.zip","depHash":"fedcba9876543210"}"#,
+            )?;
+            fs::write(dir.0.join("out"), "prior")?;
+            let path = parent.join("A.zip");
+            fs::write(&path, "bad zip")?;
+            let error = pack(request(&dir.0)).unwrap_err();
+            fs::remove_file(&path)?;
+            assert_eq!(zip_error(false, error.as_ref()), None);
+            assert_eq!(trace_error(true, error.as_ref()), None);
+            assert_eq!(os_error(true, error.as_ref()), None);
+            assert_eq!(
+                zip_error(true, error.as_ref()),
+                Some(json!({"bad_zip_file":"File is not a zip file"}))
+            );
+            assert_eq!(zip_error(true, &io::Error::other(error.to_string())), None);
+            for bytes in [
+                b"PK\x05\x06a00000000000000000".as_slice(),
+                b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            ] {
+                fs::write(&path, bytes)?;
+                let other = pack(request(&dir.0)).unwrap_err();
+                assert_eq!(zip_error(true, other.as_ref()), None);
+            }
+            assert_eq!(fs::read(dir.0.join("out"))?, b"prior");
+            Ok(())
         }
 
         #[test]

@@ -4,6 +4,36 @@ use vstd::prelude::*;
 
 #[cfg(any(test, verus_keep_ghost))]
 mod continuation;
+#[cfg(test)]
+pub(crate) mod guard;
+
+// The continuation must invalidate the previous marker before scope discovery.
+// Complete installs may first determine that there is no work to stage.
+#[cfg_attr(verus_keep_ghost, verus_spec(early => ensures early == !complete))]
+pub(crate) fn invalidate_before_plan(complete: bool) -> bool {
+    !complete
+}
+
+pub(crate) enum StageAccess {
+    Empty,
+    Acquire,
+    Held,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(access => ensures
+    (access is Empty) == (selected == 0),
+    (access is Acquire) == (selected > 0 && complete),
+    (access is Held) == (selected > 0 && !complete),
+))]
+pub(crate) fn stage_access(complete: bool, selected: usize) -> StageAccess {
+    if crate::legacy_seed::install_readers(selected) == 0 {
+        StageAccess::Empty
+    } else if invalidate_before_plan(complete) {
+        StageAccess::Held
+    } else {
+        StageAccess::Acquire
+    }
+}
 
 enum Payload {
     Miss,

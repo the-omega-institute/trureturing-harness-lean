@@ -570,6 +570,9 @@ pub(super) mod runtime {
     }
 
     #[cfg(test)]
+    mod writer;
+
+    #[cfg(test)]
     mod install_tests {
         use super::*;
 

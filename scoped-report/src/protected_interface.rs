@@ -13,8 +13,8 @@ const DIRECTORY: &str = "tools/lean-inspector-interface";
 const PROFILE: &str = "Meta/inspector-manifests/mise.toml";
 const INSPECTOR: &str = "http:trureturing-compiled-judge-runtime";
 const GIT_INTERFACE: &str = "6d62d51d68b590b4d7aece5cfe095c9bd086d0fc";
-const ARCHIVE_SOURCE: &str = "544709d4b6a925d37fe13c194c3aa262812b5f29";
-const RELEASED_PROFILE: &str = include_str!("../interfaces/inspector-164.toml");
+const ORIGINAL: &str = include_str!("../interfaces/inspector-164.toml");
+const REISSUED: &str = include_str!("../interfaces/inspector-839-from-164.toml");
 const CACHE: &str = ".lake/packages/trureturing-interface-inventory/inspector-164";
 
 macro_rules! member {
@@ -37,7 +37,7 @@ const FILES: &[(&str, &[u8])] = &[
     member!("lakefile.toml"),
 ];
 
-// Digests of the members of tools pr.110 and all three compiled-runtime pr.164 archives.
+// Digests of the members of tools pr.110 and the pr.164 and pr.839.from.164 archives.
 const RELEASED_DIGESTS: [&str; 7] = [
     "2c93efb167651ec3e3087d87885733abbb1e97daf0c01a824109645840bca68e",
     "ed42dc91a4ac6075fdbe3450bf8036f2f6edda52052bd9e4777471ebd4cb5210",
@@ -47,6 +47,21 @@ const RELEASED_DIGESTS: [&str; 7] = [
     "3400c0935784e08f9af982682e941201f43bf584eacdc86ad4876050c5d8abdb",
     "7644a650886c46b723e2c5121bc02f90312aefa435e51d098e3a9c922f0f17d7",
 ];
+
+fn source(profile: &str) -> Result<&str> {
+    profile
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("# Source "))
+        .ok_or_else(|| "Inspector source revision differs from the release".into())
+}
+
+fn matches_profile(given: &toml::Table, profile: &str) -> Result<bool> {
+    let issued: toml::Table = toml::from_str(profile)?;
+    let package = given.get("tools").and_then(|tools| tools.get(INSPECTOR));
+    let selector = issued.get("tools").and_then(|tools| tools.get(INSPECTOR));
+    Ok(package.is_some() && package == selector && given.get("vars") == issued.get("vars"))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +82,7 @@ impl Inputs {
         })
     }
 
-    fn verify(self) -> Result<()> {
+    fn verify(self) -> Result<String> {
         if FILES.len() != RELEASED_DIGESTS.len()
             || FILES
                 .iter()
@@ -92,9 +107,10 @@ impl Inputs {
         let legacy = owner["type"] == "path";
         let known_git = owner["type"] == "git" && owner["rev"] == GIT_INTERFACE;
         let given: toml::Table = toml::from_str(&self.inspector_profile)?;
-        let issued: toml::Table = toml::from_str(RELEASED_PROFILE)?;
-        let identity = format!("# Source {ARCHIVE_SOURCE}");
-        if self.inspector_profile.lines().next() != Some(&identity) {
+        let revision = source(&self.inspector_profile)?;
+        let original = source(ORIGINAL)?;
+        let reissued = source(REISSUED)?;
+        if revision != original && revision != reissued {
             return Err("Inspector source revision differs from the release".into());
         }
         if legacy
@@ -104,16 +120,19 @@ impl Inputs {
         {
             return Err("mixed Reg interface source declarations".into());
         }
-        let package = given.get("tools").and_then(|tools| tools.get(INSPECTOR));
-        let selector = issued.get("tools").and_then(|tools| tools.get(INSPECTOR));
-        let bound =
-            package.is_some() && package == selector && given.get("vars") == issued.get("vars");
+        let bound = policy::paired_inspector(
+            revision.as_bytes(),
+            original.as_bytes(),
+            reissued.as_bytes(),
+            matches_profile(&given, ORIGINAL)?,
+            matches_profile(&given, REISSUED)?,
+        );
         if !policy::authenticated_interface(legacy, known_git, bound) {
             return Err(
                 "Reg interface sources have no matching published Inspector identity".into(),
             );
         }
-        Ok(())
+        Ok(revision.to_owned())
     }
 
     pub fn ledger(self) -> Result<Vec<LedgerSource>> {
@@ -271,7 +290,7 @@ fn package_dir(root: &Path) -> Result<PathBuf> {
 }
 
 pub fn inventory(root: &Path) -> Result<Inventory> {
-    Inputs::read(root)?.verify()?;
+    let revision = Inputs::read(root)?.verify()?;
     let source = package_dir(root)?;
     let sources = FILES
         .iter()
@@ -279,7 +298,7 @@ pub fn inventory(root: &Path) -> Result<Inventory> {
         .map(|(name, _)| source.join(name))
         .collect();
     Ok(Inventory {
-        revision: ARCHIVE_SOURCE.to_owned(),
+        revision,
         config_dir: source.clone(),
         source_dir: source,
         build: "lean-inspector/interface",

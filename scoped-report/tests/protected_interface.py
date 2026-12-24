@@ -12,6 +12,7 @@ CRATE = Path(__file__).resolve().parents[1]
 FIXTURE = CRATE / 'tests/fixtures/protected-reg'
 INTERFACE = Path('tools/lean-inspector-interface')
 PROFILE = CRATE/'interfaces/inspector-164.toml'
+REISSUED = CRATE/'interfaces/inspector-839-from-164.toml'
 REV = '6d62d51d68b590b4d7aece5cfe095c9bd086d0fc'
 CHECKOUT = Path('.lake/packages/leanInspectorInterface')
 FILES = {'reg_lakefile':'Reg/lakefile.toml', 'reg_manifest':'Reg/lake-manifest.json',
@@ -60,6 +61,51 @@ class ProtectedInterface(unittest.TestCase):
             for key in ('reg_manifest', 'reg_lakefile'):
                 bound[key] = bound[key].replace(REV, unknown)
             self.assertNotEqual(call('--protected-ledger-sources',data=bound,cwd=temp).returncode,0)
+
+    def test_both_profiles_bind_the_same_sources(self):
+        for profile in (PROFILE, REISSUED):
+            text = profile.read_text()
+            for kind, snapshot in [('path', SNAPSHOT), ('git', git_snapshot())]:
+                with self.subTest(profile=profile, kind=kind), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    # Unrelated tool tables and comments are outside the Inspector binding.
+                    selection = text + '\n# Other tool\n[tools.other]\nversion = "1"\n'
+                    inputs = snapshot | {'inspector_profile': selection}
+                    write_snapshot(root, inputs)
+                    disk = call('--ledger-sources', root)
+                    self.assertEqual(rows(disk), EXPECTED)
+                    self.assertEqual(call('--protected-ledger-sources', data=inputs).stdout, disk.stdout)
+                    self.assertFalse((root/'.lake').exists())
+                    if kind == 'path':
+                        self.assertEqual(json.loads(call(root).stdout)['revision'], text.splitlines()[0][9:])
+
+    def test_reject_unpaired_inspector_inputs(self):
+        for profile, other in [(REISSUED, PROFILE), (PROFILE, REISSUED)]:
+            text = profile.read_text()
+            header, body = text.split('\n', 1)
+            cases = {
+                'mixed': other.read_text().splitlines()[0] + '\n' + body,
+                'unknown': '# Source ' + 'f'*40 + '\n' + body,
+                'missing': body,
+                'variables': text.replace('sha256:d7fd', 'sha256:0000'),
+                'no variables': text.split('[vars]')[0],
+                'url': text.replace('github.com/', 'invalid.example/', 1),
+                'version': text.replace('version = "', 'version = "other-'),
+                'no selector': header + '\n' + text[text.index('[vars]'):],
+            }
+            for line in text.splitlines():
+                if line.startswith('checksum = '):
+                    cases[line] = text.replace(line, line.replace('sha256:', 'sha256:0'))
+            for name, altered in cases.items():
+                with self.subTest(profile=profile, case=name), tempfile.TemporaryDirectory() as temp:
+                    self.assertNotEqual(text, altered)
+                    bad = {'inspector_profile': altered}
+                    write_snapshot(Path(temp), git_snapshot() | bad)
+                    for result in (call('--protected-ledger-sources', data=SNAPSHOT | bad),
+                                   call('--ledger-sources', temp)):
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, b'')
+                    self.assertFalse((Path(temp)/'.lake').exists())
 
     def test_clean_git_ledger_needs_neither_lake_nor_a_checkout(self):
         with tempfile.TemporaryDirectory() as temp:

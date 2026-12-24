@@ -422,7 +422,16 @@ pub(crate) mod runtime {
 
     pub(crate) fn read(path: &Path, binding: &Value, state: &str) -> Result<Index> {
         // Path.is_file() follows a link to a regular file and treats other kinds as missing.
-        if !path.is_file() {
+        read_checked(path, binding, state, path.is_file())
+    }
+
+    pub(crate) fn read_checked(
+        path: &Path,
+        binding: &Value,
+        state: &str,
+        regular: bool,
+    ) -> Result<Index> {
+        if !regular {
             return Err("ValueError: Actions shard index missing".into());
         }
         let mut data = Vec::new();

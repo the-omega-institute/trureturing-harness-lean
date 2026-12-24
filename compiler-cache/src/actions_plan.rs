@@ -10,6 +10,15 @@ fn scope_mode(supplied: bool, targets: usize) -> (bool, bool) {
     (supplied, supplied && targets != 0)
 }
 
+// An empty targets file still selects an explicit scope.
+#[cfg(any(test, verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (!preparation || (complete && !scoped)),
+))]
+fn preparation_allowed(preparation: bool, complete: bool, scoped: bool) -> bool {
+    !(preparation && (!complete || scoped))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use crate::actions_identity::runtime::{file_error, quoted, with_binding};
@@ -36,6 +45,10 @@ pub(crate) mod runtime {
         index: PathBuf,
         file: Option<PathBuf>,
         targets: Vec<OsString>,
+        #[cfg(test)]
+        preparation: Option<PathBuf>,
+        #[cfg(test)]
+        strict: bool,
     }
 
     // argparse's Path conversion is lexical. Keep '..' for the filesystem
@@ -72,7 +85,7 @@ pub(crate) mod runtime {
         text
     }
 
-    fn option(word: &OsStr) -> bool {
+    fn option(word: &OsStr, flags: &[&str]) -> bool {
         use unicode_general_category::{GeneralCategory::DecimalNumber, get_general_category};
 
         let Some(rest) = word.as_bytes().strip_prefix(b"-") else {
@@ -89,7 +102,7 @@ pub(crate) mod runtime {
                 .split(|&b| b == b'=')
                 .next()
                 .unwrap_or_default();
-            return rest.starts_with(b"h") || FLAGS.iter().any(|f| f.as_bytes().starts_with(flag));
+            return rest.starts_with(b"h") || flags.iter().any(|f| f.as_bytes().starts_with(flag));
         }
         // The observer matches a negative-number prefix (-\.?\d), even
         // when the rest of the filename contains undecodable bytes.
@@ -102,9 +115,17 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn parse(args: &[PathBuf]) -> Result<Arguments, String> {
+        parse_flags(args, &FLAGS)
+    }
+
+    fn parse_flags(args: &[PathBuf], flags: &[&str]) -> Result<Arguments, String> {
         let mut index = None;
         let mut file = None;
         let mut targets = Vec::new();
+        #[cfg(test)]
+        let mut preparation = None;
+        #[cfg(test)]
+        let mut strict = false;
         let mut extra = Vec::new();
         let mut words = args.iter().map(|path| path.as_os_str()).peekable();
         while let Some(word) = words.next() {
@@ -126,10 +147,14 @@ pub(crate) mod runtime {
                 continue;
             };
             let inline = parts.next().map(OsStr::from_bytes);
-            let name = if flag == "-h" || FLAGS.contains(&flag) {
+            let name = if flag == "-h" || flags.contains(&flag) {
                 flag
             } else if flag.starts_with("--") {
-                let matches: Vec<_> = FLAGS.into_iter().filter(|s| s.starts_with(flag)).collect();
+                let matches: Vec<_> = flags
+                    .iter()
+                    .copied()
+                    .filter(|s| s.starts_with(flag))
+                    .collect();
                 match matches.as_slice() {
                     [one] => *one,
                     [] => {
@@ -157,14 +182,27 @@ pub(crate) mod runtime {
                 }
                 return Ok(Arguments::Help);
             }
+            #[cfg(test)]
+            if name == "--require-complete" {
+                if let Some(v) = inline {
+                    return Err(format!(
+                        "argument {name}: ignored explicit argument {}",
+                        quoted(v)
+                    ));
+                }
+                strict = true;
+                continue;
+            }
             let value = match inline {
                 Some(v) => v,
                 None => words
-                    .next_if(|s| !option(s))
+                    .next_if(|s| !option(s, flags))
                     .ok_or_else(|| format!("argument {name}: expected one argument"))?,
             };
             match name {
                 "--index" => index = Some(file_path(value)),
+                #[cfg(test)]
+                "--preparation" => preparation = Some(file_path(value)),
                 "--target" if file.is_none() => targets.push(value.to_owned()),
                 "--targets-file" if targets.is_empty() => file = Some(file_path(value)),
                 _ => {
@@ -189,6 +227,57 @@ pub(crate) mod runtime {
         Ok(Arguments::Plan(Options {
             index,
             file,
+            targets,
+            #[cfg(test)]
+            preparation,
+            #[cfg(test)]
+            strict,
+        }))
+    }
+
+    #[cfg(test)]
+    #[derive(Debug)]
+    pub(crate) struct InstallRequest {
+        pub(crate) index: PathBuf,
+        pub(crate) preparation: Option<PathBuf>,
+        pub(crate) strict: bool,
+        pub(crate) targets: Option<Vec<OsString>>,
+    }
+
+    #[cfg(test)]
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum InstallError {
+        Usage(String),
+        Targets(String),
+    }
+
+    // None is help. The caller owns the observer's streams and exit status.
+    #[cfg(test)]
+    pub(crate) fn parse_install(
+        args: &[PathBuf],
+        complete: bool,
+    ) -> Result<Option<InstallRequest>, InstallError> {
+        let mut flags = FLAGS.to_vec();
+        flags.extend(["--preparation", "--require-complete"]);
+        let Arguments::Plan(options) = parse_flags(args, &flags).map_err(InstallError::Usage)?
+        else {
+            return Ok(None);
+        };
+        // Read once in the caller's directory before preparation eligibility
+        // or any workspace registration, index observation or lock acquisition.
+        let targets = match options.file {
+            Some(path) => Some(read_targets(&path).map_err(InstallError::Targets)?),
+            None => (!options.targets.is_empty()).then_some(options.targets),
+        };
+        if !super::preparation_allowed(options.preparation.is_some(), complete, targets.is_some()) {
+            return Err(InstallError::Usage(
+                "preparation requires a complete, unscoped install".into(),
+            ));
+        }
+        Ok(Some(InstallRequest {
+            index: options.index,
+            preparation: options.preparation,
+            strict: options.strict,
             targets,
         }))
     }
@@ -218,6 +307,20 @@ pub(crate) mod runtime {
             .collect())
     }
 
+    pub(crate) fn scope(
+        root: &Path,
+        targets: Option<&[OsString]>,
+        log: &mut Vec<u8>,
+    ) -> Result<Option<BTreeSet<String>>, Box<dyn Error>> {
+        let names = targets.unwrap_or_default();
+        let (scoped, needs_graph) = super::scope_mode(targets.is_some(), names.len());
+        if needs_graph {
+            Ok(Some(actions_scope::runtime::closure(root, names, log)?))
+        } else {
+            Ok(scoped.then(BTreeSet::new))
+        }
+    }
+
     impl Options {
         pub(crate) fn observe(self, root: &Path, state: &Path) -> Result<Plan, Box<dyn Error>> {
             // The targets file is relative to the caller, before workspace registration.
@@ -233,12 +336,7 @@ pub(crate) mod runtime {
                     &binding,
                     state.to_str().ok_or("invalid state")?,
                 )?;
-                let (scoped, needs_graph) = super::scope_mode(supplied, targets.len());
-                let scope = if needs_graph {
-                    Some(actions_scope::runtime::closure(workspace, &targets, log)?)
-                } else {
-                    scoped.then(BTreeSet::new)
-                };
+                let scope = scope(workspace, supplied.then_some(targets.as_slice()), log)?;
                 record.plan(scope)
             })
         }
@@ -248,12 +346,161 @@ pub(crate) mod runtime {
     mod tests {
         use super::*;
 
-        fn arguments(words: &[&[u8]]) -> Result<Arguments, String> {
-            let args: Vec<_> = words
+        fn argv(words: &[&[u8]]) -> Vec<PathBuf> {
+            words
                 .iter()
                 .map(|s| PathBuf::from(OsStr::from_bytes(s)))
-                .collect();
-            parse(&args)
+                .collect()
+        }
+
+        fn arguments(words: &[&[u8]]) -> Result<Arguments, String> {
+            parse(&argv(words))
+        }
+
+        #[test]
+        fn install_flags_preserve_bytes_and_do_not_extend_restore_plan() {
+            let args = argv(&[
+                b"--index=old",
+                b"--prep",
+                b"old",
+                b"--req",
+                b"--ind=//i/./a=\xff/",
+                b"--preparation=./p//../q= \x80/",
+                b"--require-complete",
+            ]);
+            let request = parse_install(&args, true).unwrap().unwrap();
+            assert_eq!(request.index.as_os_str().as_bytes(), b"//i/a=\xff");
+            assert_eq!(
+                request.preparation.unwrap().as_os_str().as_bytes(),
+                b"p/../q= \x80"
+            );
+            assert!(request.strict);
+            assert_eq!(request.targets, None);
+            assert_eq!(
+                parse(&args).err().unwrap(),
+                r"unrecognized arguments: --prep old --req --preparation=./p//../q= \udc80/ --require-complete"
+            );
+            let args = argv(&[b"--index", b"--prep=a b"]);
+            assert!(matches!(parse(&args), Ok(Arguments::Plan(_))));
+            assert_eq!(
+                parse_install(&args, true).unwrap_err(),
+                InstallError::Usage("argument --index: expected one argument".into())
+            );
+            let args = argv(&[
+                b"--index=i",
+                b"--target=D5.\xff",
+                b"--target=",
+                b"--target=D5.\xff",
+            ]);
+            let request = parse_install(&args, false).unwrap().unwrap();
+            assert_eq!(request.preparation, None);
+            assert!(!request.strict);
+            assert_eq!(
+                request.targets.unwrap(),
+                [
+                    OsStr::from_bytes(b"D5.\xff"),
+                    OsStr::new(""),
+                    OsStr::from_bytes(b"D5.\xff")
+                ]
+            );
+        }
+
+        #[test]
+        fn install_help_and_syntax_errors_precede_target_reads() {
+            let parse = |words: &[&[u8]]| parse_install(&argv(words), true);
+            assert!(
+                parse(&[b"--targets-file=missing", b"--prep=p", b"-h"])
+                    .unwrap()
+                    .is_none()
+            );
+            for (args, reason) in [
+                (
+                    &[&b"--require-complete"[..]][..],
+                    "the following arguments are required: --index",
+                ),
+                (
+                    &[b"--index=i", b"--prep", b"--req"],
+                    "argument --preparation: expected one argument",
+                ),
+                (
+                    &[b"--req=\xff"],
+                    r"argument --require-complete: ignored explicit argument '\udcff'",
+                ),
+                (
+                    &[b"--require-complete="],
+                    "argument --require-complete: ignored explicit argument ''",
+                ),
+                (
+                    &[b"--index=i", b"--require-complete", b"false"],
+                    "unrecognized arguments: false",
+                ),
+                (
+                    &[b"--index=i", b"--tar=x"],
+                    "ambiguous option: --tar=x could match --target, --targets-file",
+                ),
+                (
+                    &[b"--index=i", b"--targets-file=missing", b"--target="],
+                    "argument --target: not allowed with argument --targets-file",
+                ),
+                (
+                    &[b"--index=i", b"--target=x", b"--targets-file=missing"],
+                    "argument --targets-file: not allowed with argument --target",
+                ),
+                (
+                    &[b"--index=i", b"--targets-file=missing", b"--bad"],
+                    "unrecognized arguments: --bad",
+                ),
+            ] {
+                assert_eq!(parse(args).unwrap_err(), InstallError::Usage(reason.into()));
+            }
+        }
+
+        #[test]
+        fn read_targets_before_preparation_and_preserve_an_empty_scope() {
+            let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let mut args = argv(&[b"--index=i", b"--preparation=", b"--targets-file"]);
+            args.push(path.clone());
+            let conflict =
+                || InstallError::Usage("preparation requires a complete, unscoped install".into());
+            for complete in [false, true] {
+                assert_eq!(
+                    parse_install(&args, complete).unwrap_err(),
+                    InstallError::Targets(format!(
+                        "FileNotFoundError: [Errno 2] No such file or directory: {}",
+                        quoted(path.as_os_str())
+                    ))
+                );
+                fs::write(&path, b"x\xf0\x9f").unwrap();
+                assert_eq!(parse_install(&args, complete).unwrap_err(), InstallError::Targets(
+                    "UnicodeDecodeError: 'utf-8' codec can't decode bytes in position 1-2: unexpected end of data".into()));
+                fs::write(&path, " \r\n").unwrap();
+                assert_eq!(parse_install(&args, complete).unwrap_err(), conflict());
+                let mut scoped = args.clone();
+                scoped.remove(1);
+                assert_eq!(
+                    parse_install(&scoped, complete).unwrap().unwrap().targets,
+                    Some(vec![])
+                );
+                fs::write(&path, "A\u{3000}B\r\nA").unwrap();
+                let request = parse_install(&scoped, complete).unwrap().unwrap();
+                fs::remove_file(&path).unwrap();
+                assert_eq!(
+                    request.targets.unwrap(),
+                    ["A", "B", "A"].map(OsString::from)
+                );
+                assert_eq!(
+                    parse_install(
+                        &argv(&[b"--index=i", b"--prep=p", b"--target=D5"]),
+                        complete
+                    )
+                    .unwrap_err(),
+                    conflict()
+                );
+            }
+            assert_eq!(parse_install(&args[..2], false).unwrap_err(), conflict());
+            let request = parse_install(&args[..2], true).unwrap().unwrap();
+            assert_eq!(request.preparation.as_deref(), Some(Path::new(".")));
+            assert_eq!(request.targets, None);
         }
 
         #[test]

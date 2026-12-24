@@ -245,9 +245,9 @@ pub(crate) mod runtime {
         command: &mut Command,
         path_args: &[&str],
     ) -> Result<Vec<u8>> {
-        let output = command
-            .output()
-            .map_err(|e| file_error(command.get_program(), e))?;
+        // Keep command launch errors separate from a command that ran
+        // and returned a failing status with its own diagnostic stream.
+        let output = capture(command).map_err(|e| file_error(command.get_program(), e))?;
         log.extend_from_slice(&output.stderr);
         if !output.status.success() {
             return Err(command_error(command, output.status, path_args).into());
@@ -1660,12 +1660,12 @@ pub(crate) mod runtime {
     ) -> Result<T> {
         let root = resolve(root)?;
         let mut log = Vec::new();
-        register(&root, &mut log)
-            .and_then(|()| {
-                let _guard = install_guard(&root)?;
-                let observed = binding(&root, state, &mut log)?;
-                consume(&root, observed, &mut log)
-            })
+        // Identity and plan return the observer's accumulated text on
+        // failure. Installation forwards raw bytes, including non-UTF-8
+        // command diagnostics, separately from the original failure.
+        // Both paths resolve once and consume the binding under the same
+        // tools guard, including the complete reader and writer transaction.
+        consume_binding(&root, state, &mut log, consume)
             .map_err(|e| format!("{}{e}", String::from_utf8_lossy(&log)).into())
     }
 
@@ -1754,5 +1754,52 @@ pub(crate) mod runtime {
     pub(crate) fn stream_error(error: std::io::Error) -> String {
         let (kind, reason) = os_error(error);
         format!("{kind}: {reason}")
+    }
+
+    fn consume_binding<T>(
+        workspace: &Path,
+        state: &Path,
+        log: &mut Vec<u8>,
+        consume: impl FnOnce(&Path, Value, &mut Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
+        register(workspace, log)?;
+        let _guard = install_guard(workspace)?;
+        let observed = binding(workspace, state, log)?;
+        consume(workspace, observed, log)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_install_binding<T>(
+        root: &Path,
+        state: &Path,
+        log: &mut Vec<u8>,
+        consume: impl FnOnce(&Path, Value, &mut Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
+        consume_binding(&resolve(root)?, state, log, consume)
+    }
+
+    fn capture(command: &mut Command) -> std::io::Result<std::process::Output> {
+        #[cfg(test)]
+        if let Some(reply) = mock_output(command, &[]) {
+            return reply;
+        }
+        command.output()
+    }
+
+    #[cfg(test)]
+    pub(crate) type Responder = fn(&Command, &[u8]) -> std::io::Result<std::process::Output>;
+
+    #[cfg(test)]
+    thread_local! {
+        // A test can bind a responder for the lifetime of its isolated process.
+        pub(crate) static RESPONDER: std::cell::Cell<Option<Responder>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_output(
+        command: &Command,
+        input: &[u8],
+    ) -> Option<std::io::Result<std::process::Output>> {
+        RESPONDER.get().map(|respond| respond(command, input))
     }
 }

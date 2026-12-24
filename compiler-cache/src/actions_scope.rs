@@ -403,18 +403,29 @@ pub(crate) mod runtime {
     }
 
     fn headers(root: &Path, input: &[u8], log: &mut Vec<u8>) -> Result<Value> {
+        let mut command = Command::new("lean");
+        command.current_dir(root).args(["--deps-json", "--stdin"]);
+        #[cfg(test)]
+        if let Some(reply) = crate::actions_identity::runtime::mock_output(&command, input) {
+            let output = reply.map_err(|e| file_error(command.get_program(), e))?;
+            log.extend_from_slice(&output.stderr);
+            if !output.status.success() {
+                return Err(crate::actions_identity::runtime::command_error(
+                    &command,
+                    output.status,
+                    &[],
+                )
+                .into());
+            }
+            return Ok(serde_json::from_slice(&output.stdout)?);
+        }
         let (reader, mut writer) = io::pipe()?;
         let bytes = std::thread::scope(|scope| -> Result<Vec<u8>> {
             let send = scope.spawn(move || writer.write_all(input));
             // Drop the command's copy of the reader before joining the writer,
             // including when Lean exits without consuming the entire input.
-            let bytes = run(
-                log,
-                Command::new("lean")
-                    .current_dir(root)
-                    .args(["--deps-json", "--stdin"])
-                    .stdin(reader),
-            )?;
+            let bytes = run(log, command.stdin(reader))?;
+            drop(command);
             if let Err(e) = send.join().map_err(|_| "Lean input writer failed")? {
                 if e.kind() != io::ErrorKind::BrokenPipe {
                     return Err(e.into());
@@ -655,7 +666,10 @@ pub(crate) mod runtime {
                 mock.args(["--exact", test, "--nocapture", "--", "mock-ls-files"])
                     .args(git.get_args());
                 let mut log = Vec::new();
-                let error = run_with_paths(&mut log, &mut mock, paths).unwrap_err();
+                let error = {
+                    let _child = crate::TEST_PROCESS.write().unwrap();
+                    run_with_paths(&mut log, &mut mock, paths).unwrap_err()
+                };
                 assert_eq!(log, b"git rejected\n");
                 let program = quoted(mock.get_program());
                 let expected = format!(

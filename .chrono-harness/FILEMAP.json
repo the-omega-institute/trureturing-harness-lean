@@ -6132,6 +6132,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/actions_plan.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/actions_stage.rs"
         },
         {

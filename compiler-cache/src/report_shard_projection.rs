@@ -278,6 +278,7 @@ pub(crate) mod runtime {
         build: &Path,
         name: &str,
         archive: &Path,
+        paired: bool,
     ) -> Option<Evidence> {
         let live = build
             .join("lean-inspector/judge-inputs")
@@ -297,7 +298,7 @@ pub(crate) mod runtime {
         }
         // Reopen only after checking the selected sidecar. The authenticated
         // report and materials are not read again at this publication boundary.
-        let record = provenance(archive, name).ok()?;
+        let record = provenance(archive, name, paired).ok()?;
         agrees(
             record["module"] == name,
             record["input_projection"] == checked["projection"],
@@ -348,11 +349,17 @@ pub(crate) mod runtime {
             }
 
             fn read(&self) -> Option<Value> {
-                serde_json::to_value(publication_evidence(&self.build, NAME, &self.archive)?).ok()
+                serde_json::to_value(publication_evidence(
+                    &self.build,
+                    NAME,
+                    &self.archive,
+                    false,
+                )?)
+                .ok()
             }
 
             fn wire(&self) -> Result<String> {
-                let proof = publication_evidence(&self.build, NAME, &self.archive)
+                let proof = publication_evidence(&self.build, NAME, &self.archive, false)
                     .ok_or("missing classification")?;
                 Ok(serde_json::to_string(&proof)?)
             }
@@ -367,6 +374,30 @@ pub(crate) mod runtime {
         fn proof() -> Value {
             json!({"algorithm":ALGORITHM, "module":NAME, "compiler_inputs":"4e1046c2f34f107c",
                 "projection":{"schema":"stratalint-judge-input-projection-v1","module":NAME,"inputs":[]}})
+        }
+
+        #[test]
+        fn classification_reopens_with_the_same_directory_policy_as_validation() -> Result<()> {
+            let f = Fixture::new()?;
+            let expected = proof();
+            f.bundle(&expected["projection"])?;
+            let bytes = serde_json::to_vec(&expected)?;
+            fs::write(f.live.with_extension("json.classification.json"), &bytes)?;
+            let original = fs::read(&f.archive)?;
+            for count in [2u16, 4] {
+                let mut archive = original.clone();
+                let at = archive.len() - 14;
+                archive[at..at + 4].copy_from_slice(&count.to_le_bytes().repeat(2));
+                fs::write(&f.archive, &archive)?;
+                assert!(f.read().is_none());
+                let record = publication_evidence(&f.build, NAME, &f.archive, true)
+                    .ok_or("lost classification")?;
+                assert_eq!(serde_json::to_vec(&record)?, bytes);
+                assert_eq!(fs::read(&f.archive)?, archive);
+            }
+            fs::write(&f.archive, original)?;
+            assert_eq!(f.read(), Some(expected));
+            Ok(())
         }
 
         #[test]

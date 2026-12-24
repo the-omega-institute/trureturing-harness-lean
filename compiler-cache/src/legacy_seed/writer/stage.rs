@@ -3,6 +3,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+mod cleanup;
+
 enum Install {
     Skip,
     Replace,
@@ -38,6 +40,7 @@ pub(super) use runtime::Private;
 
 #[cfg(test)]
 mod runtime {
+    use super::cleanup::create;
     use super::{Install, installation, private_target};
     use crate::actions_identity::runtime::{file_error, project_paths};
     use crate::actions_stage::continuation::runtime::{Change, install_continuation};
@@ -48,24 +51,10 @@ mod runtime {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use std::fs;
-    use std::io;
-    use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
     use super::super::{CONTEXT, Result};
-
-    fn create(lake: &Path) -> Result<PathBuf> {
-        for _ in 0..libc::TMP_MAX {
-            let path = lake.join(format!(".shards-{}", super::super::marker::suffix()));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(path),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(file_error(path.as_os_str(), e).into()),
-            }
-        }
-        Err("FileExistsError: [Errno 17] No usable temporary directory name found".into())
-    }
 
     // Python rounds the floating-point number of elapsed seconds, not a
     // separately truncated count of milliseconds. End each clock before cleanup.
@@ -106,7 +95,7 @@ mod runtime {
             Change::Mkdir(&lake)
                 .apply_with(semantics)
                 .map_err(|e| e.0.join(CONTEXT))?;
-            let private = create(&lake)?;
+            let (private, cleanup) = create(&lake, semantics)?;
             let stage = Self {
                 workspace,
                 preparation,
@@ -119,11 +108,7 @@ mod runtime {
                 paths: BTreeSet::new(),
                 extracted: 0.0,
             };
-            Ok((stage, move || match fs::remove_dir_all(&private) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(file_error(private.as_os_str(), e).into()),
-            }))
+            Ok((stage, cleanup))
         }
 
         pub(crate) fn observe(
@@ -196,6 +181,26 @@ mod runtime {
                 json!({"extract_seconds":seconds(self.extracted),"install_seconds":seconds(elapsed)}),
             )
         }
+    }
+
+    #[test]
+    fn cleanup_respects_the_preparation_ancestor_link() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(uuid::Uuid::new_v4().to_string());
+        let actual = root.join("actual");
+        let lake = root.join("native/.lake");
+        fs::create_dir_all(actual.join(".lake"))?;
+        symlink("actual", root.join("native"))?;
+        let (private, cleanup) = create(&lake, Resolve::Python312)?;
+        let result = cleanup();
+        let removed = !private.try_exists()?;
+        let link = root.join("native").is_symlink();
+        fs::remove_dir_all(root)?;
+        result?;
+        assert!(removed && link);
+        Ok(())
     }
 
     #[test]

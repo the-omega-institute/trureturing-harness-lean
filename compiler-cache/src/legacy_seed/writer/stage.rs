@@ -130,6 +130,7 @@ mod runtime {
             &mut self,
             selected: &Fields<String>,
             required: &Value,
+            quoted: bool,
         ) -> Result<Fields<Option<String>>> {
             let target = &self.target;
             let link = self.semantics.is_link(target)?;
@@ -152,6 +153,7 @@ mod runtime {
                 unpacked: &self.unpacked,
                 registrations: &self.registrations,
                 required,
+                quoted,
                 continuation: !self.complete,
                 semantics: self.semantics,
             };

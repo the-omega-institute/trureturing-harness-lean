@@ -87,7 +87,7 @@ mod tests {
                 binding,
                 scope,
                 || Ok(((), begin_stage()?)),
-                |_, selected, _| observe(selected),
+                |_, selected, _, _| observe(selected),
                 |_, commit| finish_stage(commit),
                 refresh_owner_and_write,
             )
@@ -98,7 +98,12 @@ mod tests {
             binding: impl FnOnce() -> Result<Value>,
             scope: impl FnOnce() -> Result<Option<BTreeSet<String>>>,
             begin: impl FnOnce() -> Result<(S, Cleanup)>,
-            observe: impl FnOnce(&mut S, &Fields<String>, &Value) -> Result<Fields<Option<String>>>,
+            observe: impl FnOnce(
+                &mut S,
+                &Fields<String>,
+                &Value,
+                bool,
+            ) -> Result<Fields<Option<String>>>,
             finish: impl FnOnce(S, bool) -> Result<Value>,
             refresh_owner_and_write: impl FnOnce(&Path, &Value) -> Result<()>,
         ) -> Result<(Value, Value)> {
@@ -120,7 +125,7 @@ mod tests {
             };
             let scope = scope()?;
             let scoped = scope.is_some();
-            let required = record.take_required();
+            let (required, quoted) = record.take_required();
             let plan: PlanInputs = match record.plan(scope)? {
                 Plan::Values(value) => serde_json::from_value(value)?,
                 Plan::Wire(wire) => {
@@ -155,7 +160,7 @@ mod tests {
                     // before the installer owns any temporary state.
                     let (mut private, cleanup) = begin()?;
                     let result = (|| -> Result<_> {
-                        let verified = observe(&mut private, &selected, &required)?;
+                        let verified = observe(&mut private, &selected, &required, quoted)?;
                         let decision = decide_install(
                             &selected,
                             &verified,
@@ -443,6 +448,7 @@ mod tests {
                         unpacked: &f.root.join("private"),
                         registrations: &[],
                         required: &json!({}),
+                        quoted: false,
                         continuation: true,
                         semantics: request.semantics,
                     };
@@ -1196,6 +1202,78 @@ mod tests {
         f.restore(false, false, None, |_| Ok(()))?;
         assert_eq!(fs::read(&dst)?, b"recovered");
         assert!(f.marker.is_file());
+        assert_no_private(&lake)
+    }
+
+    #[test]
+    fn required_surrogate_is_not_the_archive_literal_and_a_miss_stays_a_miss() -> Result<()> {
+        let f = Fixture::registered(true)?;
+        let lake = f.root.join(".lake");
+        let build = lake.join("build");
+        let name = "lib/\u{e000}d800.olean";
+        let payload = f.payload(&[(name, b'0', b"literal")])?;
+        let index = fs::read_to_string(&f.index)?;
+        let required = index.replace("lib/A.olean", r"lib/\ud800.olean");
+        fs::write(&f.index, &required)?;
+        let error = f.restore(true, false, None, |_| Ok(())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ValueError: Actions payload omits a required compiler or report output"
+        );
+        assert_no_private(&lake)?;
+        assert!(!build.exists());
+        let bytes = fs::read(&payload)?;
+        fs::remove_file(&payload)?;
+        let (result, _) = f.restore(true, false, None, |_| unreachable!())?;
+        assert_eq!(result["available"], 0);
+        assert!(!build.exists());
+        fs::write(&payload, bytes)?;
+        // A different missing group forces the quoted representation. A
+        // literal private-use scalar must still match the first archive.
+        let mut fixed: Value = serde_json::from_str(&index.replace("lib/A.olean", name))?;
+        fixed["entries"]["extras"] = json!("e".repeat(64));
+        fixed["fingerprints"]["extras"] = json!("f".repeat(64));
+        fixed["required"]["extras"] = json!(["lib/MISSING"]);
+        fs::write(&f.index, fixed.to_string().replace("MISSING", r"\ud800"))?;
+        let (result, _) = f.restore(true, false, None, |_| Ok(()))?;
+        assert_eq!(result["available"], 1);
+        assert_eq!(fs::read(build.join(name))?, b"literal");
+        assert_no_private(&lake)
+    }
+
+    #[test]
+    fn failed_complete_rename_leaves_the_target_and_the_next_restore_can_commit() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::registered(true)?;
+        let lake = f.root.join(".lake");
+        let build = lake.join("build");
+        fs::create_dir_all(&build)?;
+        let old = fs::metadata(&build)?.ino();
+        f.payload(&[("lib/A.olean", b'0', b"new")])?;
+        let mut source = PathBuf::new();
+        let result = f.restore(true, true, None, |staged| {
+            source = staged.to_owned();
+            fs::write(build.join(".keep"), b"concurrent")?;
+            Ok(())
+        });
+        let err = result.unwrap_err().to_string();
+        assert!(
+            [libc::ENOTEMPTY, libc::EEXIST].iter().any(|&code| err
+                == format!(
+                    "{} -> {}",
+                    file_error(source.as_os_str(), std::io::Error::from_raw_os_error(code)),
+                    crate::actions_identity::runtime::quoted(build.as_os_str())
+                )),
+            "{err}"
+        );
+        assert_no_private(&lake)?;
+        assert_eq!(fs::metadata(&build)?.ino(), old);
+        assert_eq!(fs::read(build.join(".keep"))?, b"concurrent");
+        assert!(!build.join("lib").exists());
+        fs::remove_file(build.join(".keep"))?;
+        f.restore(true, true, None, |_| Ok(()))?;
+        assert_ne!(fs::metadata(&build)?.ino(), old);
+        assert_eq!(fs::read(build.join("lib/A.olean"))?, b"new");
         assert_no_private(&lake)
     }
 }

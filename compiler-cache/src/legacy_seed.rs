@@ -726,6 +726,7 @@ pub(super) mod runtime {
                     unpacked: &root.join("private"),
                     registrations: &[".lake/build/lib".into()],
                     required: &json!({"group":["lib/A"]}),
+                    quoted: false,
                     continuation: true,
                     semantics: crate::actions_stage::guard::Resolve::Python312,
                 };

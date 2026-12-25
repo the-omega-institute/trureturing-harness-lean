@@ -1,6 +1,15 @@
-//! Report-only branch of lean_module_shards.pack_shard.
+//! Lake member requests and the Report-only branch of lean_module_shards.pack_shard.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+// Every key is a compiler input. A later input-only occurrence must not
+// demote a requested report, regardless of the caller's iteration order.
+#[cfg_attr(verus_keep_ghost, verus_spec(report => ensures
+    report == (requested || prior == Some(true)),
+))]
+fn report_member(prior: Option<bool>, requested: bool) -> bool {
+    requested || matches!(prior, Some(true))
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid == (!unsafe_path && regular),
@@ -324,6 +333,42 @@ pub(crate) mod runtime {
         Ok(bytes)
     }
 
+    // Both prebuilt callers write Python json.dumps bytes, including spaces
+    // and key order. Keep the archive manifest's compact encoding separate.
+    pub(crate) fn facet_members(reports: Vec<String>, inputs: Vec<String>) -> Result<Vec<u8>> {
+        if reports.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut members = BTreeMap::new();
+        for (names, requested) in [(reports, true), (inputs, false)] {
+            for name in names {
+                let report = super::report_member(members.get(&name).copied(), requested);
+                members.insert(name, report);
+            }
+        }
+        let mut out = br#"{"reports": ["#.to_vec();
+        let mut inputs = Vec::new();
+        let mut first_report = true;
+        for (name, report) in members {
+            let quoted = ascii_json(&name)?;
+            if report {
+                if !first_report {
+                    out.extend_from_slice(b", ");
+                }
+                out.extend_from_slice(&quoted);
+                first_report = false;
+            }
+            if !inputs.is_empty() {
+                inputs.extend_from_slice(b", ");
+            }
+            inputs.extend_from_slice(&quoted);
+        }
+        out.extend_from_slice(br#"], "inputs": ["#);
+        out.extend_from_slice(&inputs);
+        out.extend_from_slice(br#"], "prebuilt": true}"#);
+        Ok(out)
+    }
+
     fn append_file(
         out: &mut impl Write,
         build: &Path,
@@ -483,6 +528,29 @@ pub(crate) mod runtime {
     mod tests {
         use super::*;
         use std::os::unix::fs::symlink;
+
+        #[test]
+        fn prebuilt_members_preserve_the_lake_request_bytes() -> Result<()> {
+            let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect();
+            assert!(facet_members(vec![], names(&["unused"]))?.is_empty());
+            assert_eq!(
+                facet_members(names(&["Z", "A", "A"]), names(&["M", "A", "M"]))?,
+                br#"{"reports": ["A", "Z"], "inputs": ["A", "M", "Z"], "prebuilt": true}"#
+            );
+            assert_eq!(
+                facet_members(names(&["😀", "A.α"]), names(&["中", "Q\"\\\n"]))?,
+                br#"{"reports": ["A.\u03b1", "\ud83d\ude00"], "inputs": ["A.\u03b1", "Q\"\\\n", "\u4e2d", "\ud83d\ude00"], "prebuilt": true}"#
+            );
+            assert_eq!(
+                facet_members(names(&["Z"]), names(&["A", "Z"]))?,
+                br#"{"reports": ["Z"], "inputs": ["A", "Z"], "prebuilt": true}"#
+            );
+            assert_eq!(
+                facet_members(names(&["", "\u{7f}", "\u{e000}", "\u{10000}"]), vec![])?,
+                br#"{"reports": ["", "\u007f", "\ue000", "\ud800\udc00"], "inputs": ["", "\u007f", "\ue000", "\ud800\udc00"], "prebuilt": true}"#
+            );
+            Ok(())
+        }
 
         fn temp() -> Result<Scratch> {
             Scratch::named(&std::env::temp_dir(), &uuid::Uuid::new_v4().to_string())

@@ -1,11 +1,9 @@
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "status": "active",
   "enforcement": "enabled",
   "runner": {
-    "path": ".chrono-harness/bin/chrono-harness",
-    "version": "0.1.31",
-    "sha256": null
+    "path": ".chrono-harness/bin/chrono-harness"
   },
   "registries": {
     "judges": ".chrono-harness/judges.json",
@@ -92,8 +90,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "mise",
@@ -101,8 +98,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "chrono-judge-filemap",
@@ -110,8 +106,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "chrono-judge-registration",
@@ -119,8 +114,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "chrono-judge-mixed",
@@ -128,8 +122,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "chrono-judge-projects",
@@ -137,8 +130,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "chrono-judge-routes",
@@ -146,8 +138,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "chrono-judge-ci",
@@ -155,8 +146,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "chrono-harness",
@@ -164,15 +154,13 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "sh",
       "program": "/bin/sh",
       "resolution": "PATH-once",
-      "version_argv": [],
-      "expected_version": null
+      "version_argv": []
     },
     {
       "id": "chrono-worktree",
@@ -180,8 +168,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "chrono-ci",
@@ -189,8 +176,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "verus",
@@ -198,8 +184,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     },
     {
       "id": "cargo",
@@ -207,8 +192,7 @@
       "resolution": "PATH-once",
       "version_argv": [
         "--version"
-      ],
-      "expected_version": null
+      ]
     }
   ],
   "semantic_fields": [],

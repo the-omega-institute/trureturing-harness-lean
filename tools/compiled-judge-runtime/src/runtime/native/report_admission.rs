@@ -22,6 +22,7 @@ pub(super) enum Failure {
     InstallBusy,
     Pin(String),
     WriterBusy(String),
+    Producer(String),
     Symlink(String),
     Workspace(String),
 }
@@ -125,13 +126,47 @@ fn installation(root: &Path) -> Result<Guard> {
     Ok(Guard(guard))
 }
 
+// Opening the writer file can raise UnauthorizedAccessException in the
+// managed reader. A failed nonblocking flock still means contention.
+#[cfg_attr(verus_keep_ghost, verus_spec(denied => ensures
+    denied == (permission_denied || is_directory)
+))]
+fn writer_open_denied(permission_denied: bool, is_directory: bool) -> bool {
+    permission_denied || is_directory
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn writer(lake: &Path, guards: &Path) -> Result<Guard> {
+pub(super) fn access_denied(path: &Path) -> String {
+    format!("Access to the path '{}' is denied.", path.display())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn writer(lake: &Path, guards: &Path, pin: &str) -> std::result::Result<Guard, Failure> {
     // A dangling .lake link still gets a writer before the symlink refusal.
     // The parent checkout passed to this function is already canonical.
     let physical = lake.canonicalize().unwrap_or_else(|_| lake.to_owned());
-    let file = lock_file(&recovery::lake_guard_path(&physical, guards)?)?;
-    file.try_lock()?;
+    let busy = || Failure::WriterBusy(pin.to_owned());
+    // The managed reader creates the guard directory before it opens the
+    // file. A refusal there names the directory, not the hashed lock.
+    let path =
+        recovery::lake_guard_path(&physical, guards).map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => Failure::Producer(access_denied(guards)),
+            io::ErrorKind::AlreadyExists => {
+                Failure::Producer(format!("The file '{}' already exists.", guards.display()))
+            }
+            _ => busy(),
+        })?;
+    let file = lock_file(&path).map_err(|error| {
+        if writer_open_denied(
+            error.kind() == io::ErrorKind::PermissionDenied,
+            error.kind() == io::ErrorKind::IsADirectory,
+        ) {
+            Failure::Producer(access_denied(&path))
+        } else {
+            busy()
+        }
+    })?;
+    file.try_lock().map_err(|_| busy())?;
     Ok(Guard(file))
 }
 
@@ -161,7 +196,7 @@ pub(super) fn acquire(
         .map_err(|_| Failure::InstallBusy)?;
     let pins = report_pins::read(root).map_err(|e| Failure::Pin(e.to_string()))?;
     let lake = root.join(".lake");
-    let writer = writer(&lake, guards).map_err(|_| Failure::WriterBusy(pins.identity.clone()))?;
+    let writer = writer(&lake, guards, &pins.identity)?;
     if lake.is_symlink() {
         return Err(Failure::Symlink(pins.identity));
     }
@@ -221,6 +256,7 @@ impl Failure {
                 None,
             ),
             Self::Pin(reason) => ("failed", reason.as_str(), None),
+            Self::Producer(message) => return Err(message.clone().into()),
             Self::WriterBusy(pin) => (
                 "busy",
                 "canonical cache writer guard is busy",
@@ -332,6 +368,36 @@ mod tests {
     }
 
     #[test]
+    fn inaccessible_writer_is_a_producer_error_and_releases_installation() -> Result<()> {
+        let fixture = report_pins::tests::fixture()?;
+        let root = fixture.path().canonicalize()?;
+        fs::create_dir(root.join("Meta"))?;
+        fs::write(root.join(ISSUER), "")?;
+        let guards = root.join("guards");
+        let attempt = || acquire(&root, &root.join("config"), &guards);
+        fs::write(&guards, "occupied")?;
+        assert_eq!(
+            attempt().unwrap_err(),
+            Failure::Producer(format!("The file '{}' already exists.", guards.display()))
+        );
+        assert_eq!(fs::read(&guards)?, b"occupied");
+        fs::remove_file(&guards)?;
+        let path = recovery::lake_guard_path(&root.join(".lake"), &guards)?;
+        // A directory fails even when running the test as a privileged user.
+        fs::create_dir(&path)?;
+        let failure = attempt().unwrap_err();
+        assert_eq!(failure, Failure::Producer(access_denied(&path)));
+        assert_eq!(
+            failure.render(&root).unwrap_err().to_string(),
+            format!("Access to the path '{}' is denied.", path.display())
+        );
+        lock_file(&root.join("build/tools-releases/install.lock"))?.try_lock()?;
+        fs::remove_dir(path)?;
+        drop(attempt().unwrap());
+        Ok(())
+    }
+
+    #[test]
     fn admission_holds_both_locks_until_the_call_finishes() -> Result<()> {
         let fixture = report_pins::tests::fixture()?;
         let root = fixture.path().canonicalize()?;
@@ -354,7 +420,7 @@ mod tests {
         symlink("missing", &lake)?;
         assert_eq!(attempt().unwrap_err(), Failure::Symlink(pin.clone()));
         fs::create_dir(root.join("missing"))?;
-        let held = writer(&root.join("missing"), &guards)?;
+        let held = writer(&root.join("missing"), &guards, &pin).unwrap();
         assert_eq!(attempt().unwrap_err(), Failure::WriterBusy(pin.clone()));
         drop(held);
         assert_eq!(attempt().unwrap_err(), Failure::Symlink(pin));

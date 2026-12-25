@@ -228,11 +228,26 @@ fn agreement(root: &[Value], workspace: &str, text: &str, omit_omega: bool) -> R
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn pin_read_error(path: &Path, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "pin files are unreadable: {}",
+                report_admission::access_denied(path)
+            ),
+        )
+    } else {
+        error
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn optional_text(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let mut text = fs::read_to_string(path)?;
+    let mut text = fs::read_to_string(path).map_err(|e| pin_read_error(path, e))?;
     if text.starts_with('\u{feff}') {
         text.remove(0);
     }
@@ -296,7 +311,7 @@ fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<
     if !toolchain.is_file() || !manifest.is_file() {
         return Err("pin files are absent".into());
     }
-    let text = fs::read_to_string(manifest)?;
+    let text = fs::read_to_string(&manifest).map_err(|e| pin_read_error(&manifest, e))?;
     let reg = optional_text(&root.join(REG).join(MANIFEST))?;
     let lakefile = optional_text(&root.join(REG).join("lakefile.toml"))?;
     let reg = reg.ok_or_else(|| missing(REG))?;
@@ -338,7 +353,7 @@ fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<
         let content = required(workspace, content.as_deref(), dir.join(config).is_file())?;
         agreement(rows, workspace, content, has_omega)?;
     }
-    let toolchain = fs::read(toolchain)?;
+    let toolchain = fs::read(&toolchain).map_err(|e| pin_read_error(&toolchain, e))?;
     let mathlib = mathlib(rows)?.to_owned();
     Ok(Snapshot {
         identity: format!("sha256:{:x}", Sha256::digest(mathlib.as_bytes())),
@@ -464,6 +479,18 @@ pub(super) mod tests {
             )?;
         }
         Ok(tmp)
+    }
+
+    #[test]
+    fn pin_read_denial_names_the_file_without_reclassifying_other_errors() {
+        let path = Path::new("/work tree/Reg/lake-manifest.json");
+        let denied = pin_read_error(path, io::ErrorKind::PermissionDenied.into());
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(denied.to_string(),
+            "pin files are unreadable: Access to the path '/work tree/Reg/lake-manifest.json' is denied.");
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        let message = missing.to_string();
+        assert_eq!(pin_read_error(path, missing).to_string(), message);
     }
 
     #[test]

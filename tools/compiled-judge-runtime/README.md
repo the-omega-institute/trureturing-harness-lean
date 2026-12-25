@@ -30,6 +30,8 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 The packager reads the trureturing-tools Git tree at `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, the source of adopted tools #131. The same local Git repository must contain public Make launcher revision `beac0d256a8e748a1ec0ea8e37c4840190463162`. It reads Git blobs directly, then publishes the original `StrataLint.Lean.csproj` with locked NuGet dependencies and the exact .NET SDK from that tree, 10.0.103. Build with Rust 1.95.0 and Python 3.12 or newer.
 
+The frozen managed source restores YamlDotNet 16.3.0, which the enabled NuGet audit rejects as GHSA-r5w3-c3gf-w53h. Before the locked publish, the packager changes only `Directory.Packages.props`, `tools/StrataLint.Engine/packages.lock.json` and `tools/StrataLint.Lean/packages.lock.json` to YamlDotNet 18.1.2 and its verified NuGet lock `contentHash`. This lock value is the feed's lock metadata. It is distinct from the downloaded `.nupkg` SHA-512, which is checked separately and recorded as `archive_sha512` in `provenance.json`. Missing or already-patched input is an error. The locked publish uses fresh package and HTTP caches so a runner's stale bytes cannot satisfy a different lock hash. The Tools archive, source revision, audit settings and all other managed inputs remain unchanged. `provenance.json` records this bounded substitution.
+
 ```sh
 cargo +1.95.0 build --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --target-dir /absolute/build
 python3 -I -B tools/compiled-judge-runtime/package.py /absolute/tools-git \
@@ -45,6 +47,65 @@ CI builds Linux x86-64, Linux ARM64 and macOS ARM64 assets and uses the extracte
 COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
+
+### Assemble a Report worker candidate
+
+To build both components from their pinned Git objects, run the following
+from the runtime project. The last argument must be a new directory.
+
+```sh
+cargo +1.95.0 run --release --offline --locked --bin build-report-worker -- \
+  /path/to/harness-lean /path/to/tools /path/to/new-build
+```
+
+The Harness-Lean repository must contain the worker and publication commits
+listed in `src/worker_build.rs`. The Tools repository needs the revisions
+listed in `src/worker_package.rs` and `src/worker_package_source.rs`.
+Install Rust 1.95.0 and the pinned .NET SDK
+and populate the Cargo cache for both lock files in advance. The two source
+trees and their build outputs stay in separate directories. Keep the absolute
+build location fixed when comparing rebuilds because the historical Lake seed
+command embeds its compiler project directory.
+
+The command checks both Cargo locks, builds the pinned assembler and programs,
+then compares both executable members and their declared digests with the
+fresh builds. It checks both Inspector Lean files and both Python adapters
+individually against their Git blobs and verifies the recorded revisions
+and file list. Before creating the candidate directory it verifies that the
+archive contains one regular 0644 shard reader matching the pinned digest,
+original source and installed file record.
+It contains `worker.tar.gz` and a separate `build.json` with the source
+revisions, platform, lock digests, program provenance and archive digest.
+The record describes a local build and supplies no publication credentials.
+
+Build both binaries in this crate with `cargo build --release --locked`.
+Run the local packaging binary with four paths.
+
+```sh
+package-report-worker TOOLS_GIT RUNTIME_BINARY PUBLICATION_BINARY OUTPUT.tar.gz
+```
+
+Use the platform's compiled judge runtime and compiler publication executables.
+The input repository must contain the four original Tools commits.
+The assembler reads the shard module from the base revision and checks its
+SHA-256 before adding the worker adapter at two fixed byte boundaries.
+The adapter comes from Tools c3c1b87c (Apache-2.0) with a change to preserve
+the BadZipFile cause from the paired publisher. The original module still
+handles other callers. No code is rewritten at runtime. The assembler
+checks the full result before staging it. The shard_reader record gives
+the base revision, original_sha256 and installed_sha256.
+The shared `tools/lean-inspector` workspace uses `lakefile.lean`, `Inspector.lean`,
+`materials.py` and `native.py` from the base revision
+`46ede580147cee8cf0cf0f717e274ee7b7e017a7`. All four must match the installed
+workspace byte for byte. The compiler key includes the entire Lake file.
+Use a publication binary providing `pack-report-shard`.
+The candidate keeps the 181 runtime entries and the separate recovery list.
+The managed reader and its 39 files still serve older consumers.
+`provenance.json` records the base revision and both executable digests.
+`inspector.revision` and `inspector.files` identify all four shared files.
+The packager uses Git, the pinned .NET SDK and system zlib, and installs the
+completed archive by hard link into an existing directory without replacement.
+The current release workflow continues to use `package.py`.
 
 ## Frozen refresh
 
@@ -149,13 +210,23 @@ publication failure returns a nonzero exit status.
 ### Protected report worker
 
 `report-worker prepare` materializes the independent Inspector workspace and
-prints the directory containing the Report reuse readers. Under the install
-lock it checks both package manifests, the staged sources and Reg overrides,
-then rechecks the installed files and host route before returning the same
-directory on stdout and in `GITHUB_OUTPUT` as `test_tools`. Recovery sources
+prints the directory containing the Report reuse readers. As in #226, the
+installer compares the staged Reg workspace with the host under its install
+lock. It then opens the shared guard again to select the reader directory
+for `GITHUB_OUTPUT` before printing the package reader path. Recovery sources
 stay separate from the compiler inventory. Prepare rejects historical sources
 without invoking an installer. The protected publisher supplies their pinned
 workspace. `report-worker run SCRIPT [ARGS...]` supplies the packaged
 reader and its managed DLL to the verified owner's report worker. The
 `STRATALINT_LEAN_PRODUCER_DLL` reader is packaged from Tools #214. The report
 inventory still checks the compiler plan against the selected checkout.
+
+On an independent checkout, `report-worker run` binds `python3` in its private
+command directory when the package includes the companion publisher. In the
+checkout root with both DLL variables pointing to the packaged reader, it
+routes `python3 <absolute-root>/tools/lean-inspector/native.py` for `prepare`,
+`module` and `batch` to the corresponding `inspector-*` commands. It also routes
+`python3 -I tools/lean-inspector/materials.py stream SPOOL` and its canonical
+absolute path to `inspector-materials-stream`. Other calls use the original
+interpreter. Standalone restore and historical workspaces retain their own
+Python commands.

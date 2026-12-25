@@ -25,6 +25,11 @@ fn packager() -> &'static str {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
+fn package_test() -> &'static str {
+    include_str!("test_package.py")
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn recovery_fixture() -> &'static str {
     include_str!("recovery-fixture.py")
 }
@@ -508,43 +513,19 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         }
     }
 
-    // Run the actual Python archive writer with ordinary fixture files. External
-    // Git and dotnet are only used by the separately registered packaging workflow.
-    fn packed_layout() {
+    fn package_controls() {
         let temp = tempfile::tempdir().unwrap();
-        let src = temp.path().join("package.py");
-        fs::write(&src, super::packager()).unwrap();
-        let payload = temp.path().join("payload");
-        fs::create_dir_all(payload.join("managed")).unwrap();
-        fs::write(payload.join(RUNTIME), b"native").unwrap();
-        fs::set_permissions(payload.join(RUNTIME), fs::Permissions::from_mode(0o750)).unwrap();
-        fs::write(payload.join("managed/logic.dll"), b"fixture").unwrap();
+        let tests = temp.path().join("tests");
+        fs::create_dir(&tests).unwrap();
+        fs::write(temp.path().join("package.py"), super::packager()).unwrap();
+        let script = tests.join("test_package.py");
+        fs::write(&script, super::package_test()).unwrap();
         let status = Command::new("python3")
-            .args([
-                "-I",
-                "-B",
-                "-c",
-                r#"
-from pathlib import Path
-import runpy, sys, tarfile
-root = Path(sys.argv[1])
-write = runpy.run_path(str(root / 'package.py'))['package']
-first, second = root / 'first.tgz', root / 'second.tgz'
-for dest in (first, second):
-    write(root / 'payload', dest)
-assert first.read_bytes() == second.read_bytes()
-with tarfile.open(first) as archive:
-    assert archive.getnames() == ['managed/logic.dll', 'trureturing-compiled-judge-runtime']
-    for entry, expected, mode in zip(archive, [b'fixture', b'native'], [0o644, 0o755]):
-        assert entry.isfile() and entry.mode == mode
-        assert entry.mtime == entry.uid == entry.gid == 0
-        assert archive.extractfile(entry).read() == expected
-"#,
-            ])
-            .arg(temp.path())
+            .args(["-I", "-B"])
+            .arg(script)
             .status()
             .unwrap();
-        assert!(status.success());
+        assert!(status.success(), "package tests failed: {status}");
     }
 
     fn cold_warm_clean() {
@@ -1241,7 +1222,7 @@ exit 41
     }
 
     fn report_prepare() {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
         let payload = env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").map(PathBuf::from);
         let recovery = "recovery-sources.txt";
         let sources = include_str!("../recovery-sources.txt");
@@ -1313,6 +1294,21 @@ exit 41
         lock.unlock().unwrap();
         lock.try_lock().unwrap();
         refuse("tools installation guard is busy or unavailable");
+        for args in [
+            &["report-worker", "prepare"][..],
+            &["module-shard-recovery", "prepare", ".", "false"][..],
+        ] {
+            let result = f
+                .runtime()
+                .args(args)
+                .env(CONFIG, f.host.join("missing-config"))
+                .env("GITHUB_OUTPUT", &output)
+                .output()
+                .unwrap();
+            assert!(result.stdout.is_empty());
+            Fixture::assert_run(result, 1, "os error 2");
+            assert_eq!(fs::read(&output).unwrap(), b"existing=1\n");
+        }
         lock.unlock().unwrap();
 
         for (name, message) in [
@@ -1332,7 +1328,7 @@ exit 41
         fs::rename(missing, reader).unwrap();
 
         for (fault, message) in [
-            ("source", "Report workspace differs from package"),
+            ("source", "runtime file collision at"),
             ("issuer", "requires the installed tools archive"),
         ] {
             fs::write(&output, "existing=1\n").unwrap();
@@ -1367,11 +1363,232 @@ exit 41
         }
         fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
         refuse("historical Report sources");
+        lock.try_lock().unwrap();
+        refuse("historical Report sources");
+        lock.unlock().unwrap();
         assert!(!f.host.join("installer-called").exists());
+
+        fs::remove_file(f.host.join("Meta/tools-release.json")).unwrap();
+        // On a cold install the original Reg output is the staged input.
+        let manifest = f.host.join("tools/lean-inspector/lake-manifest.json");
+        fs::remove_file(&manifest).unwrap();
+        let result = f
+            .runtime()
+            .args(["report-worker", "prepare"])
+            .env("REPORT_PREPARE_FAULT", "source")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            b"changed during Reg preparation"
+        );
+        refuse("runtime file collision at");
+        fs::remove_file(manifest).unwrap();
+        success();
+        let multiline = f.package.with_file_name("package\nwith newline");
+        fs::rename(&f.package, &multiline).unwrap();
+        f.package = multiline;
+        for (github, message) in [
+            (true, "tools path contains a newline"),
+            (false, "Report reader path contains a newline"),
+        ] {
+            fs::write(&output, "existing=1\n").unwrap();
+            let mut command = f.runtime();
+            if github {
+                command.env("GITHUB_OUTPUT", &output);
+            }
+            let result = command.args(["report-worker", "prepare"]).output().unwrap();
+            assert!(result.stdout.is_empty());
+            Fixture::assert_run(result, 1, message);
+            assert_eq!(fs::read(&output).unwrap(), b"existing=1\n");
+        }
+    }
+
+    fn inspector_transport() {
+        let f = Fixture::new();
+        let reader = f
+            .package
+            .join("tools/scripts/worktree/lean_generation_facets.py");
+        if !reader.exists() {
+            fs::write(reader, "# Report reader fixture").unwrap();
+        }
+        let venv = f.bin.parent().unwrap().join("probe venv");
+        let python = Command::new("python3")
+            .args(["-I", "-B", "-m", "venv", "--without-pip"])
+            .arg(&venv)
+            .output()
+            .unwrap();
+        assert!(python.status.success(), "{python:?}");
+        let path = env::join_paths([f.bin.as_path(), &venv.join("bin")]).unwrap();
+        symlink(env::current_exe().unwrap(), f.bin.join("dotnet")).unwrap();
+        let directory = f.host.join("tools/lean-inspector");
+        fs::create_dir_all(&directory).unwrap();
+        for file in ["native.py", "materials.py"] {
+            fs::write(
+                directory.join(file),
+                r#"import os, sys
+print("python", os.getcwd(), *sys.argv, sep="\n")
+sys.exit(37)
+"#,
+            )
+            .unwrap();
+        }
+        let publisher = f.package.join("trureturing-compiler-publication");
+        let script = f.host.join("probe.py");
+        fs::write(
+            &script,
+            r#"import os, signal, subprocess, sys
+root = os.getcwd()
+stage = os.environ["PATH"].split(os.pathsep)[0]
+bound = sys.argv[1] == "bound"
+assert os.path.islink(stage + "/python3") == bound
+venv = os.environ["PROBE_VENV"]
+interpreter = os.path.join(venv, "bin", "python3")
+assert sys.executable == interpreter and sys.prefix == venv != sys.base_prefix, (sys.executable, sys.prefix)
+if bound:
+    identity = "import sys; print(sys.executable, sys.prefix, sys.base_prefix, sep=chr(10))"
+    nested = ("import sys, subprocess; " + identity + "; sys.stdout.flush(); "
+              "subprocess.run([sys.executable, '-c', " + repr(identity) + "], check=True, timeout=8)")
+    for executable in [interpreter, "python3", os.path.join(stage, "python3")]:
+        result = subprocess.run([executable, "-c", nested], capture_output=True, timeout=12)
+        assert result.returncode == 0 and not result.stderr, result
+        assert result.stdout.decode().splitlines() == [interpreter, venv, sys.base_prefix] * 2, result
+    if sys.argv[2:] == ["identity-only"]:
+        sys.exit(0)
+native = "tools/lean-inspector/native.py"
+materials = "tools/lean-inspector/materials.py"
+absolute = os.path.join(root, native)
+def run(args, env=None, cwd=root):
+    return subprocess.run(["python3", *args], cwd=cwd, env=env, capture_output=True)
+def fallback(args, env=None, cwd=root):
+    result = run(args, env, cwd)
+    script_args = args[1:] if args[0] in ("-I", "-B") else args
+    assert result.returncode == 37 and not result.stderr, result
+    assert result.stdout.decode().splitlines() == ["python", cwd, *script_args], result
+if not bound:
+    fallback([absolute, "prepare", "untouched"])
+    fallback(["-I", materials, "stream", "spool"])
+    sys.exit(0)
+def routed(args, expected):
+    result = run(args)
+    assert result.returncode == 43 and result.stderr == b"publisher\n", result
+    assert result.stdout.decode().splitlines() == [root, *expected], result
+for operation in ["prepare", "module", "batch"]:
+    tail = ["two words", "", "--flag"]
+    routed([absolute, operation, *tail], ["inspector-" + operation, *tail])
+for script in [materials, os.path.join(root, materials)]:
+    routed(["-I", script, "stream", "my spool"], ["inspector-materials-stream", "my spool"])
+pipe = subprocess.run(["python3", "-I", materials, "stream", "pipe"],
+                      input=b"first\nsecond\n", capture_output=True)
+assert pipe.returncode == 0 and pipe.stdout == b"first\nsecond\n" and not pipe.stderr, pipe
+for args in [
+    [native, "prepare"], [absolute, "batch-size"], [absolute],
+    [root + "/./" + native, "module"], [root + "//" + native, "batch"],
+    ["-I", absolute, "module"], ["-B", absolute, "batch"],
+    [materials, "stream", "spool"], ["-I", "./" + materials, "stream", "spool"],
+    ["-I", materials, "compact", "spool"], ["-I", materials, "stream"],
+    ["-I", materials, "stream", "spool", "extra"],
+]:
+    fallback(args)
+fallback([absolute, "batch"], cwd=os.path.dirname(root))
+for reader, producer in [(None, "custom"), ("custom", None), ("custom", "custom")]:
+    env = dict(os.environ)
+    if reader: env["TRURETURING_SHARD_READER_DLL"] = reader
+    if producer: env["STRATALINT_LEAN_PRODUCER_DLL"] = producer
+    fallback([absolute, "module", "original"], env)
+    fallback(["-I", materials, "stream", "original"], env)
+fallback([absolute, "prepare"], {"PATH": os.environ["PATH"]})
+ordinary = run(["-c", "import sys; print(repr(sys.argv))", "", "two words"])
+assert ordinary.returncode == 0 and ordinary.stdout == b"['-c', '', 'two words']\n", ordinary
+for sig in (signal.SIGTERM, signal.SIGINT):
+    code = f"import os, signal; signal.signal({int(sig)}, signal.SIG_DFL); os.kill(os.getpid(), {int(sig)})"
+    for args in [[absolute, "module", sig.name], ["-c", code]]:
+        result = run(args)
+        assert result.returncode == -sig, result
+if not os.environ.get("NESTED"):
+    import shutil
+    package = os.environ["FAKE_PACKAGE"]
+    other = shutil.copytree(package, os.path.join(root, "other-worker"))
+    for location in (package, other):
+        runtime = os.path.join(location, "trureturing-compiled-judge-runtime")
+        subprocess.run([runtime, "--host-root", root, "report-worker", "run", __file__, "bound"],
+                       env=dict(os.environ, NESTED="1", FAKE_PACKAGE=location), timeout=15, check=True)
+"#,
+        )
+        .unwrap();
+        let probe = |mode| {
+            let result = f
+                .runtime()
+                .env("PATH", &path)
+                .env("PROBE_VENV", &venv)
+                .args(["report-worker", "run"])
+                .arg(&script)
+                .arg(mode)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        probe("missing");
+        let external = f.bin.join("publisher");
+        fs::write(
+            &external,
+            r#"#!/bin/sh
+case "$2" in
+    SIGTERM) kill -TERM $$ ;;
+    SIGINT) kill -INT $$ ;;
+    pipe) exec /bin/cat ;;
+esac
+printf '%s\n' "$PWD" "$@"
+echo publisher >&2
+exit 43
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&external, &publisher).unwrap();
+        probe("symlink");
+        fs::remove_file(&publisher).unwrap();
+        fs::rename(&external, &publisher).unwrap();
+        probe("bound");
+        // The macOS Framework launcher supplies the real executable even if
+        // argv[0] points at a proxy. Also exercise CPython without the launcher.
+        #[cfg(target_os = "macos")]
+        {
+            let original = Command::new("python3")
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import sys; print(getattr(sys, 'orig_argv', [sys.executable])[0])",
+                ])
+                .output()
+                .unwrap();
+            assert!(original.status.success());
+            let binary = String::from_utf8(original.stdout).unwrap();
+            if binary.trim().ends_with(".app/Contents/MacOS/Python") {
+                let interpreter = venv.join("bin/python3");
+                fs::remove_file(&interpreter).unwrap();
+                symlink(binary.trim(), interpreter).unwrap();
+                let result = f
+                    .runtime()
+                    .env("PATH", &path)
+                    .env("PROBE_VENV", &venv)
+                    .args(["report-worker", "run"])
+                    .arg(&script)
+                    .args(["bound", "identity-only"])
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+            }
+        }
+        fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
+        probe("historical");
     }
 
     fn report_worker() {
         report_prepare();
+        inspector_transport();
         let f = Fixture::new();
         let reader = f
             .package
@@ -1392,9 +1609,22 @@ printf '%s\n' "$1"
             (
                 "python3",
                 r#"#!/bin/sh
+if [ "$1" = -E ] && [ "$5" = restore ]; then
+    [ ! -e "${PATH%%:*}/python3" ] || exit 84
+    exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input
+fi
 [ "$1" = -B ] && [ -f "$2" ] || exit 80
 if [ "$3" = shard-probe ]; then
     exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" with-cache-reader -- lake -d tools/lean-inspector-reg script run "$4" members.json
+fi
+if [ "$3" = utility-probe ]; then
+    case "$4" in
+        custom) export TRURETURING_SHARD_READER_DLL="$PWD/custom.dll"
+                export STRATALINT_LEAN_PRODUCER_DLL="$TRURETURING_SHARD_READER_DLL" ;;
+        mismatch) export TRURETURING_SHARD_READER_DLL="$PWD/custom.dll" ;;
+        elsewhere) cd .. || exit 82 ;;
+    esac
+    exec "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input --targets "$4"
 fi
 [ "$3" = report-probe ] || exit 81
 "${PATH%%:*}/dotnet" "$STRATALINT_LEAN_PRODUCER_DLL" lean-utility-input "${4:-}" || exit $?
@@ -1447,11 +1677,7 @@ fi
             String::from_utf8_lossy(&refused.stderr).contains("LEAN_CACHE "),
             "{refused:?}"
         );
-        for archived in [false, true] {
-            if archived {
-                fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
-                Fixture::assert_run(call(&["prepare"]), 1, "historical Report sources");
-            }
+        let managed_probe = || {
             let result = call(&["run", probe.to_str().unwrap(), "report-probe"]);
             assert_eq!(result.status.code(), Some(0), "{result:?}");
             assert_eq!(
@@ -1465,7 +1691,74 @@ fi
                     dll.display()
                 )
             );
+        };
+        managed_probe();
+        let utility = |arg: &str| call(&["run", probe.to_str().unwrap(), "utility-probe", arg]);
+        let publisher = f.package.join("trureturing-compiler-publication");
+        fs::write(
+            &publisher,
+            r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = lean-utility-input ] && [ "$2" = --targets ] || exit 83
+printf '%s\n' "$3"
+if [ "$3" = fail ]; then
+    echo 'utility failed' >&2
+    exit 41
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&publisher, fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = utility("cannot start");
+        assert!(refused.stdout.is_empty());
+        Fixture::assert_run(refused, 1, "module-shard-recovery dotnet:");
+        // A standalone restore may inherit the same producer, but owns its parser.
+        let restore = f
+            .runtime()
+            .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
+            .args([
+                "module-shard-recovery",
+                "restore",
+                "report",
+                "false",
+                "",
+                "targets",
+                "D5.X",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            restore.stdout,
+            format!("{}\n", dll.display()).as_bytes(),
+            "{restore:?}"
+        );
+        Fixture::assert_run(restore, 0, "Report utility input read");
+        fs::set_permissions(&publisher, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = utility("Second First");
+        assert_eq!(result.stdout, b"Second First\n");
+        Fixture::assert_run(result, 0, &format!("StrataLint.Lean at {}", dll.display()));
+        let result = utility("fail");
+        assert_eq!(result.status.code(), Some(41));
+        assert_eq!(result.stdout, b"fail\n");
+        assert_eq!(result.stderr, b"utility failed\n");
+        for (arg, path) in [
+            ("custom", f.host.join("custom.dll")),
+            ("mismatch", dll.clone()),
+            ("elsewhere", dll.clone()),
+        ] {
+            let result = utility(arg);
+            assert_eq!(result.status.code(), Some(0), "{result:?}");
+            assert_eq!(result.stdout, format!("{}\n", path.display()).as_bytes());
         }
+
+        let external = f.bin.join("external");
+        fs::rename(&publisher, &external).unwrap();
+        symlink(&external, &publisher).unwrap();
+        managed_probe();
+        fs::remove_file(&publisher).unwrap();
+        fs::rename(&external, &publisher).unwrap();
+        fs::write(f.host.join("Meta/tools-release.json"), "{}").unwrap();
+        Fixture::assert_run(call(&["prepare"]), 1, "historical Report sources");
+        managed_probe();
         let result = call(&["run", probe.to_str().unwrap(), "report-probe", "fail"]);
         assert_eq!(result.status.code(), Some(39), "{result:?}");
         assert!(!String::from_utf8(result.stderr)
@@ -1488,6 +1781,11 @@ fi
         }
         let mut args = env::args_os().skip(1);
         let mode = args.next();
+        if mode.as_deref() == Some(OsStr::new("--report-prepare")) {
+            report_prepare();
+            println!("report preparation controls passed");
+            return;
+        }
         if mode.as_deref() == Some(OsStr::new("--report-worker")) {
             report_worker();
             println!("protected report worker activation controls passed");
@@ -1502,7 +1800,7 @@ fi
             panic!("start the compiler layer recovery fixture: {err}");
         }
         for test in [
-            packed_layout,
+            package_controls,
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,

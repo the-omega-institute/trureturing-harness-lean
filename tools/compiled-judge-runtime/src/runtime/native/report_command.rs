@@ -365,19 +365,40 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         for (signal, code) in [("INT", 130), ("TERM", 143)] {
             for target in ["$$", "$PPID", "0"] {
-                let script = format!("printf ready; kill -{signal} {target}; exec sleep 8");
+                // A group signal can terminate the sender with the same status
+                // before the parent's handler runs. Keep the sender alive until
+                // the parent observes the signal and settles the writer.
+                let guard = if target == "0" {
+                    "trap '' INT TERM; "
+                } else {
+                    ""
+                };
+                let script = format!("{guard}printf ready; kill -{signal} {target}; exec sleep 8");
                 let output = probe(tmp.path(), &["/bin/sh", "-c", &script])?.output()?;
-                assert_eq!(output.status.code(), Some(code), "{output:?}");
-                assert!(output.stdout.ends_with(b"ready"));
+                assert_eq!(
+                    output.status.code(),
+                    Some(code),
+                    "{signal} {target}: {output:?}"
+                );
+                assert!(
+                    output.stdout.ends_with(b"ready"),
+                    "{signal} {target}: {output:?}"
+                );
                 if target == "$$" {
-                    assert!(output.stderr.is_empty());
+                    assert!(output.stderr.is_empty(), "{signal} {target}: {output:?}");
                 } else {
                     assert_eq!(
                         output.stderr,
-                        format!("LEAN_CACHE_INTERRUPTED exit={code}\n").as_bytes()
+                        format!("LEAN_CACHE_INTERRUPTED exit={code}\n").as_bytes(),
+                        "{signal} {target}: {output:?}"
                     );
                 }
             }
+            // A normal exit carrying the conventional signal code is silent too.
+            let script = format!("exit {code}");
+            let output = probe(tmp.path(), &["/bin/sh", "-c", &script])?.output()?;
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
         }
         Ok(())
     }

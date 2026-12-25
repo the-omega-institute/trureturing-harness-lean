@@ -62,6 +62,39 @@ pub fn module_shard_valid(
     known_kind && known_mode && (!staged || (addressed && explicit_kind))
 }
 
+pub enum InspectorCall {
+    Python,
+    Prepare,
+    Module,
+    Batch,
+    Stream,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(call => ensures
+    (call == InspectorCall::Prepare) <==> (checkout && native && prepare),
+    (call == InspectorCall::Module) <==> (checkout && native && !prepare && module),
+    (call == InspectorCall::Batch) <==> (checkout && native && !prepare && !module && batch),
+    (call == InspectorCall::Stream) <==> (checkout && !native && stream),
+    (call == InspectorCall::Python) <==> (!checkout || (native && !prepare && !module && !batch)
+        || (!native && !stream)),
+))]
+fn inspector_call(
+    checkout: bool,
+    native: bool,
+    prepare: bool,
+    module: bool,
+    batch: bool,
+    stream: bool,
+) -> InspectorCall {
+    match (checkout, native, prepare, module, batch, stream) {
+        (true, true, true, _, _, _) => InspectorCall::Prepare,
+        (true, true, _, true, _, _) => InspectorCall::Module,
+        (true, true, _, _, true, _) => InspectorCall::Batch,
+        (true, false, _, _, _, true) => InspectorCall::Stream,
+        _ => InspectorCall::Python,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) use commands::{run, transport};
 
@@ -69,8 +102,8 @@ pub(super) use commands::{run, transport};
 mod commands {
     use super::super::*;
     use super::{
-        module_shard_forward, module_shard_restore_accepted, module_shard_route,
-        module_shard_valid, ModuleShardRoute, ShardTargets,
+        inspector_call, module_shard_forward, module_shard_restore_accepted, module_shard_route,
+        module_shard_valid, InspectorCall, ModuleShardRoute, ShardTargets,
     };
     use crate::policy::{
         report_managed_call, report_reader_allowed, report_route, ReportRequest, ReportRoute,
@@ -86,8 +119,14 @@ mod commands {
     const READER_HOST: &str = "TRURETURING_SHARD_READER_HOST";
     const READER_GIT: &str = "TRURETURING_SHARD_READER_GIT";
     const READER_DOTNET: &str = "TRURETURING_SHARD_READER_DOTNET";
+    const WORKER_PYTHON: &str = "TRURETURING_REPORT_WORKER_PYTHON";
+    const WORKER_STAGE: &str = "TRURETURING_REPORT_WORKER_STAGE";
+    const NATIVE: &str = "tools/lean-inspector/native.py";
+    const MATERIALS: &str = "tools/lean-inspector/materials.py";
+    const PUBLISHER: &str = "trureturing-compiler-publication";
     const READER_DLL: &str = "TRURETURING_SHARD_READER_DLL";
     const PRODUCER_DLL: &str = "STRATALINT_LEAN_PRODUCER_DLL";
+    const REPORT_STAGE: &str = ".report-worker-";
     const UTILITY_PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const UTILITY_DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 
@@ -99,20 +138,13 @@ mod commands {
         Ok(true)
     }
 
-    fn prepare_snapshot(
+    fn prepare(
         root: &Path,
+        workflow: &Path,
+        exact: bool,
         package: &Path,
-        cache: &Path,
-        guard: &File,
         report: bool,
-    ) -> Result<()> {
-        check_host(root, &Entry::RecoverCompileLayer)?;
-        let config = reg_config(root)?;
-        let interfaces = interface_tools(&config)?;
-        prepare_recovery_workspace(root, package, &config, &interfaces, cache, guard, report)
-    }
-
-    fn prepare(root: &Path, workflow: &Path, exact: bool, package: &Path) -> Result<u8> {
+    ) -> Result<u8> {
         match module_shard_route(source_pin(root)?, exact) {
             ModuleShardRoute::SourceArchive => {
                 require_file(&root.join(INSTALL_TOOLS))?;
@@ -130,10 +162,24 @@ mod commands {
                 )?;
             }
             ModuleShardRoute::Standalone => {
+                let selected = Entry::RecoverCompileLayer;
+                check_host(root, &selected)?;
+                let config = reg_config(root)?;
+                let interfaces = interface_tools(&config)?;
                 let (cache, guard) = shared_guard(root)?;
-                read_guard(&guard, &Entry::RecoverCompileLayer)?;
-                prepare_snapshot(root, package, &cache, &guard, false)?;
-                println!("Prepared independent module shard workspace");
+                read_guard(&guard, &selected)?;
+                prepare_recovery_workspace(
+                    root,
+                    package,
+                    &config,
+                    &interfaces,
+                    &cache,
+                    &guard,
+                    report,
+                )?;
+                if !report {
+                    println!("Prepared independent module shard workspace");
+                }
             }
         }
         let (_, guard) = shared_guard(root)?;
@@ -150,10 +196,7 @@ mod commands {
 
     fn write_test_tools(test_tools: &Path) -> Result<()> {
         if let Some(output) = env::var_os("GITHUB_OUTPUT") {
-            let test_tools = test_tools.to_str().ok_or("tools path must be UTF-8")?;
-            if test_tools.contains(['\r', '\n']) {
-                return Err("tools path contains a newline".into());
-            }
+            let test_tools = report_reader_path(test_tools, true)?;
             writeln!(
                 OpenOptions::new().append(true).create(true).open(output)?,
                 "test_tools={test_tools}"
@@ -283,7 +326,7 @@ mod commands {
             .args(["-E", "-s", "-B"])
             .arg(script)
             .arg("restore");
-        bind_commands(&mut reader, root, package, stage.path())?;
+        bind_commands(&mut reader, root, package, stage.path(), None)?;
         if !kind.is_empty() {
             reader.arg("--kind").arg(kind);
         }
@@ -321,18 +364,43 @@ mod commands {
             .ok_or_else(|| format!("{name} is required").into())
     }
 
-    // Bind the original reader's two executable contracts inside its process tree.
-    // The release reader, comparison logic and JSON encodings are used verbatim.
+    // Nested workers can inherit a private python3 proxy. Never exec it as
+    // the backing interpreter, even if the caller kept only PATH.
+    fn original_python(root: &Path) -> Option<PathBuf> {
+        let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let runtime = env::current_exe().ok()?.canonicalize().ok()?;
+        let search = env::split_paths(&path).filter(|dir| {
+            let stage = root.join(dir);
+            let Ok(target) = fs::read_link(stage.join("python3")) else {
+                return true;
+            };
+            // A second installation has a different runtime path. Its private
+            // stage binds both tools to the same binary, unlike a Python venv.
+            let other_worker = stage
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(REPORT_STAGE.as_bytes()))
+                && fs::read_link(stage.join("dotnet")).ok().as_ref() == Some(&target);
+            target != runtime && !other_worker
+        });
+        executable(root, &env::join_paths(search).ok()?, "python3").ok()
+    }
+
+    // Only Report workers with a companion publisher bind Python.
     fn bind_commands(
         reader: &mut Command,
         root: &Path,
         package: &Path,
         stage: &Path,
+        python: Option<&Path>,
     ) -> Result<()> {
         let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         let runtime = env::current_exe()?.canonicalize()?;
         for name in ["git", "dotnet"] {
             symlink(&runtime, stage.join(name))?;
+        }
+        if let Some(python) = python {
+            symlink(&runtime, stage.join("python3"))?;
+            reader.env(WORKER_PYTHON, python).env(WORKER_STAGE, stage);
         }
         reader
             .env(READER_HOST, root)
@@ -375,6 +443,93 @@ mod commands {
             stdout.write_all(&[0])?;
         }
         Ok(())
+    }
+
+    // A historical checkout or an independently supplied DLL owns its parser.
+    // Resolve the companion from the running worker, never from PATH or the DLL.
+    fn worker_publisher(root: &Path, producer: &OsStr, python: Option<&OsStr>) -> Option<PathBuf> {
+        let runtime = env::current_exe().ok()?.canonicalize().ok()?;
+        let package = runtime.parent()?;
+        let publisher = package.join(PUBLISHER);
+        // Restore binds the same commands and can inherit the producer. Only
+        // the worker's own transport directory selects a native utility.
+        let path = env::var_os("PATH")?;
+        let proxy = executable(root, &path, "dotnet").ok()?;
+        let stage = proxy.parent()?;
+        if let Some(invoked) = python {
+            let shim = stage.join("python3");
+            if env::var_os(WORKER_STAGE)?.as_os_str() != stage.as_os_str()
+                || (invoked != "python3" && invoked != shim.as_os_str())
+                || executable(root, &path, "python3").ok()? != shim
+                || fs::read_link(shim).ok()? != runtime
+            {
+                return None;
+            }
+        }
+        let worker = stage.parent()? == root.join("build/tools-releases")
+            && stage
+                .file_name()?
+                .as_bytes()
+                .starts_with(REPORT_STAGE.as_bytes())
+            && fs::read_link(&proxy).ok()? == runtime;
+        let own_reader = env::var_os(READER_DLL).as_deref() == Some(producer)
+            && managed_reader(package).ok()?.as_os_str() == producer;
+        crate::policy::report_utility_call(
+            worker,
+            matches!(source_pin(root), Ok(false)),
+            own_reader,
+            require_file(&publisher).is_ok(),
+        )
+        .then_some(publisher)
+    }
+
+    fn inspector_args<'a>(
+        root: &Path,
+        args: &'a [OsString],
+    ) -> Option<(&'static str, &'a [OsString])> {
+        // Compare argv bytes directly: Path equality would also accept ./ and //.
+        let native = args
+            .first()
+            .is_some_and(|p| p == root.join(NATIVE).as_os_str());
+        let operation = args.get(1).map(OsString::as_os_str);
+        let stream = matches!(args, [flag, script, action, _]
+            if flag == "-I" && action == "stream"
+                && (script == MATERIALS || script == root.join(MATERIALS).as_os_str()));
+        match inspector_call(
+            env::current_dir().is_ok_and(|cwd| cwd == root),
+            native,
+            operation == Some(OsStr::new("prepare")),
+            operation == Some(OsStr::new("module")),
+            operation == Some(OsStr::new("batch")),
+            stream,
+        ) {
+            InspectorCall::Python => None,
+            InspectorCall::Prepare => Some(("inspector-prepare", &args[2..])),
+            InspectorCall::Module => Some(("inspector-module", &args[2..])),
+            InspectorCall::Batch => Some(("inspector-batch", &args[2..])),
+            InspectorCall::Stream => Some(("inspector-materials-stream", &args[3..])),
+        }
+    }
+
+    fn python_transport(invoked: &OsStr, args: &[OsString]) -> Option<u8> {
+        let python = env::var_os(WORKER_PYTHON)
+            .map(PathBuf::from)
+            .or_else(|| original_python(&env::current_dir().ok()?))?;
+        let selected = env::var_os(READER_HOST).and_then(|host| {
+            let root = Path::new(&host);
+            let (command, tail) = inspector_args(root, args)?;
+            let producer = env::var_os(PRODUCER_DLL)?;
+            let publisher = worker_publisher(root, &producer, Some(invoked))?;
+            Some((publisher, command, tail))
+        });
+        let error = if let Some((publisher, command, tail)) = selected {
+            Command::new(publisher).arg(command).args(tail).exec()
+        } else {
+            // CPython uses argv[0] to locate pyvenv.cfg and sys.executable.
+            // Keep the original interpreter path, including its venv symlink.
+            Command::new(python).args(args).exec()
+        };
+        Some(exec_error("python3", error))
     }
 
     fn transport_command(name: &str, args: &[OsString], root: &Path) -> Result<u8> {
@@ -441,7 +596,10 @@ mod commands {
             return Ok(report_writer::shard(root, donor, command));
         }
         if report_managed_call(in_checkout, utility, selected) {
-            let status = child.args(args).status()?;
+            let status = match worker_publisher(root, &args[0], None) {
+                Some(publisher) => command(publisher).args(&args[1..]).status()?,
+                None => child.args(args).status()?,
+            };
             if status.success() {
                 eprintln!(
                     "Report utility input read by StrataLint.Lean at {}",
@@ -468,6 +626,9 @@ mod commands {
         args: &[OsString],
     ) -> Option<u8> {
         let name = Path::new(executable).file_name()?.to_str()?;
+        if name == "python3" {
+            return python_transport(executable, args);
+        }
         if !matches!(name, "git" | "dotnet") {
             return None;
         }
@@ -476,6 +637,44 @@ mod commands {
             eprintln!("module-shard-recovery {name}: {err}");
             1
         }))
+    }
+
+    fn report_reader_path(tools: &Path, output: bool) -> Result<&str> {
+        let path = tools.to_str().ok_or(if output {
+            "tools path must be UTF-8"
+        } else {
+            "Report reader path must be UTF-8"
+        })?;
+        let multiline = path.contains(['\r', '\n']);
+        if !report_reader_allowed(multiline) {
+            return Err(if output {
+                "tools path contains a newline"
+            } else {
+                "Report reader path contains a newline"
+            }
+            .into());
+        }
+        Ok(path)
+    }
+
+    #[test]
+    fn reader_path_uses_the_first_output_diagnostic() {
+        for (output, label) in [(true, "tools"), (false, "Report reader")] {
+            let check = |path| report_reader_path(path, output);
+            assert_eq!(check(Path::new("a b")).unwrap(), "a b");
+            for path in ["a\nb", "a\rb"] {
+                assert_eq!(
+                    check(Path::new(path)).unwrap_err().to_string(),
+                    format!("{label} path contains a newline")
+                );
+            }
+            assert_eq!(
+                check(Path::new(OsStr::from_bytes(b"a\xff")))
+                    .unwrap_err()
+                    .to_string(),
+                format!("{label} path must be UTF-8")
+            );
+        }
     }
 
     fn report_worker(root: &Path, package: &Path, arguments: &[OsString]) -> Result<u8> {
@@ -489,31 +688,15 @@ mod commands {
             }
             _ => (ReportRequest::Invalid, None),
         };
-        // Report never installs a historical archive. Keep the same descriptor
-        // through route selection, snapshot activation and both outputs.
-        let installation = if matches!(request, ReportRequest::Prepare) {
-            let (cache, guard) = shared_guard(root)?;
-            read_guard(&guard, &selected)?;
-            Some((cache, guard))
-        } else {
-            None
-        };
-        let archived = installation.is_some() && source_pin(root)?;
+        // Historical sources are rejected before opening the installation lock.
+        let archived = matches!(request, ReportRequest::Prepare) && source_pin(root)?;
         match report_route(request, archived) {
             ReportRoute::HistoricalSource => {
                 Err("historical Report sources use their pinned workspace".into())
             }
             ReportRoute::PrepareWorkspace => {
-                let (cache, guard) = installation.ok_or("missing Report installation lock")?;
-                prepare_snapshot(root, package, &cache, &guard, true)?;
-                directories(package, Path::new("tools/scripts/worktree"), false)?;
-                require_file(&tools.join("lean_generation_facets.py"))?;
-                let path = tools.to_str().ok_or("Report reader path must be UTF-8")?;
-                if !report_reader_allowed(check_host(root, &selected)?, path.contains(['\r', '\n']))
-                {
-                    return Err("invalid Report workspace or reader path".into());
-                }
-                write_test_tools(&tools)?;
+                prepare(root, root, false, package, true)?;
+                let path = report_reader_path(&tools, false)?;
                 println!("{path}");
                 Ok(0)
             }
@@ -525,16 +708,23 @@ mod commands {
                 let (cache, guard) = shared_guard(root)?;
                 read_guard(&guard, &selected)?;
                 let stage = tempfile::Builder::new()
-                    .prefix(".report-worker-")
+                    .prefix(REPORT_STAGE)
                     .tempdir_in(cache)?;
-                let mut worker = command("python3");
+                let python = if matches!(source_pin(root), Ok(false))
+                    && require_file(&package.join(PUBLISHER)).is_ok()
+                {
+                    original_python(root)
+                } else {
+                    None
+                };
+                let mut worker = command(python.as_deref().unwrap_or(Path::new("python3")));
                 worker
                     .current_dir(root)
                     .arg("-B")
                     .arg(script)
                     .args(args)
                     .env(PRODUCER_DLL, dll);
-                bind_commands(&mut worker, root, package, stage.path())?;
+                bind_commands(&mut worker, root, package, stage.path(), python.as_deref())?;
                 Ok(run_driver(&mut worker, "Report worker", &guard))
             }
             ReportRoute::Refuse => {
@@ -564,7 +754,7 @@ mod commands {
         }
         match arguments {
             [entry, workflow, exact] if entry == "prepare" => {
-                prepare(&root, &root.join(workflow), boolean(exact)?, package)
+                prepare(&root, &root.join(workflow), boolean(exact)?, package, false)
             }
 
             [entry, target] if entry == "utility-inputs" => utility_inputs(&root, package, target),

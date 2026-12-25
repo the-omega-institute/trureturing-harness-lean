@@ -146,12 +146,12 @@ pub fn report_route(request: ReportRequest, source_pin: bool) -> ReportRoute {
     }
 }
 
-/// A lock upgrade during installation can change the selected workspace.
+/// Reader paths are written one per line.
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
-    allowed <==> (route == HostRoute::Snapshot && !multiline),
+    allowed <==> !multiline,
 ))]
-pub fn report_reader_allowed(route: HostRoute, multiline: bool) -> bool {
-    matches!(route, HostRoute::Snapshot) && !multiline
+pub fn report_reader_allowed(multiline: bool) -> bool {
+    !multiline
 }
 
 /// The report adapter attributes only a utility call for its selected DLL.
@@ -160,6 +160,13 @@ pub fn report_reader_allowed(route: HostRoute, multiline: bool) -> bool {
 ))]
 pub fn report_managed_call(in_checkout: bool, utility: bool, selected_dll: bool) -> bool {
     in_checkout && utility && selected_dll
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(native => ensures
+    native <==> (worker && snapshot && own_reader && paired),
+))]
+pub fn report_utility_call(worker: bool, snapshot: bool, own_reader: bool, paired: bool) -> bool {
+    worker && snapshot && own_reader && paired
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(native => ensures

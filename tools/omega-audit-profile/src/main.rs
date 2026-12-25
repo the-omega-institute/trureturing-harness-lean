@@ -211,7 +211,7 @@ fn main() -> ExitCode {
         if args.next().is_some() {
             (Err("expected restore-audit-cache".into()), 2)
         } else {
-            (audit_restore::restore(), 1)
+            (audit_restore::restore(&mut audit_io::Actions), 1)
         }
     } else if args
         .next_if(|name| name == "collect-audit-upload")

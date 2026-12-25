@@ -339,3 +339,11 @@ pub fn earlier_audit_attempt(other_fields_match: bool, supplied: u64, current: u
 pub fn audit_producer_manifest(bytes: u64) -> bool {
     bytes > 0 && bytes <= 1024
 }
+
+// Only an explicit rejection of the parallel provenance option permits a legacy query.
+#[cfg_attr(verus_keep_ghost, verus_spec(retry => ensures
+    retry == (exit == Some(1i32) && unknown_workers),
+))]
+pub fn legacy_audit_window(exit: Option<i32>, unknown_workers: bool) -> bool {
+    matches!(exit, Some(1)) && unknown_workers
+}

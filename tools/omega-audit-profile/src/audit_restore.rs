@@ -1,10 +1,9 @@
 //! Restore Omega records published by authorized producers from prior runs.
-use crate::{policy, upload, Result};
+use crate::{audit_io::AuditIo, policy, upload, Result};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{
-    env, fs,
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -14,29 +13,6 @@ const RECORD_BYTES: u64 = 32 * MIB;
 const RESTORE_BYTES: u64 = 128 * MIB;
 const RECORDS: usize = 2048;
 
-fn invoke(
-    program: &str,
-    args: &[&std::ffi::OsStr],
-    request: &Value,
-    stderr: Stdio,
-) -> Result<Output> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(stderr)
-        .spawn()?;
-    let sent = serde_json::to_writer(
-        child.stdin.take().ok_or("missing component input")?,
-        request,
-    );
-    let out = child.wait_with_output()?;
-    if out.status.success() {
-        sent?;
-    }
-    Ok(out)
-}
-
 fn decode<T: DeserializeOwned>(program: &str, out: Output) -> Result<T> {
     if !out.status.success() {
         return Err(format!("{program} exited {}", out.status).into());
@@ -45,33 +21,41 @@ fn decode<T: DeserializeOwned>(program: &str, out: Output) -> Result<T> {
 }
 
 fn component<T: DeserializeOwned>(
+    io: &mut impl AuditIo,
     program: &str,
     args: &[&std::ffi::OsStr],
     request: &Value,
 ) -> Result<T> {
-    decode(program, invoke(program, args, request, Stdio::inherit())?)
+    decode(
+        program,
+        io.invoke(Command::new(program).args(args), request)?,
+    )
 }
 
-fn acquire(root: &Path, mut request: Value) -> Result<Acquired> {
+fn acquire(io: &mut impl AuditIo, root: &Path, mut request: Value) -> Result<Acquired> {
     let args = &[
         "protected-artifacts".as_ref(),
         "--stage-parent".as_ref(),
         root.as_os_str(),
     ];
-    let output = invoke("chrono-ci", args, &request, Stdio::piped())?;
-    if output.status.code() == Some(1)
-        && output
+    let output = io.invoke(
+        Command::new("chrono-ci").args(args).stderr(Stdio::piped()),
+        &request,
+    )?;
+    if policy::legacy_audit_window(
+        output.status.code(),
+        output
             .stderr
-            .starts_with(b"E_CI: unknown field `provenance_workers`, expected ")
-    {
+            .starts_with(b"E_CI: unknown field `provenance_workers`, expected "),
+    ) {
         request
             .as_object_mut()
             .ok_or("invalid artifact request")?
             .remove("provenance_workers");
         request["max_candidates"] = json!(12);
-        return component("chrono-ci", args, &request);
+        return component(io, "chrono-ci", args, &request);
     }
-    std::io::stderr().write_all(&output.stderr)?;
+    io.forward_error(&output.stderr)?;
     decode("chrono-ci", output)
 }
 
@@ -117,12 +101,18 @@ fn child_path(path: &Path, parent: &Path, prefix: &str) -> Result<()> {
     Ok(())
 }
 
-fn batch(root: &Path, owner: &Acquired, entry: &Source) -> Result<Vec<upload::Record>> {
+fn batch(
+    io: &mut impl AuditIo,
+    root: &Path,
+    owner: &Acquired,
+    entry: &Source,
+) -> Result<Vec<upload::Record>> {
     if Path::new(&entry.name).file_name().and_then(|n| n.to_str()) != Some(entry.name.as_str()) {
         return Err("invalid archive file name".into());
     }
     let file = owner.path.join(&entry.name);
     let unzip: Unpacked = component(
+        io,
         "chrono-cache",
         &[
             "unpack-zip-records".as_ref(),
@@ -157,38 +147,42 @@ fn batch(root: &Path, owner: &Acquired, entry: &Source) -> Result<Vec<upload::Re
     Ok(records)
 }
 
-pub(super) fn restore() -> Result<()> {
-    let directory =
-        PathBuf::from(env::var_os("OMEGA_AUDIT_CACHE").ok_or("missing OMEGA_AUDIT_CACHE")?);
-    let base = env::var("GITHUB_BASE_REF")
+pub(super) fn restore(io: &mut impl AuditIo) -> Result<()> {
+    let directory = PathBuf::from(
+        io.var_os("OMEGA_AUDIT_CACHE")
+            .ok_or("missing OMEGA_AUDIT_CACHE")?,
+    );
+    let base = io
+        .var("GITHUB_BASE_REF")
         .ok()
         .filter(|s| !s.is_empty())
-        .map_or_else(|| env::var("GITHUB_REF_NAME"), Ok)?;
+        .map_or_else(|| io.var("GITHUB_REF_NAME"), Ok)?;
     let mut branches = vec!["dev".to_owned()];
     if base.starts_with("integration-") {
         branches.push(base);
     }
-    let request = json!({"repository":env::var("GITHUB_REPOSITORY")?,
-       "repository_id":env::var("GITHUB_REPOSITORY_ID")?.parse::<u64>()?,
+    let request = json!({"repository":io.var("GITHUB_REPOSITORY")?,
+       "repository_id":io.var("GITHUB_REPOSITORY_ID")?.parse::<u64>()?,
        "artifact":"omega-audit-results-v1","branches":branches,"workflow":".github/workflows/ci-current.yml",
        "job":"omega-consumer","step":"Upload fresh Omega audit records","max_candidates":100,"provenance_workers":4,"timeout_ms":90000,
        "request_timeout_ms":15000,"metadata_bytes":2*MIB,"archive_bytes":64*MIB,"total_bytes":RESTORE_BYTES});
     let temp = tempfile::tempdir_in(&directory)?;
     let root = temp.path();
-    let acquired = acquire(root, request)?;
+    let acquired = acquire(io, root, request)?;
     child_path(&acquired.path, root, "artifacts-")?;
     let mut batches = Vec::new();
     let mut ids = Vec::new();
     for archive in &acquired.archives {
-        match batch(root, &acquired, archive) {
+        match batch(io, root, &acquired, archive) {
             Ok(records) => {
                 batches.push(records);
                 ids.push(archive.id);
             }
-            Err(e) => println!("Skipped Omega artifact {}: {e}", archive.id),
+            Err(e) => io.report(format_args!("Skipped Omega artifact {}: {e}", archive.id)),
         }
     }
     let combined: Combined = component(
+        io,
         "chrono-cache",
         &[
             "combine-record-batches".as_ref(),
@@ -206,7 +200,10 @@ pub(super) fn restore() -> Result<()> {
             .and_then(|i| usize::try_from(i).ok())
             .and_then(|i| ids.get(i))
             .ok_or("invalid rejected batch index")?;
-        println!("Skipped Omega artifact {id}: {}", rejected["error"]);
+        io.report(format_args!(
+            "Skipped Omega artifact {id}: {}",
+            rejected["error"]
+        ));
     }
     let overlays = temp.path().join("overlays");
     fs::create_dir(&overlays)?;
@@ -235,9 +232,9 @@ pub(super) fn restore() -> Result<()> {
         fs::remove_dir_all(&destination)?;
         return Err(e);
     }
-    println!(
+    io.report(format_args!(
         "Omega audit restore: {} records, {} conflicting keys, {} bytes",
         combined.records, combined.conflicts, acquired.transferred
-    );
+    ));
     Ok(())
 }

@@ -22,6 +22,8 @@ struct Mock<'a> {
     vars: BTreeMap<&'static str, OsString>,
     run: &'a mut Run<'a>,
     calls: usize,
+    stderr: Vec<u8>,
+    reports: Vec<String>,
 }
 
 impl AuditIo for Mock<'_> {
@@ -36,6 +38,15 @@ impl AuditIo for Mock<'_> {
             .map(|arg| arg.to_str().unwrap())
             .collect();
         (self.run)(command.get_program().to_str().unwrap(), &args, request)
+    }
+
+    fn forward_error(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stderr.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn report(&mut self, message: std::fmt::Arguments<'_>) {
+        self.reports.push(message.to_string());
     }
 }
 
@@ -56,6 +67,8 @@ fn actions<'a>(root: &Path, run: &'a mut Run<'a>) -> Mock<'a> {
         ]),
         run,
         calls: 0,
+        stderr: Vec::new(),
+        reports: Vec::new(),
     }
 }
 
@@ -466,3 +479,5 @@ fn rejected_worker_snapshots_never_publish_even_with_a_valid_peer() -> Result<()
     }
     Ok(())
 }
+
+mod restore;

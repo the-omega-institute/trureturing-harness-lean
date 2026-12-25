@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{
     env::{self, VarError},
     ffi::OsString,
+    io::Write,
     process::{Command, Output, Stdio},
 };
 
@@ -18,6 +19,8 @@ pub(super) trait AuditIo {
     }
 
     fn invoke(&mut self, command: &mut Command, request: &Value) -> Result<Output>;
+    fn forward_error(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    fn report(&mut self, message: std::fmt::Arguments<'_>);
 }
 
 pub(super) struct Actions;
@@ -41,5 +44,13 @@ impl AuditIo for Actions {
             sent?;
         }
         Ok(output)
+    }
+
+    fn forward_error(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        std::io::stderr().write_all(bytes)
+    }
+
+    fn report(&mut self, message: std::fmt::Arguments<'_>) {
+        println!("{message}");
     }
 }

@@ -1,42 +1,13 @@
-use crate::{policy, Result};
-use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use crate::{origin::Named, policy, Result};
+use serde::Deserialize;
 use serde_json::json;
 use std::{
     ffi::OsString,
-    fmt::{self, Write as _},
+    fmt::Write as _,
     io::{self, Write},
-    marker::PhantomData,
     path::Path,
     process::{Command, Output},
 };
-
-// Serde's derived structs also accept positional arrays. Accounting records need
-// field names, and the original map must reach the struct to detect duplicates.
-pub(super) struct Named<T>(pub T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
-    fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        struct Object<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
-            type Value = Named<T>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> std::result::Result<Named<T>, A::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Named)
-            }
-        }
-
-        decoder.deserialize_map(Object(PhantomData))
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +17,13 @@ struct Balance {
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<()> {
+    run_with(args, Command::output)
+}
+
+pub(super) fn run_with(
+    args: &[OsString],
+    execute: impl FnOnce(&mut Command) -> io::Result<Output>,
+) -> Result<()> {
     let [plan, batch, timer, allocation, destination] = args else {
         return Err("expected charge PLAN BATCH TIMER ALLOCATION DESTINATION".into());
     };
@@ -55,7 +33,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         timer.as_ref(),
         allocation.as_ref(),
         destination.as_ref(),
-        Command::output,
+        execute,
     )
 }
 

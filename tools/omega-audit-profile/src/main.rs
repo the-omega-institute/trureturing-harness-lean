@@ -1,6 +1,9 @@
 mod allocation;
 mod artifacts;
+mod audit_io;
 mod audit_restore;
+#[cfg(test)]
+mod audit_tests;
 mod charge;
 mod collection;
 mod discovery;
@@ -215,7 +218,7 @@ fn main() -> ExitCode {
         .is_some()
     {
         match args.collect::<Vec<_>>().as_slice() {
-            [parts] => (upload::collect(parts.as_ref()), 1),
+            [parts] => (upload::collect(&mut audit_io::Actions, parts.as_ref()), 1),
             _ => (Err("expected collect-audit-upload PARTS".into()), 2),
         }
     } else if args
@@ -223,7 +226,7 @@ fn main() -> ExitCode {
         .is_some()
     {
         if args.next().is_none() {
-            (upload::prepare(), 1)
+            (upload::prepare(&mut audit_io::Actions), 1)
         } else {
             (Err("expected prepare-audit-upload".into()), 2)
         }

@@ -260,7 +260,15 @@ pub fn restores_local_seed(same_build: bool, plugin: bool, bitcode: bool) -> boo
         forall|i: int| 0 <= i < digest.len() ==> (48 <= #[trigger] digest@[i] <= 57 || 97 <= digest@[i] <= 102)),
 ))]
 pub fn compiler_index_metadata(size: u64, digest: &[u8]) -> bool {
-    if size == 0 || size > 134217728 || digest.len() != 64 {
+    size > 0 && size <= 134217728 && sha256_hex(digest)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (digest.len() == 64 &&
+        forall|i: int| 0 <= i < digest.len() ==> (48 <= #[trigger] digest@[i] <= 57 || 97 <= digest@[i] <= 102)),
+))]
+pub fn sha256_hex(digest: &[u8]) -> bool {
+    if digest.len() != 64 {
         return false;
     }
     let mut i = 0;

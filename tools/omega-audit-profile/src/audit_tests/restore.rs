@@ -509,3 +509,72 @@ fn whole_bad_batches_are_skipped_on_either_side_of_a_good_archive() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn full_window_retains_late_peers_without_reviving_a_conflict() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cache = temp.path();
+    let mut unpacked_count = 0;
+    let mut run = |program: &str, args: &[&str], input: &Value| {
+        let root = check_command(cache, program, args);
+        match args[0] {
+            "protected-artifacts" => {
+                assert_eq!(*input, protected_request(&["dev"]));
+                let archives: Vec<_> = (1..=100)
+                    .rev()
+                    .map(|id| {
+                        let mut producer: Value = serde_json::from_str(PRODUCER).unwrap();
+                        producer["run_id"] = json!(id);
+                        json!({"id":id,"name":format!("{id}.zip"),"producer":producer})
+                    })
+                    .collect();
+                acquired(root, json!(archives))
+            }
+            "unpack-zip-records" => {
+                let id = 100 - unpacked_count;
+                assert_eq!(unpack_request(args, input), format!("{id}.zip"));
+                unpacked_count += 1;
+                let manifest = PRODUCER.replace("\"run_id\": 1", &format!("\"run_id\": {id}"));
+                let names: &[&str] = if id == 2 { &[FIRST, SECOND] } else { &[FIRST] };
+                let out = unpacked(root, &id.to_string(), manifest.as_bytes(), names)?;
+                let batch = root.join(format!("records-{id}"));
+                if id == 2 {
+                    fs::write(batch.join(FIRST), "conflicting")?;
+                    fs::write(batch.join(SECOND), "independent")?;
+                } else {
+                    fs::write(batch.join(FIRST), "same")?;
+                }
+                Ok(out)
+            }
+            "combine-record-batches" => {
+                let mut batches: Vec<_> = (1..=100)
+                    .rev()
+                    .map(|id| json!([{"path":format!("records-{id}/{FIRST}")}]))
+                    .collect();
+                batches[98] = json!([{"path":format!("records-2/{FIRST}")},{"path":format!("records-2/{SECOND}")}]);
+                let path = combination(root, input, json!(batches))?;
+                fs::copy(root.join("records-2").join(SECOND), path.join(SECOND))?;
+                response(
+                    0,
+                    json!({"path":path,"records":1,"conflicts":1,"rejected":[],
+                   "first_seen":[{"name":FIRST,"kept":false},{"name":SECOND,"kept":true}]}),
+                    "",
+                )
+            }
+            _ => unexpected(program, args, input),
+        }
+    };
+    let mut mock = actions(cache, &mut run);
+    restore(&mut mock)?;
+    assert_eq!(mock.calls, 102);
+    assert_eq!(
+        mock.reports,
+        ["Omega audit restore: 1 records, 1 conflicting keys, 100 bytes"]
+    );
+    assert_eq!(unpacked_count, 100);
+    let restored = cache.join("restored");
+    assert_eq!(fs::read_dir(&restored)?.count(), 1);
+    assert_eq!(fs::read(restored.join(SECOND))?, b"independent");
+    assert!(!restored.join(FIRST).exists());
+    Ok(())
+}

@@ -83,7 +83,6 @@ mod native {
     const TOOLS: &str = "https://github.com/the-omega-institute/trureturing-tools.git";
     const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
     const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
-    const REPORT_FILES: [&str; 2] = [FACET_FILE, "tools/scripts/worktree/lean_module_remote.py"];
     const LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const PREPARE_ROOT: &str = "tools/lean-inspector";

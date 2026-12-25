@@ -52,7 +52,7 @@ mod native {
     }
 
     const WORKER: Source = Source {
-        revision: "c9244bdd9f1134b5d4d4c55779a96fb60d4e733a",
+        revision: "bb9309fc66b254440189c84b94e213d373ba389e",
         lock: "fda3a0425d0f07eca46a3f0b4c15357c7ce056860fa8f176558e3539253ac0ad",
         project: "tools/compiled-judge-runtime",
         paths: &["tools/compiled-judge-runtime"],
@@ -60,7 +60,7 @@ mod native {
     };
 
     const PUBLICATION: Source = Source {
-        revision: "4809276f14969195139fd0c6aa6c37efeafb11ad",
+        revision: "3b884061581f02d197ca127c003b297b0ad4a91f",
         lock: "c68a992934f7b943cf17edd24e8cc40c2dd95e6daf90f1fe4e41977b6292e053",
         project: "compiler-cache",
         paths: &[
@@ -131,10 +131,11 @@ mod native {
         binaries: &[String; 2],
         sources: &[String; 4],
         expected_shard: &str,
+        expected_facet: &str,
         expected_yaml_dll: &str,
     ) -> Result<Value> {
         let mut archive = tar::Archive::new(reader);
-        const MEMBERS: [&str; 8] = [
+        const MEMBERS: [&str; 9] = [
             RUNTIME,
             PUBLISHER,
             INSPECTOR_FILES[0],
@@ -143,6 +144,7 @@ mod native {
             INSPECTOR_FILES[3],
             SHARD_FILE,
             "managed/YamlDotNet.dll",
+            FACET_FILE,
         ];
         const DEPS: &str = "managed/StrataLint.Lean.deps.json";
         let mut actual = MEMBERS.map(|_| None);
@@ -161,6 +163,9 @@ mod native {
             };
             if index == Some(6) && header.mode()? != 0o644 {
                 return Err("unexpected Report shard reader permissions".into());
+            }
+            if index == Some(8) && header.mode()? != 0o644 {
+                return Err("unexpected Report facet reader permissions".into());
             }
             if !member(
                 seen,
@@ -217,6 +222,17 @@ mod native {
         ) {
             return Err("Report worker YamlDotNet.dll differs from the pinned assembly".into());
         }
+        let facet = &record["facet_reader"];
+        if !paired(
+            actual[8].as_deref() == Some(expected_facet),
+            facet["original_sha256"] == FACET_INPUT && facet["installed_sha256"] == expected_facet,
+            facet["revision"] == READER
+                && facet["files"] == json!([FACET_FILE])
+                && record["report_reader"]["revision"] == READER
+                && record["report_reader"]["files"] == json!(REPORT_FILES),
+        ) {
+            return Err("Report facet reader differs from the pinned adapter".into());
+        }
         let yaml = &record["yaml_dotnet"];
         if yaml["from"] != YAML_DOTNET_OLD
             || yaml["to"] != YAML_DOTNET_NEW
@@ -262,6 +278,7 @@ mod native {
             &hashes,
             &sources,
             SHARD_OUTPUT,
+            FACET_OUTPUT,
             YAML_DOTNET_DLL_SHA256,
         )?;
         io::copy(&mut gzip, &mut io::sink())?;
@@ -314,6 +331,7 @@ mod native {
             let r = digest(&b"runtime"[..])?;
             let p = digest(&b"publication"[..])?;
             let shard = digest(&b"reader"[..])?;
+            let facet = digest(&b"facet"[..])?;
             let yaml_dll = digest(&b"yaml dll"[..])?;
             let doc = json!({
                 "yaml_dotnet": {"from": YAML_DOTNET_OLD, "to": YAML_DOTNET_NEW,
@@ -321,6 +339,9 @@ mod native {
                     "archive_sha512": YAML_DOTNET_ARCHIVE_SHA512,
                     "dll_sha256": yaml_dll,
                     "scope": YAML_DOTNET_SCOPE},
+                "report_reader": {"revision": READER, "files": REPORT_FILES},
+                "facet_reader": {"revision": READER, "files": [FACET_FILE],
+                    "original_sha256": FACET_INPUT, "installed_sha256": facet},
                 "shard_reader": {"revision": REVISION, "files": [SHARD_FILE],
                     "original_sha256": SHARD_INPUT, "installed_sha256": shard},
                 "revision": REVISION,
@@ -344,7 +365,7 @@ mod native {
                 "libraries": {"YamlDotNet/18.1.2": {"sha512": format!("sha512-{YAML_DOTNET_LOCK_HASH}")}}
             });
             let deps_bytes = serde_json::to_vec(&deps)?;
-            let rows: [(&str, &[u8], u32); 10] = [
+            let rows: [(&str, &[u8], u32); 11] = [
                 (RUNTIME, b"runtime", 0o755),
                 (PUBLISHER, b"publication", 0o755),
                 ("provenance.json", &bytes, 0o644),
@@ -359,6 +380,7 @@ mod native {
                 (SHARD_FILE, b"reader", 0o644),
                 ("managed/YamlDotNet.dll", b"yaml dll", 0o644),
                 ("managed/StrataLint.Lean.deps.json", &deps_bytes, 0o644),
+                (FACET_FILE, b"facet", 0o644),
             ];
             let inspect = |items: &[(&str, &[u8], u32)]| {
                 verify(
@@ -366,6 +388,7 @@ mod native {
                     &binaries,
                     &sources,
                     &shard,
+                    &facet,
                     &yaml_dll,
                 )
             };
@@ -378,9 +401,11 @@ mod native {
                 duplicate.push(rows[i]);
                 assert!(inspect(&duplicate).is_err());
             }
-            let mut executable = rows;
-            executable[7].2 = 0o755;
-            assert!(inspect(&executable).is_err());
+            for i in [7, 10] {
+                let mut executable = rows;
+                executable[i].2 = 0o755;
+                assert!(inspect(&executable).is_err());
+            }
             for pointer in [
                 "/targets/test/StrataLint.Engine~11.0.0/dependencies/YamlDotNet",
                 "/targets/test/YamlDotNet~118.1.2/runtime/lib~1net10.0~1YamlDotNet.dll",
@@ -394,7 +419,7 @@ mod native {
                 wrong[9].1 = &invalid;
                 assert!(inspect(&wrong).is_err(), "{pointer}");
             }
-            for i in [0, 1, 3, 4, 5, 6, 7, 8, 9] {
+            for i in [0, 1, 3, 4, 5, 6, 7, 8, 9, 10] {
                 let mut altered = rows;
                 altered[i].1 = b"other";
                 assert!(inspect(&altered).is_err(), "accepted altered {}", rows[i].0);
@@ -416,6 +441,12 @@ mod native {
                 ("/yaml_dotnet/scope", json!([])),
                 ("/yaml_dotnet/to", json!("16.3.0")),
                 ("/revision", json!("stale")),
+                ("/report_reader/revision", json!(REVISION)),
+                ("/report_reader/files", json!([])),
+                ("/facet_reader/revision", json!(REVISION)),
+                ("/facet_reader/files", json!([SHARD_FILE])),
+                ("/facet_reader/original_sha256", json!("stale")),
+                ("/facet_reader/installed_sha256", json!("stale")),
                 ("/shard_reader/revision", json!("stale")),
                 ("/shard_reader/files", json!([])),
                 ("/shard_reader/original_sha256", json!("stale")),

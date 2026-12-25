@@ -7,6 +7,8 @@ pub(crate) mod pins {
     pub(crate) const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
     pub(crate) const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
     pub(crate) const FACET_FILE: &str = "tools/scripts/worktree/lean_generation_facets.py";
+    pub(crate) const REPORT_FILES: [&str; 2] =
+        [FACET_FILE, "tools/scripts/worktree/lean_module_remote.py"];
     pub(crate) const FACET_INPUT: &str =
         "84440bd8901854da54e61ae73979b7d6431e3265c360e83484340d360ed00004";
     pub(crate) const FACET_OUTPUT: &str =

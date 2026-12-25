@@ -1,11 +1,11 @@
 //! Publish the current protected worker's freshly produced Omega audit records.
-use crate::{policy, Result};
+use crate::{audit_io::AuditIo, policy, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 #[derive(Serialize)]
@@ -29,7 +29,7 @@ pub(super) fn record(relative: PathBuf) -> Result<Record> {
     let digest = overlay
         .unwrap_or(name)
         .strip_suffix(".json")
-        .filter(|s| s.len() == 64 && s.bytes().all(policy::lowercase_hex_digit))
+        .filter(|s| policy::sha256_hex(s.as_bytes()))
         .ok_or("invalid produced Omega record")?;
     let sha256 = overlay.map(|_| digest.to_owned());
     Ok(Record {
@@ -78,64 +78,66 @@ fn json_string(value: &str) -> Result<String> {
     Ok(text)
 }
 
-fn producer(branch: &str) -> Result<String> {
-    let integer = |key| -> Result<i128> { Ok(env::var(key)?.trim().parse()?) };
+fn producer(io: &impl AuditIo, branch: &str) -> Result<String> {
+    let integer = |key| -> Result<i128> { Ok(io.var(key)?.trim().parse()?) };
     Ok(format!(
         "{{\"repository_id\": {}, \"run_id\": {}, \"attempt\": {}, \"sha\": {}, \"branch\": {}}}",
         integer("GITHUB_REPOSITORY_ID")?,
         integer("GITHUB_RUN_ID")?,
         integer("GITHUB_RUN_ATTEMPT")?,
-        json_string(&env::var("GITHUB_SHA")?)?,
+        json_string(&io.var("GITHUB_SHA")?)?,
         json_string(branch)?
     ))
 }
 
-fn publishing_producer() -> Result<Option<String>> {
-    let branch = env::var("GITHUB_REF_NAME").unwrap_or_default();
+fn publishing_producer(io: &impl AuditIo) -> Result<Option<String>> {
+    let branch = io.var("GITHUB_REF_NAME").unwrap_or_default();
     if !policy::publish_audit(
-        env::var("GITHUB_EVENT_NAME").as_deref() == Ok("push"),
-        env::var("GITHUB_REF_PROTECTED").as_deref() == Ok("true"),
-        env::var("GITHUB_REF_TYPE").as_deref() == Ok("branch"),
+        io.var("GITHUB_EVENT_NAME").as_deref() == Ok("push"),
+        io.var("GITHUB_REF_PROTECTED").as_deref() == Ok("true"),
+        io.var("GITHUB_REF_TYPE").as_deref() == Ok("branch"),
         branch == "dev" || branch.starts_with("integration-"),
     ) {
         return Ok(None);
     }
-    Ok(Some(producer(&branch)?))
+    Ok(Some(producer(io, &branch)?))
 }
 
-pub(super) fn prepare() -> Result<()> {
-    let directory =
-        PathBuf::from(env::var_os("OMEGA_AUDIT_CACHE").ok_or("missing OMEGA_AUDIT_CACHE")?);
-    let Some(details) = publishing_producer()? else {
+pub(super) fn prepare(io: &mut impl AuditIo) -> Result<()> {
+    let directory = PathBuf::from(
+        io.var_os("OMEGA_AUDIT_CACHE")
+            .ok_or("missing OMEGA_AUDIT_CACHE")?,
+    );
+    let Some(details) = publishing_producer(io)? else {
         return Ok(());
     };
     let records = records(&directory)?;
-    stage(&directory, &directory, records, details)
+    stage(io, &directory, &directory, records, details)
 }
 
-fn stage(root: &Path, parent: &Path, records: Vec<Record>, details: String) -> Result<()> {
+fn stage(
+    io: &mut impl AuditIo,
+    root: &Path,
+    parent: &Path,
+    records: Vec<Record>,
+    details: String,
+) -> Result<()> {
     if records.is_empty() {
         return Ok(());
     }
-    let mut child = Command::new("chrono-cache")
-        .arg("stage-records")
-        .arg("--host-root")
-        .arg(root)
-        .arg("--stage-parent")
-        .arg(parent)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let sent = serde_json::to_writer(
-        child.stdin.take().ok_or("missing chrono-cache stdin")?,
+    let result = io.invoke(
+        Command::new("chrono-cache")
+            .arg("stage-records")
+            .arg("--host-root")
+            .arg(root)
+            .arg("--stage-parent")
+            .arg(parent),
         &serde_json::json!({"records":records,"max_records":2048,"max_bytes":128*1024*1024,
                             "max_record_bytes":32*1024*1024}),
-    );
-    let result = child.wait_with_output()?;
+    )?;
     if !result.status.success() {
         return Err(format!("chrono-cache stage-records returned {}", result.status).into());
     }
-    sent?;
     let stage: Stage = serde_json::from_slice(&result.stdout)?;
     if let Some(path) = stage.path {
         if path.parent() != Some(parent)
@@ -150,7 +152,7 @@ fn stage(root: &Path, parent: &Path, records: Vec<Record>, details: String) -> R
             let mut output = fs::OpenOptions::new()
                 .append(true)
                 .create(true)
-                .open(env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?)?;
+                .open(io.var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?)?;
             writeln!(output, "path={}", path.display())?;
             Ok(())
         };
@@ -171,7 +173,7 @@ fn part_producer(path: &Path) -> Result<serde_json::Value> {
         .custom_flags(flags.bits() as i32)
         .open(path)?;
     let info = file.metadata()?;
-    if !info.is_file() || !(1..=1024).contains(&info.len()) {
+    if !info.is_file() || !policy::audit_producer_manifest(info.len()) {
         return Err("invalid audit part producer".into());
     }
     let mut bytes = Vec::new();
@@ -182,8 +184,8 @@ fn part_producer(path: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub(super) fn collect(parts: &Path) -> Result<()> {
-    let Some(details) = publishing_producer()? else {
+pub(super) fn collect(io: &mut impl AuditIo, parts: &Path) -> Result<()> {
+    let Some(details) = publishing_producer(io)? else {
         return Ok(());
     };
     let expected: serde_json::Value = serde_json::from_str(&details)?;
@@ -250,5 +252,5 @@ pub(super) fn collect(parts: &Path) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    stage(parts, parent, records, details)
+    stage(io, parts, parent, records, details)
 }

@@ -260,7 +260,15 @@ pub fn restores_local_seed(same_build: bool, plugin: bool, bitcode: bool) -> boo
         forall|i: int| 0 <= i < digest.len() ==> (48 <= #[trigger] digest@[i] <= 57 || 97 <= digest@[i] <= 102)),
 ))]
 pub fn compiler_index_metadata(size: u64, digest: &[u8]) -> bool {
-    if size == 0 || size > 134217728 || digest.len() != 64 {
+    size > 0 && size <= 134217728 && sha256_hex(digest)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (digest.len() == 64 &&
+        forall|i: int| 0 <= i < digest.len() ==> (48 <= #[trigger] digest@[i] <= 57 || 97 <= digest@[i] <= 102)),
+))]
+pub fn sha256_hex(digest: &[u8]) -> bool {
+    if digest.len() != 64 {
         return false;
     }
     let mut i = 0;
@@ -330,4 +338,12 @@ pub fn earlier_audit_attempt(other_fields_match: bool, supplied: u64, current: u
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == (0 < bytes <= 1024)))]
 pub fn audit_producer_manifest(bytes: u64) -> bool {
     bytes > 0 && bytes <= 1024
+}
+
+// Only an explicit rejection of the parallel provenance option permits a legacy query.
+#[cfg_attr(verus_keep_ghost, verus_spec(retry => ensures
+    retry == (exit == Some(1i32) && unknown_workers),
+))]
+pub fn legacy_audit_window(exit: Option<i32>, unknown_workers: bool) -> bool {
+    matches!(exit, Some(1)) && unknown_workers
 }

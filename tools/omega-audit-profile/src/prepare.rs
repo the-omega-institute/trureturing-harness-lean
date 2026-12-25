@@ -317,7 +317,7 @@ mod tests {
                     serde_json::from_slice::<Value>(input).unwrap(),
                     json!({"seconds":seconds,"weights":weights})
                 );
-                // The zero-second allocation is refused, even with plausible stdout.
+                // Chrono cannot give a positive share to every reserved batch at zero.
                 Ok(Output {
                     status: ExitStatus::from_raw(if *seconds == 0 { 1 << 8 } else { 0 }),
                     stdout: reply.as_bytes().to_vec(),
@@ -626,6 +626,32 @@ mod tests {
         plan.check(Some("1-0"), 3, &[prior, next], Ok("61\n"));
         plan.put("foreign", receipt("foreign", 100, 61));
         plan.check(Some("1-0"), 3, &[], Err("missing or unexpected"));
+    }
+
+    #[test]
+    fn a_failed_allocation_cannot_publish_even_a_complete_reply() {
+        let plan = Plan::new(json!({
+            "2-0":{"wave":2,"seconds":282}, "2-1":{"wave":2,"seconds":918}
+        }));
+        plan.check(
+            Some("2-1"),
+            2,
+            &[(1200, &[282, 918], "[282,918]")],
+            Ok("918\n"),
+        );
+        let refused = plan
+            .observe(Some("2-1"), 2, &mut |_, _| {
+                Ok(Output {
+                    status: ExitStatus::from_raw(2 << 8),
+                    stdout: b"[282,918]".to_vec(),
+                    stderr: b"allocation refused".to_vec(),
+                })
+            })
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "Omega compute allowance exhausted before the next wave"
+        );
     }
 
     #[test]

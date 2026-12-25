@@ -1,7 +1,13 @@
 use crate::{policy, Result};
 use serde::Deserialize;
 use serde_json::json;
-use std::{ffi::OsString, fmt::Write as _, io::Write, path::Path, process::Command};
+use std::{
+    ffi::OsString,
+    fmt::Write as _,
+    io::{self, Write},
+    path::Path,
+    process::{Command, Output},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,16 +20,31 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     let [plan, batch, timer, allocation, destination] = args else {
         return Err("expected charge PLAN BATCH TIMER ALLOCATION DESTINATION".into());
     };
-    let plan = Path::new(plan);
-    let destination = Path::new(destination);
-    let (origin, attempt) = crate::origin::read_origin(plan)?;
-    let batch = batch.to_str().ok_or("invalid batch identifier")?;
-    let result = Command::new("chrono-ci")
-        .args(["budget-seconds", "charge"])
-        .arg(timer)
-        .arg("7200")
-        .arg(allocation)
-        .output()?;
+    record_usage(
+        crate::origin::read_origin(Path::new(plan))?,
+        batch.to_str().ok_or("invalid batch identifier")?,
+        timer.as_ref(),
+        allocation.as_ref(),
+        destination.as_ref(),
+        Command::output,
+    )
+}
+
+pub(super) fn record_usage(
+    (origin, attempt): (crate::origin::Origin, u64),
+    batch: &str,
+    timer: &Path,
+    allocation: &Path,
+    destination: &Path,
+    execute: impl FnOnce(&mut Command) -> io::Result<Output>,
+) -> Result<()> {
+    let result = execute(
+        Command::new("chrono-ci")
+            .args(["budget-seconds", "charge"])
+            .arg(timer)
+            .arg("7200")
+            .arg(allocation),
+    )?;
     if !result.status.success() {
         return Err(format!(
             "invalid remaining Omega compute time: {}",

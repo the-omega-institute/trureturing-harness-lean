@@ -236,6 +236,16 @@ mod tests {
     // Expected requests and replies are fixed independently of the replay logic.
     type Step = (u32, &'static [u32], &'static str);
 
+    fn origin() -> Origin {
+        Origin {
+            repository: "owner/repo".into(),
+            sha: "a".repeat(40),
+            plan: "b".repeat(64),
+            run: 641,
+            attempt: 2,
+        }
+    }
+
     fn receipt(batch: &str, limit: u32, remaining: u32) -> Value {
         json!({
             "repository":"owner/repo", "sha":"a".repeat(40), "plan":"b".repeat(64),
@@ -263,19 +273,12 @@ mod tests {
             attempt: u64,
             allocate: &mut Allocate<'_>,
         ) -> Result<String> {
-            let origin = Origin {
-                repository: "owner/repo".into(),
-                sha: "a".repeat(40),
-                plan: "b".repeat(64),
-                run: 641,
-                attempt: 2,
-            };
             let mut output = Vec::new();
             let result = report(
                 &self.0.path().join("plan.json"),
                 batch,
                 &self.0.path().join("parts"),
-                (origin, attempt),
+                (origin(), attempt),
                 allocate,
                 &mut output,
             );
@@ -419,6 +422,113 @@ mod tests {
             &[peers, audit, last],
             Err("invalid Omega compute charge for 2-3"),
         );
+    }
+
+    #[test]
+    fn charge_keeps_chrono_whole_seconds_and_replays_them_across_attempts() {
+        use std::ffi::OsStr;
+        let plan = Plan::new(json!({
+            "0-0":{"wave":0,"seconds":50}, "1-0":{"wave":1,"seconds":50}
+        }));
+        let root = plan.0.path();
+        let timer = root.join("remaining seconds");
+        let limit = root.join("allocation");
+        let destination = root.join("parts/0-0/usage.json");
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(&timer, "61.8").unwrap();
+        fs::write(&limit, "100").unwrap();
+
+        // Chrono reads the timer and floors the value. Omega records its response.
+        crate::charge::record_usage(
+            (origin(), 3),
+            "0-0",
+            &timer,
+            &limit,
+            &destination,
+            |command| {
+                assert_eq!(command.get_program(), "chrono-ci");
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    [
+                        OsStr::new("budget-seconds"),
+                        OsStr::new("charge"),
+                        timer.as_os_str(),
+                        OsStr::new("7200"),
+                        limit.as_os_str()
+                    ]
+                );
+                assert_eq!(fs::read_to_string(&timer)?, "61.8");
+                assert_eq!(fs::read_to_string(&limit)?, "100");
+                Ok(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout: b"{\"limit\":100,\"remaining\":61}\n".to_vec(),
+                    stderr: vec![],
+                })
+            },
+        )
+        .unwrap();
+        let mut expected = receipt("0-0", 100, 61);
+        expected["attempt"] = json!(3);
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            format!("{expected}\n")
+        );
+        let prior: Step = (100, &[50], "[100]");
+        plan.check(
+            Some("1-0"),
+            2,
+            &[prior],
+            Err("invalid Omega compute charge"),
+        );
+        plan.check(Some("1-0"), 4, &[prior, (61, &[50], "[61]")], Ok("61\n"));
+    }
+
+    #[test]
+    fn charge_failure_cannot_create_or_replace_a_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("usage.json");
+        let charge = |result: io::Result<Output>| {
+            crate::charge::record_usage(
+                (origin(), 2),
+                "0-0",
+                &root.path().join("timer"),
+                &root.path().join("allocation"),
+                &destination,
+                |_| result,
+            )
+        };
+        let error = charge(Err(ErrorKind::NotFound.into())).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+        assert!(!destination.exists());
+        let original = format!("{}\n", receipt("0-0", 100, 61));
+        fs::write(&destination, &original).unwrap();
+        let refused = charge(Ok(Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: br#"{"limit":100,"remaining":0}"#.to_vec(),
+            stderr: b"whole remaining seconds exceed the assigned range\n".to_vec(),
+        }))
+        .unwrap_err();
+        assert_eq!(refused.to_string(), "invalid remaining Omega compute time: whole remaining seconds exceed the assigned range");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), original);
+        for reply in [
+            r#"{"remaining":101,"limit":100}"#,
+            r#"{"remaining":0,"limit":0}"#,
+            r#"{"remaining":0,"limit":7201}"#,
+            r#"{"remaining":5,"remaining":0,"limit":6}"#,
+            r#"{"remaining":1}"#,
+            r#"{"remaining":1,"limit":6}{}"#,
+        ] {
+            let result = charge(Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: reply.as_bytes().to_vec(),
+                stderr: vec![],
+            }));
+            assert!(result.is_err(), "{reply}");
+            assert_eq!(fs::read_to_string(&destination).unwrap(), original);
+        }
     }
 
     #[test]

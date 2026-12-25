@@ -1,13 +1,42 @@
 use crate::{policy, Result};
-use serde::Deserialize;
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use std::{
     ffi::OsString,
-    fmt::Write as _,
+    fmt::{self, Write as _},
     io::{self, Write},
+    marker::PhantomData,
     path::Path,
     process::{Command, Output},
 };
+
+// Serde's derived structs also accept positional arrays. Accounting records need
+// field names, and the original map must reach the struct to detect duplicates.
+pub(super) struct Named<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        struct Object<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+            type Value = Named<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Named<T>, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+
+        decoder.deserialize_map(Object(PhantomData))
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +81,7 @@ pub(super) fn record_usage(
         )
         .into());
     }
-    let balance: Balance = serde_json::from_slice(&result.stdout)?;
+    let Named(balance): Named<Balance> = serde_json::from_slice(&result.stdout)?;
     if !policy::admit_usage_balance(balance.remaining, balance.limit) {
         return Err("invalid Omega charge response".into());
     }

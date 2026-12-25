@@ -1,4 +1,5 @@
 use crate::{
+    charge::Named,
     origin::{read_origin, Origin},
     policy, Result,
 };
@@ -24,7 +25,7 @@ struct Worker {
 }
 
 type Phase = (u32, u32);
-type Workers = BTreeMap<String, Worker>;
+type Workers = BTreeMap<String, Named<Worker>>;
 
 impl Worker {
     fn phase(&self) -> Phase {
@@ -98,9 +99,12 @@ fn phase_shares<'a>(
 ) -> Result<BTreeMap<&'a str, u32>> {
     let reserved: Vec<_> = workers
         .iter()
-        .filter(|(_, w)| w.wave == phase.0 && w.phase() >= phase)
+        .filter(|(_, Named(w))| w.wave == phase.0 && w.phase() >= phase)
         .collect();
-    let weights: Vec<_> = reserved.iter().map(|(_, worker)| worker.seconds).collect();
+    let weights: Vec<_> = reserved
+        .iter()
+        .map(|(_, Named(worker))| worker.seconds)
+        .collect();
     let request = serde_json::to_vec(&json!({"seconds": balance, "weights": weights}))?;
     let result = allocate(
         Command::new("chrono-ci").arg("allocate-weighted-seconds"),
@@ -119,7 +123,7 @@ fn phase_shares<'a>(
     Ok(reserved
         .into_iter()
         .zip(shares)
-        .filter(|((_, w), _)| w.phase() == phase)
+        .filter(|((_, Named(w)), _)| w.phase() == phase)
         .map(|((id, _), share)| (id.as_str(), share))
         .collect())
 }
@@ -134,22 +138,25 @@ fn replay(
 ) -> Result<u32> {
     let mut balance = workers
         .values()
-        .try_fold(0u32, |sum, w| sum.checked_add(w.seconds))
+        .try_fold(0u32, |sum, Named(w)| sum.checked_add(w.seconds))
         .filter(|total| (1..=7200).contains(total))
         .ok_or("invalid Omega plan compute allowance")?;
     let earlier: BTreeMap<_, _> = workers
         .iter()
-        .filter(|(_, w)| before.is_none_or(|phase| w.phase() < phase))
+        .filter(|(_, Named(w))| before.is_none_or(|phase| w.phase() < phase))
         .collect();
     let receipts = usage_files(directory)?;
     if !receipts.keys().eq(earlier.keys().copied()) {
         return Err("missing or unexpected Omega compute charges".into());
     }
-    let phases: BTreeSet<_> = earlier.values().map(|worker| worker.phase()).collect();
+    let phases: BTreeSet<_> = earlier
+        .values()
+        .map(|Named(worker)| worker.phase())
+        .collect();
     for prior in phases {
         // Every peer receives its share of the same pre-phase balance.
         for (id, limit) in phase_shares(workers, prior, balance, allocate)? {
-            let usage: Usage = serde_json::from_slice(&fs::read(&receipts[id])?)?;
+            let Named(usage): Named<Usage> = serde_json::from_slice(&fs::read(&receipts[id])?)?;
             let matching = usage.batch == id
                 && usage.limit == limit
                 && usage.repository == origin.repository
@@ -213,7 +220,8 @@ fn report(
 ) -> Result<()> {
     let workers: Workers = serde_json::from_slice(&fs::read(plan.with_file_name("workers.json"))?)?;
     let amount = if let Some(batch) = batch {
-        let phase = workers.get(batch).ok_or("unknown Omega batch")?.phase();
+        let Named(worker) = workers.get(batch).ok_or("unknown Omega batch")?;
+        let phase = worker.phase();
         let balance = replay(&workers, &origin, attempt, directory, Some(phase), allocate)?;
         let shares = phase_shares(&workers, phase, balance, allocate)?;
         *shares.get(batch).ok_or("missing Omega batch allowance")?
@@ -484,6 +492,54 @@ mod tests {
     }
 
     #[test]
+    fn usage_requires_named_fields() {
+        let plan = Plan::new(json!({"0-0":{"wave":0,"seconds":100}}));
+        plan.put(
+            "0-0",
+            json!([
+                "0-0",
+                100,
+                61,
+                "owner/repo",
+                "a".repeat(40),
+                641,
+                "b".repeat(64),
+                2,
+                2
+            ]),
+        );
+        plan.check(
+            None,
+            2,
+            &[(100, &[100], "[100]")],
+            Err("expected a JSON object"),
+        );
+    }
+
+    #[test]
+    fn worker_requires_named_fields_before_allocating() {
+        let plan = Plan::new(json!({
+            "0-0":{"wave":0, "seconds":50, "keys":["unit"], "inputs":[]},
+            "1-0":{"wave":1, "seconds":50, "keys":[], "inputs":["0-0"]}
+        }));
+        plan.check(Some("0-0"), 2, &[(100, &[50], "[100]")], Ok("100\n"));
+        for (input, reason) in [
+            (r#"{"0-0":[0,0,false,100]}"#, "expected a JSON object"),
+            (
+                r#"{"0-0":{"wave":0,"seconds":50},"1-0":[1,0,false,50]}"#,
+                "expected a JSON object",
+            ),
+            (
+                r#"{"0-0":{"wave":0,"seconds":50,"seconds":100}}"#,
+                "duplicate field",
+            ),
+        ] {
+            fs::write(plan.0.path().join("workers.json"), input).unwrap();
+            plan.check(Some("0-0"), 2, &[], Err(reason));
+        }
+    }
+
+    #[test]
     fn charge_failure_cannot_create_or_replace_a_receipt() {
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("usage.json");
@@ -514,6 +570,7 @@ mod tests {
         assert_eq!(refused.to_string(), "invalid remaining Omega compute time: whole remaining seconds exceed the assigned range");
         assert_eq!(fs::read_to_string(&destination).unwrap(), original);
         for reply in [
+            "[100,61]",
             r#"{"remaining":101,"limit":100}"#,
             r#"{"remaining":0,"limit":0}"#,
             r#"{"remaining":0,"limit":7201}"#,

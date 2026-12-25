@@ -1259,6 +1259,7 @@ mod native {
                 "report-paired-shard" => serde_json::from_value::<Vec<(bool, bool)>>(request)
                     .map(|members| Value::Bool(super::paired_shard(&members)))
                     .unwrap_or(Value::Null),
+                "report-prebuilt-misses" => crate::prebuilt::classify(request),
                 "report-repair-missing" => repair_missing(request),
                 "report-repair-members" => repair_members(request).unwrap_or(Value::Null),
                 "report-ready-wave" => crate::report_ready::assign(request).unwrap_or(Value::Null),

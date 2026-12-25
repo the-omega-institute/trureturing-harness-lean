@@ -15,6 +15,7 @@ mod oom_guard;
 #[cfg(verus_keep_ghost)]
 mod package_runtime;
 mod policy;
+mod prebuilt;
 #[cfg(verus_keep_ghost)]
 mod profile_package;
 mod report_inventory;

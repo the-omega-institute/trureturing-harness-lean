@@ -2429,6 +2429,47 @@ for line in sys.stdin:
         ] {
             check("report-paired-shard", request, expected);
         }
+        let miss = "report-prebuilt-misses";
+        let failure = "error: target is out-of-date and needs to be rebuilt";
+        let a = format!("✖ [1/3] Building A._2\n{failure}\n");
+        let b = format!("✖ [٢/३] Building B\n{failure}\n");
+        let marker = "Some required targets logged failures:\n";
+        let end = "error: build failed\n";
+        let single = format!("{a}{marker}- A._2\n{end}");
+        check(miss, json!(&single), json!(["A._2"]));
+        for text in [
+            String::new(),
+            format!("{marker}{end}"),
+            format!("{a}{marker}- B\n{end}"),
+            format!("{a}{a}{b}{marker}- A._2\n- B\n- B\n{end}"),
+            format!("{a}{marker}- A._2\n- A._2\n{end}"),
+            format!("{single}{marker}- A._2\n{end}"),
+            format!("{single}\n"),
+            format!("error: other\n{single}"),
+            format!("✖\n{single}"),
+            format!("warning: {single}"),
+            single.replace("Building", "Running"),
+            single.replace("A._2", "A._2:olean"),
+            single.replace("A._2", "A..B"),
+            single.replace("A._2", "A-B"),
+            single.replace("A._2", "É"),
+            single.replace("1/3", "²/3"),
+            single.replace('\n', "\r\n"),
+            single.replace(failure, "error: build failed"),
+        ] {
+            check(miss, json!(text), json!([]));
+        }
+        for malformed in [json!([]), json!({}), json!(null), json!(false), json!(0)] {
+            check(miss, malformed, json!(null));
+        }
+        // Same publisher process after malformed records; retain summary order and repeats.
+        check(
+            miss,
+            json!(format!(
+                "{marker}{b}{a}{a}{marker}- A._2\r\n- B\u{2028}- A._2{end}"
+            )),
+            json!(["A._2", "B", "A._2"]),
+        );
         let prefix = "published compiler prerequisite unavailable: ";
         for (request, expected) in [
             (json!(format!("{prefix}A.B_2-c")), json!("A.B_2-c")),

@@ -277,3 +277,192 @@ fn staging_refusal_bad_receipts_and_failed_publication_never_append_a_path() -> 
     assert_eq!(fs::read_to_string(root.join("output"))?, "previous=ok\n");
     Ok(())
 }
+
+fn part(
+    parts: &Path,
+    worker: &str,
+    producer: &str,
+    records: &[(&str, &str)],
+) -> Result<std::path::PathBuf> {
+    let audit = parts.join(worker).join("audit");
+    fs::create_dir_all(&audit)?;
+    fs::write(audit.join("producer.json"), producer)?;
+    for (name, data) in records {
+        fs::write(audit.join(name), data)?;
+    }
+    Ok(audit)
+}
+
+#[test]
+fn only_older_attempts_of_the_same_producer_are_ignored() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let parts = root.join("parts");
+    let output = root.join("output");
+    fs::write(&output, "previous=ok\n")?;
+    let old = PRODUCER.replace("\"attempt\": 2", "\"attempt\": 1");
+    // Even the contents of a skipped attempt must not be examined.
+    part(&parts, "old", &old, &[(FIRST, "old")])?;
+    upload::collect(&mut actions(root, &mut unexpected), &parts)?;
+    assert_eq!(fs::read_to_string(&output)?, "previous=ok\n");
+    fs::write(parts.join("old/audit/stale.json"), "invalid name")?;
+    upload::collect(&mut actions(root, &mut unexpected), &parts)?;
+    part(&parts, "a", PRODUCER, &[(FIRST, "fresh")])?;
+    let bad = parts.join("old/audit/producer.json");
+    for (field, value) in [
+        ("attempt", json!(0)),
+        ("attempt", json!(3)),
+        ("attempt", json!(true)),
+        ("attempt", json!("1")),
+        ("run_id", json!(9)),
+        ("repository_id", json!(7)),
+        ("branch", json!("integration-other")),
+        ("sha", json!("2".repeat(40))),
+        ("unexpected", json!(true)),
+    ] {
+        for identity in [PRODUCER, &old] {
+            let mut other: Value = serde_json::from_str(identity)?;
+            other[field] = value.clone();
+            fs::write(&bad, other.to_string())?;
+            let err = upload::collect(&mut actions(root, &mut unexpected), &parts).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "audit part differs from its producer",
+                "{field}"
+            );
+            assert_eq!(fs::read_to_string(&output)?, "previous=ok\n");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn collection_refuses_linked_workers_audits_and_manifests_before_staging() -> Result<()> {
+    for linked in ["a", "a/audit", "a/audit/producer.json"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let parts = root.join("parts");
+        part(&parts, "a", PRODUCER, &[(FIRST, "fresh")])?;
+        let target = root.join("real");
+        fs::rename(parts.join(linked), &target)?;
+        symlink(target, parts.join(linked))?;
+        assert!(
+            upload::collect(&mut actions(root, &mut unexpected), &parts).is_err(),
+            "{linked}"
+        );
+        assert!(!root.join("output").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn collection_rejects_empty_or_oversize_manifests_and_keeps_the_inclusive_limit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let parts = root.join("parts");
+    let audit = part(&parts, "a", "", &[(FIRST, "fresh")])?;
+    for length in [0, 1025, 1024] {
+        let mut manifest = PRODUCER.as_bytes().to_vec();
+        manifest.resize(length, b' ');
+        fs::write(audit.join("producer.json"), manifest)?;
+        let mut run = |program: &str, args: &[&str], input: &Value| {
+            stage_request(
+                program,
+                args,
+                &parts,
+                root,
+                input,
+                json!([{"path":format!("a/audit/{FIRST}")}]),
+            );
+            response(0, json!({"path":null,"records":0,"bytes":0}), "")
+        };
+        let mut mock = actions(root, &mut run);
+        let result = upload::collect(&mut mock, &parts);
+        if length == 1024 {
+            result?;
+            assert_eq!(mock.calls, 1);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "invalid audit part producer"
+            );
+            assert_eq!(mock.calls, 0);
+        }
+        assert!(!root.join("output").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_workers_and_later_repeat_reach_cache_together() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let parts = root.join("parts");
+    part(&parts, "a", PRODUCER, &[(FIRST, "one"), (SECOND, "ok")])?;
+    part(&parts, "b", PRODUCER, &[(FIRST, "different")])?;
+    part(&parts, "c", PRODUCER, &[(FIRST, "one")])?;
+    fs::write(root.join("output"), "previous=ok\n")?;
+    let stage = root.join("upload-keeper");
+    let mut run = |program: &str, args: &[&str], input: &Value| {
+        stage_request(
+            program,
+            args,
+            &parts,
+            root,
+            input,
+            json!([
+                {"path":format!("a/audit/{FIRST}")},{"path":format!("a/audit/{SECOND}")},
+                {"path":format!("b/audit/{FIRST}")},{"path":format!("c/audit/{FIRST}")}
+            ]),
+        );
+        // Cache owns conflict resolution. Only the independent key survived.
+        fs::create_dir(&stage)?;
+        fs::copy(parts.join("a/audit").join(SECOND), stage.join(SECOND))?;
+        response(0, json!({"path":stage,"records":1,"bytes":2}), "")
+    };
+    let mut mock = actions(root, &mut run);
+    upload::collect(&mut mock, &parts)?;
+    assert_eq!(mock.calls, 1);
+    published(root, &stage, PRODUCER);
+    assert_eq!(fs::read(stage.join(SECOND))?, b"ok");
+    assert!(!stage.join(FIRST).exists());
+    assert_eq!(fs::read_dir(stage)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn rejected_worker_snapshots_never_publish_even_with_a_valid_peer() -> Result<()> {
+    for reason in ["capacity", "symlink", "digest"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let parts = root.join("parts");
+        let audit = part(&parts, "a", PRODUCER, &[(FIRST, "one")])?;
+        let mut records = vec![json!({"path":format!("a/audit/{FIRST}")})];
+        match reason {
+            "capacity" => fs::File::create(audit.join(FIRST))?.set_len(33554433)?,
+            "symlink" => {
+                symlink(FIRST, audit.join(SECOND))?;
+                records.push(json!({"path":format!("a/audit/{SECOND}")}));
+            }
+            _ => {
+                fs::write(audit.join(format!("compiler-{FIRST}")), "corrupt catalog")?;
+                records.push(
+                    json!({"path":format!("a/audit/compiler-{FIRST}"),"sha256":"1".repeat(64)}),
+                );
+            }
+        }
+        part(&parts, "b", PRODUCER, &[(SECOND, "good")])?;
+        records.push(json!({"path":format!("b/audit/{SECOND}")}));
+        fs::write(root.join("output"), "previous=ok\n")?;
+        let mut run = |program: &str, args: &[&str], input: &Value| {
+            stage_request(program, args, &parts, root, input, json!(records));
+            response(1, json!({"path":root.join("upload-invalid")}), reason)
+        };
+        let mut mock = actions(root, &mut run);
+        let error = upload::collect(&mut mock, &parts).unwrap_err();
+        assert!(error.to_string().contains("stage-records returned"));
+        assert_eq!(mock.calls, 1);
+        assert_eq!(fs::read_to_string(root.join("output"))?, "previous=ok\n");
+    }
+    Ok(())
+}

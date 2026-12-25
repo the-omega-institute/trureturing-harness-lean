@@ -44,7 +44,7 @@ fn needs_constant_check(members: usize, limit: usize) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{capacity, needs_constant_check, window_size};
-    use crate::inspector_chunk::runtime::inspect;
+    use crate::inspector_chunk::runtime::{inspect, unpack};
     use crate::inspector_module::runtime::{projection, read};
     use crate::inspector_prepare::runtime::{io_message, optional, phase_with};
     use serde_json::Value;
@@ -58,7 +58,7 @@ pub(crate) mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    type Row = [String; 6];
+    type Row = Vec<String>;
     type Inspect<'a> = dyn FnMut(&[Row], bool, Option<&Path>) -> Result<()> + 'a;
 
     fn batch_modules() -> Result<usize> {
@@ -115,6 +115,7 @@ pub(crate) mod runtime {
             fs::write(&index, b"[]").map_err(|e| io_message(&e, &index))?;
             let mut staged = rows.to_vec();
             for (i, row) in staged.iter_mut().enumerate() {
+                unpack(row)?;
                 row[5] = dir
                     .join(format!("{i}.zip"))
                     .into_os_string()
@@ -227,6 +228,42 @@ pub(crate) mod runtime {
         Ok(produce)
     }
 
+    // Only the sort key and the two owner fields are needed to schedule a
+    // row. native.py unpacks all six fields later, inside inspect_batch_chunk.
+    fn row_args(args: Value) -> Result<Row> {
+        fn kind(value: &Value) -> &'static str {
+            match value {
+                Value::Null => "NoneType",
+                Value::Bool(_) => "bool",
+                Value::Number(n) if n.is_f64() => "float",
+                Value::Number(_) => "int",
+                Value::Object(_) => "dict",
+                Value::String(_) => "str",
+                Value::Array(_) => "list",
+            }
+        }
+        let fields = match args {
+            Value::Array(items) => items,
+            Value::Object(_) => return Err("1".into()),
+            Value::String(_) => return Err("string index out of range".into()),
+            value => return Err(format!("'{}' object is not subscriptable", kind(&value)).into()),
+        };
+        if fields.len() < 5 {
+            return Err("list index out of range".into());
+        }
+        if !fields[0].is_string() {
+            return Err(format!("argument should be a str or an os.PathLike object where __fspath__ returns a str, not '{}'", kind(&fields[0])).into());
+        }
+        if !fields[1].is_string() {
+            return Err(format!(
+                "unsupported operand type(s) for +: '{}' and 'str'",
+                kind(&fields[1])
+            )
+            .into());
+        }
+        Ok(serde_json::from_value(Value::Array(fields))?)
+    }
+
     fn batch(args: &[OsString], log: Option<&Path>) -> Result<()> {
         let request = match args {
             [request] => request,
@@ -249,18 +286,7 @@ pub(crate) mod runtime {
         }
         phase_with(log, "native-produce", "", || {
             let limit = batch_modules()?;
-            let mut rows = Vec::with_capacity(produce.len());
-            for args in produce {
-                if let Some(v) = args.as_array() {
-                    match v.len() {
-                        0..=4 => return Err("list index out of range".into()),
-                        5 => return Err("not enough values to unpack (expected 6, got 5)".into()),
-                        6 => {}
-                        _ => return Err("too many values to unpack (expected 6)".into()),
-                    }
-                }
-                rows.push(serde_json::from_value::<Row>(args)?);
-            }
+            let rows = produce.into_iter().map(row_args).collect::<Result<_>>()?;
             let scratch = optional("STRATALINT_NATIVE_WINDOW_SCRATCH");
             // The legacy source_inventory cache lives for one invocation.
             // All groups have the same root after the owner check.
@@ -307,7 +333,7 @@ pub(crate) mod runtime {
         }
 
         fn row(root: &Path, name: &str) -> Row {
-            [
+            vec![
                 root.display().to_string(),
                 name.into(),
                 "src".into(),
@@ -346,6 +372,86 @@ pub(crate) mod runtime {
             );
             assert!(operations(json!([["produce"]])).is_err());
             assert!(operations(json!([["produce", [], 0]])).is_err());
+        }
+
+        #[test]
+        fn owner_duplicate_and_projection_errors_precede_unpacking() -> Result<()> {
+            let valid = row(Path::new("root"), "A");
+            for width in [5, 7] {
+                let mut other = valid.clone();
+                other.resize(width, "extra".into());
+                for (root, name, expected) in [
+                    ("other", "A", "mixed native batch owners"),
+                    ("root", "A", "duplicate native batch module"),
+                    ("root", "B", "projection failed"),
+                ] {
+                    other[0] = root.into();
+                    other[1] = name.into();
+                    let parsed = row_args(json!(other))?;
+                    let result = produce_batch(
+                        vec![parsed, valid.clone()],
+                        1,
+                        None,
+                        |_, _| Err("projection failed".into()),
+                        &mut |_, _, _| panic!("unexpected inspection"),
+                    );
+                    assert_eq!(result.unwrap_err().to_string(), expected);
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_malformed_judged_row_keeps_the_raw_publication() -> Result<()> {
+            let dir = Scratch::new()?;
+            let raw = row(&dir.0, "Z");
+            let mut judged = row(&dir.0, "A");
+            judged.pop();
+            let mut published = Vec::new();
+            let result = produce_batch(
+                vec![row_args(json!(judged))?, raw],
+                100,
+                None,
+                |_, name| {
+                    Ok(if name == "A" {
+                        json!({"inputs":[{}]})
+                    } else {
+                        json!({"inputs":[]})
+                    })
+                },
+                &mut |group, _, _| {
+                    for request in group {
+                        published.push(unpack(request)?[1].clone());
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "not enough values to unpack (expected 6, got 5)"
+            );
+            assert_eq!(published, ["Z"]);
+            Ok(())
+        }
+
+        #[test]
+        fn bad_sort_keys_and_row_types_keep_the_original_diagnostic() {
+            for (args, message) in [
+                (json!(null), "'NoneType' object is not subscriptable"),
+                (json!({}), "1"),
+                (json!(1), "'int' object is not subscriptable"),
+                (json!([]), "list index out of range"),
+                (
+                    json!(["root", 5, "source", "utility", "reader", "out"]),
+                    "unsupported operand type(s) for +: 'int' and 'str'",
+                ),
+                (
+                    json!([null, "A", "source", "utility", "reader", "out"]),
+                    "argument should be a str or an os.PathLike object where __fspath__ returns a str, not 'NoneType'",
+                ),
+            ] {
+                assert_eq!(row_args(args).unwrap_err().to_string(), message);
+            }
         }
 
         #[test]

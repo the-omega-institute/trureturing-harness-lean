@@ -39,7 +39,7 @@ fn file_map(files: Files) -> Json {
     )
 }
 
-fn shared_context(root: &Path, q: &Request) -> Result<Vec<Json>> {
+fn shared_context(root: &Path, q: &Request, worker_inputs: &str) -> Result<Vec<Json>> {
     let mut files = q.shared_files.clone();
     let host = Json::decode(q.host.get().as_bytes())?;
     let product = Json::decode(q.product.get().as_bytes())?;
@@ -51,7 +51,7 @@ fn shared_context(root: &Path, q: &Request) -> Result<Vec<Json>> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let mut materials = Files::new();
-            for line in WORKER_INPUTS.lines() {
+            for line in worker_inputs.lines() {
                 let (expected, path) = line
                     .split_once("  ")
                     .ok_or("invalid worker input registration")?;
@@ -76,9 +76,12 @@ fn shared_context(root: &Path, q: &Request) -> Result<Vec<Json>> {
     }
 }
 
-pub fn run(root: &Path) -> Result<()> {
-    let q: Request = serde_json::from_reader(io::stdin().lock())?;
-    let shared = shared_context(root, &q)?;
+fn contexts(
+    root: &Path,
+    q: Request,
+    worker_inputs: &str,
+) -> Result<BTreeMap<&'static str, String>> {
+    let shared = shared_context(root, &q, worker_inputs)?;
     let stages = [
         ("product", shared),
         (
@@ -102,6 +105,15 @@ pub fn run(root: &Path) -> Result<()> {
         hashes.push(hash.clone());
         contexts.insert(backend, hash);
     }
+    Ok(contexts)
+}
+
+pub fn run(root: &Path) -> Result<()> {
+    let q = serde_json::from_reader(io::stdin().lock())?;
+    let contexts = contexts(root, q, WORKER_INPUTS)?;
     serde_json::to_writer(io::stdout().lock(), &contexts)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

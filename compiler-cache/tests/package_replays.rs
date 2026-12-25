@@ -250,11 +250,105 @@ mod installed {
         compare("invalid", "17", "1", 2);
     }
 
+    fn shard_scope_workspace(root: &std::path::Path) -> String {
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+
+        for (dir, name, build) in [
+            ("Reg", "reg", "../.lake/build/reg"),
+            (
+                "tools/lean-inspector-reg",
+                "regInspector",
+                "../../.lake/build/regInspector",
+            ),
+            (
+                "tools/lean-inspector-interface",
+                "interface",
+                "../../.lake/build/interface",
+            ),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(
+                root.join(dir).join("lakefile.toml"),
+                format!("name='{name}'\nbuildDir='{build}'\n"),
+            )
+            .unwrap();
+        }
+        fs::create_dir(root.join("D5")).unwrap();
+        let mut query = String::from("arg --deps-json\narg --stdin\n");
+        let mut headers = Vec::new();
+        for (name, dependency) in [
+            ("Example", "D5.Middle"),
+            ("Leaf", ""),
+            ("Middle", "D5.Leaf"),
+            ("Other", ""),
+            ("Peer", ""),
+            ("Side", ""),
+        ] {
+            let path = format!("D5/{name}.lean");
+            let mut imports = vec![
+                json!({"module": "Init", "isMeta": false}),
+                json!({"module": "Init", "isMeta": true}),
+            ];
+            let mut source = String::new();
+            if !dependency.is_empty() {
+                source = format!("import {dependency}\n");
+                imports.push(json!({"module": dependency}));
+            }
+            fs::write(root.join(&path), source).unwrap();
+            headers.push(json!({"errors": [], "result": {"imports": imports}}));
+            query.push_str(&path);
+            query.push('\n');
+        }
+        // The package replay runs before the workflow installs Lean.
+        fs::write(
+            root.join("headers.json"),
+            json!({"imports": headers}).to_string(),
+        )
+        .unwrap();
+        let lean = root.join("lean");
+        fs::write(
+            &lean,
+            r#"#!/bin/sh
+set -eu
+printf 'arg %s\n' "$@" >> queries
+cat >> queries
+cat headers.json
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(lean, fs::Permissions::from_mode(0o755)).unwrap();
+        query
+    }
+
+    fn shard_scope_group(
+        record: &mut serde_json::Value,
+        group: &[&[&str]],
+        payload: &str,
+    ) -> String {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(group).unwrap()));
+        for &name in group.iter().copied().flatten() {
+            record["sources"][name] = json!("e".repeat(64));
+        }
+        record["layout"][&key] = json!(group);
+        record["entries"][&key] = json!(payload.repeat(64));
+        record["fingerprints"][&key] = json!("f".repeat(64));
+        key
+    }
+
     #[test]
     #[ignore = "requires the assembled compiler package"]
     fn actions_shard_plan() {
+        use serde_json::{Value, json};
+
         let fixture = shard_checkout("shard-plan");
         let root = &fixture.0;
+        let query = shard_scope_workspace(root);
+        let queries = root.join("queries");
+        let path = format!("{}:{}", root.display(), env::var("PATH").unwrap());
         let package = package();
         let compiler = package.join("bin/trureturing-compiler-cache");
         let oracle = package.join("lib/checkpoint/tools/scripts/worktree/lean_actions_shards.py");
@@ -279,7 +373,7 @@ mod installed {
                 .unwrap()
                 .success()
         );
-        let compare = |extra: &[&str], expected: i32| {
+        let compare = |extra: &[&str], expected: Result<Value, (i32, &str)>, trace: &str| {
             let mut historical = Command::new("python3");
             historical
                 .arg("-B")
@@ -290,49 +384,152 @@ mod installed {
                 .arg("actions-shard-restore-plan")
                 .arg(root)
                 .arg("complete");
-            let results = [historical, candidate].map(|mut command| {
+            for (label, mut command) in [("script", historical), ("package", candidate)] {
+                fs::write(&queries, "").unwrap();
                 let output = command
                     .current_dir(root)
                     .envs(variables)
+                    .env("PATH", &path)
                     .arg("--index")
                     .arg(&index)
                     .args(extra)
                     .output()
                     .unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let context = format!("{label} {extra:?}: {stderr}");
                 assert_eq!(
                     output.status.code(),
-                    Some(expected),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
+                    Some(expected.as_ref().err().map_or(0, |e| e.0)),
+                    "{context}"
                 );
-                if expected == 0 {
-                    serde_json::from_slice(&output.stdout).unwrap()
-                } else {
-                    serde_json::Value::Null
+                assert_eq!(fs::read_to_string(&queries).unwrap(), trace, "{context}");
+                match &expected {
+                    Ok(plan) => {
+                        assert!(stderr.is_empty(), "{context}");
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                            *plan,
+                            "{context}"
+                        );
+                        if label == "package" {
+                            assert_eq!(output.stdout, format!("{plan}\n").as_bytes(), "{context}");
+                        }
+                    }
+                    Err((_, diagnostic)) => {
+                        assert!(output.stdout.is_empty(), "{context}");
+                        assert!(stderr.trim_end().ends_with(diagnostic), "{context}");
+                    }
                 }
-            });
-            assert_eq!(results[0], results[1]);
-            results.into_iter().next().unwrap()
+            }
         };
-        let mut record: serde_json::Value =
-            serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
-        let mut expected = record["entries"].clone();
-        expected.as_object_mut().unwrap().remove("report");
-        assert_eq!(compare(&[], 0), expected);
+        let mut record: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        let example = record["layout"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let shared =
+            shard_scope_group(&mut record, &[&["D5.Side"], &["D5.Peer", "D5.Middle"]], "a");
+        // Two physical groups can refer to the same payload.
+        let leaf = shard_scope_group(&mut record, &[&["D5.Leaf"]], "b");
+        let other = shard_scope_group(&mut record, &[&["D5.Other"]], "9");
+        let entries = record["entries"].clone();
+        assert_eq!(entries[&example], entries[&leaf]);
+        let selected = |groups: &[&str]| {
+            let mut plan = json!({"extras": entries["extras"]});
+            for &key in groups {
+                plan[key] = entries[key].clone();
+            }
+            Ok(plan)
+        };
+        let save = |record: &Value| fs::write(&index, serde_json::to_vec(record).unwrap()).unwrap();
+        save(&record);
+        let all: [&str; 4] = [&example, &shared, &leaf, &other];
+        compare(&[], selected(&all), "");
         fs::write(root.join("empty.txt"), "").unwrap();
-        assert_eq!(
-            compare(&["--targets-file", "empty.txt"], 0),
-            serde_json::json!({})
+        compare(&["--targets-file", "empty.txt"], Ok(json!({})), "");
+        fs::write(root.join("targets"), " \n\t\u{3000}").unwrap();
+        compare(&["--targets-file", "targets"], Ok(json!({})), "");
+        compare(
+            &["--target", "D5.Example"],
+            selected(&[&example, &shared, &leaf]),
+            &query,
+        );
+        // Neither a sibling shard nor a sibling module pulls in Middle's imports.
+        for target in ["D5.Side", "D5.Peer"] {
+            compare(&["--target", target], selected(&[&shared]), &query);
+        }
+        compare(
+            &[
+                "--target",
+                "D5.Middle",
+                "--target",
+                "D5.Other",
+                "--target",
+                "D5.Middle",
+            ],
+            selected(&[&shared, &leaf, &other]),
+            &query,
+        );
+        fs::write(
+            root.join("targets"),
+            "D5.Middle\u{3000}D5.Other\r\nD5.Middle\t",
+        )
+        .unwrap();
+        compare(
+            &["--targets-file", "targets"],
+            selected(&[&shared, &leaf, &other]),
+            &query,
+        );
+        compare(&["--target", ""], Err((1, "KeyError: ''")), &query);
+        compare(
+            &["--target", "D5.Unknown", "--target", "D5.Last"],
+            Err((1, "KeyError: 'D5.Last'")),
+            &query,
         );
         record["binding"].as_object_mut().unwrap().remove("runtime");
-        fs::write(&index, serde_json::to_vec(&record).unwrap()).unwrap();
-        assert_eq!(compare(&[], 0), expected);
-        record["binding"]["execution"] = serde_json::json!("unexpected");
-        fs::write(&index, serde_json::to_vec(&record).unwrap()).unwrap();
-        compare(&[], 1);
+        save(&record);
+        compare(&[], selected(&all), "");
+        for field in ["entries", "fingerprints"] {
+            record[field].as_object_mut().unwrap().remove(&leaf);
+        }
+        save(&record);
+        compare(&["--target", "D5.Leaf"], selected(&[]), &query);
+        let headers = root.join("headers.json");
+        let mut broken: Value = serde_json::from_slice(&fs::read(&headers).unwrap()).unwrap();
+        broken["imports"][3]["errors"] = json!(["parse"]);
+        fs::write(headers, broken.to_string()).unwrap();
         compare(
-            &["--target", "D5.Example", "--targets-file", "empty.txt"],
-            2,
+            &["--target", "D5.Unknown"],
+            Err((1, "invalid Lean module header for D5.Other: ['parse']")),
+            &query,
+        );
+        fs::rename(&index, root.join("previous.json")).unwrap();
+        compare(
+            &["--target", "D5.Unknown"],
+            Err((1, "Actions shard index missing")),
+            "",
+        );
+        record["binding"]["execution"] = json!("unexpected");
+        save(&record);
+        let incompatible = Err((1, "incompatible Actions shard index binding"));
+        compare(&[], incompatible.clone(), "");
+        compare(&["--targets-file", "empty.txt"], incompatible.clone(), "");
+        compare(&["--target", "D5.Unknown"], incompatible, "");
+        compare(
+            &["--targets-file", "missing.txt"],
+            Err((1, "No such file or directory: 'missing.txt'")),
+            "",
+        );
+        compare(
+            &["--target", "D5.Example", "--targets-file", "missing.txt"],
+            Err((
+                2,
+                "argument --targets-file: not allowed with argument --target",
+            )),
+            "",
         );
     }
 
@@ -412,18 +609,48 @@ mod installed {
         );
     }
 
-    #[test]
-    #[ignore = "requires the extracted compiler archive and pinned historical tools"]
-    fn catalog() {
-        let mut arguments = vec![publication()];
-        for (variable, flag) in [
-            ("COMPILER_CACHE_CATALOG_TOOLS", "--archive"),
-            ("COMPILER_CACHE_CATALOG_OBJECTS", "--host-objects"),
-        ] {
-            if let Some(value) = env::var_os(variable) {
-                arguments.extend([flag.into(), value]);
+    // Match the independent #205 reference before executing any of its Python.
+    // The package being tested contains adapted readers, so use the recovered
+    // issuer and copy only its declared scripts into the fresh driver directory.
+    fn stage_catalog_reference(drivers: &Drivers) {
+        use sha2::{Digest, Sha256};
+
+        let root = PathBuf::from(env::var_os("LAKE_SEED_CURRENT").expect("set LAKE_SEED_CURRENT"));
+        // Both a source checkout and a recovered issuer supply the same scripts.
+        let manifest = include_str!("../lake-seed-inputs.sha256");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(manifest.as_bytes())),
+            "b5129cc4c46bc493aa37927cb23d8abea29285ae8a9fcc570eec6f4169b8713c",
+            "wrong catalog issuer manifest"
+        );
+        for row in manifest.lines() {
+            let (digest, name) = row.split_once("  ").unwrap();
+            if !name.starts_with("tools/scripts/") {
+                continue;
             }
+            let path = root.join(name);
+            assert!(fs::symlink_metadata(&path).unwrap().is_file(), "{name}");
+            let bytes = fs::read(path).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
+            let staged = drivers.0.join(name);
+            fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            fs::write(staged, bytes).unwrap();
         }
-        Drivers::stage("catalog", &catalog_drivers()).run("replay.py", &arguments);
+    }
+
+    #[test]
+    #[ignore = "requires the compiler archive and original catalog issuer inputs"]
+    fn catalog() {
+        let drivers = Drivers::stage("catalog", &catalog_drivers());
+        let mut arguments = vec![publication()];
+        if let Some(archive) = env::var_os("COMPILER_CACHE_CATALOG_TOOLS") {
+            arguments.extend(["--archive".into(), archive]);
+        } else {
+            stage_catalog_reference(&drivers);
+        }
+        if let Some(objects) = env::var_os("COMPILER_CACHE_CATALOG_OBJECTS") {
+            arguments.extend(["--host-objects".into(), objects]);
+        }
+        drivers.run("replay.py", &arguments);
     }
 }

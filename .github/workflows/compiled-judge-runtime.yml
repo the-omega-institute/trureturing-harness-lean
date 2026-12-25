@@ -25,14 +25,28 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing-tools
-          ref: 46ede580147cee8cf0cf0f717e274ee7b7e017a7
-          path: pinned-tools-source
-          persist-credentials: false
-      - name: Fetch the public build, cache and PR reader revisions
-        run: git -C pinned-tools-source fetch --depth=1 --no-tags origin beac0d256a8e748a1ec0ea8e37c4840190463162 50ebb299a24d9f9b46ba2c280def6783ae619cb4 cce70baf8f653afdac1bd832a5c7ccbb2ea0999d e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4
+      - name: Download the pinned runtime and Scribe source archives
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/issued-runtime" "$RUNNER_TEMP/restore-runtime"
+          runtime="trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiled-judge-runtime-v0.1.0-alpha.63.pr.777/$runtime" \
+            --output "$RUNNER_TEMP/issued-runtime/$runtime"
+          curl --fail --silent --show-error --location \
+            "https://github.com/the-omega-institute/trureturing-harness-scribe/releases/download/scribe-filemap-v0.1.0-alpha.1/trureturing-scribe.tar.gz" \
+            --output "$RUNNER_TEMP/issued-runtime/trureturing-scribe.tar.gz"
+          restore="$RUNNER_TEMP/restore-runtime"
+          cp "$RUNNER_TEMP/issued-runtime/trureturing-scribe.tar.gz" "$restore/"
+          curl --fail --silent --show-error --location \
+            "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiled-judge-runtime-v0.1.0-alpha.50.pr.633/$runtime" \
+            --output "$restore/$runtime"
+          launcher=trureturing-compiled-judge-runtime
+          tar -xOzf "$restore/$runtime" "$launcher" > "$restore/$launcher"
+          chmod 755 "$restore/$launcher"
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/compiled-judge-dotnet
@@ -53,17 +67,73 @@ jobs:
           manifest="$project/Cargo.toml"
           export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/trureturing-harness-lean"$'\x1f'"--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$RUNNER_TEMP=/build"
           cargo +1.95.0 fmt --manifest-path "$manifest" --check
+          TRURETURING_633_FIXTURE="$RUNNER_TEMP/restore-runtime" \
+          TRURETURING_ISSUED_FIXTURE="$RUNNER_TEMP/issued-runtime" TRURETURING_FIXTURE_PLATFORM="$PLATFORM" \
+            cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin package-runtime -- --include-ignored
           cargo +1.95.0 build --manifest-path "$manifest" --release --locked
           binary="$CARGO_TARGET_DIR/release/trureturing-compiled-judge-runtime"
           asset="$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
-          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$asset"
-          python3 -I -B "$project/package.py" pinned-tools-source "$binary" "$RUNNER_TEMP/repeat.tar.gz"
+          TRURETURING_RUNTIME_ISSUER="$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$RUNNER_TEMP/issued-runtime" "$binary" "$asset"
+          TRURETURING_RUNTIME_ISSUER="$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$RUNNER_TEMP/issued-runtime" "$binary" "$RUNNER_TEMP/repeat.tar.gz"
           cmp "$asset" "$RUNNER_TEMP/repeat.tar.gz"
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --test activation
+      - name: Build and verify the pinned restore distribution
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
+        shell: bash
+        run: |
+          set -euo pipefail
+          restore="$RUNNER_TEMP/restore-runtime"
+          name=trureturing-compiled-judge-runtime
+          asset="$RUNNER_TEMP/restore/$name-$PLATFORM.tar.gz"
+          mkdir "$RUNNER_TEMP/restore" "$RUNNER_TEMP/restored"
+          export TRURETURING_RUNTIME_ISSUER="restore633/$PLATFORM"
+          for output in "$asset" "$RUNNER_TEMP/repeat-restore.tar.gz"; do
+            "$CARGO_TARGET_DIR/release/package-runtime" "$restore" "$restore/$name" "$output"
+          done
+          cmp "$asset" "$RUNNER_TEMP/repeat-restore.tar.gz"
+          tar -xzf "$asset" -C "$RUNNER_TEMP/restored"
+          binary="$RUNNER_TEMP/restored/$name"
+          cmp "$restore/$name" "$binary"
+          "$binary" --help > "$RUNNER_TEMP/restore-help"
+          grep -F 'restore-compilers TARGETS_FILE' "$RUNNER_TEMP/restore-help"
+      - name: Reissue the pinned host profiles twice and check each launcher
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
+        shell: bash
+        run: |
+          set -euo pipefail
+          originals="$RUNNER_TEMP/original-profiles"
+          profiles="$RUNNER_TEMP/rebuilt-profiles"
+          repeat="$RUNNER_TEMP/repeated-profiles"
+          mkdir "$originals" "$RUNNER_TEMP/launchers"
+          base=https://github.com/the-omega-institute/trureturing-harness-lean/releases/download
+          runtime=trureturing-compiled-judge-runtime
+          while IFS=$'\t' read -r version rest; do
+            curl --fail --silent --show-error --location --retry 2 \
+              "$base/compiled-judge-runtime-v$version/$runtime-$PLATFORM.tar.gz" \
+              --output "$originals/$version.tar.gz"
+          done < tools/compiled-judge-runtime/profile-inputs.tsv
+          export TRURETURING_RUNTIME_ISSUER="profiles/$PLATFORM"
+          for output in "$profiles" "$repeat"; do
+            "$CARGO_TARGET_DIR/release/package-runtime" "$RUNNER_TEMP/issued-runtime" "$originals" "$output"
+          done
+          while IFS=$'\t' read -r version rest; do
+            file="$version.tar.gz"
+            cmp "$profiles/$file" "$repeat/$file"
+            for dir in "$originals" "$profiles"; do
+              tar -xzf "$dir/$file" -C "$RUNNER_TEMP/launchers" "$runtime"
+              "$RUNNER_TEMP/launchers/$runtime" --help > "$dir/$version.help"
+            done
+            cmp "$originals/$version.help" "$profiles/$version.help"
+            echo "Matched $file on $PLATFORM"
+          done < tools/compiled-judge-runtime/profile-inputs.tsv
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         if: matrix.platform != 'linux-aarch64'
         with:
@@ -83,5 +153,18 @@ jobs:
         with:
           name: trureturing-compiled-judge-runtime-${{ matrix.platform }}
           path: ${{ runner.temp }}/trureturing-compiled-judge-runtime-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: restore-runtime-${{ matrix.platform }}
+          path: ${{ runner.temp }}/restore/trureturing-compiled-judge-runtime-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: host-profiles-${{ matrix.platform }}
+          path: ${{ runner.temp }}/rebuilt-profiles/*.tar.gz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 3

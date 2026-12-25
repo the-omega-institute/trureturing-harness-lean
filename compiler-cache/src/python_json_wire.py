@@ -62,8 +62,8 @@ def open_workspace(binary, directory):
     sys.path.insert(0, str(scripts))
     return workspace
 
-
-def observe_checkout(binary, directory, state):
+# Keep the original call site in tracebacks. Rust encodes live observations.
+def observe_checkout(binary, directory, state, encode_binding=lambda value: value):
     workspace = open_workspace(binary, directory)
     from lean_actions_shards import binding, current_owner
     from lean_cache_release import tools_install_guard
@@ -108,13 +108,3 @@ def observe_plan(binary, directory, state, args, installer=None):
         if record is None:
             raise ValueError("Actions shard index missing")
         return plan_inputs(workspace, record, requested)
-
-
-def write_seed_wire(filename):
-    json.dump(decode(filename), sys.stdout, separators=(",", ":"))
-
-
-def write_report_wire(filename):
-    # Match the staged workflow's text decoder and last-wins object semantics.
-    with open(filename) as stream:
-        sys.stdout.buffer.write(canonical(json.load(stream)).encode("ascii"))

@@ -7,8 +7,15 @@ mod frontier;
 mod inputs;
 mod inspector_material;
 mod inspector_rows;
+#[cfg(verus_keep_ghost)]
+mod issued_inputs;
+mod lane_distribution;
 mod oom_guard;
+#[cfg(verus_keep_ghost)]
+mod package_runtime;
 mod policy;
+#[cfg(verus_keep_ghost)]
+mod profile_package;
 mod report_inventory;
 mod report_ready;
 mod report_shard;
@@ -17,6 +24,10 @@ mod report_trace;
 mod runtime;
 #[path = "../../shared/scoped_install.rs"]
 mod scoped_install;
+#[cfg(verus_keep_ghost)]
+mod worker_package_archive;
+#[cfg(verus_keep_ghost)]
+mod worker_package_source;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

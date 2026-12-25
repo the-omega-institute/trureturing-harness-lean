@@ -29,6 +29,11 @@ fn report_bootstrap() -> &'static str {
     include_str!("../restore_pr_reports.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn release_service() -> &'static str {
+    include_str!("../../../tests/fixtures/lean_release_test_service.py")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
@@ -1166,6 +1171,12 @@ exit 72
         let bootstrap = readers.join("restore_pr_reports.py");
         fs::write(&bootstrap, super::report_bootstrap()).unwrap();
         fs::write(
+            shared.join("lean_release_test_service.py"),
+            super::release_service(),
+        )
+        .unwrap();
+        fs::write(shared.join("lean_module_remote.py"), "").unwrap();
+        fs::write(
             shared.join("lean_generation_facets.py"),
             "raise RuntimeError('loaded older shared reader')",
         )
@@ -1181,6 +1192,10 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path.cwd() / "tools/scripts/worktree"))
 from lean_generation_facets import value
+from lean_release_test_service import Service
+service = Service()
+release = service.api("releases", payload='{"tag_name":"fixture-report"}')
+assert service.api("releases/tags/fixture-report") == release
 assert value == 42 and sys.argv[1:] == ["--actions-only", "--report-selection", "protected selection"]
 sys.exit(17)
 "#).unwrap();
@@ -1973,24 +1988,93 @@ for line in sys.stdin:
             ),
             json!(["old", "new"])
         );
-        for (rows, outcome) in [
-            (json!(["published", false, null]), "skip"),
-            (json!(["missing", false, null]), "plan"),
-            (json!(["staged", true, "legacy"]), "parent"),
-            (json!(["missing", true, "published"]), "ready"),
-        ] {
-            assert_eq!(phase("release", rows), outcome);
+        assert_eq!(phase("release", json!(["published", false, null])), "skip");
+        for report in ["missing", "staged"] {
+            assert_eq!(phase("release", json!([report, false, null])), "plan");
+            assert_eq!(
+                phase("release", json!([report, true, "published"])),
+                "ready"
+            );
+            for compiler in ["missing", "staged", "legacy"] {
+                assert_eq!(phase("release", json!([report, true, compiler])), "parent");
+            }
         }
-        assert!(phase("release", json!(["bad", true, "published"])).is_null());
-        for (row, outcome) in [
+        for rows in [
+            Value::Null,
+            json!(["missing", false]),
+            json!(["missing", false, null, 0]),
+            json!([null, false, null]),
+            json!(["missing", 0, null]),
+            json!(["staged", true, false]),
+            json!(["bad", true, "published"]),
+            json!(["legacy", false, null]),
+            json!(["published", true, "published"]),
+            json!(["published", false, "missing"]),
+            json!(["missing", false, "published"]),
+            json!(["staged", true, null]),
+            json!(["missing", true, "unknown"]),
+        ] {
+            assert!(phase("release", rows.clone()).is_null(), "{rows}");
+        }
+        for rows in [
+            Value::Null,
+            json!(["missing", null]),
+            json!(["missing", null, null, 0]),
+            json!([false, null, null]),
+            json!(["published", null, null]),
+            json!(["unknown", [42, 2], [42, 1, "waiting", null]]),
+            json!(["staged", [42], null]),
+            json!(["staged", [42, -1], null]),
+            json!(["legacy", null, [42, 1, "waiting"]]),
+            json!(["legacy", null, ["42", 1, "waiting", null]]),
+            json!(["legacy", null, [42, 1.5, "waiting", null]]),
+            json!(["missing", null, [0, 0, null, null]]),
+            json!(["missing", [42, 2], [42, 1, "completed", false]]),
+        ] {
+            assert!(phase("pending", rows.clone()).is_null(), "{rows}");
+        }
+        for compiler in ["missing", "staged", "legacy"] {
+            assert_eq!(
+                phase("pending", json!([compiler, null, null])),
+                format!("compiler-{compiler}")
+            );
+        }
+        for status in ["in_progress", "waiting", "pending", "queued", "requested"] {
+            assert_eq!(
+                phase("pending", json!(["missing", null, [1, 1, status, null]])),
+                "compiler-active"
+            );
+        }
+        // Only a matching saved run imposes a minimum, including at u64::MAX.
+        let max = u64::MAX;
+        for (saved, run, attempt, outcome) in [
+            ([0, max], 1, 1, "compiler-active"),
+            ([42, 0], 42, 1, "compiler-active"),
+            ([42, 2], 43, 1, "compiler-active"),
+            ([max, max], max, max - 1, "stale"),
+            ([max, max], max, max, "compiler-active"),
+        ] {
+            let rows = json!(["legacy", saved, [run, attempt, "waiting", null]]);
+            assert_eq!(phase("pending", rows.clone()), outcome, "{rows}");
+        }
+        // A stale attempt takes precedence over activity and completion.
+        for (parent, outcome) in [
             (json!(null), "compiler-staged"),
+            (json!([0, 1, "waiting", null]), "stale"),
+            (json!([1, 0, "completed", "failure"]), "stale"),
             (json!([42, 1, "in_progress", null]), "stale"),
+            (json!([42, 1, "completed", "failure"]), "stale"),
+            (json!([42, 1, "completed", "success"]), "stale"),
             (json!([42, 2, "waiting", null]), "compiler-active"),
             (json!([43, 1, "in_progress", null]), "compiler-active"),
             (json!([42, 3, "completed", "failure"]), "compiler-failed"),
+            (json!([42, 3, "completed", null]), "compiler-failed"),
             (json!([42, 3, "completed", "success"]), "compiler-staged"),
+            (json!([42, 3, "waiting", ""]), "compiler-staged"),
+            (json!([42, 3, "unknown", null]), "compiler-staged"),
         ] {
-            assert_eq!(phase("pending", json!(["staged", [42, 2], row])), outcome);
+            let rows = json!(["staged", [42, 2], parent]);
+            assert_eq!(phase("pending", rows.clone()), outcome, "{rows}");
         }
         assert_eq!(phase("current", json!([])), "published");
         assert_eq!(
@@ -2000,7 +2084,51 @@ for line in sys.stdin:
             ),
             json!([2, 1, 0])
         );
-        assert!(phase("current", json!([["01", 0, 1]])).is_null());
+        // Equal (start, run) keys keep input order across attempts and exact duplicates.
+        let tied = json!([
+            ["new", 7, 2],
+            ["new", 8, 1],
+            ["new", 7, 1],
+            ["earlier", 9, 1],
+            ["new", 7, 3],
+            ["new", 7, 2]
+        ]);
+        assert_eq!(phase("current", tied), json!([1, 0, 2, 4, 5, 3]));
+
+        // Start strings sort lexically, while run IDs retain full unsigned precision.
+        let max = u64::MAX;
+        let rows = json!([
+            ["9", 1, max],
+            ["10", max, 1],
+            [" ", max, max],
+            ["9", max - 1, 1],
+            ["9", max, max]
+        ]);
+        assert_eq!(phase("current", rows), json!([4, 3, 0, 1, 2]));
+
+        for rows in [Value::Null, json!({}), json!(["start", 1, 1])] {
+            assert!(phase("current", rows.clone()).is_null(), "{rows}");
+        }
+        for tail in [
+            Value::Null,
+            json!({"start":"a","run":1,"attempt":1}),
+            json!(["a", 1]),
+            json!(["a", 1, 1, null]),
+            json!([1, 1, 1]),
+            json!(["", 1, 1]),
+            json!(["a", 0, 1]),
+            json!(["a", 1, 0]),
+            json!(["a", -1, 1]),
+            json!(["a", 1, -1]),
+            json!(["a", "1", 1]),
+            json!(["a", 1, true]),
+            json!(["a", 1.5, 1]),
+            json!(["a", 1, null]),
+        ] {
+            let rows = json!([["z", 2, 1], ["y", 1, 1], tail]);
+            assert!(phase("current", rows.clone()).is_null(), "{rows}");
+        }
+        assert_eq!(phase("current", json!([["start", 1, 1]])), json!([0]));
         for (row, outcome) in [
             (json!([1, null, null, null]), "pin"),
             (json!([1, true, null, null]), "session"),
@@ -2014,7 +2142,37 @@ for line in sys.stdin:
         ] {
             assert_eq!(phase("writer", row), outcome);
         }
-        assert!(phase("writer", json!([0, null, null, null])).is_null());
+        // Replay the complete optional observation table from publisher #741.
+        let flags = [None, Some(true), Some(false)];
+        for attempt in [0, 1, 2, u64::MAX] {
+            for pin in flags {
+                for active in flags {
+                    for started in flags {
+                        let row = json!([attempt, pin, active, started]);
+                        let expected = match (attempt, pin, active, started) {
+                            (0, ..) => Value::Null,
+                            (_, _, _, Some(true)) => json!("await"),
+                            (_, _, _, Some(false)) => json!("next"),
+                            (1, None, None, _) => json!("pin"),
+                            (1, Some(true), None, _) => json!("session"),
+                            (1, Some(true), Some(true), _) => json!("admit"),
+                            _ => json!("jobs"),
+                        };
+                        assert_eq!(phase("writer", row.clone()), expected, "{row}");
+                    }
+                }
+            }
+        }
+        for row in [
+            json!([]),
+            json!([-1, null, null, null]),
+            json!([1, 2, 3, 4]),
+            json!(["2", true, true, null]),
+            json!({}),
+            Value::Null,
+        ] {
+            assert!(phase("writer", row).is_null());
+        }
         for status in ["requested", "queued", "pending", "waiting", "in_progress"] {
             assert_eq!(
                 check("report-session", json!([42, 2, 42, 2, status, null])),
@@ -2223,6 +2381,95 @@ for line in sys.stdin:
                 expected
             );
         };
+        for count in [0, 1, 64, 65, 256, 257] {
+            let groups = (0..count).map(|i| i.to_string()).collect::<Vec<_>>();
+            let lanes = groups.iter().rev().map(|name| [name]).collect::<Vec<_>>();
+            check(
+                "report-lanes",
+                json!([groups, lanes]),
+                json!(if count <= 256 { "admit" } else { "layout" }),
+            );
+        }
+        for (request, expected) in [
+            (json!([["a"], [[]]]), json!("layout")),
+            (json!([["a", "b"], [["a"], ["a"]]]), json!("assignment")),
+            (json!([["a", "b"], [["a"]]]), json!("assignment")),
+            (json!([["a"], [["unknown"]]]), json!("assignment")),
+            (json!([["a"], [[null]]]), json!(null)),
+            (json!([["a", "b"], [["b", "a"]]]), json!("admit")),
+        ] {
+            check("report-lanes", request, expected);
+        }
+        for (request, expected) in [
+            (json!([1, {}]), json!([])),
+            (json!([0, {"a": 1}]), json!(null)),
+            (json!([1, {"a": u64::MAX, "b": 1}]), json!(null)),
+            (json!([3, {"a": 1, "b": 2}]), json!([["b"], ["a"]])),
+            (
+                json!([2, {"z": 4, "b": 2, "a": 2, "c": 1}]),
+                json!([["z", "c"], ["a", "b"]]),
+            ),
+        ] {
+            check("report-owner-lanes", request, expected);
+        }
+        for (request, expected) in [
+            (json!([]), json!(false)),
+            (json!([[false, true]]), json!(false)),
+            (json!([[true, false]]), json!(false)),
+            (json!([[true, true], [false, false]]), json!(false)),
+            (json!([[false, true], [true, true]]), json!(true)),
+            (json!([[true, true], [true, true]]), json!(true)),
+            (json!(null), json!(null)),
+            (json!([true, true]), json!(null)),
+            (json!([[true]]), json!(null)),
+            (json!([[true, true, false]]), json!(null)),
+            (json!([[1, true]]), json!(null)),
+            (json!([[false, false], [true, null]]), json!(null)),
+            (json!([[true, true]]), json!(true)),
+        ] {
+            check("report-paired-shard", request, expected);
+        }
+        let prefix = "published compiler prerequisite unavailable: ";
+        for (request, expected) in [
+            (json!(format!("{prefix}A.B_2-c")), json!("A.B_2-c")),
+            (json!(prefix), json!(false)),
+            (
+                json!("published compiler prerequisite unavailable:A"),
+                json!(false),
+            ),
+            (json!(format!("other: {prefix}A")), json!(false)),
+            (json!(format!("{prefix}A..B")), json!(false)),
+            (json!(format!("{prefix}A: B")), json!(false)),
+            (json!(format!("{prefix}A\n")), json!(false)),
+            (json!(null), json!(null)),
+            (json!(["A"]), json!(null)),
+        ] {
+            check("report-repair-missing", request, expected);
+        }
+        let rows = json!([
+            ["Z", true, true],
+            ["B", false, true],
+            ["A", true, true],
+            ["C", true, false],
+            ["Z", true, true],
+            ["D", false, false]
+        ]);
+        for (request, expected) in [
+            (json!(["A", []]), json!(false)),
+            (json!(["B", rows]), json!(false)),
+            (json!(["C", rows]), json!(false)),
+            (json!(["absent", rows]), json!(false)),
+            (json!([1, rows]), json!(null)),
+            (json!(["A", [[1, true, true]]]), json!(null)),
+            (json!(["A", [["A", true]]]), json!(null)),
+            (
+                json!(["A", [["A", true, true], ["B", false, 1]]]),
+                json!(null),
+            ),
+            (json!(["A", rows]), json!(["Z", "A", "Z"])),
+        ] {
+            check("report-repair-members", request, expected);
+        }
         let plan = "report-ready-wave";
         let mut request = json!([2, 4, {"a":["a"], "b":["b"], "c":["d"]}, ["a","b"], ["x"], ["y"],
             ["b"], {"shard":["a","x"], "done":["z"]}, ["done"],
@@ -2296,28 +2543,88 @@ for line in sys.stdin:
         let active = json!(["publish / coordinate", 12, 2, null, "in_progress"]);
         let nested = json!(["writer / publish / coordinate", 12, 2, null, "in_progress"]);
         let failure = json!(["publish / plan", 12, 2, "failure", null]);
+        let writer = json!(["writer / publish / plan", 12, 1, "success", null]);
+        let newer = json!(["publish / plan", 12, 2, "success", null]);
+        let foreign = json!(["other", 13, 1, null, null]);
+        let zero = json!(["publish / plan", 12, 0, "success", null]);
+        let zero_run = json!(["publish / plan", 0, 1, "success", null]);
+        let coordinate = |run, attempt, conclusion: Option<&str>, status| {
+            json!(["publish / coordinate", run, attempt, conclusion, status])
+        };
+        let wrong_run = coordinate(13, 2, None, "in_progress");
+        let previous_attempt = coordinate(12, 1, None, "in_progress");
+        let queued = coordinate(12, 2, None, "queued");
+        let concluded = coordinate(12, 2, Some("failure"), "in_progress");
+        let max = u64::MAX;
+        let last = json!(["publish / plan", max, max, "success", null]);
+        let previous = json!(["publish / plan", max, max - 1, "success", null]);
+        let consumer = json!(["publish / coordinate", max, max, null, "in_progress"]);
         for (request, expected) in [
-            (json!([12, 1, false, [plan]]), json!(0)),
-            (json!([12, 2, false, [plan]]), json!("wait")),
-            (json!([12, 2, false, [plan, nested]]), json!("wait")),
-            (json!([12, 2, false, [active, plan]]), json!(1)),
+            // History validates even unrelated and superseded rows before selection.
+            (json!([12, 2, true, [foreign]]), json!("invalid")),
+            (json!([12, 2, true, [failure, foreign]]), json!("invalid")),
+            (
+                json!([12, 2, true, [plan, writer, foreign]]),
+                json!("invalid"),
+            ),
+            (json!([12, 2, true, [zero, newer]]), json!("invalid")),
+            (json!([12, 1, true, [plan, active]]), json!("invalid")),
+            (json!([12, 1, false, [plan, foreign]]), json!(0)),
+            // Keep all ties at each exact name's newest attempt and return the original index.
+            (json!([12, 2, true, [plan, plan, newer]]), json!(2)),
+            (json!([12, 2, true, [newer, plan]]), json!(0)),
             (json!([12, 2, true, [plan, active, failure]]), json!("wait")),
             (
                 json!([12, 2, true, [plan, active, failure, failure]]),
                 json!("ambiguous"),
             ),
+            (json!([12, 2, true, [writer, newer]]), json!("ambiguous")),
+            (json!([12, 2, false, [plan, writer]]), json!("ambiguous")),
             (json!([12, 2, false, [plan, plan]]), json!("ambiguous")),
-            (json!([12, 1, true, [plan, active]]), json!("invalid")),
+            // Latest jobs check ambiguity, then success, then the selected plan's identity.
+            (json!([13, 1, false, [failure, zero]]), json!("ambiguous")),
+            (json!([13, 1, false, [failure]]), json!("wait")),
+            (json!([13, 1, true, [failure]]), json!("invalid")),
             (json!([13, 2, false, [plan]]), json!("invalid")),
-            (json!([12, 2, false, [null]]), json!(null)),
+            (json!([12, 1, false, [newer]]), json!("invalid")),
+            (json!([12, 2, false, [zero, active]]), json!("invalid")),
+            (json!([12, 2, false, []]), json!("wait")),
+            // Inherited plans require the matching current coordinate job.
+            (json!([12, 1, false, [plan]]), json!(0)),
+            (json!([12, 2, false, [plan]]), json!("wait")),
+            (json!([12, 2, false, [plan, nested]]), json!("wait")),
+            (json!([12, 2, false, [active, plan]]), json!(1)),
             (json!([12, 2, true, [plan, active]]), json!(0)),
+            (json!([12, 2, true, [writer, active]]), json!("wait")),
+            (json!([12, 2, true, [nested, writer]]), json!(1)),
+            (json!([12, 2, false, [plan, wrong_run]]), json!("wait")),
+            (
+                json!([12, 2, true, [plan, previous_attempt]]),
+                json!("wait"),
+            ),
+            (json!([12, 2, true, [plan, queued]]), json!("wait")),
+            (json!([12, 2, true, [plan, concluded]]), json!(0)),
+            (json!([12, 2, true, [queued, plan, active]]), json!(1)),
+            // Deserialize the entire request before applying any semantic verdict.
+            (json!([12, 2, false, [null]]), json!(null)),
+            (json!([12, 2, true, [foreign, null]]), json!(null)),
+            (json!([12, 2, false, [plan, writer, null]]), json!(null)),
+            (json!([12, -1, true, []]), json!(null)),
+            (json!([0, 0, true, []]), json!("wait")),
+            (json!([0, 1, false, [zero_run]]), json!("invalid")),
+            (json!([12, 0, false, [plan]]), json!("invalid")),
+            (json!([max, max - 1, true, [last]]), json!("invalid")),
+            (json!([max, max, true, [previous, last]]), json!(1)),
+            (json!([max, max, false, [previous]]), json!("wait")),
+            (json!([max, max, false, [consumer, previous]]), json!(1)),
         ] {
             writeln!(input, "{}", json!(["report-plan-job", request])).unwrap();
             let mut line = String::new();
             output.read_line(&mut line).unwrap();
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-                expected
+                expected,
+                "{request}"
             );
         }
         let source = "a".repeat(40);
@@ -2686,6 +2993,60 @@ for line in sys.stdin:
         assert!(child.wait().unwrap().success());
     }
 
+    fn report_unit_writes() {
+        use serde_json::json;
+        let f = Fixture::new();
+        let mut child = Command::new(f.package.join(RUNTIME))
+            .arg("report-archive-checks")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut rows = vec![json!([["A"], ["B"]])];
+        rows.extend(vec![json!([["A"], []]); 16]);
+        rows.push(json!([["C"], []]));
+        rows.push(json!([["B", "B"], ["A"]]));
+        let mut broken = rows.clone();
+        broken.push(json!([null, []]));
+        for request in [
+            json!([[], [], []]),
+            json!([rows, ["A", "B"], ["A"]]),
+            json!([broken, ["A", "B"], ["A"]]),
+            json!([rows, [], []]),
+            json!([[[["A"], ["A"]]], ["A"], ["A"]]),
+        ] {
+            writeln!(input, "{}", json!(["report-unit-writes", request])).unwrap();
+        }
+        writeln!(
+            input,
+            "{}",
+            json!(["report-backfill-units", [rows, ["A", "B"], ["A"]]])
+        )
+        .unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let replies = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        Fixture::assert_run(output, 0, "");
+        assert_eq!(
+            replies,
+            [
+                json!([]),
+                json!([(1..=16).collect::<Vec<_>>(), [18]]),
+                json!({"batches": [(1..=16).collect::<Vec<_>>()], "error_at": 19}),
+                json!([]),
+                json!([[0]]),
+                json!({
+                    "plan": [(1..=16).collect::<Vec<_>>(), [18]],
+                    "expected": (1..=16).chain([18]).collect::<Vec<_>>()
+                })
+            ]
+        );
+    }
+
     fn report_unit_rows() {
         use serde_json::json;
         let f = Fixture::new();
@@ -2974,6 +3335,7 @@ for line in sys.stdin:
             published_report_selection,
             compiler_owner_selection,
             report_unit_rows,
+            report_unit_writes,
             report_cache_inventory,
             report_address_page,
             report_dispatch,

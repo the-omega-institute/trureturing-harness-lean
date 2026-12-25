@@ -14,9 +14,7 @@ HERE = Path(__file__).resolve().parent
 BASELINE = json.loads((HERE / "original.json").read_bytes())
 ORDINARY = BASELINE["ordinary"]
 REPO = "the-omega-institute/trureturing"
-TOOL_RELEASE = "https://github.com/the-omega-institute/trureturing-tools/releases/download"
 ORDINARY_PIN = {
-    "version": "v0.1.1-pr.205.327.g3965a19507e1",
     "sha256": "2bdab9f67084435ec5451db6a84017f77258c4e1cf636e18e95ed0d9c915b11a",
 }
 
@@ -28,9 +26,8 @@ def digest(path):
 
 def aggregate(pin, directory, archive=None):
     if archive is None:
-        archive = directory / "aggregate.tar.gz"
-        subprocess.run(["curl", "-fLsS", f"{TOOL_RELEASE}/{pin['version']}/trureturing-tools.tar.gz",
-                        "-o", archive], check=True)
+        # The Rust driver staged only authenticated, pre-adaptation issuer files.
+        return shutil.copytree(HERE / "tools", directory / "tools")
     assert digest(archive) == pin["sha256"], "wrong historical tools archive"
     with tarfile.open(archive) as source:
         source.extractall(directory, filter="data")

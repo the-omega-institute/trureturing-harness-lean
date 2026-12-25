@@ -78,7 +78,7 @@ jobs:
 
           # Fetch the two exact source trees used by the offline builder.
           worker_revision=bb9309fc66b254440189c84b94e213d373ba389e
-          publication_revision=527fb6a3df523991ae058e0a8e976a14aef18d78
+          publication_revision=ebce9f88ceb29b8caab0c19053d0515f6f683b45
           git fetch --depth=1 --no-tags origin "$worker_revision" "$publication_revision"
           prefetch="$RUNNER_TEMP/report-worker-prefetch"
           mkdir "$prefetch"

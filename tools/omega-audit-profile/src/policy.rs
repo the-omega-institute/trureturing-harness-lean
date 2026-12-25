@@ -96,6 +96,31 @@ pub fn deduct_usage(balance: u32, limit: u32, unused: u32) -> Option<u32> {
     balance.checked_sub(limit - unused)
 }
 
+// The adapter compares the receipt identity and assigned limit before settlement.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() == (matching && 1 <= plan_attempt <= producing <= current
+        && 0 < limit <= 7200 && unused <= limit && limit as int - unused <= balance),
+    match result {
+        Some(after) => after <= balance && after as int + limit == balance as int + unused,
+        None => true,
+    },
+))]
+pub fn settle_usage(
+    balance: u32,
+    limit: u32,
+    unused: u32,
+    matching: bool,
+    plan_attempt: u64,
+    producing: u64,
+    current: u64,
+) -> Option<u32> {
+    if admit_worker_receipt(matching, plan_attempt, producing, current) {
+        deduct_usage(balance, limit, unused)
+    } else {
+        None
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (48 <= byte <= 57 || 97 <= byte <= 102),
 ))]

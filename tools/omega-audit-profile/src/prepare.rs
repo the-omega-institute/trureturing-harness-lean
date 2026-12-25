@@ -1,13 +1,16 @@
-use crate::{origin::read_origin, policy, Result};
+use crate::{
+    origin::{read_origin, Origin},
+    policy, Result,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 #[derive(Deserialize)]
@@ -70,23 +73,39 @@ fn usage_files(directory: &Path) -> Result<BTreeMap<String, PathBuf>> {
     Ok(files)
 }
 
-fn phase_shares(workers: &Workers, phase: Phase, balance: u32) -> Result<BTreeMap<&str, u32>> {
+type Allocate<'a> = dyn FnMut(&mut Command, &[u8]) -> io::Result<Output> + 'a;
+
+fn invoke(command: &mut Command, input: &[u8]) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing chrono-ci stdin"))
+        .and_then(|mut pipe| pipe.write_all(input));
+    let result = child.wait_with_output()?;
+    sent?;
+    Ok(result)
+}
+
+fn phase_shares<'a>(
+    workers: &'a Workers,
+    phase: Phase,
+    balance: u32,
+    allocate: &mut Allocate<'_>,
+) -> Result<BTreeMap<&'a str, u32>> {
     let reserved: Vec<_> = workers
         .iter()
         .filter(|(_, w)| w.wave == phase.0 && w.phase() >= phase)
         .collect();
     let weights: Vec<_> = reserved.iter().map(|(_, worker)| worker.seconds).collect();
-    let mut child = Command::new("chrono-ci")
-        .arg("allocate-weighted-seconds")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let sent = serde_json::to_writer(
-        child.stdin.take().ok_or("missing chrono-ci stdin")?,
-        &json!({"seconds": balance, "weights": weights}),
-    );
-    let result = child.wait_with_output()?;
-    sent?;
+    let request = serde_json::to_vec(&json!({"seconds": balance, "weights": weights}))?;
+    let result = allocate(
+        Command::new("chrono-ci").arg("allocate-weighted-seconds"),
+        &request,
+    )?;
     if !result.status.success() {
         return Err("Omega compute allowance exhausted before the next wave".into());
     }
@@ -107,10 +126,11 @@ fn phase_shares(workers: &Workers, phase: Phase, balance: u32) -> Result<BTreeMa
 
 fn replay(
     workers: &Workers,
-    origin: &crate::origin::Origin,
+    origin: &Origin,
     current_attempt: u64,
     directory: &Path,
     before: Option<Phase>,
+    allocate: &mut Allocate<'_>,
 ) -> Result<u32> {
     let mut balance = workers
         .values()
@@ -128,21 +148,25 @@ fn replay(
     let phases: BTreeSet<_> = earlier.values().map(|worker| worker.phase()).collect();
     for prior in phases {
         // Every peer receives its share of the same pre-phase balance.
-        for (id, limit) in phase_shares(workers, prior, balance)? {
+        for (id, limit) in phase_shares(workers, prior, balance, allocate)? {
             let usage: Usage = serde_json::from_slice(&fs::read(&receipts[id])?)?;
-            if usage.batch != id
-                || usage.limit != limit
-                || usage.repository != origin.repository
-                || usage.sha != origin.sha
-                || usage.plan != origin.plan
-                || usage.run != origin.run
-                || usage.plan_attempt != origin.attempt
-                || !(origin.attempt..=current_attempt).contains(&usage.attempt)
-            {
-                return Err(format!("invalid Omega compute charge for {id}").into());
-            }
-            balance = policy::deduct_usage(balance, limit, usage.remaining)
-                .ok_or_else(|| format!("invalid Omega compute charge for {id}"))?;
+            let matching = usage.batch == id
+                && usage.limit == limit
+                && usage.repository == origin.repository
+                && usage.sha == origin.sha
+                && usage.plan == origin.plan
+                && usage.run == origin.run
+                && usage.plan_attempt == origin.attempt;
+            balance = policy::settle_usage(
+                balance,
+                limit,
+                usage.remaining,
+                matching,
+                origin.attempt,
+                usage.attempt,
+                current_attempt,
+            )
+            .ok_or_else(|| format!("invalid Omega compute charge for {id}"))?;
         }
     }
     Ok(balance)
@@ -154,22 +178,14 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     };
     let batch = batch.to_str().ok_or("invalid batch identifier")?;
     let plan = Path::new(plan);
-    let (origin, current_attempt) = read_origin(plan)?;
-    let workers: Workers = serde_json::from_slice(&fs::read(plan.with_file_name("workers.json"))?)?;
-    let phase = workers.get(batch).ok_or("unknown Omega batch")?.phase();
-    let balance = replay(
-        &workers,
-        &origin,
-        current_attempt,
+    report(
+        plan,
+        Some(batch),
         Path::new(directory),
-        Some(phase),
-    )?;
-    let shares = phase_shares(&workers, phase, balance)?;
-    println!(
-        "{}",
-        shares.get(batch).ok_or("missing Omega batch allowance")?
-    );
-    Ok(())
+        read_origin(plan)?,
+        &mut invoke,
+        io::stdout(),
+    )
 }
 
 pub(super) fn final_balance(args: &[OsString]) -> Result<()> {
@@ -177,9 +193,307 @@ pub(super) fn final_balance(args: &[OsString]) -> Result<()> {
         return Err("expected final-balance PLAN PARTS_DIRECTORY".into());
     };
     let plan = Path::new(plan);
-    let (origin, attempt) = read_origin(plan)?;
+    report(
+        plan,
+        None,
+        Path::new(directory),
+        read_origin(plan)?,
+        &mut invoke,
+        io::stdout(),
+    )
+}
+
+fn report(
+    plan: &Path,
+    batch: Option<&str>,
+    directory: &Path,
+    (origin, attempt): (Origin, u64),
+    allocate: &mut Allocate<'_>,
+    mut output: impl Write,
+) -> Result<()> {
     let workers: Workers = serde_json::from_slice(&fs::read(plan.with_file_name("workers.json"))?)?;
-    let balance = replay(&workers, &origin, attempt, Path::new(directory), None)?;
-    println!("{balance}");
+    let amount = if let Some(batch) = batch {
+        let phase = workers.get(batch).ok_or("unknown Omega batch")?.phase();
+        let balance = replay(&workers, &origin, attempt, directory, Some(phase), allocate)?;
+        let shares = phase_shares(&workers, phase, balance, allocate)?;
+        *shares.get(batch).ok_or("missing Omega batch allowance")?
+    } else {
+        replay(&workers, &origin, attempt, directory, None, allocate)?
+    };
+    writeln!(output, "{amount}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    struct Plan(tempfile::TempDir);
+
+    // Expected requests and replies are fixed independently of the replay logic.
+    type Step = (u32, &'static [u32], &'static str);
+
+    fn receipt(batch: &str, limit: u32, remaining: u32) -> Value {
+        json!({
+            "repository":"owner/repo", "sha":"a".repeat(40), "plan":"b".repeat(64),
+            "run":641, "plan_attempt":2, "attempt":2, "batch":batch,
+            "limit":limit, "remaining":remaining
+        })
+    }
+
+    impl Plan {
+        fn new(workers: Value) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("workers.json"), workers.to_string()).unwrap();
+            Self(dir)
+        }
+
+        fn put(&self, batch: &str, record: Value) {
+            let dir = self.0.path().join("parts").join(batch);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("usage.json"), record.to_string()).unwrap();
+        }
+
+        fn observe(
+            &self,
+            batch: Option<&str>,
+            attempt: u64,
+            allocate: &mut Allocate<'_>,
+        ) -> Result<String> {
+            let origin = Origin {
+                repository: "owner/repo".into(),
+                sha: "a".repeat(40),
+                plan: "b".repeat(64),
+                run: 641,
+                attempt: 2,
+            };
+            let mut output = Vec::new();
+            let result = report(
+                &self.0.path().join("plan.json"),
+                batch,
+                &self.0.path().join("parts"),
+                (origin, attempt),
+                allocate,
+                &mut output,
+            );
+            if result.is_err() {
+                assert!(output.is_empty(), "an unverified balance was published");
+            }
+            result?;
+            Ok(String::from_utf8(output)?)
+        }
+
+        fn check(
+            &self,
+            batch: Option<&str>,
+            attempt: u64,
+            steps: &[Step],
+            expected: std::result::Result<&str, &str>,
+        ) {
+            let mut calls = steps.iter();
+            let result = self.observe(batch, attempt, &mut |command, input| {
+                let (seconds, weights, reply) =
+                    calls.next().expect("unexpected weighted allocation");
+                assert_eq!(command.get_program(), "chrono-ci");
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["allocate-weighted-seconds"]
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(input).unwrap(),
+                    json!({"seconds":seconds,"weights":weights})
+                );
+                // The zero-second allocation is refused, even with plausible stdout.
+                Ok(Output {
+                    status: ExitStatus::from_raw(if *seconds == 0 { 1 << 8 } else { 0 }),
+                    stdout: reply.as_bytes().to_vec(),
+                    stderr: if *seconds == 0 {
+                        b"insufficient allowance".to_vec()
+                    } else {
+                        vec![]
+                    },
+                })
+            });
+            assert_eq!(calls.len(), 0, "missing allocation request");
+            match expected {
+                Ok(text) => assert_eq!(result.unwrap(), text),
+                Err(reason) => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(reason), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peers_borrow_the_whole_budget_and_return_only_unused_seconds() {
+        let plan = Plan::new(json!({
+            "0-0":{"wave":0,"seconds":233}, "0-1":{"wave":0,"seconds":221},
+            "0-2":{"wave":0,"seconds":127}, "0-3":{"wave":0,"seconds":96},
+            "0-4":{"wave":0,"seconds":92}, "0-5":{"wave":0,"seconds":85},
+            "1-0":{"wave":1,"seconds":2825}, "2-0":{"wave":2,"seconds":3505}
+        }));
+        let first: Step = (
+            7184,
+            &[233, 221, 127, 96, 92, 85],
+            "[1960,1859,1068,808,773,716]",
+        );
+        plan.check(Some("0-4"), 2, &[first], Ok("773\n"));
+        for (batch, limit, remaining) in [
+            ("0-0", 1960, 1707),
+            ("0-1", 1859, 1618),
+            ("0-2", 1068, 921),
+            ("0-3", 808, 692),
+            ("0-4", 773, 661),
+            ("0-5", 716, 611),
+        ] {
+            plan.put(batch, receipt(batch, limit, remaining));
+        }
+        let second: Step = (6210, &[2825], "[6210]");
+        plan.check(Some("1-0"), 2, &[first, second], Ok("6210\n"));
+        plan.put("1-0", receipt("1-0", 6210, 0));
+        plan.check(
+            Some("2-0"),
+            2,
+            &[first, second, (0, &[3505], "[3505]")],
+            Err("exhausted"),
+        );
+    }
+
+    #[test]
+    fn deferred_worker_keeps_peer_limits_and_only_spends_the_retry_surplus() {
+        let mut workers = json!({
+            "0-0":{"wave":0,"seconds":1540}, "0-1":{"wave":0,"seconds":1540},
+            "0-2":{"wave":0,"seconds":599}, "1-0":{"wave":1,"seconds":599},
+            "1-1":{"wave":1,"seconds":599}, "2-0":{"wave":2,"seconds":1540,"deferred":true},
+            "2-1":{"wave":2,"seconds":600}
+        });
+        let peers: Step = (7017, &[1540, 1540, 599], "[2937,2937,1143]");
+        let simultaneous = Plan::new(workers.clone());
+        workers["0-0"]["deferred"] = json!(true);
+        let plan = Plan::new(workers);
+        for setup in [&simultaneous, &plan] {
+            setup.check(Some("0-1"), 2, &[peers], Ok("2937\n"));
+            setup.check(Some("0-2"), 2, &[peers], Ok("1143\n"));
+        }
+        plan.put("0-1", receipt("0-1", 2937, 2669));
+        plan.check(Some("0-0"), 3, &[], Err("missing or unexpected"));
+        plan.check(Some("0-2"), 3, &[], Err("missing or unexpected"));
+        plan.put("0-2", receipt("0-2", 1143, 937));
+        let tail: Step = (6543, &[1540], "[6543]");
+        plan.check(Some("0-0"), 3, &[peers, tail], Ok("6543\n"));
+        let mut retried = receipt("0-0", 6543, 3543);
+        retried["attempt"] = json!(3);
+        plan.put("0-0", retried);
+        let next: Step = (3543, &[599, 599], "[1771,1772]");
+        plan.check(Some("1-0"), 3, &[peers, tail, next], Ok("1771\n"));
+        plan.check(Some("1-1"), 3, &[peers, tail, next], Ok("1772\n"));
+    }
+
+    #[test]
+    fn audit_stages_reserve_later_weights_and_final_requires_the_last_charge() {
+        let plan = Plan::new(json!({
+            "2-0":{"wave":2,"seconds":42}, "2-1":{"wave":2,"seconds":2558,"audit_stage":1},
+            "2-2":{"wave":2,"seconds":43}, "2-3":{"wave":2,"seconds":4557,"audit_stage":2}
+        }));
+        let peers: Step = (7200, &[42, 2558, 43, 4557], "[42,2558,43,4557]");
+        let audit: Step = (7160, &[2558, 4557], "[2574,4586]");
+        let last: Step = (7060, &[4557], "[7060]");
+        plan.put("2-0", receipt("2-0", 42, 22));
+        plan.put("2-2", receipt("2-2", 43, 23));
+        plan.check(Some("2-1"), 2, &[peers, audit], Ok("2574\n"));
+        plan.put("2-1", receipt("2-1", 2574, 2474));
+        plan.check(Some("2-3"), 2, &[peers, audit, last], Ok("7060\n"));
+        plan.check(None, 2, &[], Err("missing or unexpected"));
+        for (remaining, expected) in [(0, "0\n"), (17, "17\n")] {
+            plan.put("2-3", receipt("2-3", 7060, remaining));
+            plan.check(None, 2, &[peers, audit, last], Ok(expected));
+        }
+        plan.put("2-3", receipt("2-3", 7059, 0));
+        plan.check(
+            None,
+            2,
+            &[peers, audit, last],
+            Err("invalid Omega compute charge for 2-3"),
+        );
+    }
+
+    #[test]
+    fn replay_rejects_forged_charges_and_preserves_the_original_attempt() {
+        let plan = Plan::new(json!({
+            "0-0":{"wave":0,"seconds":50}, "1-0":{"wave":1,"seconds":50}
+        }));
+        let prior: Step = (100, &[50], "[100]");
+        let next: Step = (61, &[50], "[61]");
+        plan.check(Some("1-0"), 2, &[], Err("missing or unexpected"));
+        for (field, value) in [
+            ("remaining", json!(101)),
+            ("limit", json!(101)),
+            ("run", json!(87)),
+            ("batch", json!("1-0")),
+            ("plan_attempt", json!(1)),
+            ("attempt", json!(1)),
+            ("attempt", json!(3)),
+            ("repository", json!("elsewhere/repo")),
+            ("sha", json!("c".repeat(40))),
+            ("plan", json!("c".repeat(64))),
+        ] {
+            let mut record = receipt("0-0", 100, 61);
+            record[field] = value;
+            plan.put("0-0", record);
+            plan.check(
+                Some("1-0"),
+                2,
+                &[prior],
+                Err("invalid Omega compute charge for 0-0"),
+            );
+        }
+        let mut extra = receipt("0-0", 100, 61);
+        extra["extra"] = json!(true);
+        plan.put("0-0", extra);
+        plan.check(Some("1-0"), 2, &[prior], Err("unknown field"));
+        plan.put("0-0", receipt("0-0", 100, 61));
+        plan.check(Some("1-0"), 3, &[prior, next], Ok("61\n"));
+        plan.put("foreign", receipt("foreign", 100, 61));
+        plan.check(Some("1-0"), 3, &[], Err("missing or unexpected"));
+    }
+
+    #[test]
+    fn malformed_allocations_and_command_failures_never_publish_a_balance() {
+        let plan = Plan::new(json!({
+            "0-0":{"wave":0,"seconds":1},"0-1":{"wave":0,"seconds":2}
+        }));
+        for reply in ["[3]", "[1,1,1]", "[3,0]", "[1,1]", "[4294967295,4]"] {
+            plan.check(
+                Some("0-0"),
+                2,
+                &[(3, &[1, 2], reply)],
+                Err("invalid weighted allowance response"),
+            );
+        }
+        plan.check(
+            Some("0-0"),
+            2,
+            &[(3, &[1, 2], "[1,2]x")],
+            Err("trailing characters"),
+        );
+        plan.check(Some("missing"), 2, &[], Err("unknown Omega batch"));
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::BrokenPipe,
+            ErrorKind::TimedOut,
+        ] {
+            let err = plan
+                .observe(Some("0-0"), 2, &mut |_, _| Err(kind.into()))
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), kind);
+        }
+        for amount in [0, 7201, u32::MAX] {
+            let invalid = Plan::new(json!({"0-0":{"wave":0,"seconds":amount}}));
+            invalid.check(None, 2, &[], Err("invalid Omega plan compute allowance"));
+        }
+    }
 }

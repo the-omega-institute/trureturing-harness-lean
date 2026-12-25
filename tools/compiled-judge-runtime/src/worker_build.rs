@@ -60,7 +60,7 @@ mod native {
     };
 
     const PUBLICATION: Source = Source {
-        revision: "3b884061581f02d197ca127c003b297b0ad4a91f",
+        revision: "527fb6a3df523991ae058e0a8e976a14aef18d78",
         lock: "c68a992934f7b943cf17edd24e8cc40c2dd95e6daf90f1fe4e41977b6292e053",
         project: "compiler-cache",
         paths: &[

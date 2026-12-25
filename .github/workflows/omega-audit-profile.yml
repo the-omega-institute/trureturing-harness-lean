@@ -18,16 +18,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: the-omega-institute/trureturing-tools
-          ref: 82a08a4902c138dc655c0108cff3f356009c8b39
-          path: compiler-worker-source
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /tools/scripts/worktree/
-            /tools/scripts/maintenance_log.py
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
         env:
           MISE_CEILING_PATHS: ${{ github.workspace }}/tools
@@ -50,6 +40,7 @@ jobs:
           cargo +1.95.0 fmt --manifest-path "$manifest" --check
           cargo +1.95.0 test --release --locked --manifest-path "$manifest" --bins
           cargo +1.95.0 test --release --locked --manifest-path "$manifest" --test collect_reports
+          cargo +1.95.0 test --release --locked --manifest-path "$manifest" --test compiler_context
           cargo +1.95.0 build --release --locked --manifest-path "$manifest"
           bin="$CARGO_TARGET_DIR/release/trureturing-omega-audit-profile"
           (cd tools/omega-audit-profile && mise trust)
@@ -57,7 +48,6 @@ jobs:
           mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_worker_charge.py" "$bin"
           mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_prepare_allowance.py" "$bin"
           python3 tests/omega_plan_unit_rows.py "$bin"
-          python3 tests/omega_compiler_context.py "$bin" compiler-worker-source
           python3 tests/omega_worker_seal.py "$bin"
           python3 tests/omega_worker_environment.py "$bin"
           python3 tests/omega_compiler_publication.py "$bin"

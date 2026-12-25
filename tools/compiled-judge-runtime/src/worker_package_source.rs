@@ -5,6 +5,12 @@ use vstd::prelude::*;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod pins {
     pub(crate) const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
+    pub(crate) const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
+    pub(crate) const FACET_FILE: &str = "tools/scripts/worktree/lean_generation_facets.py";
+    pub(crate) const FACET_INPUT: &str =
+        "84440bd8901854da54e61ae73979b7d6431e3265c360e83484340d360ed00004";
+    pub(crate) const FACET_OUTPUT: &str =
+        "e4b2409e6c1051ebb15579efbe0379a35e02b1499b53fe4c60f348cd4d1fac56";
     pub(crate) const SHARD_FILE: &str = "tools/scripts/worktree/lean_module_shards.py";
     pub(crate) const SHARD_INPUT: &str =
         "9355bf26a58cd40a7c4aa275e34adb0512f1de0c0df5bf07ef7120c10cfd19db";

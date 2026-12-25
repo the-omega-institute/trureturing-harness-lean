@@ -1235,7 +1235,6 @@ mod native {
 
     pub fn run() -> Result<(), Box<dyn Error>> {
         let mut output = io::stdout().lock();
-        let mut inspector = None;
         let mut reader = None;
         for line in io::stdin().lock().lines() {
             let (op, request): (String, Value) = serde_json::from_str(&line?)?;
@@ -1282,7 +1281,7 @@ mod native {
                     crate::report_trace::read(&mut reader, request).unwrap_or(Value::Null)
                 }
                 "report-source" => {
-                    json!(crate::report_source::verify(&mut inspector, request).unwrap_or(false))
+                    json!(crate::report_source::verify(request).unwrap_or(false))
                 }
                 "report-readings" => crate::report_trace::verify(request).unwrap_or(Value::Null),
                 "report-members" => crate::report_shard::members(request).unwrap_or(Value::Null),

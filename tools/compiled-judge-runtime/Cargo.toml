@@ -19,6 +19,7 @@ serde = "1"
 sha2 = "0.10"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2", "bzip2", "lzma", "zstd"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

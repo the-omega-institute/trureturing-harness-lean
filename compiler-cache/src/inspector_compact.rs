@@ -487,7 +487,8 @@ pub(crate) mod runtime {
                 "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)".into(),
             );
         }
-        let mut root = read_json(data.as_bytes())?;
+        let mut root = read_json(data.as_bytes())
+            .map_err(|err| crate::report_selection::runtime::spool_error(&data, err))?;
         keys(&root, &["modules", "schema"], &[], "Inspector spool")?;
         if root["schema"] != SPOOL {
             return Err("Inspector spool schema is invalid".into());
@@ -559,6 +560,50 @@ pub(crate) mod runtime {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
             encoder.write_all(bytes)?;
             Ok(encoder.finish()?)
+        }
+
+        #[test]
+        fn malformed_spool_preserves_the_first_text_error_and_previous_output() -> Result<()> {
+            let dir = Stage::new(&std::env::temp_dir())?;
+            let report = dir.0.join("report");
+            let input = dir.0.join("input");
+            let spool = suffix(&report, ".materials");
+            let zip = suffix(&report, ".materials.zip");
+            fs::create_dir(&spool)?;
+            fs::write(&report, b"old")?;
+            fs::write(&zip, b"old zip")?;
+            for (text, expected) in [
+                ("invalid\n", "Expecting value: line 1 column 1 (char 0)"),
+                ("", "Expecting value: line 1 column 1 (char 0)"),
+                ("{\"雪\": tru", "Expecting value: line 1 column 7 (char 6)"),
+                (
+                    "{\r\n\"名\":\r  !}",
+                    "Expecting value: line 3 column 3 (char 9)",
+                ),
+                (
+                    "{\"名\":1",
+                    "Expecting ',' delimiter: line 1 column 7 (char 6)",
+                ),
+                (
+                    "{\"名\":1,",
+                    "Expecting property name enclosed in double quotes: line 1 column 8 (char 7)",
+                ),
+                ("[1,", "Expecting value: line 1 column 4 (char 3)"),
+                ("{\"a\":0,\"a\":1}", "duplicate JSON field: a"),
+                (
+                    "{\"a\":0,\"a\":!}",
+                    "Expecting value: line 1 column 12 (char 11)",
+                ),
+            ] {
+                fs::write(&input, text)?;
+                let mut out = Vec::new();
+                let err = run(&input, &spool, &report, false, &mut out).unwrap_err();
+                assert_eq!(err.to_string(), expected, "{text:?}");
+                assert!(out.is_empty() && spool.is_dir());
+                assert_eq!(fs::read(&report)?, b"old");
+                assert_eq!(fs::read(&zip)?, b"old zip");
+            }
+            Ok(())
         }
 
         #[test]

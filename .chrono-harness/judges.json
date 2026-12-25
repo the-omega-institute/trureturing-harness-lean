@@ -1,13 +1,11 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "status": "active",
   "migration_validator": "registration",
   "judges": [
     {
       "id": "registration",
       "executable": "chrono-judge-registration",
-      "version": "0.1.21",
-      "sha256": null,
       "argv": [
         "--protocol",
         "chrono-judge/v1"

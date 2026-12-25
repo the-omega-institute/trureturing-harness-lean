@@ -159,6 +159,10 @@
       "cost": "unmeasured",
       "edges": [
         {
+          "kind": "runtime-input",
+          "to": "file:.chrono-harness/ci/bootstrap.sh"
+        },
+        {
           "kind": "test-execution",
           "to": "test:host-installation"
         }

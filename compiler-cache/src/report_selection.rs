@@ -228,7 +228,7 @@ pub mod runtime {
         inspector::select(std::path::Path::new("."))
     }
 
-    pub(crate) use inspector::InspectorSelection;
+    pub(crate) use inspector::{InspectorSelection, spool_error};
 
     fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
         let root = File::open(".")?;
@@ -387,8 +387,16 @@ pub mod runtime {
                 mut map: M,
             ) -> std::result::Result<Input, M::Error> {
                 let mut pairs = Vec::new();
-                while let Some(pair) = map.next_entry::<String, Input>()? {
-                    pairs.push(pair);
+                // serde_json also uses "EOF while parsing a value" for a missing
+                // key after a comma. Only object keys need the property diagnostic.
+                while let Some(key) = map.next_key::<String>().map_err(|e| {
+                    if e.to_string().starts_with("EOF while parsing a value") {
+                        serde::de::Error::custom("EOF while parsing an object")
+                    } else {
+                        e
+                    }
+                })? {
+                    pairs.push((key, map.next_value::<Input>()?));
                 }
                 // object_pairs_hook runs after all children have been decoded.
                 let mut keys = BTreeSet::new();
@@ -713,19 +721,90 @@ pub mod runtime {
             if let Some((key, _)) = detail.rsplit_once(": duplicate JSON field at line ") {
                 return error("declaration", error(key, "duplicate JSON field"));
             }
+            error("declaration", json_diagnostic(text, &json, &detail))
+        }
+
+        // Only replay rejected spools. The declaration reader, like the old
+        // object_pairs_hook, checks duplicate keys after decoding their values.
+        pub(crate) fn spool_error(text: &str, original: Box<dyn Error>) -> Box<dyn Error> {
+            let text = universal_newlines(text);
+            let Err(json) = serde_json::from_str::<Input>(&text) else {
+                return original;
+            };
+            let detail = json.to_string();
+            if let Some((key, _)) = detail.rsplit_once(": duplicate JSON field at line ") {
+                return format!("duplicate JSON field: {key}").into();
+            }
+            json_diagnostic(&text, &json, &detail).into()
+        }
+
+        fn universal_newlines(text: &str) -> std::borrow::Cow<'_, str> {
+            if text.contains('\r') {
+                text.replace("\r\n", "\n").replace('\r', "\n").into()
+            } else {
+                text.into()
+            }
+        }
+
+        // serde_json points at the last byte read, including up to four bytes
+        // after a Unicode escape. The Inspector reports the first bad escape.
+        fn invalid_escape(text: &str, pos: usize) -> Option<(usize, &'static str)> {
+            let mut bytes = text.bytes().enumerate();
+            while let Some((i, byte)) = bytes.next() {
+                if i > pos {
+                    break;
+                }
+                if byte != b'\\' {
+                    continue;
+                }
+                match bytes.next()?.1 {
+                    b'u' => {
+                        if !(0..4).all(|_| bytes.next().is_some_and(|(_, b)| b.is_ascii_hexdigit()))
+                        {
+                            return Some((i + 1, r"Invalid \uXXXX escape"));
+                        }
+                    }
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    _ => return Some((i, r"Invalid \escape")),
+                }
+            }
+            None
+        }
+
+        fn before_string(text: &str) -> Option<&str> {
+            text.rmatch_indices('"').find_map(|(i, _)| {
+                let prefix = &text[..i];
+                let escapes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+                escapes.is_multiple_of(2).then_some(prefix)
+            })
+        }
+
+        fn json_diagnostic(text: &str, json: &serde_json::Error, detail: &str) -> String {
             let start: usize = text
                 .split_inclusive('\n')
                 .take(json.line().saturating_sub(1))
                 .map(str::len)
                 .sum();
-            let pos = if json.is_eof() {
+            let message = detail.split(" at line ").next().unwrap_or_default();
+            // A custom error from the map visitor lacks serde_json's EOF category.
+            let pos = if json.is_eof() || message.starts_with("EOF ") {
                 text.len()
             } else {
                 (start + json.column().saturating_sub(1)).min(text.len())
             };
             let mut prefix = &text[..text.floor_char_boundary(pos)];
-            let message = detail.split(" at line ").next().unwrap_or_default();
             let reason = match message {
+                // An object ending right after a quoted key still needs a
+                // colon. A quoted value (preceded by ':') needs a comma.
+                "EOF while parsing an object"
+                    if prefix
+                        .trim_end()
+                        .strip_suffix('"')
+                        .and_then(before_string)
+                        .is_some_and(|before| before.trim_end().ends_with(['{', ','])) =>
+                {
+                    "Expecting ':' delimiter"
+                }
                 "key must be a string" => "Expecting property name enclosed in double quotes",
                 "EOF while parsing an object" if prefix.trim_end().ends_with(['{', ',']) => {
                     "Expecting property name enclosed in double quotes"
@@ -745,25 +824,21 @@ pub mod runtime {
                         "Illegal trailing comma before end of object"
                     }
                 }
+                "invalid escape" | "EOF while parsing a string"
+                    if let Some((offset, problem)) = invalid_escape(text, pos) =>
+                {
+                    prefix = &text[..offset];
+                    problem
+                }
                 "EOF while parsing a string" => {
-                    if let Some((start, _)) = prefix.rmatch_indices('"').find(|(i, _)| {
-                        prefix[..*i]
-                            .bytes()
-                            .rev()
-                            .take_while(|&b| b == b'\\')
-                            .count()
-                            % 2
-                            == 0
-                    }) {
-                        prefix = &prefix[..start];
-                    }
+                    prefix = before_string(prefix).unwrap_or(prefix);
                     "Unterminated string starting at"
                 }
-                "expected ident" => {
+                "expected ident" | "EOF while parsing a value" => {
                     prefix = prefix.trim_end_matches(|c: char| c.is_ascii_alphabetic());
                     "Expecting value"
                 }
-                "expected value" | "EOF while parsing a value" => "Expecting value",
+                "expected value" => "Expecting value",
                 "trailing characters" => "Extra data",
                 _ if message.starts_with("expected ") && message.contains(':') => {
                     "Expecting ':' delimiter"
@@ -771,7 +846,7 @@ pub mod runtime {
                 _ if message.starts_with("expected ") && message.contains(',') => {
                     "Expecting ',' delimiter"
                 }
-                _ => return error("declaration", detail),
+                _ => return detail.to_owned(),
             };
             let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
             let col = prefix
@@ -782,10 +857,7 @@ pub mod runtime {
                 .count()
                 + 1;
             let index = prefix.chars().count();
-            error(
-                "declaration",
-                format!("{reason}: line {line} column {col} (char {index})"),
-            )
+            format!("{reason}: line {line} column {col} (char {index})")
         }
 
         fn declaration_io(root: &Path, err: std::io::Error) -> Box<dyn Error> {
@@ -838,11 +910,7 @@ pub mod runtime {
                     "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)",
                 ));
             }
-            let source = if source.contains('\r') {
-                source.replace("\r\n", "\n").replace('\r', "\n")
-            } else {
-                source
-            };
+            let source = universal_newlines(&source);
             serde_json::from_str(&source).map_err(|e| malformed(&source, e))
         }
 
@@ -1432,6 +1500,45 @@ pub mod runtime {
                 f.fails("A.B.lean: conflicting module name A.B");
                 f.data["report_modules"] = required(&["A/B.lean"]);
                 f.fails("a.txt: dependency_sources must select Lean source files");
+            }
+
+            #[test]
+            fn declaration_preserves_json_key_and_value_positions() {
+                let f = Fixture::new();
+                let path = f.dir.join(MANIFEST);
+                for (text, expected) in [
+                    (
+                        r#"{"雪""#,
+                        "Expecting ':' delimiter: line 1 column 5 (char 4)",
+                    ),
+                    (
+                        r#"{"雪":"a""#,
+                        "Expecting ',' delimiter: line 1 column 9 (char 8)",
+                    ),
+                    (
+                        r#"{"雪":"\q"}"#,
+                        r"Invalid \escape: line 1 column 7 (char 6)",
+                    ),
+                    (
+                        r#"{"雪":"\u12"}"#,
+                        r"Invalid \uXXXX escape: line 1 column 8 (char 7)",
+                    ),
+                    (
+                        r#"{"a":{"b":1"#,
+                        "Expecting ',' delimiter: line 1 column 12 (char 11)",
+                    ),
+                    (
+                        r#"{"a":{"b":1,"#,
+                        "Expecting property name enclosed in double quotes: line 1 column 13 (char 12)",
+                    ),
+                ] {
+                    fs::write(&path, text).unwrap();
+                    assert_eq!(
+                        select(&f.dir).unwrap_err().to_string(),
+                        format!("{MANIFEST}: declaration: {expected}"),
+                        "{text:?}"
+                    );
+                }
             }
 
             #[test]

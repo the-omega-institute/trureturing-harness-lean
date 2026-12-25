@@ -5,6 +5,7 @@ mod bindonly;
 mod composition;
 mod frontier;
 mod inputs;
+mod inspector_directory;
 mod inspector_material;
 mod inspector_rows;
 #[cfg(verus_keep_ghost)]

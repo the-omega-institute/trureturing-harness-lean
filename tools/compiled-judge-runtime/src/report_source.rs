@@ -104,23 +104,16 @@ mod native {
 
     fn read_binding(path: &Path) -> Result<Value> {
         let file = fs::File::open(path)?;
-        let mut outer = ZipArchive::new(&file)?;
-        if outer.has_duplicate_names() || outer.len() != 3 {
-            return Err("invalid native artifact members".into());
-        }
+        let mut outer = crate::inspector_directory::open(&file, true)?;
         let raw = member(&mut outer, &file, RAW, true, document)?;
         let origin = member(&mut outer, &file, ORIGIN, true, document)?;
         let mut spool = tempfile::tempfile()?;
         member(&mut outer, &file, MATERIALS, true, |r| {
             Ok(io::copy(r, &mut spool)?)
         })?;
-        spool.rewind()?;
         let (row, _) = crate::inspector_rows::source_row(&raw, &origin)?;
-        let mut materials = ZipArchive::new(&spool)?;
+        let mut materials = crate::inspector_directory::open(&spool, false)?;
         let mut used = std::collections::BTreeSet::new();
-        if materials.has_duplicate_names() {
-            return Err("duplicate material".into());
-        }
         let source = row["source_path"].as_str().ok_or("missing source path")?;
         for declaration in row["declarations"]
             .as_array()
@@ -219,5 +212,115 @@ mod native {
             && present
             && claim_matches(&root, &name, &path, &utility, evidence)?;
         Ok(super::report_source(source_ok, expected, present, bound))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{Cursor, Write};
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        fn archive(extra: Option<&str>, count: u16, material_count: u16) -> Result<Vec<u8>> {
+            let raw = format!(
+                "{{\"modules\": [{{\"declarations\": [], \"imports\": [], \"module\": \"A\", \"source_path\": \"A.lean\", \"source_sha256\": \"sha256:{}\"}}], \"schema\": \"stratalint-raw-lean-report-v4\"}}\n",
+                "a".repeat(64)
+            );
+            let origin = serde_json::json!({
+                "module":"A", "report_sha256":format!("{:x}", Sha256::digest(&raw)),
+                "producer_sources_sha256":"a".repeat(64), "inspector_executable_sha256":"b".repeat(64),
+                "input_projection":{"schema":"stratalint-judge-input-projection-v1", "module":"A", "inputs":[]}
+            });
+            let mut materials = ZipWriter::new(Cursor::new(Vec::new()))
+                .finish()?
+                .into_inner();
+            set_count(&mut materials, material_count);
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let options =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            writer.start_file(RAW, options)?;
+            writer.write_all(raw.as_bytes())?;
+            writer.start_file(MATERIALS, options)?;
+            writer.write_all(&materials)?;
+            writer.start_file(ORIGIN, options)?;
+            writer.write_all(&serde_json::to_vec(&origin)?)?;
+            if let Some(extra) = extra {
+                writer.start_file(extra, options)?;
+            }
+            let mut bytes = writer.finish()?.into_inner();
+            set_count(&mut bytes, count);
+            Ok(bytes)
+        }
+
+        fn set_count(bytes: &mut [u8], count: u16) {
+            let end = bytes.len() - 22;
+            assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
+            bytes[end + 8..end + 12].copy_from_slice(&count.to_le_bytes().repeat(2));
+        }
+
+        fn check(bytes: &[u8]) -> Result<bool> {
+            let mut file = tempfile::NamedTempFile::new()?;
+            file.write_all(bytes)?;
+            let accepted = read_binding(file.path()).is_ok();
+            assert_eq!(fs::read(file.path())?, bytes);
+            Ok(accepted)
+        }
+
+        #[test]
+        fn source_counts_central_entries_in_both_archives() -> Result<()> {
+            for (outer, inner) in [(3, 0), (2, 0), (4, 0), (0, 0), (3, 1)] {
+                assert!(check(&archive(None, outer, inner)?)?, "{outer}/{inner}");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn source_short_comment_does_not_hide_a_complete_directory() -> Result<()> {
+            let mut bytes = archive(None, 3, 0)?;
+            bytes.truncate(bytes.len() - 2);
+            bytes.extend_from_slice(&12u16.to_le_bytes());
+            assert!(check(&bytes)?);
+            bytes.extend_from_slice(b"short");
+            assert!(check(&bytes)?);
+            bytes.extend_from_slice(b"PK\x05\x06");
+            assert!(!check(&bytes)?);
+            Ok(())
+        }
+
+        #[test]
+        fn source_checks_the_zip64_directory_instead_of_both_counts() -> Result<()> {
+            let mut bytes = archive(None, 2, 0)?;
+            let footer = bytes.split_off(bytes.len() - 22);
+            let end = bytes.len() as u64;
+            let size = u32::from_le_bytes(footer[12..16].try_into()?);
+            let offset = u32::from_le_bytes(footer[16..20].try_into()?);
+            bytes.extend_from_slice(b"PK\x06\x06");
+            bytes.extend_from_slice(&44u64.to_le_bytes());
+            bytes.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for field in [4, 4, u64::from(size), u64::from(offset)] {
+                bytes.extend_from_slice(&field.to_le_bytes());
+            }
+            bytes.extend_from_slice(b"PK\x06\x07");
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&end.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&footer);
+            assert!(check(&bytes)?);
+            bytes[end as usize + 4] = 43;
+            assert!(!check(&bytes)?);
+            Ok(())
+        }
+
+        #[test]
+        fn source_rejects_extra_or_duplicate_beyond_footer_count() -> Result<()> {
+            assert!(!check(&archive(Some("extra"), 3, 0)?)?);
+            let mut duplicate = archive(Some("bad-lean-report.json"), 3, 0)?;
+            for i in 0..=duplicate.len() - RAW.len() {
+                if &duplicate[i..i + RAW.len()] == b"bad-lean-report.json" {
+                    duplicate[i..i + RAW.len()].copy_from_slice(RAW.as_bytes());
+                }
+            }
+            assert!(!check(&duplicate)?);
+            Ok(())
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Native Inspector subprocess and optional request / child diagnostics.
 #![cfg(not(verus_keep_ghost))]
 use crate::inspector_materials::runtime::close_file;
-use crate::inspector_prepare::runtime::{io_message, optional, phase_with};
+use crate::inspector_prepare::runtime::{FileError, io_message, optional, phase_with};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,7 +15,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) fn digest(path: &Path) -> Result<String> {
-    let mut source = File::open(path).map_err(|e| io_message(&e, path))?;
+    let mut source = File::open(path).map_err(|e| FileError::reading(e, path))?;
     let mut hash = Sha256::new();
     io::copy(&mut source, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))

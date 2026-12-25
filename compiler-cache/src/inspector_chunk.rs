@@ -16,9 +16,14 @@ fn complete(completed: usize, requested: usize, leftover: bool) -> bool {
     completed == requested && !leftover
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == (fields == 6)))]
+fn complete_request(fields: usize) -> bool {
+    fields == 6
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{complete, next_row};
+    use super::{complete, complete_request, next_row};
     use crate::inspector_child::{Request, digest};
     use crate::inspector_compact::runtime::{compact, regular};
     use crate::inspector_module::runtime::{self as module, RAW, projection};
@@ -33,6 +38,20 @@ pub(crate) mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const INCOMPLETE: &str = "incomplete native inspection batch";
     const SPOOL: &str = "stratalint-lean-inspector-spool-v1";
+
+    pub(crate) fn unpack(fields: &[String]) -> Result<&[String; 6]> {
+        if !complete_request(fields.len()) {
+            if fields.len() < 6 {
+                return Err(format!(
+                    "not enough values to unpack (expected 6, got {})",
+                    fields.len()
+                )
+                .into());
+            }
+            return Err("too many values to unpack (expected 6)".into());
+        }
+        Ok(fields.try_into()?)
+    }
 
     struct Chunk<'a> {
         root: &'a Path,
@@ -78,7 +97,7 @@ pub(crate) mod runtime {
 
         fn run(
             &self,
-            requests: &[[String; 6]],
+            requests: &[Vec<String>],
             check: bool,
             index: Option<&Path>,
             inventory: &mut Option<InspectorSelection>,
@@ -104,6 +123,9 @@ pub(crate) mod runtime {
             // source_inventory is memoized on first access by native.py. It is
             // independent from the selection used to compute production origin.
             for request in requests {
+                // A previous row's utility read can fail before the next
+                // malformed row. A later group cannot undo an earlier commit.
+                let request = unpack(request)?;
                 let record = module::read(Path::new(&request[3]))?;
                 utilities.extend_from_slice(record["utilities"].as_array().ok_or("'utilities'")?);
                 args.extend([
@@ -151,7 +173,7 @@ pub(crate) mod runtime {
                 if !next_row(completed, requests.len(), matches) {
                     return Err(INCOMPLETE.into());
                 }
-                count += self.publish(row, &requests[completed])?;
+                count += self.publish(row, unpack(&requests[completed])?)?;
                 completed += 1;
                 Ok(())
             })?;
@@ -192,7 +214,7 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn inspect(
-        requests: &[[String; 6]],
+        requests: &[Vec<String>],
         check_constants: bool,
         generated_index: Option<&Path>,
         inventory: &mut Option<InspectorSelection>,

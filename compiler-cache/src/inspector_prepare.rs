@@ -112,6 +112,58 @@ pub(crate) mod runtime {
         result
     }
 
+    // Keep the original CLI diagnostic while the worker can still recover OS details.
+    #[derive(Debug)]
+    pub(crate) struct FileError {
+        pub error: io::Error,
+        pub path: Option<PathBuf>,
+        pub target: Option<PathBuf>,
+        diagnostic: Option<String>,
+    }
+
+    impl FileError {
+        pub(crate) fn at(error: io::Error, path: &Path) -> Self {
+            Self {
+                error,
+                path: Some(path.to_owned()),
+                target: None,
+                diagnostic: None,
+            }
+        }
+
+        pub(crate) fn stream(error: io::Error, diagnostic: String) -> Self {
+            Self {
+                error,
+                path: None,
+                target: None,
+                diagnostic: Some(diagnostic),
+            }
+        }
+
+        pub(crate) fn reading(error: io::Error, path: &Path) -> Self {
+            let diagnostic = Some(io_message(&error, path));
+            Self {
+                diagnostic,
+                ..Self::at(error, path)
+            }
+        }
+    }
+
+    impl std::fmt::Display for FileError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match &self.diagnostic {
+                Some(message) => f.write_str(message),
+                None => std::fmt::Display::fmt(&self.error, f),
+            }
+        }
+    }
+
+    impl std::error::Error for FileError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.error)
+        }
+    }
+
     pub(crate) fn io_message(error: &io::Error, path: &Path) -> String {
         match error.raw_os_error() {
             Some(n) => {

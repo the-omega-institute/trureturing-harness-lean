@@ -1,5 +1,6 @@
 //! JSON interface for exact.py. Each operation reads one request from stdin and
-//! returns one JSON value on success. The producer probe accepts a directory
+//! returns one JSON value on success. An empty facet request emits no file bytes.
+//! The producer probe accepts a directory
 //! and writes the physical DLL path when that bundle can be reused. Exit 2 signals a request for the rolling
 //! reader, and exit 1 refuses the publication or reports an observation error.
 //! The compiler operation reads the authenticated index and plan from private
@@ -174,6 +175,13 @@ mod shard_plan;
 
 #[path = "../report_matrix.rs"]
 mod report_matrix;
+
+#[path = "../report_shard_pack.rs"]
+mod report_shard_pack;
+#[path = "../report_shard_projection.rs"]
+mod report_shard_projection;
+#[path = "../report_shard_verify.rs"]
+mod report_shard_verify;
 
 #[path = "../source_graph.rs"]
 mod source_graph;
@@ -770,6 +778,16 @@ fn request<T: DeserializeOwned>() -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
+        [command] if command == "report-observed-receipts" => {
+            let (units, entries, physical) = request()?;
+            match compiler_receipts::runtime::observed(units, entries, physical)? {
+                Some(rows) => Ok(rows),
+                None => unsupported("report receipts require the rolling reader"),
+            }
+        }
+        [command] if command == "pack-report-shard" => {
+            Ok(report_shard_pack::runtime::command(request()?)?)
+        }
         [command, root, version, module, admission] if command == "checkout" => {
             Ok(serde_json::to_value(checkout(
                 Path::new(root),
@@ -855,8 +873,28 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn facet_members(
+    input: impl Read,
+    mut output: impl Write,
+) -> std::result::Result<(), Box<dyn Error>> {
+    let (reports, inputs) = serde_json::from_reader(input)?;
+    let bytes = report_shard_pack::runtime::facet_members(reports, inputs)?;
+    output.write_all(&bytes)?;
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(), [cmd] if cmd == "report-facet-members") {
+        return match facet_members(io::stdin().lock(), io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args
         .first()
         .is_some_and(|command| command == "compiler-progress")
@@ -1332,6 +1370,22 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_protocol_distinguishes_empty_from_bad_input() {
+        let mut out = Vec::new();
+        assert!(facet_members(&br#"[[],["unused"]]"#[..], &mut out).is_ok());
+        assert!(out.is_empty());
+        for invalid in [r#"[["A"],[1]]"#, r#"[["A"]]"#, r#"[[],[]] false"#] {
+            assert!(facet_members(invalid.as_bytes(), &mut out).is_err());
+            assert!(out.is_empty());
+        }
+        assert!(facet_members(&br#"[["A"],[]]"#[..], &mut out).is_ok());
+        assert_eq!(
+            out,
+            br#"{"reports": ["A"], "inputs": ["A"], "prebuilt": true}"#
+        );
+    }
 
     #[test]
     fn final_checkout_check_refuses_changed_report_selection() {

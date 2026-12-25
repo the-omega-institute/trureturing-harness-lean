@@ -415,6 +415,74 @@ fn rejects(output: Output, code: i32, reason: &str) {
     assert_eq!(String::from_utf8(output.stderr).unwrap().trim(), reason);
 }
 
+#[test]
+fn missing_zip_end_record_is_private_to_paired_workers() {
+    let root = std::env::temp_dir().join(format!("zip-cause-{}", uuid::Uuid::new_v4()));
+    let modules = root.join(".lake/build/lean-inspector/modules");
+    fs::create_dir_all(&modules).unwrap();
+    fs::write(root.join("A.lean"), "source").unwrap();
+    fs::write(modules.join("A.zip"), "bad zip").unwrap();
+    fs::write(modules.join("A.zip.hash"), "0123456789abcdef").unwrap();
+    fs::write(
+        modules.join("A.zip.trace"),
+        br#"{"outputs":"0123456789abcdef.zip","depHash":"fedcba9876543210"}"#,
+    )
+    .unwrap();
+    let out = root.join(SHARD_ASSET);
+    fs::write(&out, "prior").unwrap();
+    let mut req = json!({
+        "root":root, "output":out, "members":["A"], "fingerprint":INPUT,
+        "modules":{"A":{"source":"A.lean","build":"build","report":true}}
+    });
+    let invoke = |req: &Value| {
+        let result = run("pack-report-shard", &[], req);
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.stderr, b"invalid report ZIP for A\n");
+        assert_eq!(fs::read(&out).unwrap(), b"prior");
+        result.stdout
+    };
+    assert!(invoke(&req).is_empty());
+    for disabled in [json!(false), json!("true"), json!(1), Value::Null] {
+        req["worker_zip_errors"] = disabled;
+        assert!(invoke(&req).is_empty());
+    }
+    req["worker_zip_errors"] = json!(true);
+    let detail = b"{\"bad_zip_file\":\"File is not a zip file\"}\n";
+    assert_eq!(invoke(&req), detail);
+    req["worker_os_errors"] = json!(true);
+    req["worker_trace_errors"] = json!(true);
+    assert_eq!(invoke(&req), detail);
+    // A damaged outer trailer with an intact, stored inner directory
+    // used to report an invalid member set even to the paired worker.
+    let mut nested = Vec::from(*b"PK\x05\x06");
+    nested.resize(22, 0);
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("raw-lean-report.json.materials.zip", stored)
+        .unwrap();
+    zip.write_all(&nested).unwrap();
+    let data = zip.finish().unwrap().into_inner();
+    fs::write(modules.join("A.zip"), &data[..data.len() - 4]).unwrap();
+    assert_eq!(invoke(&req), detail);
+    for disabled in [json!(false), json!("true"), json!(1), Value::Null] {
+        req["worker_zip_errors"] = disabled;
+        rejects(
+            run("pack-report-shard", &[], &req),
+            1,
+            "invalid native artifact members",
+        );
+    }
+    req.as_object_mut().unwrap().remove("worker_zip_errors");
+    rejects(
+        run("pack-report-shard", &[], &req),
+        1,
+        "invalid native artifact members",
+    );
+    assert_eq!(fs::read(&out).unwrap(), b"prior");
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn release_request() -> Value {
     let version = format!("lean-modules-{COMMIT}");
     json!({

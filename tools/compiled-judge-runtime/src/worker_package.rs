@@ -32,12 +32,17 @@ fn shard_adapter() -> &'static str {
     include_str!("../report-shard-adapter.py")
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(s => ensures s == include_str!("../report-facet-adapter.py")))]
+fn facet_adapter() -> &'static str {
+    include_str!("../report-facet-adapter.py")
+}
+
 #[cfg(any(test, verus_keep_ghost))]
 fn adapter_test() -> &'static str {
     include_str!("../tests/test_report_shard_adapter.py")
 }
 
-// The two insertion boundaries refer to the exact reader at REVISION.
+// Each pair of boundaries refers to a digest-checked source blob.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok <==> matches_input && functions < dispatch && dispatch < length,
 ))]
@@ -78,11 +83,6 @@ mod native {
     const TOOLS: &str = "https://github.com/the-omega-institute/trureturing-tools.git";
     const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
     const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
-    const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
-    const REPORT_FILES: [&str; 2] = [
-        "tools/scripts/worktree/lean_generation_facets.py",
-        "tools/scripts/worktree/lean_module_remote.py",
-    ];
     const LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const PREPARE_ROOT: &str = "tools/lean-inspector";
@@ -200,11 +200,34 @@ mod native {
         Ok(reader)
     }
 
+    fn adapt_facets(base: &[u8], input: &str, output: &str) -> Result<Vec<u8>> {
+        // Keep the original subprocess.run and everything after it intact.
+        const START: usize = 6_615; // def materialize at READER
+        const LAUNCH: usize = 7_080;
+        let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        if !reader_layout(digest(base) == input, START, LAUNCH, base.len()) {
+            return Err("unexpected original Report facet reader".into());
+        }
+        let reader = [
+            &base[..START],
+            super::facet_adapter().as_bytes(),
+            &base[LAUNCH..],
+        ]
+        .concat();
+        if digest(&reader) != output {
+            return Err("unexpected assembled Report facet reader".into());
+        }
+        Ok(reader)
+    }
+
     fn inputs(repo: &Path, stage: &Path, payload: &Path, paths: &[&str]) -> Result<()> {
         let [runtime, readers, shard] = sources(paths);
         extract(repo, payload, &runtime, REVISION)?;
         extract(repo, payload, &readers, READER)?;
         let original = stage.join("shard");
+        let facets = payload.join(FACET_FILE);
+        let installed = adapt_facets(&fs::read(&facets)?, FACET_INPUT, FACET_OUTPUT)?;
+        fs::write(facets, installed)?;
         extract(repo, &original, &shard, REVISION)?;
         let reader = adapt_reader(
             &fs::read(original.join(SHARD_FILE))?,
@@ -460,6 +483,8 @@ mod native {
                 "dll_sha256": YAML_DOTNET_DLL_SHA256,
                 "scope": YAML_DOTNET_SCOPE},
             "report_reader": {"revision": READER, "files": REPORT_FILES},
+            "facet_reader": {"revision": READER, "files": [FACET_FILE],
+                "original_sha256": FACET_INPUT, "installed_sha256": FACET_OUTPUT},
             "build_launcher": {"revision": BUILD, "source_path": LAUNCHER, "installed_path": BUILD_LAUNCHER},
             "cache_regeneration": {"revision": PREPARE, "directory": PREPARE_ROOT, "drivers": drivers},
             "inspector": {"revision": REVISION, "files": INSPECTOR_FILES},
@@ -526,6 +551,10 @@ mod native {
                 tmp.path().join("report-shard-adapter.py"),
                 super::super::shard_adapter(),
             )?;
+            fs::write(
+                tmp.path().join("report-facet-adapter.py"),
+                super::super::facet_adapter(),
+            )?;
             assert!(Command::new("python3")
                 .args(["-I", "-B"])
                 .arg(script)
@@ -561,6 +590,24 @@ mod native {
                 .unwrap_err()
                 .to_string()
                 .contains("assembled"));
+            Ok(())
+        }
+
+        #[test]
+        fn only_replace_the_bound_member_request() -> Result<()> {
+            let base = [vec![b'a'; 6_615], vec![b'b'; 465], vec![b'c'; 7]].concat();
+            let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+            let expected = [
+                &base[..6_615],
+                super::super::facet_adapter().as_bytes(),
+                b"ccccccc",
+            ]
+            .concat();
+            assert_eq!(adapt_facets(&base, &sha(&base), &sha(&expected))?, expected);
+            assert!(adapt_facets(&base, FACET_INPUT, &sha(&expected)).is_err());
+            assert!(adapt_facets(&base, &sha(&base), FACET_OUTPUT).is_err());
+            let short = &base[..7_080];
+            assert!(adapt_facets(short, &sha(short), &sha(&expected)).is_err());
             Ok(())
         }
 

@@ -77,8 +77,8 @@ jobs:
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin build-report-worker --bin package-report-worker
 
           # Fetch the two exact source trees used by the offline builder.
-          worker_revision=c9244bdd9f1134b5d4d4c55779a96fb60d4e733a
-          publication_revision=4809276f14969195139fd0c6aa6c37efeafb11ad
+          worker_revision=bb9309fc66b254440189c84b94e213d373ba389e
+          publication_revision=3b884061581f02d197ca127c003b297b0ad4a91f
           git fetch --depth=1 --no-tags origin "$worker_revision" "$publication_revision"
           prefetch="$RUNNER_TEMP/report-worker-prefetch"
           mkdir "$prefetch"

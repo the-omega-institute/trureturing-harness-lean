@@ -40,6 +40,7 @@ jobs:
           cargo +1.95.0 fmt --manifest-path "$manifest" --check
           cargo +1.95.0 test --release --locked --manifest-path "$manifest" --bins
           cargo +1.95.0 test --release --locked --manifest-path "$manifest" --test collect_reports
+          cargo +1.95.0 test --release --locked --manifest-path "$manifest" --test compiler_context
           cargo +1.95.0 build --release --locked --manifest-path "$manifest"
           bin="$CARGO_TARGET_DIR/release/trureturing-omega-audit-profile"
           (cd tools/omega-audit-profile && mise trust)

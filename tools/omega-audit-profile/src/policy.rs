@@ -439,3 +439,20 @@ pub fn compiler_unit_frame<'a>(
         "]".as_bytes(),
     ]
 }
+
+/// Context order is product, reference overlay, strict, hosted and audit.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Some(0usize)) == (stage == 1),
+    (result == Some(1usize)) == (stage == 2 || stage == 4),
+    (result == Some(2usize)) == (stage == 3),
+    (result == None::<usize>) == (stage == 0 || stage >= 5),
+    match result { Some(parent) => parent < stage, None => true },
+))]
+pub fn context_parent(stage: usize) -> Option<usize> {
+    match stage {
+        1 => Some(0),
+        2 | 4 => Some(1),
+        3 => Some(2),
+        _ => None,
+    }
+}

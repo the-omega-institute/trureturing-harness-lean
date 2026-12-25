@@ -1,5 +1,7 @@
 # Omega audit profile
 
+`compiler-context HOST` reads a planner request on stdin and returns the product, reference, strict, hosted and both backend digests. It binds the exact bytes of `HOST/Meta/tools-release.json` when present. Otherwise it reads each worker file under `HOST` and checks its SHA-256 against the embedded `src/worker-inputs.txt`. Missing or mismatched worker bytes cause exit 1 with a diagnostic and no output. Verus checks the parent relation for the five backends. Reading files, encoding JSON and computing digests are native operations.
+
 Pass the frozen compiler plan as the single path argument and an array of batches of unit keys on standard input. Each output row supplies the additional audit weight (`load`) and `audit_stage` and eligible `tail_weight` for the corresponding batch. An unknown unit fails the entire invocation with exit 2.
 
 The planner counts distinct owners for each backend and ordered basis. A basis-only unit uses its module as its basis. Load is the sum of import-group sizes plus the largest group size. The stage uses the largest hosted import group and the largest intersection of hosted and strict owners at a common basis. For mixed loads, the hosted and paired contributions must come from distinct bases. A stage-two batch with at least two heavy backend/workspace groups is eligible for the final surplus. Its tail weight counts the batch keys and the separate load of every workspace. The CLI consumes the planned comparisons. The worker and its receipts establish which audits finish.

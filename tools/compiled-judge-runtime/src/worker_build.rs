@@ -52,7 +52,7 @@ mod native {
     }
 
     const WORKER: Source = Source {
-        revision: "bb9309fc66b254440189c84b94e213d373ba389e",
+        revision: "bdadbf7a25550deb3807cbc835396f815bd39ce8",
         lock: "fda3a0425d0f07eca46a3f0b4c15357c7ce056860fa8f176558e3539253ac0ad",
         project: "tools/compiled-judge-runtime",
         paths: &["tools/compiled-judge-runtime"],

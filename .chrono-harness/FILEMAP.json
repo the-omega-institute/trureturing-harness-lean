@@ -932,31 +932,6 @@
       }
     },
     {
-      "path": "tests/frozen_refresh.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/frozen-refresh.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:frozen-refresh-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/frozen-refresh/src/main.rs",
-            "operation": "verify.frozen-refresh-policy"
-          }
-        ]
-      }
-    },
-    {
       "path": "tests/lean_toolchain.py",
       "owner": "host",
       "surface": "product",
@@ -3442,6 +3417,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/frozen-refresh/tests/membership.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/tests/refresh.rs"
         }
       ],
       "verification": {
@@ -3510,6 +3489,31 @@
     },
     {
       "path": "tools/frozen-refresh/tests/membership.rs",
+      "owner": "frozen-refresh-policy",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/tests/refresh.rs",
       "owner": "frozen-refresh-policy",
       "surface": "test",
       "cost": "unmeasured",

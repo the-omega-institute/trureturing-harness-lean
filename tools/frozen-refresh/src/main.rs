@@ -3,7 +3,7 @@
 mod policy;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
-    use crate::policy::{batch_size, module_segment};
+    use crate::policy::{batch_end, module_segment};
     use std::env;
     use std::fs;
     use std::io;
@@ -12,7 +12,7 @@ mod refresh {
     use std::process::Command;
 
     const STATE: &str = "Golden/Frozen/state";
-    const CLI: &str = "tools/StrataLint.Cli/bin/Release/net10.0/StrataLint.dll";
+    const LEDGER: &str = "trureturing-lean-deposit";
     const PRODUCER: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 
     fn invalid(entry: &Path) -> io::Error {
@@ -75,7 +75,7 @@ mod refresh {
         let version = std::str::from_utf8(&result.stdout)
             .map_err(io::Error::other)?
             .trim();
-        if !result.status.success() || version.is_empty() {
+        if !crate::policy::usable_pin(result.status.success(), version.as_bytes()) {
             return Err(io::Error::other(missing.to_owned()));
         }
         Ok(format!("http:{tool}@{version}"))
@@ -161,7 +161,7 @@ mod refresh {
         let reader = env::current_exe()?
             .canonicalize()?
             .with_file_name("libexec")
-            .join("trureturing-lean-deposit");
+            .join(LEDGER);
         let output = Command::new(reader)
             .arg("membership")
             .arg(module)
@@ -198,23 +198,22 @@ mod refresh {
             Err(error) => return Err(error),
         }
         paths.sort();
-        if !paths.is_empty() {
-            execute(Command::new("dotnet").args([
-                "build",
-                "tools/StrataLint.Cli/StrataLint.Cli.csproj",
-                "-c",
-                "Release",
-                "--nologo",
-            ]))?;
+        let mut end = batch_end(0, paths.len());
+        if end > 0 {
+            // The writer is selected independently of the silent membership
+            // reader. Resolve it once, before any preparation or ledger writes.
+            let root = env::current_dir()?;
+            let profile = root.join("Meta/research-deposit-ledger");
+            let writer = pin(&profile, LEDGER, "missing frozen annotation writer version")?;
+            let measurer = env::current_exe()?.canonicalize()?;
             let producer = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
-                .unwrap_or(env::current_dir()?.join(PRODUCER).into_os_string());
+                .unwrap_or_else(|| root.join(PRODUCER).into_os_string());
             let temporary = tempfile::Builder::new()
                 .prefix("frozen-refresh-")
                 .tempdir()?;
             let report = temporary.path().join("report.json");
             let mut start = 0;
-            while start < paths.len() {
-                let end = start + batch_size(paths.len() - start);
+            while start < end {
                 let batch = &paths[start..end];
                 let targets = batch
                     .iter()
@@ -252,21 +251,31 @@ mod refresh {
                         .arg(&report)
                         .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
                 )?;
-                let mut align = Command::new("dotnet");
+                // Run the profile's writer from the consumer checkout. Its
+                // measurement callback must re-enter this exact driver.
+                let mut align = Command::new("mise");
                 align
+                    .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                    .env("STRATALINT_FROZEN_REFRESH_MEASURER", &measurer)
+                    .arg("-C")
+                    .arg(&profile)
+                    .arg("exec")
+                    .arg(&writer)
+                    .args(["--", "/usr/bin/env", "-C"])
+                    .arg(&root)
+                    .arg(LEDGER)
                     .args([
-                        CLI,
                         "ledger-align",
                         "--refresh-annotations",
                         "--candidate-lean-report",
                     ])
-                    .arg(&report)
-                    .env("STRATALINT_LEAN_PRODUCER_DLL", &producer);
+                    .arg(&report);
                 for source in batch {
                     align.args(["--selector", source]);
                 }
                 execute(&mut align)?;
                 start = end;
+                end = batch_end(start, paths.len());
             }
         }
         println!("FROZEN_REFRESH_OK selectors={}", paths.len());
@@ -309,11 +318,9 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(any(test, verus_keep_ghost))]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn command_cases() -> &'static str {
-    include_str!("../../../tests/frozen_refresh.py")
-}
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/refresh.rs"]
+mod refresh_cases;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/measurement.rs"]
@@ -326,15 +333,12 @@ mod membership_cases;
 #[cfg(test)]
 mod admission_tests {
     #[test]
-    fn module_names_match_command_cases() {
-        for (prefix, expected) in [("VALID_SEGMENTS", true), ("INVALID_SEGMENTS", false)] {
-            let inputs = super::command_cases()
-                .lines()
-                .find_map(|line| line.strip_prefix(&format!("{prefix} = \"")))
-                .unwrap()
-                .strip_suffix('"')
-                .unwrap();
-            for name in inputs.split_whitespace() {
+    fn module_segment_boundaries() {
+        for (inputs, expected) in [
+            (&["A", "Z9", "A_b", "AZa09", "D5", "X_Frontier"][..], true),
+            (&["", "a", "0A", "_A", "A.z", "A-b", "Aé"][..], false),
+        ] {
+            for name in inputs {
                 assert_eq!(
                     super::policy::module_segment(name.as_bytes()),
                     expected,

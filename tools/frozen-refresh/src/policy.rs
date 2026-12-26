@@ -30,16 +30,29 @@ pub fn module_segment(bytes: &[u8]) -> bool {
     true
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(size => ensures
-    size <= 32 && size <= remaining && (size == 0) == (remaining == 0),
-    remaining <= 32 ==> size == remaining,
-    remaining > 32 ==> size == 32))]
-pub fn batch_size(remaining: usize) -> usize {
-    if remaining <= 32 {
-        remaining
+/// Resolve a writer only for a nonempty first batch. Subsequent batches
+/// start at the previous successful end, with no gap or overlap.
+#[cfg_attr(verus_keep_ghost, verus_spec(end => requires
+    start <= total,
+    ensures
+    start <= end <= total,
+    (end == start) == (start == total),
+    total - start <= 32 ==> end == total,
+    total - start > 32 ==> end == start + 32))]
+pub fn batch_end(start: usize, total: usize) -> usize {
+    if total - start <= 32 {
+        total
     } else {
-        32
+        start + 32
     }
+}
+
+/// Neither output from a failed lookup nor an empty version can select
+/// the ledger or the measurement reader.
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (success && version.len() > 0)))]
+pub fn usable_pin(success: bool, version: &[u8]) -> bool {
+    success && !version.is_empty()
 }
 
 /// Portable sources always require a boolean paired measurement from Lake.

@@ -1474,7 +1474,14 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
                 writeln!(activity, "{}", json!({"operation":"discover"})).unwrap()
             }
             "lake classified" | "reader restored" => {
-                for name in ["Helper", "D5.A", "Helper"] {
+                // Restore the reader with zero discoveries. The subsequent
+                // retry must replace this distinct record after a fault.
+                let discoveries: &[&str] = if case == "reader restored" {
+                    &[]
+                } else {
+                    &["Helper", "D5.A", "Helper"]
+                };
+                for name in discoveries {
                     writeln!(
                         activity,
                         "{}",
@@ -1832,7 +1839,12 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
         }));
         if code == 0 {
             let expected = if matches!(case, "lake classified" | "reader restored") {
-                json!({"classified_module_names":["D5.A","Helper"],"classified_modules":2,
+                let classes: &[&str] = if case == "reader restored" {
+                    &[]
+                } else {
+                    &["D5.A", "Helper"]
+                };
+                json!({"classified_module_names":classes,"classified_modules":classes.len(),
                     "compile_observation":"lake-build-captions",
                     "compiled_module_names":["D5.A","Helper","app"],"compiled_modules":3,
                     "extracted_module_names":["D5.A"],"extracted_modules":1,"selected_modules":1})

@@ -12,6 +12,7 @@ serde_json = "1"
 tempfile = "3"
 
 [dev-dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["process"] }
 
 [[test]]
@@ -20,6 +21,10 @@ harness = false
 
 [[test]]
 name = "prepared"
+harness = false
+
+[[test]]
+name = "writer"
 harness = false
 
 [lints.rust]

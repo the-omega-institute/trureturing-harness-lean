@@ -16,12 +16,30 @@ On success stdout contains the selector's ordered JSON list of `+Module` argumen
 
 Verus proves the membership decision for the supplied per-name observations and the inventory's path component, byte and required-match decisions. Rust supplies JSON decoding, grammar, order and equality checks, the union of names and the observations from the filesystem. The writer supplies a stable workspace and the pinned executable.
 
+## Scoped build under an existing writer
+
+The cache supervisor invokes `trureturing-report-prepare compile-scope-with-writer --targets ROOTS` in the physical staged checkout. Pass the whitespace-separated roots as one argument. Keep the workspace, common build lock and cache writer until this command exits. The preparer never acquires or releases these locks and requires no new file descriptor. Resolve the following executables before entry.
+
+| Variable | Required executable |
+| --- | --- |
+| `TRURETURING_COMPILER_PUBLICATION` | Absolute path to the publication tool supporting `lean-utility-input --with-scope --targets ROOTS` |
+| `LAKE_BIN` | Absolute path to the selected executable Lake |
+| `STRATALINT_LEAN_SCOPE_SELECTOR` | Absolute path to the Inspector supporting `--preparation-targets` |
+
+Children inherit the toolchain and Git environment with `FULL_BUILD=0`. Discovery ignores inherited scope and utility filenames. The preparer checks the registered roots before calling publication with sorted, unique names. It retains the first utility line including its newline and passes both JSON arrays, the roots and all registered report names to `leanInspector/reportScope` in `tools/lean-inspector-reg`. It checks the returned file and uses the same target selection as `--scope-targets`.
+
+Lake builds `leanInspector/inputDiscovery`, `leanInspector/reportInspector`, `leanInspector/reportWorkspace` and the selected module targets. The build and recorder share the same private `STRATALINT_INSPECTOR_SCOPE_FILE` and `STRATALINT_INSPECTOR_UTILITY_INPUT` until the reader terminates. Recording is mandatory. The later report facet owns report formatting and module inputs.
+
+Publication and discovery replay failed output to stderr in stdout then stderr order, with text decoding and newline normalization. Selector diagnostics pass through. Lake build stdout and stderr stay separate for the supervisor. A failed stage stops the request with its exit code or 128 plus its signal. Usage errors return 64. Launch, data and recording failures return 2. Only a verified, published receipt returns 0.
+
+The production Verus policy checks the stage transition and preservation of failed status. Rust supplies the actual subprocess results and file observations. The Rust process tests use doubles for all external tools. Installed package selection, real Lake inputs and supervisor activation require their own verification.
+
 ## Recording prepared programs
 
-After a successful scoped build, the writer runs `trureturing-report-prepare record-prepared` in the same physical repository root. Keep the staged workspace, the toolchain environment and the cache writer alive until it returns. The command uses `LEAN` (or `lean` on PATH) with `--print-prefix`. It starts the built `reportWorkspace` only after checking the executable, its Lake trace, its hash sidecar and its byte digest. The reader receives the Inspector Reg workspace and toolchain root as separate arguments. Each query and response is one line of JSON.
+The scoped writer calls the recorder directly. For an already prepared build, `trureturing-report-prepare record-prepared` invokes the same recorder from the physical repository root. Keep the staged workspace, the toolchain environment and the cache writer alive until it returns. The command uses `LEAN` (or `lean` on PATH) with `--print-prefix`. It starts the built `reportWorkspace` only after checking the executable, its Lake trace, its hash sidecar and its byte digest. The reader receives the Inspector Reg workspace and toolchain root as separate arguments. Each query and response is one line of JSON.
 
 The reader supplies module locations, compiled headers, file hashes and the compiler and native build settings. The recorder verifies source and compiler artifacts, import order, native object and link evidence for reportWorkspace, reportInspector and inputDiscovery. An ordinary trace must also match its labels. For a synthetic trace the recorder reconstructs the expected dependency hash. Only a matching file identity and output hash can skip a fresh digest of reportInspector or inputDiscovery. The reader itself always gets a fresh byte check.
 
 Success returns 0 without a result on stdout. Once the reader exits successfully and the observed inputs remain current, the recorder atomically replaces `.lake/build/lean-inspector/producer/report-program-hashes.json` with those two records. A failed check, reader or publication returns 2 with a diagnostic on stderr. The previous memo remains in place. An absent or unreadable memo causes fresh verification.
 
-Verus checks the Lake hash alphabet, import mode, ordinary and synthetic trace decisions, eligibility for a memo hit and the final publication gate. The caller supplies the stable workspace and pinned compiler. The OS supplies file stamps and atomic rename. Rust performs JSON decoding, file and process I/O, ordered trace reconstruction and hash calculations. The writer must still route the full build through this operation before enabling a new host selection.
+Verus checks the Lake hash alphabet, import mode, ordinary and synthetic trace decisions, eligibility for a memo hit and the final publication gate. The caller supplies the stable workspace and pinned compiler. The OS supplies file stamps and atomic rename. Rust performs JSON decoding, file and process I/O, ordered trace reconstruction and hash calculations. The public entry remains on its installed cache path until supervisor integration.

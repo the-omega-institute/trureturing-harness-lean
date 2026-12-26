@@ -123,20 +123,6 @@ fn descriptor<'a>(value: &'a Value, suffix: &str) -> Option<&'a str> {
         .filter(|s| valid_hash(s))
 }
 
-fn native_trace(s: &mut Session, path: &Path, compiler: bool) -> Result<Value> {
-    let resolved = path
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !resolved.starts_with(&s.root) {
-        return Err(format!(
-            "native program input outside prepared workspace: {}",
-            path.display()
-        )
-        .into());
-    }
-    s.metadata(path, compiler)
-}
-
 pub(crate) fn verify(
     s: &mut Session,
     program: &str,
@@ -152,7 +138,6 @@ pub(crate) fn verify(
     let config: NativeConfig = serde_json::from_value(response)?;
     let target = executable.canonicalize()?;
     if config.root != module
-        || !target.starts_with(&s.root)
         || !s
             .root
             .join(&config.file)
@@ -177,11 +162,11 @@ pub(crate) fn verify(
         let c = native_caption(&s.root, c_file, &mut captions)?;
         let obj = native_caption(&s.root, obj_file, &mut captions)?;
         let compiler_trace = s.olean(name)?.with_extension("trace");
-        let compiler = native_trace(s, &compiler_trace, true)?;
+        let compiler = s.metadata(&compiler_trace, true)?;
         let c_hash = descriptor(&compiler["outputs"]["c"], ".c")
             .ok_or_else(|| format!("missing Lean C output descriptor for {name}"))?;
         let trace = s.root.join(format!("{obj}.trace"));
-        let object = native_trace(s, &trace, false)?;
+        let object = s.metadata(&trace, false)?;
         let expected = json!([
             [format!("{name}:c"), [[c, c_hash], lean]],
             lean,

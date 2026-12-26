@@ -3932,6 +3932,35 @@
       }
     },
     {
+      "path": "tools/report-prepare/src/writer.rs",
+      "owner": "report-prepare",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-prepare.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-prepare-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-prepare/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-prepare/src/main.rs",
+            "operation": "verify.report-prepare-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/report-prepare/src/compiler.rs",
       "owner": "report-prepare",
       "surface": "product",
@@ -4103,6 +4132,31 @@
     },
     {
       "path": "tools/report-prepare/tests/prepared.rs",
+      "owner": "report-prepare-policy",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-prepare.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-prepare-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-prepare/src/main.rs",
+            "operation": "verify.report-prepare-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/report-prepare/tests/writer.rs",
       "owner": "report-prepare-policy",
       "surface": "test",
       "cost": "unmeasured",

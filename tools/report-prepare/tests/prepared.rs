@@ -176,6 +176,7 @@ fn event(line: &str) {
 }
 
 fn response(root: &Path, request: Value, case: &str) -> Value {
+    let modern = case.starts_with("modern");
     let query = request.as_array().unwrap();
     let op = query[0].as_str().unwrap();
     let arg = || query[1].as_str().unwrap();
@@ -191,6 +192,11 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
         }
         "lookup" | "compiler-config" => {
             let module = arg();
+            if module == "Init" && modern {
+                assert_eq!(op, "lookup");
+                event("lookup Init");
+                return json!({"workspace":false,"target":false,"source":null,"olean":null});
+            }
             assert!(PROGRAMS.iter().any(|&(_, m)| module == m));
             event(&format!("{op} {module}"));
             if op == "lookup" {
@@ -198,9 +204,10 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
                 json!({"workspace":true, "target":true, "source":source(root,module),
                        "olean":olean(root,module)})
             } else {
-                assert_eq!(request, json!(["compiler-config", module, false]));
+                let full = modern && module == "Inspector";
+                assert_eq!(request, json!(["compiler-config", module, full]));
                 json!([
-                    null,
+                    full.then(|| hex(PLATFORM)),
                     [
                         hex(LEAN),
                         hex(NIL),
@@ -219,7 +226,17 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
                 .find(|&(_, m)| olean(root, m) == Path::new(arg()))
                 .unwrap();
             event(&format!("header {module}"));
-            json!([false, []])
+            if modern && module == "Inspector" {
+                json!([
+                    true,
+                    [
+                        ["Init", false, false, false],
+                        ["ReportWorkspace", true, false, false]
+                    ]
+                ])
+            } else {
+                json!([false, []])
+            }
         }
         "hashes" => {
             assert_eq!(query.len(), 3);
@@ -235,6 +252,11 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
                                 path == source(root, module)
                             } else {
                                 path == olean(root, module)
+                                    || (modern
+                                        && module == "Inspector"
+                                        && PARTS.iter().any(|ext| {
+                                            path == olean(root, module).with_extension(ext)
+                                        }))
                                     || (program != "reportWorkspace"
                                         && path == binary(root, program))
                             }),
@@ -261,7 +283,13 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
                 .into_iter()
                 .find(|&(name, _)| name == program)
                 .unwrap();
-            assert_eq!(request, json!(["native-config", program, []]));
+            let extra = modern && module == "Inspector";
+            let deps = if extra {
+                vec!["ReportWorkspace"]
+            } else {
+                vec![]
+            };
+            assert_eq!(request, json!(["native-config", program, deps]));
             event(&format!("native-config {program}"));
             let c = c_file(root, module);
             let mut objects = json!([[
@@ -271,6 +299,16 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
                 FLAGS,
                 hex(C_ARGS)
             ]]);
+            if extra {
+                let f = c_file(root, "ReportWorkspace");
+                objects.as_array_mut().unwrap().push(json!([
+                    "ReportWorkspace",
+                    f,
+                    f.with_extension("c.o.export"),
+                    FLAGS,
+                    hex(C_ARGS)
+                ]));
+            }
             if case == "missing root object" && program == "reportInspector" {
                 objects = json!([]);
             }
@@ -292,6 +330,9 @@ fn shim(lean: bool) {
     let root = PathBuf::from(env::var_os("HOST").unwrap());
     let prefix = root.join("tool chain");
     let case = env::var("CASE").unwrap();
+    if case.starts_with("writer ") {
+        inputs();
+    }
     assert_eq!(env::current_dir().unwrap(), root);
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     if lean {
@@ -315,9 +356,12 @@ fn shim(lean: bool) {
         }
         emit(reply);
     }
+    if case.starts_with("writer ") {
+        inputs();
+    }
     event("EOF");
     match case.as_str() {
-        "reader exit" => process::exit(37),
+        "reader exit" | "writer reader exit" => process::exit(37),
         "trailing reply" => emit(json!([])),
         "config changed" => write(&root.join(REG).join(".lake/package-overrides.json"), b"[]"),
         _ => (),
@@ -346,7 +390,7 @@ fn expected_memo(root: &Path) -> String {
     )
 }
 
-fn check_events(root: &Path, events: &[&str], rehashed: &[&str]) {
+fn check_events(root: &Path, events: &[&str], rehashed: &[&str], case: &str) {
     assert!(events.starts_with(&["prefix", "reader", "configuration-files"]));
     assert_eq!(events.last(), Some(&"EOF"));
     let mut expected = Vec::new();
@@ -360,6 +404,12 @@ fn check_events(root: &Path, events: &[&str], rehashed: &[&str]) {
                 "hash {}",
                 file.strip_prefix(root).unwrap().display()
             ));
+        }
+    }
+    if case.starts_with("modern") {
+        expected.push("lookup Init".to_owned());
+        for ext in PARTS {
+            expected.push(format!("hash {BUILD}/lib/lean/Inspector.{ext}"));
         }
     }
     for name in rehashed {
@@ -377,7 +427,7 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
     let dir = root.join(BUILD);
     let memo = dir.join(MEMO);
     let snapshot = || {
-        memo.exists()
+        memo.is_file()
             .then(|| (memo_record(&memo), fs::read(&memo).unwrap()))
     };
     let before = snapshot();
@@ -386,17 +436,35 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
     let candidate = env::var_os("REPORT_PREPARE_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-report-prepare").into());
     let start = Instant::now();
-    let result = Command::new(fs::canonicalize(candidate).unwrap())
-        .arg("record-prepared")
-        .current_dir(root)
+    let mut cmd = Command::new(fs::canonicalize(candidate).unwrap());
+    cmd.current_dir(root)
         .env_clear()
         .env("HOST", root)
         .env("PATH", root.join("empty"))
         .env("LEAN", root.join("tool chain/bin/lean"))
-        .env("CASE", case)
-        .output()
-        .unwrap();
+        .env("CASE", case);
+    let writer = case.starts_with("writer ");
+    if writer {
+        let double = env::current_exe().unwrap();
+        cmd.args(["compile-scope-with-writer", "--targets", "A"])
+            .env("TRURETURING_COMPILER_PUBLICATION", &double)
+            .env("LAKE_BIN", &double)
+            .env("STRATALINT_LEAN_SCOPE_SELECTOR", &double)
+            .env("FULL_BUILD", "1")
+            .env(SCOPE, "old")
+            .env(UTILITY, "old");
+    } else {
+        cmd.arg("record-prepared");
+    }
+    let result = cmd.output().unwrap();
     let elapsed = start.elapsed();
+    if writer {
+        let paths = root.join("build-inputs");
+        for path in fs::read_to_string(&paths).unwrap().lines() {
+            assert!(!Path::new(path).exists(), "leaked {path}");
+        }
+        fs::remove_file(paths).unwrap();
+    }
     let log = fs::read_to_string(log).unwrap();
     let events: Vec<_> = log.lines().collect();
     let code = if rehashed.is_some() { 0 } else { 2 };
@@ -413,7 +481,7 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
             expected_memo(root),
             "{case}"
         );
-        check_events(root, &events, executables);
+        check_events(root, &events, executables, case);
     } else {
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(
@@ -422,10 +490,15 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
         );
         assert_eq!(snapshot(), before, "{case}");
         match case {
-            "bootstrap mismatch" => assert!(events.is_empty()),
+            "bootstrap mismatch" | "writer stale" => assert!(events.is_empty()),
             "prefix failure" => assert_eq!(events, ["prefix"]),
             "early EOF" => assert_eq!(events, ["prefix", "reader", "configuration-files"]),
-            "reader exit" | "trailing reply" | "config changed" => check_events(root, &events, &[]),
+            "writer rename" => {
+                check_events(root, &events, &["reportInspector", "inputDiscovery"], case)
+            }
+            "writer reader exit" | "reader exit" | "trailing reply" | "config changed" => {
+                check_events(root, &events, &[], case)
+            }
             "missing root object" | "missing C descriptor" | "relabelled object" => {
                 assert!(
                     events.contains(&"native-config reportInspector"),
@@ -452,7 +525,12 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
             "{case}"
         );
     }
-    println!("record-prepared {case} exit={code} elapsed={elapsed:?}");
+    let entry = if writer {
+        "compile-scope-with-writer"
+    } else {
+        "record-prepared"
+    };
+    println!("{entry} {case} exit={code} elapsed={elapsed:?}");
 }
 
 fn damaged(root: &Path, case: &str, file: &Path, bytes: &[u8]) {
@@ -467,6 +545,9 @@ fn main() {
     let command = PathBuf::from(env::args_os().next().unwrap());
     if command.ends_with("lean") || command.ends_with("reportWorkspace") {
         return shim(command.ends_with("lean"));
+    }
+    if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"writer ")) {
+        return build_tool();
     }
     let temp = tempfile::Builder::new()
         .prefix("prepared report ")
@@ -597,4 +678,175 @@ fn main() {
     }
     fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap();
     check(root, "restored", Some(&[]));
+    exercise_writer(root);
+    modern_trace(root);
+}
+
+const UTILITY: &str = "STRATALINT_INSPECTOR_UTILITY_INPUT";
+const SCOPE: &str = "STRATALINT_INSPECTOR_SCOPE_FILE";
+
+fn selected() -> String {
+    let rows = json!([{"module":"A","source_path":"A.lean","imports":[]}]);
+    json!({"roots":["A"],"modules":rows,"dependencies":rows}).to_string() + "\n"
+}
+
+fn inputs() {
+    let read = |key: &str| fs::read_to_string(env::var_os(key).unwrap()).unwrap();
+    assert_eq!(read(UTILITY), "[ ]\n");
+    assert_eq!(read(SCOPE), selected());
+    assert_eq!(env::var("FULL_BUILD").unwrap(), "0");
+    let paths = [SCOPE, UTILITY]
+        .map(|key| env::var(key).unwrap())
+        .join("\n");
+    assert_eq!(fs::read_to_string("build-inputs").unwrap(), paths);
+    let lock = fs::File::open("writer.lock").unwrap();
+    assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+}
+
+fn build_tool() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "-d") && args[2] == "--log-level=error" {
+        assert_eq!(args.last().unwrap(), "+A");
+        fs::write(
+            "build-inputs",
+            [SCOPE, UTILITY]
+                .map(|key| env::var(key).unwrap())
+                .join("\n"),
+        )
+        .unwrap();
+        inputs();
+        if env::var("CASE").unwrap() == "writer stale" {
+            fs::write(env::var_os(SCOPE).unwrap(), "{}").unwrap();
+        }
+        return;
+    }
+    assert!(env::var_os(SCOPE).is_none() && env::var_os(UTILITY).is_none());
+    match args[0].as_str() {
+        "lean-utility-input" => print!("[ ]\n[]\n"),
+        "-d" => fs::write(&args[6], selected()).unwrap(),
+        "--preparation-targets" => println!(r#"["+A"]"#),
+        _ => panic!("unexpected writer invocation {args:?}"),
+    }
+}
+
+fn exercise_writer(root: &Path) {
+    let declaration = "lean-report-inputs.json";
+    let loader = "tools/scripts/report/lean-report-selection.py";
+    for file in [loader, "A.lean"] {
+        write(&root.join(file), b"");
+    }
+    let files = |names: &[&str]| json!({"include":names.iter().map(|p|json!({"pattern":p,"optional":false})).collect::<Vec<_>>(),"exclude":[]});
+    write(&root.join(declaration),json!({
+        "schema_version":1,"report_modules":files(&["A.lean"]),
+        "inspector_sources":files(&[]),"config_inputs":files(&[]),
+        "producer_scopes":{"lean-report":files(&[declaration,loader]),"scribe-content":files(&[])}
+    }).to_string());
+    let memo = root.join(BUILD).join(MEMO);
+    let old = root.join("original");
+    fs::rename(&memo, &old).unwrap();
+    let parent = fs::File::create_new(root.join("writer.lock")).unwrap();
+    parent.try_lock().unwrap();
+    check(
+        root,
+        "writer cold",
+        Some(&["reportInspector", "inputDiscovery"]),
+    );
+    check(root, "writer stale", None);
+    check(root, "writer reader exit", None);
+    check(root, "writer recovery", Some(&[]));
+    // A directory at the destination forces a real failure of the final rename.
+    let prior = root.join("before-rename");
+    fs::rename(&memo, &prior).unwrap();
+    write(&memo.join("sentinel"), b"preserve");
+    check(root, "writer rename", None);
+    assert_eq!(fs::read(memo.join("sentinel")).unwrap(), b"preserve");
+    fs::rename(&memo, root.join("saved-directory")).unwrap();
+    fs::rename(&prior, &memo).unwrap();
+    check(root, "writer restored", Some(&[]));
+    parent.unlock().unwrap();
+}
+
+// Change one root to an ordinary five-part module. Use a second known
+// program as the workspace dependency and an untracked toolchain import.
+const PARTS: [&str; 4] = ["olean.server", "olean.private", "ir.sig", "ir"];
+
+fn modern_trace(root: &Path) {
+    let module = "Inspector";
+    let dep = "ReportWorkspace";
+    let path = olean(root, module);
+    let extra = PARTS.map(|suffix| {
+        let part = path.with_extension(suffix);
+        write(&part, suffix);
+        format!("{}.{suffix}", file_hash(&part))
+    });
+    let art = mix(&[digest(&fs::read(olean(root, dep)).unwrap())]);
+    let libs = mix(&[NIL; 4]);
+    let src = digest(&fs::read(source(root, module)).unwrap());
+    let name = digest(module.as_bytes());
+    let compiler = mix(&[
+        mix(&[mix(&[NIL]), mix(&[NIL, art])]),
+        libs,
+        PLATFORM,
+        LEAN,
+        src,
+        NIL,
+        2,
+        name,
+        3,
+        4,
+    ]);
+    let trace = path.with_extension("trace");
+    let old: Value = serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
+    let input = json!([
+        [
+            "deps",
+            [
+                ["extra", hex(mix(&[NIL]))],
+                [
+                    "imports",
+                    [
+                        ["ReportWorkspace transitive imports (public)", hex(NIL)],
+                        ["ReportWorkspace:importArts", hex(art)]
+                    ]
+                ]
+            ]
+        ],
+        ["libs", hex(libs)],
+        platform_row(),
+        lean_row(),
+        ["Inspector.lean", hex(src)],
+        ["options", hex(NIL)],
+        ["mode", hex(2)],
+        ["Module.name: Inspector", hex(name)],
+        ["package", hex(3)],
+        ["args", hex(4)]
+    ]);
+    let full = json!({"schemaVersion":"2025-09-10", "log":[], "synthetic":false,
+        "depHash":hex(compiler),"inputs":input,
+        "outputs":{"m":true,"o":[old["outputs"]["o"][0],extra[0],extra[1]],
+            "rs":extra[2],"r":extra[3],"c":old["outputs"]["c"]}});
+    write(&trace, full.to_string());
+    let link = binary(root, "reportInspector").with_extension("trace");
+    let mut document: Value = serde_json::from_slice(&fs::read(&link).unwrap()).unwrap();
+    document["depHash"] = json!(link_hash(&[
+        digest(b"object Inspector"),
+        digest(b"object ReportWorkspace")
+    ]));
+    write(&link, document.to_string());
+    check(root, "modern", Some(&[]));
+    damaged(
+        root,
+        "modern private",
+        &path.with_extension("olean.private"),
+        b"stale",
+    );
+    damaged(
+        root,
+        "modern edge",
+        &trace,
+        full.to_string()
+            .replace("ReportWorkspace:importArts", "Other:importArts")
+            .as_bytes(),
+    );
+    check(root, "modern restored", Some(&[]));
 }

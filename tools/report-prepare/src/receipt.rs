@@ -40,13 +40,16 @@ impl Stamp {
         ))
     }
 
-    fn record(self, digest: &str) -> Value {
-        json!([[self.0, self.1, self.2, self.3, self.4], digest])
+    fn record(self, digest: &str) -> Result<Value> {
+        Ok(serde_json::to_value((
+            (self.0, self.1, self.2, self.3, self.4),
+            digest,
+        ))?)
     }
 }
 
 #[derive(Default)]
-struct Snapshot(BTreeMap<PathBuf, Option<Stamp>>);
+pub(crate) struct Snapshot(BTreeMap<PathBuf, Option<Stamp>>);
 
 impl Snapshot {
     fn observe(&mut self, path: &Path, optional: bool) -> Result<Option<Stamp>> {
@@ -61,12 +64,16 @@ impl Snapshot {
         Ok(current)
     }
 
+    pub(crate) fn track(&mut self, path: &Path) -> Result<()> {
+        self.required(path).map(|_| ())
+    }
+
     fn required(&mut self, path: &Path) -> Result<Stamp> {
         self.observe(path, false)?
             .ok_or_else(|| "missing program input".into())
     }
 
-    fn unchanged(&self) -> Result<bool> {
+    pub(crate) fn unchanged(&self) -> Result<()> {
         for (path, seen) in &self.0 {
             match Stamp::of(path) {
                 Ok(st) if Some(st) == *seen => (),
@@ -74,7 +81,7 @@ impl Snapshot {
                 _ => return Err(format!("changed program input: {}", path.display()).into()),
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     fn metadata(&mut self, path: &Path, compiler: bool) -> Result<Value> {
@@ -133,11 +140,18 @@ impl Drop for Reader {
 }
 
 impl Reader {
-    fn start(root: &Path, program: &Path) -> Result<Self> {
+    fn start(root: &Path, program: &Path, inputs: &[(&str, &Path)]) -> Result<Self> {
         let lean = std::env::var_os("LEAN")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "lean".into());
-        let prefix = Command::new(lean)
+        let configure = |cmd: &mut Command| {
+            if !inputs.is_empty() {
+                cmd.env("FULL_BUILD", "0").envs(inputs.iter().copied());
+            }
+        };
+        let mut lean = Command::new(lean);
+        configure(&mut lean);
+        let prefix = lean
             .arg("--print-prefix")
             .current_dir(root)
             .stdin(Stdio::null())
@@ -160,7 +174,9 @@ impl Reader {
             libraries.push(":");
             libraries.push(previous);
         }
-        let mut child = Command::new(program)
+        let mut workspace = Command::new(program);
+        configure(&mut workspace);
+        let mut child = workspace
             .current_dir(root)
             .arg(root.join("tools/lean-inspector-reg").canonicalize()?)
             .arg(sysroot)
@@ -222,8 +238,7 @@ impl Session {
         self.reader.read()
     }
     pub fn track(&mut self, path: &Path) -> Result<()> {
-        self.snapshot.required(path)?;
-        Ok(())
+        self.snapshot.track(path)
     }
     pub fn metadata(&mut self, path: &Path, compiler: bool) -> Result<Value> {
         self.snapshot.metadata(path, compiler)
@@ -276,7 +291,7 @@ fn memo_bytes(entries: &BTreeMap<&str, Value>) -> Result<Vec<u8>> {
     Ok((encoded.replace(',', ", ").replace(':', ": ") + "\n").into_bytes())
 }
 
-pub(crate) fn record() -> Result<()> {
+pub(crate) fn record(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result<()> {
     let root = std::env::current_dir()?.canonicalize()?;
     let dir = root.join(DIR);
     let bin = dir.join("bin");
@@ -285,7 +300,6 @@ pub(crate) fn record() -> Result<()> {
         .ok()
         .and_then(|b| lake::parse(&b).ok())
         .unwrap_or(Value::Null);
-    let mut snapshot = Snapshot::default();
     snapshot.required(&root.join("lean-toolchain"))?;
     let workspace = bin.join("reportWorkspace");
     let bootstrap = snapshot.executable(&workspace)?;
@@ -294,7 +308,7 @@ pub(crate) fn record() -> Result<()> {
     if !policy::program_matched(true, false, bootstrap["outputs"] == digest) {
         return Err("workspace reader bytes differ from their Lake trace".into());
     }
-    let reader = Reader::start(&root, &workspace)?;
+    let reader = Reader::start(&root, &workspace, inputs)?;
     let mut session = Session {
         root,
         snapshot,
@@ -325,7 +339,7 @@ pub(crate) fn record() -> Result<()> {
             let expected = trace["outputs"]
                 .as_str()
                 .ok_or("missing executable digest")?;
-            let record = session.snapshot.required(&path)?.record(expected);
+            let record = session.snapshot.required(&path)?.record(expected)?;
             let cached = old.get(name) == Some(&record);
             let fresh =
                 !cached && session.hashes(std::slice::from_ref(&path), &[])?.0[0] == expected;
@@ -342,15 +356,14 @@ pub(crate) fn record() -> Result<()> {
         .tempfile_in(&dir)?;
     pending.write_all(&memo_bytes(&records)?)?;
     pending.flush()?;
-    if !policy::publish_programs(
-        verified,
-        records.len(),
-        reader_success,
-        session.snapshot.unchanged()?,
-    ) {
+    let stable = session.snapshot.unchanged();
+    if !policy::publish_programs(verified, records.len(), reader_success, stable.is_ok()) {
+        stable?;
         return Err("incomplete prepared program verification".into());
     }
-    pending.persist(&memo)?;
+    // PersistError owns the temporary file. Release it here, before the
+    // CLI exits with the I/O error and skips destruction of its arguments.
+    pending.persist(&memo).map_err(|failure| failure.error)?;
     Ok(())
 }
 
@@ -364,7 +377,7 @@ mod tests {
         let path = dir.path().join("package-overrides.json");
         let mut absent = Snapshot::default();
         assert!(absent.observe(&path, true)?.is_none());
-        assert!(absent.unchanged()?);
+        absent.unchanged()?;
         fs::write(&path, b"[]")?;
         assert!(absent.unchanged().is_err());
         let mut present = Snapshot::default();
@@ -376,7 +389,7 @@ mod tests {
         assert!(present.unchanged().is_err());
         let mut restored = Snapshot::default();
         restored.required(&path)?;
-        assert!(restored.unchanged()?);
+        restored.unchanged()?;
         Ok(())
     }
 
@@ -389,7 +402,7 @@ mod tests {
             1_724_000_001_999_999_999,
             1_724_000_002_000_000_001,
         );
-        let record = stamp.record("aaaabbbbccccdddd");
+        let record = stamp.record("aaaabbbbccccdddd")?;
         let entries = BTreeMap::from([
             ("reportInspector", record.clone()),
             ("inputDiscovery", record),

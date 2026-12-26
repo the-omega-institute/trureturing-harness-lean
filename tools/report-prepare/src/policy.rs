@@ -141,3 +141,37 @@ pub fn import_kind(modern: bool, meta: bool, all: bool) -> ImportKind {
 pub fn native_matches(hash_matches: bool, synthetic: bool, empty: bool, same_tree: bool) -> bool {
     hash_matches && if synthetic { empty } else { same_tree }
 }
+
+/// A failed child ends the writer request immediately. The recorder is only
+/// reachable after all four successful results, in order.
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Utility,
+    Discovery,
+    Selector,
+    Build,
+    Record,
+    Failed(i32),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    code != 0 ==> next == Phase::Failed(code),
+    code == 0 ==> next == match current {
+        Phase::Utility => Phase::Discovery,
+        Phase::Discovery => Phase::Selector,
+        Phase::Selector => Phase::Build,
+        Phase::Build => Phase::Record,
+        _ => current,
+    }))]
+pub fn after(current: Phase, code: i32) -> Phase {
+    if code != 0 {
+        return Phase::Failed(code);
+    }
+    match current {
+        Phase::Utility => Phase::Discovery,
+        Phase::Discovery => Phase::Selector,
+        Phase::Selector => Phase::Build,
+        Phase::Build => Phase::Record,
+        _ => current,
+    }
+}

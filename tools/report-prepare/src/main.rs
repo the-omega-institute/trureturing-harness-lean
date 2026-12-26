@@ -13,6 +13,10 @@ mod policy;
 #[path = "../tests/prepared.rs"]
 mod prepared;
 mod receipt;
+mod report;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/report.rs"]
+mod report_tests;
 mod scope;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/scope_targets.rs"]
@@ -154,6 +158,15 @@ fn main() {
         third.as_deref(),
         args.next(),
     ) {
+        (Some("build-scoped-reports"), Some(roots), Some(dir), Some(work))
+            if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
+        {
+            report::run(
+                roots,
+                std::path::Path::new(dir),
+                std::path::Path::new(&work),
+            )
+        }
         (Some("discover-report-scope"), Some(roots), Some(dir), None)
             if valid(roots) && valid(dir) =>
         {
@@ -181,7 +194,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK");
             std::process::exit(64);
         }
     };
@@ -189,7 +202,10 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(error) => {
             use std::io::Write;
-            let label = if first.as_deref() == Some(std::ffi::OsStr::new("discover-report-scope")) {
+            let label = if matches!(
+                first.as_deref().and_then(std::ffi::OsStr::to_str),
+                Some("discover-report-scope" | "build-scoped-reports")
+            ) {
                 "lean-report-scoped"
             } else {
                 "lean-report build"

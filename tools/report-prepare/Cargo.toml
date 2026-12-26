@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 regex = "1"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "system"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -33,6 +33,10 @@ harness = false
 
 [[test]]
 name = "discovery"
+harness = false
+
+[[test]]
+name = "report"
 harness = false
 
 [lints.rust]

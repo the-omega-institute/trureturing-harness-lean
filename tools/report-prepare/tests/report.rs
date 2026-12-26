@@ -1,0 +1,464 @@
+#![cfg(not(verus_keep_ghost))]
+//! Only the preparer is real. This binary supplies both external observations.
+use rustix::io::{fcntl_setfd, FdFlags};
+use rustix::process::{getpid, kill_process, Signal};
+use serde_json::{json, Value};
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{symlink, FileExt};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::time::Instant;
+const SELECTOR: &str = "trureturing-scoped-report";
+const SCOPE: &str = "selected-modules.json";
+const UTILITY: &str = "utility-input.json";
+const RESULT: &str = "captured-inputs.json";
+const LOGS: [(&str, &str); 3] = [
+    ("STRATALINT_INSPECTOR_MODULE_WORK", "module-work.jsonl"),
+    ("STRATALINT_INSPECTOR_ACTIVITY", "native-work.jsonl"),
+    ("STRATALINT_INSPECTOR_PHASES", "native-phases.jsonl"),
+];
+
+fn scope() -> Value {
+    let row = json!({"module":"D5.A","source_path":"D5/A.lean","imports":[]});
+    let other = json!({"module":"Helper","source_path":"Helper.lean","imports":[]});
+    json!({"roots":["D5.A"],"modules":[row],"dependencies":[row,other]})
+}
+fn utilities() -> Value {
+    json!([{"modulePath":"D5/A.lean","claimGid":"a","claimModule":"D5.A","claimSelector":"c","claimSourcePath":"D5/A.lean","claimSourceSha256":"abc","resultGid":"b","resultModule":"D5.A","resultSelector":"r"}])
+}
+fn requested_utilities() -> Value {
+    let mut rows = utilities();
+    let mut outside = rows[0].clone();
+    outside["modulePath"] = json!("D5/Z.lean");
+    rows.as_array_mut().unwrap().push(outside);
+    rows
+}
+fn execution() -> Value {
+    json!({"toolchain":"lean-toolchain","tools":["lake","lean"],"platform":["system","machine"],"environment":["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"]})
+}
+fn registration() -> Value {
+    let paths = |names: &[&str]| json!({"include":names.iter().map(|p|json!({"pattern":p,"optional":false})).collect::<Vec<_>>(),"exclude":[]});
+    json!({"schema_version":1,"report_execution":execution(),"report_modules":paths(&["D5/**/*.lean"]),"inspector_sources":paths(&[]),"dependency_sources":paths(&["Helper.lean"]),
+    "config_inputs":paths(&["lean-toolchain","inputs/*.txt"]),"producer_scopes":{"lean-report":paths(&["lean-report-inputs.json","tools/scripts/report/lean-report-selection.py"]),"scribe-content":paths(&[])}})
+}
+fn fixture(root: &Path, case: &str) {
+    for dir in [
+        "D5",
+        "tools/scripts/report",
+        "tools/lean-inspector-reg",
+        "inputs",
+        "discovery",
+        "fixed",
+        "bad",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in [
+        "lean-toolchain",
+        "inputs/config.txt",
+        "D5/A.lean",
+        "Helper.lean",
+        "tools/scripts/report/lean-report-selection.py",
+        "guard",
+    ] {
+        fs::write(root.join(file), "original").unwrap();
+    }
+    let mut manifest = registration();
+    if case == "no execution" {
+        manifest.as_object_mut().unwrap().remove("report_execution");
+    }
+    fs::write(root.join("lean-report-inputs.json"), manifest.to_string()).unwrap();
+    let input = root.join("discovery");
+    fs::write(input.join(SCOPE), scope().to_string() + "\n").unwrap();
+    fs::write(
+        input.join(UTILITY),
+        requested_utilities().to_string() + "\n",
+    )
+    .unwrap();
+    if case == "occupied" {
+        fs::create_dir(root.join("work")).unwrap();
+        fs::write(root.join("work/old"), "keep").unwrap();
+    }
+    if case == "bad utility" {
+        fs::write(input.join(UTILITY), r#"[{"modulePath":"x"}]"#).unwrap();
+    }
+    if case == "duplicate utility" {
+        let row = utilities()[0].clone();
+        fs::write(input.join(UTILITY), json!([row, row]).to_string()).unwrap();
+    }
+    if case == "linked scope" {
+        fs::rename(input.join(SCOPE), input.join("original")).unwrap();
+        symlink(input.join("original"), input.join(SCOPE)).unwrap();
+    }
+    fs::write(root.join("calls"), "").unwrap();
+}
+
+fn native_platform() -> Value {
+    #[cfg(target_os = "macos")]
+    return json!({"system":"Darwin","machine":if cfg!(target_arch="aarch64"){"arm64"}else{env::consts::ARCH}});
+    #[cfg(target_os = "linux")]
+    return json!({"system":"Linux","machine":env::consts::ARCH});
+}
+fn capture(root: &Path, case: &str, second: bool) {
+    assert_eq!(
+        env::args().skip(1).collect::<Vec<_>>(),
+        ["--capture-inputs", "--", root.to_str().unwrap()]
+    );
+    let data: Value = serde_json::from_reader(io::stdin()).unwrap();
+    let config = if second && case == "new config" {
+        json!(["inputs/config.txt", "inputs/new.txt", "lean-toolchain"])
+    } else {
+        json!(["inputs/config.txt", "lean-toolchain"])
+    };
+    assert_eq!(
+        data,
+        json!({
+           "scope": scope(), "utilities": requested_utilities(), "execution": execution(),
+           "platform": native_platform(), "config_inputs": config
+        })
+    );
+    if case
+        == if second {
+            "late failure"
+        } else {
+            "early failure"
+        }
+    {
+        eprintln!("capture diagnostic");
+        process::exit(23);
+    }
+    if case == "duplicate" {
+        print!(r#"{{"schema":"a","schema":"b"}}"#);
+        return;
+    }
+    if case == "malformed" {
+        println!("bad");
+        return;
+    }
+    let mut files = json!({});
+    for name in config
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .chain(["D5/A.lean", "Helper.lean"])
+    {
+        let fill = if fs::read_to_string(name).unwrap() == "original" {
+            "0"
+        } else {
+            "1"
+        };
+        files[name] = json!(fill.repeat(64));
+    }
+    let mut value = json!({"schema":"stratalint-scoped-lean-report-v2","report_format":"stratalint-raw-lean-report-v4","scope":scope(),"utilities":utilities(),"files":files,
+        "execution":{"platform":native_platform(),"tools":["lake","lean"],"toolchain":"lean-toolchain","environment":{"LEAN_PATH":"chosen","LEAN_SRC_PATH":"","LEAN_SYSROOT":"","ELAN_TOOLCHAIN":"","LEAN_OPTS":""}}});
+    match case {
+        "wrong scope" => value["scope"]["roots"] = json!(["X"]),
+        "wrong platform" => value["execution"]["platform"] = json!({}),
+        "empty files" => value["files"] = json!({}),
+        "missing utilities" => value["utilities"] = json!([]),
+        "upper digest" => value["files"]["D5/A.lean"] = json!("A".repeat(64)),
+        "alien utility" => value["utilities"] = requested_utilities(),
+        "bad digest" => value["files"]["D5/A.lean"] = json!("a"),
+        "missing key" => value["execution"]["environment"] = json!({}),
+        "missing config" | "swapped path" => {
+            let files = value["files"].as_object_mut().unwrap();
+            let digest = files.remove("inputs/config.txt").unwrap();
+            if case == "swapped path" {
+                files.insert("inputs/other.txt".into(), digest);
+            }
+        }
+        "wrong type" => value["files"] = json!(false),
+        "missing data" => value = json!({}),
+        "changed execution" if second => {
+            value["execution"]["environment"]["LEAN_PATH"] = json!("changed")
+        }
+        _ => (),
+    }
+    if second {
+        println!("{value:#}");
+    } else {
+        println!("{value}");
+    }
+}
+fn supervisor(root: &Path, case: &str) {
+    assert_eq!(
+        env::args().skip(1).collect::<Vec<_>>(),
+        [
+            "--host-root",
+            root.to_str().unwrap(),
+            "prebuilt",
+            "--",
+            root.join("lake").to_str().unwrap(),
+            "-d",
+            root.join("tools/lean-inspector-reg").to_str().unwrap(),
+            "build",
+            ":moduleReports"
+        ]
+    );
+    let input = root.join("discovery");
+    let work = root.join("work");
+    assert_eq!(env::var("FULL_BUILD").unwrap(), "0");
+    for (key, file) in [
+        ("STRATALINT_INSPECTOR_SCOPE_FILE", SCOPE),
+        ("STRATALINT_INSPECTOR_UTILITY_INPUT", UTILITY),
+    ] {
+        assert_eq!(Path::new(&env::var_os(key).unwrap()), input.join(file));
+    }
+    assert_eq!(
+        fs::read(work.join(SCOPE)).unwrap(),
+        fs::read(input.join(SCOPE)).unwrap()
+    );
+    for (key, file) in LOGS {
+        let path = work.join(file);
+        assert_eq!(Path::new(&env::var_os(key).unwrap()), path);
+        assert!(fs::read(&path).unwrap().is_empty());
+        fs::write(path, format!(r#"{{"activity":"{file}"}}"#)).unwrap();
+    }
+    if case == "restored" {
+        assert_eq!(fs::read("module.zip").unwrap(), b"cached");
+    } else {
+        fs::write("module.zip", "cached").unwrap();
+    }
+    println!("native stdout");
+    eprintln!("native stderr");
+    match case {
+        "changed dependency" => fs::write("Helper.lean", "changed").unwrap(),
+        "changed source" => fs::write("D5/A.lean", "changed").unwrap(),
+        "new config" => fs::write("inputs/new.txt", "new").unwrap(),
+        "changed config" => fs::write("inputs/config.txt", "changed").unwrap(),
+        "changed scope" => fs::write(input.join(SCOPE), "{}").unwrap(),
+        "changed utility" => fs::write(input.join(UTILITY), "[]").unwrap(),
+        "invalid execution" => fs::write("lean-report-inputs.json", "{}").unwrap(),
+        "conflict" => fs::write(work.join(RESULT), "occupied").unwrap(),
+        "failure" => process::exit(19),
+        "term" => kill_process(getpid(), Signal::TERM).unwrap(),
+        "large" => {
+            io::stdout().write_all(&[b'o'; 262144]).unwrap();
+            io::stderr().write_all(&[b'e'; 262144]).unwrap();
+            process::exit(37);
+        }
+        _ => (),
+    }
+}
+fn child(case: &str) {
+    let root = PathBuf::from(env::var_os("ROOT").unwrap());
+    assert_eq!(env::current_dir().unwrap(), root);
+    assert_eq!(env::var("GIT_COMMON_DIR").unwrap(), "inherited git");
+    assert_eq!(env::var("LEAN_PATH").unwrap(), "chosen");
+    assert!(env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none());
+    let guard = File::open(format!("/dev/fd/{}", env::var("GUARD").unwrap())).unwrap();
+    let mut bytes = [0; 8];
+    guard.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"original");
+    let path = PathBuf::from(env::args_os().next().unwrap());
+    let mut calls = File::options().append(true).open("calls").unwrap();
+    if path == root.join("fixed").join(SELECTOR) {
+        let second = fs::read("calls").unwrap() == b"CB";
+        calls.write_all(b"C").unwrap();
+        capture(&root, case, second);
+    } else {
+        assert_eq!(path, root.join("runtime"));
+        calls.write_all(b"B").unwrap();
+        supervisor(&root, case);
+    }
+}
+
+fn main() {
+    if let Ok(case) = env::var("REPORT_CASE") {
+        return child(&case);
+    }
+    let exe = env::var_os("REPORT_PREPARE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-report-prepare").into());
+    let binary = fs::canonicalize(exe).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("scoped build ")
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fixture(&root, "");
+    for path in [
+        root.join("fixed").join(SELECTOR),
+        root.join("bad").join(SELECTOR),
+        root.join("lake"),
+        root.join("runtime"),
+    ] {
+        fs::copy(env::current_exe().unwrap(), path).unwrap();
+    }
+    let guard = File::open(root.join("guard")).unwrap();
+    fcntl_setfd(&guard, FdFlags::empty()).unwrap();
+    let work = root.join("work");
+    let mut count = 0;
+    let mut run = |case: &str, calls: &str, code: i32| {
+        fixture(&root, case);
+        let start = Instant::now();
+        let mut command = Command::new(&binary);
+        command
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", root.join("bad"))
+            .env("ROOT", &root)
+            .env("REPORT_CASE", case)
+            .env("GIT_COMMON_DIR", "inherited git")
+            .env("LEAN_PATH", "chosen")
+            .env("GUARD", guard.as_raw_fd().to_string())
+            .env("STRATALINT_LEAN_PRODUCER_DLL", "must not run")
+            .env(
+                "STRATALINT_LEAN_SCOPE_SELECTOR",
+                root.join("fixed").join(SELECTOR),
+            )
+            .env("TRURETURING_FROZEN_RUNTIME", root.join("runtime"))
+            .env("LAKE_BIN", root.join("lake"))
+            .args([
+                "build-scoped-reports",
+                if case == "wrong root" { "D5.B" } else { "D5.A" },
+            ])
+            .arg(root.join("discovery"))
+            .arg(&work);
+        if case == "missing runtime" {
+            command.env_remove("TRURETURING_FROZEN_RUNTIME");
+        }
+        if case == "missing selector" {
+            command.env_remove("STRATALINT_LEAN_SCOPE_SELECTOR");
+        }
+        if case == "extra" {
+            command.arg("extra");
+        }
+        let out = command.output().unwrap();
+        count += 1;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{case} {err}");
+        assert!(!err.contains("panicked"), "{case} {err}");
+        if matches!(
+            case,
+            "changed source"
+                | "changed config"
+                | "changed dependency"
+                | "new config"
+                | "changed execution"
+        ) {
+            assert!(
+                err.contains("scoped inputs changed during report production"),
+                "{case} {err}"
+            );
+        }
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls,
+            "{case} {err}"
+        );
+        if calls.contains('B') {
+            assert_eq!(fs::read(root.join("module.zip")).unwrap(), b"cached");
+            for (_, file) in LOGS {
+                assert!(!fs::read(work.join(file)).unwrap().is_empty());
+            }
+            let raw = match case {
+                "failure" => 19,
+                "term" => -15,
+                "large" => 37,
+                _ => 0,
+            };
+            assert_eq!(
+                fs::read_to_string(work.join("report.exit.log")).unwrap(),
+                format!("{raw}\n")
+            );
+            for (file, prefix) in [("stdout", "native stdout\n"), ("stderr", "native stderr\n")] {
+                let bytes = fs::read(work.join(format!("report.{file}.log"))).unwrap();
+                assert!(bytes.starts_with(prefix.as_bytes()));
+                assert_eq!(
+                    bytes.len(),
+                    prefix.len() + if code == 37 { 262144 } else { 0 }
+                );
+            }
+            if raw != 0 {
+                assert!(err.find("native stdout").unwrap() < err.find("native stderr").unwrap());
+                assert!(err.contains(&format!("command failed with exit {raw}")));
+            }
+        } else if case == "occupied" {
+            assert_eq!(fs::read(work.join("old")).unwrap(), b"keep");
+        } else {
+            assert!(!work.exists());
+        }
+        if case.ends_with(" failure") {
+            assert!(err.contains("capture diagnostic"));
+        }
+        if code == 0 {
+            println!("{case} {} us", start.elapsed().as_micros());
+            let value: Value =
+                serde_json::from_slice(&fs::read(work.join(RESULT)).unwrap()).unwrap();
+            assert_eq!(value["scope"], scope());
+            assert_eq!(value["utilities"], utilities());
+            assert_eq!(value["files"]["D5/A.lean"], "0".repeat(64));
+            assert!(!err.contains("native stdout"));
+        } else if case == "conflict" {
+            assert_eq!(fs::read(work.join(RESULT)).unwrap(), b"occupied");
+        } else {
+            assert!(!work.join(RESULT).exists());
+        }
+        if work.exists() {
+            fs::rename(&work, root.join(format!("past-{count}"))).unwrap();
+        }
+        if case == "new config" {
+            fs::remove_file(root.join("inputs/new.txt")).unwrap();
+        }
+        if case == "linked scope" {
+            fs::remove_file(root.join("discovery").join(SCOPE)).unwrap();
+        }
+    };
+    run("cold", "CBC", 0);
+    run("extra", "", 64);
+    for case in [
+        "occupied",
+        "missing runtime",
+        "missing selector",
+        "bad utility",
+        "duplicate utility",
+        "linked scope",
+        "no execution",
+        "wrong root",
+    ] {
+        run(case, "", 2);
+    }
+    for case in [
+        "early failure",
+        "duplicate",
+        "malformed",
+        "wrong scope",
+        "empty files",
+        "missing utilities",
+        "upper digest",
+        "alien utility",
+        "bad digest",
+        "missing key",
+        "missing config",
+        "swapped path",
+        "wrong type",
+        "wrong platform",
+        "missing data",
+    ] {
+        run(case, "C", 2);
+    }
+    for case in ["invalid execution", "changed scope", "changed utility"] {
+        run(case, "CB", 2);
+    }
+    for (case, code) in [("failure", 19), ("term", 1), ("large", 37)] {
+        run(case, "CB", code);
+    }
+    for case in [
+        "late failure",
+        "changed dependency",
+        "changed source",
+        "changed config",
+        "new config",
+        "changed execution",
+        "conflict",
+    ] {
+        run(case, "CBC", 2);
+    }
+    run("restored", "CBC", 0);
+    println!("report: {count} cases passed");
+}

@@ -103,13 +103,13 @@ pub fn publish_programs(
     programs == 3 && memo_entries == 2 && reader_success && unchanged
 }
 
-// Same Lake descriptor grammar as the installed report trace reader.
+// Lake descriptors use 16 lower-case hex digits. File digests use 64.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == (key.len() == 16 && forall|i: int| 0 <= i < key.len() ==>
+    result == (key.len() == length && forall|i: int| 0 <= i < key.len() ==>
         (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
 ))]
-pub fn lake_hash(key: &[u8]) -> bool {
-    if key.len() != 16 {
+pub fn lower_hex(key: &[u8], length: usize) -> bool {
+    if key.len() != length {
         return false;
     }
     let mut i = 0;
@@ -127,6 +127,15 @@ pub fn lake_hash(key: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+// Same Lake descriptor grammar as the installed report trace reader.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (key.len() == 16 && forall|i: int| 0 <= i < key.len() ==>
+        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub fn lake_hash(key: &[u8]) -> bool {
+    lower_hex(key, 16)
 }
 
 #[derive(Clone, Copy)]
@@ -211,4 +220,12 @@ pub fn report_exit(observed: i32) -> i32 {
     } else {
         observed
     }
+}
+
+/// A successful prebuilt phase and two equivalent observations are both
+/// required. A missing observation cannot authorize an aggregate.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (code == 0 && unchanged && equal)))]
+pub fn accept_capture(code: i32, unchanged: bool, equal: bool) -> bool {
+    code == 0 && unchanged && equal
 }

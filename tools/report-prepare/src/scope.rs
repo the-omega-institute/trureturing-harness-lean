@@ -4,7 +4,7 @@
 
 use crate::inventory::{self, Object};
 use crate::policy::{complete_membership, Member};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, Seek, Write};
@@ -12,7 +12,7 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Scope {
     roots: Vec<String>,
@@ -20,7 +20,7 @@ pub(super) struct Scope {
     dependencies: Vec<Object<Row>>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Row {
     module: String,
@@ -77,7 +77,7 @@ pub(crate) fn roots(request: &str) -> io::Result<BTreeSet<&str>> {
     Ok(roots)
 }
 
-fn check(host: &Path, request: &str, scope: &Scope) -> io::Result<()> {
+fn check(inventory: &inventory::Inventory, request: &str, scope: &Scope) -> io::Result<()> {
     let roots = roots(request)?;
     if !roots
         .iter()
@@ -89,7 +89,6 @@ fn check(host: &Path, request: &str, scope: &Scope) -> io::Result<()> {
 
     let modules = rows(&scope.modules)?;
     let dependencies = rows(&scope.dependencies)?;
-    let inventory = inventory::load(host)?;
     let names: BTreeSet<_> = roots
         .iter()
         .chain(modules.keys())
@@ -181,8 +180,16 @@ pub(super) fn validated(
     request: &str,
     input: &std::fs::File,
 ) -> io::Result<Object<Scope>> {
+    validated_against(&inventory::load(host)?, request, input)
+}
+
+pub(super) fn validated_against(
+    inventory: &inventory::Inventory,
+    request: &str,
+    input: &std::fs::File,
+) -> io::Result<Object<Scope>> {
     let scope: Object<Scope> = serde_json::from_reader(io::BufReader::new(input))?;
-    check(host, request, &scope)?;
+    check(inventory, request, &scope)?;
     Ok(scope)
 }
 

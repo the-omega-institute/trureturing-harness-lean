@@ -102,6 +102,20 @@ fn native_platform() -> Value {
     #[cfg(target_os = "linux")]
     return json!({"system":"Linux","machine":env::consts::ARCH});
 }
+fn multi(case: &str) -> bool {
+    case.starts_with("two ")
+}
+fn selected(case: &str) -> Value {
+    let mut result = scope();
+    if multi(case) {
+        let next = json!({"module":"D5.B","source_path":"D5/B.lean","imports":["D5.A"]});
+        for key in ["modules", "dependencies"] {
+            result[key].as_array_mut().unwrap().insert(1, next.clone());
+        }
+    }
+    result
+}
+
 fn capture(root: &Path, case: &str, second: bool) {
     assert_eq!(
         env::args().skip(1).collect::<Vec<_>>(),
@@ -116,7 +130,7 @@ fn capture(root: &Path, case: &str, second: bool) {
     assert_eq!(
         data,
         json!({
-           "scope": scope(), "utilities": requested_utilities(), "execution": execution(),
+           "scope": selected(case), "utilities": requested_utilities(), "execution": execution(),
            "platform": native_platform(), "config_inputs": config
         })
     );
@@ -153,7 +167,10 @@ fn capture(root: &Path, case: &str, second: bool) {
         };
         files[name] = json!(fill.repeat(64));
     }
-    let mut value = json!({"schema":"stratalint-scoped-lean-report-v2","report_format":"stratalint-raw-lean-report-v4","scope":scope(),"utilities":utilities(),"files":files,
+    if multi(case) {
+        files["D5/B.lean"] = json!("2".repeat(64));
+    }
+    let mut value = json!({"schema":"stratalint-scoped-lean-report-v2","report_format":"stratalint-raw-lean-report-v4","scope":selected(case),"utilities":utilities(),"files":files,
         "execution":{"platform":native_platform(),"tools":["lake","lean"],"toolchain":"lean-toolchain","environment":{"LEAN_PATH":"chosen","LEAN_SRC_PATH":"","LEAN_SYSROOT":"","ELAN_TOOLCHAIN":"","LEAN_OPTS":""}}});
     match case {
         "wrong scope" => value["scope"]["roots"] = json!(["X"]),
@@ -488,6 +505,17 @@ fn bundle(inputs: &Value, case: &str) -> Vec<u8> {
     use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
     let origin = json!({"module":"D5.A","report_sha256":origin_digest(case),"producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64),"input_projection":{"module":"D5.A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
     let mut record = json!({"schema":"stratalint-scoped-lean-report-provenance-v1","report_sha256":"f".repeat(64),"inputs":inputs,"module_origins":{"D5.A":origin}});
+    if multi(case) {
+        let mut second = origin.clone();
+        second["module"] = json!("D5.B");
+        second["input_projection"]["module"] = json!("D5.B");
+        second["report_sha256"] = json!(if case == "two wrong origin" {
+            "0".repeat(64)
+        } else {
+            digest_row(&second_wire())
+        });
+        record["module_origins"]["D5.B"] = second;
+    }
     match case {
         "wrong origin" => record["module_origins"]["D5.A"]["report_sha256"] = json!("0".repeat(64)),
         "schema" => record["schema"] = json!("bad"),
@@ -534,7 +562,12 @@ fn bundle(inputs: &Value, case: &str) -> Vec<u8> {
         zip.start_file("extra", options).unwrap();
     }
     let mut bytes = zip.finish().unwrap().into_inner();
-    let pos = bytes.windows(4).position(|s| s == b"PK\x01\x02").unwrap();
+    // A nested archive precedes the outer directory. Read the outer footer.
+    let footer = bytes.len() - 22;
+    assert_eq!(&bytes[footer..footer + 4], b"PK\x05\x06");
+    let pos = u32::from_le_bytes(bytes[footer + 16..footer + 20].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[pos..pos + 4], b"PK\x01\x02");
+    assert_eq!(&bytes[pos + 46..pos + 46 + RAW.len()], RAW.as_bytes());
     match case {
         "crc" => {
             bytes[14] ^= 1;
@@ -620,6 +653,16 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
         fs::create_dir(&work).unwrap();
         let output = work.join("staged");
         let mut observed = first.clone();
+        if multi(case) {
+            fs::write(root.join("D5/B.lean"), "second").unwrap();
+            observed["scope"] = selected(case);
+            observed["files"]["D5/B.lean"] = json!("2".repeat(64));
+            fs::write(
+                root.join("discovery").join(SCOPE),
+                selected(case).to_string(),
+            )
+            .unwrap();
+        }
         if case == "both stale" {
             observed["files"]["D5/A.lean"] = json!("e".repeat(64));
         }
@@ -700,6 +743,23 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
         ) {
             assert!(root.join("reader-started").exists(), "{case} {err}");
             assert!(!root.join("row-received").exists(), "{case} {err}");
+        }
+        assert!(
+            !root.join("timed-out").exists(),
+            "verifier waited for a new row"
+        );
+        if case == "symlink" {
+            assert!(err.contains("invalid native artifact members"), "{err}");
+        }
+        if case == "crc" {
+            assert!(
+                err.to_lowercase().contains("checksum") || err.to_lowercase().contains("crc"),
+                "{err}"
+            );
+        }
+        if matches!(case, "two valid" | "two missing reply" | "two rejected") {
+            assert!(root.join("second-received").exists(), "{case} {err}");
+            fs::remove_file(root.join("second-received")).unwrap();
         }
         if case != "changed ZIP" {
             assert_eq!(fs::read(work.join(ARCHIVE)).unwrap(), zip);
@@ -828,6 +888,18 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     ] {
         run(case, "CV", 2);
     }
+    run("two valid", "CV", 0);
+    for case in [
+        "two wrong origin",
+        "two missing",
+        "two rejected",
+        "two missing reply",
+        "two reversed",
+        "two duplicate",
+    ] {
+        run(case, "CV", 2);
+    }
+    run("waiting rejection", "CV", 2);
     run("large row", "CV", 0);
     run("restored", "CV", 0);
     println!("staging: {count} cases passed");
@@ -871,17 +943,30 @@ fn wire(case: &str) -> String {
     // Fixture keys are sorted, with ASCII values and no embedded separators.
     data.to_string().replace("\":", "\": ").replace(',', ", ")
 }
+fn second_wire() -> String {
+    format!(
+        r#"{{"declarations": [], "imports": ["D5.A"], "module": "D5.B", "source_path": "D5/B.lean", "source_sha256": "sha256:{}"}}"#,
+        "2".repeat(64)
+    )
+}
 fn origin_digest(case: &str) -> String {
+    digest_row(&wire(case))
+}
+fn digest_row(row: &str) -> String {
     let raw = format!(
         "{{\"modules\": [{}], \"schema\": \"stratalint-raw-lean-report-v4\"}}\n",
-        wire(case)
+        row
     );
     format!("{:x}", Sha256::digest(raw.as_bytes()))
 }
 fn scoped_report(case: &str) -> String {
     format!(
         "{{\"modules\": [{}], \"schema\": \"stratalint-scoped-lean-report-v2\"}}\n",
-        wire(case)
+        if multi(case) {
+            format!("{}, {}", wire(case), second_wire())
+        } else {
+            wire(case)
+        }
     )
 }
 fn material_zip(case: &str) -> Vec<u8> {
@@ -941,7 +1026,20 @@ fn read_canonical(case: &str) {
         print!("{}", wire(case));
         return;
     }
+    if case == "two reversed" {
+        println!("{}", second_wire());
+    }
     println!("{}", wire(case));
+    if multi(case) && !matches!(case, "two missing" | "two reversed") {
+        println!(
+            "{}",
+            if case == "two duplicate" {
+                wire(case)
+            } else {
+                second_wire()
+            }
+        );
+    }
     if case == "extra row" {
         println!("{}", wire(case));
     }
@@ -959,10 +1057,11 @@ fn check_rows(case: &str) {
     let mut lines = io::stdin().lock().lines();
     let mut read = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
     assert_eq!(read(), json!({"utilities":utilities()}));
-    assert_eq!(
-        read(),
-        json!([{"module":"D5.A","source_path":"D5/A.lean","source_sha256":format!("sha256:{}","0".repeat(64)),"imports":[]}])
-    );
+    let mut expected = json!([{"module":"D5.A","source_path":"D5/A.lean","source_sha256":format!("sha256:{}","0".repeat(64)),"imports":[]}]);
+    if multi(case) {
+        expected.as_array_mut().unwrap().push(json!({"module":"D5.B","source_path":"D5/B.lean","source_sha256":format!("sha256:{}","2".repeat(64)),"imports":["D5.A"]}));
+    }
+    assert_eq!(read(), expected);
     let Some(Ok(line)) = lines.next() else {
         process::exit(2)
     };
@@ -979,6 +1078,21 @@ fn check_rows(case: &str) {
     if payload["row"]["utility_refutation"]["claim_gid"] != "a" {
         process::exit(2);
     }
+    if case == "waiting rejection" {
+        println!("bad");
+        io::stdout().flush().unwrap();
+        let mut fds = [libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        // Limit the regression fixture even if both directions are waiting.
+        // SAFETY: the single initialized descriptor stays live during poll.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 1, 3000) } <= 0 {
+            fs::write("timed-out", "stalled").unwrap();
+        }
+        return;
+    }
     if case == "bad row reply" {
         println!("rejected");
         return;
@@ -989,6 +1103,31 @@ fn check_rows(case: &str) {
     }
     println!("accepted");
     io::stdout().flush().unwrap();
+    if multi(case) {
+        let Some(Ok(line)) = lines.next() else {
+            process::exit(2)
+        };
+        let payload: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            payload["row"],
+            serde_json::from_str::<Value>(&second_wire()).unwrap()
+        );
+        assert_eq!(payload["origin"]["module"], "D5.B");
+        assert_eq!(
+            payload["origin"]["report_sha256"],
+            digest_row(&second_wire())
+        );
+        fs::write("second-received", b"yes").unwrap();
+        if case == "two missing reply" {
+            return;
+        }
+        if case == "two rejected" {
+            println!("rejected");
+            return;
+        }
+        println!("accepted");
+        io::stdout().flush().unwrap();
+    }
     assert!(lines.next().is_none());
     match case {
         "row failure" => process::exit(18),

@@ -39,6 +39,7 @@ pub(super) fn check(dir: &Path, program: &Path, current: &Value, origins: &Value
             .arg("stratalint-scoped-lean-report-v2")
             .stdin(Stdio::null()),
     )?;
+    let mut reply = Vec::with_capacity(9);
     for id in &ids {
         let name = id["module"].as_str().ok_or("missing expected module")?;
         let origin = serde_json::to_vec(&origins[name])?;
@@ -90,9 +91,12 @@ pub(super) fn check(dir: &Path, program: &Path, current: &Value, origins: &Value
         input.write_all(&origin)?;
         input.write_all(b"}\n")?;
         input.flush()?;
-        let mut reply = [0; 9];
-        verifier.output().read_exact(&mut reply)?;
-        if &reply != b"accepted\n" {
+        // Stop at LF even on a short rejection. A verifier may be waiting
+        // for the next request and will not close its side of the pipe.
+        reply.clear();
+        let replies = verifier.output();
+        replies.by_ref().take(9).read_until(b'\n', &mut reply)?;
+        if reply != b"accepted\n" || !replies.buffer().is_empty() {
             return Err("scoped row rejected".into());
         }
     }

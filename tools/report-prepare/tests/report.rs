@@ -1616,6 +1616,8 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                 root.join("batch-link/report.json.input.attestation")
             }
             "relative logs" => PathBuf::from("custom/logs"),
+            "glob directory" | "existing glob directory" => root.join("inputs/run.txt"),
+            "optional file directory" => root.join("inputs/optional.txt"),
             "registered logs" | "registered summary" => PathBuf::from("inputs/logs"),
             _ => PathBuf::new(),
         };
@@ -1624,6 +1626,14 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
         } else {
             root.join(&location)
         };
+        if case == "optional file directory" {
+            let mut manifest = registration();
+            manifest["config_inputs"]["include"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"pattern":"inputs/optional.txt","optional":true}));
+            fs::write(root.join("lean-report-inputs.json"), manifest.to_string()).unwrap();
+        }
         let registered = match case {
             "registered logs" => Some("scope.exit.log"),
             "registered summary" => Some("work.json"),
@@ -1817,6 +1827,9 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                 b"prior phase"
             );
         }
+        if case == "optional file directory" {
+            assert!(!logs.exists());
+        }
         if case == "blocked work log" {
             fs::remove_dir(logs.join("module-work.jsonl")).unwrap();
         }
@@ -1847,6 +1860,9 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     }
     run("seal directory", "UD", 2);
     run("batch directory", "UD", 2);
+    run("glob directory", all, 0);
+    run("existing glob directory", all, 0);
+    run("optional file directory", "UD", 2);
     run("relative logs", all, 0);
     run("absolute logs", all, 0);
     run("workspace failed", "U", 17);

@@ -437,6 +437,7 @@ mod filesystem {
     pub fn check_outputs(
         host: &Path,
         outputs: &[std::path::PathBuf],
+        kind: FileType,
         folds: impl Fn() -> io::Result<bool>,
     ) -> io::Result<()> {
         let relative: Vec<_> = outputs
@@ -462,6 +463,12 @@ mod filesystem {
                 .map(|p| glob(p))
                 .collect::<io::Result<Vec<_>>>()?;
             for item in &paths.include {
+                // walk() recurses through directories but only matches files.
+                // A literal registration, even optional, requires a regular
+                // file once that exact path exists.
+                if kind == FileType::Directory && walk_prefix(&item.pattern).is_some() {
+                    continue;
+                }
                 let pattern = glob(&item.pattern)?;
                 for path in &relative {
                     if prospective(host, path, &item.pattern, &pattern, &excludes, &folds)? {

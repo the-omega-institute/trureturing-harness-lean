@@ -4,6 +4,7 @@
 use crate::aggregate::{BUNDLE, RAW};
 use crate::receipt::{Result, Snapshot};
 use crate::{inventory, policy, stage};
+use rustix::fs::FileType;
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
@@ -188,7 +189,7 @@ fn registered_inputs(
             outputs.push(path);
         }
     }
-    inventory::check_outputs(host, &outputs, || folds_case(dir))?;
+    inventory::check_outputs(host, &outputs, FileType::RegularFile, || folds_case(dir))?;
     Ok(())
 }
 
@@ -249,7 +250,11 @@ pub(super) fn log_directory(host: &Path, batch: &Path, requested: &Path) -> Resu
         if overlaps(&next, report_files(batch).into_iter())? {
             return Err("log directory overlaps a batch output".into());
         }
-        check_log_paths(host, &dir, vec![next.clone()])?;
+        let paths = std::slice::from_ref(&next);
+        if !check_paths(&dir, host, &dir.metadata()?, paths)? {
+            return Err("log directory overlaps a canonical report or receipt".into());
+        }
+        inventory::check_outputs(host, paths, FileType::Directory, || folds_case(&dir))?;
         fs::create_dir(&next)?;
         dir = next;
     }

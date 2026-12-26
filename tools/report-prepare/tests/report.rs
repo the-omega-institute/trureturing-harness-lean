@@ -1610,6 +1610,11 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
         let old = fs::read(&output).ok();
         let location = match case {
             "absolute logs" => root.join("other logs"),
+            "seal directory" => seal.join("nested"),
+            "batch directory" => {
+                symlink(&batch, root.join("batch-link")).unwrap();
+                root.join("batch-link/report.json.input.attestation")
+            }
             "relative logs" => PathBuf::from("custom/logs"),
             "registered logs" | "registered summary" => PathBuf::from("inputs/logs"),
             _ => PathBuf::new(),
@@ -1656,13 +1661,15 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             "seal activity" => seal.clone(),
             _ => PathBuf::new(),
         };
+        if case == "phase activity" {
+            fs::write(&activity, b"prior phase").unwrap();
+        }
+        if case == "blocked work log" {
+            fs::remove_file(logs.join("module-work.jsonl")).unwrap();
+            fs::create_dir(logs.join("module-work.jsonl")).unwrap();
+        }
         if case == "relative activity" {
-            fs::write(
-                root.join(&activity),
-                b"prior
-",
-            )
-            .unwrap();
+            fs::write(root.join(&activity), b"prior\n").unwrap();
         }
         fs::write(&seal, b"previous seal").unwrap();
         if case == "summary blocked" {
@@ -1805,7 +1812,13 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             b"original"
         );
         if case == "phase activity" {
-            assert_eq!(fs::read(logs.join("report.exit.log")).unwrap(), b"0\n");
+            assert_eq!(
+                fs::read(logs.join("report.exit.log")).unwrap(),
+                b"prior phase"
+            );
+        }
+        if case == "blocked work log" {
+            fs::remove_dir(logs.join("module-work.jsonl")).unwrap();
         }
         if case == "summary blocked" {
             fs::remove_dir(logs.join("work.json")).unwrap();
@@ -1817,6 +1830,7 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     run("warm", all, 0);
     run("bad root", "", 2);
     run("bad log directory", "UD", 2);
+    run("blocked work log", "UDC", 2);
     run("registered logs", "UD", 2);
     run("registered summary", all, 2);
     run("relative activity", all, 0);
@@ -1829,8 +1843,10 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
         "batch activity",
         "seal activity",
     ] {
-        run(case, "UDCBC", 2);
+        run(case, "UD", 2);
     }
+    run("seal directory", "UD", 2);
+    run("batch directory", "UD", 2);
     run("relative logs", all, 0);
     run("absolute logs", all, 0);
     run("workspace failed", "U", 17);

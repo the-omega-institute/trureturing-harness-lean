@@ -158,24 +158,7 @@ pub(super) fn run(raw: &OsStr, batch: &Path) -> Result<i32> {
         .filter(|p| !p.is_empty())
         .map(|p| host.join(p))
         .unwrap_or_else(|| batch.join("report.json.logs"));
-    fs::create_dir_all(&requested)?;
-    if requested.is_symlink() {
-        return Err("expected a physical scoped log directory".into());
-    }
-    let logs = requested.canonicalize()?;
-    retain(&host, &scope.join("logs"), &logs, &STARTUP, true)?;
-    let result = report::run(raw, &scope, &work);
-    let ok = result
-        .as_ref()
-        .is_ok_and(|code| policy::advance_report(*code));
-    let retained = retain(&host, &work, &logs, &BUILD, ok);
-    if !ok {
-        if let Err(e) = retained {
-            let _ = writeln!(io::stderr(), "could not retain report logs: {e}");
-        }
-        return result;
-    }
-    retained?;
+    let logs = publication::log_directory(&host, batch, &requested)?;
     // The build has a private activity log. Only aggregation appends
     // to the optional path supplied by the parent process.
     let activity = aggregate::activity_path().map(|p| host.join(p));
@@ -188,6 +171,24 @@ pub(super) fn run(raw: &OsStr, batch: &Path) -> Result<i32> {
             STARTUP.into_iter().chain(BUILD).chain(["work.json"]),
         )?;
     }
+    retain(&host, &scope.join("logs"), &logs, &STARTUP, true)?;
+    let result = report::build(raw, &scope, &work, || {
+        publication::check_logs(&host, &logs, &BUILD)
+    });
+    let ok = result
+        .as_ref()
+        .is_ok_and(|code| policy::advance_report(*code));
+    if !ok && !work.exists() {
+        return result;
+    }
+    let retained = retain(&host, &work, &logs, &BUILD, ok);
+    if !ok {
+        if let Err(e) = retained {
+            let _ = writeln!(io::stderr(), "could not retain report logs: {e}");
+        }
+        return result;
+    }
+    retained?;
     let selected =
         aggregate::assemble(&work, &work.join("scoped-report.zip"), activity.as_deref())?;
     let digest = publication::publish(raw, &scope, &work, batch)?;

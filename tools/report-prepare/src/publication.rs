@@ -220,6 +220,45 @@ pub(super) fn check_logs(host: &Path, dir: &Path, names: &[&str]) -> Result<()> 
     check_log_paths(host, dir, names.iter().map(|n| dir.join(n)).collect())
 }
 
+fn overlaps(path: &Path, reserved: impl Iterator<Item = PathBuf>) -> Result<bool> {
+    let parent = path.parent().ok_or("missing log parent")?;
+    let leaf = path.file_name().ok_or("missing log filename")?;
+    for file in reserved {
+        if file.parent() == Some(parent)
+            && file.file_name().unwrap().eq_ignore_ascii_case(leaf)
+            && (file == path || folds_case(parent)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Check each missing component before creating it. In particular the
+// just-removed seal must not turn into a directory on a failed invocation.
+pub(super) fn log_directory(host: &Path, batch: &Path, requested: &Path) -> Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut base = requested;
+    while !base.try_exists()? {
+        missing.push(base.file_name().ok_or("missing log directory name")?);
+        base = base.parent().ok_or("missing log directory parent")?;
+    }
+    let mut dir = base.canonicalize()?;
+    for name in missing.into_iter().rev() {
+        let next = dir.join(name);
+        if overlaps(&next, report_files(batch).into_iter())? {
+            return Err("log directory overlaps a batch output".into());
+        }
+        check_log_paths(host, &dir, vec![next.clone()])?;
+        fs::create_dir(&next)?;
+        dir = next;
+    }
+    if !dir.is_dir() || requested.is_symlink() {
+        return Err("expected a physical scoped log directory".into());
+    }
+    Ok(dir)
+}
+
 // An append, unlike replacement, also changes every other link to the
 // file. Require a private regular file and reserve even absent batch names
 // such as the seal we just invalidated.
@@ -243,13 +282,8 @@ pub(super) fn check_activity(
     let reserved = report_files(batch)
         .into_iter()
         .chain(log_files.map(|n| logs.join(n)));
-    for file in reserved {
-        if file.parent() == Some(&parent)
-            && file.file_name().unwrap().eq_ignore_ascii_case(leaf)
-            && (file == dest || folds_case(&parent)?)
-        {
-            return Err("activity log overlaps a report or phase output".into());
-        }
+    if overlaps(&dest, reserved)? {
+        return Err("activity log overlaps a report or phase output".into());
     }
     Ok(())
 }

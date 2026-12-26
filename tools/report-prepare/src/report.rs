@@ -101,12 +101,6 @@ impl Inputs {
     // Reopen both files and expand the current registration on every capture.
     // The supplied input directory stays private to the caller throughout.
     pub(super) fn capture(&self, roots: &str) -> Result<Value> {
-        self.capture_with_utilities(roots).map(|(value, _)| value)
-    }
-
-    // Direct extraction needs the full first document from this same
-    // observation. The installed capture returns only member utilities.
-    pub(super) fn capture_with_utilities(&self, roots: &str) -> Result<(Value, Value)> {
         let inventory = inventory::load(&self.host)?;
         let scope = scope::validated_against(&inventory, roots, &writer::read_scope(&self.scope)?)?;
         let mut data = Vec::new();
@@ -126,7 +120,7 @@ impl Inputs {
             .ok_or("scoped report execution inputs must be registered")?;
         let os = uname();
         let platform = json!({"system":os.sysname().to_str()?,"machine":os.machine().to_str()?});
-        let mut request = json!({
+        let request = json!({
             "scope": scope,
             "config_inputs": inventory.config,
             "utilities": utilities,
@@ -166,7 +160,7 @@ impl Inputs {
         {
             return Err("invalid scoped input capture".into());
         }
-        Ok((value, request["utilities"].take()))
+        Ok(value)
     }
 }
 

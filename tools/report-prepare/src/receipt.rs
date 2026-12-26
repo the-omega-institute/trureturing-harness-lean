@@ -77,21 +77,11 @@ impl Snapshot {
             .ok_or_else(|| "missing program input".into())
     }
 
-    pub(super) fn retain_observations(&mut self, observations: Self) -> Result<()> {
-        for (path, stamp) in observations.0 {
-            if *self.0.entry(path).or_insert(stamp) != stamp {
-                return Err("inconsistent cached input observations".into());
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn identities(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.0.values().flatten().map(|stamp| (stamp.0, stamp.1))
-    }
-
     pub(crate) fn includes(&self, file: &fs::Metadata) -> bool {
-        self.identities().any(|id| id == (file.dev(), file.ino()))
+        self.0
+            .values()
+            .flatten()
+            .any(|stamp| (stamp.0, stamp.1) == (file.dev(), file.ino()))
     }
 
     pub(crate) fn unchanged(&self) -> Result<()> {
@@ -130,8 +120,8 @@ impl Snapshot {
     }
 }
 
-pub(super) fn regular_file(path: &Path) -> Result<fs::File> {
-    let file = fs::File::from(rustix::fs::open(
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    let mut file = fs::File::from(rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -139,12 +129,8 @@ pub(super) fn regular_file(path: &Path) -> Result<fs::File> {
     if !file.metadata()?.is_file() {
         return Err(format!("expected a regular file: {}", path.display()).into());
     }
-    Ok(file)
-}
-
-pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    regular_file(path)?.read_to_end(&mut out)?;
+    file.read_to_end(&mut out)?;
     Ok(out)
 }
 
@@ -188,21 +174,14 @@ impl Reader {
             .ok_or_else(|| "expected a child input pipe".into())
     }
 
-    fn start(root: &Path, program: &Path, mode: AccessMode) -> Result<(Self, Option<PathBuf>)> {
+    fn start(root: &Path, program: &Path, inputs: &[(&str, &Path)]) -> Result<Self> {
         let lean = std::env::var_os("LEAN")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "lean".into());
-        let configure = |cmd: &mut Command| match mode {
-            AccessMode::Read => {
-                cmd.env("FULL_BUILD", "0")
-                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
-                    .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")
-                    .env_remove("STRATALINT_INSPECTOR_UTILITY_INPUT");
-            }
-            AccessMode::Record(inputs) if !inputs.is_empty() => {
+        let configure = |cmd: &mut Command| {
+            if !inputs.is_empty() {
                 cmd.env("FULL_BUILD", "0").envs(inputs.iter().copied());
             }
-            AccessMode::Record(_) => (),
         };
         let mut lean = Command::new(lean);
         configure(&mut lean);
@@ -246,7 +225,7 @@ impl Reader {
                 return Err("invalid workspace layout".into());
             }
         }
-        Ok((reader, layout["discovery"].as_str().map(PathBuf::from)))
+        Ok(reader)
     }
 
     fn read(&mut self) -> Result<Value> {
@@ -279,67 +258,14 @@ impl Reader {
     }
 }
 
-enum AccessMode<'a> {
-    Read,
-    Record(&'a [(&'a str, &'a Path)]),
-}
-
 pub(crate) struct Session {
     pub root: PathBuf,
-    pub(super) snapshot: Snapshot,
+    snapshot: Snapshot,
     reader: Reader,
-    discovery: Option<PathBuf>,
     locations: BTreeMap<String, Value>,
-    pub(super) scoped: BTreeMap<String, crate::compiled::Header>,
 }
 
 impl Session {
-    // A reader has no commit operation. Only record() keeps the memo records.
-    pub(super) fn read_only() -> Result<Self> {
-        Ok(open_checked(AccessMode::Read, Snapshot::default())?.session)
-    }
-    // Only the direct producer consumes layout.discovery. Resolve the
-    // workspace spelling against the same program admitted by open_checked.
-    pub(super) fn discovery_program(&mut self) -> Result<PathBuf> {
-        let path = self
-            .discovery
-            .as_deref()
-            .ok_or("missing prepared input discovery")?
-            .to_path_buf();
-        let admitted = self.root.join(DIR).join("bin/inputDiscovery");
-        let physical = admitted.canonicalize()?;
-        if path.canonicalize()? != physical {
-            return Err("workspace selected a different input discovery program".into());
-        }
-        self.track(&path)?;
-        self.track(&admitted)?;
-        Ok(physical)
-    }
-
-    pub(super) fn finish_read(self) -> Result<()> {
-        // A failed live check drops and collects the child immediately.
-        let live = self.snapshot.unchanged();
-        let collected = live.is_ok() && self.reader.finish_workspace()?;
-        let final_snapshot = self.snapshot.unchanged();
-        if !policy::complete_read(live.is_ok(), collected, final_snapshot.is_ok()) {
-            live?;
-            final_snapshot?;
-            return Err("workspace reader failed at completion".into());
-        }
-        Ok(())
-    }
-    pub(super) fn observe_location(&mut self, name: &str, location: Value) -> Result<()> {
-        if let Some(original) = self.locations.get(name) {
-            if original != &location {
-                return Err(
-                    format!("module location changed during scope selection: {name}").into(),
-                );
-            }
-        } else {
-            self.locations.insert(name.to_owned(), location);
-        }
-        Ok(())
-    }
     pub fn query(&mut self, value: Value) -> Result<Value> {
         let input = self
             .reader
@@ -405,15 +331,7 @@ fn memo_bytes(entries: &BTreeMap<&str, Value>) -> Result<Vec<u8>> {
     Ok((encoded.replace(',', ", ").replace(':', ": ") + "\n").into_bytes())
 }
 
-/// A checked workspace owns the open reader and the original observations.
-/// Opening it may consult the memo but never creates or replaces one.
-struct CheckedWorkspace {
-    session: Session,
-    records: BTreeMap<&'static str, Value>,
-    verified: usize,
-}
-
-fn open_checked(mode: AccessMode, mut snapshot: Snapshot) -> Result<CheckedWorkspace> {
+pub(crate) fn record(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result<()> {
     let root = std::env::current_dir()?.canonicalize()?;
     let dir = root.join(DIR);
     let bin = dir.join("bin");
@@ -430,14 +348,12 @@ fn open_checked(mode: AccessMode, mut snapshot: Snapshot) -> Result<CheckedWorks
     if !policy::program_matched(true, false, bootstrap["outputs"] == digest) {
         return Err("workspace reader bytes differ from their Lake trace".into());
     }
-    let (reader, discovery) = Reader::start(&root, &workspace, mode)?;
+    let reader = Reader::start(&root, &workspace, inputs)?;
     let mut session = Session {
         root,
         snapshot,
         reader,
-        discovery,
         locations: BTreeMap::new(),
-        scoped: BTreeMap::new(),
     };
     let (configs, overrides): (Vec<PathBuf>, PathBuf) =
         serde_json::from_value(session.query(json!(["configuration-files"]))?)?;
@@ -479,21 +395,6 @@ fn open_checked(mode: AccessMode, mut snapshot: Snapshot) -> Result<CheckedWorks
         stable?;
         return Err("incomplete prepared workspace".into());
     }
-    Ok(CheckedWorkspace {
-        session,
-        records,
-        verified,
-    })
-}
-
-pub(crate) fn record(inputs: &[(&str, &Path)], snapshot: Snapshot) -> Result<()> {
-    let CheckedWorkspace {
-        session,
-        records,
-        verified,
-    } = open_checked(AccessMode::Record(inputs), snapshot)?;
-    let dir = session.root.join(DIR);
-    let memo = dir.join(MEMO);
     // The writer closes the reader before the final stability check.
     // A change while the child is exiting must still prevent publication.
     let reader_success = session.reader.finish_workspace()?;

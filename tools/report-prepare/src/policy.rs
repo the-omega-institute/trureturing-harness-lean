@@ -98,6 +98,14 @@ pub fn program_matched(reader: bool, memo_match: bool, fresh_match: bool) -> boo
     fresh_match || (!reader && memo_match)
 }
 
+/// The live reader must have verified all three programs on one
+/// snapshot. The bootstrap executable never contributes a memo entry.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (programs == 3 && memo_entries == 2 && unchanged)))]
+pub fn checked_programs(programs: usize, memo_entries: usize, unchanged: bool) -> bool {
+    programs == 3 && memo_entries == 2 && unchanged
+}
+
 /// Every checked native program contributes exactly once. No partial result
 /// survives a failed workspace reader or a changed snapshot.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -108,7 +116,7 @@ pub fn publish_programs(
     reader_success: bool,
     unchanged: bool,
 ) -> bool {
-    programs == 3 && memo_entries == 2 && reader_success && unchanged
+    reader_success && checked_programs(programs, memo_entries, unchanged)
 }
 
 // Lake descriptors use 16 lower-case hex digits. File digests use 64.

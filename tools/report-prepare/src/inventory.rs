@@ -30,7 +30,7 @@ pub fn registered_component(component: &[u8]) -> bool {
 pub(super) const DECLARATION: &str = "lean-report-inputs.json";
 
 #[cfg(not(verus_keep_ghost))]
-pub use filesystem::{check_outputs, load, Inventory, Object};
+pub use filesystem::{check_outputs, claim_source, load, Inventory, Object};
 
 #[cfg(not(verus_keep_ghost))]
 mod filesystem {
@@ -351,6 +351,29 @@ mod filesystem {
                 .ok_or_else(|| invalid(format!("missing source {path}")))?;
             regular_at(&fd, leaf.as_ref(), path)
         }
+    }
+
+    // A utility outside the selected scope may still have a claim. Its
+    // source has the same safe-file rules but need not be a report module.
+    pub fn claim_source(path: &str) -> io::Result<File> {
+        if !valid_path(path.as_bytes()) {
+            return Err(invalid(format!("unsafe claim path {path:?}")));
+        }
+        let root = open(".", DIRECTORY, Mode::empty())?;
+        let (prefix, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = checked_dir(&root, prefix)?
+            .ok_or_else(|| invalid(format!("missing claim source {path}")))?;
+        regular_at(&dir, leaf.as_ref(), path)?;
+        let file = File::from(openat(
+            &dir,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(invalid(format!("expected regular claim source {path}")));
+        }
+        Ok(file)
     }
 
     fn declaration(host: &Path) -> io::Result<(OwnedFd, Object<Declaration>)> {

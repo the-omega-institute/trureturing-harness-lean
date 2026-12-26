@@ -27,6 +27,10 @@ mod inventory;
 mod lake;
 mod link;
 mod materials;
+mod module_inputs;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/report/module_inputs.rs"]
+mod module_inputs_cases;
 mod policy;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/prepared.rs"]
@@ -214,8 +218,18 @@ fn main() {
                 std::path::Path::new(&work),
             )
         }
-        (Some("protected-facts"), Some(roots), Some(dir), None) if valid(roots) && valid(dir) => {
-            facts::run(roots, std::path::Path::new(dir))
+        (Some("protected-facts"), Some(roots), Some(dir), None)
+            if roots != "--prepare-inputs" && valid(roots) && valid(dir) =>
+        {
+            facts::run(roots, std::path::Path::new(dir), false)
+        }
+        (Some("protected-facts"), Some(flag), Some(roots), Some(dir))
+            if flag == "--prepare-inputs"
+                && valid(roots)
+                && valid(&dir)
+                && args.next().is_none() =>
+        {
+            facts::run(roots, std::path::Path::new(&dir), true)
         }
         (Some("build-scoped-reports"), Some(roots), Some(dir), Some(work))
             if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
@@ -263,7 +277,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope [--prebuilt] ROOTS ABS_PRIVATE_DIR | protected-facts ROOTS ABS_DISCOVERY | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope [--prebuilt] ROOTS ABS_PRIVATE_DIR | protected-facts [--prepare-inputs] ROOTS ABS_DISCOVERY | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
             std::process::exit(64);
         }
     };

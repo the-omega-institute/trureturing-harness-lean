@@ -125,7 +125,19 @@ fn capture(root: &Path, case: &str, second: bool) {
         ["--capture-inputs", "--", root.to_str().unwrap()]
     );
     let data: Value = serde_json::from_reader(io::stdin()).unwrap();
-    let config = if case == "registered summary" {
+    let config = if case == "facts inputs" && env::var_os("REGISTER_ALIAS").is_some() {
+        json!([
+            ".lake/build/lean-inspector/inputs/D5.A.JSON",
+            "inputs/config.txt",
+            "lean-toolchain"
+        ])
+    } else if case == "facts inputs" && env::var_os("REGISTER_FORMAT").is_some() {
+        json!([
+            ".lake/build/lean-inspector/report-format",
+            "inputs/config.txt",
+            "lean-toolchain"
+        ])
+    } else if case == "registered summary" {
         json!([
             "inputs/config.txt",
             "inputs/logs/work.json",
@@ -142,10 +154,15 @@ fn capture(root: &Path, case: &str, second: bool) {
     } else {
         json!(["inputs/config.txt", "lean-toolchain"])
     };
+    let expected_utilities = if case == "facts inputs" {
+        serde_json::from_slice(&fs::read(root.join("discovery").join(UTILITY)).unwrap()).unwrap()
+    } else {
+        requested_utilities()
+    };
     assert_eq!(
         data,
         json!({
-           "scope": selected(case), "utilities": requested_utilities(), "execution": execution(),
+           "scope": selected(case), "utilities": expected_utilities, "execution": execution(),
            "platform": native_platform(), "config_inputs": config
         })
     );
@@ -199,6 +216,9 @@ fn capture(root: &Path, case: &str, second: bool) {
     }
     let mut value = json!({"schema":"stratalint-scoped-lean-report-v2","report_format":"stratalint-raw-lean-report-v4","scope":selected(case),"utilities":utilities(),"files":files,
         "execution":{"platform":native_platform(),"tools":["lake","lean"],"toolchain":"lean-toolchain","environment":{"LEAN_PATH":"chosen","LEAN_SRC_PATH":"","LEAN_SYSROOT":"","ELAN_TOOLCHAIN":"","LEAN_OPTS":""}}});
+    if case == "facts inputs" {
+        value["utilities"] = json!([data["utilities"][0]]);
+    }
     match case {
         "wrong scope" => value["scope"]["roots"] = json!(["X"]),
         "wrong platform" => value["execution"]["platform"] = json!({}),
@@ -326,6 +346,8 @@ fn child(case: &str) {
 
 #[path = "report/facts.rs"]
 mod facts;
+#[path = "report/module_inputs.rs"]
+mod module_inputs;
 
 fn main() {
     if let Ok(case) = env::var("REPORT_CASE") {
@@ -335,6 +357,7 @@ fn main() {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-report-prepare").into());
     let binary = fs::canonicalize(exe).unwrap();
     facts::exercise(&binary);
+    module_inputs::exercise(&binary);
     let tmp = tempfile::Builder::new()
         .prefix("scoped build ")
         .tempdir()

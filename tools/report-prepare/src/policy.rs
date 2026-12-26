@@ -474,6 +474,37 @@ pub fn same_fact_bytes(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+pub enum InputPass {
+    Skip,
+    All,
+    Missing,
+}
+
+/// An addressed hit can contribute zero members. Only covered members
+/// restrict the initial production pass.
+#[cfg_attr(verus_keep_ghost, verus_spec(pass => ensures
+    (pass == InputPass::Skip) == (missing == 0),
+    (pass == InputPass::All) == (missing > 0 && covered == 0),
+    (pass == InputPass::Missing) == (missing > 0 && covered > 0)))]
+pub fn input_pass(missing: usize, covered: usize) -> InputPass {
+    if missing == 0 {
+        InputPass::Skip
+    } else if covered == 0 {
+        InputPass::All
+    } else {
+        InputPass::Missing
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(write => ensures
+    write == (current.is_none() || current.unwrap()@ != expected@)))]
+pub fn replace_input(current: Option<&[u8]>, expected: &[u8]) -> bool {
+    match current {
+        None => true,
+        Some(bytes) => !same_fact_bytes(bytes, expected),
+    }
+}
+
 pub enum Address {
     Incomplete,
     Miss,

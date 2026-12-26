@@ -11,10 +11,17 @@ const LOCK: &str = "report-candidates.lock";
 pub(super) fn on_eof(root: &Path, case: &str) {
     let lock = fs::File::open(root.join(BASE).join(LOCK)).unwrap();
     assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    lock.try_lock_shared().unwrap();
+    lock.unlock().unwrap();
     let dir = root.join(LIVE);
     match case {
         "direct projection late receipt" | "direct projection new receipt" => {
             write(&dir.join("A.projection-receipt.json"), "{}")
+        }
+        "direct projection late program" => {
+            let alias = root.join("selected-discovery");
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(binary(root, "reportInspector"), alias).unwrap();
         }
         "direct projection late data" => write(&dir.join("A.json"), "{}"),
         "direct projection late sidecar" => write(&dir.join("A.json.hash"), "changed"),
@@ -106,7 +113,13 @@ pub(super) fn exercise(root: &Path, run: &impl Fn(&str, &str) -> Value, a: Value
         check(&format!("invalid {key}"), a.clone());
     }
     restore();
+    std::os::unix::fs::symlink(
+        binary(root, "inputDiscovery"),
+        root.join("selected-discovery"),
+    )
+    .unwrap();
     for (label, error) in [
+        ("late program", "changed program input"),
         ("wrong program", "different input discovery"),
         ("no program", "missing prepared input discovery"),
         ("late data", "changed program input"),
@@ -141,6 +154,29 @@ pub(super) fn exercise(root: &Path, run: &impl Fn(&str, &str) -> Value, a: Value
     zero();
     write(&hash, format!("{}\n", file_hash(&data)));
     check("hash newline", a.clone());
+    zero();
+    // Keep the correct prefix but extend the file without allocating
+    // the apparent size in the test. Exercise stale and matching trees.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&hash)
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    for stale in [true, false] {
+        let mut tree = lake.clone();
+        if stale {
+            tree["inputs"][1][0] = json!("wrong label");
+        }
+        write(&trace, tree.to_string());
+        let label = if stale {
+            "projection stale sparse"
+        } else {
+            "projection sparse"
+        };
+        assert_eq!(run(label, ""), json!([a]));
+        assert_eq!(fs::metadata(&hash).unwrap().len(), 64 * 1024 * 1024);
+    }
     zero();
     for (key, value) in [
         (

@@ -379,6 +379,7 @@ fn shim(lean: bool) {
     assert_eq!(args, [root.join(REG), prefix]);
     event("reader");
     let discovery = match case.as_str() {
+        "direct projection late program" => json!(root.join("selected-discovery")),
         "direct projection wrong program" => json!(binary(&root, "reportInspector")),
         "direct projection no program" | "direct covered" => Value::Null,
         _ => json!(binary(&root, "inputDiscovery")),

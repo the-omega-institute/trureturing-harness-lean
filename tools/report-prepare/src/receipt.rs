@@ -130,8 +130,8 @@ impl Snapshot {
     }
 }
 
-pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
-    let mut file = fs::File::from(rustix::fs::open(
+pub(super) fn regular_file(path: &Path) -> Result<fs::File> {
+    let file = fs::File::from(rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -139,8 +139,12 @@ pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
         return Err(format!("expected a regular file: {}", path.display()).into());
     }
+    Ok(file)
+}
+
+pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    file.read_to_end(&mut out)?;
+    regular_file(path)?.read_to_end(&mut out)?;
     Ok(out)
 }
 

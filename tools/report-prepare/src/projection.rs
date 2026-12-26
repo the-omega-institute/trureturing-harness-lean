@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::File;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -95,8 +96,17 @@ fn evidence(
                 .take_while(|r| r.is_object())
                 .any(|r| r["message"] == expected)
         });
-        observed.track(&hash)?;
-        let valid = read_file(&hash)? == lake::bootstrap(&bytes).as_bytes();
+        let valid = if matched && empty && zero {
+            observed.track(&hash)?;
+            // Sixteen raw hex bytes and at most one byte to reject trailing data.
+            let mut sidecar = Vec::with_capacity(17);
+            crate::receipt::regular_file(&hash)?
+                .take(17)
+                .read_to_end(&mut sidecar)?;
+            sidecar == lake::bootstrap(&bytes).as_bytes()
+        } else {
+            false
+        };
         live_projection(false, false, empty, matched, valid, zero)
     };
     let evidence = match choice {

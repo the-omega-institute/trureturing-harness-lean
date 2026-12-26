@@ -355,3 +355,25 @@ pub fn count_compiled(known: bool, default: bool, lean: bool) -> bool {
 pub fn search_lake(configured_len: usize) -> bool {
     configured_len == 0
 }
+
+pub enum WorkEvent {
+    Extract,
+    Classify,
+    Ignore,
+}
+
+/// The explicit Lake report counts discoveries independently of
+/// extraction. The ordinary producer keeps its five-field record.
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action == WorkEvent::Extract) == extract,
+    (action == WorkEvent::Classify) == (!extract && explicit_lake && discover),
+    (action == WorkEvent::Ignore) == (!extract && !(explicit_lake && discover))))]
+pub fn work_event(explicit_lake: bool, extract: bool, discover: bool) -> WorkEvent {
+    if extract {
+        WorkEvent::Extract
+    } else if explicit_lake && discover {
+        WorkEvent::Classify
+    } else {
+        WorkEvent::Ignore
+    }
+}

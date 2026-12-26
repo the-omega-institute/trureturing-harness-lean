@@ -69,18 +69,30 @@ fn lines(path: &Path, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
 }
 
 fn observation(host: &Path, logs: &Path, selected: usize) -> Result<Value> {
+    use policy::WorkEvent;
+    let explicit_lake =
+        std::env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").as_deref() == Some(OsStr::new("lake"));
     let mut extracted = BTreeSet::new();
+    let mut classified = BTreeSet::new();
     lines(&logs.join("module-work.jsonl"), |line| {
         let row = lake::parse(line.as_bytes())?;
-        if row["operation"].as_str().ok_or("missing work operation")? == "extract" {
-            extracted.insert(
-                row["module"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("missing extracted module")?
-                    .to_owned(),
-            );
-        }
+        let operation = row["operation"].as_str().ok_or("missing work operation")?;
+        let (names, missing) = match policy::work_event(
+            explicit_lake,
+            operation == "extract",
+            operation == "discover",
+        ) {
+            WorkEvent::Extract => (&mut extracted, "missing extracted module"),
+            WorkEvent::Classify => (&mut classified, "missing discovered module"),
+            WorkEvent::Ignore => return Ok(()),
+        };
+        names.insert(
+            row["module"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(missing)?
+                .to_owned(),
+        );
         Ok(())
     })?;
     let names = output_names(&host.join(".lake/build"));
@@ -100,10 +112,14 @@ fn observation(host: &Path, logs: &Path, selected: usize) -> Result<Value> {
             Ok(())
         })?;
     }
-    Ok(
-        json!({"selected_modules":selected,"extracted_modules":extracted.len(),
-        "compiled_modules":compiled.len(),"extracted_module_names":extracted,"compiled_module_names":compiled}),
-    )
+    let mut summary = json!({"selected_modules":selected,"extracted_modules":extracted.len(),
+        "compiled_modules":compiled.len(),"extracted_module_names":extracted,"compiled_module_names":compiled});
+    if explicit_lake {
+        summary["classified_modules"] = json!(classified.len());
+        summary["classified_module_names"] = json!(classified);
+        summary["compile_observation"] = json!("lake-build-captions");
+    }
+    Ok(summary)
 }
 
 const STARTUP: [&str; 6] = [

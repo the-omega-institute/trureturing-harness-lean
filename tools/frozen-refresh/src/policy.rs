@@ -106,12 +106,33 @@ pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> boo
     fixed && !(preparer && pre_handoff)
 }
 
-/// The caller's explicit driver (even an empty one) and nonempty facts
-/// select the host report. Only the pinned ordinary route uses the worker.
-#[cfg_attr(verus_keep_ghost, verus_spec(worker => ensures
-    worker == (selected && manifest@.len() == 0 && !configured_driver)))]
-pub fn ordinary_report(selected: bool, manifest: &[u8], configured_driver: bool) -> bool {
-    selected && manifest.is_empty() && !configured_driver
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub enum ReportRoute {
+    Host,
+    Ordinary,
+    ExplicitLake,
+}
+
+// The selected host parser ignores the protected manifest for explicit
+// Lake. A present but empty override is an input error on the host path.
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == ReportRoute::Ordinary) == (selected && driver.is_none() && manifest.len() == 0),
+    (route == ReportRoute::ExplicitLake) == (selected && driver.is_some()
+        && driver.unwrap().len() == 4
+        && driver.unwrap()[0] == 108 && driver.unwrap()[1] == 97
+        && driver.unwrap()[2] == 107 && driver.unwrap()[3] == 101)))]
+pub fn report_route(selected: bool, manifest: &[u8], driver: Option<&[u8]>) -> ReportRoute {
+    if !selected {
+        return ReportRoute::Host;
+    }
+    match driver {
+        // Exact ASCII bytes of "lake".
+        Some(d) if d.len() == 4 && d[0] == 108 && d[1] == 97 && d[2] == 107 && d[3] == 101 => {
+            ReportRoute::ExplicitLake
+        }
+        None if manifest.is_empty() => ReportRoute::Ordinary,
+        _ => ReportRoute::Host,
+    }
 }
 
 /// A lease can be released only by the holder of the same directory and record.

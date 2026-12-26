@@ -15,5 +15,9 @@ rustix = { version = "1", features = ["process"] }
 name = "measurement"
 harness = false
 
+[[test]]
+name = "membership"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

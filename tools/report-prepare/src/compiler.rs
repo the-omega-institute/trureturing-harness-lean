@@ -224,8 +224,10 @@ fn inputs(s: &mut Session, name: &str, widgets: &mut BTreeMap<PathBuf, u64>) -> 
     let document = s.metadata(&olean.with_extension("trace"), true)?;
     s.track(&olean)?;
     let path = regular(&olean)?;
-    let (modern, header): (bool, Vec<Import>) =
-        serde_json::from_value(s.query(json!(["header", path]))?)?;
+    let (modern, header) = match s.scoped.get(name) {
+        Some((header, _)) => header.clone(),
+        None => serde_json::from_value(s.query(json!(["header", path]))?)?,
+    };
     let mut imports = Vec::new();
     for row in header {
         // Toolchain modules are not part of Lake's workspace import graph.
@@ -347,8 +349,12 @@ impl Module {
         } else {
             exports.legacy[0]
         };
-        let (platform, config): (Option<String>, [String; 6]) =
-            serde_json::from_value(s.query(json!(["compiler-config", name, self.modern()]))?)?;
+        let (platform, config) = match s.scoped.get(name) {
+            Some(((modern, _), config)) if *modern == self.modern() => config.clone(),
+            _ => {
+                serde_json::from_value(s.query(json!(["compiler-config", name, self.modern()]))?)?
+            }
+        };
         let mut current = vec![fold([self.extra, imports]), self.libraries];
         if let Some(platform) = platform {
             current.push(digest(&platform)?);
@@ -433,11 +439,22 @@ fn schedule<'a>(graph: &'a Graph, order: &'a [String]) -> Result<Vec<&'a str>> {
     Ok(ready)
 }
 
-fn prepare(s: &mut Session, graph: &Graph, order: &[String]) -> Result<()> {
+struct Verified<'a> {
+    binaries: BTreeMap<PathBuf, u64>,
+    exports: BTreeMap<&'a str, Exports>,
+}
+
+fn prepare<'a>(
+    s: &mut Session,
+    graph: &'a Graph,
+    order: &'a [String],
+    files: &[PathBuf],
+) -> Result<Verified<'a>> {
     let binaries = batch(
         order
             .iter()
-            .flat_map(|name| graph[name].parts.iter().map(|p| &p.0)),
+            .flat_map(|name| graph[name].parts.iter().map(|p| &p.0))
+            .chain(files),
     )?;
     let texts = batch(order.iter().map(|name| &graph[name].source))?;
     let (binary_hashes, text_hashes) = s.hashes(&binaries, &texts)?;
@@ -464,7 +481,10 @@ fn prepare(s: &mut Session, graph: &Graph, order: &[String]) -> Result<()> {
         module.check_config(s, name, source, &exports)?;
         verified.insert(name, exports);
     }
-    Ok(())
+    Ok(Verified {
+        binaries,
+        exports: verified,
+    })
 }
 
 // Native link order is a postorder traversal per executable, not the
@@ -488,14 +508,7 @@ fn collect(graph: &Graph, root: &str) -> Vec<String> {
     result
 }
 
-pub(crate) fn verify(s: &mut Session, roots: &[&str]) -> Result<BTreeMap<String, Vec<String>>> {
-    if roots.is_empty()
-        || roots
-            .iter()
-            .any(|r| r.contains('/') || r.split('.').any(str::is_empty))
-    {
-        return Err("invalid executable roots".into());
-    }
+fn graph(s: &mut Session, roots: &[&str]) -> Result<(Graph, Vec<String>)> {
     let mut pending: Vec<_> = roots.iter().map(|name| (*name).to_owned()).collect();
     let mut widgets = BTreeMap::new();
     let mut graph = Graph::new();
@@ -509,7 +522,71 @@ pub(crate) fn verify(s: &mut Session, roots: &[&str]) -> Result<BTreeMap<String,
         order.push(name.clone());
         graph.insert(name, module);
     }
-    prepare(s, &graph, &order)?;
+    Ok((graph, order))
+}
+
+pub(super) struct Report {
+    pub files: BTreeMap<PathBuf, u64>,
+    // Ordered importAllArts tree for each requested root.
+    pub inputs: BTreeMap<String, Value>,
+}
+
+pub(super) fn report(
+    s: &mut Session,
+    roots: &[&str],
+    sources: &BTreeMap<&str, PathBuf>,
+    files: &[PathBuf],
+) -> Result<Report> {
+    let (graph, order) = graph(s, roots)?;
+    let verified = prepare(s, &graph, &order, files)?;
+    let mut inputs = BTreeMap::new();
+    for &name in roots {
+        if inputs.contains_key(name) {
+            continue;
+        }
+        let module = &graph[name];
+        let mut rows = Vec::new();
+        let stem = name.replace('.', "/");
+        for (suffix, (_, digest)) in PARTS.iter().zip(&module.parts) {
+            rows.push(json!([
+                format!("{stem}.{suffix}"),
+                format!("{digest:016x}")
+            ]));
+        }
+        // A claim may be a separate target with no report row.
+        let expected = sources.get(name).unwrap_or(&module.source).canonicalize()?;
+        if !crate::policy::complete_export(
+            expected.as_os_str().as_encoded_bytes(),
+            module.source.as_os_str().as_encoded_bytes(),
+            module.parts.len(),
+            rows.len(),
+        ) {
+            return Err(format!("inconsistent report source or incomplete export: {name}").into());
+        }
+        let legacy = verified.exports[name].legacy[0];
+        rows.push(json!([
+            format!("{name} transitive imports (legacy)"),
+            format!("{legacy:016x}")
+        ]));
+        let tree = json!([format!("{name}:importAllArts"), rows]);
+        inputs.insert(name.to_owned(), tree);
+    }
+    Ok(Report {
+        files: verified.binaries,
+        inputs,
+    })
+}
+
+pub(crate) fn verify(s: &mut Session, roots: &[&str]) -> Result<BTreeMap<String, Vec<String>>> {
+    if roots.is_empty()
+        || roots
+            .iter()
+            .any(|r| r.contains('/') || r.split('.').any(str::is_empty))
+    {
+        return Err("invalid executable roots".into());
+    }
+    let (graph, order) = graph(s, roots)?;
+    prepare(s, &graph, &order, &[])?;
 
     let mut result = BTreeMap::new();
     for &root in roots {

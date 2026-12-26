@@ -89,12 +89,18 @@ fn install(path: &Path, bytes: &[u8], identities: &BTreeSet<(u64, u64)>) -> Resu
     Ok(())
 }
 
+pub(super) struct Input {
+    pub name: String,
+    pub source: String,
+    pub claim: Option<String>,
+}
+
 pub(super) fn prepare(
     scope: &Value,
     utilities: &Value,
     wanted: Option<&BTreeSet<String>>,
     observed: &mut Snapshot,
-) -> Result<()> {
+) -> Result<Vec<Input>> {
     let claims = obligations(utilities, observed)?;
     let host = std::env::current_dir()?.canonicalize()?;
     let base = host.join(".lake/build/lean-inspector");
@@ -143,8 +149,8 @@ fn materialize(
     scope: &Value,
     claims: &BTreeMap<&str, &Value>,
     wanted: Option<&BTreeSet<String>>,
-    observed: &Snapshot,
-) -> Result<()> {
+    observed: &mut Snapshot,
+) -> Result<Vec<Input>> {
     // Even a missing leaf will be enumerated through the physical
     // directory spelling (for example INPUTS on a case-folding volume).
     let mut dir = base.join("inputs");
@@ -158,14 +164,21 @@ fn materialize(
         if wanted.is_some_and(|set| !set.contains(name)) {
             continue;
         }
-        modules.push(row["source_path"].as_str().ok_or("missing module source")?);
+        let source = row["source_path"].as_str().ok_or("missing module source")?;
+        let claim = claims.get(source).and_then(|u| u["claimModule"].as_str());
+        modules.push(Input {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            claim: claim.map(str::to_owned),
+        });
         paths.push(dir.join(format!("{name}.json")));
     }
     let format = base.join("report-format");
     paths.push(format.clone());
     destinations(host, base, &mut paths)?;
     let identities = observed.identities().collect();
-    for (path, output) in modules.into_iter().zip(&paths) {
+    for (module, output) in modules.iter().zip(&paths) {
+        let path = module.source.as_str();
         let document = match claims.get(path) {
             Some(u) => json!({"source_path":path, "utilities":[u], "claims":[u["claimModule"]]}),
             None => json!({"source_path":path, "utilities":[], "claims":[]}),
@@ -173,9 +186,12 @@ fn materialize(
         let mut data = Vec::new();
         discovery::line(&mut data, &document)?;
         install(output, &data, &identities)?;
+        observed.track(output)?;
     }
     install(&format, FORMAT, &identities)?;
-    observed.unchanged()
+    observed.track(&format)?;
+    observed.unchanged()?;
+    Ok(modules)
 }
 
 #[cfg(test)]
@@ -193,7 +209,7 @@ fn an_explicit_empty_subset_still_installs_the_format() -> Result<()> {
         &json!({"modules":[{"module":"A"}]}),
         &BTreeMap::new(),
         Some(&BTreeSet::new()),
-        &Snapshot::default(),
+        &mut Snapshot::default(),
     )?;
     assert!(!dir.path().join("inputs").exists());
     assert_eq!(fs::read(dir.path().join("report-format"))?, FORMAT);

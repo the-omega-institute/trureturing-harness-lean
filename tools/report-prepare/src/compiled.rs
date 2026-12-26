@@ -242,13 +242,16 @@ pub(super) fn discover(session: &mut Session, roots: &[&str], dir: &Path) -> Res
     Ok(0)
 }
 
-pub(super) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
+pub(super) fn run(raw: &OsStr, destination: &Path, direct: bool) -> Result<i32> {
     let roots = discovery::parse_roots(raw)?;
     discovery::check_destination(destination)?;
     let mut session = Session::read_only()?;
     discovery::in_private_dir(destination, |dir| {
         let code = discover(&mut session, &roots, dir)?;
         if code == 0 {
+            if direct {
+                crate::direct::prepare(&mut session, &roots.join(" "), dir)?;
+            }
             session.finish_read()?;
         }
         Ok(code)

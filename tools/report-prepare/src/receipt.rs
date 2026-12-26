@@ -273,7 +273,7 @@ enum AccessMode<'a> {
 
 pub(crate) struct Session {
     pub root: PathBuf,
-    snapshot: Snapshot,
+    pub(super) snapshot: Snapshot,
     reader: Reader,
     locations: BTreeMap<String, Value>,
     pub(super) scoped: BTreeMap<String, crate::compiled::Header>,

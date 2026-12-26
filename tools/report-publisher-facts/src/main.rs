@@ -1,0 +1,96 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
+// Build the publisher's handlers directly. No generic launcher or worker workspace.
+#[path = "../../compiled-judge-runtime/src/archives.rs"]
+mod archives;
+#[path = "../../compiled-judge-runtime/src/composition.rs"]
+mod composition;
+#[path = "../../compiled-judge-runtime/src/frontier.rs"]
+mod frontier;
+#[path = "../../compiled-judge-runtime/src/inputs.rs"]
+mod inputs;
+#[path = "../../compiled-judge-runtime/src/inspector_directory.rs"]
+mod inspector_directory;
+#[path = "../../compiled-judge-runtime/src/inspector_material.rs"]
+mod inspector_material;
+#[path = "../../compiled-judge-runtime/src/inspector_rows.rs"]
+mod inspector_rows;
+#[path = "../../compiled-judge-runtime/src/lane_distribution.rs"]
+mod lane_distribution;
+#[cfg(verus_keep_ghost)]
+mod package;
+// The shared policy also defines workspace-only routes.
+#[allow(dead_code)]
+#[path = "../../compiled-judge-runtime/src/policy.rs"]
+mod policy;
+#[path = "../../compiled-judge-runtime/src/prebuilt.rs"]
+mod prebuilt;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/publisher.rs"]
+mod publisher_tests;
+#[path = "../../compiled-judge-runtime/src/report_inventory.rs"]
+mod report_inventory;
+#[path = "../../compiled-judge-runtime/src/report_ready.rs"]
+mod report_ready;
+#[path = "../../compiled-judge-runtime/src/report_shard.rs"]
+mod report_shard;
+#[path = "../../compiled-judge-runtime/src/report_source.rs"]
+mod report_source;
+#[path = "../../compiled-judge-runtime/src/report_trace.rs"]
+mod report_trace;
+#[path = "../../shared/scoped_install.rs"]
+mod scoped_install;
+mod selection;
+
+#[cfg(not(verus_keep_ghost))]
+fn main() -> std::process::ExitCode {
+    use std::env;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::ExitCode;
+    #[derive(Clone, Copy)]
+    enum Entry {
+        Help,
+        Version,
+        Run(fn() -> Result<(), Box<dyn std::error::Error>>),
+    }
+    let entries: [(&[u8], Entry); 8] = [
+        (b"--help", Entry::Help),
+        (b"--version", Entry::Version),
+        (b"report-fact-inputs", Entry::Run(inputs::run)),
+        (b"report-assigned-facts", Entry::Run(inputs::assigned)),
+        (b"report-frontiers", Entry::Run(frontier::run)),
+        (b"report-cache-inventory", Entry::Run(report_inventory::run)),
+        (b"report-compose-facts", Entry::Run(composition::run)),
+        (b"report-archive-checks", Entry::Run(archives::run)),
+    ];
+    let usage = "Usage: trureturing-compiled-judge-runtime REPORT_COMMAND";
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let bytes: Vec<_> = args.iter().map(|s| s.as_bytes()).collect();
+    let Some(i) = selection::command(&bytes, &entries.map(|(name, _)| name)) else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    match entries[i].1 {
+        Entry::Help => {
+            println!("{usage}");
+            print!("JSON commands:");
+            for (verb, entry) in entries {
+                if matches!(entry, Entry::Run(_)) {
+                    print!(" {}", std::str::from_utf8(verb).unwrap());
+                }
+            }
+            println!(" report-shard report-conflicts report-traces report-fingerprint report-source report-install report-row report-unit-row report-unit-writes report-backfill-units report-publication report-dispatch report-workers report-worker-owner report-wave report-lanes report-owner-lanes report-paired-shard report-prebuilt-misses report-repair-missing report-repair-members report-ready-wave report-address-page report-group-reads report-plan-job report-plan-source report-session report-phase report-writer report-plan-artifact report-hash-stream report-index report-owners report-projections");
+        }
+        Entry::Version => println!(
+            "trureturing-compiled-judge-runtime {}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        Entry::Run(run) => {
+            if let Err(error) = run() {
+                eprintln!("{}: {error}", args[0].to_string_lossy());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}

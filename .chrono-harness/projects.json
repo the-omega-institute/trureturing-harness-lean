@@ -31,7 +31,9 @@
     "compiler-cache-publication",
     "compiler-cache-report",
     "compiler-cache-route",
-    "compiler-cache-fixtures"
+    "compiler-cache-fixtures",
+    "report-publisher-facts",
+    "report-publisher-facts-policy"
   ],
   "projects": [
     {
@@ -869,6 +871,70 @@
             "--",
             "admission_tests::process_results_match_command_cases",
             "--exact"
+          ]
+        }
+      }
+    },
+    {
+      "id": "report-publisher-facts",
+      "language": "rust",
+      "path": "tools/report-publisher-facts/src/main.rs",
+      "test_script": "report-publisher-facts-policy",
+      "actions": {
+        "build": {
+          "operation": "build.report-publisher-facts",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/report-publisher-facts/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/report-publisher-facts/cargo"
+          ]
+        }
+      }
+    },
+    {
+      "id": "report-publisher-facts-policy",
+      "language": "rust",
+      "path": "tools/report-publisher-facts/tests/publisher.rs",
+      "tests_for": "report-publisher-facts",
+      "actions": {
+        "execute": {
+          "operation": "verify.report-publisher-facts-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.report-publisher-facts-policy.rlib,dep-info={operation_state}/verify.report-publisher-facts-policy.rlib.d",
+            "tools/report-publisher-facts/src/main.rs",
+            "-o",
+            "{operation_state}/verify.report-publisher-facts-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "publisher": {
+          "operation": "test.report-publisher-installation",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/report-publisher-facts/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/report-publisher-facts/cargo"
           ]
         }
       }

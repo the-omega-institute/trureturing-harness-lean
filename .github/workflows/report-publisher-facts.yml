@@ -1,0 +1,102 @@
+name: Report publisher facts
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/report-publisher-facts.yml'
+      - '.config/mise/conf.d/chrono-harness.toml'
+      - 'tools/report-publisher-facts/**'
+      - 'tools/compiled-judge-runtime/src/archives.rs'
+      - 'tools/compiled-judge-runtime/src/composition.rs'
+      - 'tools/compiled-judge-runtime/src/frontier.rs'
+      - 'tools/compiled-judge-runtime/src/inputs.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_directory.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_material.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_rows.rs'
+      - 'tools/compiled-judge-runtime/src/lane_distribution.rs'
+      - 'tools/compiled-judge-runtime/src/policy.rs'
+      - 'tools/compiled-judge-runtime/src/prebuilt.rs'
+      - 'tools/compiled-judge-runtime/src/report_inventory.rs'
+      - 'tools/compiled-judge-runtime/src/report_ready.rs'
+      - 'tools/compiled-judge-runtime/src/report_shard.rs'
+      - 'tools/compiled-judge-runtime/src/report_source.rs'
+      - 'tools/compiled-judge-runtime/src/report_trace.rs'
+      - 'tools/shared/scoped_install.rs'
+      - 'compiler-cache/ModuleArtifactHashes.lean'
+      - 'tests/fixtures/LICENSE'
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/report-publisher-facts.yml'
+      - '.config/mise/conf.d/chrono-harness.toml'
+      - 'tools/report-publisher-facts/**'
+      - 'tools/compiled-judge-runtime/src/archives.rs'
+      - 'tools/compiled-judge-runtime/src/composition.rs'
+      - 'tools/compiled-judge-runtime/src/frontier.rs'
+      - 'tools/compiled-judge-runtime/src/inputs.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_directory.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_material.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_rows.rs'
+      - 'tools/compiled-judge-runtime/src/lane_distribution.rs'
+      - 'tools/compiled-judge-runtime/src/policy.rs'
+      - 'tools/compiled-judge-runtime/src/prebuilt.rs'
+      - 'tools/compiled-judge-runtime/src/report_inventory.rs'
+      - 'tools/compiled-judge-runtime/src/report_ready.rs'
+      - 'tools/compiled-judge-runtime/src/report_shard.rs'
+      - 'tools/compiled-judge-runtime/src/report_source.rs'
+      - 'tools/compiled-judge-runtime/src/report_trace.rs'
+      - 'tools/shared/scoped_install.rs'
+      - 'compiler-cache/ModuleArtifactHashes.lean'
+      - 'tests/fixtures/LICENSE'
+permissions:
+  contents: read
+jobs:
+  publisher:
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build and test the installed Report publisher
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/publisher-target
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
+          manifest=tools/report-publisher-facts/Cargo.toml
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/trureturing-harness-lean"$'\x1f'"--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$RUNNER_TEMP=/build"
+          cargo +1.95.0 fmt --manifest-path "$manifest" --check
+          cargo +1.95.0 build --locked --release --manifest-path "$manifest"
+          cargo +1.95.0 test --locked --release --manifest-path "$manifest"
+          "$CARGO_TARGET_DIR/release/package-report-publisher" "$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        if: matrix.platform != 'linux-aarch64'
+        with:
+          version: 2026.11.12
+          install: false
+          cache: false
+      - name: Verify publisher selection, material and report decisions
+        if: matrix.platform != 'linux-aarch64'
+        run: |
+          mise trust
+          mise install http:verus
+          mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 \
+            --num-threads 2 tools/report-publisher-facts/src/main.rs -o "$RUNNER_TEMP/publisher-policy.rlib"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: report-publisher-facts-${{ matrix.platform }}
+          path: ${{ runner.temp }}/trureturing-compiled-judge-runtime-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3

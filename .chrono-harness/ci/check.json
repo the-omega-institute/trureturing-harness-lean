@@ -100,6 +100,12 @@
           "test:compiler-cache-tests"
         ],
         "report_path": ".chrono-harness/state/compiler-cache-tests/check.json"
+      },
+      "report-publisher-facts-policy": {
+        "tests": [
+          "test:report-publisher-facts-policy"
+        ],
+        "report_path": ".chrono-harness/state/report-publisher-facts-policy/check.json"
       }
     },
     "shared_operations": {},

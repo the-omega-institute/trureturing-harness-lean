@@ -395,6 +395,10 @@
         {
           "kind": "test-execution",
           "to": "test:host-installation"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
         }
       ],
       "verification": {
@@ -862,7 +866,20 @@
       "owner": "host",
       "surface": "documentation",
       "cost": "unmeasured",
-      "edges": [],
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/package.rs"
+        }
+      ],
       "verification": {
         "role": "data",
         "roots": []
@@ -1277,6 +1294,18 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1289,6 +1318,10 @@
           {
             "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
             "operation": "verify.compiler-cache-publication"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1310,6 +1343,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1318,6 +1363,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1339,6 +1388,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1347,6 +1408,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1368,6 +1433,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1376,6 +1453,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1397,6 +1478,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1405,6 +1498,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1455,6 +1552,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1463,6 +1572,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1484,6 +1597,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1492,6 +1617,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1513,6 +1642,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1521,6 +1662,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1546,6 +1691,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/archives.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1554,6 +1711,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1579,6 +1740,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_source.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1587,6 +1760,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1612,6 +1789,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_source.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1620,6 +1809,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1645,6 +1838,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_source.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1653,6 +1858,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1674,6 +1883,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1682,6 +1903,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -1703,6 +1928,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -1711,6 +1948,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -2120,6 +2361,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -2128,6 +2381,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -3675,6 +3932,18 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/report.py"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/package.rs"
         }
       ],
       "verification": {
@@ -5105,6 +5374,18 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
         }
       ],
       "verification": {
@@ -5113,6 +5394,10 @@
           {
             "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
             "operation": "verify.compiler-cache-publication"
+          },
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
           }
         ]
       }
@@ -7748,6 +8033,185 @@
           }
         ]
       }
+    },
+    {
+      "path": ".github/workflows/report-publisher-facts.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/report-publisher-facts/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/report-publisher-facts/Cargo.toml",
+      "owner": "report-publisher-facts",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/report-publisher-facts/Cargo.lock",
+      "owner": "report-publisher-facts",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/report-publisher-facts/src/main.rs",
+      "owner": "report-publisher-facts",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/report-publisher-facts/src/selection.rs",
+      "owner": "report-publisher-facts",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/report-publisher-facts/src/package.rs",
+      "owner": "report-publisher-facts",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/report-publisher-facts/tests/publisher.rs",
+      "owner": "report-publisher-facts-policy",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
+          }
+        ]
+      }
     }
   ],
   "project_edges": [
@@ -7857,6 +8321,14 @@
       ],
       "timeout_seconds": 600,
       "output_limit_bytes": 8388608
+    },
+    "test:report-publisher-facts-policy": {
+      "operations": [
+        "verify.report-publisher-facts-policy",
+        "test.report-publisher-installation"
+      ],
+      "timeout_seconds": 300,
+      "output_limit_bytes": 2097152
     }
   },
   "cost_models": {
@@ -7915,6 +8387,10 @@
     },
     {
       "test": "compiler-cache-tests",
+      "cost": "unmeasured"
+    },
+    {
+      "test": "report-publisher-facts-policy",
       "cost": "unmeasured"
     }
   ]

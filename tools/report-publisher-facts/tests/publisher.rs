@@ -1,0 +1,571 @@
+//! Installed publisher protocol. The test executable doubles as Git and Lean.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn packaging_inputs() {
+    assert((0o755u32 & 0o111u32) != 0) by (bit_vector);
+    assert((0o644u32 & 0o111u32) == 0) by (bit_vector);
+    let yes = crate::package::complete(true, 0o755, 1, true, true);
+    let missing = crate::package::complete(false, 0o755, 1, true, true);
+    let data = crate::package::complete(true, 0o644, 1, true, true);
+    let stale = crate::package::complete(true, 0o755, 1, false, true);
+    let unlicensed = crate::package::complete(true, 0o755, 1, true, false);
+    assert(yes && !missing && !data && !stale && !unlicensed);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn main() {
+    cases::run();
+}
+
+#[cfg(not(verus_keep_ghost))]
+mod cases {
+    use flate2::read::GzDecoder;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::env;
+    use std::fs;
+    use std::io::{self, BufRead, BufReader, Cursor, Write};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Output, Stdio};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    const NAME: &str = "trureturing-compiled-judge-runtime";
+    const READER: &str = "tools/scripts/worktree/ModuleArtifactHashes.lean";
+    const BINARY: &str = env!("CARGO_BIN_EXE_trureturing-compiled-judge-runtime");
+    const PACKAGE: &str = env!("CARGO_BIN_EXE_package-report-publisher");
+
+    fn invalid_sibling(root: &Path) {
+        let issuer = root.join("issuer");
+        let binary = root.join(NAME);
+        let output = root.join("retry.tar.gz");
+        fs::copy(PACKAGE, &issuer).unwrap();
+        let run = || {
+            Command::new(&issuer)
+                .env_clear()
+                .arg(&output)
+                .output()
+                .unwrap()
+        };
+        let reject = || {
+            assert!(!run().status.success());
+            assert!(!output.exists());
+        };
+        reject();
+        symlink(BINARY, &binary).unwrap();
+        reject();
+        fs::remove_file(&binary).unwrap();
+        fs::write(&binary, []).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        reject();
+        fs::copy(BINARY, &binary).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        reject();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(run().status.success());
+        assert_eq!(
+            fs::read(output).unwrap(),
+            fs::read(root.join("publisher.tar.gz")).unwrap()
+        );
+    }
+
+    fn package(root: &Path) -> PathBuf {
+        let pack = |name: &str| {
+            Command::new(PACKAGE)
+                .env_clear()
+                .arg(root.join(name))
+                .output()
+                .unwrap()
+        };
+        let archive = root.join("publisher.tar.gz");
+        assert!(pack("publisher.tar.gz").status.success());
+        let original = fs::read(&archive).unwrap();
+        assert!(!pack("publisher.tar.gz").status.success());
+        assert_eq!(fs::read(&archive).unwrap(), original);
+        assert!(pack("again.tar.gz").status.success());
+        assert_eq!(fs::read(root.join("again.tar.gz")).unwrap(), original);
+
+        let install = root.join("publisher with spaces");
+        fs::create_dir(&install).unwrap();
+        let mut tar = tar::Archive::new(GzDecoder::new(&original[..]));
+        let mut files = Vec::new();
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().into_owned();
+            assert!(entry.header().entry_type().is_file());
+            assert_eq!(
+                entry.header().mode().unwrap(),
+                if path == Path::new(NAME) {
+                    0o755
+                } else {
+                    0o644
+                }
+            );
+            files.push(path);
+            assert!(entry.unpack_in(&install).unwrap());
+        }
+        assert_eq!(files, ["LICENSE", READER, NAME].map(PathBuf::from));
+        assert_eq!(
+            fs::read(install.join(READER)).unwrap(),
+            include_bytes!("../../../compiler-cache/ModuleArtifactHashes.lean")
+        );
+        assert_eq!(
+            fs::read(install.join("LICENSE")).unwrap(),
+            include_bytes!("../../../tests/fixtures/LICENSE")
+        );
+        assert_eq!(
+            fs::read(install.join(NAME)).unwrap(),
+            fs::read(BINARY).unwrap()
+        );
+        install
+    }
+
+    fn invoke(install: &Path, name: &str, input: &[u8]) -> Output {
+        let mut child = Command::new(install.join(NAME))
+            .env_clear()
+            .env("PATH", "")
+            .arg(name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn lines(install: &Path, name: &str, input: &[u8]) -> Vec<Value> {
+        let out = invoke(install, name, input);
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{name}: {out:?}"
+        );
+        serde_json::Deserializer::from_slice(&out.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn commands(install: &Path) {
+        let help = invoke(install, "--help", b"");
+        assert!(help.status.success() && help.stderr.is_empty());
+        let words = String::from_utf8(help.stdout).unwrap();
+        // The protected action checks the words independently for each phase.
+        for name in [
+            "report-unit-row",
+            "report-unit-writes",
+            "report-backfill-units",
+            "report-lanes",
+            "report-owner-lanes",
+            "report-publication",
+            "report-repair-missing",
+            "report-repair-members",
+            "report-fact-inputs",
+            "report-archive-checks",
+            "report-shard",
+            "report-conflicts",
+            "report-traces",
+            "report-fingerprint",
+            "report-source",
+            "report-install",
+            "report-row",
+            "report-paired-shard",
+            "report-hash-stream",
+            "report-index",
+            "report-owners",
+            "report-projections",
+            "report-dispatch",
+            "report-workers",
+            "report-plan-job",
+            "report-plan-source",
+            "report-session",
+            "report-writer",
+            "report-plan-artifact",
+            "report-worker-owner",
+            "report-wave",
+            "report-ready-wave",
+            "report-group-reads",
+            "report-assigned-facts",
+            "report-compose-facts",
+            "report-phase",
+            "report-frontiers",
+            "report-cache-inventory",
+            "report-address-page",
+            "report-prebuilt-misses",
+        ] {
+            assert!(words.split_whitespace().any(|s| s == name), "{name}");
+        }
+        let version = invoke(install, "--version", b"");
+        assert!(version.status.success() && version.stderr.is_empty());
+        assert_eq!(
+            version.stdout,
+            format!("{NAME} {}\n", env!("CARGO_PKG_VERSION")).as_bytes()
+        );
+        for args in [
+            vec![],
+            vec!["--help", "extra"],
+            vec!["report-archive-checks", "extra"],
+        ] {
+            let bad = Command::new(install.join(NAME))
+                .env_clear()
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(bad.status.code(), Some(2));
+            assert!(bad.stdout.is_empty());
+        }
+        for flag in [
+            "report-phase",
+            "report-archive-checks ",
+            "--host-root",
+            "report-worker",
+        ] {
+            let bad = invoke(install, flag, b"");
+            assert_eq!(bad.status.code(), Some(2));
+            assert!(bad.stdout.is_empty());
+        }
+        assert_eq!(
+            lines(
+                install,
+                "report-fact-inputs",
+                br#"[null,{"A":[]},{"A":[]},{}]"#
+            ),
+            [json!([{},{"A":[]}])]
+        );
+        assert_eq!(
+            lines(install, "report-assigned-facts", b"[null,{},{},{}]"),
+            [json!([{}, {}])]
+        );
+        assert_eq!(
+            lines(install, "report-frontiers", b"[[],[],{}]\n"),
+            [json!({"visited":[],"covered":[]})]
+        );
+        assert_eq!(
+            lines(install, "report-compose-facts", b"[[],{},[],false,false]\n"),
+            [json!({"ready":[]})]
+        );
+        assert_eq!(
+            lines(
+                install,
+                "report-cache-inventory",
+                b"[false,null]\n{\"actions_caches\":[],\"total_count\":0}\n"
+            ),
+            [
+                json!({"page":1}),
+                json!({"complete":true,"newest":"","addresses":{}})
+            ]
+        );
+        let failed = invoke(
+            install,
+            "report-archive-checks",
+            b"[\"report-source\",null]\n[\"unknown\",null]\n",
+        );
+        assert_eq!(failed.status.code(), Some(1));
+        assert_eq!(failed.stdout, b"false\n");
+        assert_eq!(
+            failed.stderr,
+            b"report-archive-checks: unknown report archive operation\n"
+        );
+    }
+
+    fn inherited_facts(install: &Path) {
+        let own = "c".repeat(64);
+        let key = |name, parents: Value| {
+            format!(
+                "{:x}",
+                Sha256::digest(
+                    json!(["lean-report-root-facts-v1", null, name, own, parents]).to_string()
+                )
+            )
+        };
+        let a = key("A", json!([]));
+        let b = key("B", json!([["A", a]]));
+        let input =
+            json!([null,{"A":[],"Bridge":["A"],"B":["Bridge"]},{"A":[],"B":[]},{"A":own,"B":own}]);
+        let output = lines(install, "report-fact-inputs", input.to_string().as_bytes());
+        assert_eq!(output, [json!([{"A":a,"B":b},{"A":[],"B":["A"]}])]);
+        let mut assignment = json!([null,{"B":b},{"B":own},{"B":{"A":a}}]);
+        assert_eq!(
+            lines(
+                install,
+                "report-assigned-facts",
+                assignment.to_string().as_bytes()
+            ),
+            [json!([{"A":a,"B":b},{"B":["A"]}])]
+        );
+        assignment[3]["B"]["A"] = json!(own);
+        let failed = invoke(
+            install,
+            "report-assigned-facts",
+            assignment.to_string().as_bytes(),
+        );
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(failed.stdout.is_empty());
+        assert_eq!(
+            failed.stderr,
+            b"report-assigned-facts: report fact differs from its protected input\n"
+        );
+    }
+
+    fn binding(source: &[u8]) -> Vec<u8> {
+        let hash = format!("{:x}", Sha256::digest(source));
+        let raw=format!("{{\"modules\": [{{\"declarations\": [], \"imports\": [], \"module\": \"A\", \"source_path\": \"A.lean\", \"source_sha256\": \"sha256:{hash}\"}}], \"schema\": \"stratalint-raw-lean-report-v4\"}}\n");
+        let origin = json!({"module":"A","report_sha256":format!("{:x}",Sha256::digest(&raw)),
+            "producer_sources_sha256":"a".repeat(64),"inspector_executable_sha256":"b".repeat(64),
+            "input_projection":{"module":"A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
+        let materials = ZipWriter::new(Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (suffix, bytes) in [
+            ("", raw.into_bytes()),
+            (".materials.zip", materials),
+            (".provenance.json", serde_json::to_vec(&origin).unwrap()),
+        ] {
+            zip.start_file(
+                format!("raw-lean-report.json{suffix}"),
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn shard(root: &Path, paths: &[String; 3], zip: &[u8], key: &str) -> Value {
+        let fingerprint = "f".repeat(64);
+        let encoder = flate2::GzBuilder::new()
+            .filename(fingerprint.as_bytes())
+            .write(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+        let manifest = json!({"A":{"build":".","report":true,"paths":paths}}).to_string();
+        let trace = json!({"depHash":key,"outputs":format!("{key}.zip")}).to_string();
+        for (path, data) in [
+            ("shard-members.json", manifest.as_bytes()),
+            (&paths[0], zip),
+            (&paths[1], key.as_bytes()),
+            (&paths[2], trace.as_bytes()),
+        ] {
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o644);
+            header.set_size(data.len() as u64);
+            tar.append_data(&mut header, path, data).unwrap();
+        }
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let path = root.join("A.tar.gz-report");
+        fs::write(&path, &bytes).unwrap();
+        json!([
+            path,
+            bytes.len(),
+            digest,
+            fingerprint,
+            ["A"],
+            ["A"],
+            root.join("stage")
+        ])
+    }
+
+    fn mock_lean(args: &[String]) {
+        assert_eq!(args, ["--run", &env::var("READER").unwrap(), "--stream"]);
+        for line in io::stdin().lock().lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            assert_eq!(
+                request["traces"][0],
+                format!("{}.trace", request["files"][0].as_str().unwrap())
+            );
+            if request["files"][0]
+                .as_str()
+                .unwrap()
+                .ends_with("Broken.zip")
+            {
+                println!("null");
+                return;
+            }
+            assert!(request["files"][0].as_str().unwrap().ends_with("/A.zip"));
+            println!("[\"0123456789abcdef\"]");
+        }
+    }
+
+    fn mock_git(args: &[String]) {
+        match args[0].as_str() {
+            "rev-parse" => {
+                assert_eq!(args, ["rev-parse", "--verify", "HEAD"]);
+                println!("{}", "a".repeat(40));
+            }
+            "status" => {
+                assert_eq!(
+                    &args[1..4],
+                    ["--porcelain=v1", "--untracked-files=all", "--"]
+                );
+                if Path::new("dirty").exists() {
+                    println!(" M A.lean");
+                }
+            }
+            _ => panic!("unexpected git request"),
+        }
+    }
+
+    fn reader(root: &Path, install: &Path) -> Child {
+        Command::new(install.join(NAME))
+            .arg("report-archive-checks")
+            .env_clear()
+            .env("PATH", root)
+            .env("READER", install.join(READER))
+            .env("TMPDIR", root)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn replay(root: &Path, install: &Path) {
+        let mut child = reader(root, install);
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut ask = |op: &str, request: Value, expected: Value| {
+            writeln!(input, "{}", json!([op, request])).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                expected,
+                "{op} {request}"
+            );
+        };
+        ask(
+            "report-phase",
+            json!([
+                "backlog",
+                [
+                    ["new", "old", "base"],
+                    ["base", "old", "new", "side"],
+                    "base"
+                ]
+            ]),
+            json!(["old", "new"]),
+        );
+        ask(
+            "report-phase",
+            json!(["release", ["staged", true, "published"]]),
+            json!("ready"),
+        );
+        ask(
+            "report-unit-writes",
+            json!([[[["A"], []], [["B"], []]], ["A"], []]),
+            json!([[0]]),
+        );
+        let revision = "b".repeat(40);
+        fs::write(
+            root.join("lake-manifest.json"),
+            json!({"packages":[{"name":"mathlib","rev":revision,"inputRev":"v4.35.0"}]})
+                .to_string(),
+        )
+        .unwrap();
+        let publication = json!([root, "a".repeat(40), revision, "v4.35.0", [0, 1]]);
+        ask(
+            "report-publication",
+            publication.clone(),
+            json!("a".repeat(40)),
+        );
+        fs::write(root.join("dirty"), []).unwrap();
+        ask("report-publication", publication, Value::Null);
+        let stage = root.join("stage");
+        let live = root.join("live");
+        let modules = "lean-inspector/modules";
+        let files = ["A.zip", "A.zip.hash", "A.zip.trace"].map(|n| format!("{modules}/{n}"));
+        fs::create_dir(&live).unwrap();
+        let report = stage.join(modules).join("A.zip");
+        let source = root.join("A.lean");
+        let text = b"theorem sample : True := True.intro\n";
+        fs::write(&source, text).unwrap();
+        let zip = binding(text);
+        let key = "0123456789abcdef";
+        let request = shard(root, &files, &zip, key);
+        for index in [2, 3] {
+            let mut bad = request.clone();
+            bad[index] = json!("0".repeat(64));
+            ask("report-shard", bad, json!({"error":"invalid report shard"}));
+            assert!(!stage.exists());
+        }
+        ask(
+            "report-shard",
+            request,
+            json!({"members":{"A":files},"proofs":{}}),
+        );
+        assert_eq!(fs::read(&report).unwrap(), zip);
+        let check = json!([root, report, "A", "A.lean", null]);
+        ask("report-source", check.clone(), json!(true));
+        fs::write(&source, b"changed").unwrap();
+        ask("report-source", check.clone(), json!(false));
+        fs::write(&source, text).unwrap();
+        fs::write(&report, &zip[..zip.len() - 8]).unwrap();
+        ask("report-source", check.clone(), json!(false));
+        fs::write(&report, &zip).unwrap();
+        ask("report-source", check, json!(true));
+        ask(
+            "report-traces",
+            json!([stage, live, ["A"], false]),
+            json!([{"A":key},[],[]]),
+        );
+        let hashes = json!([root,stage,live,{"A":key},[],[]]);
+        let script = install.join(READER);
+        let saved = root.join("held");
+        fs::rename(&script, &saved).unwrap();
+        ask("report-hash-stream", hashes.clone(), Value::Null);
+        fs::rename(saved, script).unwrap();
+        ask("report-hash-stream", hashes.clone(), json!([]));
+        ask(
+            "report-hash-stream",
+            json!([root,stage,live,{"Broken":key},[],[]]),
+            Value::Null,
+        );
+        ask("report-hash-stream", hashes, json!([]));
+        let install_request = json!([live,stage,{"A":files},[]]);
+        fs::create_dir_all(live.join(modules)).unwrap();
+        let existing = live.join(&files[0]);
+        fs::write(&existing, b"other").unwrap();
+        ask("report-install", install_request.clone(), json!([]));
+        assert_eq!(fs::read(&existing).unwrap(), b"other");
+        fs::remove_file(&existing).unwrap();
+        ask("report-install", install_request, json!(["A"]));
+        assert_eq!(fs::read(&existing).unwrap(), zip);
+        drop(input);
+        let end = child.wait_with_output().unwrap();
+        assert!(end.status.success() && end.stderr.is_empty(), "{end:?}");
+    }
+
+    pub fn run() {
+        let args: Vec<_> = env::args().collect();
+        match Path::new(&args[0]).file_name().unwrap().to_str().unwrap() {
+            "lean" => return mock_lean(&args[1..]),
+            "git" => return mock_git(&args[1..]),
+            _ => {}
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = &temp.path().canonicalize().unwrap();
+        let install = package(root);
+        invalid_sibling(root);
+        commands(&install);
+        inherited_facts(&install);
+        for name in ["lean", "git"] {
+            symlink(env::current_exe().unwrap(), root.join(name)).unwrap();
+        }
+        replay(root, &install);
+        assert_ne!(
+            fs::metadata(install.join(NAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
+}

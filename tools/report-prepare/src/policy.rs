@@ -516,6 +516,42 @@ pub fn live_projection(
     }
 }
 
+pub enum Recovery {
+    Miss,
+    Keep,
+    Replace,
+}
+
+/// Require the four Lake fields. Newer proofs also bind the discovery program.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (exact_fields && key && module && algorithm && projection &&
+           (program.is_none() || program.unwrap()))))]
+pub fn recovery_evidence(
+    exact_fields: bool,
+    key: bool,
+    module: bool,
+    algorithm: bool,
+    projection: bool,
+    program: Option<bool>,
+) -> bool {
+    exact_fields && key && module && algorithm && projection && program != Some(false)
+}
+
+/// Only a missing or successfully parsed document permits replacement.
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action == Recovery::Miss) == (!readable),
+    (action == Recovery::Keep) == (readable && same),
+    (action == Recovery::Replace) == (readable && !same)))]
+pub fn recovery(readable: bool, same: bool) -> Recovery {
+    if !readable {
+        Recovery::Miss
+    } else if same {
+        Recovery::Keep
+    } else {
+        Recovery::Replace
+    }
+}
+
 pub enum InputPass {
     Skip,
     All,

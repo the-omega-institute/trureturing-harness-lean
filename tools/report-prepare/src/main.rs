@@ -46,6 +46,10 @@ mod projection;
 mod projection_cases;
 mod publication;
 mod receipt;
+mod recovery;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/prepared/recovery.rs"]
+mod recovery_cases;
 mod report;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/report.rs"]

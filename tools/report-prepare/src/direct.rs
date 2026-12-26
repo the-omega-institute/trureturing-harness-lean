@@ -136,6 +136,15 @@ pub(super) fn prepare(
                 &entry.classification,
                 &discovery,
             )?;
+            if entry.live.is_none() {
+                entry.live = crate::recovery::recover(
+                    session,
+                    &base,
+                    &entry.module,
+                    &entry.classification,
+                    &discovery,
+                )?;
+            }
         }
     }
     let mut output = BufWriter::new(File::create_new(dir.join("direct-inputs.json"))?);

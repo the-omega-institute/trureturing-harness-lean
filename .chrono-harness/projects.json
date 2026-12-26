@@ -864,10 +864,7 @@
             "--manifest-path",
             "tools/report-prepare/Cargo.toml",
             "--target-dir",
-            ".chrono-harness/state/report-prepare/cargo",
-            "--",
-            "admission_tests::process_results_match_command_cases",
-            "--exact"
+            ".chrono-harness/state/report-prepare/cargo"
           ]
         }
       }

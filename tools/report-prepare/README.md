@@ -82,6 +82,16 @@ The producer keeps the original utility document sent to capture. Before writing
 
 Equal files keep their timestamps. Changed files are replaced atomically one at a time to preserve restored hard links. A later failure can leave a completed prefix. Repair the cause and retry under the locks. A failed command supplies no usable plan. Verus covers the initial pass decision, exact claim digest comparison and replacement decision. The filesystem observations, hashing, set membership and encoding remain trusted. This step does not run extraction, recover named materials or publish an archive.
 
+### Checking the compiled inputs for direct extraction
+
+Run `trureturing-report-prepare discover-report-scope --direct-inputs ROOTS ABS_PRIVATE_DIR` under both prebuilt reader locks from the physical checkout. Use the same installation, scoped environment, compiler publication executable and selector as compiled discovery and protected input preparation. Supply a fresh directory name. The preparer checks the final directory, its logs and its files for conflicts with registered inputs before capture. Keep the locks and files stable through exit.
+
+The preparer uses one workspace reader for discovery, program checks and compiler verification. It captures the scope and prepares the initial missing inputs as above. For each pending module and claim it checks the original import order and modes, compiler settings and artifact hashes. Compiler sources use Lake text hashes. Report sources, utility JSON, report format and compiled parts use binary hashes. A source can appear in both batches. Equal paths within a batch are read once.
+
+On success the private discovery contains `direct-inputs.json`. Its `plan` preserves the protected facts. Each `pending` entry has the classifier's ordered inputs and dependency hash, the report prefix through the module and claim exports, and the format row. A later consumer must classify the module before adding any required registry export ahead of that row. Full coverage gives an empty list and skips extraction inputs. The file alone never authorizes cache reuse or publication.
+
+The reader must exit successfully and the observed inputs must remain stable before the directory appears. Bad usage returns 64. A failed utility keeps its scoped exit mapping. Other errors return 2. Repair the cause and retry with a fresh directory. Already written cache inputs may remain. Verus checks the import modes, resolved path byte equality, export counts and completion decision. Rust and the workspace supply path resolution, ordered headers, Lake file hashes, trace reconstruction and file observations.
+
 ## Building the selected module reports
 
 Run `trureturing-report-prepare build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK` in the same checkout, using the original roots and the physical discovery directory. Keep both that directory and the new work path under a private, stable parent. Use the same installed executables as discovery. The caller owns the files and the lifetime of the workspace.

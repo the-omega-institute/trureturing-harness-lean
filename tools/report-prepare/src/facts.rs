@@ -358,27 +358,38 @@ pub(super) fn select(scope: &Value, utility_path: &Path, observed: &mut Snapshot
     Ok(plan)
 }
 
-pub(super) fn run(raw: &OsStr, dir: &Path, prepare_inputs: bool) -> Result<i32> {
-    let roots = raw.to_str().ok_or("invalid scope roots")?;
-    let mut observed = Snapshot::default();
+pub(super) fn capture(
+    roots: &str,
+    dir: &Path,
+    prepare_inputs: bool,
+    observed: &mut Snapshot,
+) -> Result<(Plan, Vec<crate::module_inputs::Input>)> {
     observed.track(Path::new(inventory::DECLARATION))?;
-    let inputs = report::Inputs::load(dir, &mut observed)?;
+    let inputs = report::Inputs::load(dir, observed)?;
     let utility_path = dir.join("logs/utility-scope.stdout.log");
     observed.track_optional(&utility_path)?;
     let (before, utilities) = inputs.capture_with_utilities(roots)?;
     observed.unchanged()?;
-    let plan = select(&before["scope"], &utility_path, &mut observed)?;
+    let plan = select(&before["scope"], &utility_path, observed)?;
     observed.unchanged()?;
-    if prepare_inputs {
-        let mut prepare = |wanted| {
-            crate::module_inputs::prepare(&before["scope"], &utilities, wanted, &mut observed)
-        };
+    let modules = if prepare_inputs {
+        let mut prepare =
+            |wanted| crate::module_inputs::prepare(&before["scope"], &utilities, wanted, observed);
         match policy::input_pass(plan.missing.len(), plan.modules.len()) {
-            policy::InputPass::Skip => (),
+            policy::InputPass::Skip => Vec::new(),
             policy::InputPass::All => prepare(None)?,
             policy::InputPass::Missing => prepare(Some(&plan.missing))?,
         }
-    }
+    } else {
+        Vec::new()
+    };
+    Ok((plan, modules))
+}
+
+pub(super) fn run(raw: &OsStr, dir: &Path, prepare_inputs: bool) -> Result<i32> {
+    let roots = raw.to_str().ok_or("invalid scope roots")?;
+    let mut observed = Snapshot::default();
+    let (plan, _) = capture(roots, dir, prepare_inputs, &mut observed)?;
     // Match scope selection. Stdout's standard wrapper suppresses EBADF.
     let fd = io::stdout().as_fd().try_clone_to_owned()?;
     let mut output = io::BufWriter::new(File::from(fd));

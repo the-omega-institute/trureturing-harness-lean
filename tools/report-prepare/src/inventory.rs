@@ -444,7 +444,19 @@ mod filesystem {
             Err(_) => {
                 let physical = match host.join(prefix).canonicalize() {
                     Ok(dir) => dir,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        // A directory rename can install the entire literal
+                        // prefix. Its spelling is then resolved by the OS.
+                        // Entries below that prefix still match case exactly.
+                        let len = pattern_dir.len();
+                        if out.get(len) != Some(&b'/')
+                            || !out[..len].eq_ignore_ascii_case(pattern_dir)
+                            || !folds()?
+                        {
+                            return Ok(false);
+                        }
+                        host.join(OsStr::from_bytes(&out[..len]))
+                    }
                     Err(e) => return Err(e),
                 };
                 let path = host.join(name);

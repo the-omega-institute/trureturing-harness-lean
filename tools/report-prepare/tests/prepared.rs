@@ -3,6 +3,8 @@
 //! Exercise record-prepared with a private toolchain and a JSONL workspace reader.
 #[path = "prepared/compiled.rs"]
 mod compiled;
+#[path = "prepared/direct.rs"]
+mod direct;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -182,6 +184,20 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
     let query = request.as_array().unwrap();
     let op = query[0].as_str().unwrap();
     let arg = || query[1].as_str().unwrap();
+    if case.starts_with("direct ") {
+        if op == "scope-modules" {
+            return direct::scope(root, &query[1], case);
+        }
+        if op == "hashes"
+            && query[2]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == root.join("Claim/D.lean").to_str().unwrap())
+        {
+            return direct::hashes(root, query, case);
+        }
+    }
     match op {
         "scope-modules" => compiled::respond(root, &query[1], case),
         "configuration-files" => {
@@ -341,7 +357,7 @@ fn shim(lean: bool) {
     if case.starts_with("writer ") {
         inputs();
     }
-    if case.starts_with("compiled ") {
+    if case.starts_with("compiled ") || case.starts_with("direct ") {
         compiled::environment();
         if !lean {
             write(&root.join("compiled-reader"), process::id().to_string());
@@ -375,6 +391,15 @@ fn shim(lean: bool) {
     }
     event("EOF");
     match case.as_str() {
+        "direct late part" => write(
+            &olean(&root, "A").with_extension("olean.private"),
+            "changed",
+        ),
+        "direct late source" => write(&root.join("A.lean"), "changed"),
+        "direct late input" => write(
+            &root.join(".lake/build/lean-inspector/inputs/A.json"),
+            "changed",
+        ),
         "compiled late registration" => write(&root.join("lean-report-inputs.json"), "{}"),
         "compiled transient configuration" => {
             fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap()
@@ -614,6 +639,9 @@ fn main() {
     if command.ends_with("lean") || command.ends_with("reportWorkspace") {
         return shim(command.ends_with("lean"));
     }
+    if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"direct ")) {
+        return direct::child();
+    }
     if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"compiled ")) {
         return compiled::publication();
     }
@@ -762,6 +790,7 @@ fn main() {
     check(root, "late executable restored", Some(&["reportInspector"]));
     exercise_writer(root);
     compiled::exercise(root);
+    direct::exercise(root);
     modern_trace(root);
 }
 

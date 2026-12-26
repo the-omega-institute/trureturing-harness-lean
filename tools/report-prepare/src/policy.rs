@@ -474,6 +474,14 @@ pub fn same_fact_bytes(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+/// Bind the export to the resolved report source and all required parts.
+/// The caller resolves both paths and verifies each artifact against Lake.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (report@ == compiled@ && (parts == 1 || parts == 5) && exported == parts)))]
+pub fn complete_export(report: &[u8], compiled: &[u8], parts: usize, exported: usize) -> bool {
+    (parts == 1 || parts == 5) && exported == parts && same_fact_bytes(report, compiled)
+}
+
 pub enum InputPass {
     Skip,
     All,

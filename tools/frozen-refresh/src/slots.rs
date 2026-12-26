@@ -7,7 +7,7 @@ use rustix::fs::{open, openat, renameat_with, Mode, OFlags, RenameFlags, CWD};
 use rustix::io::Errno;
 use rustix::process::{getpid, test_kill_process, Pid};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -186,11 +186,10 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Err(e) = self.release() {
-            let _ = writeln!(
-                io::stderr(),
-                "report-supervisor: releasing {}: {e}",
+            crate::observation::diagnostic(&format!(
+                "report-supervisor: releasing {}: {e}\n",
                 self.path.display()
-            );
+            ));
         }
     }
 }

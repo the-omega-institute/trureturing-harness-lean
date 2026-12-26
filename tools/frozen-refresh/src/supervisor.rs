@@ -1,7 +1,7 @@
 //! Private A32 invocation. A pinned slot holder either delegates admission
 //! or omits its switch and stays alive for the duration of this process.
 #![cfg(not(verus_keep_ghost))]
-use crate::observation::{self, Observation};
+use crate::observation::{self, diagnostic, Observation};
 use crate::policy::{admission, completion, deadline, Admission};
 use crate::slots;
 use rustix::fs::{access, Access};
@@ -9,7 +9,7 @@ use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOpt
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -144,7 +144,8 @@ impl Config {
                 .map(|t| t.as_secs())
                 .map_err(io::Error::other);
         };
-        let output = Command::new(tool).stderr(Stdio::inherit()).output()?;
+        let output = Command::new(tool).output()?;
+        observation::diagnostic_bytes(&output.stderr);
         if !output.status.success() {
             return Err(io::Error::other("clock source failed"));
         }
@@ -152,26 +153,6 @@ impl Config {
             .ok()
             .and_then(|s| decimal(OsStr::new(s.trim_end_matches('\n'))))
             .ok_or_else(|| io::Error::other("clock source returned a non-integer epoch"))
-    }
-}
-
-// A full worker stderr sink must not block cancellation, deadline
-// enforcement or release of the slot. Each fixed diagnostic fits
-// in one portable PIPE_BUF write. Give the consumer one sampling
-// interval to drain a burst. Do not change shared file flags.
-pub(super) fn diagnostic(line: &str) {
-    let mut fd = libc::pollfd {
-        fd: 2,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: fd is a single initialized pollfd. The message slice
-    // is valid for the whole call and the descriptor is borrowed.
-    unsafe {
-        if line.len() <= 512 && libc::poll(&mut fd, 1, 100) == 1 && fd.revents & libc::POLLOUT != 0
-        {
-            libc::write(2, line.as_ptr().cast(), line.len());
-        }
     }
 }
 
@@ -515,11 +496,10 @@ fn run(args: &[OsString]) -> io::Result<u8> {
         let child = match launch(worker, &scratch, &file) {
             Ok(c) => c,
             Err(err) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "report-supervisor: {}: {err}",
+                diagnostic(&format!(
+                    "report-supervisor: {}: {err}\n",
                     Path::new(&worker[0]).display()
-                );
+                ));
                 return Ok(match err.kind() {
                     io::ErrorKind::NotFound => 127,
                     io::ErrorKind::PermissionDenied => 126,
@@ -546,7 +526,7 @@ pub fn entry(args: &[OsString]) -> std::process::ExitCode {
         Ok(status) => status,
         Err(err) => {
             if !cancelled() {
-                let _ = writeln!(io::stderr(), "report-supervisor: {err}");
+                diagnostic(&format!("report-supervisor: {err}\n"));
             }
             2
         }

@@ -402,9 +402,11 @@ fn admission(f: &Fixture) {
     let backup = tool.with_extension("backup");
     fs::rename(&tool, &backup).unwrap();
     f.case("missing worker", true).run(127, false, PREPARER);
+    stalled_start(f, "missing", 127);
     fs::write(&tool, b"").unwrap();
     f.case("nonexecutable worker", true)
         .run(126, false, PREPARER);
+    stalled_start(f, "nonexecutable", 126);
     fs::rename(&backup, &tool).unwrap();
     let ps = f.root.join("bin/ps");
     let hidden = ps.with_extension("backup");
@@ -660,7 +662,34 @@ fn slow_tails(f: &Fixture) {
 
 // Resource or error diagnostics must not block releasing the lease if
 // the consumer of stderr stops reading before the worker exits.
+fn stalled_start(f: &Fixture, cause: &str, expected: i32) {
+    for acquire in [true, false] {
+        let name = format!("blocked diagnostics {cause} acquire={acquire}");
+        let mut case = f.case(&name, acquire);
+        let (reader, writer, _) = full_pipe();
+        case.cmd.stderr(writer);
+        bounded(&mut case.cmd);
+        let result = case.cmd.output().unwrap();
+        assert_eq!(result.status.code(), Some(expected), "{name}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(fs::read_dir(case.batch).unwrap().count(), 0);
+        drop(reader);
+        f.clean();
+        println!("{name} exit={expected}");
+    }
+}
+
 fn full_diagnostic_sink(f: &Fixture) {
+    let mut invalid = f.case("blocked config", false);
+    let (blocked, full, _) = full_pipe();
+    invalid.cmd.stderr(full).env(BUILD, "08");
+    bounded(&mut invalid.cmd);
+    let failure = invalid.cmd.output().unwrap();
+    assert_eq!(failure.status.code(), Some(2));
+    assert_eq!(fs::read_dir(&invalid.batch).unwrap().count(), 0);
+    drop(blocked);
+    f.clean();
+    println!("blocked config exit=2");
     let mut case = f.case("blocked diagnostics", true);
     let (reader, writer, _) = full_pipe();
     case.cmd.stderr(writer);

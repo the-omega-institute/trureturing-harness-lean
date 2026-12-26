@@ -9,6 +9,7 @@ use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const STAGE: &str = "report-supervisor-lean-producer";
 type Pid = libc::pid_t;
@@ -90,7 +91,7 @@ impl Observation {
 
     fn unavailable(&mut self, operation: &str) {
         if self.peak.take().is_some() {
-            crate::supervisor::diagnostic(&format!(
+            diagnostic(&format!(
                 "RESOURCE_OBSERVATION_UNAVAILABLE stage={STAGE} operation={operation} exit=2\n"
             ));
         }
@@ -257,6 +258,40 @@ fn value(n: Option<u64>) -> String {
     n.map_or_else(|| "unknown".to_owned(), |n| n.to_string())
 }
 
+// A full stderr sink must not delay cleanup indefinitely. Give a
+// diagnostic one sampling interval for transient backpressure. Use at
+// most one portable PIPE_BUF unit per write, without changing shared flags.
+pub(super) fn diagnostic(line: &str) {
+    diagnostic_bytes(line.as_bytes());
+}
+
+pub(super) fn diagnostic_bytes(mut bytes: &[u8]) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut fd = libc::pollfd {
+        fd: 2,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // SAFETY: fd is one initialized pollfd. The message slice is
+        // valid for the whole call and the descriptor is borrowed.
+        let n = unsafe {
+            if remaining.is_zero()
+                || libc::poll(&mut fd, 1, remaining.as_millis() as i32) != 1
+                || fd.revents & libc::POLLOUT == 0
+            {
+                return;
+            }
+            libc::write(2, bytes.as_ptr().cast(), bytes.len().min(512))
+        };
+        if n <= 0 {
+            return;
+        }
+        bytes = &bytes[n as usize..];
+    }
+}
+
 fn emit(peak: Option<Usage>) {
     let disk = rustix::fs::statvfs(".")
         .ok()
@@ -268,7 +303,7 @@ fn emit(peak: Option<Usage>) {
             .then(|| limit.assume_init().rlim_cur)
     }
     .filter(|&n| n != libc::RLIM_INFINITY);
-    crate::supervisor::diagnostic(&format!(
+    diagnostic(&format!(
         "RESOURCE_OBSERVATION stage={STAGE} disk_free_kb={} fd_soft_limit={} fd_peak={} rss_peak_kb={}\n",
         value(disk), value(soft), value(peak.map(|p| p.fds)), value(peak.map(|p| p.rss_kb))));
 }

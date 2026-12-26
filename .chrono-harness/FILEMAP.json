@@ -3501,6 +3501,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/slots.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:tools/frozen-refresh/src/supervisor.rs"
         }
       ],

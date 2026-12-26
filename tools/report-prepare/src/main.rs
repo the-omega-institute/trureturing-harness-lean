@@ -1,6 +1,11 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod inventory;
 mod policy;
+mod scope;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/scope_targets.rs"]
+mod scope_targets;
 
 #[cfg(not(verus_keep_ghost))]
 mod prepare {
@@ -15,7 +20,7 @@ mod prepare {
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 
-    fn code(status: ExitStatus) -> i32 {
+    pub(super) fn code(status: ExitStatus) -> i32 {
         let wait_result = status
             .code()
             .unwrap_or_else(|| -status.signal().unwrap_or(1));
@@ -86,14 +91,20 @@ mod prepare {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let (Some(flag), Some(roots), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: trureturing-report-prepare --targets ROOTS");
+        eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS");
         std::process::exit(64);
     };
-    if flag != "--targets" || roots.is_empty() {
-        eprintln!("usage: trureturing-report-prepare --targets ROOTS");
+    if (flag != "--targets" && flag != "--scope-targets") || roots.is_empty() {
+        eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS");
         std::process::exit(64);
     }
-    let result = std::env::current_dir().and_then(|root| prepare::run(&root, &roots));
+    let result = std::env::current_dir().and_then(|root| {
+        if flag == "--scope-targets" {
+            scope::run(&root, &roots)
+        } else {
+            prepare::run(&root, &roots)
+        }
+    });
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {

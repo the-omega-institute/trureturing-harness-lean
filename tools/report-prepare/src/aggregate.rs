@@ -246,7 +246,17 @@ fn pack(dir: &Path, file: &mut File) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn activity_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("STRATALINT_INSPECTOR_ACTIVITY")
+        .filter(|s| !s.is_empty())
+        .map(Into::into)
+}
+
 pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
+    assemble(work, output, activity_path().as_deref()).map(|_| 0)
+}
+
+pub(super) fn assemble(work: &Path, output: &Path, activity: Option<&Path>) -> Result<usize> {
     if !work.is_absolute()
         || work.canonicalize()? != work
         || !output.is_absolute()
@@ -295,6 +305,7 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
     }
     rows.rewind()?;
     let assembler = Command::new(&selector)
+        .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
         .arg(request)
         .arg(&report)
         .stdin(rows)
@@ -311,6 +322,7 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
     transport.write_all(b"\n")?;
     transport.rewind()?;
     let result = Command::new(&selector)
+        .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
         .args(["--write-scoped-sidecars", "--"])
         .arg(&report)
         .stdin(transport)
@@ -330,8 +342,7 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
     pack(&dir, zip.as_file_mut())?;
     snapshot.unchanged()?;
     let bundle = zip.persist_noclobber(output)?.metadata()?;
-    if let Some(path) = std::env::var_os("STRATALINT_INSPECTOR_ACTIVITY").filter(|s| !s.is_empty())
-    {
+    if let Some(path) = activity {
         use rustix::fs::{open, Mode, OFlags};
         let mut log = File::from(open(
             path,
@@ -352,5 +363,5 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
         "LEAN_INSPECTOR_AGGREGATE modules={} declarations={declarations}",
         ids.len()
     )?;
-    Ok(0)
+    Ok(ids.len())
 }

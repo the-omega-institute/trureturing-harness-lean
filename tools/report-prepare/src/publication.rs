@@ -42,7 +42,7 @@ fn folds_case(dir: &Path) -> io::Result<bool> {
 // A reserved symlink may begin resolving only when we create an output.
 // Follow its final links relative to each physical parent. Let the OS
 // resolve directory links and '..', including on case-insensitive volumes.
-fn points_into_batch(mut path: PathBuf, dir: &fs::Metadata) -> Result<bool> {
+fn points_into_batch(mut path: PathBuf, dir: &fs::Metadata, outputs: &[PathBuf]) -> Result<bool> {
     for _ in 0..40 {
         let parent = path.parent().ok_or("missing protected path parent")?;
         match fs::read_link(&path) {
@@ -51,9 +51,10 @@ fn points_into_batch(mut path: PathBuf, dir: &fs::Metadata) -> Result<bool> {
                 let Some(leaf) = path.file_name() else {
                     return Ok(false);
                 };
-                let Some(name) = (0..BUNDLE.len())
-                    .map(|i| target(Path::new(""), i))
-                    .find(|name| leaf.eq_ignore_ascii_case(name.as_os_str()))
+                let Some(name) = outputs
+                    .iter()
+                    .filter_map(|p| p.file_name())
+                    .find(|name| leaf.eq_ignore_ascii_case(name))
                 else {
                     return Ok(false);
                 };
@@ -63,7 +64,7 @@ fn points_into_batch(mut path: PathBuf, dir: &fs::Metadata) -> Result<bool> {
                     Err(e) => return Err(e.into()),
                     Ok(_) => (),
                 }
-                if name == Path::new(leaf) {
+                if name == leaf {
                     return Ok(true);
                 }
                 return Ok(folds_case(parent)?);
@@ -74,7 +75,20 @@ fn points_into_batch(mut path: PathBuf, dir: &fs::Metadata) -> Result<bool> {
     Err("too many protected path links".into())
 }
 
+fn report_files(dir: &Path) -> Vec<PathBuf> {
+    (0..BUNDLE.len()).map(|i| target(dir, i)).collect()
+}
+
 fn check(dir: &Path, host: &Path, parent: &fs::Metadata) -> Result<bool> {
+    check_paths(dir, host, parent, &report_files(dir))
+}
+
+fn check_paths(
+    dir: &Path,
+    host: &Path,
+    parent: &fs::Metadata,
+    outputs: &[PathBuf],
+) -> Result<bool> {
     if !dir.is_absolute()
         || !parent.is_dir()
         || dir.canonicalize()? != dir
@@ -83,9 +97,8 @@ fn check(dir: &Path, host: &Path, parent: &fs::Metadata) -> Result<bool> {
         return Err("expected a stable physical batch directory".into());
     }
     let mut prior = Vec::new();
-    for i in 0..BUNDLE.len() {
-        let path = target(dir, i);
-        if existing(&path)? {
+    for path in outputs {
+        if existing(path)? {
             prior.push(path.metadata()?);
         }
     }
@@ -98,7 +111,9 @@ fn check(dir: &Path, host: &Path, parent: &fs::Metadata) -> Result<bool> {
     for reserved in protected {
         let alias = match reserved.metadata() {
             Ok(m) => prior.iter().any(|old| same(old, &m)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => points_into_batch(reserved, parent)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                points_into_batch(reserved, parent, outputs)?
+            }
             Err(e) => return Err(e.into()),
         };
         if alias {
@@ -157,11 +172,15 @@ fn replace(
 // A glob sees the stored spelling, which can differ from the name used
 // for replacement. Check both, including an existing REPORT.JSON on a
 // case-insensitive volume. External private directories need no traversal.
-fn registered_inputs(host: &Path, dir: &Path, observed: &Snapshot) -> Result<()> {
+fn registered_inputs(
+    host: &Path,
+    dir: &Path,
+    observed: &Snapshot,
+    mut outputs: Vec<PathBuf>,
+) -> Result<()> {
     if !dir.starts_with(host) {
         return Ok(());
     }
-    let mut outputs: Vec<_> = (0..BUNDLE.len()).map(|i| target(dir, i)).collect();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -173,34 +192,99 @@ fn registered_inputs(host: &Path, dir: &Path, observed: &Snapshot) -> Result<()>
     Ok(())
 }
 
-pub(super) fn run(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> Result<i32> {
-    let host = std::env::current_dir()?.canonicalize()?;
+fn admit(host: &Path, dir: &Path) -> Result<(fs::Metadata, Snapshot)> {
     let parent = dir.metadata()?;
-    if !check(dir, &host, &parent)? {
+    if !check(dir, host, &parent)? {
         return Err("scoped output aliases the canonical report or receipt".into());
     }
     let mut observed = Snapshot::default();
     for i in 0..BUNDLE.len() {
         observed.track_optional(&target(dir, i))?;
     }
-    registered_inputs(&host, dir, &observed)?;
+    registered_inputs(host, dir, &observed, report_files(dir))?;
+    Ok((parent, observed))
+}
+
+fn check_log_paths(host: &Path, dir: &Path, outputs: Vec<PathBuf>) -> Result<()> {
+    if !check_paths(dir, host, &dir.metadata()?, &outputs)? {
+        return Err("scoped logs alias the canonical report or receipt".into());
+    }
+    let mut observed = Snapshot::default();
+    for path in &outputs {
+        observed.track_optional(path)?;
+    }
+    registered_inputs(host, dir, &observed, outputs)
+}
+
+pub(super) fn check_logs(host: &Path, dir: &Path, names: &[&str]) -> Result<()> {
+    check_log_paths(host, dir, names.iter().map(|n| dir.join(n)).collect())
+}
+
+// An append, unlike replacement, also changes every other link to the
+// file. Require a private regular file and reserve even absent batch names
+// such as the seal we just invalidated.
+pub(super) fn check_activity(
+    host: &Path,
+    path: &Path,
+    batch: &Path,
+    logs: &Path,
+    log_files: impl Iterator<Item = &'static str>,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or("missing activity directory")?
+        .canonicalize()?;
+    let leaf = path.file_name().ok_or("missing activity filename")?;
+    let dest = parent.join(leaf);
+    check_log_paths(host, &parent, vec![dest.clone()])?;
+    if existing(&dest)? && dest.metadata()?.nlink() != 1 {
+        return Err("expected an unshared activity log".into());
+    }
+    let reserved = report_files(batch)
+        .into_iter()
+        .chain(log_files.map(|n| logs.join(n)));
+    for file in reserved {
+        if file.parent() == Some(&parent)
+            && file.file_name().unwrap().eq_ignore_ascii_case(leaf)
+            && (file == dest || folds_case(&parent)?)
+        {
+            return Err("activity log overlaps a report or phase output".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn invalidate(host: &Path, dir: &Path) -> Result<()> {
+    admit(host, dir)?;
+    let seal = target(dir, 2);
+    if existing(&seal)? {
+        fs::remove_file(seal)?;
+    }
+    Ok(())
+}
+
+pub(super) fn run(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> Result<i32> {
+    publish(roots, discovery, work, dir).map(|_| 0)
+}
+
+pub(super) fn publish(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> Result<String> {
+    let host = std::env::current_dir()?.canonicalize()?;
+    let (parent, observed) = admit(&host, dir)?;
     let (temp, mut accepted) = stage::validate(roots, discovery, work, dir)?;
     let staged = temp.path();
-    let checksum = format!(
-        "{:x}  report.json\n",
-        sha2::digest::Output::<Sha256>::from(accepted[0])
-    );
+    let digest = format!("{:x}", sha2::digest::Output::<Sha256>::from(accepted[0]));
+    let checksum = format!("{digest}  report.json\n");
     fs::write(staged.join(BUNDLE[1]), checksum.as_bytes())?;
     accepted[1] = Sha256::digest(checksum.as_bytes()).into();
     if stage::fingerprints(staged)? != accepted {
         return Err("publication snapshot changed after normalization".into());
     }
-    registered_inputs(&host, dir, &observed)?;
+    registered_inputs(&host, dir, &observed, report_files(dir))?;
     if !policy::batch_candidate(observed.unchanged().is_ok(), !check(dir, &host, &parent)?) {
         return Err("changed or protected batch destination".into());
     }
     replace(dir, staged, |source, dest| fs::rename(source, dest))?;
-    Ok(0)
+    Ok(digest)
 }
 
 #[cfg(test)]

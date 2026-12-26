@@ -116,15 +116,35 @@ pub(super) fn selector() -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn prebuilt(host: &Path) -> Result<Command> {
+// Resolve after profile and slot activation, preserving a toolchain
+// shim's spelling. Reject a relative first hit instead of passing over
+// it for another executable further down PATH.
+pub(super) fn ordinary_lake() -> Result<PathBuf> {
+    let configured = env::var_os("LAKE_BIN").unwrap_or_default();
+    if !policy::search_lake(configured.len()) {
+        return tool("LAKE_BIN");
+    }
+    let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    env::split_paths(&path)
+        .map(|dir| dir.join("lake"))
+        .find(|p| p.is_file() && access(p, Access::EXEC_OK).is_ok())
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| "an installed Lake toolchain is required (LAKE_BIN)".into())
+}
+
+// Independent subcommands retain their strict, explicit LAKE_BIN contract.
+pub(super) fn prebuilt(host: &Path, lake: Option<&Path>) -> Result<Command> {
     let mut command = Command::new(tool("TRURETURING_FROZEN_RUNTIME")?);
     command
         .arg("--host-root")
         .arg(host)
-        .args(["prebuilt", "--"])
-        .arg(tool("LAKE_BIN")?)
-        .arg("-d")
-        .arg(host.join("tools/lean-inspector-reg"));
+        .args(["prebuilt", "--"]);
+    if let Some(path) = lake {
+        command.env("LAKE_BIN", path).arg(path);
+    } else {
+        command.arg(tool("LAKE_BIN")?);
+    }
+    command.arg("-d").arg(host.join("tools/lean-inspector-reg"));
     Ok(command)
 }
 
@@ -189,7 +209,7 @@ pub(super) fn admission<'a>(
 pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
     let host = env::current_dir()?.canonicalize()?;
     let (roots, registered) = admission(&host, raw)?;
-    discover(&host, roots, registered, destination)
+    discover(&host, roots, registered, destination, None)
 }
 
 pub(super) fn discover(
@@ -197,11 +217,12 @@ pub(super) fn discover(
     roots: Vec<&str>,
     registered: inventory::Inventory,
     destination: &Path,
+    lake: Option<&Path>,
 ) -> Result<i32> {
     if !destination.is_absolute() || destination.try_exists()? || destination.is_symlink() {
         return Err("expected a new absolute private discovery directory".into());
     }
-    let mut supervisor = prebuilt(host)?;
+    let mut supervisor = prebuilt(host, lake)?;
     let reader = selector()?.with_file_name("trureturing-compiler-publication");
     if !reader.is_file()
         || reader.canonicalize()? != reader
@@ -216,6 +237,9 @@ pub(super) fn discover(
     let logs = dir.join("logs");
     fs::create_dir(&logs)?;
     let mut publication = Command::new(reader);
+    if let Some(path) = lake {
+        publication.env("LAKE_BIN", path);
+    }
     for command in [&mut supervisor, &mut publication] {
         command
             .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")

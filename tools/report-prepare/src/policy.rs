@@ -348,3 +348,10 @@ pub fn advance_report(code: i32) -> bool {
 pub fn count_compiled(known: bool, default: bool, lean: bool) -> bool {
     known && (default || lean)
 }
+
+/// An invalid explicit selection must fail even if another executable exists.
+#[cfg_attr(verus_keep_ghost, verus_spec(search => ensures
+    search == (configured_len == 0)))]
+pub fn search_lake(configured_len: usize) -> bool {
+    configured_len == 0
+}

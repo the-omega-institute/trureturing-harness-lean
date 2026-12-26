@@ -165,13 +165,14 @@ impl Inputs {
 }
 
 pub(super) fn run(raw: &OsStr, dir: &Path, work: &Path) -> Result<i32> {
-    build(raw, dir, work, || Ok(()))
+    build(raw, dir, work, None, || Ok(()))
 }
 
 pub(super) fn build(
     raw: &OsStr,
     dir: &Path,
     work: &Path,
+    lake: Option<&Path>,
     before_build: impl FnOnce() -> Result<()>,
 ) -> Result<i32> {
     let roots = raw.to_str().ok_or("invalid scope roots")?;
@@ -180,7 +181,7 @@ pub(super) fn build(
     }
     let mut observed = Snapshot::default();
     let inputs = Inputs::load(dir, &mut observed)?;
-    let mut command = discovery::prebuilt(&inputs.host)?;
+    let mut command = discovery::prebuilt(&inputs.host, lake)?;
     let before = inputs.capture(roots)?;
     before_build()?;
     observed.unchanged()?;

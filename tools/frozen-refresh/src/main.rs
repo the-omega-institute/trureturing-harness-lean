@@ -170,6 +170,7 @@ mod refresh {
         spec: String,
         prepare: PathBuf,
         selector: PathBuf,
+        inspector_spec: String,
     }
 
     // Only the parent supplies the runtime. The membership profile also
@@ -190,7 +191,8 @@ mod refresh {
                     let profile = root.join("Meta/report-prepare");
                     let (spec, dir) = installation(&profile, PREPARE)?;
                     let prepare = installed(&dir, PREPARE)?;
-                    let (_, package) = installation(&root.join("Meta/frozen-membership"), REPORT)?;
+                    let (inspector_spec, package) =
+                        installation(&root.join("Meta/frozen-membership"), REPORT)?;
                     let inspector = package.join("tools/lean-inspector");
                     installed(&inspector, REPORT)?;
                     let selector = installed(&inspector, "bin/trureturing-scoped-report")?;
@@ -199,25 +201,70 @@ mod refresh {
                         spec,
                         prepare,
                         selector,
+                        inspector_spec,
                     }))
                 }
             }
         }
 
+        fn activate(&self, root: &Path, profile: &Path, spec: &str) -> Command {
+            let mut command = Command::new("mise");
+            command
+                .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                .env("STRATALINT_LEAN_SCOPE_SELECTOR", &self.selector)
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                .arg("-C")
+                .arg(profile)
+                .arg("exec")
+                .arg(spec)
+                .args(["--", "/usr/bin/env", "-C"])
+                .arg(root);
+            command
+        }
+
         fn run(&self, root: &Path, targets: &str) -> io::Result<()> {
             execute(
-                Command::new("mise")
-                    .env("MISE_ACTIVATE_AGGRESSIVE", "1")
-                    .env("STRATALINT_LEAN_SCOPE_SELECTOR", &self.selector)
-                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
-                    .arg("-C")
-                    .arg(&self.profile)
-                    .arg("exec")
-                    .arg(&self.spec)
-                    .args(["--", "/usr/bin/env", "-C"])
-                    .arg(root)
+                self.activate(root, &self.profile, &self.spec)
                     .arg(&self.prepare)
                     .args(["--targets", targets]),
+            )
+        }
+
+        fn produce(&self, root: &Path, targets: &str, batch: &Path) -> io::Result<()> {
+            let mut command = self.activate(
+                root,
+                &root.join("Meta/frozen-membership"),
+                &self.inspector_spec,
+            );
+            if root.join("Meta/lean-report-slot/mise.toml").is_file() {
+                command
+                    .args([
+                        "mise",
+                        "-C",
+                        "Meta/lean-report-slot",
+                        "exec",
+                        "http:trureturing-lean-slot",
+                        "--",
+                        "/usr/bin/env",
+                        "-C",
+                    ])
+                    .arg(root)
+                    .args(["trureturing-lean-slot", "run"]);
+            }
+            // The slot forwards the switch when it cannot take admission.
+            // Both executable identities were resolved before nested activation.
+            execute(
+                command
+                    .args([
+                        "tools/scripts/report/report-supervisor.sh",
+                        "--role",
+                        "lean-producer",
+                        "--lean-slot",
+                        "--",
+                    ])
+                    .arg(&self.prepare)
+                    .args(["produce-scoped-report", targets])
+                    .arg(batch),
             )
         }
     }
@@ -353,7 +400,19 @@ mod refresh {
             let temporary = tempfile::Builder::new()
                 .prefix("frozen-refresh-")
                 .tempdir()?;
-            let report = temporary.path().join("report.json");
+            let selection = env::var_os("STRATALINT_REPORT_FACT_SELECTION").unwrap_or_default();
+            let ordinary = crate::policy::ordinary_report(
+                preparation.is_some(),
+                selection.as_encoded_bytes(),
+                env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").is_some(),
+            );
+            let worker = preparation.as_ref().filter(|_| ordinary);
+            let directory = if worker.is_some() {
+                temporary.path().canonicalize()?
+            } else {
+                temporary.path().to_owned()
+            };
+            let report = directory.join("report.json");
             let mut start = 0;
             while start < end {
                 let batch = &paths[start..end];
@@ -386,17 +445,21 @@ mod refresh {
                             .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
                     )?;
                 }
-                execute(
-                    Command::new("bash")
-                        .args([
-                            "tools/scripts/report/lean-report-scoped.sh",
-                            "--targets",
-                            &targets,
-                            "--output",
-                        ])
-                        .arg(&report)
-                        .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
-                )?;
+                if let Some(worker) = worker {
+                    worker.produce(&root, &targets, &directory)?;
+                } else {
+                    execute(
+                        Command::new("bash")
+                            .args([
+                                "tools/scripts/report/lean-report-scoped.sh",
+                                "--targets",
+                                &targets,
+                                "--output",
+                            ])
+                            .arg(&report)
+                            .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
+                    )?;
+                }
                 // Run the profile's writer from the consumer checkout. Its
                 // measurement callback must re-enter this exact driver.
                 let mut align = Command::new("mise");

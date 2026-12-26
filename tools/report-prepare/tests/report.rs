@@ -713,6 +713,13 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     .unwrap();
     let mut count = 0;
     let mut run = |case: &str, calls: &str, code: i32| {
+        let markers =
+            ["reader-started", "row-received", "second-received"].map(|name| root.join(name));
+        for marker in &markers {
+            if marker.exists() {
+                fs::remove_file(marker).unwrap();
+            }
+        }
         fixture(root, case);
         produce_module(root, case, "D5.A", wire(case));
         if multi(case) {
@@ -883,6 +890,14 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             let name = e.unwrap().file_name();
             name.to_str().unwrap().starts_with("report.json")
         }));
+        if multi(case) {
+            let received = match case {
+                "two reversed" => [true, false, false],
+                "two missing" | "two duplicate" | "two wrong statement" => [true, true, false],
+                _ => [true, true, true],
+            };
+            assert_eq!(markers.map(|p| p.is_file()), received, "{case}");
+        }
         if code == 0 {
             let modules = if multi(case) { 2 } else { 1 };
             let declarations = modules + 1;
@@ -923,7 +938,34 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                 .collect();
             assert_eq!(log_names.len(), 14, "{case}: {log_names:?}");
             assert_eq!(fs::read(logs.join("report.exit.log")).unwrap(), b"0\n");
-            assert_ne!(fs::read(&seal).unwrap(), b"previous seal");
+            assert_eq!(fs::read(&seal).unwrap(), b"private.input.attestation");
+            let provenance: Value = serde_json::from_slice(
+                &fs::read(batch.join("report.json.provenance.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(provenance["inputs"]["scope"], selected(case));
+            let origins = provenance["module_origins"].as_object().unwrap();
+            assert_eq!(origins.len(), modules);
+            assert_eq!(origins["D5.A"]["report_sha256"], origin_digest(case));
+            if multi(case) {
+                assert_eq!(
+                    origins["D5.B"]["report_sha256"],
+                    digest_row(&second_wire(case))
+                );
+            }
+            let mut archive =
+                zip::ZipArchive::new(File::open(batch.join("report.json.materials.zip")).unwrap())
+                    .unwrap();
+            assert_eq!(archive.len(), 1);
+            let mut body = String::new();
+            io::Read::read_to_string(
+                &mut archive
+                    .by_name(&format!("sha256/{}", material_hash()))
+                    .unwrap(),
+                &mut body,
+            )
+            .unwrap();
+            assert_eq!(body, "Nat");
             println!("produce-{case} {us} us");
         } else {
             assert!(

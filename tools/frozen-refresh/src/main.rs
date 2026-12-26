@@ -155,6 +155,35 @@ mod refresh {
         Ok(std::process::ExitCode::SUCCESS)
     }
 
+    pub fn membership(module: &std::ffi::OsStr) -> io::Result<std::process::ExitCode> {
+        use std::io::Write;
+        // On macOS current_exe may name the link used to launch the driver.
+        let reader = env::current_exe()?
+            .canonicalize()?
+            .with_file_name("libexec")
+            .join("trureturing-lean-deposit");
+        let output = Command::new(reader)
+            .arg("membership")
+            .arg(module)
+            .output()?;
+        let status = output.status.code().unwrap_or(-1);
+        let has_output = !output.stdout.is_empty() || !output.stderr.is_empty();
+        let code = crate::policy::membership_status(status, has_output);
+        if code == 2 {
+            let mut errors = io::stderr().lock();
+            errors.write_all(&output.stdout)?;
+            errors.write_all(&output.stderr)?;
+            if !has_output {
+                writeln!(
+                    errors,
+                    "LEDGER_FROZEN_INVALID ledger exited with {}",
+                    output.status
+                )?;
+            }
+        }
+        Ok(std::process::ExitCode::from(code))
+    }
+
     pub fn run() -> io::Result<()> {
         let mut paths = Vec::new();
         let state = Path::new(STATE);
@@ -248,6 +277,14 @@ mod refresh {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, module] = args.as_slice() {
+        if command == "membership" {
+            return refresh::membership(module).unwrap_or_else(|error| {
+                eprintln!("LEDGER_FROZEN_INVALID {error}");
+                std::process::ExitCode::from(2)
+            });
+        }
+    }
     if let [command, request, output] = args.as_slice() {
         if command == "measure-dependencies" {
             return refresh::measure(request.as_ref(), output.as_ref()).unwrap_or_else(|error| {
@@ -260,7 +297,7 @@ fn main() -> std::process::ExitCode {
         || !std::path::Path::new("lakefile.toml").is_file()
         || !std::path::Path::new("lean-toolchain").is_file()
     {
-        eprintln!("usage: trureturing-frozen-refresh [measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
+        eprintln!("usage: trureturing-frozen-refresh [membership MODULE.lean | measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
         return std::process::ExitCode::from(2);
     }
     match refresh::run() {
@@ -281,6 +318,10 @@ fn command_cases() -> &'static str {
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/measurement.rs"]
 mod measurement_cases;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/membership.rs"]
+mod membership_cases;
 
 #[cfg(test)]
 mod admission_tests {

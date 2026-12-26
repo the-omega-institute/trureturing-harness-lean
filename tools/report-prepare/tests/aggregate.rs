@@ -124,7 +124,28 @@ fn module(root: &Path, name: &str, case: &str) {
         data["modules"] = json!([row, row]);
     }
     archive.start_file(RAW, options).unwrap();
-    archive.write_all(data.to_string().as_bytes()).unwrap();
+    if case == "lossy template" {
+        data["modules"][0]["information_templates"] = json!({"records": [1e-7]});
+        archive.write_all(data.to_string().as_bytes()).unwrap();
+    } else if case == "compact template" {
+        row["information_templates"] = json!({"records": [42]});
+        writeln!(
+            archive,
+            r#"{{"modules": [{}], "schema": "stratalint-raw-lean-report-v4"}}"#,
+            row
+        )
+        .unwrap();
+    } else if case == "opaque" {
+        let wire = r#"{"modules": [{"declarations": [{"note": "文\uD83D\uDE00"}], "imports": [], "information_templates": {"inventory": [], "records": [1234567890123456789012345678, 1e-07], "registered": [], "schema_version": 1}, "module": "NAME", "source_path": "NAME.lean", "source_sha256": "sha256:HASH"}], "schema": "stratalint-raw-lean-report-v4"}"#;
+        writeln!(
+            archive,
+            "{}",
+            wire.replace("NAME", name).replace("HASH", &"a".repeat(64))
+        )
+        .unwrap();
+    } else {
+        archive.write_all(data.to_string().as_bytes()).unwrap();
+    }
     archive.start_file(PROV, options).unwrap();
     archive.write_all(source.to_string().as_bytes()).unwrap();
     if case != "absent member" {
@@ -144,7 +165,10 @@ fn module(root: &Path, name: &str, case: &str) {
         }
     }
     if case == "outer crc" {
-        bytes[30 + RAW.len()] ^= 1;
+        let pos = bytes.windows(4).position(|p| p == b"PK\x01\x02").unwrap();
+        // Corrupt only the CRC fields. Leave the entire JSON body unchanged.
+        bytes[14] ^= 1;
+        bytes[pos + 16] ^= 1;
     }
     fs::write(path, bytes).unwrap();
 }
@@ -160,10 +184,6 @@ fn child(case: &str) {
             data,
             json!({"inputs":observed(),"module_origins":{"A":origin("A"),"B":origin("B")}})
         );
-        if case == "sidecar failure" {
-            eprintln!("sidecar failed");
-            process::exit(19);
-        }
         for suffix in [".sha256", ".input.attestation", ".provenance.json"] {
             if case == "absent proof" && suffix == ".input.attestation" {
                 continue;
@@ -173,6 +193,12 @@ fn child(case: &str) {
         if case == "drift" {
             fs::write("work/captured-inputs.json", "changed").unwrap();
         }
+        if case == "module drift" {
+            let path = Path::new(MODULES).join("B.zip");
+            let data = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::write(path, data).unwrap();
+        }
         if case == "race" {
             fs::write("bundle.zip", "keep").unwrap();
         }
@@ -180,6 +206,11 @@ fn child(case: &str) {
             println!("extra");
         }
         println!("written");
+        if case == "sidecar failure" {
+            io::stdout().flush().unwrap();
+            eprintln!("sidecar failed");
+            process::exit(19);
+        }
     } else {
         calls.write_all(b"A").unwrap();
         if case == "assembler failure" {
@@ -195,6 +226,20 @@ fn child(case: &str) {
             assert!(line.contains(r#""declarations": [{"note": "文\uD83D\uDE00"}]"#));
             let mut value: Value = serde_json::from_str(&line).unwrap();
             value.as_object_mut().unwrap().remove("declarations");
+            if case == "compact template" {
+                assert!(line.contains(r#""information_templates": {"records": [42]}"#));
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("information_templates");
+            }
+            if case == "opaque" {
+                assert!(line.contains("[1234567890123456789012345678, 1e-07]"));
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("information_templates");
+            }
             if value != ids[i] {
                 process::exit(2);
             }
@@ -287,6 +332,7 @@ fn main() {
             capture["scope"]["modules"][0]["module"] = json!("../Z");
         }
         fs::write(work.join("captured-inputs.json"), capture.to_string()).unwrap();
+        fs::write(root.join(MODULES).join("Unselected.zip"), b"broken").unwrap();
         module(&root, "A", case);
         module(&root, "B", case);
         let first = fs::read(root.join(MODULES).join("A.zip")).unwrap();
@@ -299,12 +345,22 @@ fn main() {
         }
         let activity = root.join("activity.jsonl");
         fs::write(&activity, b"existing\n").unwrap();
+        let alias = root.join("log-alias");
+        let log = match case {
+            "log module" => {
+                fs::hard_link(root.join(MODULES).join("A.zip"), &alias).unwrap();
+                &alias
+            }
+            "log output" => &output,
+            _ => &activity,
+        };
         let start = Instant::now();
         let out = Command::new(&binary)
             .current_dir(&root)
             .env_clear()
             .env("AGGREGATE_CASE", case)
-            .env("STRATALINT_INSPECTOR_ACTIVITY", &activity)
+            .env("TMPDIR", root.join("not-a-directory"))
+            .env("STRATALINT_INSPECTOR_ACTIVITY", log)
             .env("STRATALINT_LEAN_SCOPE_SELECTOR", &selector)
             .args(["aggregate-scoped-reports"])
             .arg(&work)
@@ -346,7 +402,21 @@ fn main() {
         } else {
             assert!(out.stdout.is_empty());
             assert!(err.contains("lean-report-scoped:"), "{case} {err}");
+            if case == "sidecar failure" {
+                assert!(
+                    err.contains("sidecar failed") && err.contains("scoped sidecar generation"),
+                    "{err}"
+                );
+            }
             match case {
+                "log output" | "log module" => {
+                    assert!(err.contains("activity log"), "{err}");
+                    assert_eq!(fs::read(&output).unwrap(), original);
+                    fs::remove_file(&output).unwrap();
+                    if case == "log module" {
+                        fs::remove_file(&alias).unwrap();
+                    }
+                }
                 "occupied" | "race" => {
                     assert_eq!(fs::read(&output).unwrap(), b"keep");
                     fs::remove_file(&output).unwrap();
@@ -365,6 +435,12 @@ fn main() {
     };
     run("cold", "AS", 0);
     run("zip64", "AS", 0);
+    run("opaque", "AS", 0);
+    run("log output", "AS", 2);
+    run("log module", "AS", 2);
+    run("compact template", "AS", 0);
+    run("lossy template", "", 2);
+    run("module drift", "AS", 2);
     for case in [
         "missing",
         "other",

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::process::Command;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
@@ -108,7 +108,21 @@ fn origin(row: &Value, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn module(path: &Path, name: &str, rows: &mut File, spool: &mut Spool) -> Result<(Value, usize)> {
+fn needs_original_number(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(needs_original_number),
+        Value::Object(fields) => fields.values().any(needs_original_number),
+        _ => value.is_f64(),
+    }
+}
+
+fn module(
+    path: &Path,
+    name: &str,
+    dir: &Path,
+    rows: &mut File,
+    spool: &mut Spool,
+) -> Result<(Value, usize)> {
     let file = writer::read_scope(path)?;
     let mut zip = ZipArchive::new(&file)?;
     let mut raw = Vec::new();
@@ -118,7 +132,6 @@ fn module(path: &Path, name: &str, rows: &mut File, spool: &mut Spool) -> Result
     let provenance = lake::parse(&provenance)?;
     origin(&provenance, name)?;
     let report = lake::parse(&raw)?;
-    drop(raw);
     let row = &report["modules"][0];
     let required = [
         "module",
@@ -148,9 +161,25 @@ fn module(path: &Path, name: &str, rows: &mut File, spool: &mut Spool) -> Result
         .as_array()
         .ok_or("invalid module declarations")?
         .len();
-    discovery::line(rows, row)?;
+    // The Inspector compactor has already canonicalized the row. Keep that
+    // spelling for opaque template numbers outside serde_json's integer range.
+    let original = raw
+        .strip_prefix(b"{\"modules\": [")
+        .and_then(|s| s.strip_suffix(b"], \"schema\": \"stratalint-raw-lean-report-v4\"}\n"))
+        .filter(|s| {
+            s.starts_with(b"{") && s.ends_with(b"}") && !s.contains(&b'\n') && !s.contains(&b'\r')
+        });
+    if needs_original_number(&row["information_templates"]) {
+        let bytes =
+            original.ok_or("cannot preserve template numbers without a canonical module row")?;
+        rows.write_all(bytes)?;
+        rows.write_all(b"\n")?;
+    } else {
+        discovery::line(rows, row)?;
+    }
+    drop(raw);
     drop(report);
-    let mut nested = tempfile::tempfile()?;
+    let mut nested = tempfile::tempfile_in(dir)?;
     member(&file, &mut zip, MATERIALS, &mut nested)?;
     spool.add(nested)?;
     Ok((provenance, count))
@@ -244,8 +273,8 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
 
     // A file bounds memory and leaves no live reader to reap on a bad
     // later module. Children start only after all input records exist.
-    let mut rows = tempfile::tempfile()?;
-    let mut spool = Spool::new()?;
+    let mut rows = tempfile::tempfile_in(&dir)?;
+    let mut spool = Spool::new(&dir)?;
     let mut origins = serde_json::Map::new();
     let mut declarations = 0usize;
     for identity in &ids {
@@ -254,7 +283,7 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
             .join(".lake/build/lean-inspector/modules")
             .join(format!("{name}.zip"));
         snapshot.track(&path)?;
-        let (source, count) = module(&path, name, &mut rows, &mut spool)?;
+        let (source, count) = module(&path, name, &dir, &mut rows, &mut spool)?;
         origins.insert(name.to_owned(), source);
         declarations = declarations
             .checked_add(count)
@@ -270,7 +299,7 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
         return Err("incomplete or mismatched scoped report membership".into());
     }
     spool.finish(File::create_new(dir.join(MATERIALS))?)?;
-    let mut transport = tempfile::tempfile()?;
+    let mut transport = tempfile::tempfile_in(&dir)?;
     serde_json::to_writer(
         &mut transport,
         &json!({"inputs":capture,"module_origins":origins}),
@@ -296,14 +325,23 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
     let mut zip = tempfile::NamedTempFile::new_in(parent)?;
     pack(&dir, zip.as_file_mut())?;
     snapshot.unchanged()?;
-    zip.persist_noclobber(output)?;
+    let bundle = zip.persist_noclobber(output)?.metadata()?;
     if let Some(path) = std::env::var_os("STRATALINT_INSPECTOR_ACTIVITY").filter(|s| !s.is_empty())
     {
-        File::options()
-            .append(true)
-            .create(true)
-            .open(path)?
-            .write_all(b"{\"kind\": \"aggregate\", \"count\": 1}\n")?;
+        use rustix::fs::{open, Mode, OFlags};
+        let mut log = File::from(open(
+            path,
+            OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::from_raw_mode(0o666),
+        )?);
+        let target = log.metadata()?;
+        if !target.is_file()
+            || snapshot.includes(&target)
+            || (target.dev(), target.ino()) == (bundle.dev(), bundle.ino())
+        {
+            return Err("expected a separate regular activity log".into());
+        }
+        log.write_all(b"{\"kind\": \"aggregate\", \"count\": 1}\n")?;
     }
     writeln!(
         io::stdout(),

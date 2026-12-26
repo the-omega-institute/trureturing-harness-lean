@@ -19,9 +19,9 @@ pub(super) struct Spool {
     entries: BTreeMap<String, Entry>,
 }
 impl Spool {
-    pub fn new() -> Result<Self> {
+    pub fn new(dir: &std::path::Path) -> Result<Self> {
         Ok(Self {
-            file: tempfile::tempfile()?,
+            file: tempfile::tempfile_in(dir)?,
             entries: BTreeMap::new(),
         })
     }

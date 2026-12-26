@@ -70,7 +70,7 @@ fn complete(request: &Value, reply: &Value) -> bool {
         })
 }
 
-struct Inputs {
+pub(super) struct Inputs {
     host: PathBuf,
     selector: PathBuf,
     scope: PathBuf,
@@ -78,9 +78,29 @@ struct Inputs {
 }
 
 impl Inputs {
+    pub(super) fn load(dir: &Path, observed: &mut Snapshot) -> Result<Self> {
+        if !dir.is_absolute() || dir.canonicalize()? != dir {
+            return Err("expected physical discovery directory".into());
+        }
+        let inputs = Self {
+            host: std::env::current_dir()?.canonicalize()?,
+            selector: discovery::selector()?,
+            scope: dir.join("selected-modules.json"),
+            utility: dir.join("utility-input.json"),
+        };
+        observed.track(&inputs.scope)?;
+        observed.track(&inputs.utility)?;
+        observed.track(&inputs.selector)?;
+        Ok(inputs)
+    }
+
+    pub(super) fn selector(&self) -> &Path {
+        &self.selector
+    }
+
     // Reopen both files and expand the current registration on every capture.
     // The supplied input directory stays private to the caller throughout.
-    fn capture(&self, roots: &str) -> Result<Value> {
+    pub(super) fn capture(&self, roots: &str) -> Result<Value> {
         let inventory = inventory::load(&self.host)?;
         let scope = scope::validated_against(&inventory, roots, &writer::read_scope(&self.scope)?)?;
         let mut data = Vec::new();
@@ -146,24 +166,12 @@ impl Inputs {
 
 pub(super) fn run(raw: &OsStr, dir: &Path, work: &Path) -> Result<i32> {
     let roots = raw.to_str().ok_or("invalid scope roots")?;
-    if !dir.is_absolute()
-        || dir.canonicalize()? != dir
-        || !work.is_absolute()
-        || work.try_exists()?
-        || work.is_symlink()
-    {
+    if !work.is_absolute() || work.try_exists()? || work.is_symlink() {
         return Err("expected physical discovery and new absolute work paths".into());
     }
-    let inputs = Inputs {
-        host: std::env::current_dir()?.canonicalize()?,
-        selector: discovery::selector()?,
-        scope: dir.join("selected-modules.json"),
-        utility: dir.join("utility-input.json"),
-    };
-    let mut command = discovery::prebuilt(&inputs.host)?;
     let mut observed = Snapshot::default();
-    observed.track(&inputs.scope)?;
-    observed.track(&inputs.utility)?;
+    let inputs = Inputs::load(dir, &mut observed)?;
+    let mut command = discovery::prebuilt(&inputs.host)?;
     let before = inputs.capture(roots)?;
     observed.unchanged()?;
     fs::DirBuilder::new().mode(0o700).create(work)?;

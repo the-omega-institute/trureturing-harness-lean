@@ -13,10 +13,10 @@ use std::path::Path;
 use std::process::Command;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-const RAW: &str = "raw-lean-report.json";
-const ORIGIN: &str = "raw-lean-report.json.provenance.json";
+pub(super) const RAW: &str = "raw-lean-report.json";
+pub(super) const ORIGIN: &str = "raw-lean-report.json.provenance.json";
 const MATERIALS: &str = "raw-lean-report.json.materials.zip";
-const BUNDLE: [&str; 5] = [
+pub(super) const BUNDLE: [&str; 5] = [
     RAW,
     "raw-lean-report.json.sha256",
     "raw-lean-report.json.input.attestation",
@@ -24,10 +24,11 @@ const BUNDLE: [&str; 5] = [
     MATERIALS,
 ];
 
-fn member(
+pub(super) fn member(
     file: &File,
     archive: &mut ZipArchive<&File>,
     name: &str,
+    expected: usize,
     mut output: impl Write,
 ) -> Result<()> {
     let count = archive.len();
@@ -47,6 +48,7 @@ fn member(
     let kind = (entry.external_attributes() >> 16) & 0o170000;
     if !policy::archive_member(
         count,
+        expected,
         duplicates,
         !entry.is_dir() && matches!(kind, 0 | 0o100000),
         entry.encrypted(),
@@ -68,7 +70,7 @@ fn digest(value: &Value) -> bool {
 
 // A producer origin describes the build that created the cached row. As in
 // the Inspector, its report digest is independently checked at publication.
-fn origin(row: &Value, name: &str) -> Result<()> {
+pub(super) fn origin(row: &Value, name: &str) -> Result<()> {
     let projection = &row["input_projection"];
     if row.as_object().is_none_or(|o| o.len() != 5)
         || row["module"] != name
@@ -127,8 +129,8 @@ fn module(
     let mut zip = ZipArchive::new(&file)?;
     let mut raw = Vec::new();
     let mut provenance = Vec::new();
-    member(&file, &mut zip, RAW, &mut raw)?;
-    member(&file, &mut zip, ORIGIN, &mut provenance)?;
+    member(&file, &mut zip, RAW, 3, &mut raw)?;
+    member(&file, &mut zip, ORIGIN, 3, &mut provenance)?;
     let provenance = lake::parse(&provenance)?;
     origin(&provenance, name)?;
     let report = lake::parse(&raw)?;
@@ -180,7 +182,7 @@ fn module(
     drop(raw);
     drop(report);
     let mut nested = tempfile::tempfile_in(dir)?;
-    member(&file, &mut zip, MATERIALS, &mut nested)?;
+    member(&file, &mut zip, MATERIALS, 3, &mut nested)?;
     spool.add(nested)?;
     Ok((provenance, count))
 }

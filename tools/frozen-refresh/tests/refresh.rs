@@ -46,6 +46,208 @@ fn trace(step: &str) {
     writeln!(calls, "{step}").unwrap();
 }
 
+const RUNTIME: &str = "TRURETURING_FROZEN_RUNTIME";
+const SELECTOR: &str = "STRATALINT_LEAN_SCOPE_SELECTOR";
+const PREPARE: &str = "trureturing-report-prepare";
+const REPORTER: &str = "trureturing-lean-report";
+const READER: &str = "tools/lean-inspector/bin/trureturing-scoped-report";
+const BINDINGS: [&str; 4] = ["prepare pin", "prepare root", "report pin", "report root"];
+
+fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
+    let (profile, tool, version) = if step < 2 {
+        ("Meta/report-prepare", PREPARE, "0.1.0-alpha.7.pr.901")
+    } else {
+        ("Meta/frozen-membership", REPORTER, "0.1.0-alpha.19.pr.517")
+    };
+    let profile = root.join(profile);
+    let call = BINDINGS[step];
+    trace(call);
+    if step % 2 == 0 {
+        assert_eq!(
+            args,
+            [
+                "--quiet",
+                "config",
+                "get",
+                "--file",
+                profile.join("mise.toml").to_str().unwrap(),
+                &format!("tools.\"http:{tool}\".version")
+            ]
+        );
+        if failure == "blank version" {
+            println!("   ");
+            return;
+        }
+        if failure == "moving version" {
+            println!("latest");
+            return;
+        }
+        println!("{version}");
+    } else {
+        let spec = format!("http:{tool}@{version}");
+        assert_eq!(
+            args,
+            [
+                "--quiet",
+                "-C",
+                profile.to_str().unwrap(),
+                "exec",
+                &spec,
+                "--",
+                "mise",
+                "--quiet",
+                "where",
+                &spec
+            ]
+        );
+        assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
+        match failure {
+            "wrong release" => println!(
+                "{}",
+                root.join("pinned packages")
+                    .join(tool)
+                    .join("other")
+                    .display()
+            ),
+            "relative install" => println!("install"),
+            "two roots" => println!("{}\n{}", root.display(), root.display()),
+            "bad encoding" => io::stdout().write_all(&[0xff]).unwrap(),
+            _ => println!(
+                "{}",
+                root.join("pinned packages")
+                    .join(tool)
+                    .join(version)
+                    .display()
+            ),
+        }
+    }
+    eprintln!("private lookup log");
+    if failure == call {
+        process::exit(19);
+    }
+}
+
+fn configured(cmd: &mut Command, root: &Path) {
+    cmd.env(RUNTIME, root.join("B54 runtime"))
+        .env(SELECTOR, root.join("wrong program"))
+        .env("GIT_COMMON_DIR", "shared directory")
+        .env("STRATALINT_REPORT_FACT_SELECTION", "selected report.json")
+        .env("STRATALINT_SCOPED_REPORT_DRIVER", "direct");
+}
+
+fn prepare_args(root: &Path, args: &[String], targets: &str) {
+    let installs = root.join("pinned packages");
+    let prepare = installs
+        .join(PREPARE)
+        .join("0.1.0-alpha.7.pr.901")
+        .join(PREPARE);
+    assert_eq!(
+        args,
+        [
+            "-C",
+            root.join("Meta/report-prepare").to_str().unwrap(),
+            "exec",
+            "http:trureturing-report-prepare@0.1.0-alpha.7.pr.901",
+            "--",
+            "/usr/bin/env",
+            "-C",
+            root.to_str().unwrap(),
+            prepare.to_str().unwrap(),
+            "--targets",
+            targets
+        ]
+    );
+    assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
+    assert_eq!(
+        env::var_os(SELECTOR).unwrap(),
+        installs
+            .join(REPORTER)
+            .join("0.1.0-alpha.19.pr.517")
+            .join(READER)
+    );
+    assert_eq!(env::var_os(RUNTIME).unwrap(), root.join("B54 runtime"));
+    assert_eq!(env::var("GIT_COMMON_DIR").unwrap(), "shared directory");
+    assert!(env::var_os(PRODUCER).is_none());
+}
+
+fn selected_cases(root: &Path, one: &[String]) {
+    let packages = root.join("pinned packages");
+    let preparer = packages
+        .join(PREPARE)
+        .join("0.1.0-alpha.7.pr.901")
+        .join(PREPARE);
+    let inspector = packages.join(REPORTER).join("0.1.0-alpha.19.pr.517");
+    let frontend = inspector.join("tools/lean-inspector").join(REPORTER);
+    let selector = inspector.join(READER);
+    let runtime = root.join("B54 runtime");
+    // Same-name binaries on PATH exist even if the selected package does not.
+    for path in [
+        root.join("bin").join(REPORTER),
+        root.join("bin").join(PREPARE),
+        root.join("bin/trureturing-scoped-report"),
+        runtime.clone(),
+        packages.join(PREPARE).join("other").join(PREPARE),
+        preparer.clone(),
+        frontend.clone(),
+        selector.clone(),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(env::current_exe().unwrap(), path).unwrap();
+    }
+    let reject = |key: &str, failure: &str, count: usize| {
+        let mut cmd = command(root);
+        configured(&mut cmd, root);
+        cmd.env(key, failure);
+        let mut calls = vec!["pin"];
+        calls.extend(&BINDINGS[..count]);
+        let result = invoke(root, &mut cmd, &calls, 1);
+        assert!(result.stdout.is_empty());
+        let diagnostic = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            !diagnostic.is_empty()
+                && !diagnostic.contains("private")
+                && !diagnostic.contains("panicked")
+        );
+    };
+    for invalid in [
+        "",
+        "B54 runtime",
+        root.join("missing runtime").to_str().unwrap(),
+    ] {
+        reject(RUNTIME, invalid, 0);
+    }
+    for (i, phase) in BINDINGS.iter().enumerate() {
+        reject("FAIL", phase, i + 1);
+    }
+    for (case, n) in [
+        ("blank version", 1),
+        ("moving version", 1),
+        ("wrong release", 2),
+        ("relative install", 2),
+        ("two roots", 2),
+        ("bad encoding", 2),
+    ] {
+        reject("FAIL", case, n);
+    }
+    for (path, n) in [(&preparer, 2), (&frontend, 4), (&selector, 4)] {
+        let kept = path.with_extension("saved");
+        fs::rename(path, &kept).unwrap();
+        reject("FAIL", "", n);
+        symlink(root.join("bin").join(REPORTER), path).unwrap();
+        reject("FAIL", "", n);
+        fs::remove_file(path).unwrap();
+        fs::write(path, b"not executable").unwrap();
+        reject("FAIL", "", n);
+        fs::rename(kept, path).unwrap();
+    }
+    for code in [19, -15] {
+        run_batches(root, one, true, Some((0, "prepare", code)), true);
+    }
+    // Stop at a report fault before any ledger call, then restore that same request.
+    run_batches(root, one, false, Some((0, "report", 19)), true);
+    run_batches(root, one, false, None, true);
+}
+
 fn shim(tool: &str, args: &[String]) {
     let root = env::current_dir().unwrap();
     assert_eq!(root, Path::new(&env::var_os("HOST").unwrap()));
@@ -54,6 +256,9 @@ fn shim(tool: &str, args: &[String]) {
     let failure = env::var("FAIL").unwrap();
     let calls = fs::read_to_string("calls").unwrap();
     if tool == "mise" && args.first().is_some_and(|arg| arg == "--quiet") {
+        if !calls.is_empty() {
+            return binding(&root, calls.lines().count() - 1, args, &failure);
+        }
         trace("pin");
         assert!(calls.is_empty(), "repeated version lookup");
         assert_eq!(
@@ -81,8 +286,10 @@ fn shim(tool: &str, args: &[String]) {
         return;
     }
 
+    let selected = env::var_os(RUNTIME).is_some();
     let step = match tool {
-        "python3" => "prepare",
+        "mise" if args.iter().any(|s| s == "--targets") => "prepare",
+        "python3" if !selected => "prepare",
         "bash" => "report",
         "mise" => "align",
         _ => {
@@ -91,7 +298,11 @@ fn shim(tool: &str, args: &[String]) {
         }
     };
     trace(step);
-    let index = calls.lines().count().checked_sub(1).expect("missing pin");
+    let index = calls
+        .lines()
+        .count()
+        .checked_sub(if selected { 1 + BINDINGS.len() } else { 1 })
+        .expect("missing pin");
     assert_eq!(step, STEPS[index % 3]);
     let batch = index / 3;
     let all = env::var("SOURCES").unwrap();
@@ -102,13 +313,16 @@ fn shim(tool: &str, args: &[String]) {
         .map(|s| s.strip_suffix(".lean").unwrap().replace('/', "."))
         .collect::<Vec<_>>()
         .join(" ");
-    if step != "align" {
+    if selected && step == "prepare" {
+        prepare_args(&root, args, &targets);
+    } else if step != "align" {
         assert_eq!(
             env::var_os(PRODUCER).unwrap(),
             env::var_os("EXPECTED_DLL").unwrap()
         );
     }
     match step {
+        "prepare" if selected => (),
         "prepare" => assert_eq!(
             args,
             [
@@ -120,6 +334,17 @@ fn shim(tool: &str, args: &[String]) {
             ]
         ),
         "report" => {
+            if selected {
+                assert_eq!(
+                    env::var("STRATALINT_REPORT_FACT_SELECTION").unwrap(),
+                    "selected report.json"
+                );
+                assert_eq!(
+                    env::var("STRATALINT_SCOPED_REPORT_DRIVER").unwrap(),
+                    "direct"
+                );
+                assert_eq!(env::var_os(SELECTOR).unwrap(), root.join("wrong program"));
+            }
             assert_eq!(args.len(), 5);
             assert_eq!(
                 &args[..4],
@@ -315,6 +540,15 @@ fn validation(root: &Path) {
 }
 
 fn batches(root: &Path, paths: &[String], custom: bool, fail: Option<(usize, &str, i32)>) {
+    run_batches(root, paths, custom, fail, false);
+}
+fn run_batches(
+    root: &Path,
+    paths: &[String],
+    custom: bool,
+    fail: Option<(usize, &str, i32)>,
+    selected: bool,
+) {
     let mut sources = paths.to_vec();
     sources.sort();
     let mut cmd = command(root);
@@ -333,6 +567,10 @@ fn batches(root: &Path, paths: &[String], custom: bool, fail: Option<(usize, &st
         cmd.env("NOISY", "1");
     }
     let mut calls = vec!["pin"];
+    if selected {
+        configured(&mut cmd, root);
+        calls.extend(BINDINGS);
+    }
     let mut out = String::new();
     let mut err = String::new();
     let mut completed = 0;
@@ -377,7 +615,7 @@ fn batches(root: &Path, paths: &[String], custom: bool, fail: Option<(usize, &st
         );
     }
     println!(
-        "selectors={} failure={fail:?} elapsed={:?}",
+        "selectors={} failure={fail:?} pinned={selected} elapsed={:?}",
         sources.len(),
         start.elapsed()
     );
@@ -404,11 +642,14 @@ fn main() {
         symlink(env::current_exe().unwrap(), root.join("bin").join(name)).unwrap();
     }
     validation(root);
+    invoke(root, command(root).env(RUNTIME, ""), &[], 0);
     write(
         &root.join(PROFILE).join("mise.toml"),
         &format!("[tools]\n\"http:trureturing-lean-deposit\" = {{ version = \"{VERSION}\" }}\n"),
     );
     let one = [select(root, "D5/Selected")];
+    selected_cases(root, &one);
+    write(&state(root, &one[0]), "original");
     for failure in ["empty", "blank", "bad pin"] {
         let result = invoke(root, command(root).env("FAIL", failure), &["pin"], 1);
         assert!(result.stdout.is_empty());
@@ -438,6 +679,7 @@ fn main() {
         .rev()
         .map(|i| select(root, &format!("D5/A{i:02}")))
         .collect();
+    run_batches(root, &paths, false, None, true);
     batches(root, &paths, false, None);
     for source in &paths {
         write(&state(root, source), "original");
@@ -447,7 +689,18 @@ fn main() {
     let late = select(root, "D5/ZMissing");
     fs::remove_file(root.join(&late)).unwrap();
     invalid(root, &format!("missing source {late}"));
+    invoke(
+        root,
+        command(root).env(RUNTIME, root.join("B54 runtime")),
+        &[],
+        1,
+    );
     fs::remove_file(state(root, &late)).unwrap();
+    run_batches(root, &paths, true, Some((1, "prepare", 19)), true);
+    run_batches(root, &paths, true, None, true);
+    for source in &paths {
+        write(&state(root, source), "original");
+    }
     batches(root, &paths, true, Some((0, "align", -15)));
     batches(root, &paths, true, Some((1, "align", 19)));
     // The same checkout now contains 32 applied records and one untouched record.

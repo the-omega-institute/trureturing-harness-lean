@@ -8,7 +8,7 @@ mod refresh {
     use std::fs;
     use std::io;
     use std::os::unix::process::ExitStatusExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     const STATE: &str = "Golden/Frozen/state";
@@ -79,6 +79,141 @@ mod refresh {
             return Err(io::Error::other(missing.to_owned()));
         }
         Ok(format!("http:{tool}@{version}"))
+    }
+
+    const RUNTIME: &str = "TRURETURING_FROZEN_RUNTIME";
+    const PREPARE: &str = "trureturing-report-prepare";
+    const REPORT: &str = "trureturing-lean-report";
+
+    fn executable(path: &Path) -> bool {
+        use rustix::fs::{access, Access};
+        path.is_absolute() && path.is_file() && access(path, Access::EXEC_OK).is_ok()
+    }
+
+    // These two HTTP release profiles use a full numeric version and an
+    // optional release suffix. Do not let mise expand an alias or range.
+    fn release_version(version: &str) -> bool {
+        let core = match version.split_once(['-', '+']) {
+            Some((core, suffix))
+                if !suffix.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+')) =>
+            {
+                core
+            }
+            Some(_) => return false,
+            None => version,
+        };
+        let mut parts = core.split('.');
+        (0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        }) && parts.next().is_none()
+    }
+
+    // 'which' can find a different package's executable even with --tool.
+    // Ask the selected profile for the installation of this exact version.
+    fn installation(profile: &Path, tool: &str) -> io::Result<(String, PathBuf)> {
+        let spec = pin(profile, tool, &format!("missing frozen {tool} version"))?;
+        let version = spec.split_once('@').map_or("", |(_, version)| version);
+        if !release_version(version) {
+            return Err(io::Error::other(format!(
+                "expected a fixed frozen {tool} version"
+            )));
+        }
+        let result = Command::new("mise")
+            .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+            .args(["--quiet", "-C"])
+            .arg(profile)
+            .arg("exec")
+            .arg(&spec)
+            .args(["--", "mise", "--quiet", "where"])
+            .arg(&spec)
+            .output()?;
+        let output = std::str::from_utf8(&result.stdout).map_err(io::Error::other)?;
+        let path = output.strip_suffix('\n').unwrap_or(output);
+        if !result.status.success() || path.contains(['\r', '\n']) || !Path::new(path).is_absolute()
+        {
+            return Err(io::Error::other(format!(
+                "cannot resolve frozen {tool} installation"
+            )));
+        }
+        let dir = fs::canonicalize(path)?;
+        if dir.file_name() != Some(std::ffi::OsStr::new(version)) {
+            return Err(io::Error::other(format!(
+                "unexpected frozen {tool} version"
+            )));
+        }
+        Ok((spec, dir))
+    }
+
+    fn installed(root: &Path, member: &str) -> io::Result<PathBuf> {
+        let path = root.join(member);
+        if !executable(&path) || path.canonicalize()? != path {
+            return Err(io::Error::other(format!(
+                "missing or redirected frozen executable {member}"
+            )));
+        }
+        Ok(path)
+    }
+
+    struct FrozenPrepare {
+        profile: PathBuf,
+        spec: String,
+        prepare: PathBuf,
+        selector: PathBuf,
+    }
+
+    // Only the parent supplies the runtime. The membership profile also
+    // contains an independent reader with the same command name.
+    impl FrozenPrepare {
+        fn resolve(root: &Path) -> io::Result<Option<Self>> {
+            use crate::policy::{prepare_route, Preparation};
+            let runtime = env::var_os(RUNTIME).map(PathBuf::from);
+            match prepare_route(
+                runtime.is_some(),
+                runtime.as_deref().is_some_and(executable),
+            ) {
+                Preparation::Host => Ok(None),
+                Preparation::Reject => Err(io::Error::other(format!(
+                    "expected an absolute executable for {RUNTIME}"
+                ))),
+                Preparation::Frozen => {
+                    let profile = root.join("Meta/report-prepare");
+                    let (spec, dir) = installation(&profile, PREPARE)?;
+                    let prepare = installed(&dir, PREPARE)?;
+                    let (_, package) = installation(&root.join("Meta/frozen-membership"), REPORT)?;
+                    let inspector = package.join("tools/lean-inspector");
+                    installed(&inspector, REPORT)?;
+                    let selector = installed(&inspector, "bin/trureturing-scoped-report")?;
+                    Ok(Some(Self {
+                        profile,
+                        spec,
+                        prepare,
+                        selector,
+                    }))
+                }
+            }
+        }
+
+        fn run(&self, root: &Path, targets: &str) -> io::Result<()> {
+            execute(
+                Command::new("mise")
+                    .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+                    .env("STRATALINT_LEAN_SCOPE_SELECTOR", &self.selector)
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .arg("-C")
+                    .arg(&self.profile)
+                    .arg("exec")
+                    .arg(&self.spec)
+                    .args(["--", "/usr/bin/env", "-C"])
+                    .arg(root)
+                    .arg(&self.prepare)
+                    .args(["--targets", targets]),
+            )
+        }
     }
 
     /// The ledger reads the response only after the cache guard and every module succeed.
@@ -205,6 +340,7 @@ mod refresh {
             let root = env::current_dir()?;
             let profile = root.join("Meta/research-deposit-ledger");
             let writer = pin(&profile, LEDGER, "missing frozen annotation writer version")?;
+            let preparation = FrozenPrepare::resolve(&root)?;
             let measurer = env::current_exe()?.canonicalize()?;
             let producer = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
                 .unwrap_or_else(|| root.join(PRODUCER).into_os_string());
@@ -229,17 +365,21 @@ mod refresh {
                     start + 1,
                     paths.len()
                 );
-                execute(
-                    Command::new("python3")
-                        .args([
-                            "-B",
-                            "tools/lean-inspector/build_inputs.py",
-                            "prepare",
-                            "--targets",
-                            &targets,
-                        ])
-                        .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
-                )?;
+                if let Some(preparation) = &preparation {
+                    preparation.run(&root, &targets)?;
+                } else {
+                    execute(
+                        Command::new("python3")
+                            .args([
+                                "-B",
+                                "tools/lean-inspector/build_inputs.py",
+                                "prepare",
+                                "--targets",
+                                &targets,
+                            ])
+                            .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
+                    )?;
+                }
                 execute(
                     Command::new("bash")
                         .args([

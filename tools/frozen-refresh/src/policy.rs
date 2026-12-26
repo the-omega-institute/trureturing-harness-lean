@@ -111,16 +111,23 @@ pub enum ReportRoute {
     Host,
     Ordinary,
     ExplicitLake,
+    InvalidDriver,
 }
 
 // The selected host parser ignores the protected manifest for explicit
-// Lake. A present but empty override is an input error on the host path.
+// Lake. Invalid values require admission, but cannot request production.
 #[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
     (route == ReportRoute::Ordinary) == (selected && driver.is_none() && manifest.len() == 0),
     (route == ReportRoute::ExplicitLake) == (selected && driver.is_some()
         && driver.unwrap().len() == 4
         && driver.unwrap()[0] == 108 && driver.unwrap()[1] == 97
-        && driver.unwrap()[2] == 107 && driver.unwrap()[3] == 101)))]
+        && driver.unwrap()[2] == 107 && driver.unwrap()[3] == 101),
+    (route == ReportRoute::InvalidDriver) == (selected && driver.is_some()
+        && route != ReportRoute::ExplicitLake
+        && !(driver.unwrap().len() == 6
+            && driver.unwrap()[0] == 100 && driver.unwrap()[1] == 105
+            && driver.unwrap()[2] == 114 && driver.unwrap()[3] == 101
+            && driver.unwrap()[4] == 99 && driver.unwrap()[5] == 116))))]
 pub fn report_route(selected: bool, manifest: &[u8], driver: Option<&[u8]>) -> ReportRoute {
     if !selected {
         return ReportRoute::Host;
@@ -130,6 +137,19 @@ pub fn report_route(selected: bool, manifest: &[u8], driver: Option<&[u8]>) -> R
         Some(d) if d.len() == 4 && d[0] == 108 && d[1] == 97 && d[2] == 107 && d[3] == 101 => {
             ReportRoute::ExplicitLake
         }
+        // Exact ASCII bytes of "direct" still require the locked workspace.
+        Some(d)
+            if d.len() == 6
+                && d[0] == 100
+                && d[1] == 105
+                && d[2] == 114
+                && d[3] == 101
+                && d[4] == 99
+                && d[5] == 116 =>
+        {
+            ReportRoute::Host
+        }
+        Some(_) => ReportRoute::InvalidDriver,
         None if manifest.is_empty() => ReportRoute::Ordinary,
         _ => ReportRoute::Host,
     }

@@ -1,6 +1,14 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// The default only applies to an absent variable. An empty byte string
+/// is a present override and must pass the same exact-name check.
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (!present || lake || direct)))]
+pub fn valid_driver(present: bool, lake: bool, direct: bool) -> bool {
+    !present || lake || direct
+}
+
 pub enum Route {
     Host,
     Frozen,

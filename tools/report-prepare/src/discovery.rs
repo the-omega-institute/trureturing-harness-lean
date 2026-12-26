@@ -190,12 +190,12 @@ pub(super) fn phase(name: &str, logs: &Path, cmd: &mut Command) -> Result<i32> {
     Ok(code)
 }
 
-pub(super) fn admission<'a>(
-    host: &Path,
-    raw: &'a OsStr,
-) -> Result<(Vec<&'a str>, inventory::Inventory)> {
+pub(super) fn parse_roots(raw: &OsStr) -> Result<Vec<&str>> {
     let raw = raw.to_str().ok_or("invalid roots")?;
-    let roots: Vec<_> = scope::roots(raw)?.into_iter().collect();
+    Ok(scope::roots(raw)?.into_iter().collect())
+}
+
+pub(super) fn registered(host: &Path, roots: &[&str]) -> Result<inventory::Inventory> {
     let registered = inventory::load(host)?;
     if !roots
         .iter()
@@ -203,6 +203,15 @@ pub(super) fn admission<'a>(
     {
         return Err("scoped roots must be registered report modules".into());
     }
+    Ok(registered)
+}
+
+pub(super) fn admission<'a>(
+    host: &Path,
+    raw: &'a OsStr,
+) -> Result<(Vec<&'a str>, inventory::Inventory)> {
+    let roots = parse_roots(raw)?;
+    let registered = registered(host, &roots)?;
     Ok((roots, registered))
 }
 

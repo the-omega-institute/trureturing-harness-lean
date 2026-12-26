@@ -172,7 +172,8 @@ fn request(args: &[OsString]) -> io::Result<(bool, &[OsString])> {
     let payload = &rest[usize::from(delegated)..];
     let valid = role == "lean-producer"
         && matches!(payload,[sep,exe,cmd,roots,batch]
-        if sep == "--" && Path::new(exe).is_absolute() && cmd == "produce-scoped-report" &&
+        if sep == "--" && Path::new(exe).is_absolute() &&
+        (cmd == "produce-scoped-report" || (delegated && cmd == "check-scoped-driver")) &&
         !roots.is_empty() && Path::new(batch).is_absolute());
     match admission(valid, delegated) {
         Admission::Reject => Err(io::Error::other("invalid frozen producer request")),
@@ -561,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_ordinary_producer_forms_are_valid() {
+    fn only_the_override_check_requires_its_own_slot() {
         let original = [
             "lean-producer",
             "--lean-slot",
@@ -580,6 +581,11 @@ mod tests {
         let (delegated, other) = request(&held).unwrap();
         assert!(!delegated);
         assert_eq!(other, worker);
+        let mut check = original.to_vec();
+        check[4] = "check-scoped-driver".into();
+        assert!(request(&check).unwrap().0);
+        check.remove(1);
+        assert!(request(&check).is_err());
         for (index, bad) in [
             "compiler",
             "--other",

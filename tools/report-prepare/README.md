@@ -64,6 +64,16 @@ The reader verifies the three prepared programs, reuses their memo when valid an
 
 Success exposes the selected modules, the original utility input and the utility, utility-scope and scope logs in a new private directory. The caller owns this directory. Failures keep it absent. Exit codes follow discovery above. The session checks observed files before reader shutdown and again after collection. These checks rely on the caller keeping the checkout stable. This step neither withdraws the report seal nor publishes a report. The ordinary Lake path still uses its single utility workspace.
 
+### Choosing protected inputs for direct extraction
+
+Under the same prebuilt reader locks, run `trureturing-report-prepare protected-facts ROOTS ABS_DISCOVERY` from the checkout with the original roots in one argument. Use the private directory from compiled discovery and the physical `STRATALINT_LEAN_SCOPE_SELECTOR` installation. The reader checks registration and captures inputs before it reads `STRATALINT_REPORT_FACT_SELECTION`. This command reads files and writes a private JSON plan to stdout. Consume the plan only after exit 0. Usage errors return 64. Data, capture and I/O failures return 2 with a diagnostic on stderr.
+
+An absent or empty variable or an empty `keys` object sets `selected` to false. Otherwise the selection must use `lean-report-fact-selection-v1` with module names and lowercase SHA-256 addresses. The second utility document adds inputs of the original roots to the material `roots`. Inputs of that fixed set also seed the dependency walk. Each path stops at its first matching gzip bundle in `.lake/build/lean-inspector/report-facts`. Missing files and stale addresses leave imports eligible. Invalid gzip, duplicate fields, incomplete matching bundles and conflicting report origins fail. Origin conflicts are checked even for modules outside the scope.
+
+Count `hits` separately from the registered `modules` covered by those hits. Each module carries the expanded row and its origin. An empty module map requires ordinary extraction, including when there are hits. Otherwise `missing` names the modules still requiring fresh extraction. The producer must retain the original observations and use the separate protected row digests for final verification. This step never publishes a report or updates the ledger.
+
+Production Verus checks the two utility passes' eligibility rule, exact address comparison, miss versus incomplete address and digest equality. Rust supplies the graph, filesystem stamps, JSON, gzip and collection operations. The caller keeps the checkout and installations stable. Header numbers remain raw for the next consumer. Acceptance by this selector alone does not establish that a later reader supports the full numeric range or that the report digest matches the row.
+
 ## Building the selected module reports
 
 Run `trureturing-report-prepare build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK` in the same checkout, using the original roots and the physical discovery directory. Keep both that directory and the new work path under a private, stable parent. Use the same installed executables as discovery. The caller owns the files and the lifetime of the workspace.

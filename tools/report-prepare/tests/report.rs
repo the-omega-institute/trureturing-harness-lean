@@ -106,6 +106,9 @@ fn multi(case: &str) -> bool {
     case.starts_with("two ")
 }
 fn selected(case: &str) -> Value {
+    if case.starts_with("facts ") {
+        return facts::graph();
+    }
     let mut result = scope();
     if multi(case) {
         let next = json!({"module":"D5.B","source_path":"D5/B.lean","imports":["D5.A"]});
@@ -181,6 +184,18 @@ fn capture(root: &Path, case: &str, second: bool) {
     }
     if multi(case) {
         files["D5/B.lean"] = json!("2".repeat(64));
+    }
+    if case.starts_with("facts ") {
+        for name in ["D5/B.lean", "D5/C.lean", "D5/D.lean"] {
+            files[name] = json!("0".repeat(64));
+        }
+        if case == "facts failed" {
+            eprintln!("capture refused");
+            process::exit(12);
+        }
+        if case == "facts changed" {
+            fs::write(root.join("discovery/logs/utility-scope.stdout.log"), "[]").unwrap();
+        }
     }
     let mut value = json!({"schema":"stratalint-scoped-lean-report-v2","report_format":"stratalint-raw-lean-report-v4","scope":selected(case),"utilities":utilities(),"files":files,
         "execution":{"platform":native_platform(),"tools":["lake","lean"],"toolchain":"lean-toolchain","environment":{"LEAN_PATH":"chosen","LEAN_SRC_PATH":"","LEAN_SYSROOT":"","ELAN_TOOLCHAIN":"","LEAN_OPTS":""}}});
@@ -309,6 +324,9 @@ fn child(case: &str) {
     }
 }
 
+#[path = "report/facts.rs"]
+mod facts;
+
 fn main() {
     if let Ok(case) = env::var("REPORT_CASE") {
         return child(&case);
@@ -316,6 +334,7 @@ fn main() {
     let exe = env::var_os("REPORT_PREPARE_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-report-prepare").into());
     let binary = fs::canonicalize(exe).unwrap();
+    facts::exercise(&binary);
     let tmp = tempfile::Builder::new()
         .prefix("scoped build ")
         .tempdir()

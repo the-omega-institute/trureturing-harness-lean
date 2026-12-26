@@ -13,6 +13,10 @@ mod discovery;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/discovery.rs"]
 mod discovery_cases;
+mod facts;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/report/facts.rs"]
+mod facts_cases;
 #[path = "../../compiled-judge-runtime/src/inspector_directory.rs"]
 mod inspector_directory;
 #[path = "../../compiled-judge-runtime/src/inspector_material.rs"]
@@ -210,6 +214,9 @@ fn main() {
                 std::path::Path::new(&work),
             )
         }
+        (Some("protected-facts"), Some(roots), Some(dir), None) if valid(roots) && valid(dir) => {
+            facts::run(roots, std::path::Path::new(dir))
+        }
         (Some("build-scoped-reports"), Some(roots), Some(dir), Some(work))
             if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
         {
@@ -256,7 +263,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope [--prebuilt] ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope [--prebuilt] ROOTS ABS_PRIVATE_DIR | protected-facts ROOTS ABS_DISCOVERY | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
             std::process::exit(64);
         }
     };
@@ -268,6 +275,7 @@ fn main() {
                 first.as_deref().and_then(std::ffi::OsStr::to_str),
                 Some(
                     "discover-report-scope"
+                        | "protected-facts"
                         | "build-scoped-reports"
                         | "aggregate-scoped-reports"
                         | "stage-scoped-report"

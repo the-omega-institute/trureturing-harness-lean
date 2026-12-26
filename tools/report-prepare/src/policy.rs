@@ -196,3 +196,19 @@ pub fn after(current: Phase, code: i32) -> Phase {
         _ => current,
     }
 }
+
+/// Only success permits another report phase. Reserved statuses and signals
+/// are ordinary report failures, unlike the independent writer command.
+#[cfg_attr(verus_keep_ghost, verus_spec(code => requires
+    -127 <= observed && observed <= 255,
+    ensures (code == 0) == (observed == 0),
+            0 <= code && code < 126,
+            0 < observed && observed < 126 ==> code == observed,
+            observed < 0 || observed >= 126 ==> code == 1))]
+pub fn report_exit(observed: i32) -> i32 {
+    if observed < 0 || observed >= 126 {
+        1
+    } else {
+        observed
+    }
+}

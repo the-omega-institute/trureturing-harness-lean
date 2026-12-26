@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Scope {
+pub(super) struct Scope {
     roots: Vec<String>,
     modules: Vec<Object<Row>>,
     dependencies: Vec<Object<Row>>,
@@ -176,14 +176,23 @@ pub fn run(host: &Path, request: &OsStr) -> io::Result<i32> {
     Ok(0)
 }
 
+pub(super) fn validated(
+    host: &Path,
+    request: &str,
+    input: &std::fs::File,
+) -> io::Result<Object<Scope>> {
+    let scope: Object<Scope> = serde_json::from_reader(io::BufReader::new(input))?;
+    check(host, request, &scope)?;
+    Ok(scope)
+}
+
 pub(crate) fn select(
     host: &Path,
     request: &str,
     selector: &mut Command,
     mut input: std::fs::File,
 ) -> io::Result<(std::process::Output, Vec<String>)> {
-    let scope: Object<Scope> = serde_json::from_reader(io::BufReader::new(&input))?;
-    check(host, request, &scope)?;
+    let scope = validated(host, request, &input)?;
     input.rewind()?;
     let result = selector
         .arg("--preparation-targets")

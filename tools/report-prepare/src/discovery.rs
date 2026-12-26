@@ -1,0 +1,222 @@
+//! Report-side discovery under the prebuilt guard. Never acquire the build writer here.
+#![cfg(not(verus_keep_ghost))]
+
+use crate::receipt::{Result, Snapshot};
+use crate::{inventory, lake, policy, scope, writer};
+use rustix::fs::{access, renameat_with, Access, RenameFlags, CWD};
+use serde::Serialize;
+use serde_json::{json, ser::Formatter, Value};
+use std::env;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+// The Inspector transport has sorted object keys, spaced separators and
+// uppercase surrogate pairs. Its validated inputs here contain no numbers.
+struct Canonical;
+impl Formatter for Canonical {
+    fn write_string_fragment<W: ?Sized + Write>(&mut self, w: &mut W, s: &str) -> io::Result<()> {
+        let mut start = 0;
+        for (at, ch) in s.char_indices() {
+            if ch.len_utf16() == 2 {
+                w.write_all(&s.as_bytes()[start..at])?;
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    write!(w, "\\u{unit:04X}")?;
+                }
+                start = at + ch.len_utf8();
+            }
+        }
+        w.write_all(&s.as_bytes()[start..])
+    }
+    fn begin_array_value<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            w.write_all(b", ")
+        }
+    }
+    fn begin_object_key<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        self.begin_array_value(w, first)
+    }
+    fn begin_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(b": ")
+    }
+}
+fn save(path: &Path, value: &Value) -> Result<()> {
+    let mut file = io::BufWriter::new(File::create_new(path)?);
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut file, Canonical,
+    ))?;
+    file.write_all(b"\n")?;
+    file.flush()?;
+    Ok(())
+}
+
+// The publication command returns one workspace document. This is distinct
+// from the two lines consumed during preparation under a writer.
+fn request(data: &[u8], roots: &[&str], modules: Vec<&String>) -> Result<Value> {
+    let workspace = lake::parse(data)?;
+    if workspace.as_object().is_none_or(|map| map.len() != 3) {
+        return Err("invalid utility workspace".into());
+    }
+    let names: Vec<String> = serde_json::from_value(workspace["modules"].clone())?;
+    if !scope::ordered(&names)
+        || roots
+            .iter()
+            .any(|name| names.binary_search_by(|s| s.as_str().cmp(name)).is_err())
+    {
+        return Err("invalid utility workspace membership".into());
+    }
+    let utilities = workspace["utilities"]
+        .as_object()
+        .ok_or("expected utility map")?;
+    let inputs = workspace["scope_inputs"]
+        .as_object()
+        .ok_or("expected scope input map")?;
+    let mut rows = Vec::with_capacity(utilities.len());
+    for (path, row) in utilities {
+        if row["modulePath"].as_str() != Some(path) {
+            return Err("utility workspace declaration path mismatch".into());
+        }
+        rows.push(row);
+    }
+    let rows = json!(rows);
+    let inputs = Value::Array(
+        inputs
+            .iter()
+            .map(|(path, names)| json!({"modulePath":path,"inputModules":names}))
+            .collect(),
+    );
+    writer::validate_utilities(&rows, &inputs)?;
+    Ok(json!({"roots":roots,"modules":modules,"utilities":rows,"utility_inputs":inputs}))
+}
+
+fn tool(key: &str) -> Result<PathBuf> {
+    let path = env::var_os(key)
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("expected an absolute {key}"))?;
+    if !path.is_absolute() || !path.is_file() || access(&path, Access::EXEC_OK).is_err() {
+        return Err(format!("expected an absolute executable {key}").into());
+    }
+    Ok(path)
+}
+
+fn phase(name: &str, logs: &Path, cmd: &mut Command) -> Result<i32> {
+    let stdout = logs.join(format!("{name}.stdout.log"));
+    let stderr = logs.join(format!("{name}.stderr.log"));
+    writeln!(
+        io::stderr(),
+        "LEAN_INSPECTOR_PHASE phase={name} status=started"
+    )?;
+    let status = cmd
+        .env("FULL_BUILD", "0")
+        .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")
+        .env_remove("STRATALINT_INSPECTOR_UTILITY_INPUT")
+        .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+        .stdin(Stdio::null())
+        .stdout(File::create_new(&stdout)?)
+        .stderr(File::create_new(&stderr)?)
+        .status()?;
+    let observed = status
+        .code()
+        .unwrap_or_else(|| -status.signal().unwrap_or(1));
+    writeln!(
+        File::create_new(logs.join(format!("{name}.exit.log")))?,
+        "{observed}"
+    )?;
+    let code = policy::report_exit(observed);
+    if code != 0 {
+        let mut err = io::stderr().lock();
+        for file in [&stdout, &stderr] {
+            if writer::diagnostic(File::open(file)?, &mut err).is_err() {
+                return Ok(code);
+            }
+        }
+        let _ = writeln!(
+            err,
+            "lean-report-scoped: command failed with exit {observed}"
+        );
+    } else {
+        writeln!(
+            io::stderr(),
+            "LEAN_INSPECTOR_PHASE phase={name} status=completed exit=0"
+        )?;
+    }
+    Ok(code)
+}
+
+pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
+    let host = env::current_dir()?.canonicalize()?;
+    let raw = raw.to_str().ok_or("invalid roots")?;
+    let roots: Vec<_> = scope::roots(raw)?.into_iter().collect();
+    let registered = inventory::load(&host)?;
+    if !roots
+        .iter()
+        .all(|name| registered.modules.contains_key(*name))
+    {
+        return Err("scoped roots must be registered report modules".into());
+    }
+    if !destination.is_absolute() || destination.try_exists()? || destination.is_symlink() {
+        return Err("expected a new absolute private discovery directory".into());
+    }
+    let runtime = tool("TRURETURING_FROZEN_RUNTIME")?;
+    let lake = tool("LAKE_BIN")?;
+    let selector = tool("STRATALINT_LEAN_SCOPE_SELECTOR")?;
+    let reader = selector.with_file_name("trureturing-compiler-publication");
+    if !selector.ends_with("trureturing-scoped-report")
+        || selector.canonicalize()? != selector
+        || !reader.is_file()
+        || reader.canonicalize()? != reader
+        || access(&reader, Access::EXEC_OK).is_err()
+    {
+        return Err("expected the pinned Inspector and publication reader".into());
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix(".discovery-")
+        .tempdir_in(destination.parent().ok_or("missing parent")?)?;
+    let dir = tmp.path().canonicalize()?;
+    let logs = dir.join("logs");
+    fs::create_dir(&logs)?;
+    let code = phase(
+        "utility-workspace",
+        &logs,
+        Command::new(reader).args(["report-utility-workspace", "--targets", &roots.join(" ")]),
+    )?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let data = fs::read(logs.join("utility-workspace.stdout.log"))?;
+    let manifest = request(&data, &roots, registered.modules.keys().collect())?;
+    let input = dir.join("scope-request.json");
+    let output = dir.join("selected-modules.json");
+    save(&input, &manifest)?;
+    let mut snapshot = Snapshot::default();
+    snapshot.track(&input)?;
+    let code = phase(
+        "scope",
+        &logs,
+        Command::new(runtime)
+            .arg("--host-root")
+            .arg(&host)
+            .args(["prebuilt", "--"])
+            .arg(lake)
+            .arg("-d")
+            .arg(host.join("tools/lean-inspector-reg"))
+            .args(["script", "run", "leanInspector/reportScope"])
+            .arg(&input)
+            .arg(&output),
+    )?;
+    if code != 0 {
+        return Ok(code);
+    }
+    snapshot.track(&output)?;
+    scope::validated(&host, raw, &writer::read_scope(&output)?)?;
+    save(&dir.join("utility-input.json"), &manifest["utilities"])?;
+    snapshot.unchanged()?;
+    renameat_with(CWD, &dir, CWD, destination, RenameFlags::NOREPLACE)?;
+    let _ = tmp.keep();
+    Ok(0)
+}

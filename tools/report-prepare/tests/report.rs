@@ -565,12 +565,22 @@ fn verify_inputs(case: &str, root: &Path) {
         "staged mutation" => {
             fs::write(dir.join(format!("{RAW}.materials.zip")), b"changed").unwrap()
         }
+        "linked stage" => {
+            let moved = work.join("relocated");
+            fs::rename(dir, &moved).unwrap();
+            symlink(&moved, dir).unwrap();
+        }
         "changed file set" => fs::write(dir.join("extra"), b"unexpected").unwrap(),
         "changed capture" => fs::write(work.join(RESULT), "{}").unwrap(),
         "changed ZIP" => fs::write(work.join(ARCHIVE), "changed").unwrap(),
         "changed discovery" => fs::write(root.join("discovery").join(UTILITY), "[]").unwrap(),
         "race" => fs::write(work.join("staged"), "keep").unwrap(),
-        "signal" => kill_process(getpid(), Signal::TERM).unwrap(),
+        "signal" => {
+            println!("accepted");
+            io::stdout().flush().unwrap();
+            kill_process(getpid(), Signal::TERM).unwrap();
+            process::exit(0);
+        }
         "extra output" => println!("extra"),
         "no newline" => {
             print!("accepted");
@@ -657,6 +667,7 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
         if code == 0 {
             println!("stage-{case} {elapsed} us");
             assert!(err.is_empty());
+            assert!(output.symlink_metadata().unwrap().is_dir());
             assert_eq!(fs::read_dir(&output).unwrap().count(), 5);
             let mut source = zip::ZipArchive::new(io::Cursor::new(zip)).unwrap();
             for suffix in SUFFIXES {
@@ -733,6 +744,7 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
         "rejected attestation",
         "signal",
         "staged mutation",
+        "linked stage",
         "changed file set",
         "changed capture",
         "changed ZIP",

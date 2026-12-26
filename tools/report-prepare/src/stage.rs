@@ -24,11 +24,12 @@ fn document(path: &Path) -> Result<Value> {
 fn fingerprints(dir: &Path) -> Result<Vec<[u8; 32]>> {
     // The caller will transfer the entire directory. Do not admit a child
     // output alongside the five named files.
-    if fs::read_dir(dir)?
-        .take(BUNDLE.len() + 1)
-        .collect::<io::Result<Vec<_>>>()?
-        .len()
-        != BUNDLE.len()
+    if !dir.symlink_metadata()?.is_dir()
+        || fs::read_dir(dir)?
+            .take(BUNDLE.len() + 1)
+            .collect::<io::Result<Vec<_>>>()?
+            .len()
+            != BUNDLE.len()
     {
         return Err("unexpected staged bundle members".into());
     }
@@ -134,6 +135,7 @@ pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
             snapshot.track(&path)?;
         }
     }
+    snapshot.track(dir)?;
     let saved = fingerprints(dir)?;
     let current = inputs.capture(roots)?;
     snapshot.unchanged()?;
@@ -151,7 +153,7 @@ pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
     if !policy::provenance_checked(
         output.status.success(),
         output.stdout == b"accepted\n",
-        snapshot.unchanged().is_ok() && fingerprints(dir)? == saved,
+        fingerprints(dir)? == saved && snapshot.unchanged().is_ok(),
     ) {
         io::stderr().write_all(&output.stderr)?;
         return Err("scoped provenance verification or stable snapshot check failed".into());
@@ -159,4 +161,29 @@ pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
     renameat_with(CWD, dir, CWD, destination, RenameFlags::NOREPLACE)?;
     let _ = temp.keep();
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_staged_digest_covers_the_entire_member() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut data = vec![b'a'; 65537];
+        for name in BUNDLE {
+            fs::write(dir.join(name), &data).unwrap();
+        }
+        let before = fingerprints(dir).unwrap();
+        data[65536] = b'b';
+        for (i, name) in BUNDLE.iter().enumerate() {
+            fs::write(dir.join(name), &data).unwrap();
+            let after = fingerprints(dir).unwrap();
+            for j in 0..BUNDLE.len() {
+                assert_eq!(before[j] != after[j], i == j);
+            }
+            fs::write(dir.join(name), vec![b'a'; 65537]).unwrap();
+        }
+    }
 }

@@ -18,6 +18,14 @@ pub(super) fn on_eof(root: &Path, case: &str) {
         "direct projection late receipt" | "direct projection new receipt" => {
             write(&dir.join("A.projection-receipt.json"), "{}")
         }
+        "direct projection restore late proof" => write(
+            &root
+                .join(BASE)
+                .join("report-candidates/A.classification.json"),
+            "{}",
+        ),
+        "direct projection restore late value" => write(&dir.join("A.json"), "{}"),
+        "direct projection restore late trace" => write(&dir.join("A.json.trace"), "stale"),
         "direct projection late program" => {
             let alias = root.join("selected-discovery");
             fs::remove_file(&alias).unwrap();
@@ -30,7 +38,7 @@ pub(super) fn on_eof(root: &Path, case: &str) {
     }
 }
 
-fn row(name: &str, judged: bool) -> Value {
+pub(super) fn row(name: &str, judged: bool) -> Value {
     let inputs = if judged {
         json!([{"owner":name,"name":"T","type":"LeanInformationAudit.Contract.RootCatalog"}])
     } else {
@@ -39,14 +47,14 @@ fn row(name: &str, judged: bool) -> Value {
     json!({"module":name,"schema":"stratalint-judge-input-projection-v1","inputs":inputs})
 }
 
-fn proof(root: &Path, item: &Value, bytes: &[u8]) -> Value {
+pub(super) fn proof(root: &Path, item: &Value, bytes: &[u8]) -> Value {
     let program = fs::read(binary(root, "inputDiscovery")).unwrap();
     json!({"algorithm":"stratalint-judge-input-types-v2","module":item["module"],
         "compiler_inputs":item["classification"]["depHash"],"discovery_sha256":format!("{:x}",Sha256::digest(program)),
         "projection_sha256":format!("{:x}",Sha256::digest(bytes))})
 }
 
-fn hit(item: &Value, evidence: &str, projection: &Value) -> Value {
+pub(super) fn hit(item: &Value, evidence: &str, projection: &Value) -> Value {
     let mut result = item.clone();
     result["live"] = json!({"evidence":evidence,"projection":projection,"judged":projection["inputs"]!=json!([])});
     result
@@ -219,4 +227,5 @@ pub(super) fn exercise(root: &Path, run: &impl Fn(&str, &str) -> Value, a: Value
     assert_eq!(partial[1]["module"], "C");
     assert!(partial[1].get("live").is_none());
     assert_eq!(partial.as_array().unwrap().len(), 2);
+    recovery::exercise(root, run, &a);
 }

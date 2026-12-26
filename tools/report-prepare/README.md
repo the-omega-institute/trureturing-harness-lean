@@ -92,16 +92,20 @@ On success the private discovery contains `direct-inputs.json`. Its `plan` prese
 
 The reader must exit successfully and the observed inputs must remain stable before the directory appears. Bad usage returns 64. A failed utility keeps its scoped exit mapping. Other errors return 2. Repair the cause and retry with a fresh directory. Already written cache inputs may remain. Verus checks the import modes, resolved path byte equality, export counts and completion decision. Rust and the workspace supply path resolution, ordered headers, Lake file hashes, trace reconstruction and file observations.
 
-### Reusing live input classifications
+### Reusing and recovering input classifications
 
 For pending modules, the direct command takes a shared lock on `.lake/build/lean-inspector/report-candidates.lock` after compiler checks and holds it through the private handoff. It may create the lock file. Keep the enclosing prebuilt locks in place. The workspace must select the verified `inputDiscovery` program. A missing or different program fails the command. Full protected coverage skips the lookup.
 
-A hit adds `live` to the pending row. It contains the validated projection, a `judged` flag indicating nonempty inputs and the evidence kind. A missing `live` means the caller must try restored evidence or run discovery. Do not infer an empty projection from a miss.
+A hit adds `live` to the pending row. It contains the validated projection, a `judged` flag indicating nonempty inputs and the evidence kind. If `live` is absent after both lookup and recovery, the caller must run discovery. A miss gives no information about the number of inputs.
 
 * `direct` requires a valid `judge-inputs/M.json` and a matching `M.projection-receipt.json` file. It binds the module, algorithm, classifier dependency hash and the SHA-256 digests of the discovery program and raw projection bytes. A malformed or mismatched receipt yields a miss even with a valid Lake trace.
 * `lake-zero` requires no receipt file and an empty projection. The nonsynthetic `M.json.trace` must have null outputs, the expected dependency hash and ordered tree and the exact zero-input log entry. Only file labels can include a publisher path. The raw `M.json.hash` bytes must equal the projection's Lake binary hash with no newline.
 
-The reader leaves the live files and program memo unchanged. Unusable cache data yields a miss. A change to an accepted observation through reader shutdown invalidates the handoff. Verus proves the reuse choice from the supplied observations. Rust validates the schema, calculates digests and checks the ordered tree, lock and file observations. The preparer does not restore or regenerate projections in this step.
+After a live miss, the preparer tries `judge-inputs/M.json.classification.json` (`adjacent`) and then `report-candidates/M.classification.json` (`restored`). The first successful recovery wins. Each proof must bind the module, algorithm, compiler input hash and a valid projection. An optional `discovery_sha256` must match the selected program. Both empty and nonempty projections are eligible.
+
+The worker reopens `judge-inputs/M.json` by name. An equal parsed value keeps the original bytes and sidecars. An unreadable or malformed file prevents recovery. For a missing or different value, the preparer removes the old trace and hash in that order and atomically replaces the JSON. A failed attempt can leave a removed sidecar. Retry under the locks. The direct receipt and program memo remain untouched.
+
+A change to an accepted observation through reader shutdown invalidates the handoff. Verus checks the live evidence decision, proof eligibility and whether to keep or replace the projection. Rust validates the schema, calculates digests and handles file observations, locking and installation.
 
 ## Building the selected module reports
 

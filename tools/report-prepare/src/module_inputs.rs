@@ -47,7 +47,7 @@ fn obligations<'a>(
     Ok(map)
 }
 
-fn directory(path: &Path) -> Result<()> {
+pub(super) fn directory(path: &Path) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.symlink_metadata()?.is_dir() => {
@@ -59,7 +59,7 @@ fn directory(path: &Path) -> Result<()> {
 
 // Preserve the inode and timestamps of an equal file. Replace changed
 // files by name so a restored hard link keeps its original contents.
-fn install(path: &Path, bytes: &[u8], identities: &BTreeSet<(u64, u64)>) -> Result<()> {
+pub(super) fn install(path: &Path, bytes: &[u8], identities: &BTreeSet<(u64, u64)>) -> Result<()> {
     let mut prior = Vec::new();
     let current = match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -126,7 +126,7 @@ pub(super) fn prepare(
 
 // Globs see the spelling stored on disk, including existing upper-case
 // aliases on a case-insensitive volume. Check those and missing outputs.
-fn destinations(host: &Path, base: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+pub(super) fn destinations(host: &Path, base: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
     let mut aliases = Vec::new();
     for path in paths.iter() {
         if path.symlink_metadata().is_ok_and(|m| m.is_file()) {

@@ -7,6 +7,8 @@ mod compiled;
 mod direct;
 #[path = "prepared/projection.rs"]
 mod projection;
+#[path = "prepared/recovery.rs"]
+mod recovery;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;

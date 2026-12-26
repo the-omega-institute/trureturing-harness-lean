@@ -54,6 +54,18 @@ pub(super) struct Hit {
     judged: bool,
 }
 
+impl Hit {
+    pub(super) fn recovered(projection: Value, evidence: &'static str) -> Self {
+        Self {
+            evidence,
+            judged: projection["inputs"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            projection,
+        }
+    }
+}
+
 fn evidence(
     observed: &mut Snapshot,
     dir: &Path,

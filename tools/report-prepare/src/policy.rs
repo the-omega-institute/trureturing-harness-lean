@@ -316,3 +316,21 @@ pub fn material_member(directory: bool, link: bool, encrypted: bool, named: bool
 pub fn rows_complete(used: usize, entries: usize, canonical: bool, verified: bool) -> bool {
     used == entries && canonical && verified
 }
+
+/// Install sidecars 1 through 4 before the raw report at position 0.
+#[cfg_attr(verus_keep_ghost, verus_spec(index => requires
+    step < 5,
+    ensures index < 5, (index==0)==(step==4), step<4 ==> index==step+1))]
+pub fn install_member(step: usize) -> usize {
+    if step == 4 {
+        0
+    } else {
+        step + 1
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (stable && !protected)))]
+pub fn batch_candidate(stable: bool, protected: bool) -> bool {
+    stable && !protected
+}

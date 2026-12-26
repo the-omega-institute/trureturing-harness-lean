@@ -23,6 +23,7 @@ mod policy;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/prepared.rs"]
 mod prepared;
+mod publication;
 mod receipt;
 mod report;
 #[cfg(verus_keep_ghost)]
@@ -171,6 +172,20 @@ fn main() {
         third.as_deref(),
         args.next(),
     ) {
+        (Some("publish-scoped-report"), Some(roots), Some(dir), Some(work))
+            if valid(roots) && valid(dir) && valid(&work) && args.len() == 1 =>
+        {
+            let batch = args.next().unwrap();
+            if !valid(&batch) {
+                std::process::exit(64);
+            }
+            publication::run(
+                roots,
+                std::path::Path::new(dir),
+                std::path::Path::new(&work),
+                std::path::Path::new(&batch),
+            )
+        }
         (Some("stage-scoped-report"), Some(roots), Some(dir), Some(work))
             if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
         {
@@ -221,7 +236,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH");
             std::process::exit(64);
         }
     };
@@ -236,6 +251,7 @@ fn main() {
                         | "build-scoped-reports"
                         | "aggregate-scoped-reports"
                         | "stage-scoped-report"
+                        | "publish-scoped-report"
                 )
             ) {
                 "lean-report-scoped"

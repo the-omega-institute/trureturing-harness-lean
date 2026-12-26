@@ -20,7 +20,8 @@ mod writer_tests;
 
 #[cfg(not(verus_keep_ghost))]
 mod prepare {
-    use crate::policy::{needs_producer_build, process_code};
+    use crate::policy::{needs_producer_build, process_code, route, Route};
+    use rustix::fs::{access, Access};
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io::{self, BufRead, BufReader, Seek, Write};
@@ -54,7 +55,45 @@ mod prepare {
         Ok(())
     }
 
+    fn executable(path: &Path) -> bool {
+        path.is_absolute() && path.is_file() && access(path, Access::EXEC_OK).is_ok()
+    }
+
     pub fn run(root: &Path, targets: &OsStr) -> io::Result<i32> {
+        const RUNTIME: &str = "TRURETURING_FROZEN_RUNTIME";
+        const SELECTOR: &str = "STRATALINT_LEAN_SCOPE_SELECTOR";
+        let runtime = std::env::var_os(RUNTIME).map(PathBuf::from);
+        let selector = std::env::var_os(SELECTOR).map(PathBuf::from);
+        let runtime_ok = runtime.as_deref().is_some_and(executable);
+        let selector_ok = runtime_ok && selector.as_deref().is_some_and(executable);
+        match route(runtime.is_some(), runtime_ok, selector_ok) {
+            Route::Host => host(root, targets),
+            Route::Reject => {
+                let key = if runtime_ok { SELECTOR } else { RUNTIME };
+                Err(io::Error::other(format!(
+                    "expected an absolute executable for {key}"
+                )))
+            }
+            Route::Frozen => {
+                // B54 already owns installation. Do not reselect a runtime on
+                // PATH or recurse into this public command under the writer.
+                let mut cmd = Command::new(runtime.expect("selected runtime"));
+                cmd.current_dir(root)
+                    .arg("--host-root")
+                    .arg(root)
+                    .arg("build-report-scope")
+                    .arg(targets)
+                    .env(
+                        "TRURETURING_REPORT_PREPARE",
+                        std::env::current_exe()?.canonicalize()?,
+                    )
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+                crate::writer::capture(&mut cmd, &mut tempfile::tempfile()?)
+            }
+        }
+    }
+
+    fn host(root: &Path, targets: &OsStr) -> io::Result<i32> {
         let configured = std::env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap_or_default();
         let producer = if needs_producer_build(configured.as_encoded_bytes()) {
             let status = Command::new("dotnet")
@@ -146,28 +185,19 @@ fn main() {
     }
 }
 
-#[cfg(any(test, verus_keep_ghost))]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn command_cases() -> &'static str {
-    include_str!("../../../tests/report_prepare.py")
-}
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/targets.rs"]
+mod target_tests;
 
 #[cfg(test)]
 mod admission_tests {
     #[test]
     fn process_results_match_command_cases() {
-        let cases = super::command_cases()
-            .lines()
-            .find_map(|line| line.strip_prefix("PROCESS_CASES = \""))
-            .expect("missing CLI exit cases")
-            .strip_suffix('"')
-            .unwrap();
-        for case in cases.split_ascii_whitespace() {
-            let (observed, expected) = case.split_once(':').unwrap();
-            assert_eq!(
-                super::policy::process_code(observed.parse().unwrap()),
-                expected.parse::<i32>().unwrap()
-            );
+        for status in 0..=255 {
+            assert_eq!(super::policy::process_code(status), status);
+        }
+        for signal in 1..=127 {
+            assert_eq!(super::policy::process_code(-signal), 128 + signal);
         }
     }
 }

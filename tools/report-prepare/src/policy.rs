@@ -442,3 +442,76 @@ pub fn work_event(explicit_lake: bool, extract: bool, discover: bool) -> WorkEve
         WorkEvent::Ignore
     }
 }
+
+/// A utility can extend the explicit roots only from an original root.
+/// The second pass may additionally follow the first pass's inputs.
+#[cfg_attr(verus_keep_ghost, verus_spec(take => ensures
+    take == (original || (traversal && first_input))))]
+pub fn utility_owner(original: bool, first_input: bool, traversal: bool) -> bool {
+    original || (traversal && first_input)
+}
+
+// The public Inspector's addressed-fact check, shared here by address
+// selection and origin comparison. No case folding or string normalization.
+#[cfg_attr(verus_keep_ghost, verus_spec(same => ensures same == (left@ == right@)))]
+pub fn same_fact_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= left.len(), left.len() == right.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] left@[j]) == right@[j],
+        decreases left.len() - i))]
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(left@ =~= right@); }
+    true
+}
+
+pub enum Address {
+    Incomplete,
+    Miss,
+    Hit,
+}
+
+// Match the producer's short circuit: a stale schema or input is a miss
+// even if later fields are absent. A needed but absent field is malformed.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Address::Incomplete) == (
+        schema.is_none() ||
+        (schema == Some(true) && (input.is_none() ||
+            (input.is_some() && input.unwrap()@ == key@ && module.is_none())))),
+    (result == Address::Hit) == (
+        schema == Some(true) && input.is_some() && input.unwrap()@ == key@ &&
+        module.is_some() && module.unwrap()@ == name@),
+    (result == Address::Miss) == (
+        schema == Some(false) ||
+        (schema == Some(true) && input.is_some() &&
+            (input.unwrap()@ != key@ || (module.is_some() && module.unwrap()@ != name@))))))]
+pub fn fact_address(
+    schema: Option<bool>,
+    input: Option<&[u8]>,
+    key: &[u8],
+    module: Option<&[u8]>,
+    name: &[u8],
+) -> Address {
+    match schema {
+        None => Address::Incomplete,
+        Some(false) => Address::Miss,
+        Some(true) => match input {
+            None => Address::Incomplete,
+            Some(value) if !same_fact_bytes(value, key) => Address::Miss,
+            Some(_) => match module {
+                None => Address::Incomplete,
+                Some(value) if same_fact_bytes(value, name) => Address::Hit,
+                Some(_) => Address::Miss,
+            },
+        },
+    }
+}

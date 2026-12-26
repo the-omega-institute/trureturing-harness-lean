@@ -1170,9 +1170,19 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     let canonical = root.join(".lake/build/stratalint").join(RAW);
     fs::create_dir_all(canonical.parent().unwrap()).unwrap();
     fs::write(&canonical, b"canonical").unwrap();
-    let target = |suffix: &str| batch.join(format!("report.json{suffix}"));
+    let external = tempfile::Builder::new()
+        .prefix("frozen-refresh-")
+        .tempdir()
+        .unwrap();
+    let outside = external.path().canonicalize().unwrap();
+    assert!(!outside.starts_with(root));
     let mut count = 0;
-    let mut run = |case: &str, calls: &str, code: i32| {
+    let mut run = |label: &str, calls: &str, code: i32| {
+        let (case, batch) = match label.strip_prefix("outside-") {
+            Some(case) => (case, &outside),
+            None => (label, &batch),
+        };
+        let target = |suffix: &str| batch.join(format!("report.json{suffix}"));
         fixture(root, "");
         let mut first = first.clone();
         let upper = batch.join("REPORT.JSON");
@@ -1248,7 +1258,7 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
             .env_clear()
             .env("ROOT", root)
             .env("REPORT_CASE", case)
-            .env("PUBLISH_BATCH", &batch)
+            .env("PUBLISH_BATCH", batch)
             .env("GIT_COMMON_DIR", "inherited git")
             .env("LEAN_PATH", "chosen")
             .env("GUARD", guard.as_raw_fd().to_string())
@@ -1261,7 +1271,7 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
             .args(["publish-scoped-report", "D5.A"])
             .arg(root.join("discovery"))
             .arg(&work)
-            .arg(&batch)
+            .arg(batch)
             .output()
             .unwrap();
         let elapsed = start.elapsed().as_micros();
@@ -1287,7 +1297,7 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
         assert_eq!(fs::read(&canonical).unwrap(), b"canonical");
         assert_eq!(fs::read(work.join(ARCHIVE)).unwrap(), zip);
         if code == 0 {
-            println!("publish-{case} {elapsed} us");
+            println!("publish-{label} {elapsed} us");
             assert!(err.is_empty(), "{err}");
             let mut source = zip::ZipArchive::new(io::Cursor::new(zip)).unwrap();
             for suffix in SUFFIXES {
@@ -1326,7 +1336,7 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
             "to directory" => fs::remove_dir(&proof).unwrap(),
             _ => (),
         }
-        assert!(fs::read_dir(&batch)
+        assert!(fs::read_dir(batch)
             .unwrap()
             .all(|p| SUFFIXES
                 .iter()
@@ -1368,5 +1378,9 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     }
     run("pruned directory", "CV", 0);
     run("restored", "CV", 0);
+    run("outside-cold", "CV", 0);
+    run("outside-large row", "CV", 0);
+    run("outside-wrong statement", "CV", 2);
+    run("outside-restored", "CV", 0);
     println!("publication: {count} cases passed");
 }

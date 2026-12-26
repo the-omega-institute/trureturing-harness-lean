@@ -48,6 +48,8 @@ fn trace(step: &str) {
 
 const RUNTIME: &str = "TRURETURING_FROZEN_RUNTIME";
 const SELECTOR: &str = "STRATALINT_LEAN_SCOPE_SELECTOR";
+// The synthetic 0.1.0-test.921 package supports both entry points.
+// Earlier releases such as #901 can prepare but cannot produce.
 const PREPARE: &str = "trureturing-report-prepare";
 const REPORTER: &str = "trureturing-lean-report";
 const READER: &str = "tools/lean-inspector/bin/trureturing-scoped-report";
@@ -55,7 +57,7 @@ const BINDINGS: [&str; 4] = ["prepare pin", "prepare root", "report pin", "repor
 
 fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
     let (profile, tool, version) = if step < 2 {
-        ("Meta/report-prepare", PREPARE, "0.1.0-alpha.8.pr.901")
+        ("Meta/report-prepare", PREPARE, "0.1.0-test.921")
     } else {
         ("Meta/frozen-membership", REPORTER, "0.1.0-alpha.19.pr.517")
     };
@@ -141,17 +143,14 @@ fn configured(cmd: &mut Command, root: &Path) {
 
 fn prepare_args(root: &Path, args: &[String], targets: &str) {
     let installs = root.join("pinned packages");
-    let prepare = installs
-        .join(PREPARE)
-        .join("0.1.0-alpha.8.pr.901")
-        .join(PREPARE);
+    let prepare = installs.join(PREPARE).join("0.1.0-test.921").join(PREPARE);
     assert_eq!(
         args,
         [
             "-C",
             root.join("Meta/report-prepare").to_str().unwrap(),
             "exec",
-            "http:trureturing-report-prepare@0.1.0-alpha.8.pr.901",
+            "http:trureturing-report-prepare@0.1.0-test.921",
             "--",
             "/usr/bin/env",
             "-C",
@@ -174,12 +173,90 @@ fn prepare_args(root: &Path, args: &[String], targets: &str) {
     assert!(env::var_os(PRODUCER).is_none());
 }
 
+fn worker_args(root: &Path, args: &[String], targets: &str) {
+    let installs = root.join("pinned packages");
+    let prepare = installs.join(PREPARE).join("0.1.0-test.921").join(PREPARE);
+    let profile = root.join("Meta/frozen-membership");
+    let cwd = root.to_str().unwrap();
+    let mut expected = vec![
+        "-C",
+        profile.to_str().unwrap(),
+        "exec",
+        "http:trureturing-lean-report@0.1.0-alpha.19.pr.517",
+        "--",
+        "/usr/bin/env",
+        "-C",
+        cwd,
+    ];
+    if matches!(env::var("CASE").unwrap().as_str(), "slot" | "empty facts") {
+        expected.extend([
+            "mise",
+            "-C",
+            "Meta/lean-report-slot",
+            "exec",
+            "http:trureturing-lean-slot",
+            "--",
+            "/usr/bin/env",
+            "-C",
+            cwd,
+            "trureturing-lean-slot",
+            "run",
+        ]);
+    }
+    expected.extend([
+        "tools/scripts/report/report-supervisor.sh",
+        "--role",
+        "lean-producer",
+        "--lean-slot",
+        "--",
+        prepare.to_str().unwrap(),
+        "produce-scoped-report",
+        targets,
+    ]);
+    assert_eq!(&args[..args.len() - 1], expected);
+    let dir = Path::new(args.last().unwrap());
+    assert_eq!(dir.canonicalize().unwrap(), dir);
+    assert_eq!(dir.parent().unwrap(), root.join("temp files"));
+    let report = dir.join("report.json");
+    if let Ok(previous) = fs::read_to_string("last report") {
+        assert_eq!(Path::new(&previous), report);
+    }
+    assert_eq!(
+        env::var_os(SELECTOR).unwrap(),
+        installs
+            .join(REPORTER)
+            .join("0.1.0-alpha.19.pr.517")
+            .join(READER)
+    );
+    assert_eq!(env::var_os(RUNTIME).unwrap(), root.join("B54 runtime"));
+    assert_eq!(env::var("GIT_COMMON_DIR").unwrap(), "shared directory");
+    match env::var("CASE").unwrap().as_str() {
+        "plain" => assert!(env::var_os("LAKE_BIN").is_none()),
+        "empty facts" => assert_eq!(env::var_os("LAKE_BIN").unwrap(), ""),
+        _ => assert_eq!(env::var_os("LAKE_BIN").unwrap(), root.join("lake path")),
+    }
+    assert_eq!(
+        env::var("STRATALINT_LEAN_REPORT_LOG_DIR").unwrap(),
+        "retained logs"
+    );
+    assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
+    assert!(env::var_os(PRODUCER).is_none());
+    fs::write("last report", report.to_str().unwrap()).unwrap();
+    // Even a late diagnostic failure can leave a complete report.
+    if env::var("FAIL").unwrap() == "1:report"
+        && env::var_os("ROLLBACK_FAILED").is_some()
+        && report.is_file()
+    {
+        let backup = dir.join(".previous-attempt/raw-lean-report.json");
+        fs::create_dir(backup.parent().unwrap()).unwrap();
+        fs::rename(&report, backup).unwrap();
+    }
+    fs::write(report, targets).unwrap();
+}
+
 fn selected_cases(root: &Path, one: &[String]) {
     let packages = root.join("pinned packages");
-    let preparer = packages
-        .join(PREPARE)
-        .join("0.1.0-alpha.8.pr.901")
-        .join(PREPARE);
+    let preparer = packages.join(PREPARE).join("0.1.0-test.921").join(PREPARE);
     let inspector = packages.join(REPORTER).join("0.1.0-alpha.19.pr.517");
     let frontend = inspector.join("tools/lean-inspector").join(REPORTER);
     let selector = inspector.join(READER);
@@ -299,6 +376,7 @@ fn shim(tool: &str, args: &[String]) {
     let step = match tool {
         "mise" if args.iter().any(|s| s == "--targets") => "prepare",
         "python3" if !selected => "prepare",
+        "mise" if args.iter().any(|s| s == "produce-scoped-report") => "report",
         "bash" => "report",
         "mise" => "align",
         _ => {
@@ -322,7 +400,12 @@ fn shim(tool: &str, args: &[String]) {
         .map(|s| s.strip_suffix(".lean").unwrap().replace('/', "."))
         .collect::<Vec<_>>()
         .join(" ");
-    if selected && step == "prepare" {
+    let route = env::var("CASE").unwrap_or_default();
+    let ordinary = matches!(route.as_str(), "slot" | "plain" | "empty facts");
+    if ordinary && step == "report" {
+        assert_eq!(tool, "mise", "ordinary batch must use pinned activation");
+        worker_args(&root, args, &targets);
+    } else if selected && step == "prepare" {
         prepare_args(&root, args, &targets);
     } else if step != "align" {
         assert_eq!(
@@ -342,16 +425,19 @@ fn shim(tool: &str, args: &[String]) {
                 &targets,
             ]
         ),
+        "report" if ordinary => (),
         "report" => {
+            assert_eq!(tool, "bash");
             if selected {
-                assert_eq!(
-                    env::var("STRATALINT_REPORT_FACT_SELECTION").unwrap(),
-                    "selected report.json"
-                );
-                assert_eq!(
-                    env::var("STRATALINT_SCOPED_REPORT_DRIVER").unwrap(),
-                    "direct"
-                );
+                let facts = env::var("STRATALINT_REPORT_FACT_SELECTION").ok();
+                let driver = env::var("STRATALINT_SCOPED_REPORT_DRIVER").ok();
+                let expected = match route.as_str() {
+                    "facts" => (Some("selected report.json"), None),
+                    "driver" => (None, Some("direct")),
+                    "empty driver" => (None, Some("")),
+                    _ => (Some("selected report.json"), Some("direct")),
+                };
+                assert_eq!((facts.as_deref(), driver.as_deref()), expected);
                 assert_eq!(env::var_os(SELECTOR).unwrap(), root.join("wrong program"));
             }
             assert_eq!(args.len(), 5);
@@ -423,7 +509,7 @@ fn shim(tool: &str, args: &[String]) {
         if env::var_os("SIGNAL").is_some() {
             kill_process(getpid(), Signal::TERM).unwrap();
         }
-        process::exit(19);
+        process::exit(env::var("EXIT_CODE").unwrap().parse().unwrap());
     }
     if step == "align" {
         for source in sources {
@@ -452,7 +538,22 @@ fn invoke(root: &Path, cmd: &mut Command, expected: &[&str], status: i32) -> Out
     );
     if report.exists() {
         let path = fs::read_to_string(report).unwrap();
-        assert!(!Path::new(&path).parent().unwrap().exists(), "{path}");
+        let parent = Path::new(&path).parent().unwrap();
+        if cmd.get_envs().any(|(name, _)| name == "ROLLBACK_FAILED") {
+            assert_eq!(parent.parent().unwrap(), root.join("temp files"));
+            let prior =
+                fs::read_to_string(parent.join(".previous-attempt/raw-lean-report.json")).unwrap();
+            assert_eq!(
+                prior,
+                (0..32)
+                    .map(|n| format!("D5.A{n:02}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "D5.A32");
+            fs::remove_dir_all(parent).unwrap();
+        }
+        assert!(!parent.exists(), "{path}");
     }
     assert_eq!(fs::read_dir(root.join("temp files")).unwrap().count(), 0);
     result
@@ -558,10 +659,30 @@ fn run_batches(
     fail: Option<(usize, &str, i32)>,
     selected: bool,
 ) {
+    route_batches(
+        root,
+        paths,
+        custom,
+        fail,
+        if selected { "both" } else { "host" },
+    );
+}
+fn route_batches(
+    root: &Path,
+    paths: &[String],
+    custom: bool,
+    fail: Option<(usize, &str, i32)>,
+    route: &str,
+) {
+    let selected = route != "host";
+    let recovery = fail == Some((1, "report", 2));
     let mut sources = paths.to_vec();
     sources.sort();
     let mut cmd = command(root);
     cmd.env("SOURCES", sources.join("\n"));
+    if recovery {
+        cmd.env("ROLLBACK_FAILED", "1");
+    }
     if custom && paths.len() == 1 {
         cmd.env(PRODUCER, "").env("EXPECTED_DLL", "");
     } else if custom {
@@ -579,6 +700,36 @@ fn run_batches(
     if selected {
         configured(&mut cmd, root);
         calls.extend(BINDINGS);
+        cmd.env("CASE", route);
+        if route != "both" {
+            cmd.env_remove("STRATALINT_SCOPED_REPORT_DRIVER")
+                .env_remove("STRATALINT_REPORT_FACT_SELECTION")
+                .env("LAKE_BIN", root.join("lake path"))
+                .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs");
+            if matches!(route, "plain" | "slot" | "empty facts") {
+                cmd.env("TMPDIR", root.join("temp alias"));
+            }
+            match route {
+                "facts" => {
+                    cmd.env("STRATALINT_REPORT_FACT_SELECTION", "selected report.json");
+                }
+                "driver" => {
+                    cmd.env("STRATALINT_SCOPED_REPORT_DRIVER", "direct");
+                }
+                "empty driver" => {
+                    cmd.env("STRATALINT_SCOPED_REPORT_DRIVER", "");
+                }
+                "empty facts" => {
+                    cmd.env("STRATALINT_REPORT_FACT_SELECTION", "")
+                        .env("LAKE_BIN", "");
+                }
+                "plain" => {
+                    cmd.env_remove("LAKE_BIN");
+                }
+                "slot" => (),
+                _ => panic!("unknown test case"),
+            }
+        }
     }
     let mut out = String::new();
     let mut err = String::new();
@@ -598,7 +749,8 @@ fn run_batches(
             }
             if let Some((at, stage, exit)) = fail {
                 if at == batch && stage == step {
-                    cmd.env("FAIL", format!("{at}:{stage}"));
+                    cmd.env("FAIL", format!("{at}:{stage}"))
+                        .env("EXIT_CODE", exit.to_string());
                     if exit < 0 {
                         cmd.env("SIGNAL", "1");
                     }
@@ -614,6 +766,14 @@ fn run_batches(
     }
     let start = Instant::now();
     let result = invoke(root, &mut cmd, &calls, i32::from(fail.is_some()));
+    if recovery {
+        let path = fs::read_to_string(root.join("last report")).unwrap();
+        let parent = Path::new(&path).parent().unwrap();
+        err.push_str(&format!(
+            "Frozen report recovery directory: {}\n",
+            parent.display()
+        ));
+    }
     assert_eq!(result.stdout, out.as_bytes(), "{fail:?}");
     assert_eq!(result.stderr, err.as_bytes(), "{fail:?}");
     for (i, source) in sources.iter().enumerate() {
@@ -624,7 +784,7 @@ fn run_batches(
         );
     }
     println!(
-        "selectors={} failure={fail:?} pinned={selected} elapsed={:?}",
+        "selectors={} failure={fail:?} pinned={selected} route={route} elapsed={:?}",
         sources.len(),
         start.elapsed()
     );
@@ -665,6 +825,18 @@ fn main() {
     );
     let one = [select(root, "D5/Selected")];
     selected_cases(root, &one);
+    symlink(root.join("temp files"), root.join("temp alias")).unwrap();
+    write(&state(root, &one[0]), "original");
+    // A preparer that rejects the new worker command must stop alignment,
+    // even when the supervisor has left a report in the batch.
+    route_batches(root, &one, true, Some((0, "report", 64)), "plain");
+    route_batches(root, &one, true, None, "plain");
+    let slot = root.join("Meta/lean-report-slot/mise.toml");
+    write(&slot, "configured");
+    for route in ["slot", "empty facts", "facts", "driver", "empty driver"] {
+        route_batches(root, &one, false, None, route);
+    }
+    fs::remove_file(slot).unwrap();
     write(&state(root, &one[0]), "original");
     for failure in ["empty", "blank", "bad pin"] {
         let result = invoke(root, command(root).env("FAIL", failure), &["pin"], 1);
@@ -714,6 +886,14 @@ fn main() {
     fs::remove_file(state(root, &late)).unwrap();
     run_batches(root, &paths, true, Some((1, "prepare", 19)), true);
     run_batches(root, &paths, true, None, true);
+    write(&root.join("Meta/lean-report-slot/mise.toml"), "configured");
+    for source in &paths {
+        write(&state(root, source), "original");
+    }
+    for code in [19, -15, 2] {
+        route_batches(root, &paths, true, Some((1, "report", code)), "slot");
+    }
+    route_batches(root, &paths, true, None, "slot");
     for source in &paths {
         write(&state(root, source), "original");
     }

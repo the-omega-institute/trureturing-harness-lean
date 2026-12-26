@@ -106,7 +106,7 @@ Only exit 0 with empty stdout authorizes the caller to use the batch. Validation
 
 ## Producing an ordinary scoped report
 
-After preparation, run `trureturing-report-prepare produce-scoped-report ROOTS ABS_BATCH` in the physical checkout. Pass the roots in one argument. Use the same private batch ownership and recovery rules as for publication. Set `TRURETURING_FROZEN_RUNTIME`, `LAKE_BIN` and `STRATALINT_LEAN_SCOPE_SELECTOR` as for discovery. The caller owns installation, locking and the subsequent deposit.
+After preparation, run `trureturing-report-prepare produce-scoped-report ROOTS ABS_BATCH` in the physical checkout. Pass the roots in one argument. Use the same private batch ownership and recovery rules as for publication. Set `TRURETURING_FROZEN_RUNTIME` and `STRATALINT_LEAN_SCOPE_SELECTOR` as for discovery. For this integrated command only, an unset or empty `LAKE_BIN` selects the first executable `lake` on the worker's PATH after entering the profile and slot. The result must be absolute. A nonempty explicit value takes priority and must itself be an absolute executable. The utility command and both prebuilt calls receive the same selection. The caller owns installation, locking and the subsequent deposit.
 
 The preparer checks the registered roots and destination before removing the previous input attestation. It then discovers the scope, builds the module reports, assembles a private ZIP and verifies it again during publication. Discovery and build use separate prebuilt calls. A failed phase stops the chain. A failed publication restores the prior files subject to the recovery rules above. The invalidated seal stays absent until publication installs a new one.
 

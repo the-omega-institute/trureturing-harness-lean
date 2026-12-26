@@ -1402,6 +1402,13 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
     let args: Vec<_> = env::args().skip(1).collect();
     let call = &args[0];
     assert!(!batch.join("report.json.input.attestation").exists());
+    let lake = match case {
+        "lake path" | "empty lake" | "lake restored" | "lake shadow" => root.join("lake bin/lake"),
+        _ => root.join("lake"),
+    };
+    if path == root.join("runtime") || path == root.join("fixed/trureturing-compiler-publication") {
+        assert_eq!(env::var_os("LAKE_BIN").unwrap(), lake);
+    }
     if path == root.join("fixed/trureturing-compiler-publication") {
         assert_eq!(args, ["report-utility-workspace", "--targets", "D5.A"]);
         assert_eq!(env::var("FULL_BUILD").unwrap(), "0");
@@ -1425,13 +1432,17 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
                 root.to_str().unwrap(),
                 "prebuilt",
                 "--",
-                root.join("lake").to_str().unwrap(),
+                lake.to_str().unwrap(),
                 "-d",
                 root.join("tools/lean-inspector-reg").to_str().unwrap()
             ]
         );
         if args[7] == "script" {
             calls.write_all(b"D").unwrap();
+            if case == "lake shadow" {
+                // If another lookup ran before the build it would select this file.
+                fs::copy(root.join("lake"), root.join("initially absent/lake")).unwrap();
+            }
             assert_eq!(&args[7..10], ["script", "run", "leanInspector/reportScope"]);
             assert_eq!(args.len(), 12);
             let request: Value = serde_json::from_slice(&fs::read(&args[10]).unwrap()).unwrap();
@@ -1603,6 +1614,27 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     fs::create_dir_all(root.join("external/lib/lean")).unwrap();
     fs::write(root.join("external/lib/lean/Linked.olean"), "").unwrap();
     symlink(root.join("external"), build.join("foreign")).unwrap();
+    for dir in [
+        "not executable",
+        "lake bin",
+        "initially absent",
+        "other bin",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("not executable/lake"), "no exec").unwrap();
+    symlink(root.join("lake"), root.join("lake bin/lake")).unwrap();
+    fs::copy(root.join("lake"), root.join("other bin/lake")).unwrap();
+    let search = env::join_paths(
+        [
+            "not executable",
+            "initially absent",
+            "lake bin",
+            "other bin",
+        ]
+        .map(|d| root.join(d)),
+    )
+    .unwrap();
     let mut count = 0;
     let mut run = |case: &str, calls: &str, code: i32| {
         fixture(root, "");
@@ -1695,8 +1727,8 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             fs::create_dir(logs.join("work.json")).unwrap();
         }
         let start = Instant::now();
-        let result = Command::new(binary)
-            .current_dir(root)
+        let mut cmd = Command::new(binary);
+        cmd.current_dir(root)
             .env_clear()
             .env("PATH", root.join("bad"))
             .env("ROOT", root)
@@ -1723,9 +1755,37 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                     "D5.A D5.A"
                 },
             ])
-            .arg(&batch)
-            .output()
-            .unwrap();
+            .arg(&batch);
+        match case {
+            "lake path" | "lake restored" | "lake shadow" => {
+                cmd.env_remove("LAKE_BIN").env("PATH", &search);
+            }
+            "empty lake" => {
+                cmd.env("LAKE_BIN", "").env("PATH", &search);
+            }
+            "explicit lake" => {
+                cmd.env("PATH", &search);
+            }
+            "invalid lake" => {
+                cmd.env("LAKE_BIN", root.join("not executable/lake"))
+                    .env("PATH", &search);
+            }
+            "relative lake" => {
+                cmd.env("LAKE_BIN", "lake").env("PATH", &search);
+            }
+            "missing lake" | "bad root" => {
+                cmd.env_remove("LAKE_BIN")
+                    .env("PATH", root.join("not executable"));
+            }
+            "relative path" => {
+                cmd.env_remove("LAKE_BIN").env(
+                    "PATH",
+                    env::join_paths([PathBuf::from("other bin"), root.join("lake bin")]).unwrap(),
+                );
+            }
+            _ => (),
+        }
+        let result = cmd.output().unwrap();
         let us = start.elapsed().as_micros();
         let stderr = String::from_utf8(result.stderr).unwrap();
         let stdout = String::from_utf8(result.stdout).unwrap();
@@ -1789,7 +1849,14 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                 !stdout.contains("SCOPED_WORK") && !stdout.contains("SCOPED_LEAN_REPORT"),
                 "{stdout}"
             );
+            if matches!(
+                case,
+                "missing lake" | "relative lake" | "invalid lake" | "relative path"
+            ) {
+                assert!(stderr.contains("LAKE_BIN"), "{case}: {stderr}");
+            }
             if case == "bad root" {
+                assert!(stderr.contains("registered report modules"), "{stderr}");
                 assert_eq!(fs::read(&seal).unwrap(), b"previous seal");
             } else if matches!(
                 case,
@@ -1852,6 +1919,19 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     run("cold", all, 0);
     run("warm", all, 0);
     run("bad root", "", 2);
+    run("lake path", all, 0);
+    run("empty lake", all, 0);
+    run("explicit lake", all, 0);
+    for case in [
+        "invalid lake",
+        "relative lake",
+        "missing lake",
+        "relative path",
+    ] {
+        run(case, "", 2);
+    }
+    run("lake restored", all, 0);
+    run("lake shadow", all, 0);
     run("bad log directory", "UD", 2);
     run("blocked work log", "UDC", 2);
     run("registered logs", "UD", 2);

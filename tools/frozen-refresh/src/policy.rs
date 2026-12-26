@@ -105,3 +105,11 @@ pub fn prepare_route(specified: bool, executable: bool) -> Preparation {
 pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> bool {
     fixed && !(preparer && pre_handoff)
 }
+
+/// The caller's explicit driver (even an empty one) and nonempty facts
+/// select the host report. Only the pinned ordinary route uses the worker.
+#[cfg_attr(verus_keep_ghost, verus_spec(worker => ensures
+    worker == (selected && manifest@.len() == 0 && !configured_driver)))]
+pub fn ordinary_report(selected: bool, manifest: &[u8], configured_driver: bool) -> bool {
+    selected && manifest.is_empty() && !configured_driver
+}

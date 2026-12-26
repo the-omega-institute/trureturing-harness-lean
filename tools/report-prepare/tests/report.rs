@@ -122,7 +122,13 @@ fn capture(root: &Path, case: &str, second: bool) {
         ["--capture-inputs", "--", root.to_str().unwrap()]
     );
     let data: Value = serde_json::from_reader(io::stdin()).unwrap();
-    let config = if second && case == "new config" {
+    let config = if case == "upper leaf" {
+        json!([
+            "inputs/config.txt",
+            "lean-toolchain",
+            "private batch/nested/REPORT.JSON"
+        ])
+    } else if second && case == "new config" {
         json!(["inputs/config.txt", "inputs/new.txt", "lean-toolchain"])
     } else {
         json!(["inputs/config.txt", "lean-toolchain"])
@@ -1168,9 +1174,12 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     let mut count = 0;
     let mut run = |case: &str, calls: &str, code: i32| {
         fixture(root, "");
+        let mut first = first.clone();
+        let upper = batch.join("REPORT.JSON");
         if matches!(
             case,
-            "registered output"
+            "upper leaf"
+                | "registered output"
                 | "optional output"
                 | "excluded output"
                 | "prefix existing"
@@ -1180,6 +1189,7 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
             let mut manifest = registration();
             let present = case == "registered output";
             let name = match case {
+                "upper leaf" => "private batch/nested/*.JSON",
                 "registered output" => "private batch/nested/report.json",
                 "prefix existing" | "prefix absent" => "PRIVATE BATCH/nested/*.sha256",
                 "pruned directory" => "**/report.json.sha256",
@@ -1189,7 +1199,11 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"pattern":name,"optional":!present}));
-            if present {
+            if case == "upper leaf" {
+                fs::remove_file(target("")).unwrap();
+                fs::write(&upper, "original").unwrap();
+                first["files"]["private batch/nested/REPORT.JSON"] = json!("0".repeat(64));
+            } else if present {
                 fs::write(target(""), "original").unwrap();
             } else if case == "prefix existing" {
                 fs::write(target(".sha256"), "existing").unwrap();
@@ -1303,6 +1317,10 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
                 }
             }
         }
+        if case == "upper leaf" {
+            assert_eq!(fs::read(&upper).unwrap(), b"original");
+            fs::remove_file(&upper).unwrap();
+        }
         match case {
             "link" | "hard alias" => fs::remove_file(&proof).unwrap(),
             "to directory" => fs::remove_dir(&proof).unwrap(),
@@ -1342,6 +1360,11 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
         } else {
             run(case, "CV", 0);
         }
+    }
+    if folds {
+        run("upper leaf", "", 2);
+    } else {
+        run("upper leaf", "CV", 0);
     }
     run("pruned directory", "CV", 0);
     run("restored", "CV", 0);

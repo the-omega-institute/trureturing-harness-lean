@@ -154,18 +154,36 @@ fn replace(
     Ok(())
 }
 
+// A glob sees the stored spelling, which can differ from the name used
+// for replacement. Check both, including an existing REPORT.JSON on a
+// case-insensitive volume. External private directories need no traversal.
+fn registered_inputs(host: &Path, dir: &Path, observed: &Snapshot) -> Result<()> {
+    if !dir.starts_with(host) {
+        return Ok(());
+    }
+    let mut outputs: Vec<_> = (0..BUNDLE.len()).map(|i| target(dir, i)).collect();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !outputs.contains(&path) && observed.includes(&entry.metadata()?) {
+            outputs.push(path);
+        }
+    }
+    inventory::check_outputs(host, &outputs, || folds_case(dir))?;
+    Ok(())
+}
+
 pub(super) fn run(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> Result<i32> {
     let host = std::env::current_dir()?.canonicalize()?;
     let parent = dir.metadata()?;
     if !check(dir, &host, &parent)? {
         return Err("scoped output aliases the canonical report or receipt".into());
     }
-    let outputs: Vec<_> = (0..BUNDLE.len()).map(|i| target(dir, i)).collect();
-    inventory::check_outputs(&host, &outputs, || folds_case(dir))?;
     let mut observed = Snapshot::default();
-    for path in &outputs {
-        observed.track_optional(path)?;
+    for i in 0..BUNDLE.len() {
+        observed.track_optional(&target(dir, i))?;
     }
+    registered_inputs(&host, dir, &observed)?;
     let (temp, mut accepted) = stage::validate(roots, discovery, work, dir)?;
     let staged = temp.path();
     let checksum = format!(
@@ -177,7 +195,7 @@ pub(super) fn run(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> R
     if stage::fingerprints(staged)? != accepted {
         return Err("publication snapshot changed after normalization".into());
     }
-    inventory::check_outputs(&host, &outputs, || folds_case(dir))?;
+    registered_inputs(&host, dir, &observed)?;
     if !policy::batch_candidate(observed.unchanged().is_ok(), !check(dir, &host, &parent)?) {
         return Err("changed or protected batch destination".into());
     }

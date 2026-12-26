@@ -1610,7 +1610,92 @@ fn produce_module(root: &Path, case: &str) {
     zip.finish().unwrap();
 }
 
+// The previous report and all of its receipts belong to the caller.
+// The driver's diagnostic request has no authority to withdraw them.
+fn check_overrides(root: &Path, binary: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    fixture(root, "");
+    let temp = tempfile::Builder::new()
+        .prefix("driver check ")
+        .tempdir()
+        .unwrap();
+    let batch = temp.path().canonicalize().unwrap();
+    let seal = batch.join("report.json.input.attestation");
+    fs::write(&seal, b"previous seal").unwrap();
+    let output = batch.join("report.json");
+    fs::write(&output, b"previous output").unwrap();
+    let error = "STRATALINT_SCOPED_REPORT_DRIVER must be lake or direct";
+    let check = |value: Option<&[u8]>, roots: &str, expected: &str| {
+        let mut c = Command::new(binary);
+        c.current_dir(root)
+            .env_clear()
+            .env("PATH", root.join("no executables"))
+            .env(
+                "STRATALINT_REPORT_FACT_SELECTION",
+                root.join("absent facts"),
+            )
+            .env(
+                "STRATALINT_LEAN_REPORT_LOG_DIR",
+                batch.join("must not exist"),
+            )
+            .args(["check-scoped-driver", roots])
+            .arg(&batch);
+        if let Some(raw) = value {
+            c.env(
+                "STRATALINT_SCOPED_REPORT_DRIVER",
+                std::ffi::OsStr::from_bytes(raw),
+            );
+        }
+        let start = Instant::now();
+        let result = c.output().unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(if expected.is_empty() { 0 } else { 2 }),
+            "{stderr}"
+        );
+        if expected.is_empty() {
+            assert!(stderr.is_empty(), "{stderr}");
+        } else if expected == error {
+            assert_eq!(stderr, format!("lean-report-scoped: {error}\n"));
+        } else {
+            assert!(
+                stderr.starts_with("lean-report-scoped: ") && stderr.contains(expected),
+                "{stderr}"
+            );
+        }
+        assert!(result.stdout.is_empty());
+        assert_eq!(fs::read(&seal).unwrap(), b"previous seal");
+        assert_eq!(fs::read(&output).unwrap(), b"previous output");
+        assert_eq!(
+            fs::read_dir(&batch).unwrap().count(),
+            if seal.is_symlink() { 3 } else { 2 }
+        );
+        assert!(fs::read(root.join("calls")).unwrap().is_empty());
+        println!(
+            "driver check {value:?} {roots} {} us",
+            start.elapsed().as_micros()
+        );
+    };
+    for raw in [b"".as_slice(), b" ", b"Lake", b"direct ", b"lake\xff"] {
+        check(Some(raw), "D5.A D5.A", error);
+    }
+    check(Some(b""), "Unknown", "registered report modules");
+    // Keep both the link and its target inside the private directory.
+    let held = batch.join("held");
+    fs::rename(&seal, &held).unwrap();
+    symlink(&held, &seal).unwrap();
+    check(Some(b""), "???", "invalid scope roots");
+    check(Some(b""), "Unknown", "regular report destination");
+    fs::remove_file(&seal).unwrap();
+    fs::rename(&held, &seal).unwrap();
+    for driver in [None, Some(b"direct".as_slice()), Some(b"lake")] {
+        check(driver, "D5.A", "");
+    }
+}
+
 fn produce_cases(root: &Path, binary: &Path, guard: &File) {
+    check_overrides(root, binary);
     let temp = tempfile::Builder::new()
         .prefix("frozen-refresh-")
         .tempdir()

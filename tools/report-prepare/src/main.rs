@@ -173,6 +173,11 @@ fn main() {
         third.as_deref(),
         args.next(),
     ) {
+        (Some("check-scoped-driver"), Some(roots), Some(batch), None)
+            if valid(roots) && valid(batch) =>
+        {
+            producer::check_driver(roots, std::path::Path::new(batch))
+        }
         (Some("produce-scoped-report"), Some(roots), Some(batch), None)
             if valid(roots) && valid(batch) =>
         {
@@ -242,7 +247,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
             std::process::exit(64);
         }
     };
@@ -258,6 +263,7 @@ fn main() {
                         | "aggregate-scoped-reports"
                         | "stage-scoped-report"
                         | "publish-scoped-report"
+                        | "check-scoped-driver"
                         | "produce-scoped-report"
                 )
             ) {

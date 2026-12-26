@@ -266,12 +266,18 @@ mod refresh {
             command
         }
 
-        fn produce(&self, command: Command, targets: &str, batch: &Path) -> io::Result<()> {
+        fn worker(
+            &self,
+            command: Command,
+            operation: &str,
+            targets: &str,
+            batch: &Path,
+        ) -> io::Result<()> {
             execute(
                 self.bind(command)
                     .args(["--role", "lean-producer", "--lean-slot", "--"])
                     .arg(&self.prepare)
-                    .args(["produce-scoped-report", targets])
+                    .args([operation, targets])
                     .arg(batch),
             )
         }
@@ -475,13 +481,26 @@ mod refresh {
                     (Some(frozen), ReportRoute::Ordinary) => {
                         Some((frozen, frozen.ordinary(&root, &driver)))
                     }
+                    (Some(frozen), ReportRoute::InvalidDriver) => {
+                        // A previous preparer must reject the new command. Never
+                        // let a successful validation (or stale report) reach align.
+                        frozen.worker(
+                            Command::new(&driver),
+                            "check-scoped-driver",
+                            &targets,
+                            &directory,
+                        )?;
+                        return Err(io::Error::other("FROZEN_REFRESH_FAILED exit=2"));
+                    }
                     (Some(frozen), ReportRoute::ExplicitLake) => {
                         Some((frozen, Command::new(&driver)))
                     }
                     _ => None,
                 };
                 if let Some((frozen, command)) = worker {
-                    if let Err(error) = frozen.produce(command, &targets, &directory) {
+                    if let Err(error) =
+                        frozen.worker(command, "produce-scoped-report", &targets, &directory)
+                    {
                         if recovery_needed(&directory).unwrap_or(true) {
                             let _ = temporary.keep();
                             return Err(io::Error::other(format!(
@@ -609,6 +628,8 @@ mod admission_tests {
                     let actual = report_route(selected, facts, raw);
                     let expected = match (selected, raw, facts) {
                         (true, Some(b"lake"), _) => ReportRoute::ExplicitLake,
+                        (true, Some(b"direct"), _) => ReportRoute::Host,
+                        (true, Some(_), _) => ReportRoute::InvalidDriver,
                         (true, None, b"") => ReportRoute::Ordinary,
                         _ => ReportRoute::Host,
                     };

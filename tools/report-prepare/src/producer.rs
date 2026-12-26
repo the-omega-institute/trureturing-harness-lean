@@ -157,6 +157,25 @@ fn retain(host: &Path, src: &Path, logs: &Path, names: &[&str], complete: bool) 
     Ok(())
 }
 
+// This request can never enter production, even if an intervening
+// launcher changes the environment. Check the same inputs in the same
+// order as the scoped reader, without withdrawing its previous seal.
+pub(super) fn check_driver(raw: &OsStr, batch: &Path) -> Result<i32> {
+    let host = std::env::current_dir()?.canonicalize()?;
+    let roots = discovery::parse_roots(raw)?;
+    publication::check_destination(&host, batch)?;
+    discovery::registered(&host, &roots)?;
+    let value = std::env::var_os("STRATALINT_SCOPED_REPORT_DRIVER");
+    if !policy::valid_driver(
+        value.is_some(),
+        value.as_deref() == Some(OsStr::new("lake")),
+        value.as_deref() == Some(OsStr::new("direct")),
+    ) {
+        return Err("STRATALINT_SCOPED_REPORT_DRIVER must be lake or direct".into());
+    }
+    Ok(0)
+}
+
 pub(super) fn run(raw: &OsStr, batch: &Path) -> Result<i32> {
     let host = std::env::current_dir()?.canonicalize()?;
     let (roots, inventory) = discovery::admission(&host, raw)?;

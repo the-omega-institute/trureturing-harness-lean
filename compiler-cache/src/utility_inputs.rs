@@ -133,7 +133,8 @@ pub mod runtime {
 
     #[derive(Default)]
     struct Utility<'a> {
-        references: BTreeSet<String>,
+        // Keep declaration order and repetitions for the Inspector's traversal stack.
+        references: Vec<&'a str>,
         refutes: bool,
         claim: Option<Gid<'a>>,
         result: Option<Gid<'a>>,
@@ -154,11 +155,11 @@ pub mod runtime {
         };
         match basis {
             "consumer" => {
-                utility.references.insert(Gid::parse(target)?.module());
+                utility.references.push(Gid::parse(target)?.stem);
             }
             "refutes" | "terminal" => match target.split_once(':')? {
                 ("gid", gid) => {
-                    utility.references.insert(Gid::parse(gid)?.module());
+                    utility.references.push(Gid::parse(gid)?.stem);
                 }
                 ("atom", raw) if lowercase_hex(raw.as_bytes(), 64) => {}
                 ("task", raw)
@@ -185,11 +186,11 @@ pub mod runtime {
             previous = rank;
             if name == "premises" {
                 for item in raw.split(',') {
-                    utility.references.insert(Gid::parse(item)?.module());
+                    utility.references.push(Gid::parse(item)?.stem);
                 }
             } else {
                 let gid = Gid::parse(raw)?;
-                utility.references.insert(gid.module());
+                utility.references.push(gid.stem);
                 match name {
                     "claim" => utility.claim = Some(gid),
                     "result" => utility.result = Some(gid),
@@ -200,20 +201,39 @@ pub mod runtime {
         Some(utility)
     }
 
-    pub(crate) fn references(text: &str, root: bool) -> BTreeSet<String> {
+    pub(crate) fn reference_stems(text: &str, root: bool) -> Vec<&str> {
         let Some(u) = parse(text) else {
-            return BTreeSet::new();
+            return Vec::new();
         };
         if root {
             return u.references;
         }
         if obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
-            return u.claim.iter().map(Gid::module).collect();
+            return u.claim.into_iter().map(|gid| gid.stem).collect();
         }
-        BTreeSet::new()
+        Vec::new()
+    }
+
+    fn modules(stems: Vec<&str>) -> BTreeSet<String> {
+        stems
+            .into_iter()
+            .map(|stem| stem.replace('/', "."))
+            .collect()
+    }
+
+    pub(crate) fn references(text: &str, root: bool) -> BTreeSet<String> {
+        modules(reference_stems(text, root))
     }
 
     pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
+        collect(files, false, false)
+    }
+
+    pub(crate) fn collect(
+        files: BTreeMap<String, String>,
+        inspector: bool,
+        scope_only: bool,
+    ) -> Result<Value> {
         let mut scopes = BTreeMap::new();
         let mut utilities = BTreeMap::new();
         for (path, text) in &files {
@@ -222,17 +242,21 @@ pub mod runtime {
             }
             let Some(u) = parse(text) else { continue };
             if !u.references.is_empty() {
-                scopes.insert(path, u.references);
+                scopes.insert(path, modules(u.references));
             }
-            if !obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
+            if scope_only || !obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
                 continue;
             }
             let claim = u.claim.ok_or("missing claim")?;
             let result = u.result.ok_or("missing result")?;
             let source = format!("{}.lean", claim.stem);
-            let bytes = files
-                .get(&source)
-                .ok_or_else(|| format!("missing claim source: {source}"))?;
+            let bytes = files.get(&source).ok_or_else(|| {
+                if inspector {
+                    format!("Refutation claim source is absent: {source}.")
+                } else {
+                    format!("missing claim source: {source}")
+                }
+            })?;
             let digest = format!("sha256:{:x}", Sha256::digest(bytes.as_bytes()));
             utilities.insert(path,json!({"modulePath":path,"claimGid":claim.value,
                 "claimModule":claim.module(),"claimSelector":claim.selector,

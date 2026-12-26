@@ -47,10 +47,15 @@ pub(super) fn capture(cmd: &mut Command, stdout: &mut File) -> io::Result<i32> {
             let mut line = Vec::new();
             while input.read_until(b'\n', &mut line)? != 0 {
                 let text = String::from_utf8_lossy(&line);
-                if text.contains('\r') {
-                    err.write_all(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes())?;
+                let diagnostic = if text.contains('\r') {
+                    err.write_all(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes())
                 } else {
-                    err.write_all(text.as_bytes())?;
+                    err.write_all(text.as_bytes())
+                };
+                // The child has already failed. A closed diagnostic pipe must
+                // not replace its status with a second failure or a panic.
+                if diagnostic.is_err() {
+                    return Ok(prepare::code(status));
                 }
                 line.clear();
             }

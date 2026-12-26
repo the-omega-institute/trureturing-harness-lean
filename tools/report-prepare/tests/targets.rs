@@ -31,9 +31,10 @@ fn shim() {
         "{name}"
     )
     .unwrap();
-    let args = &args[1..];
+    let (exe, args) = args.split_first().unwrap();
     match name {
         "runtime B54" => {
+            assert_eq!(Path::new(exe), root.join(name));
             assert_eq!(root, Path::new(&env::var_os("HOST").unwrap()));
             assert_eq!(
                 args,
@@ -49,7 +50,10 @@ fn shim() {
                 PathBuf::from(env::var_os(SELECTOR).unwrap()),
                 bin.join("scope reader")
             );
-            assert_eq!(PathBuf::from(env::var_os(RUNTIME).unwrap()), bin.join(name));
+            assert_eq!(
+                PathBuf::from(env::var_os(RUNTIME).unwrap()),
+                root.join(name)
+            );
             assert_eq!(env::var("GIT_COMMON_DIR").unwrap(), "shared git");
             assert_eq!(env::var("LAKE_BIN").unwrap(), "/selected toolchain/lake");
             let guard = File::open(format!("/dev/fd/{}", env::var("GUARD").unwrap())).unwrap();
@@ -136,6 +140,8 @@ impl Fixture {
         for name in ["runtime B54", "scope reader", "dotnet", "bash"] {
             symlink(env::current_exe().unwrap(), bin.join(name)).unwrap();
         }
+        // The unrelated same-name runtime on PATH must never win.
+        symlink(env::current_exe().unwrap(), root.join("runtime B54")).unwrap();
         fs::write(root.join("guard"), "inherited").unwrap();
         let guard = File::open(root.join("guard")).unwrap();
         fcntl_setfd(&guard, FdFlags::empty()).unwrap();
@@ -171,7 +177,7 @@ impl Fixture {
     fn frozen(&self) -> Command {
         let mut cmd = self.command();
         cmd.args(["--targets", ROOTS])
-            .env(RUNTIME, self.bin.join("runtime B54"))
+            .env(RUNTIME, self.root.join("runtime B54"))
             .env(SELECTOR, self.bin.join("scope reader"))
             .env(PREPARE, "stale executable")
             .env(PRODUCER, "stale.dll");
@@ -227,6 +233,13 @@ fn frozen(f: &Fixture) {
         assert!(out.stdout.is_empty());
         assert_eq!(out.stderr, "out\nend\nerror\u{fffd}\n".as_bytes());
     }
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    f.run(
+        f.frozen().stderr(writer).env("EXIT_runtime B54", "19"),
+        19,
+        "runtime B54\n",
+    );
     let out = f.run(
         f.frozen().env("LARGE", "1").env("EXIT_runtime B54", "37"),
         37,

@@ -1618,6 +1618,7 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             "relative logs" => PathBuf::from("custom/logs"),
             "glob directory" | "existing glob directory" => root.join("inputs/run.txt"),
             "optional file directory" => root.join("inputs/optional.txt"),
+            "glob root" | "glob ancestor" | "glob sibling" => root.join("inputs/summary"),
             "registered logs" | "registered summary" => PathBuf::from("inputs/logs"),
             _ => PathBuf::new(),
         };
@@ -1626,12 +1627,19 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
         } else {
             root.join(&location)
         };
-        if case == "optional file directory" {
+        let pattern = match case {
+            "optional file directory" => Some("inputs/optional.txt"),
+            "glob root" => Some("inputs/summary/work.json/*.txt"),
+            "glob ancestor" => Some("inputs/summary/work.json/nested/*.txt"),
+            "glob sibling" => Some("inputs/summary/work.json.old/*.txt"),
+            _ => None,
+        };
+        if let Some(pattern) = pattern {
             let mut manifest = registration();
             manifest["config_inputs"]["include"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"pattern":"inputs/optional.txt","optional":true}));
+                .push(json!({"pattern":pattern,"optional":true}));
             fs::write(root.join("lean-report-inputs.json"), manifest.to_string()).unwrap();
         }
         let registered = match case {
@@ -1791,6 +1799,8 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                     | "bad output"
                     | "summary blocked"
                     | "registered summary"
+                    | "glob root"
+                    | "glob ancestor"
             ) {
                 assert_ne!(fs::read(&seal).unwrap(), b"previous seal");
             } else {
@@ -1863,6 +1873,9 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     run("glob directory", all, 0);
     run("existing glob directory", all, 0);
     run("optional file directory", "UD", 2);
+    run("glob root", all, 2);
+    run("glob ancestor", all, 2);
+    run("glob sibling", all, 0);
     run("relative logs", all, 0);
     run("absolute logs", all, 0);
     run("workspace failed", "U", 17);

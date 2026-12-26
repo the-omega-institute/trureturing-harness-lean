@@ -173,7 +173,7 @@ fn request(args: &[OsString]) -> io::Result<(bool, &[OsString])> {
     let valid = role == "lean-producer"
         && matches!(payload,[sep,exe,cmd,roots,batch]
         if sep == "--" && Path::new(exe).is_absolute() &&
-        (cmd == "produce-scoped-report" || (delegated && cmd == "check-scoped-driver")) &&
+        cmd == "produce-scoped-report" &&
         !roots.is_empty() && Path::new(batch).is_absolute());
     match admission(valid, delegated) {
         Admission::Reject => Err(io::Error::other("invalid frozen producer request")),
@@ -581,11 +581,6 @@ mod tests {
         let (delegated, other) = request(&held).unwrap();
         assert!(!delegated);
         assert_eq!(other, worker);
-        let mut check = original.to_vec();
-        check[4] = "check-scoped-driver".into();
-        assert!(request(&check).unwrap().0);
-        check.remove(1);
-        assert!(request(&check).is_err());
         for (index, bad) in [
             "compiler",
             "--other",

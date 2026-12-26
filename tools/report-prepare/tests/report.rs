@@ -1470,32 +1470,6 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
         match case {
             "malformed work" => activity.write_all(b"{}\n").unwrap(),
             "malformed UTF8" => activity.write_all(b"\xff").unwrap(),
-            "missing discovery" => {
-                writeln!(activity, "{}", json!({"operation":"discover"})).unwrap()
-            }
-            "lake classified" | "reader restored" => {
-                // Restore the reader with zero discoveries. The subsequent
-                // retry must replace this distinct record after a fault.
-                let discoveries: &[&str] = if case == "reader restored" {
-                    &[]
-                } else {
-                    &["Helper", "D5.A", "Helper"]
-                };
-                for name in discoveries {
-                    writeln!(
-                        activity,
-                        "{}",
-                        json!({"operation":"discover","module":name})
-                    )
-                    .unwrap();
-                }
-                writeln!(
-                    activity,
-                    "{}",
-                    json!({"operation":"extract","module":"D5.A"})
-                )
-                .unwrap();
-            }
             "missing name" => writeln!(activity, "{}", json!({"operation":"extract"})).unwrap(),
             "warm" => (),
             _ => {
@@ -1610,92 +1584,7 @@ fn produce_module(root: &Path, case: &str) {
     zip.finish().unwrap();
 }
 
-// The previous report and all of its receipts belong to the caller.
-// The driver's diagnostic request has no authority to withdraw them.
-fn check_overrides(root: &Path, binary: &Path) {
-    use std::os::unix::ffi::OsStrExt;
-    fixture(root, "");
-    let temp = tempfile::Builder::new()
-        .prefix("driver check ")
-        .tempdir()
-        .unwrap();
-    let batch = temp.path().canonicalize().unwrap();
-    let seal = batch.join("report.json.input.attestation");
-    fs::write(&seal, b"previous seal").unwrap();
-    let output = batch.join("report.json");
-    fs::write(&output, b"previous output").unwrap();
-    let error = "STRATALINT_SCOPED_REPORT_DRIVER must be lake or direct";
-    let check = |value: Option<&[u8]>, roots: &str, expected: &str| {
-        let mut c = Command::new(binary);
-        c.current_dir(root)
-            .env_clear()
-            .env("PATH", root.join("no executables"))
-            .env(
-                "STRATALINT_REPORT_FACT_SELECTION",
-                root.join("absent facts"),
-            )
-            .env(
-                "STRATALINT_LEAN_REPORT_LOG_DIR",
-                batch.join("must not exist"),
-            )
-            .args(["check-scoped-driver", roots])
-            .arg(&batch);
-        if let Some(raw) = value {
-            c.env(
-                "STRATALINT_SCOPED_REPORT_DRIVER",
-                std::ffi::OsStr::from_bytes(raw),
-            );
-        }
-        let start = Instant::now();
-        let result = c.output().unwrap();
-        let stderr = String::from_utf8(result.stderr).unwrap();
-        assert_eq!(
-            result.status.code(),
-            Some(if expected.is_empty() { 0 } else { 2 }),
-            "{stderr}"
-        );
-        if expected.is_empty() {
-            assert!(stderr.is_empty(), "{stderr}");
-        } else if expected == error {
-            assert_eq!(stderr, format!("lean-report-scoped: {error}\n"));
-        } else {
-            assert!(
-                stderr.starts_with("lean-report-scoped: ") && stderr.contains(expected),
-                "{stderr}"
-            );
-        }
-        assert!(result.stdout.is_empty());
-        assert_eq!(fs::read(&seal).unwrap(), b"previous seal");
-        assert_eq!(fs::read(&output).unwrap(), b"previous output");
-        assert_eq!(
-            fs::read_dir(&batch).unwrap().count(),
-            if seal.is_symlink() { 3 } else { 2 }
-        );
-        assert!(fs::read(root.join("calls")).unwrap().is_empty());
-        println!(
-            "driver check {value:?} {roots} {} us",
-            start.elapsed().as_micros()
-        );
-    };
-    for raw in [b"".as_slice(), b" ", b"Lake", b"direct ", b"lake\xff"] {
-        check(Some(raw), "D5.A D5.A", error);
-    }
-    check(Some(b""), "Unknown", "registered report modules");
-    // Keep both the link and its target inside the private directory.
-    let held = batch.join("held");
-    fs::rename(&seal, &held).unwrap();
-    symlink(&held, &seal).unwrap();
-    check(Some(b""), "???", "invalid scope roots");
-    check(Some(b""), "Unknown", "regular report destination");
-    fs::remove_file(&seal).unwrap();
-    fs::rename(&held, &seal).unwrap();
-    for driver in [None, Some(b"direct".as_slice()), Some(b"lake")] {
-        check(driver, "D5.A", "");
-    }
-}
-
 fn produce_cases(root: &Path, binary: &Path, guard: &File) {
-    check_overrides(root, binary);
     let temp = tempfile::Builder::new()
         .prefix("frozen-refresh-")
         .tempdir()
@@ -1877,13 +1766,6 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             "explicit lake" => {
                 cmd.env("PATH", &search);
             }
-            "reader missing" | "reader redirected" | "reader restored" | "lake classified"
-            | "missing discovery" => {
-                cmd.env("STRATALINT_SCOPED_REPORT_DRIVER", "lake").env(
-                    "STRATALINT_REPORT_FACT_SELECTION",
-                    root.join("no such manifest"),
-                );
-            }
             "invalid lake" => {
                 cmd.env("LAKE_BIN", root.join("not executable/lake"))
                     .env("PATH", &search);
@@ -1923,17 +1805,7 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             name.to_str().unwrap().starts_with("report.json")
         }));
         if code == 0 {
-            let expected = if matches!(case, "lake classified" | "reader restored") {
-                let classes: &[&str] = if case == "reader restored" {
-                    &[]
-                } else {
-                    &["D5.A", "Helper"]
-                };
-                json!({"classified_module_names":classes,"classified_modules":classes.len(),
-                    "compile_observation":"lake-build-captions",
-                    "compiled_module_names":["D5.A","Helper","app"],"compiled_modules":3,
-                    "extracted_module_names":["D5.A"],"extracted_modules":1,"selected_modules":1})
-            } else if case == "warm" {
+            let expected = if case == "warm" {
                 json!({"compiled_module_names":[],"compiled_modules":0,"extracted_module_names":[],"extracted_modules":0,"selected_modules":1})
             } else {
                 json!({"compiled_module_names":["D5.A","Helper","app"],"compiled_modules":3,"extracted_module_names":["D5.A"],"extracted_modules":1,"selected_modules":1})
@@ -1991,7 +1863,6 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                 "malformed work"
                     | "malformed UTF8"
                     | "missing name"
-                    | "missing discovery"
                     | "bad output"
                     | "summary blocked"
                     | "registered summary"
@@ -2060,8 +1931,6 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     fs::remove_file(&reader).unwrap();
     fs::rename(&alias, &reader).unwrap();
     run("reader restored", all, 0);
-    run("missing discovery", all, 2);
-    run("lake classified", all, 0);
     for case in [
         "invalid lake",
         "relative lake",

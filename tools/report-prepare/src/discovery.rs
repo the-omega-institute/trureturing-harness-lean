@@ -190,12 +190,12 @@ pub(super) fn phase(name: &str, logs: &Path, cmd: &mut Command) -> Result<i32> {
     Ok(code)
 }
 
-pub(super) fn parse_roots(raw: &OsStr) -> Result<Vec<&str>> {
+fn parse_roots(raw: &OsStr) -> Result<Vec<&str>> {
     let raw = raw.to_str().ok_or("invalid roots")?;
     Ok(scope::roots(raw)?.into_iter().collect())
 }
 
-pub(super) fn registered(host: &Path, roots: &[&str]) -> Result<inventory::Inventory> {
+fn registered(host: &Path, roots: &[&str]) -> Result<inventory::Inventory> {
     let registered = inventory::load(host)?;
     if !roots
         .iter()

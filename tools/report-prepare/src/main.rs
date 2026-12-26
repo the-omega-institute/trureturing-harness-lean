@@ -1,5 +1,9 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod aggregate;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/aggregate.rs"]
+mod aggregate_tests;
 mod compiler;
 mod discovery;
 #[cfg(verus_keep_ghost)]
@@ -8,6 +12,7 @@ mod discovery_cases;
 mod inventory;
 mod lake;
 mod link;
+mod materials;
 mod policy;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/prepared.rs"]
@@ -167,6 +172,11 @@ fn main() {
                 std::path::Path::new(&work),
             )
         }
+        (Some("aggregate-scoped-reports"), Some(work), Some(output), None)
+            if valid(work) && valid(output) =>
+        {
+            aggregate::run(std::path::Path::new(work), std::path::Path::new(output))
+        }
         (Some("discover-report-scope"), Some(roots), Some(dir), None)
             if valid(roots) && valid(dir) =>
         {
@@ -194,7 +204,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP");
             std::process::exit(64);
         }
     };
@@ -204,7 +214,7 @@ fn main() {
             use std::io::Write;
             let label = if matches!(
                 first.as_deref().and_then(std::ffi::OsStr::to_str),
-                Some("discover-report-scope" | "build-scoped-reports")
+                Some("discover-report-scope" | "build-scoped-reports" | "aggregate-scoped-reports")
             ) {
                 "lean-report-scoped"
             } else {

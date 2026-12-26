@@ -45,14 +45,18 @@ impl Formatter for Canonical {
         w.write_all(b": ")
     }
 }
-fn save(path: &Path, value: &Value) -> Result<()> {
-    let mut file = io::BufWriter::new(File::create_new(path)?);
+pub(super) fn line(output: impl Write, value: &Value) -> Result<()> {
+    let mut file = io::BufWriter::new(output);
     value.serialize(&mut serde_json::Serializer::with_formatter(
         &mut file, Canonical,
     ))?;
     file.write_all(b"\n")?;
     file.flush()?;
     Ok(())
+}
+
+pub(super) fn save(path: &Path, value: &Value) -> Result<()> {
+    line(File::create_new(path)?, value)
 }
 
 // The publication command returns one workspace document. This is distinct

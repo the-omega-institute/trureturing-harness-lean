@@ -229,3 +229,48 @@ pub fn report_exit(observed: i32) -> i32 {
 pub fn accept_capture(code: i32, unchanged: bool, equal: bool) -> bool {
     code == 0 && unchanged && equal
 }
+
+pub enum Material {
+    Copy,
+    Reuse,
+    Reject,
+}
+
+/// The producer has already checked the address. Reuse the first compressed
+/// representation only for matching CRC and uncompressed length.
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action == Material::Copy) == previous.is_none(),
+    (action == Material::Reuse) == (previous == Some((crc,size))),
+    (action == Material::Reject) == (previous.is_some() && previous != Some((crc,size)))))]
+pub fn material(previous: Option<(u32, u64)>, crc: u32, size: u64) -> Material {
+    match previous {
+        None => Material::Copy,
+        Some((x, y)) if x == crc && y == size => Material::Reuse,
+        _ => Material::Reject,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (count==3 && !duplicates && regular && !encrypted && matches_name)))]
+pub fn archive_member(
+    count: usize,
+    duplicates: bool,
+    regular: bool,
+    encrypted: bool,
+    matches_name: bool,
+) -> bool {
+    count == 3 && !duplicates && regular && !encrypted && matches_name
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (expected>0 && expected==origins && replies && assembled && written && stable)))]
+pub fn assembled_bundle(
+    expected: usize,
+    origins: usize,
+    replies: bool,
+    assembled: bool,
+    written: bool,
+    stable: bool,
+) -> bool {
+    expected > 0 && expected == origins && replies && assembled && written && stable
+}

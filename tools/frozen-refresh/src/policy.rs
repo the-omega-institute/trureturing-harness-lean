@@ -41,3 +41,10 @@ pub fn batch_size(remaining: usize) -> usize {
         32
     }
 }
+
+/// Portable sources always require a boolean paired measurement from Lake.
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (!portable || has_boolean)))]
+pub fn accepts_measurement(portable: bool, has_boolean: bool) -> bool {
+    !portable || has_boolean
+}

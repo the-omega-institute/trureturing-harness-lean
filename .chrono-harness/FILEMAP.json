@@ -3133,6 +3133,10 @@
         {
           "kind": "runtime-input",
           "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
         }
       ],
       "verification": {
@@ -3149,6 +3153,10 @@
         {
           "kind": "runtime-input",
           "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
         }
       ],
       "verification": {
@@ -3169,6 +3177,10 @@
         {
           "kind": "test-execution",
           "to": "test:frozen-refresh-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/tests/measurement.rs"
         }
       ],
       "verification": {
@@ -3198,6 +3210,31 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/frozen-refresh/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/tests/measurement.rs",
+      "owner": "frozen-refresh-policy",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
         }
       ],
       "verification": {

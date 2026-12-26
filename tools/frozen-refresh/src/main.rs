@@ -66,6 +66,95 @@ mod refresh {
         )))
     }
 
+    fn pin(profile: &Path, tool: &str, missing: &str) -> io::Result<String> {
+        let result = Command::new("mise")
+            .args(["--quiet", "config", "get", "--file"])
+            .arg(profile.join("mise.toml"))
+            .arg(format!(r#"tools."http:{tool}".version"#))
+            .output()?;
+        let version = std::str::from_utf8(&result.stdout)
+            .map_err(io::Error::other)?
+            .trim();
+        if !result.status.success() || version.is_empty() {
+            return Err(io::Error::other(missing.to_owned()));
+        }
+        Ok(format!("http:{tool}@{version}"))
+    }
+
+    /// The ledger reads the response only after the cache guard and every module succeed.
+    pub fn measure(request: &Path, output: &Path) -> io::Result<std::process::ExitCode> {
+        use serde_json::Value;
+        use std::io::Write;
+
+        let request = fs::canonicalize(request)?;
+        let output = std::path::absolute(output)?;
+        let directory = tempfile::Builder::new()
+            .prefix(".frozen-dependencies.")
+            .tempdir_in(
+                output
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing output directory"))?,
+            )?;
+        let measured = directory.path().join("response.json");
+        let root = env::current_dir()?;
+        let profile = root.join("Meta/frozen-membership");
+        let reader = pin(
+            &profile,
+            "trureturing-compiled-judge-runtime",
+            "missing frozen measurement reader version",
+        )?;
+        let status = Command::new("mise")
+            .env("MISE_ACTIVATE_AGGRESSIVE", "1")
+            .arg("-C")
+            .arg(profile)
+            .arg("exec")
+            .arg(reader)
+            .args(["--", "trureturing-compiled-judge-runtime", "--host-root"])
+            .arg(root)
+            .arg("read-frozen-dependencies")
+            .arg(request)
+            .arg(&measured)
+            .status()?;
+        if !status.success() {
+            return Ok(std::process::ExitCode::from(
+                status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8,
+            ));
+        }
+        let mut modules: Vec<serde_json::Map<String, Value>> =
+            serde_json::from_reader(fs::File::open(&measured)?)?;
+        let portable = ["src/D5Checks/portable.py", "src/OmegaChecks/portable.py"]
+            .iter()
+            .any(|file| Path::new(file).is_file());
+        for module in &mut modules {
+            let has_boolean = module.get("strictEligible").is_some_and(Value::is_boolean);
+            if !crate::policy::accepts_measurement(portable, has_boolean) {
+                return Err(io::Error::other(
+                    "current portable source requires a paired measurement response",
+                ));
+            }
+            module.entry("strictEligible").or_insert(Value::Bool(false));
+        }
+        {
+            let mut response = io::BufWriter::new(fs::File::create(&measured)?);
+            // Preserve the ASCII JSON used by the previous measurement bridge.
+            for c in serde_json::to_string(&modules)?.chars() {
+                if c <= '~' {
+                    response.write_all(&[c as u8])?;
+                } else {
+                    for unit in c.encode_utf16(&mut [0; 2]) {
+                        write!(response, "\\u{unit:04x}")?;
+                    }
+                }
+            }
+            response.write_all(b"\n")?;
+            response.flush()?;
+        }
+        fs::rename(measured, output)?;
+        Ok(std::process::ExitCode::SUCCESS)
+    }
+
     pub fn run() -> io::Result<()> {
         let mut paths = Vec::new();
         let state = Path::new(STATE);
@@ -158,11 +247,20 @@ mod refresh {
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
-    if std::env::args_os().len() != 1
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, request, output] = args.as_slice() {
+        if command == "measure-dependencies" {
+            return refresh::measure(request.as_ref(), output.as_ref()).unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::ExitCode::FAILURE
+            });
+        }
+    }
+    if !args.is_empty()
         || !std::path::Path::new("lakefile.toml").is_file()
         || !std::path::Path::new("lean-toolchain").is_file()
     {
-        eprintln!("usage: trureturing-frozen-refresh (from the consumer root)");
+        eprintln!("usage: trureturing-frozen-refresh [measure-dependencies REQUEST.json RESPONSE.json] (from the consumer root)");
         return std::process::ExitCode::from(2);
     }
     match refresh::run() {
@@ -179,6 +277,10 @@ fn main() -> std::process::ExitCode {
 fn command_cases() -> &'static str {
     include_str!("../../../tests/frozen_refresh.py")
 }
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/measurement.rs"]
+mod measurement_cases;
 
 #[cfg(test)]
 mod admission_tests {

@@ -15,7 +15,7 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 pub(super) const RAW: &str = "raw-lean-report.json";
 pub(super) const ORIGIN: &str = "raw-lean-report.json.provenance.json";
-const MATERIALS: &str = "raw-lean-report.json.materials.zip";
+pub(super) const MATERIALS: &str = "raw-lean-report.json.materials.zip";
 pub(super) const BUNDLE: [&str; 5] = [
     RAW,
     "raw-lean-report.json.sha256",
@@ -23,6 +23,18 @@ pub(super) const BUNDLE: [&str; 5] = [
     ORIGIN,
     MATERIALS,
 ];
+
+pub(super) fn local_name(file: &File, offset: u64, name: &str) -> Result<bool> {
+    let mut header = [0; 30];
+    file.read_exact_at(&mut header, offset)?;
+    let len = u16::from_le_bytes([header[26], header[27]]) as usize;
+    let mut local = vec![0; len];
+    file.read_exact_at(
+        &mut local,
+        offset.checked_add(30).ok_or("bad local offset")?,
+    )?;
+    Ok(local == name.as_bytes())
+}
 
 pub(super) fn member(
     file: &File,
@@ -34,17 +46,6 @@ pub(super) fn member(
     let count = archive.len();
     let duplicates = archive.has_duplicate_names();
     let mut entry = archive.by_name(name)?;
-    let mut header = [0; 30];
-    file.read_exact_at(&mut header, entry.header_start())?;
-    let len = u16::from_le_bytes([header[26], header[27]]) as usize;
-    let mut local = vec![0; len];
-    file.read_exact_at(
-        &mut local,
-        entry
-            .header_start()
-            .checked_add(30)
-            .ok_or("bad local offset")?,
-    )?;
     let kind = (entry.external_attributes() >> 16) & 0o170000;
     if !policy::archive_member(
         count,
@@ -52,7 +53,7 @@ pub(super) fn member(
         duplicates,
         !entry.is_dir() && matches!(kind, 0 | 0o100000),
         entry.encrypted(),
-        local == name.as_bytes(),
+        local_name(file, entry.header_start(), name)?,
     ) {
         return Err("invalid native artifact members".into());
     }
@@ -187,7 +188,7 @@ fn module(
     Ok((provenance, count))
 }
 
-fn identities(capture: &Value) -> Result<Vec<Value>> {
+pub(super) fn identities(capture: &Value) -> Result<Vec<Value>> {
     if capture["schema"] != "stratalint-scoped-lean-report-v2"
         || capture["report_format"] != "stratalint-raw-lean-report-v4"
         || !capture["execution"].is_object()

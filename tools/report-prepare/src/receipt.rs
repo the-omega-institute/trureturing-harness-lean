@@ -130,7 +130,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-struct Reader {
+pub(super) struct Reader {
     child: Child,
     output: BufReader<ChildStdout>,
     waited: bool,
@@ -147,6 +147,29 @@ impl Drop for Reader {
 }
 
 impl Reader {
+    pub(super) fn spawn(command: &mut Command) -> Result<Self> {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Ok(Self {
+            child,
+            output,
+            waited: false,
+        })
+    }
+
+    pub(super) fn output(&mut self) -> &mut BufReader<ChildStdout> {
+        &mut self.output
+    }
+    pub(super) fn input(&mut self) -> Result<&mut std::process::ChildStdin> {
+        self.child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "expected a child input pipe".into())
+    }
+
     fn start(root: &Path, program: &Path, inputs: &[(&str, &Path)]) -> Result<Self> {
         let lean = std::env::var_os("LEAN")
             .filter(|s| !s.is_empty())
@@ -183,21 +206,14 @@ impl Reader {
         }
         let mut workspace = Command::new(program);
         configure(&mut workspace);
-        let mut child = workspace
-            .current_dir(root)
-            .arg(root.join("tools/lean-inspector-reg").canonicalize()?)
-            .arg(sysroot)
-            .env(loader, libraries)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        let output = BufReader::new(child.stdout.take().unwrap());
-        let mut reader = Self {
-            child,
-            output,
-            waited: false,
-        };
+        let mut reader = Self::spawn(
+            workspace
+                .current_dir(root)
+                .arg(root.join("tools/lean-inspector-reg").canonicalize()?)
+                .arg(sysroot)
+                .env(loader, libraries)
+                .stdin(Stdio::piped()),
+        )?;
         let layout = reader.read()?;
         let _: Vec<PathBuf> = serde_json::from_value(layout["search_path"].clone())?;
         for key in ["executable", "discovery"] {
@@ -216,7 +232,7 @@ impl Reader {
         lake::parse(&line)
     }
 
-    fn finish(&mut self) -> Result<bool> {
+    pub(super) fn finish(&mut self) -> Result<bool> {
         self.child.stdin.take();
         let extra = io::copy(&mut self.output, &mut io::sink())?;
         let status = self.child.wait()?;

@@ -1,10 +1,22 @@
 name: Scoped Lean preparation
 on:
   pull_request:
-    paths: ['.github/workflows/report-prepare.yml', 'tools/report-prepare/**', '.config/mise/conf.d/**']
+    paths:
+      - '.github/workflows/report-prepare.yml'
+      - 'tools/report-prepare/**'
+      - '.config/mise/conf.d/**'
+      - 'tools/compiled-judge-runtime/src/inspector_rows.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_material.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_directory.rs'
   push:
     branches: [dev]
-    paths: ['.github/workflows/report-prepare.yml', 'tools/report-prepare/**', '.config/mise/conf.d/**']
+    paths:
+      - '.github/workflows/report-prepare.yml'
+      - 'tools/report-prepare/**'
+      - '.config/mise/conf.d/**'
+      - 'tools/compiled-judge-runtime/src/inspector_rows.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_material.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_directory.rs'
 permissions:
   contents: read
 jobs:

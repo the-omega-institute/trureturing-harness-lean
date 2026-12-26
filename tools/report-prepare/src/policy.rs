@@ -294,3 +294,25 @@ pub fn provenance_matches(selected: usize, origins: usize, recorded: bool, expec
 pub fn provenance_checked(success: bool, acknowledged: bool, stable: bool) -> bool {
     success && acknowledged && stable
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (key.len() == 64 && forall|i: int| 0 <= i < key.len() ==>
+        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub fn report_digest(key: &[u8]) -> bool {
+    lower_hex(key, 64)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (!directory && !link && !encrypted && named)))]
+pub fn material_member(directory: bool, link: bool, encrypted: bool, named: bool) -> bool {
+    !directory && !link && !encrypted && named
+}
+
+// Each used address was read from the unique Inspector ZIP directory.
+// Both readers must terminate successfully with no extra bytes.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (used == entries && canonical && verified)))]
+pub fn rows_complete(used: usize, entries: usize, canonical: bool, verified: bool) -> bool {
+    used == entries && canonical && verified
+}

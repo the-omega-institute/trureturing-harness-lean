@@ -27,7 +27,7 @@ fn scope() -> Value {
     json!({"roots":["D5.A"],"modules":[row],"dependencies":[row,other]})
 }
 fn utilities() -> Value {
-    json!([{"modulePath":"D5/A.lean","claimGid":"a","claimModule":"D5.A","claimSelector":"c","claimSourcePath":"D5/A.lean","claimSourceSha256":"abc","resultGid":"b","resultModule":"D5.A","resultSelector":"r"}])
+    json!([{"modulePath":"D5/A.lean","claimGid":"a","claimModule":"D5.A","claimSelector":"c","claimSourcePath":"D5/A.lean","claimSourceSha256":format!("sha256:{}","1".repeat(64)),"resultGid":"b","resultModule":"D5.A","resultSelector":"r"}])
 }
 fn requested_utilities() -> Value {
     let mut rows = utilities();
@@ -257,6 +257,11 @@ fn child(case: &str) {
     let path = PathBuf::from(env::args_os().next().unwrap());
     let mut calls = File::options().append(true).open("calls").unwrap();
     if path == root.join("fixed").join(SELECTOR) {
+        match env::args().nth(1).as_deref() {
+            Some("--read-canonical-report") => return read_canonical(case),
+            Some("--verify-captured-rows") => return check_rows(case),
+            _ => (),
+        }
         if env::args().nth(1).as_deref() == Some("--verify-captured-inputs") {
             calls.write_all(b"V").unwrap();
             return verify_inputs(case, &root);
@@ -481,9 +486,10 @@ const SUFFIXES: [&str; 5] = [
 
 fn bundle(inputs: &Value, case: &str) -> Vec<u8> {
     use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
-    let origin = json!({"module":"D5.A","report_sha256":"a".repeat(64),"producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64),"input_projection":{"module":"D5.A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
+    let origin = json!({"module":"D5.A","report_sha256":origin_digest(case),"producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64),"input_projection":{"module":"D5.A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
     let mut record = json!({"schema":"stratalint-scoped-lean-report-provenance-v1","report_sha256":"f".repeat(64),"inputs":inputs,"module_origins":{"D5.A":origin}});
     match case {
+        "wrong origin" => record["module_origins"]["D5.A"]["report_sha256"] = json!("0".repeat(64)),
         "schema" => record["schema"] = json!("bad"),
         "missing schema" => {
             record.as_object_mut().unwrap().remove("schema");
@@ -514,6 +520,8 @@ fn bundle(inputs: &Value, case: &str) -> Vec<u8> {
             ".provenance.json" if case == "broken" => zip.write_all(b"bad").unwrap(),
             ".provenance.json" => serde_json::to_writer(&mut zip, &record).unwrap(),
             ".materials.zip" if case == "empty" => (),
+            ".materials.zip" => zip.write_all(&material_zip(case)).unwrap(),
+            "" => zip.write_all(scoped_report(case).as_bytes()).unwrap(),
             ".input.attestation" if case == "rejected attestation" => {
                 zip.write_all(b"bad").unwrap()
             }
@@ -556,7 +564,7 @@ fn verify_inputs(case: &str, root: &Path) {
         json!({"inputs":observed,"expected":observed,"current":observed,
         "report_sha256":"f".repeat(64),"schema":"stratalint-scoped-lean-report-provenance-v1"})
     );
-    assert_eq!(fs::read(report).unwrap(), b"private");
+    assert_eq!(fs::read_to_string(report).unwrap(), scoped_report(case));
     if fs::read(dir.join(format!("{RAW}.input.attestation"))).unwrap() == b"bad" {
         eprintln!("rejected attestation");
         process::exit(2);
@@ -603,6 +611,12 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     let mut count = 0;
     let mut run = |case: &str, calls: &str, code: i32| {
         fixture(root, "");
+        for name in ["reader-started", "row-received"] {
+            let marker = root.join(name);
+            if marker.exists() {
+                fs::remove_file(marker).unwrap();
+            }
+        }
         fs::create_dir(&work).unwrap();
         let output = work.join("staged");
         let mut observed = first.clone();
@@ -658,6 +672,35 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
             calls,
             "{case} {err}"
         );
+        if code == 0
+            || matches!(
+                case,
+                "reader failure"
+                    | "extra row"
+                    | "extra reply"
+                    | "bad row reply"
+                    | "short reply"
+                    | "row signal"
+                    | "row failure"
+                    | "wrong utility"
+                    | "extra material"
+            )
+        {
+            assert!(root.join("row-received").exists(), "{case} {err}");
+        }
+        if matches!(
+            case,
+            "wrong statement"
+                | "bad type"
+                | "unsorted"
+                | "wrong source"
+                | "wrong origin"
+                | "inner crc"
+                | "missing material"
+        ) {
+            assert!(root.join("reader-started").exists(), "{case} {err}");
+            assert!(!root.join("row-received").exists(), "{case} {err}");
+        }
         if case != "changed ZIP" {
             assert_eq!(fs::read(work.join(ARCHIVE)).unwrap(), zip);
         }
@@ -701,6 +744,7 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
             fs::remove_file(root.join("inputs/new.txt")).unwrap();
         }
     };
+    run("wrong statement", "CV", 2);
     run("cold", "CV", 0);
     for case in [
         "occupied",
@@ -753,6 +797,203 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     ] {
         run(case, "CV", 2);
     }
+    for case in [
+        "no row",
+        "partial",
+        "wrong name",
+        "wrong source",
+        "wrong import",
+        "wrong origin",
+        "wrong utility",
+        "unsorted",
+        "bad kind",
+        "bad template",
+        "missing material",
+        "bad type",
+        "inner crc",
+        "inner name",
+        "inner link",
+        "bad utf8",
+        "extra material",
+        "duplicate material",
+        "undeclared",
+        "reader failure",
+        "extra row",
+        "extra reply",
+        "bad row reply",
+        "short reply",
+        "row signal",
+        "row failure",
+        "changed after row",
+    ] {
+        run(case, "CV", 2);
+    }
+    run("large row", "CV", 0);
     run("restored", "CV", 0);
     println!("staging: {count} cases passed");
+}
+
+use sha2::{Digest, Sha256};
+use std::io::BufRead;
+
+fn material_hash() -> String {
+    format!("{:x}", Sha256::digest(b"trureturing:statement:v1\0Nat"))
+}
+
+fn wire(case: &str) -> String {
+    let mut declarations = Vec::new();
+    for name in ["a", "b"] {
+        let text=format!("trureturing:statement:v1\0{{\"declaration_name_key\": \"{name}\", \"kind\": \"def\", \"module_path\": \"D5/A.lean\", \"schema\": \"declaration-statement-v1\", \"statement_material\": \"Nat\"}}\n");
+        let statement = format!("{:x}", Sha256::digest(text.as_bytes()));
+        declarations.push(json!({"axioms":[],"include_in_statement":true,"kind":"def","name":name,
+            "name_key": name,"statement_id":format!("sha256:{statement}"), "type_sha256":format!("sha256:{}",material_hash())}));
+    }
+    let mut data = json!({"declarations":declarations,"imports":[],"module":"D5.A","source_path":"D5/A.lean",
+        "source_sha256":format!("sha256:{}","0".repeat(64)),
+        "information_templates":{"inventory":[],"records":[1,false],"registered":[],"schema_version":1},
+        "utility_refutation":{"claim_gid":"a","claim_source_path":"D5/A.lean","claim_source_sha256":format!("sha256:{}","1".repeat(64)),"result_gid":"b","is_closed_negation":true}});
+    match case {
+        "wrong statement" => {
+            data["declarations"][1]["statement_id"] =
+                data["declarations"][0]["statement_id"].clone()
+        }
+        "wrong name" => data["module"] = json!("D5.B"),
+        "wrong import" => data["imports"] = json!(["D5.B"]),
+        "wrong source" => data["source_sha256"] = json!(format!("sha256:{}", "1".repeat(64))),
+        "wrong utility" => data["utility_refutation"]["claim_gid"] = json!("other"),
+        "bad template" => data["information_templates"]["inventory"] = json!({}),
+        "undeclared" => data["declarations"] = json!([]),
+        "unsorted" => data["declarations"].as_array_mut().unwrap().reverse(),
+        "bad kind" => data["declarations"][0]["kind"] = json!("unknown"),
+        "large row" => data["declarations"][0]["name"] = json!("a".repeat(262144)),
+        _ => (),
+    }
+    // Fixture keys are sorted, with ASCII values and no embedded separators.
+    data.to_string().replace("\":", "\": ").replace(',', ", ")
+}
+fn origin_digest(case: &str) -> String {
+    let raw = format!(
+        "{{\"modules\": [{}], \"schema\": \"stratalint-raw-lean-report-v4\"}}\n",
+        wire(case)
+    );
+    format!("{:x}", Sha256::digest(raw.as_bytes()))
+}
+fn scoped_report(case: &str) -> String {
+    format!(
+        "{{\"modules\": [{}], \"schema\": \"stratalint-scoped-lean-report-v2\"}}\n",
+        wire(case)
+    )
+}
+fn material_zip(case: &str) -> Vec<u8> {
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+    let mut zip = ZipWriter::new(io::Cursor::new(vec![]));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    if case != "missing material" {
+        zip.start_file(format!("sha256/{}", material_hash()), options)
+            .unwrap();
+        zip.write_all(match case {
+            "bad utf8" => b"\xffat",
+            "bad type" => b"Not",
+            _ => b"Nat",
+        })
+        .unwrap();
+    }
+    if matches!(case, "extra material" | "duplicate material") {
+        zip.start_file(format!("sha256/{}", "0".repeat(64)), options)
+            .unwrap();
+        zip.write_all(b"Nat").unwrap();
+    }
+    let mut bytes = zip.finish().unwrap().into_inner();
+    if case == "duplicate material" {
+        while let Some(pos) = bytes.windows(64).position(|w| w == [b'0'; 64]) {
+            bytes[pos..pos + 64].copy_from_slice(material_hash().as_bytes());
+        }
+    }
+    let pos = bytes.windows(4).position(|s| s == b"PK\x01\x02");
+    match case {
+        "inner crc" => {
+            bytes[14] ^= 1;
+            bytes[pos.unwrap() + 16] ^= 1;
+        }
+        "inner name" => bytes[30] ^= 1,
+        "inner link" => {
+            let p = pos.unwrap();
+            bytes[p + 38..p + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
+        }
+        _ => (),
+    }
+    bytes
+}
+
+fn read_canonical(case: &str) {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    assert_eq!(args.len(), 4);
+    assert_eq!(args[1], "--");
+    let report = Path::new(&args[2]);
+    assert_eq!(args[3], "stratalint-scoped-lean-report-v2");
+    assert_eq!(report.file_name().unwrap(), RAW);
+    assert_eq!(fs::read_to_string(report).unwrap(), scoped_report(case));
+    fs::write("reader-started", b"yes").unwrap();
+    if case == "no row" {
+        return;
+    }
+    if case == "partial" {
+        print!("{}", wire(case));
+        return;
+    }
+    println!("{}", wire(case));
+    if case == "extra row" {
+        println!("{}", wire(case));
+    }
+    if case == "reader failure" {
+        io::stdout().flush().unwrap();
+        process::exit(21);
+    }
+    if case == "changed after row" {
+        fs::write(report, "changed").unwrap();
+    }
+}
+
+fn check_rows(case: &str) {
+    assert_eq!(env::args().count(), 2);
+    let mut lines = io::stdin().lock().lines();
+    let mut read = || -> Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    assert_eq!(read(), json!({"utilities":utilities()}));
+    assert_eq!(
+        read(),
+        json!([{"module":"D5.A","source_path":"D5/A.lean","source_sha256":format!("sha256:{}","0".repeat(64)),"imports":[]}])
+    );
+    let Some(Ok(line)) = lines.next() else {
+        process::exit(2)
+    };
+    let payload: Value = serde_json::from_str(&line).unwrap();
+    assert!(payload.as_object().unwrap().len() == 3);
+    assert_eq!(payload["missing_material"], false);
+    assert_eq!(
+        payload["row"],
+        serde_json::from_str::<Value>(&wire(case)).unwrap()
+    );
+    assert_eq!(payload["origin"]["module"], "D5.A");
+    assert_eq!(payload["origin"]["report_sha256"], origin_digest(case));
+    fs::write("row-received", b"yes").unwrap();
+    if payload["row"]["utility_refutation"]["claim_gid"] != "a" {
+        process::exit(2);
+    }
+    if case == "bad row reply" {
+        println!("rejected");
+        return;
+    }
+    if case == "short reply" {
+        print!("accepted");
+        return;
+    }
+    println!("accepted");
+    io::stdout().flush().unwrap();
+    assert!(lines.next().is_none());
+    match case {
+        "row failure" => process::exit(18),
+        "row signal" => kill_process(getpid(), Signal::TERM).unwrap(),
+        "extra reply" => println!("accepted"),
+        _ => (),
+    }
 }

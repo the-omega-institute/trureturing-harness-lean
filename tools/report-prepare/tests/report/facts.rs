@@ -27,7 +27,7 @@ pub(super) fn graph() -> Value {
     json!({"roots":[A],"modules":rows,"dependencies":deps})
 }
 
-fn fact(name: &str) -> Value {
+pub(super) fn fact(name: &str) -> Value {
     let mut header = graph()["dependencies"]
         .as_array()
         .unwrap()
@@ -44,11 +44,11 @@ fn fact(name: &str) -> Value {
         "origin":{"module":name,"report_sha256":digest,"producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64),
           "input_projection":{"module":name,"schema":"stratalint-judge-input-projection-v1","inputs":[]}}})
 }
-fn bundle(name: &str) -> Value {
+pub(super) fn bundle(name: &str) -> Value {
     json!({"schema":"lean-report-root-facts-v1","module":name,"input":"a".repeat(64),"facts":{(name):fact(name)}})
 }
 
-fn gzip(path: &Path, data: impl AsRef<[u8]>) {
+pub(super) fn gzip(path: &Path, data: impl AsRef<[u8]>) {
     let mut encoder = GzEncoder::new(File::create(path).unwrap(), Compression::fast());
     encoder.write_all(data.as_ref()).unwrap();
     encoder.finish().unwrap();

@@ -77,11 +77,12 @@ impl Snapshot {
             .ok_or_else(|| "missing program input".into())
     }
 
+    pub(super) fn identities(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.0.values().flatten().map(|stamp| (stamp.0, stamp.1))
+    }
+
     pub(crate) fn includes(&self, file: &fs::Metadata) -> bool {
-        self.0
-            .values()
-            .flatten()
-            .any(|stamp| (stamp.0, stamp.1) == (file.dev(), file.ino()))
+        self.identities().any(|id| id == (file.dev(), file.ino()))
     }
 
     pub(crate) fn unchanged(&self) -> Result<()> {

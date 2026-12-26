@@ -30,7 +30,7 @@ fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 }
 
 // Probe only for ambiguous spellings, on the batch filesystem itself.
-fn folds_case(dir: &Path) -> io::Result<bool> {
+pub(super) fn folds_case(dir: &Path) -> io::Result<bool> {
     let probe = tempfile::Builder::new().prefix(".case-").tempfile_in(dir)?;
     let upper = probe.path().file_name().unwrap().to_ascii_uppercase();
     match dir.join(upper).metadata() {

@@ -74,6 +74,14 @@ Count `hits` separately from the registered `modules` covered by those hits. Eac
 
 Production Verus checks the two utility passes' eligibility rule, exact address comparison, miss versus incomplete address and digest equality. Rust supplies the graph, filesystem stamps, JSON, gzip and collection operations. The caller keeps the checkout and installations stable. Header numbers remain raw for the next consumer. Acceptance by this selector alone does not establish that a later reader supports the full numeric range or that the report digest matches the row.
 
+### Preparing inputs for direct extraction
+
+Under those same locks, `trureturing-report-prepare protected-facts --prepare-inputs ROOTS ABS_DISCOVERY` also prepares the initial extraction inputs before returning the plan. Use a stable checkout and physical cache directories. Full coverage skips this pass. With no covered members it prepares the entire scope. Otherwise it prepares only the missing members in discovery order.
+
+The producer keeps the original utility document sent to capture. Before writing, it checks every obligation, even outside the selected members. Claim sources must be safe regular files with the stated `sha256:` digest over their original bytes. Duplicate paths, stale claims, links and conflicts with registered inputs fail. For each requested module, the producer writes `.lake/build/lean-inspector/inputs/NAME.json` with the source path, obligation and claim module. Modules without obligations have empty utility and claim arrays. These files participate in trace identity, so the canonical encoding and final newline matter. The producer writes `report-format` last.
+
+Equal files keep their timestamps. Changed files are replaced atomically one at a time to preserve restored hard links. A later failure can leave a completed prefix. Repair the cause and retry under the locks. A failed command supplies no usable plan. Verus covers the initial pass decision, exact claim digest comparison and replacement decision. The filesystem observations, hashing, set membership and encoding remain trusted. This step does not run extraction, recover named materials or publish an archive.
+
 ## Building the selected module reports
 
 Run `trureturing-report-prepare build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK` in the same checkout, using the original roots and the physical discovery directory. Keep both that directory and the new work path under a private, stable parent. Use the same installed executables as discovery. The caller owns the files and the lifetime of the workspace.

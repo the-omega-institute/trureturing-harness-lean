@@ -358,17 +358,27 @@ pub(super) fn select(scope: &Value, utility_path: &Path, observed: &mut Snapshot
     Ok(plan)
 }
 
-pub(super) fn run(raw: &OsStr, dir: &Path) -> Result<i32> {
+pub(super) fn run(raw: &OsStr, dir: &Path, prepare_inputs: bool) -> Result<i32> {
     let roots = raw.to_str().ok_or("invalid scope roots")?;
     let mut observed = Snapshot::default();
     observed.track(Path::new(inventory::DECLARATION))?;
     let inputs = report::Inputs::load(dir, &mut observed)?;
     let utility_path = dir.join("logs/utility-scope.stdout.log");
     observed.track_optional(&utility_path)?;
-    let before = inputs.capture(roots)?;
+    let (before, utilities) = inputs.capture_with_utilities(roots)?;
     observed.unchanged()?;
     let plan = select(&before["scope"], &utility_path, &mut observed)?;
     observed.unchanged()?;
+    if prepare_inputs {
+        let mut prepare = |wanted| {
+            crate::module_inputs::prepare(&before["scope"], &utilities, wanted, &mut observed)
+        };
+        match policy::input_pass(plan.missing.len(), plan.modules.len()) {
+            policy::InputPass::Skip => (),
+            policy::InputPass::All => prepare(None)?,
+            policy::InputPass::Missing => prepare(Some(&plan.missing))?,
+        }
+    }
     // Match scope selection. Stdout's standard wrapper suppresses EBADF.
     let fd = io::stdout().as_fd().try_clone_to_owned()?;
     let mut output = io::BufWriter::new(File::from(fd));

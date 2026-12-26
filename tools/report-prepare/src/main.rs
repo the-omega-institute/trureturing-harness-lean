@@ -40,6 +40,10 @@ mod policy;
 #[path = "../tests/prepared.rs"]
 mod prepared;
 mod producer;
+mod projection;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/prepared/projection.rs"]
+mod projection_cases;
 mod publication;
 mod receipt;
 mod report;

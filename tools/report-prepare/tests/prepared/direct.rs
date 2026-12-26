@@ -10,7 +10,7 @@ const PART_NAMES: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig
 
 pub(super) fn child() {
     compiled::environment();
-    let partial = env::var("CASE").unwrap() == "direct partial";
+    let partial = env::var("CASE").unwrap().ends_with(" partial");
     let args: Vec<_> = env::args().skip(1).collect();
     if args[0] == "lean-utility-input" {
         assert_eq!(
@@ -77,7 +77,7 @@ pub(super) fn scope(root: &Path, batch: &Value, case: &str) -> Value {
 pub(super) fn hashes(root: &Path, query: &[Value], case: &str) -> Value {
     event("direct hashes");
     let mut files = vec![olean(root, CLAIM)];
-    let partial = case == "direct partial";
+    let partial = case.ends_with(" partial");
     for name in if partial { ["C", "B"] } else { ["A", "C"] } {
         files.extend(PART_NAMES.map(|ext| olean(root, name).with_extension(ext)));
     }
@@ -247,7 +247,7 @@ pub(super) fn exercise(root: &Path) {
         let start = Instant::now();
         let tmp = tempfile::tempdir_in(root).unwrap();
         let dir = tmp.path().join("direct preparation");
-        let partial = case == "partial";
+        let partial = case.ends_with("partial");
         let conflict = case.starts_with("registered ");
         let mut registration = data.clone();
         if partial {
@@ -325,10 +325,13 @@ pub(super) fn exercise(root: &Path) {
             fs::read_dir(tmp.path()).unwrap().count(),
             usize::from(success)
         );
+        let mut pending = Value::Null;
         if success {
-            let doc: Value =
+            let mut doc: Value =
                 serde_json::from_slice(&fs::read(dir.join("direct-inputs.json")).unwrap()).unwrap();
-            if case == "covered" {
+            if case.starts_with("projection ") {
+                pending = doc["pending"].take();
+            } else if case == "covered" {
                 assert_eq!(doc["pending"], json!([]));
                 assert_eq!(doc["plan"]["hits"], json!(["A"]));
             } else if partial {
@@ -349,6 +352,7 @@ pub(super) fn exercise(root: &Path) {
             }
         }
         println!("direct {case} exit={code} elapsed={:?}", start.elapsed());
+        pending
     };
     run("cold", "");
     let input = root.join(BASE).join("inputs/A.json");
@@ -405,4 +409,10 @@ pub(super) fn exercise(root: &Path) {
         run("recovered", "");
         assert_eq!(fs::read(&input).unwrap(), original);
     }
+    projection::exercise(
+        root,
+        &run,
+        expected(root, "A", &a, claim[0], legacy),
+        expected(root, "B", &b, claim[0], NIL),
+    );
 }

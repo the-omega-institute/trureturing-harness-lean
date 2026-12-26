@@ -245,12 +245,20 @@ pub(super) fn discover(session: &mut Session, roots: &[&str], dir: &Path) -> Res
 pub(super) fn run(raw: &OsStr, destination: &Path, direct: bool) -> Result<i32> {
     let roots = discovery::parse_roots(raw)?;
     discovery::check_destination(destination)?;
+    // Keep the shared candidate guard through reader collection and rename.
+    let mut guard = None;
     let mut session = Session::read_only()?;
     discovery::in_private_dir(destination, |dir| {
         let code = discover(&mut session, &roots, dir)?;
         if code == 0 {
             if direct {
-                crate::direct::prepare(&mut session, &roots.join(" "), dir, destination)?;
+                crate::direct::prepare(
+                    &mut session,
+                    &roots.join(" "),
+                    dir,
+                    destination,
+                    &mut guard,
+                )?;
             }
             session.finish_read()?;
         }

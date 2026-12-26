@@ -171,6 +171,8 @@ pub fn run(host: &Path, request: &OsStr) -> io::Result<i32> {
         return Ok(crate::prepare::code(result.status));
     }
     check_targets(&scope, &result.stdout)?;
-    io::stdout().lock().write_all(&result.stdout)?;
+    let mut output = io::stdout().lock();
+    output.write_all(&result.stdout)?;
+    output.flush()?;
     Ok(0)
 }

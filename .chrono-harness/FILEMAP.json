@@ -3806,6 +3806,10 @@
         {
           "kind": "runtime-input",
           "to": "file:.github/workflows/report-prepare.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-prepare-policy"
         }
       ],
       "verification": {
@@ -3822,6 +3826,10 @@
         {
           "kind": "runtime-input",
           "to": "file:.github/workflows/report-prepare.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-prepare-policy"
         }
       ],
       "verification": {

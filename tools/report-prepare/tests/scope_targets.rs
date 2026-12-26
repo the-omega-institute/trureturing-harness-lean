@@ -125,6 +125,9 @@ fn main() {
                     },
                 );
             }
+            if case == "unwritable stdout" {
+                cmd.stdout(fs::File::open(dir.join("request")).unwrap());
+            }
             let result = cmd.output().unwrap();
             let elapsed = start.elapsed();
             assert_eq!(result.status.code(), Some(code), "{case} {result:?}");
@@ -147,6 +150,31 @@ fn main() {
         };
 
     check("valid", REQUEST, &good, &expected, 0, true);
+    check(
+        "registration",
+        REQUEST,
+        &good.replace("Contract.Catalog", "Contract.Registration"),
+        &expected.replace("Contract.Catalog", "Contract.Registration"),
+        0,
+        true,
+    );
+    let plain = json!({"roots":[ROOT], "modules":[a,b],"dependencies":[a,b]}).to_string();
+    check(
+        "unexpected enrollment",
+        REQUEST,
+        &plain,
+        &json!(["+D5.A'", ENROLL]).to_string(),
+        2,
+        true,
+    );
+    check(
+        "unwritable stdout",
+        REQUEST,
+        &plain,
+        &json!(["+D5.A'"]).to_string(),
+        2,
+        true,
+    );
     for case in ["relative", "unset"] {
         check(case, REQUEST, &good, &expected, 2, false);
     }

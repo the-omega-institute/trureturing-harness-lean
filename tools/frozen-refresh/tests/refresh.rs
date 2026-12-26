@@ -1020,7 +1020,9 @@ fn invalid_overrides(root: &Path, source: &str) {
         let result = invoke(root, &mut cmd, &calls, 1);
         let stderr = String::from_utf8(result.stderr).unwrap();
         assert!(
-            stderr.contains(&format!("FROZEN_REFRESH_FAILED exit={exit}")),
+            stderr
+                .lines()
+                .any(|line| line == format!("FROZEN_REFRESH_FAILED exit={exit}")),
             "{stderr}"
         );
         assert_eq!(
@@ -1184,7 +1186,13 @@ fn main() {
             println!("test holder");
             return;
         }
-        assert_eq!(args[2], "lstart=");
+        let parent = rustix::process::getppid()
+            .unwrap()
+            .as_raw_nonzero()
+            .to_string();
+        assert_eq!(&args[1..4], ["-o", "lstart=", "-p"]);
+        assert_eq!(args.len(), 5);
+        assert!(args[4] == parent || env::var("HOLDER_PID").ok().as_ref() == Some(&args[4]));
         println!("Thu Jan 1 00:00:00 2026");
         return;
     }

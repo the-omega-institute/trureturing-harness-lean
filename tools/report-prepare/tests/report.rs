@@ -1656,6 +1656,8 @@ fn check_overrides(root: &Path, binary: &Path) {
         );
         if expected.is_empty() {
             assert!(stderr.is_empty(), "{stderr}");
+        } else if expected == error {
+            assert_eq!(stderr, format!("lean-report-scoped: {error}\n"));
         } else {
             assert!(
                 stderr.starts_with("lean-report-scoped: ") && stderr.contains(expected),

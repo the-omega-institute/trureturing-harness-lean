@@ -99,7 +99,7 @@ jobs:
             > "$RUNNER_TEMP/repin.log" 2>&1 || rc=$?
           test "$rc" -eq 2
           grep -F 'LEDGER_ALIGN_FAILED scoped Lean report target does not exist' "$RUNNER_TEMP/repin.log"
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
         if: matrix.platform != 'linux-aarch64'
         with:
           env: false

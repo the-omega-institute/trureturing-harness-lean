@@ -351,6 +351,10 @@ fn main() {
                 fs::hard_link(root.join(MODULES).join("A.zip"), &alias).unwrap();
                 &alias
             }
+            "log selector" => {
+                fs::hard_link(&selector, &alias).unwrap();
+                &alias
+            }
             "log output" => &output,
             _ => &activity,
         };
@@ -409,11 +413,17 @@ fn main() {
                 );
             }
             match case {
-                "log output" | "log module" => {
+                "log output" | "log module" | "log selector" => {
                     assert!(err.contains("activity log"), "{err}");
                     assert_eq!(fs::read(&output).unwrap(), original);
                     fs::remove_file(&output).unwrap();
-                    if case == "log module" {
+                    if case == "log selector" {
+                        assert_eq!(
+                            fs::metadata(&selector).unwrap().len(),
+                            fs::metadata(env::current_exe().unwrap()).unwrap().len()
+                        );
+                    }
+                    if case != "log output" {
                         fs::remove_file(&alias).unwrap();
                     }
                 }
@@ -438,6 +448,7 @@ fn main() {
     run("opaque", "AS", 0);
     run("log output", "AS", 2);
     run("log module", "AS", 2);
+    run("log selector", "AS", 2);
     run("compact template", "AS", 0);
     run("lossy template", "", 2);
     run("module drift", "AS", 2);

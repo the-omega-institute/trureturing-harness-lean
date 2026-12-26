@@ -256,6 +256,7 @@ pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
     let selector = discovery::selector()?;
     let input = work.join("captured-inputs.json");
     let mut snapshot = Snapshot::default();
+    snapshot.track(&selector)?;
     snapshot.track(&input)?;
     let mut data = Vec::new();
     writer::read_scope(&input)?.read_to_end(&mut data)?;

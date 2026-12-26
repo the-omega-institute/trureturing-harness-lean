@@ -12,6 +12,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 rustix = { version = "1", features = ["process"] }
 
 [[test]]
+name = "refresh"
+harness = false
+
+[[test]]
 name = "measurement"
 harness = false
 

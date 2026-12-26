@@ -1,10 +1,10 @@
 name: Frozen Lean dependency refresh
 on:
   pull_request:
-    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', 'tests/frozen_refresh.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', 'tests/frozen_refresh.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:
@@ -34,8 +34,7 @@ jobs:
           cargo +1.95.0 build --locked --release --manifest-path tools/frozen-refresh/Cargo.toml
           binary="$RUNNER_TEMP/trureturing-frozen-refresh-$PLATFORM"
           cp "$CARGO_TARGET_DIR/release/trureturing-frozen-refresh" "$binary"
-          FROZEN_REFRESH_BINARY="$binary" cargo +1.95.0 test --locked --release --manifest-path tools/frozen-refresh/Cargo.toml --test measurement --test membership
-          python3 -I -B tests/frozen_refresh.py "$binary"
+          FROZEN_REFRESH_BINARY="$binary" cargo +1.95.0 test --locked --release --manifest-path tools/frozen-refresh/Cargo.toml --test measurement --test membership --test refresh
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         if: matrix.platform != 'linux-aarch64'
         with:

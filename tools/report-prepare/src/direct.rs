@@ -13,12 +13,14 @@ use std::path::Path;
 
 const BASE: &str = ".lake/build/lean-inspector";
 const FORMAT: &str = ".lake/build/lean-inspector/report-format";
-const ALGORITHM: &[u8] = b"stratalint-judge-input-types-v2";
+pub(super) const ALGORITHM: &str = "stratalint-judge-input-types-v2";
 
 #[derive(Serialize)]
 struct Pending {
     module: String,
     classification: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<crate::projection::Hit>,
     // The classified registry, if required, goes between these two fields.
     report_prefix: Vec<Value>,
     report_format: Value,
@@ -45,7 +47,7 @@ fn traces(session: &mut Session, modules: Vec<Input>) -> Result<Vec<Pending>> {
         let digest = verified.files[&session.root.join(path)];
         json!([path, format!("{digest:016x}")])
     };
-    let version = lake::bootstrap(ALGORITHM);
+    let version = lake::bootstrap(ALGORITHM.as_bytes());
     let nil = json!(["<nil>", format!("{:016x}", lake::fold([]))]);
     let mut pending = Vec::with_capacity(modules.len());
     for m in modules {
@@ -59,6 +61,7 @@ fn traces(session: &mut Session, modules: Vec<Input>) -> Result<Vec<Pending>> {
         }
         pending.push(Pending {
             module: m.name,
+            live: None,
             classification: json!({"inputs":inputs,"depHash":key}),
             report_prefix,
             report_format: file(FORMAT),
@@ -116,10 +119,25 @@ pub(super) fn prepare(
     roots: &str,
     dir: &Path,
     destination: &Path,
+    guard: &mut Option<File>,
 ) -> Result<()> {
     check_destination(&session.root, dir, destination)?;
     let (plan, modules) = facts::capture(roots, dir, true, &mut session.snapshot)?;
-    let pending = traces(session, modules)?;
+    let mut pending = traces(session, modules)?;
+    if !pending.is_empty() {
+        let base = session.root.join(BASE).canonicalize()?;
+        *guard = Some(crate::projection::lock(session, &base)?);
+        let discovery = crate::projection::program_digest(session)?;
+        for entry in &mut pending {
+            entry.live = crate::projection::current(
+                &mut session.snapshot,
+                &base,
+                &entry.module,
+                &entry.classification,
+                &discovery,
+            )?;
+        }
+    }
     let mut output = BufWriter::new(File::create_new(dir.join("direct-inputs.json"))?);
     serde_json::to_writer(&mut output, &Preparation { plan, pending })?;
     output.write_all(b"\n")?;

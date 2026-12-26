@@ -5,6 +5,8 @@
 mod compiled;
 #[path = "prepared/direct.rs"]
 mod direct;
+#[path = "prepared/projection.rs"]
+mod projection;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -376,8 +378,14 @@ fn shim(lean: bool) {
     }
     assert_eq!(args, [root.join(REG), prefix]);
     event("reader");
+    let discovery = match case.as_str() {
+        "direct projection late program" => json!(root.join("selected-discovery")),
+        "direct projection wrong program" => json!(binary(&root, "reportInspector")),
+        "direct projection no program" | "direct covered" => Value::Null,
+        _ => json!(binary(&root, "inputDiscovery")),
+    };
     emit(json!({"search_path":[root.join(BUILD).join("lib/lean")],
-                "executable":binary(&root,"reportInspector"), "discovery":binary(&root,"inputDiscovery")}));
+                "executable":binary(&root,"reportInspector"), "discovery":discovery}));
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str(&line.unwrap()).unwrap();
         let reply = response(&root, request, &case);
@@ -390,6 +398,9 @@ fn shim(lean: bool) {
         inputs();
     }
     event("EOF");
+    if case.starts_with("direct projection ") {
+        projection::on_eof(&root, &case);
+    }
     match case.as_str() {
         "direct late part" => write(
             &olean(&root, "A").with_extension("olean.private"),

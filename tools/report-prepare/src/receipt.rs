@@ -77,6 +77,15 @@ impl Snapshot {
             .ok_or_else(|| "missing program input".into())
     }
 
+    pub(super) fn retain_observations(&mut self, observations: Self) -> Result<()> {
+        for (path, stamp) in observations.0 {
+            if *self.0.entry(path).or_insert(stamp) != stamp {
+                return Err("inconsistent cached input observations".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn identities(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.0.values().flatten().map(|stamp| (stamp.0, stamp.1))
     }
@@ -121,8 +130,8 @@ impl Snapshot {
     }
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>> {
-    let mut file = fs::File::from(rustix::fs::open(
+pub(super) fn regular_file(path: &Path) -> Result<fs::File> {
+    let file = fs::File::from(rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -130,8 +139,12 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
         return Err(format!("expected a regular file: {}", path.display()).into());
     }
+    Ok(file)
+}
+
+pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    file.read_to_end(&mut out)?;
+    regular_file(path)?.read_to_end(&mut out)?;
     Ok(out)
 }
 
@@ -175,7 +188,7 @@ impl Reader {
             .ok_or_else(|| "expected a child input pipe".into())
     }
 
-    fn start(root: &Path, program: &Path, mode: AccessMode) -> Result<Self> {
+    fn start(root: &Path, program: &Path, mode: AccessMode) -> Result<(Self, Option<PathBuf>)> {
         let lean = std::env::var_os("LEAN")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "lean".into());
@@ -233,7 +246,7 @@ impl Reader {
                 return Err("invalid workspace layout".into());
             }
         }
-        Ok(reader)
+        Ok((reader, layout["discovery"].as_str().map(PathBuf::from)))
     }
 
     fn read(&mut self) -> Result<Value> {
@@ -275,6 +288,7 @@ pub(crate) struct Session {
     pub root: PathBuf,
     pub(super) snapshot: Snapshot,
     reader: Reader,
+    discovery: Option<PathBuf>,
     locations: BTreeMap<String, Value>,
     pub(super) scoped: BTreeMap<String, crate::compiled::Header>,
 }
@@ -284,6 +298,24 @@ impl Session {
     pub(super) fn read_only() -> Result<Self> {
         Ok(open_checked(AccessMode::Read, Snapshot::default())?.session)
     }
+    // Only the direct producer consumes layout.discovery. Resolve the
+    // workspace spelling against the same program admitted by open_checked.
+    pub(super) fn discovery_program(&mut self) -> Result<PathBuf> {
+        let path = self
+            .discovery
+            .as_deref()
+            .ok_or("missing prepared input discovery")?
+            .to_path_buf();
+        let admitted = self.root.join(DIR).join("bin/inputDiscovery");
+        let physical = admitted.canonicalize()?;
+        if path.canonicalize()? != physical {
+            return Err("workspace selected a different input discovery program".into());
+        }
+        self.track(&path)?;
+        self.track(&admitted)?;
+        Ok(physical)
+    }
+
     pub(super) fn finish_read(self) -> Result<()> {
         // A failed live check drops and collects the child immediately.
         let live = self.snapshot.unchanged();
@@ -398,11 +430,12 @@ fn open_checked(mode: AccessMode, mut snapshot: Snapshot) -> Result<CheckedWorks
     if !policy::program_matched(true, false, bootstrap["outputs"] == digest) {
         return Err("workspace reader bytes differ from their Lake trace".into());
     }
-    let reader = Reader::start(&root, &workspace, mode)?;
+    let (reader, discovery) = Reader::start(&root, &workspace, mode)?;
     let mut session = Session {
         root,
         snapshot,
         reader,
+        discovery,
         locations: BTreeMap::new(),
         scoped: BTreeMap::new(),
     };

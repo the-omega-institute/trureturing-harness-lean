@@ -482,6 +482,40 @@ pub fn complete_export(report: &[u8], compiled: &[u8], parts: usize, exported: u
     (parts == 1 || parts == 5) && exported == parts && same_fact_bytes(report, compiled)
 }
 
+pub enum Projection {
+    Direct,
+    LakeZero,
+    Miss,
+}
+
+/// A present receipt has sole authority. The count-only path can
+/// establish the complete projection only when it is empty.
+#[cfg_attr(verus_keep_ghost, verus_spec(choice => ensures
+    (choice == Projection::Direct) == (receipt && matches),
+    (choice == Projection::LakeZero) == (!receipt && empty && trace && sidecar && zero),
+    (choice == Projection::Miss) == (!(receipt && matches) &&
+        !(!receipt && empty && trace && sidecar && zero))))]
+pub fn live_projection(
+    receipt: bool,
+    matches: bool,
+    empty: bool,
+    trace: bool,
+    sidecar: bool,
+    zero: bool,
+) -> Projection {
+    if receipt {
+        if matches {
+            Projection::Direct
+        } else {
+            Projection::Miss
+        }
+    } else if empty && trace && sidecar && zero {
+        Projection::LakeZero
+    } else {
+        Projection::Miss
+    }
+}
+
 pub enum InputPass {
     Skip,
     All,

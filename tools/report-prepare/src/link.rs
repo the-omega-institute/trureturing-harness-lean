@@ -82,7 +82,7 @@ fn matching_label(actual: &str, wanted: &str, captions: &Captions) -> bool {
     matches(wanted) || captions.get(wanted).is_some_and(|literal| matches(literal))
 }
 
-fn matching_tree(actual: &Value, expected: &Value, captions: &Captions) -> bool {
+pub(super) fn matching_tree(actual: &Value, expected: &Value, captions: &Captions) -> bool {
     let (Some(rows), Some(wanted)) = (actual.as_array(), expected.as_array()) else {
         return false;
     };

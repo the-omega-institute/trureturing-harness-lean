@@ -25,3 +25,7 @@ unicode-general-category = "1"
 
 [dev-dependencies]
 libc = "0.2"
+
+[[test]]
+name = "pr_preparation"
+harness = false

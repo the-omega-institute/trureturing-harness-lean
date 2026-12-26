@@ -178,6 +178,10 @@ mod cold_support;
 mod publication_fixtures;
 
 #[cfg(verus_keep_ghost)]
+#[path = "../../tests/pr_preparation.rs"]
+mod pr_preparation_fixtures;
+
+#[cfg(verus_keep_ghost)]
 #[path = "../../tests/staged_compiler.rs"]
 mod staged_compiler_fixtures;
 

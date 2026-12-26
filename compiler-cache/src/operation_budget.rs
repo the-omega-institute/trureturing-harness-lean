@@ -3,57 +3,100 @@ pub fn output_until(
     command: &mut std::process::Command,
     until: std::time::Instant,
 ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
-    use rustix::process::{Pid, Signal, kill_process_group};
-    use std::io::Read;
+    const TIMEOUT: &str = "Release operation deadline exhausted";
+    if std::time::Instant::now() >= until {
+        return Err(TIMEOUT.into());
+    }
+    let (output, stopped) = capture(command, |_, complete| {
+        !complete && std::time::Instant::now() >= until
+    })?;
+    if stopped {
+        return Err(TIMEOUT.into());
+    }
+    Ok(output)
+}
+
+// A group leader can exit successfully while a helper still holds a pipe.
+// Keep it unreaped until both EOFs, and report forced stops separately from
+// the exit status. Only the caller decides which diagnostics may be exposed.
+#[cfg(not(verus_keep_ghost))]
+pub fn capture(
+    command: &mut std::process::Command,
+    mut stop: impl FnMut(std::time::Instant, bool) -> bool,
+) -> std::io::Result<(std::process::Output, bool)> {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+    use std::io::{ErrorKind, Read};
     use std::os::unix::process::CommandExt;
     use std::process::{Output, Stdio};
     use std::time::{Duration, Instant};
-    if Instant::now() >= until {
-        return Err("Release operation deadline exhausted".into());
-    }
+
     let mut child = command
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    fn drain(
-        mut reader: impl Read + Send + 'static,
-    ) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).map(|_| bytes)
-        })
-    }
-    let stdout = drain(child.stdout.take().expect("piped stdout"));
-    let stderr = drain(child.stderr.take().expect("piped stderr"));
-    loop {
-        // Retain the group leader until stdout closes. A helper can
-        // inherit the pipe and outlive gh, even after gh has exited.
-        let status = if stdout.is_finished() && stderr.is_finished() {
-            child.try_wait()?
-        } else {
-            None
+    let start = Instant::now();
+    let pid = Pid::from_child(&child);
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result: std::io::Result<_> = (|| {
+        let mut out = child.stdout.take().expect("piped stdout");
+        let mut err = child.stderr.take().expect("piped stderr");
+        fcntl_setfl(&out, OFlags::NONBLOCK)?;
+        fcntl_setfl(&err, OFlags::NONBLOCK)?;
+        // Read one chunk per pipe per turn. Neither continuous output nor a
+        // writer holding an inherited descriptor can block the stop check.
+        let mut buffer = [0; 32768];
+        let mut read = |pipe: &mut dyn Read, bytes: &mut Vec<u8>| -> std::io::Result<bool> {
+            match pipe.read(&mut buffer) {
+                Ok(0) => return Ok(true),
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+            Ok(false)
         };
-        if let Some(status) = status {
-            return Ok(Output {
-                status,
-                stdout: stdout
-                    .join()
-                    .map_err(|_| "Release stdout reader failed")??,
-                stderr: stderr
-                    .join()
-                    .map_err(|_| "Release stderr reader failed")??,
-            });
+        loop {
+            let sizes = (stdout.len(), stderr.len());
+            let out_done = read(&mut out, &mut stdout)?;
+            let err_done = read(&mut err, &mut stderr)?;
+            // Observe exit without freeing the group ID. A stop concurrent
+            // with both EOFs must still clean up helpers that closed stdio.
+            let complete = out_done
+                && err_done
+                && match waitid(WaitId::Pid(pid), options) {
+                    Ok(status) => status.is_some(),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+            if stop(start, complete) {
+                return Ok(true);
+            }
+            if complete {
+                return Ok(false);
+            }
+            if sizes == (stdout.len(), stderr.len()) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
-        if Instant::now() >= until {
-            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-            let _ = child.kill();
-            child.wait()?;
-            return Err("Release operation deadline exhausted".into());
-        }
-        std::thread::sleep(Duration::from_millis(1));
+    })();
+    if !matches!(result, Ok(false)) {
+        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = child.kill();
     }
+    let status = child.wait()?;
+    let stopped = result?;
+    Ok((
+        Output {
+            status,
+            stdout,
+            stderr,
+        },
+        stopped,
+    ))
 }
 
 #[cfg(verus_keep_ghost)]

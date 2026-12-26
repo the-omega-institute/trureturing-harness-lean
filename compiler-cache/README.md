@@ -260,10 +260,23 @@ inputs exit 2 with a `PR_CACHE_ERROR` diagnostic.
 
 Use `pack` for the same check after the producer has run. That operation
 accepts a matching merged PR and permits the preparation label to have been
-removed. The component reads GitHub metadata through `gh api`. Python 3
-enforces the existing 60-second deadline on each metadata read. The Verus
-proof covers PR eligibility and source attempt selection. Git, GitHub replies
-and JSON decoding provide the external observations.
+removed.
+
+The Rust command invokes `gh api` directly with closed stdin. Each request
+has its own 60 seconds from spawn to successful exit and both output streams
+closing. This limit is independent of the Release operation budget. A
+nonzero exit preserves the trimmed stderr diagnostic. A timeout preserves
+diagnostics read so far and reports the timeout, even if a helper holds a
+pipe after `gh` exits. On timeout, SIGINT or SIGTERM, the supervisor kills
+the request process group and waits for its direct child. It then propagates
+a received signal. A failed check stops before the packer can replace an
+existing preparation.
+
+Verus covers the deadline comparison, the decision to decode a completed
+reply, PR eligibility and source attempt selection. Process and pipe state,
+the clock, Git, GitHub replies and JSON decoding are external observations.
+The pack material observer and the separate adoption command still use
+Python 3.
 
 ### Pack the native PR preparation
 

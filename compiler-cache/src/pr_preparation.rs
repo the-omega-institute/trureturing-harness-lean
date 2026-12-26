@@ -44,9 +44,35 @@ pub fn source_attempt(
     same_run && same_attempt && pr_event && same_head && same_workflow
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (elapsed_ms >= 60000)))]
+pub fn expired(elapsed_ms: u128) -> bool {
+    elapsed_ms >= 60_000
+}
+
+pub enum Metadata {
+    Timeout,
+    Failed,
+    Decode,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Metadata::Timeout) == timed_out,
+    (result == Metadata::Failed) == (!timed_out && !success),
+    (result == Metadata::Decode) == (!timed_out && success)
+))]
+pub fn metadata(timed_out: bool, success: bool) -> Metadata {
+    if timed_out {
+        Metadata::Timeout
+    } else if success {
+        Metadata::Decode
+    } else {
+        Metadata::Failed
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{PrState, pr_state, source_attempt};
+    use super::{Metadata, PrState, expired, metadata, pr_state, source_attempt};
     use crate::{git, policy};
     use serde_json::{Value, json};
     use std::env;
@@ -54,6 +80,10 @@ pub mod runtime {
     use std::ffi::OsStr;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     type Outcome<T> = Result<T, Box<dyn Error>>;
     const WORKFLOW: &str = ".github/workflows/lean-cache-publish.yml";
@@ -132,23 +162,61 @@ pub mod runtime {
         policy::commit_id(value.as_bytes()) && value.bytes().any(|b| b != b'0')
     }
 
-    fn api(repo: &str, path: &str) -> Outcome<Value> {
-        // Keep the historical one-minute budget on each gh request. Python only supervises
-        // the external process and inherits its streams. Rust parses and checks the response.
-        let child = Command::new("python3").args(["-I", "-c",
-            "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=60).returncode)",
-            "gh", "api", &format!("repos/{repo}/{path}")]).output()?;
-        if !child.status.success() {
-            return Err(String::from_utf8_lossy(&child.stderr)
+    // Each invocation has one metadata phase. Defer termination only while
+    // the owned gh group needs cleanup, then restore normal signal behavior
+    // before any material observer runs.
+    struct Requests<'a> {
+        repo: &'a str,
+        pass_through: Arc<AtomicBool>,
+        signal: Arc<AtomicUsize>,
+    }
+
+    impl<'a> Requests<'a> {
+        fn new(repo: &'a str) -> Outcome<Self> {
+            let pass_through = Arc::new(AtomicBool::new(true));
+            let signal = Arc::new(AtomicUsize::new(0));
+            for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+                signal_hook::flag::register_conditional_default(sig, pass_through.clone())?;
+                signal_hook::flag::register_usize(sig, signal.clone(), sig as usize)?;
+            }
+            Ok(Self {
+                repo,
+                pass_through,
+                signal,
+            })
+        }
+
+        fn api(&self, path: &str) -> Outcome<Value> {
+            let mut command = Command::new("gh");
+            command.args(["api", &format!("repos/{}/{path}", self.repo)]);
+            self.pass_through.store(false, Ordering::SeqCst);
+            let response = crate::operation_budget::capture(&mut command, |start, _| {
+                self.signal.load(Ordering::SeqCst) != 0 || expired(start.elapsed().as_millis())
+            });
+            self.pass_through.store(true, Ordering::SeqCst);
+            let signal = self.signal.load(Ordering::SeqCst);
+            if signal != 0 {
+                signal_hook::low_level::emulate_default_handler(signal as i32)?;
+                return Err("GitHub metadata request interrupted".into());
+            }
+            let (output, stopped) = response?;
+            let diagnostic = || String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            match metadata(stopped, output.status.success()) {
+                Metadata::Decode => Ok(serde_json::from_slice(&output.stdout)?),
+                Metadata::Failed => Err(diagnostic().into()),
+                Metadata::Timeout => Err(format!(
+                    "{}\nGitHub metadata request timed out after 60 seconds",
+                    diagnostic()
+                )
                 .trim()
                 .to_owned()
-                .into());
+                .into()),
+            }
         }
-        Ok(serde_json::from_slice(&child.stdout)?)
     }
 
     fn require_ancestor(
-        repo: &str,
+        requests: &Requests,
         ancestor: &str,
         target: &str,
         reason: &'static str,
@@ -156,7 +224,7 @@ pub mod runtime {
         if ancestor == target {
             return Ok(());
         }
-        let history = api(repo, &format!("commits?sha={target}&per_page=100"))?;
+        let history = requests.api(&format!("commits?sha={target}&per_page=100"))?;
         let commits = history
             .as_array()
             .ok_or("commit history does not bind the protected target")?;
@@ -167,7 +235,7 @@ pub mod runtime {
         if commits.iter().any(|c| c["sha"] == ancestor) {
             return Ok(());
         }
-        let comparison = api(repo, &format!("compare/{ancestor}...{target}"))?;
+        let comparison = requests.api(&format!("compare/{ancestor}...{target}"))?;
         require(comparison["merge_base_commit"]["sha"] == ancestor, reason)
     }
 
@@ -224,7 +292,8 @@ pub mod runtime {
             "foreign source repository",
         )?;
         let branch = reference.strip_prefix("refs/heads/").unwrap();
-        let target = api(repo, &format!("branches/{}", branch.replace('/', "%2F")))?;
+        let requests = Requests::new(repo)?;
+        let target = requests.api(&format!("branches/{}", branch.replace('/', "%2F")))?;
         require(
             target["protected"] == true,
             "producer target is not protected",
@@ -234,13 +303,13 @@ pub mod runtime {
             .filter(|v| policy::commit_id(v.as_bytes()))
             .ok_or("protected target has no commit identity")?;
         require_ancestor(
-            repo,
+            &requests,
             field("base"),
             target_head,
             "B is not in the target history",
         )?;
 
-        let pr = api(repo, &format!("pulls/{}", field("pr")))?;
+        let pr = requests.api(&format!("pulls/{}", field("pr")))?;
         require(
             pr["number"].is_u64() && same_id(&pr["number"], field("pr")),
             "source PR identity differs",
@@ -268,14 +337,11 @@ pub mod runtime {
             PrState::LabelRemoved => return Err("PR is no longer opted-in for preparation".into()),
             PrState::Eligible => {}
         }
-        let attempt = api(
-            repo,
-            &format!(
-                "actions/runs/{}/attempts/{}",
-                field("source_run"),
-                field("source_attempt")
-            ),
-        )?;
+        let attempt = requests.api(&format!(
+            "actions/runs/{}/attempts/{}",
+            field("source_run"),
+            field("source_attempt")
+        ))?;
         require(
             source_attempt(
                 same_id(&attempt["id"], field("source_run")),
@@ -287,7 +353,7 @@ pub mod runtime {
             "source run does not bind the PR head and workflow",
         )?;
         require_ancestor(
-            repo,
+            &requests,
             &sha,
             target_head,
             "workflow runtime is outside target history",

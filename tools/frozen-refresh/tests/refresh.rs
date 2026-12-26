@@ -203,8 +203,9 @@ fn worker_args(root: &Path, args: &[String], targets: &str) {
             "run",
         ]);
     }
+    let supervisor = env::var("DRIVER").unwrap();
     expected.extend([
-        "tools/scripts/report/report-supervisor.sh",
+        supervisor.as_str(),
         "--role",
         "lean-producer",
         "--lean-slot",
@@ -242,15 +243,38 @@ fn worker_args(root: &Path, args: &[String], targets: &str) {
     assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
     assert!(env::var_os(PRODUCER).is_none());
     fs::write("last report", report.to_str().unwrap()).unwrap();
+    if let Some(mode) = env::var_os("SUPERVISE") {
+        // The activation double has verified the entire command. Now
+        // re-enter the candidate driver with or without delegated admission.
+        let mut child = Command::new(&supervisor);
+        child.args(["--role", "lean-producer"]);
+        if mode == "delegated" {
+            child.arg("--lean-slot");
+        }
+        let status = child
+            .arg("--")
+            .args(&args[args.len() - 4..])
+            .status()
+            .unwrap();
+        process::exit(status.code().unwrap());
+    }
     // Even a late diagnostic failure can leave a complete report.
     if env::var("FAIL").unwrap() == "1:report"
         && env::var_os("ROLLBACK_FAILED").is_some()
         && report.is_file()
     {
-        let backup = dir.join(".previous-attempt/raw-lean-report.json");
+        // A real failed final install leaves the old report in place.
+        // Model the publisher's failed restoration of the provenance file.
+        let sidecar = dir.join("report.json.provenance.json");
+        let backup = dir.join(".previous-attempt/raw-lean-report.json.provenance.json");
         fs::create_dir(backup.parent().unwrap()).unwrap();
-        fs::rename(&report, backup).unwrap();
+        fs::hard_link(&sidecar, &backup).unwrap();
+        fs::remove_file(&sidecar).unwrap();
+        fs::create_dir(&sidecar).unwrap();
+        assert!(fs::rename(&backup, &sidecar).is_err());
+        return;
     }
+    fs::write(dir.join("report.json.provenance.json"), targets).unwrap();
     fs::write(report, targets).unwrap();
 }
 
@@ -387,6 +411,7 @@ fn shim(tool: &str, args: &[String]) {
     trace(step);
     let index = calls
         .lines()
+        .filter(|line| *line != "native worker")
         .count()
         .checked_sub(if selected { 1 + BINDINGS.len() } else { 1 })
         .expect("missing pin");
@@ -541,8 +566,10 @@ fn invoke(root: &Path, cmd: &mut Command, expected: &[&str], status: i32) -> Out
         let parent = Path::new(&path).parent().unwrap();
         if cmd.get_envs().any(|(name, _)| name == "ROLLBACK_FAILED") {
             assert_eq!(parent.parent().unwrap(), root.join("temp files"));
-            let prior =
-                fs::read_to_string(parent.join(".previous-attempt/raw-lean-report.json")).unwrap();
+            let prior = fs::read_to_string(
+                parent.join(".previous-attempt/raw-lean-report.json.provenance.json"),
+            )
+            .unwrap();
             assert_eq!(
                 prior,
                 (0..32)
@@ -550,7 +577,8 @@ fn invoke(root: &Path, cmd: &mut Command, expected: &[&str], status: i32) -> Out
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            assert_eq!(fs::read_to_string(&path).unwrap(), "D5.A32");
+            assert_eq!(fs::read_to_string(&path).unwrap(), prior);
+            assert!(parent.join("report.json.provenance.json").is_dir());
             fs::remove_dir_all(parent).unwrap();
         }
         assert!(!parent.exists(), "{path}");
@@ -790,9 +818,81 @@ fn route_batches(
     );
 }
 
+// The candidate traverses both invocations. No staged supervisor or
+// script is installed. The exact selected worker and profile are doubles.
+fn supervised(root: &Path, source: &str, delegated: bool, code: i32) {
+    let pool = root.join("supervision");
+    let mut cmd = command(root);
+    configured(&mut cmd, root);
+    cmd.env_remove("STRATALINT_SCOPED_REPORT_DRIVER")
+        .env_remove("STRATALINT_REPORT_FACT_SELECTION")
+        .env("CASE", if delegated { "plain" } else { "slot" })
+        .env("SUPERVISE", if delegated { "delegated" } else { "held" })
+        .env("STRATALINT_SUPERVISOR_ROOT", &pool)
+        .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs")
+        .env("SOURCES", source)
+        .env("EXPECTED_DLL", root.join(DEFAULT_DLL))
+        .env("WORKER_EXIT", code.to_string());
+    if delegated {
+        cmd.env_remove("LAKE_BIN");
+    } else {
+        cmd.env("LAKE_BIN", root.join("lake path"));
+    }
+    let mut calls = vec!["pin"];
+    calls.extend(BINDINGS);
+    calls.extend(["prepare", "report", "native worker"]);
+    if code == 0 {
+        calls.push("align");
+    }
+    write(&state(root, source), "original");
+    let result = invoke(root, &mut cmd, &calls, i32::from(code != 0));
+    let err = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(
+        err.matches("RESOURCE_OBSERVATION stage=report-supervisor-lean-producer ")
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(
+        fs::read_to_string(state(root, source)).unwrap(),
+        if code == 0 { "aligned" } else { "original" }
+    );
+    if code != 0 {
+        assert!(
+            err.ends_with(&format!("FROZEN_REFRESH_FAILED exit={code}\n")),
+            "{err}"
+        );
+    }
+    for dir in ["runs", "slots"] {
+        assert_eq!(fs::read_dir(pool.join(dir)).unwrap().count(), 0);
+    }
+}
+
 fn main() {
     let args: Vec<_> = env::args().collect();
     let tool = Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
+    if tool == "ps" {
+        assert_eq!(args[2], "lstart=");
+        println!("Thu Jan 1 00:00:00 2026");
+        return;
+    }
+    if tool == PREPARE && env::var_os("SUPERVISE").is_some() {
+        trace("native worker");
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[1], "produce-scoped-report");
+        assert_eq!(args[2], "D5.Selected");
+        let pool = PathBuf::from(env::var_os("STRATALINT_SUPERVISOR_ROOT").unwrap());
+        assert_eq!(
+            pool.join("slots/slot-1.lock/owner").is_file(),
+            env::var("SUPERVISE").unwrap() == "delegated"
+        );
+        assert!(env::temp_dir().starts_with(pool.join("runs")));
+        assert_eq!(env::var("LC_ALL").unwrap(), "C");
+        assert!(env::var_os(PRODUCER).is_none());
+        fs::write(Path::new(&args[3]).join("report.json"), &args[2]).unwrap();
+        process::exit(env::var("WORKER_EXIT").unwrap().parse().unwrap());
+    }
     if matches!(
         tool,
         PREPARE | REPORTER | "trureturing-scoped-report" | "B54 runtime"
@@ -814,7 +914,7 @@ fn main() {
     for name in ["lakefile.toml", "lean-toolchain"] {
         write(&root.join(name), "");
     }
-    for name in ["python3", "bash", "mise", "dotnet"] {
+    for name in ["python3", "bash", "mise", "dotnet", "ps"] {
         symlink(env::current_exe().unwrap(), root.join("bin").join(name)).unwrap();
     }
     validation(root);
@@ -829,10 +929,17 @@ fn main() {
     write(&state(root, &one[0]), "original");
     // A preparer that rejects the new worker command must stop alignment,
     // even when the supervisor has left a report in the batch.
+    route_batches(root, &one, true, Some((0, "report", 2)), "plain");
     route_batches(root, &one, true, Some((0, "report", 64)), "plain");
     route_batches(root, &one, true, None, "plain");
+    for code in [19, 0] {
+        supervised(root, &one[0], true, code);
+    }
     let slot = root.join("Meta/lean-report-slot/mise.toml");
     write(&slot, "configured");
+    for code in [19, 0] {
+        supervised(root, &one[0], false, code);
+    }
     for route in ["slot", "empty facts", "facts", "driver", "empty driver"] {
         route_batches(root, &one, false, None, route);
     }

@@ -6,11 +6,9 @@ publish = false
 
 [dependencies]
 tempfile = "3"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-
-[dev-dependencies]
-rustix = { version = "1", features = ["process"] }
+libc = "0.2"
 
 [[test]]
 name = "refresh"
@@ -22,6 +20,11 @@ harness = false
 
 [[test]]
 name = "membership"
+harness = false
+
+[[test]]
+name = "supervisor"
+path = "tests/supervisor.rs"
 harness = false
 
 [lints.rust]

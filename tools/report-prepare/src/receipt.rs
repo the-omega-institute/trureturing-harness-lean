@@ -73,6 +73,13 @@ impl Snapshot {
             .ok_or_else(|| "missing program input".into())
     }
 
+    pub(crate) fn includes(&self, file: &fs::Metadata) -> bool {
+        self.0
+            .values()
+            .flatten()
+            .any(|stamp| (stamp.0, stamp.1) == (file.dev(), file.ino()))
+    }
+
     pub(crate) fn unchanged(&self) -> Result<()> {
         for (path, seen) in &self.0 {
             match Stamp::of(path) {

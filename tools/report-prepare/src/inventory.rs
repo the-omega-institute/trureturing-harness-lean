@@ -27,7 +27,7 @@ pub fn registered_component(component: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use filesystem::{load, Inventory, Object};
+pub use filesystem::{check_outputs, load, Inventory, Object};
 
 #[cfg(not(verus_keep_ghost))]
 mod filesystem {
@@ -343,9 +343,8 @@ mod filesystem {
         }
     }
 
-    pub fn load(host: &Path) -> io::Result<Inventory> {
-        let host = host.canonicalize()?;
-        let root = open(&host, DIRECTORY, Mode::empty())?;
+    fn declaration(host: &Path) -> io::Result<(OwnedFd, Object<Declaration>)> {
+        let root = open(host, DIRECTORY, Mode::empty())?;
         regular_at(&root, DECLARATION.as_ref(), DECLARATION)?;
         let mut declaration = File::from(openat(
             &root,
@@ -374,6 +373,66 @@ mod filesystem {
         {
             paths.validate()?;
         }
+        Ok((root, d))
+    }
+
+    // Check prospective names as well as present files. An absent optional
+    // match can invalidate this very capture when the report is installed.
+    pub fn check_outputs(
+        host: &Path,
+        outputs: &[std::path::PathBuf],
+        folds: impl Fn() -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let relative: Vec<_> = outputs
+            .iter()
+            .filter_map(|p| p.strip_prefix(host).ok())
+            .collect();
+        if relative.is_empty() {
+            return Ok(());
+        }
+        let (_, d) = declaration(host)?;
+        for paths in [
+            &d.config_inputs,
+            &d.producer_scopes.lean_report,
+            &d.inspector_sources,
+            &d.report_modules,
+        ]
+        .into_iter()
+        .chain(d.dependency_sources.as_ref())
+        {
+            let excludes = paths
+                .exclude
+                .iter()
+                .map(|p| glob(p))
+                .collect::<io::Result<Vec<_>>>()?;
+            for item in &paths.include {
+                let pattern = glob(&item.pattern)?;
+                for path in &relative {
+                    let name = path.as_os_str().as_bytes();
+                    // Literal registrations use filesystem lookup. Glob
+                    // matches use the actual directory entries, byte for byte.
+                    let alias = !item.pattern.contains('*')
+                        && name != item.pattern.as_bytes()
+                        && name.eq_ignore_ascii_case(item.pattern.as_bytes())
+                        && folds()?;
+                    let observed = if alias { item.pattern.as_bytes() } else { name };
+                    if pattern.is_match(observed)
+                        && !excludes.iter().any(|re| re.is_match(observed))
+                    {
+                        return Err(invalid(format!(
+                            "report destination is a registered input: {}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load(host: &Path) -> io::Result<Inventory> {
+        let host = host.canonicalize()?;
+        let (root, d) = declaration(&host)?;
         let config = d.config_inputs.files(&host, &root)?;
         if let Some(e) = &d.report_execution {
             if e.toolchain != "lean-toolchain"

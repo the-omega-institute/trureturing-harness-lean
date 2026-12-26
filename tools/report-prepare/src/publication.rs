@@ -3,7 +3,7 @@
 #![cfg(not(verus_keep_ghost))]
 use crate::aggregate::{BUNDLE, RAW};
 use crate::receipt::{Result, Snapshot};
-use crate::{policy, stage};
+use crate::{inventory, policy, stage};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
@@ -28,6 +28,17 @@ fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
+// Probe only for ambiguous spellings, on the batch filesystem itself.
+fn folds_case(dir: &Path) -> io::Result<bool> {
+    let probe = tempfile::Builder::new().prefix(".case-").tempfile_in(dir)?;
+    let upper = probe.path().file_name().unwrap().to_ascii_uppercase();
+    match dir.join(upper).metadata() {
+        Ok(m) => Ok(same(&m, &probe.as_file().metadata()?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 // A reserved symlink may begin resolving only when we create an output.
 // Follow its final links relative to each physical parent. Let the OS
 // resolve directory links and '..', including on case-insensitive volumes.
@@ -40,16 +51,22 @@ fn points_into_batch(mut path: PathBuf, dir: &fs::Metadata) -> Result<bool> {
                 let Some(leaf) = path.file_name() else {
                     return Ok(false);
                 };
-                if !(0..BUNDLE.len())
-                    .any(|i| leaf.eq_ignore_ascii_case(target(Path::new(""), i).as_os_str()))
-                {
+                let Some(name) = (0..BUNDLE.len())
+                    .map(|i| target(Path::new(""), i))
+                    .find(|name| leaf.eq_ignore_ascii_case(name.as_os_str()))
+                else {
                     return Ok(false);
-                }
-                return match parent.metadata() {
-                    Ok(m) => Ok(same(&m, dir)),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-                    Err(e) => Err(e.into()),
                 };
+                match parent.metadata() {
+                    Ok(m) if !same(&m, dir) => return Ok(false),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                    Ok(_) => (),
+                }
+                if name == Path::new(leaf) {
+                    return Ok(true);
+                }
+                return Ok(folds_case(parent)?);
             }
             Err(e) => return Err(e.into()),
         }
@@ -143,9 +160,11 @@ pub(super) fn run(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> R
     if !check(dir, &host, &parent)? {
         return Err("scoped output aliases the canonical report or receipt".into());
     }
+    let outputs: Vec<_> = (0..BUNDLE.len()).map(|i| target(dir, i)).collect();
+    inventory::check_outputs(&host, &outputs, || folds_case(dir))?;
     let mut observed = Snapshot::default();
-    for i in 0..BUNDLE.len() {
-        observed.track_optional(&target(dir, i))?;
+    for path in &outputs {
+        observed.track_optional(path)?;
     }
     let (temp, mut accepted) = stage::validate(roots, discovery, work, dir)?;
     let staged = temp.path();
@@ -158,6 +177,7 @@ pub(super) fn run(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> R
     if stage::fingerprints(staged)? != accepted {
         return Err("publication snapshot changed after normalization".into());
     }
+    inventory::check_outputs(&host, &outputs, || folds_case(dir))?;
     if !policy::batch_candidate(observed.unchanged().is_ok(), !check(dir, &host, &parent)?) {
         return Err("changed or protected batch destination".into());
     }
@@ -186,6 +206,13 @@ mod tests {
             assert!(!check(&dir, &host, &parent).unwrap());
             fs::remove_file(&next).unwrap();
         }
+        symlink("batch/REPORT.JSON", host.join("next")).unwrap();
+        fs::write(dir.join("lower"), "").unwrap();
+        let folds = dir.join("LOWER").exists();
+        assert_eq!(folds_case(&dir).unwrap(), folds);
+        assert_eq!(check(&dir, &host, &parent).unwrap(), !folds);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_file(host.join("next")).unwrap();
         symlink("batch/other", host.join("next")).unwrap();
         assert!(check(&dir, &host, &parent).unwrap());
         fs::rename(&dir, host.join("prior")).unwrap();

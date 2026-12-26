@@ -1168,6 +1168,34 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     let mut count = 0;
     let mut run = |case: &str, calls: &str, code: i32| {
         fixture(root, "");
+        if matches!(
+            case,
+            "registered output" | "optional output" | "excluded output"
+        ) {
+            let mut manifest = registration();
+            let present = case == "registered output";
+            let name = if present {
+                "private batch/report.json"
+            } else {
+                "private batch/*.sha256"
+            };
+            manifest["config_inputs"]["include"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"pattern":name,"optional":!present}));
+            if present {
+                fs::write(target(""), "original").unwrap();
+            } else {
+                if target(".sha256").exists() {
+                    fs::remove_file(target(".sha256")).unwrap();
+                }
+                if case == "excluded output" {
+                    manifest["config_inputs"]["exclude"] =
+                        json!(["private batch/report.json.sha256"]);
+                }
+            }
+            fs::write(root.join("lean-report-inputs.json"), manifest.to_string()).unwrap();
+        }
         let zip = bundle(&first, case);
         fs::write(work.join(RESULT), first.to_string()).unwrap();
         fs::write(work.join(ARCHIVE), &zip).unwrap();
@@ -1223,6 +1251,9 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
             calls,
             "{case} {err}"
         );
+        if matches!(case, "registered output" | "optional output") {
+            assert!(err.contains("registered input"), "{err}");
+        }
         assert_eq!(fs::read(&old_stage).unwrap(), b"never consume");
         if case == "dangling seed" {
             assert!(seed.is_symlink() && !seed.exists());
@@ -1290,6 +1321,9 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     ] {
         run(case, "CV", 2);
     }
+    run("registered output", "", 2);
+    run("optional output", "", 2);
+    run("excluded output", "CV", 0);
     run("restored", "CV", 0);
     println!("publication: {count} cases passed");
 }

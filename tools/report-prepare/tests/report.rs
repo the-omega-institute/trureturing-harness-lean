@@ -1470,6 +1470,25 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
         match case {
             "malformed work" => activity.write_all(b"{}\n").unwrap(),
             "malformed UTF8" => activity.write_all(b"\xff").unwrap(),
+            "missing discovery" => {
+                writeln!(activity, "{}", json!({"operation":"discover"})).unwrap()
+            }
+            "lake classified" | "reader restored" => {
+                for name in ["Helper", "D5.A", "Helper"] {
+                    writeln!(
+                        activity,
+                        "{}",
+                        json!({"operation":"discover","module":name})
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    activity,
+                    "{}",
+                    json!({"operation":"extract","module":"D5.A"})
+                )
+                .unwrap();
+            }
             "missing name" => writeln!(activity, "{}", json!({"operation":"extract"})).unwrap(),
             "warm" => (),
             _ => {
@@ -1766,6 +1785,13 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             "explicit lake" => {
                 cmd.env("PATH", &search);
             }
+            "reader missing" | "reader redirected" | "reader restored" | "lake classified"
+            | "missing discovery" => {
+                cmd.env("STRATALINT_SCOPED_REPORT_DRIVER", "lake").env(
+                    "STRATALINT_REPORT_FACT_SELECTION",
+                    root.join("no such manifest"),
+                );
+            }
             "invalid lake" => {
                 cmd.env("LAKE_BIN", root.join("not executable/lake"))
                     .env("PATH", &search);
@@ -1805,7 +1831,12 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
             name.to_str().unwrap().starts_with("report.json")
         }));
         if code == 0 {
-            let expected = if case == "warm" {
+            let expected = if matches!(case, "lake classified" | "reader restored") {
+                json!({"classified_module_names":["D5.A","Helper"],"classified_modules":2,
+                    "compile_observation":"lake-build-captions",
+                    "compiled_module_names":["D5.A","Helper","app"],"compiled_modules":3,
+                    "extracted_module_names":["D5.A"],"extracted_modules":1,"selected_modules":1})
+            } else if case == "warm" {
                 json!({"compiled_module_names":[],"compiled_modules":0,"extracted_module_names":[],"extracted_modules":0,"selected_modules":1})
             } else {
                 json!({"compiled_module_names":["D5.A","Helper","app"],"compiled_modules":3,"extracted_module_names":["D5.A"],"extracted_modules":1,"selected_modules":1})
@@ -1863,6 +1894,7 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                 "malformed work"
                     | "malformed UTF8"
                     | "missing name"
+                    | "missing discovery"
                     | "bad output"
                     | "summary blocked"
                     | "registered summary"
@@ -1922,6 +1954,17 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     run("lake path", all, 0);
     run("empty lake", all, 0);
     run("explicit lake", all, 0);
+    let reader = root.join("fixed/trureturing-compiler-publication");
+    let alias = root.join("bad/trureturing-compiler-publication");
+    fs::rename(&reader, &alias).unwrap();
+    run("reader missing", "", 2);
+    symlink(&alias, &reader).unwrap();
+    run("reader redirected", "", 2);
+    fs::remove_file(&reader).unwrap();
+    fs::rename(&alias, &reader).unwrap();
+    run("reader restored", all, 0);
+    run("missing discovery", all, 2);
+    run("lake classified", all, 0);
     for case in [
         "invalid lake",
         "relative lake",

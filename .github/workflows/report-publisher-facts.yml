@@ -81,7 +81,7 @@ jobs:
           cargo +1.95.0 build --locked --release --manifest-path "$manifest"
           cargo +1.95.0 test --locked --release --manifest-path "$manifest"
           "$CARGO_TARGET_DIR/release/package-report-publisher" "$RUNNER_TEMP/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz"
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
         if: matrix.platform != 'linux-aarch64'
         with:
           version: 2026.11.12

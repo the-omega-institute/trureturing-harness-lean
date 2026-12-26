@@ -134,7 +134,7 @@ jobs:
             cmp "$originals/$version.help" "$profiles/$version.help"
             echo "Matched $file on $PLATFORM"
           done < tools/compiled-judge-runtime/profile-inputs.tsv
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01
         if: matrix.platform != 'linux-aarch64'
         with:
           version: 2026.11.12

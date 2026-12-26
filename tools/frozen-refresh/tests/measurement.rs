@@ -14,6 +14,15 @@ const REQUEST: &str = "module names.json";
 const RESPONSE: &str = "results/measured response.json";
 const VERSION: &str = "0.1.0-alpha.66.pr.839.from.526";
 
+fn record(call: &[u8]) {
+    fs::OpenOptions::new()
+        .append(true)
+        .open("calls")
+        .unwrap()
+        .write_all(call)
+        .unwrap();
+}
+
 fn mise(args: &[String]) {
     let root = env::current_dir().unwrap();
     assert_eq!(root, Path::new(&env::var_os("ROOT").unwrap()));
@@ -32,7 +41,7 @@ fn mise(args: &[String]) {
                 r#"tools."http:trureturing-compiled-judge-runtime".version"#,
             ]
         );
-        fs::write("calls", "pin").unwrap();
+        record(b"pin");
         eprintln!("private config diagnostic");
         if mode == "empty" {
             println!("   ");
@@ -71,12 +80,7 @@ fn mise(args: &[String]) {
         fs::read_to_string(REQUEST).unwrap(),
         env::var("INPUT").unwrap()
     );
-    fs::OpenOptions::new()
-        .append(true)
-        .open("calls")
-        .unwrap()
-        .write_all(b",reader")
-        .unwrap();
+    record(b",reader");
     if mode != "absent" {
         fs::write(stage, env::var("RAW").unwrap()).unwrap();
     }
@@ -96,7 +100,15 @@ fn check(root: &Path, input: &str, raw: &str, mode: &str, code: i32, expected: &
     } else {
         fs::write(&request, input).unwrap();
     }
-    fs::write(root.join(RESPONSE), "prior").unwrap();
+    let destination = root.join(RESPONSE);
+    let prior = if mode == "rename" {
+        fs::remove_file(&destination).unwrap();
+        fs::create_dir(&destination).unwrap();
+        destination.join("prior")
+    } else {
+        destination.clone()
+    };
+    fs::write(&prior, "prior").unwrap();
     fs::write(root.join("calls"), "").unwrap();
     let driver = env::var_os("FROZEN_REFRESH_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-frozen-refresh").into());
@@ -134,17 +146,17 @@ fn check(root: &Path, input: &str, raw: &str, mode: &str, code: i32, expected: &
             assert_eq!(err, "reader diagnostic\n");
         }
     }
-    assert_eq!(
-        fs::read_to_string(root.join(RESPONSE)).unwrap(),
-        expected,
-        "{mode}"
-    );
+    assert_eq!(fs::read_dir(root.join("results")).unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(&prior).unwrap(), expected, "{mode}");
+    if mode == "rename" {
+        fs::remove_file(prior).unwrap();
+        fs::remove_dir(destination).unwrap();
+    }
     if mode == "no request" {
         assert!(!request.try_exists().unwrap());
     } else {
         assert_eq!(fs::read_to_string(request).unwrap(), input);
     }
-    assert_eq!(fs::read_dir(root.join("results")).unwrap().count(), 1);
 }
 
 fn main() {
@@ -176,11 +188,14 @@ fn main() {
         ("absent", "", 1),
         ("truncated", "[{", 1),
         ("invalid shape", "[{},1]", 1),
+        ("rename", "[]", 1),
     ] {
         check(&root, input, raw, mode, code, "prior");
     }
     // Module identity and completeness are checked by the ledger after this call.
-    check(&root, input, "[]", "restored", 0, "[]\n");
+    check(&root, input, "[]", "empty batch", 0, "[]\n");
+    let restored = "[{\"module\":\"D5.A\",\"strictEligible\":true,\"declarations\":[]}]\n";
+    check(&root, input, restored, "restored", 0, restored);
     let pair = r#"["D5.A","D5.B"]"#;
     for source in ["D5Checks", "OmegaChecks"] {
         let dir = root.join("src").join(source);
@@ -194,7 +209,11 @@ fn main() {
             let rows = format!(r#"[{{"module":"D5.A","strictEligible":true}},{invalid}]"#);
             check(&root, pair, &rows, "unpaired", 1, "prior");
         }
-        let valid = "[{\"module\":\"D5.A\",\"strictEligible\":false},{\"module\":\"D5.B\",\"strictEligible\":true}]\n";
+        let valid = concat!(
+            r#"[{"module":"D5.A","strictEligible":false,"declarations":[]},"#,
+            r#"{"module":"D5.B","strictEligible":true,"declarations":[]}]"#,
+            "\n",
+        );
         check(&root, pair, valid, "paired", 0, valid);
         fs::remove_file(dir.join("portable.py")).unwrap();
     }
@@ -205,7 +224,7 @@ fn main() {
             .iter()
             .map(|name| {
                 serde_json::json!({
-                    "module": name,"strictEligible":true,"declarations":[], "mathlibOnly":[name]
+                    "module": name, "strictEligible": false, "declarations": [], "mathlibOnly": [name]
                 })
             })
             .collect();

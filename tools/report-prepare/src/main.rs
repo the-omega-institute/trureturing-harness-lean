@@ -26,6 +26,7 @@ mod scope;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/scope_targets.rs"]
 mod scope_targets;
+mod stage;
 mod writer;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/writer.rs"]
@@ -163,6 +164,15 @@ fn main() {
         third.as_deref(),
         args.next(),
     ) {
+        (Some("stage-scoped-report"), Some(roots), Some(dir), Some(work))
+            if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
+        {
+            stage::run(
+                roots,
+                std::path::Path::new(dir),
+                std::path::Path::new(&work),
+            )
+        }
         (Some("build-scoped-reports"), Some(roots), Some(dir), Some(work))
             if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
         {
@@ -204,7 +214,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK");
             std::process::exit(64);
         }
     };
@@ -214,7 +224,12 @@ fn main() {
             use std::io::Write;
             let label = if matches!(
                 first.as_deref().and_then(std::ffi::OsStr::to_str),
-                Some("discover-report-scope" | "build-scoped-reports" | "aggregate-scoped-reports")
+                Some(
+                    "discover-report-scope"
+                        | "build-scoped-reports"
+                        | "aggregate-scoped-reports"
+                        | "stage-scoped-report"
+                )
             ) {
                 "lean-report-scoped"
             } else {

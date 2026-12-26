@@ -3998,6 +3998,35 @@
       }
     },
     {
+      "path": "tools/report-prepare/src/stage.rs",
+      "owner": "report-prepare",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-prepare.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-prepare-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-prepare/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-prepare/src/main.rs",
+            "operation": "verify.report-prepare-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/report-prepare/src/materials.rs",
       "owner": "report-prepare",
       "surface": "product",

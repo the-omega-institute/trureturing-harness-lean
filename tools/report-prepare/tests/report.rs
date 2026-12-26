@@ -257,7 +257,12 @@ fn child(case: &str) {
     let path = PathBuf::from(env::args_os().next().unwrap());
     let mut calls = File::options().append(true).open("calls").unwrap();
     if path == root.join("fixed").join(SELECTOR) {
-        let second = fs::read("calls").unwrap() == b"CB";
+        if env::args().nth(1).as_deref() == Some("--verify-captured-inputs") {
+            calls.write_all(b"V").unwrap();
+            return verify_inputs(case, &root);
+        }
+        let second =
+            root.join("work/scoped-report.zip").exists() || fs::read("calls").unwrap() == b"CB";
         calls.write_all(b"C").unwrap();
         capture(&root, case, second);
     } else {
@@ -461,4 +466,281 @@ fn main() {
     }
     run("restored", "CBC", 0);
     println!("report: {count} cases passed");
+    stage_cases(&root, &binary, &guard, &root.join(format!("past-{count}")));
+}
+
+const RAW: &str = "raw-lean-report.json";
+const ARCHIVE: &str = "scoped-report.zip";
+const SUFFIXES: [&str; 5] = [
+    "",
+    ".sha256",
+    ".input.attestation",
+    ".provenance.json",
+    ".materials.zip",
+];
+
+fn bundle(inputs: &Value, case: &str) -> Vec<u8> {
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+    let origin = json!({"module":"D5.A","report_sha256":"a".repeat(64),"producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64),"input_projection":{"module":"D5.A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
+    let mut record = json!({"schema":"stratalint-scoped-lean-report-provenance-v1","report_sha256":"f".repeat(64),"inputs":inputs,"module_origins":{"D5.A":origin}});
+    match case {
+        "schema" => record["schema"] = json!("bad"),
+        "missing schema" => {
+            record.as_object_mut().unwrap().remove("schema");
+            record["other"] = json!(true);
+        }
+        "protected" => record["protected_facts"] = json!(true),
+        "alien" => record["module_origins"] = json!({"Other":origin}),
+        "missing origin" => record["module_origins"] = json!({}),
+        "extra origin" => record["module_origins"]["Other"] = origin,
+        "different origin" => record["module_origins"]["D5.A"]["module"] = json!("Other"),
+        "malformed hash" => record["report_sha256"] = json!("invalid"),
+        "different recorded" => record["inputs"]["files"]["D5/A.lean"] = json!("e".repeat(64)),
+        _ => (),
+    }
+    let mut zip = ZipWriter::new(io::Cursor::new(vec![]));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for suffix in SUFFIXES {
+        if case == "missing" && suffix == ".sha256" {
+            continue;
+        }
+        let name = if case == "substituted" && suffix == ".sha256" {
+            "../escape".into()
+        } else {
+            format!("{RAW}{suffix}")
+        };
+        zip.start_file(name, options).unwrap();
+        match suffix {
+            ".provenance.json" if case == "broken" => zip.write_all(b"bad").unwrap(),
+            ".provenance.json" => serde_json::to_writer(&mut zip, &record).unwrap(),
+            ".materials.zip" if case == "empty" => (),
+            ".input.attestation" if case == "rejected attestation" => {
+                zip.write_all(b"bad").unwrap()
+            }
+            _ => zip
+                .write_all(format!("private{suffix}").as_bytes())
+                .unwrap(),
+        }
+    }
+    if case == "extra" {
+        zip.start_file("extra", options).unwrap();
+    }
+    let mut bytes = zip.finish().unwrap().into_inner();
+    let pos = bytes.windows(4).position(|s| s == b"PK\x01\x02").unwrap();
+    match case {
+        "crc" => {
+            bytes[14] ^= 1;
+            bytes[pos + 16] ^= 1;
+        }
+        "local name" => bytes[30] ^= 1,
+        "symlink" => bytes[pos + 38..pos + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes()),
+        "truncated" => bytes.truncate(bytes.len() - 12),
+        _ => (),
+    }
+    bytes
+}
+
+fn verify_inputs(case: &str, root: &Path) {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    assert_eq!(args.len(), 3);
+    assert_eq!(args[1], "--");
+    let report = Path::new(&args[2]);
+    assert_eq!(report.file_name().unwrap(), RAW);
+    let dir = report.parent().unwrap();
+    let work = root.join("work");
+    assert_eq!(dir.parent().unwrap(), work);
+    let observed: Value = serde_json::from_slice(&fs::read(work.join(RESULT)).unwrap()).unwrap();
+    let data: Value = serde_json::from_reader(io::stdin()).unwrap();
+    assert_eq!(
+        data,
+        json!({"inputs":observed,"expected":observed,"current":observed,
+        "report_sha256":"f".repeat(64),"schema":"stratalint-scoped-lean-report-provenance-v1"})
+    );
+    assert_eq!(fs::read(report).unwrap(), b"private");
+    if fs::read(dir.join(format!("{RAW}.input.attestation"))).unwrap() == b"bad" {
+        eprintln!("rejected attestation");
+        process::exit(2);
+    }
+    match case {
+        "staged mutation" => {
+            fs::write(dir.join(format!("{RAW}.materials.zip")), b"changed").unwrap()
+        }
+        "changed file set" => fs::write(dir.join("extra"), b"unexpected").unwrap(),
+        "changed capture" => fs::write(work.join(RESULT), "{}").unwrap(),
+        "changed ZIP" => fs::write(work.join(ARCHIVE), "changed").unwrap(),
+        "changed discovery" => fs::write(root.join("discovery").join(UTILITY), "[]").unwrap(),
+        "race" => fs::write(work.join("staged"), "keep").unwrap(),
+        "signal" => kill_process(getpid(), Signal::TERM).unwrap(),
+        "extra output" => println!("extra"),
+        "no newline" => {
+            print!("accepted");
+            return;
+        }
+        "no reply" => return,
+        _ => (),
+    }
+    println!("accepted");
+    if case == "failed acknowledgement" {
+        io::stdout().flush().unwrap();
+        eprintln!("verification failed");
+        process::exit(19);
+    }
+}
+
+fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
+    let first: Value = serde_json::from_slice(&fs::read(initial.join(RESULT)).unwrap()).unwrap();
+    let work = root.join("work");
+    let mut count = 0;
+    let mut run = |case: &str, calls: &str, code: i32| {
+        fixture(root, "");
+        fs::create_dir(&work).unwrap();
+        let output = work.join("staged");
+        let mut observed = first.clone();
+        if case == "both stale" {
+            observed["files"]["D5/A.lean"] = json!("e".repeat(64));
+        }
+        let zip = bundle(&observed, case);
+        if case == "different expected" {
+            observed["files"]["D5/A.lean"] = json!("f".repeat(64));
+        }
+        let data = observed.to_string();
+        fs::write(work.join(RESULT), &data).unwrap();
+        fs::write(work.join(ARCHIVE), &zip).unwrap();
+        match case {
+            "occupied" => fs::write(&output, "keep").unwrap(),
+            "source drift" => fs::write(root.join("D5/A.lean"), "changed").unwrap(),
+            "new config" => fs::write(root.join("inputs/new.txt"), "new").unwrap(),
+            "linked ZIP" => {
+                fs::rename(work.join(ARCHIVE), work.join("original")).unwrap();
+                symlink(work.join("original"), work.join(ARCHIVE)).unwrap();
+            }
+            _ => (),
+        }
+        let start = Instant::now();
+        let result = Command::new(binary)
+            .current_dir(root)
+            .env_clear()
+            .env("ROOT", root)
+            .env("REPORT_CASE", case)
+            .env("GIT_COMMON_DIR", "inherited git")
+            .env("LEAN_PATH", "chosen")
+            .env("GUARD", guard.as_raw_fd().to_string())
+            .env("STRATALINT_LEAN_PRODUCER_DLL", "must not run")
+            .env(
+                "STRATALINT_LEAN_SCOPE_SELECTOR",
+                root.join("fixed").join(SELECTOR),
+            )
+            .env("PATH", root.join("bad"))
+            .args(["stage-scoped-report", "D5.A"])
+            .arg(root.join("discovery"))
+            .arg(&work)
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed().as_micros();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{case} {err}");
+        assert!(
+            result.stdout.is_empty() && !err.contains("panicked"),
+            "{case} {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls,
+            "{case} {err}"
+        );
+        if case != "changed ZIP" {
+            assert_eq!(fs::read(work.join(ARCHIVE)).unwrap(), zip);
+        }
+        if case != "changed capture" {
+            assert_eq!(fs::read(work.join(RESULT)).unwrap(), data.as_bytes());
+        }
+        if code == 0 {
+            println!("stage-{case} {elapsed} us");
+            assert!(err.is_empty());
+            assert_eq!(fs::read_dir(&output).unwrap().count(), 5);
+            let mut source = zip::ZipArchive::new(io::Cursor::new(zip)).unwrap();
+            for suffix in SUFFIXES {
+                let name = format!("{RAW}{suffix}");
+                let mut bytes = Vec::new();
+                io::copy(&mut source.by_name(&name).unwrap(), &mut bytes).unwrap();
+                assert_eq!(fs::read(output.join(name)).unwrap(), bytes);
+            }
+        } else {
+            assert!(err.contains("lean-report-scoped:"), "{case} {err}");
+            if matches!(case, "occupied" | "race") {
+                assert_eq!(fs::read(&output).unwrap(), b"keep");
+            } else {
+                assert!(!output.exists(), "{case}");
+            }
+            if case == "rejected attestation" {
+                assert!(err.contains(case));
+            }
+            if case == "failed acknowledgement" {
+                assert!(err.contains("verification failed"));
+            }
+        }
+        assert!(!work.join("escape").exists());
+        assert!(!fs::read_dir(&work)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".stage-")));
+        count += 1;
+        fs::rename(&work, root.join(format!("staging-{count}"))).unwrap();
+        if case == "new config" {
+            fs::remove_file(root.join("inputs/new.txt")).unwrap();
+        }
+    };
+    run("cold", "CV", 0);
+    for case in [
+        "occupied",
+        "empty",
+        "truncated",
+        "symlink",
+        "missing",
+        "extra",
+        "substituted",
+        "crc",
+        "local name",
+        "linked ZIP",
+    ] {
+        run(case, "", 2);
+    }
+    for case in [
+        "source drift",
+        "new config",
+        "changed execution",
+        "late failure",
+        "broken",
+        "schema",
+        "missing schema",
+        "protected",
+        "alien",
+        "missing origin",
+        "extra origin",
+        "different origin",
+        "malformed hash",
+        "different recorded",
+        "different expected",
+        "both stale",
+    ] {
+        run(case, "C", 2);
+    }
+    for case in [
+        "no reply",
+        "no newline",
+        "extra output",
+        "failed acknowledgement",
+        "rejected attestation",
+        "signal",
+        "staged mutation",
+        "changed file set",
+        "changed capture",
+        "changed ZIP",
+        "changed discovery",
+        "race",
+    ] {
+        run(case, "CV", 2);
+    }
+    run("restored", "CV", 0);
+    println!("staging: {count} cases passed");
 }

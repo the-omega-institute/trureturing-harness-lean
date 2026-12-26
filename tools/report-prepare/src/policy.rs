@@ -251,15 +251,21 @@ pub fn material(previous: Option<(u32, u64)>, crc: u32, size: u64) -> Material {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (count==3 && !duplicates && regular && !encrypted && matches_name)))]
+    ok == (count==expected && (expected==3 || expected==5) && !duplicates && regular && !encrypted && matches_name)))]
 pub fn archive_member(
     count: usize,
+    expected: usize,
     duplicates: bool,
     regular: bool,
     encrypted: bool,
     matches_name: bool,
 ) -> bool {
-    count == 3 && !duplicates && regular && !encrypted && matches_name
+    count == expected
+        && (expected == 3 || expected == 5)
+        && !duplicates
+        && regular
+        && !encrypted
+        && matches_name
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -273,4 +279,18 @@ pub fn assembled_bundle(
     stable: bool,
 ) -> bool {
     expected > 0 && expected == origins && replies && assembled && written && stable
+}
+
+/// The ordinary producer has no protected-row exemptions. Each independently
+/// selected module needs a matching origin in addition to the capture checks.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (selected>0 && selected==origins && recorded && expected)))]
+pub fn provenance_matches(selected: usize, origins: usize, recorded: bool, expected: bool) -> bool {
+    selected > 0 && selected == origins && recorded && expected
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (success && acknowledged && stable)))]
+pub fn provenance_checked(success: bool, acknowledged: bool, stable: bool) -> bool {
+    success && acknowledged && stable
 }

@@ -2,7 +2,8 @@
 //! key alone grants no authority to reuse a projection or a report.
 #![cfg(not(verus_keep_ghost))]
 use crate::receipt::{Result, Session};
-use crate::{compiler, facts, lake, module_inputs::Input};
+use crate::{compiler, facts, inventory, lake, module_inputs::Input, publication};
+use rustix::fs::FileType;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -72,7 +73,51 @@ struct Preparation {
     pending: Vec<Pending>,
 }
 
-pub(super) fn prepare(session: &mut Session, roots: &str, dir: &Path) -> Result<()> {
+// Only the staged files are present at capture. Check the names that
+// the completed rename will expose, including directory registrations.
+fn check_destination(host: &Path, dir: &Path, destination: &Path) -> Result<()> {
+    let final_dir = dir
+        .parent()
+        .ok_or("missing private parent")?
+        .join(destination.file_name().ok_or("missing private name")?);
+    if !final_dir.starts_with(host) {
+        return Ok(());
+    }
+    let mut dirs = vec![final_dir.clone()];
+    let mut files = vec![final_dir.join("direct-inputs.json")];
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(parent) = pending.pop() {
+        for entry in std::fs::read_dir(parent)? {
+            let entry = entry?;
+            let path = entry.path();
+            let target = final_dir.join(path.strip_prefix(dir)?);
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(target);
+                pending.push(path);
+            } else if kind.is_file() {
+                files.push(target);
+            } else {
+                return Err("unexpected private discovery entry".into());
+            }
+        }
+    }
+    inventory::check_outputs(host, &dirs, FileType::Directory, || {
+        publication::folds_case(dir)
+    })?;
+    inventory::check_outputs(host, &files, FileType::RegularFile, || {
+        publication::folds_case(dir)
+    })?;
+    Ok(())
+}
+
+pub(super) fn prepare(
+    session: &mut Session,
+    roots: &str,
+    dir: &Path,
+    destination: &Path,
+) -> Result<()> {
+    check_destination(&session.root, dir, destination)?;
     let (plan, modules) = facts::capture(roots, dir, true, &mut session.snapshot)?;
     let pending = traces(session, modules)?;
     let mut output = BufWriter::new(File::create_new(dir.join("direct-inputs.json"))?);

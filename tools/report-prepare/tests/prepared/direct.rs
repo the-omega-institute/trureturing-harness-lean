@@ -10,19 +10,30 @@ const PART_NAMES: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig
 
 pub(super) fn child() {
     compiled::environment();
+    let partial = env::var("CASE").unwrap() == "direct partial";
     let args: Vec<_> = env::args().skip(1).collect();
     if args[0] == "lean-utility-input" {
         assert_eq!(
             args,
-            ["lean-utility-input", "--with-scope", "--targets", "A"]
+            [
+                "lean-utility-input",
+                "--with-scope",
+                "--targets",
+                if partial { "A B" } else { "A" }
+            ]
         );
         event("utility");
         let sha = Sha256::digest(fs::read("Claim/D.lean").unwrap());
-        emit(
-            json!([{"modulePath":"A.lean","claimModule":CLAIM,"claimSourcePath":"Claim/D.lean",
+        let obligation = |name: &str| {
+            json!({"modulePath":format!("{name}.lean"),"claimModule":CLAIM,"claimSourcePath":"Claim/D.lean",
             "claimSourceSha256":format!("sha256:{sha:x}"),"claimGid":"a","claimSelector":"b",
-            "resultModule":"A","resultGid":"d","resultSelector":"e"}]),
-        );
+            "resultModule":name,"resultGid":"d","resultSelector":"e"})
+        };
+        emit(if partial {
+            json!(["A", "B", "C"].map(obligation))
+        } else {
+            json!([obligation("A")])
+        });
         emit(json!([]));
         return;
     }
@@ -37,6 +48,9 @@ pub(super) fn child() {
     for path in ["A.lean", "C.lean", "Claim/D.lean", "lean-toolchain"] {
         files[path] = json!(format!("{:x}", Sha256::digest(fs::read(path).unwrap())));
     }
+    if partial {
+        files["B.lean"] = json!(format!("{:x}", Sha256::digest(fs::read("B.lean").unwrap())));
+    }
     emit(
         json!({"schema":"stratalint-scoped-lean-report-v2","report_format":"stratalint-raw-lean-report-v4",
         "scope":request["scope"],"utilities":request["utilities"],"files":files,"execution":execution}),
@@ -46,7 +60,7 @@ pub(super) fn child() {
 pub(super) fn scope(root: &Path, batch: &Value, case: &str) -> Value {
     let rows:Vec<_>=batch.as_array().unwrap().iter().map(|q| {
         let name=q[0].as_str().unwrap();
-        assert!(matches!(name,"A"|"C"|CLAIM));
+        assert!(matches!(name,"A"|"B"|"C"|CLAIM));
         assert_eq!(q[1],name!="C");
         let src=root.join(name.replace('.',"/")).with_extension("lean");
         let modern=name!=CLAIM;
@@ -63,15 +77,24 @@ pub(super) fn scope(root: &Path, batch: &Value, case: &str) -> Value {
 pub(super) fn hashes(root: &Path, query: &[Value], case: &str) -> Value {
     event("direct hashes");
     let mut files = vec![olean(root, CLAIM)];
-    for name in ["A", "C"] {
+    let partial = case == "direct partial";
+    for name in if partial { ["C", "B"] } else { ["A", "C"] } {
         files.extend(PART_NAMES.map(|ext| olean(root, name).with_extension(ext)));
     }
-    files.extend([
-        root.join(BASE).join("report-format"),
-        root.join("A.lean"),
-        root.join(BASE).join("inputs/A.json"),
-    ]);
-    let texts = ["Claim/D.lean", "A.lean", "C.lean"].map(|name| root.join(name));
+    files.push(root.join(BASE).join("report-format"));
+    let wanted: &[&str] = if partial { &["B", "C"] } else { &["A"] };
+    files.extend(wanted.iter().map(|name| root.join(format!("{name}.lean"))));
+    files.extend(
+        wanted
+            .iter()
+            .map(|name| root.join(BASE).join(format!("inputs/{name}.json"))),
+    );
+    let texts = (if partial {
+        ["Claim/D.lean", "C.lean", "B.lean"]
+    } else {
+        ["Claim/D.lean", "A.lean", "C.lean"]
+    })
+    .map(|name| root.join(name));
     assert_eq!(query[1], json!(files));
     assert_eq!(query[2], json!(texts));
     let mut binary: Vec<_> = files.iter().map(|f| file_hash(f)).collect();
@@ -143,14 +166,17 @@ fn install_module(root: &Path, name: &str, imports: u64) -> Vec<u64> {
     hashes
 }
 
-fn expected(root: &Path, a: &[u64], claim: u64, legacy: u64) -> Value {
+fn expected(root: &Path, name: &str, a: &[u64], claim: u64, legacy: u64) -> Value {
     let mut rows: Vec<_> = PART_NAMES
         .iter()
         .zip(a)
-        .map(|(ext, h)| json!([format!("A.{ext}"), hex(*h)]))
+        .map(|(ext, h)| json!([format!("{name}.{ext}"), hex(*h)]))
         .collect();
-    rows.push(json!(["A transitive imports (legacy)", hex(legacy)]));
-    let export = json!(["A:importAllArts", rows]);
+    rows.push(json!([
+        format!("{name} transitive imports (legacy)"),
+        hex(legacy)
+    ]));
+    let export = json!([format!("{name}:importAllArts"), rows]);
     let obligation = json!([
         "Claim.D:importAllArts",
         [
@@ -167,11 +193,11 @@ fn expected(root: &Path, a: &[u64], claim: u64, legacy: u64) -> Value {
     let pair = json!([
         "<nil>",
         [
-            entry("A.lean"),
-            entry(".lake/build/lean-inspector/inputs/A.json")
+            entry(&format!("{name}.lean")),
+            entry(&format!("{BASE}/inputs/{name}.json"))
         ]
     ]);
-    json!({"module":"A","classification":{"inputs":[nil,export,["<hash>",hex(version)]],"depHash":hex(key)},
+    json!({"module":name,"classification":{"inputs":[nil,export,["<hash>",hex(version)]],"depHash":hex(key)},
         "report_prefix":[nil,pair,export,obligation],"report_format":entry(".lake/build/lean-inspector/report-format")})
 }
 
@@ -207,6 +233,7 @@ pub(super) fn exercise(root: &Path) {
     data["config_inputs"] = files(&["lean-toolchain"]);
     data["report_execution"] = json!({"toolchain":"lean-toolchain","tools":["lake","lean"],"platform":["system","machine"],"environment":["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"]});
     write(&declaration, data.to_string());
+    let b = install_module(root, "B", NIL);
     let c = install_module(root, "C", NIL);
     let claim = install_module(root, CLAIM, NIL);
     let all = mix(&c);
@@ -220,16 +247,32 @@ pub(super) fn exercise(root: &Path) {
         let start = Instant::now();
         let tmp = tempfile::tempdir_in(root).unwrap();
         let dir = tmp.path().join("direct preparation");
+        let partial = case == "partial";
+        let conflict = case.starts_with("registered ");
+        let mut registration = data.clone();
+        if partial {
+            registration["report_modules"] = files(&["A.lean", "B.lean", "C.lean"]);
+            registration["dependency_sources"] = files(&["Claim/D.lean"]);
+        }
+        if conflict || case == "distinct prefix" {
+            let path = dir
+                .strip_prefix(root)
+                .unwrap()
+                .join(case.strip_prefix("registered ").unwrap_or("LOGS/*.log"));
+            registration["config_inputs"]["include"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"pattern":path,"optional":true}));
+        }
+        write(&declaration, registration.to_string());
         let exe = env::var_os("REPORT_PREPARE_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-report-prepare").into());
         write(&root.join("events"), "");
         write(&root.join("compiled-reader"), "");
         let mut cmd = Command::new(fs::canonicalize(exe).unwrap());
-        if case == "covered" {
-            cmd.env_clear()
-                .env("STRATALINT_REPORT_FACT_SELECTION", root.join("selection"));
-        } else {
-            cmd.env_clear();
+        cmd.env_clear();
+        if case == "covered" || partial {
+            cmd.env("STRATALINT_REPORT_FACT_SELECTION", root.join("selection"));
         }
         let result = cmd
             .current_dir(root)
@@ -244,7 +287,11 @@ pub(super) fn exercise(root: &Path) {
                 env::current_exe().unwrap(),
             )
             .env("STRATALINT_LEAN_SCOPE_SELECTOR", &selector)
-            .args(["discover-report-scope", "--direct-inputs", " A\tA"])
+            .args([
+                "discover-report-scope",
+                "--direct-inputs",
+                if partial { "B A" } else { " A\tA" },
+            ])
             .arg(&dir)
             .output()
             .unwrap();
@@ -258,10 +305,13 @@ pub(super) fn exercise(root: &Path) {
             "{case}: {err}"
         );
         assert_eq!(events.lines().filter(|s| *s == "reader").count(), 1);
-        assert_eq!(events.lines().filter(|s| *s == "capture").count(), 1);
+        assert_eq!(
+            events.lines().filter(|s| *s == "capture").count(),
+            usize::from(!conflict)
+        );
         assert_eq!(
             events.matches("direct hashes").count(),
-            usize::from(case != "covered")
+            usize::from(case != "covered" && !conflict)
         );
         assert_eq!((memo_record(&memo), fs::read(&memo).unwrap()), before);
         let id = fs::read_to_string(root.join("compiled-reader"))
@@ -281,10 +331,19 @@ pub(super) fn exercise(root: &Path) {
             if case == "covered" {
                 assert_eq!(doc["pending"], json!([]));
                 assert_eq!(doc["plan"]["hits"], json!(["A"]));
+            } else if partial {
+                assert_eq!(doc["plan"]["hits"], json!(["A"]));
+                assert_eq!(
+                    doc["pending"],
+                    json!([
+                        expected(root, "B", &b, claim[0], NIL),
+                        expected(root, "C", &c, claim[0], NIL)
+                    ])
+                );
             } else {
                 assert_eq!(
                     doc["pending"],
-                    json!([expected(root, &a, claim[0], legacy)])
+                    json!([expected(root, "A", &a, claim[0], legacy)])
                 );
                 assert_eq!(doc["plan"]["missing"], json!(["A"]));
             }
@@ -292,14 +351,39 @@ pub(super) fn exercise(root: &Path) {
         println!("direct {case} exit={code} elapsed={:?}", start.elapsed());
     };
     run("cold", "");
+    let input = root.join(BASE).join("inputs/A.json");
+    let original = fs::read(&input).unwrap();
     run("warm", "");
+    let format = root.join(BASE).join("report-format");
+    fs::remove_file(&format).unwrap();
+    fs::hard_link(&input, &format).unwrap();
+    run("linked", "");
+    assert_eq!(
+        fs::read(&format).unwrap(),
+        b"stratalint-raw-lean-report-v4\n"
+    );
+    assert_eq!(fs::read(&input).unwrap(), original);
+    for conflict in [
+        "registered direct-inputs.json",
+        "registered logs/*.log",
+        "registered logs",
+    ] {
+        run(conflict, "registered input");
+        run("recovered", "");
+    }
+    if root.join("a.lean").exists() {
+        run("registered LOGS/*.log", "registered input");
+        run("recovered", "");
+    } else {
+        run("distinct prefix", "");
+    }
     let private = olean(root, "A").with_extension("olean.private");
     write(&private, "stale");
     run("stale part", "compiler artifact differs from trace");
     covered(root);
-    let input = root.join(BASE).join("inputs/A.json");
     fs::remove_file(&input).unwrap();
     run("covered", "");
+    run("partial", "");
     assert!(!input.exists());
     write(&private, "A.olean.private");
     run("recovered", "");
@@ -319,5 +403,6 @@ pub(super) fn exercise(root: &Path) {
             write(&private, "A.olean.private");
         }
         run("recovered", "");
+        assert_eq!(fs::read(&input).unwrap(), original);
     }
 }

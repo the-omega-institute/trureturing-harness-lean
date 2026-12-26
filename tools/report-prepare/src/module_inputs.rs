@@ -186,10 +186,13 @@ fn materialize(
         let mut data = Vec::new();
         discovery::line(&mut data, &document)?;
         install(output, &data, &identities)?;
-        observed.track(output)?;
     }
     install(&format, FORMAT, &identities)?;
-    observed.track(&format)?;
+    // Replacing a later name can change ctime on an earlier, unchanged
+    // hard link. Observe the finished set before any compiler reads.
+    for path in paths.iter().take(modules.len() + 1) {
+        observed.track(path)?;
+    }
     observed.unchanged()?;
     Ok(modules)
 }

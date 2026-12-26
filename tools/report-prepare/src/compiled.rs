@@ -250,7 +250,7 @@ pub(super) fn run(raw: &OsStr, destination: &Path, direct: bool) -> Result<i32> 
         let code = discover(&mut session, &roots, dir)?;
         if code == 0 {
             if direct {
-                crate::direct::prepare(&mut session, &roots.join(" "), dir)?;
+                crate::direct::prepare(&mut session, &roots.join(" "), dir, destination)?;
             }
             session.finish_read()?;
         }

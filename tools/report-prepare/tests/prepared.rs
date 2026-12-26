@@ -193,7 +193,7 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|p| p == root.join("A.lean").to_str().unwrap())
+                .any(|p| p == root.join("Claim/D.lean").to_str().unwrap())
         {
             return direct::hashes(root, query, case);
         }

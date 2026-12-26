@@ -84,7 +84,7 @@ Equal files keep their timestamps. Changed files are replaced atomically one at 
 
 ### Checking the compiled inputs for direct extraction
 
-Run `trureturing-report-prepare discover-report-scope --direct-inputs ROOTS ABS_PRIVATE_DIR` under both prebuilt reader locks from the physical checkout. Use the same installation, scoped environment, compiler publication executable and selector as compiled discovery and protected input preparation. Supply a fresh directory name. Keep the locks and files stable through exit.
+Run `trureturing-report-prepare discover-report-scope --direct-inputs ROOTS ABS_PRIVATE_DIR` under both prebuilt reader locks from the physical checkout. Use the same installation, scoped environment, compiler publication executable and selector as compiled discovery and protected input preparation. Supply a fresh directory name. The preparer checks the final directory, its logs and its files for conflicts with registered inputs before capture. Keep the locks and files stable through exit.
 
 The preparer uses one workspace reader for discovery, program checks and compiler verification. It captures the scope and prepares the initial missing inputs as above. For each pending module and claim it checks the original import order and modes, compiler settings and artifact hashes. Compiler sources use Lake text hashes. Report sources, utility JSON, report format and compiled parts use binary hashes. A source can appear in both batches. Equal paths within a batch are read once.
 

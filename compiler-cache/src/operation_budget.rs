@@ -25,7 +25,7 @@ pub fn capture(
     mut stop: impl FnMut(std::time::Instant, bool) -> bool,
 ) -> std::io::Result<(std::process::Output, bool)> {
     use rustix::fs::{OFlags, fcntl_setfl};
-    use rustix::process::{Pid, Signal, kill_process_group};
+    use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
     use std::io::{ErrorKind, Read};
     use std::os::unix::process::CommandExt;
     use std::process::{Output, Stdio};
@@ -38,6 +38,8 @@ pub fn capture(
         .stderr(Stdio::piped())
         .spawn()?;
     let start = Instant::now();
+    let pid = Pid::from_child(&child);
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let result: std::io::Result<_> = (|| {
@@ -61,33 +63,32 @@ pub fn capture(
             let sizes = (stdout.len(), stderr.len());
             let out_done = read(&mut out, &mut stdout)?;
             let err_done = read(&mut err, &mut stderr)?;
-            let status = if out_done && err_done {
-                child.try_wait()?
-            } else {
-                None
-            };
-            let stopped = stop(start, status.is_some());
-            if let Some(status) = status {
-                return Ok(Some((status, stopped)));
+            // Observe exit without freeing the group ID. A stop concurrent
+            // with both EOFs must still clean up helpers that closed stdio.
+            let complete = out_done
+                && err_done
+                && match waitid(WaitId::Pid(pid), options) {
+                    Ok(status) => status.is_some(),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+            if stop(start, complete) {
+                return Ok(true);
             }
-            if stopped {
-                return Ok(None);
+            if complete {
+                return Ok(false);
             }
             if sizes == (stdout.len(), stderr.len()) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
     })();
-    let (status, stopped) = match result {
-        Ok(Some(completion)) => completion,
-        other => {
-            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-            let _ = child.kill();
-            let status = child.wait()?;
-            other?;
-            (status, true)
-        }
-    };
+    if !matches!(result, Ok(false)) {
+        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stopped = result?;
     Ok((
         Output {
             status,

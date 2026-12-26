@@ -6,12 +6,14 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::{
     fs::{PermissionsExt, symlink},
+    net::{UnixListener, UnixStream},
     process::ExitStatusExt,
 };
 use std::path::Path;
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -57,7 +59,7 @@ fn gh(args: &[String], case: &str) {
         "pulls/12" => json!({
             "number":12, "state": if case=="merged" {"closed"} else {"open"},
             "merged":case=="merged", "head":{"sha":HEAD},
-            "labels":[{"name": if case=="unlabelled" {""} else {"lean-cache-produce"}}],
+            "labels": if matches!(case,"merged"|"unlabelled") {json!([])} else {json!([{"name":"lean-cache-produce"}])},
             "base":{"ref":"integration-test","repo":{"full_name":"owner/repo"}}
         }),
         "actions/runs/17/attempts/2" => json!({"id":17,"run_attempt":2,"event":"pull_request",
@@ -113,14 +115,23 @@ fn gh(args: &[String], case: &str) {
         "slow" if path != "actions/runs/17/attempts/2" => {
             std::thread::sleep(Duration::from_secs(40))
         }
-        "held" => {
-            eprintln!("before deadline");
-            // A helper inherits both pipes and outlives the direct child.
-            let helper = Command::new(env::current_exe().unwrap())
+        "held" | "closed" => {
+            // Parent observes EOF on a dedicated socket when the helper is
+            // gone, independent of when the OS reaps an orphaned process.
+            let mut helper = Command::new(env::current_exe().unwrap());
+            helper
                 .env("PR_PREPARATION_TEST_HOLD", "1")
-                .spawn()
-                .unwrap();
-            fs::write("pid", helper.id().to_string()).unwrap();
+                .stdin(OwnedFd::from(UnixStream::connect("exit").unwrap()));
+            if case == "closed" {
+                helper.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            eprintln!("before deadline");
+            helper.spawn().unwrap();
+            if case == "closed" {
+                let parent = getppid().unwrap();
+                assert!(parent.as_raw_pid() > 1);
+                kill_process(parent, Signal::TERM).unwrap();
+            }
         }
         _ => {}
     }
@@ -144,7 +155,11 @@ fn exercise(root: &Path, mode: &str, case: &str, failure: Option<&str>) {
                         "source_run":"17","source_attempt":"2","target_ref":REFERENCE});
     let previous = root.join("issued");
     fs::write(root.join("calls"), "").unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+    let binary = env::var_os("COMPILER_CACHE_PACKAGE")
+        .map(|root| Path::new(&root).join("bin/trureturing-compiler-publication"))
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into());
+    let listener = matches!(case, "held" | "closed").then(|| UnixListener::bind("exit").unwrap());
+    let mut command = Command::new(binary);
     if mode == "pack-preparation" {
         command.arg(mode).arg(root).arg(&previous);
     } else {
@@ -176,7 +191,18 @@ fn exercise(root: &Path, mode: &str, case: &str, failure: Option<&str>) {
     eprintln!("{mode}/{case}: {:?} in {elapsed:?}", output.status);
     let error = String::from_utf8_lossy(&output.stderr);
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    if matches!(case, "cancel" | "interrupt" | "held") {
+    if let Some(listener) = listener {
+        listener.set_nonblocking(true).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(false).unwrap();
+        assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        assert!(
+            started.elapsed() - elapsed < Duration::from_secs(3),
+            "helper still running after supervisor exit"
+        );
+        fs::remove_file(root.join("exit")).unwrap();
+    }
+    if matches!(case, "cancel" | "interrupt") {
         let pid = fs::read_to_string(root.join("pid"))
             .unwrap()
             .parse()
@@ -190,11 +216,11 @@ fn exercise(root: &Path, mode: &str, case: &str, failure: Option<&str>) {
     if case == "held" {
         assert!((60..75).contains(&elapsed.as_secs()), "{elapsed:?}");
     }
-    if matches!(case, "cancel" | "interrupt") {
+    if matches!(case, "cancel" | "interrupt" | "closed") {
         assert!(elapsed < Duration::from_secs(8));
         assert_eq!(
             output.status.signal(),
-            Some(if case == "cancel" {
+            Some(if case != "interrupt" {
                 libc::SIGTERM
             } else {
                 libc::SIGINT
@@ -205,10 +231,12 @@ fn exercise(root: &Path, mode: &str, case: &str, failure: Option<&str>) {
     } else if let Some(reason) = failure {
         assert_eq!(output.status.code(), Some(2), "{mode}/{case}: {error}");
         assert!(output.stdout.is_empty());
-        assert!(
-            error.starts_with(&format!("PR_CACHE_ERROR {reason}")),
-            "{case}: {error}"
-        );
+        let expected = format!("PR_CACHE_ERROR {reason}");
+        if matches!(case, "missing" | "broken") {
+            assert!(error.starts_with(&expected), "{case}: {error}");
+        } else {
+            assert_eq!(error.trim_end(), expected.trim_end(), "{case}");
+        }
     } else {
         assert!(output.status.success(), "{mode}/{case}: {error}");
         assert!(error.is_empty());
@@ -221,7 +249,7 @@ fn exercise(root: &Path, mode: &str, case: &str, failure: Option<&str>) {
     }
     let expected = match case {
         "missing" => 0,
-        "broken" | "nonzero" | "signal" | "cancel" | "interrupt" | "held" => 1,
+        "broken" | "nonzero" | "signal" | "cancel" | "interrupt" | "closed" | "held" => 1,
         "wrong-first" => 2,
         "wrong-base" => 3,
         "history" => 5,
@@ -244,7 +272,8 @@ fn exercise(root: &Path, mode: &str, case: &str, failure: Option<&str>) {
 
 fn main() {
     if env::var_os("PR_PREPARATION_TEST_HOLD").is_some() {
-        std::thread::sleep(Duration::from_secs(90));
+        let held = env::var("PR_PREPARATION_TEST_CASE").unwrap() == "held";
+        std::thread::sleep(Duration::from_secs(if held { 75 } else { 10 }));
         return;
     }
     if let Ok(case) = env::var("PR_PREPARATION_TEST_CASE") {
@@ -261,8 +290,14 @@ fn main() {
         }
         return;
     }
-    let root = env::temp_dir().join(format!("preparation-{}", uuid::Uuid::new_v4()));
+    let root = env::temp_dir().join(format!(
+        "pr-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..16]
+    ));
     fs::create_dir(&root).unwrap();
+    // Keep the socket address short even under a long runner temp path.
+    let initial_dir = env::current_dir().unwrap();
+    env::set_current_dir(&root).unwrap();
     fs::create_dir(root.join("issued")).unwrap();
     fs::write(root.join("issued/preparation.json"), b"previous").unwrap();
     fs::write(root.join("output"), b"existing=1\n").unwrap();
@@ -300,6 +335,7 @@ fn main() {
         ("broken", "EOF"),
         ("cancel", ""),
         ("interrupt", ""),
+        ("closed", ""),
     ] {
         run("pack-preparation", case, Some(reason));
     }
@@ -315,5 +351,6 @@ fn main() {
         );
     }
     run("pack", "open", None);
+    env::set_current_dir(initial_dir).unwrap();
     fs::remove_dir_all(root).unwrap();
 }

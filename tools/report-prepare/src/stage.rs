@@ -1,5 +1,4 @@
-//! Private staging for ordinary scoped production. This verifies the third
-//! observation, not the row stream or its material identities.
+//! Ordinary private staging with fresh provenance and complete row verification.
 #![cfg(not(verus_keep_ghost))]
 
 use crate::aggregate::{self, BUNDLE, ORIGIN, RAW};
@@ -56,7 +55,7 @@ fn fingerprints(dir: &Path) -> Result<Vec<[u8; 32]>> {
         .collect()
 }
 
-fn evidence(dir: &Path, current: &Value, expected: &Value) -> Result<Value> {
+fn evidence(dir: &Path, current: &Value, expected: &Value) -> Result<(Value, Value)> {
     let mut record = document(&dir.join(ORIGIN))?;
     let object = record
         .as_object_mut()
@@ -71,10 +70,10 @@ fn evidence(dir: &Path, current: &Value, expected: &Value) -> Result<Value> {
     {
         return Err("invalid ordinary scoped provenance".into());
     }
-    let origins = object
+    let origin_data = object
         .remove("module_origins")
         .ok_or("missing module origins")?;
-    let origins = origins.as_object().ok_or("invalid module origins")?;
+    let origins = origin_data.as_object().ok_or("invalid module origins")?;
     let rows = current["scope"]["modules"]
         .as_array()
         .ok_or("missing scoped modules")?;
@@ -93,10 +92,11 @@ fn evidence(dir: &Path, current: &Value, expected: &Value) -> Result<Value> {
             name,
         )?;
     }
-    Ok(
+    Ok((
         json!({"schema":record["schema"], "report_sha256":record["report_sha256"],
         "inputs": record["inputs"], "current":current, "expected":expected}),
-    )
+        origin_data,
+    ))
 }
 
 pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
@@ -139,7 +139,7 @@ pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
     let saved = fingerprints(dir)?;
     let current = inputs.capture(roots)?;
     snapshot.unchanged()?;
-    let evidence = evidence(dir, &current, &expected)?;
+    let (evidence, origins) = evidence(dir, &current, &expected)?;
     let mut stdin = tempfile::tempfile_in(work)?;
     serde_json::to_writer(&mut stdin, &evidence)?;
     stdin.write_all(b"\n")?;
@@ -150,14 +150,21 @@ pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
         .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
         .stdin(stdin)
         .output()?;
+    drop(evidence);
+    drop(expected);
     if !policy::provenance_checked(
         output.status.success(),
         output.stdout == b"accepted\n",
-        fingerprints(dir)? == saved && snapshot.unchanged().is_ok(),
+        dir.symlink_metadata()?.is_dir() && snapshot.unchanged().is_ok(),
     ) {
         io::stderr().write_all(&output.stderr)?;
         return Err("scoped provenance verification or stable snapshot check failed".into());
     }
+    crate::rows::check(dir, inputs.selector(), &current, &origins)?;
+    if fingerprints(dir)? != saved {
+        return Err("scoped snapshot changed during row verification".into());
+    }
+    snapshot.unchanged()?;
     renameat_with(CWD, dir, CWD, destination, RenameFlags::NOREPLACE)?;
     let _ = temp.keep();
     Ok(0)

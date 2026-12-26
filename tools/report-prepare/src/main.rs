@@ -9,6 +9,12 @@ mod discovery;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/discovery.rs"]
 mod discovery_cases;
+#[path = "../../compiled-judge-runtime/src/inspector_directory.rs"]
+mod inspector_directory;
+#[path = "../../compiled-judge-runtime/src/inspector_material.rs"]
+mod inspector_material;
+#[path = "../../compiled-judge-runtime/src/inspector_rows.rs"]
+mod inspector_rows;
 mod inventory;
 mod lake;
 mod link;
@@ -22,6 +28,7 @@ mod report;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/report.rs"]
 mod report_tests;
+mod rows;
 mod scope;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/scope_targets.rs"]

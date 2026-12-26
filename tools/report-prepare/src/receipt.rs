@@ -68,6 +68,10 @@ impl Snapshot {
         self.required(path).map(|_| ())
     }
 
+    pub(super) fn track_optional(&mut self, path: &Path) -> Result<()> {
+        self.observe(path, true).map(|_| ())
+    }
+
     fn required(&mut self, path: &Path) -> Result<Stamp> {
         self.observe(path, false)?
             .ok_or_else(|| "missing program input".into())

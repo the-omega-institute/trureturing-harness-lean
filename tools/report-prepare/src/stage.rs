@@ -20,7 +20,7 @@ fn document(path: &Path) -> Result<Value> {
     lake::parse(&bytes)
 }
 
-fn fingerprints(dir: &Path) -> Result<Vec<[u8; 32]>> {
+pub(super) fn fingerprints(dir: &Path) -> Result<Vec<[u8; 32]>> {
     // The caller will transfer the entire directory. Do not admit a child
     // output alongside the five named files.
     if !dir.symlink_metadata()?.is_dir()
@@ -100,14 +100,25 @@ fn evidence(dir: &Path, current: &Value, expected: &Value) -> Result<(Value, Val
 }
 
 pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
-    let roots = raw.to_str().ok_or("invalid scope roots")?;
     let destination = work.join("staged");
-    if !work.is_absolute()
-        || work.canonicalize()? != work
-        || destination.try_exists()?
-        || destination.is_symlink()
-    {
-        return Err("expected a physical work directory with no staged report".into());
+    if destination.try_exists()? || destination.is_symlink() {
+        return Err("expected no staged report".into());
+    }
+    let (temp, _) = validate(raw, discovery, work, work)?;
+    renameat_with(CWD, temp.path(), CWD, destination, RenameFlags::NOREPLACE)?;
+    let _ = temp.keep();
+    Ok(0)
+}
+
+pub(super) fn validate(
+    raw: &OsStr,
+    discovery: &Path,
+    work: &Path,
+    parent: &Path,
+) -> Result<(tempfile::TempDir, Vec<[u8; 32]>)> {
+    let roots = raw.to_str().ok_or("invalid scope roots")?;
+    if !work.is_absolute() || work.canonicalize()? != work {
+        return Err("expected a physical work directory".into());
     }
     let archive = work.join("scoped-report.zip");
     let before = work.join("captured-inputs.json");
@@ -118,7 +129,7 @@ pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
     let expected = document(&before)?;
     let temp = tempfile::Builder::new()
         .prefix(".stage-")
-        .tempdir_in(work)?;
+        .tempdir_in(parent)?;
     let dir = temp.path();
     {
         let file = writer::read_scope(&archive)?;
@@ -165,9 +176,7 @@ pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
         return Err("scoped snapshot changed during row verification".into());
     }
     snapshot.unchanged()?;
-    renameat_with(CWD, dir, CWD, destination, RenameFlags::NOREPLACE)?;
-    let _ = temp.keep();
-    Ok(0)
+    Ok((temp, saved))
 }
 
 #[cfg(test)]

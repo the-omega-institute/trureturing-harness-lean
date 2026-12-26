@@ -122,7 +122,13 @@ fn capture(root: &Path, case: &str, second: bool) {
         ["--capture-inputs", "--", root.to_str().unwrap()]
     );
     let data: Value = serde_json::from_reader(io::stdin()).unwrap();
-    let config = if second && case == "new config" {
+    let config = if case == "upper leaf" {
+        json!([
+            "inputs/config.txt",
+            "lean-toolchain",
+            "private batch/nested/REPORT.JSON"
+        ])
+    } else if second && case == "new config" {
         json!(["inputs/config.txt", "inputs/new.txt", "lean-toolchain"])
     } else {
         json!(["inputs/config.txt", "lean-toolchain"])
@@ -488,7 +494,9 @@ fn main() {
     }
     run("restored", "CBC", 0);
     println!("report: {count} cases passed");
-    stage_cases(&root, &binary, &guard, &root.join(format!("past-{count}")));
+    let first = root.join(format!("past-{count}"));
+    stage_cases(&root, &binary, &guard, &first);
+    publish_cases(&root, &binary, &guard, &first);
 }
 
 const RAW: &str = "raw-lean-report.json";
@@ -512,7 +520,7 @@ fn bundle(inputs: &Value, case: &str) -> Vec<u8> {
         second["report_sha256"] = json!(if case == "two wrong origin" {
             "0".repeat(64)
         } else {
-            digest_row(&second_wire())
+            digest_row(&second_wire(case))
         });
         record["module_origins"]["D5.B"] = second;
     }
@@ -589,7 +597,10 @@ fn verify_inputs(case: &str, root: &Path) {
     assert_eq!(report.file_name().unwrap(), RAW);
     let dir = report.parent().unwrap();
     let work = root.join("work");
-    assert_eq!(dir.parent().unwrap(), work);
+    let parent = env::var_os("PUBLISH_BATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| work.clone());
+    assert_eq!(dir.parent().unwrap(), parent);
     let observed: Value = serde_json::from_slice(&fs::read(work.join(RESULT)).unwrap()).unwrap();
     let data: Value = serde_json::from_reader(io::stdin()).unwrap();
     assert_eq!(
@@ -603,6 +614,7 @@ fn verify_inputs(case: &str, root: &Path) {
         process::exit(2);
     }
     match case {
+        "concurrent" => fs::write(parent.join("report.json.sha256"), "other").unwrap(),
         "staged mutation" => {
             fs::write(dir.join(format!("{RAW}.materials.zip")), b"changed").unwrap()
         }
@@ -757,6 +769,10 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
                 "{err}"
             );
         }
+        if case == "two wrong statement" {
+            assert!(root.join("row-received").exists(), "{case} {err}");
+            assert!(!root.join("second-received").exists(), "{case} {err}");
+        }
         if matches!(case, "two valid" | "two missing reply" | "two rejected") {
             assert!(root.join("second-received").exists(), "{case} {err}");
             fs::remove_file(root.join("second-received")).unwrap();
@@ -891,6 +907,7 @@ fn stage_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     run("two valid", "CV", 0);
     for case in [
         "two wrong origin",
+        "two wrong statement",
         "two missing",
         "two rejected",
         "two missing reply",
@@ -912,14 +929,15 @@ fn material_hash() -> String {
     format!("{:x}", Sha256::digest(b"trureturing:statement:v1\0Nat"))
 }
 
+fn declaration(name: &str, path: &str) -> Value {
+    let text=format!("trureturing:statement:v1\0{{\"declaration_name_key\": \"{name}\", \"kind\": \"def\", \"module_path\": \"{path}\", \"schema\": \"declaration-statement-v1\", \"statement_material\": \"Nat\"}}\n");
+    let statement = format!("{:x}", Sha256::digest(text.as_bytes()));
+    json!({"axioms":[],"include_in_statement":true,"kind":"def","name":name,
+            "name_key": name,"statement_id":format!("sha256:{statement}"), "type_sha256":format!("sha256:{}",material_hash())})
+}
+
 fn wire(case: &str) -> String {
-    let mut declarations = Vec::new();
-    for name in ["a", "b"] {
-        let text=format!("trureturing:statement:v1\0{{\"declaration_name_key\": \"{name}\", \"kind\": \"def\", \"module_path\": \"D5/A.lean\", \"schema\": \"declaration-statement-v1\", \"statement_material\": \"Nat\"}}\n");
-        let statement = format!("{:x}", Sha256::digest(text.as_bytes()));
-        declarations.push(json!({"axioms":[],"include_in_statement":true,"kind":"def","name":name,
-            "name_key": name,"statement_id":format!("sha256:{statement}"), "type_sha256":format!("sha256:{}",material_hash())}));
-    }
+    let declarations = ["a", "b"].map(|key| declaration(key, "D5/A.lean"));
     let mut data = json!({"declarations":declarations,"imports":[],"module":"D5.A","source_path":"D5/A.lean",
         "source_sha256":format!("sha256:{}","0".repeat(64)),
         "information_templates":{"inventory":[],"records":[1,false],"registered":[],"schema_version":1},
@@ -943,11 +961,15 @@ fn wire(case: &str) -> String {
     // Fixture keys are sorted, with ASCII values and no embedded separators.
     data.to_string().replace("\":", "\": ").replace(',', ", ")
 }
-fn second_wire() -> String {
-    format!(
-        r#"{{"declarations": [], "imports": ["D5.A"], "module": "D5.B", "source_path": "D5/B.lean", "source_sha256": "sha256:{}"}}"#,
-        "2".repeat(64)
-    )
+fn second_wire(case: &str) -> String {
+    let path = if case == "two wrong statement" {
+        "D5/A.lean"
+    } else {
+        "D5/B.lean"
+    };
+    let row = json!({"declarations":[declaration("a",path)],"imports":["D5.A"],
+        "module":"D5.B","source_path":"D5/B.lean","source_sha256":format!("sha256:{}","2".repeat(64))});
+    row.to_string().replace("\":", "\": ").replace(',', ", ")
 }
 fn origin_digest(case: &str) -> String {
     digest_row(&wire(case))
@@ -963,7 +985,7 @@ fn scoped_report(case: &str) -> String {
     format!(
         "{{\"modules\": [{}], \"schema\": \"stratalint-scoped-lean-report-v2\"}}\n",
         if multi(case) {
-            format!("{}, {}", wire(case), second_wire())
+            format!("{}, {}", wire(case), second_wire(case))
         } else {
             wire(case)
         }
@@ -1027,7 +1049,7 @@ fn read_canonical(case: &str) {
         return;
     }
     if case == "two reversed" {
-        println!("{}", second_wire());
+        println!("{}", second_wire(case));
     }
     println!("{}", wire(case));
     if multi(case) && !matches!(case, "two missing" | "two reversed") {
@@ -1036,7 +1058,7 @@ fn read_canonical(case: &str) {
             if case == "two duplicate" {
                 wire(case)
             } else {
-                second_wire()
+                second_wire(case)
             }
         );
     }
@@ -1110,12 +1132,12 @@ fn check_rows(case: &str) {
         let payload: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(
             payload["row"],
-            serde_json::from_str::<Value>(&second_wire()).unwrap()
+            serde_json::from_str::<Value>(&second_wire(case)).unwrap()
         );
         assert_eq!(payload["origin"]["module"], "D5.B");
         assert_eq!(
             payload["origin"]["report_sha256"],
-            digest_row(&second_wire())
+            digest_row(&second_wire(case))
         );
         fs::write("second-received", b"yes").unwrap();
         if case == "two missing reply" {
@@ -1135,4 +1157,230 @@ fn check_rows(case: &str) {
         "extra reply" => println!("accepted"),
         _ => (),
     }
+}
+
+fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
+    let first: Value = serde_json::from_slice(&fs::read(initial.join(RESULT)).unwrap()).unwrap();
+    let work = root.join("work");
+    let batch = root.join("private batch/nested");
+    fs::create_dir_all(&batch).unwrap();
+    fs::create_dir_all(work.join("staged")).unwrap();
+    let old_stage = work.join("staged").join(RAW);
+    fs::write(&old_stage, b"never consume").unwrap();
+    let canonical = root.join(".lake/build/stratalint").join(RAW);
+    fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+    fs::write(&canonical, b"canonical").unwrap();
+    let external = tempfile::Builder::new()
+        .prefix("frozen-refresh-")
+        .tempdir()
+        .unwrap();
+    let outside = external.path().canonicalize().unwrap();
+    assert!(!outside.starts_with(root));
+    let mut count = 0;
+    let mut run = |label: &str, calls: &str, code: i32| {
+        let (case, batch) = match label.strip_prefix("outside-") {
+            Some(case) => (case, &outside),
+            None => (label, &batch),
+        };
+        let target = |suffix: &str| batch.join(format!("report.json{suffix}"));
+        fixture(root, "");
+        let mut first = first.clone();
+        let upper = batch.join("REPORT.JSON");
+        if matches!(
+            case,
+            "upper leaf"
+                | "registered output"
+                | "optional output"
+                | "excluded output"
+                | "prefix existing"
+                | "prefix absent"
+                | "pruned directory"
+        ) {
+            let mut manifest = registration();
+            let present = case == "registered output";
+            let name = match case {
+                "upper leaf" => "private batch/nested/*.JSON",
+                "registered output" => "private batch/nested/report.json",
+                "prefix existing" | "prefix absent" => "PRIVATE BATCH/nested/*.sha256",
+                "pruned directory" => "**/report.json.sha256",
+                _ => "private batch/nested/*.sha256",
+            };
+            manifest["config_inputs"]["include"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"pattern":name,"optional":!present}));
+            if case == "upper leaf" {
+                fs::remove_file(target("")).unwrap();
+                fs::write(&upper, "original").unwrap();
+                first["files"]["private batch/nested/REPORT.JSON"] = json!("0".repeat(64));
+            } else if present {
+                fs::write(target(""), "original").unwrap();
+            } else if case == "prefix existing" {
+                fs::write(target(".sha256"), "existing").unwrap();
+            } else {
+                if case == "pruned directory" {
+                    manifest["config_inputs"]["exclude"] = json!(["private batch/*"]);
+                }
+                if target(".sha256").exists() {
+                    fs::remove_file(target(".sha256")).unwrap();
+                }
+                if case == "excluded output" {
+                    manifest["config_inputs"]["exclude"] =
+                        json!(["private batch/nested/report.json.sha256"]);
+                }
+            }
+            fs::write(root.join("lean-report-inputs.json"), manifest.to_string()).unwrap();
+        }
+        let zip = bundle(&first, case);
+        fs::write(work.join(RESULT), first.to_string()).unwrap();
+        fs::write(work.join(ARCHIVE), &zip).unwrap();
+        let proof = target(".sha256");
+        if matches!(case, "hard alias" | "link" | "absent" | "to directory") {
+            if proof.exists() {
+                fs::remove_file(&proof).unwrap();
+            }
+            match case {
+                "hard alias" => fs::hard_link(&canonical, &proof).unwrap(),
+                "link" => symlink(&canonical, &proof).unwrap(),
+                "to directory" => fs::create_dir(&proof).unwrap(),
+                _ => (),
+            }
+        }
+        let seed = root.join(".lake/lean-report-seed-base.json");
+        if case == "dangling seed" {
+            assert!(!target("").exists());
+            symlink("../private batch/nested/report.json", &seed).unwrap();
+        }
+        let before = SUFFIXES.map(|s| fs::read(target(s)).ok());
+        let start = Instant::now();
+        let result = Command::new(binary)
+            .current_dir(root)
+            .env_clear()
+            .env("ROOT", root)
+            .env("REPORT_CASE", case)
+            .env("PUBLISH_BATCH", batch)
+            .env("GIT_COMMON_DIR", "inherited git")
+            .env("LEAN_PATH", "chosen")
+            .env("GUARD", guard.as_raw_fd().to_string())
+            .env("STRATALINT_LEAN_PRODUCER_DLL", "must not run")
+            .env(
+                "STRATALINT_LEAN_SCOPE_SELECTOR",
+                root.join("fixed").join(SELECTOR),
+            )
+            .env("PATH", root.join("bad"))
+            .args(["publish-scoped-report", "D5.A"])
+            .arg(root.join("discovery"))
+            .arg(&work)
+            .arg(batch)
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed().as_micros();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{case} {err}");
+        assert!(
+            result.stdout.is_empty() && !err.contains("panicked"),
+            "{case} {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls,
+            "{case} {err}"
+        );
+        if matches!(case, "registered output" | "optional output") {
+            assert!(err.contains("registered input"), "{err}");
+        }
+        assert_eq!(fs::read(&old_stage).unwrap(), b"never consume");
+        if case == "dangling seed" {
+            assert!(seed.is_symlink() && !seed.exists());
+            fs::remove_file(&seed).unwrap();
+        }
+        assert_eq!(fs::read(&canonical).unwrap(), b"canonical");
+        assert_eq!(fs::read(work.join(ARCHIVE)).unwrap(), zip);
+        if code == 0 {
+            println!("publish-{label} {elapsed} us");
+            assert!(err.is_empty(), "{err}");
+            let mut source = zip::ZipArchive::new(io::Cursor::new(zip)).unwrap();
+            for suffix in SUFFIXES {
+                let mut expected = Vec::new();
+                if suffix == ".sha256" {
+                    expected = format!(
+                        "{:x}  report.json\n",
+                        Sha256::digest(scoped_report(case).as_bytes())
+                    )
+                    .into_bytes();
+                } else {
+                    io::copy(
+                        &mut source.by_name(&format!("{RAW}{suffix}")).unwrap(),
+                        &mut expected,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(fs::read(target(suffix)).unwrap(), expected);
+            }
+        } else {
+            assert!(err.contains("lean-report-scoped:"), "{case} {err}");
+            for (i, suffix) in SUFFIXES.iter().enumerate() {
+                if case == "concurrent" && *suffix == ".sha256" {
+                    assert_eq!(fs::read(target(suffix)).unwrap(), b"other");
+                } else {
+                    assert_eq!(fs::read(target(suffix)).ok(), before[i]);
+                }
+            }
+        }
+        if case == "upper leaf" {
+            assert_eq!(fs::read(&upper).unwrap(), b"original");
+            fs::remove_file(&upper).unwrap();
+        }
+        match case {
+            "link" | "hard alias" => fs::remove_file(&proof).unwrap(),
+            "to directory" => fs::remove_dir(&proof).unwrap(),
+            _ => (),
+        }
+        assert!(fs::read_dir(batch)
+            .unwrap()
+            .all(|p| SUFFIXES
+                .iter()
+                .any(|s| p.as_ref().unwrap().path() == target(s))));
+        count += 1;
+    };
+    run("dangling seed", "", 2);
+    run("cold", "CV", 0);
+    run("large row", "CV", 0);
+    for case in ["hard alias", "link", "to directory"] {
+        run(case, "", 2);
+    }
+    run("absent", "CV", 0);
+    run("different recorded", "C", 2);
+    for case in [
+        "wrong statement",
+        "staged mutation",
+        "rejected attestation",
+        "changed after row",
+        "concurrent",
+    ] {
+        run(case, "CV", 2);
+    }
+    run("registered output", "", 2);
+    run("optional output", "", 2);
+    run("excluded output", "CV", 0);
+    let folds = root.join("PRIVATE BATCH/nested").is_dir();
+    for case in ["prefix absent", "prefix existing"] {
+        if folds {
+            run(case, "", 2);
+        } else {
+            run(case, "CV", 0);
+        }
+    }
+    if folds {
+        run("upper leaf", "", 2);
+    } else {
+        run("upper leaf", "CV", 0);
+    }
+    run("pruned directory", "CV", 0);
+    run("restored", "CV", 0);
+    run("outside-cold", "CV", 0);
+    run("outside-large row", "CV", 0);
+    run("outside-wrong statement", "CV", 2);
+    run("outside-restored", "CV", 0);
+    println!("publication: {count} cases passed");
 }

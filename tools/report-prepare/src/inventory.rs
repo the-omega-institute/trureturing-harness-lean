@@ -27,7 +27,7 @@ pub fn registered_component(component: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use filesystem::{load, Inventory, Object};
+pub use filesystem::{check_outputs, load, Inventory, Object};
 
 #[cfg(not(verus_keep_ghost))]
 mod filesystem {
@@ -204,6 +204,15 @@ mod filesystem {
         }
     }
 
+    fn walk_prefix(pattern: &str) -> Option<&str> {
+        let (literal, _) = pattern.split_once('*')?;
+        Some(literal.rsplit_once('/').map_or("", |(p, _)| p))
+    }
+
+    fn excluded(path: &[u8], excludes: &[Regex]) -> bool {
+        excludes.iter().any(|e| e.is_match(path))
+    }
+
     fn walk(
         parent: &OwnedFd,
         prefix: &[u8],
@@ -227,7 +236,7 @@ mod filesystem {
             };
             if kind == FileType::Directory {
                 path.push(b'/');
-                if excludes.iter().any(|e| e.is_match(&path)) {
+                if excluded(&path, excludes) {
                     continue;
                 }
                 match openat(parent, filename, DIRECTORY, Mode::empty()) {
@@ -243,7 +252,7 @@ mod filesystem {
                 {
                     continue;
                 }
-                if !matches.is_match(&path) || excludes.iter().any(|e| e.is_match(&path)) {
+                if !matches.is_match(&path) || excluded(&path, excludes) {
                     continue;
                 }
                 if !valid_path(&path) {
@@ -289,8 +298,7 @@ mod filesystem {
             for item in &self.include {
                 let p = &item.pattern;
                 let mut matched = BTreeSet::new();
-                if let Some((literal, _)) = p.split_once('*') {
-                    let prefix = literal.rsplit_once('/').map_or("", |(a, _)| a);
+                if let Some(prefix) = walk_prefix(p) {
                     if let Some(fd) = checked_dir(root, prefix)? {
                         let display = if prefix.is_empty() {
                             String::new()
@@ -299,7 +307,7 @@ mod filesystem {
                         };
                         walk(&fd, display.as_bytes(), &glob(p)?, &excludes, &mut matched)?;
                     }
-                } else if !excludes.iter().any(|e| e.is_match(p.as_bytes()))
+                } else if !excluded(p.as_bytes(), &excludes)
                     && host.join(p).symlink_metadata().is_ok()
                 {
                     let (prefix, leaf) = p.rsplit_once('/').unwrap_or(("", p));
@@ -343,9 +351,8 @@ mod filesystem {
         }
     }
 
-    pub fn load(host: &Path) -> io::Result<Inventory> {
-        let host = host.canonicalize()?;
-        let root = open(&host, DIRECTORY, Mode::empty())?;
+    fn declaration(host: &Path) -> io::Result<(OwnedFd, Object<Declaration>)> {
+        let root = open(host, DIRECTORY, Mode::empty())?;
         regular_at(&root, DECLARATION.as_ref(), DECLARATION)?;
         let mut declaration = File::from(openat(
             &root,
@@ -374,6 +381,104 @@ mod filesystem {
         {
             paths.validate()?;
         }
+        Ok((root, d))
+    }
+
+    // Mirror files(): the declared prefix is opened by the OS. Below
+    // it the walk uses directory entry spellings and prunes excluded
+    // directories before testing their descendants.
+    fn prospective(
+        host: &Path,
+        name: &Path,
+        pattern: &str,
+        matches: &Regex,
+        excludes: &[Regex],
+        folds: &impl Fn() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let Some(prefix) = walk_prefix(pattern) else {
+            let p = pattern.as_bytes();
+            let n = name.as_os_str().as_bytes();
+            return Ok(
+                !excluded(p, excludes) && (n == p || (n.eq_ignore_ascii_case(p) && folds()?))
+            );
+        };
+        let mut observed = Path::new(prefix).to_path_buf();
+        let tail = match name.strip_prefix(prefix) {
+            Ok(tail) => tail.to_path_buf(),
+            Err(_) => {
+                let physical = match host.join(prefix).canonicalize() {
+                    Ok(dir) => dir,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e),
+                };
+                let path = host.join(name);
+                let Ok(tail) = path.strip_prefix(physical) else {
+                    return Ok(false);
+                };
+                tail.to_path_buf()
+            }
+        };
+        let mut parts = tail.iter().peekable();
+        while let Some(part) = parts.next() {
+            observed.push(part);
+            if parts.peek().is_some() {
+                observed.push("");
+                if excluded(observed.as_os_str().as_bytes(), excludes) {
+                    return Ok(false);
+                }
+            }
+        }
+        let bytes = observed.as_os_str().as_bytes();
+        Ok(matches.is_match(bytes) && !excluded(bytes, excludes))
+    }
+
+    // Check prospective names as well as present files. An absent optional
+    // match can invalidate this very capture when the report is installed.
+    pub fn check_outputs(
+        host: &Path,
+        outputs: &[std::path::PathBuf],
+        folds: impl Fn() -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let relative: Vec<_> = outputs
+            .iter()
+            .filter_map(|p| p.strip_prefix(host).ok())
+            .collect();
+        if relative.is_empty() {
+            return Ok(());
+        }
+        let (_, d) = declaration(host)?;
+        for paths in [
+            &d.config_inputs,
+            &d.producer_scopes.lean_report,
+            &d.inspector_sources,
+            &d.report_modules,
+        ]
+        .into_iter()
+        .chain(d.dependency_sources.as_ref())
+        {
+            let excludes = paths
+                .exclude
+                .iter()
+                .map(|p| glob(p))
+                .collect::<io::Result<Vec<_>>>()?;
+            for item in &paths.include {
+                let pattern = glob(&item.pattern)?;
+                for path in &relative {
+                    if prospective(host, path, &item.pattern, &pattern, &excludes, &folds)? {
+                        return Err(invalid(format!(
+                            "report destination is a registered input: {}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load(host: &Path) -> io::Result<Inventory> {
+        let host = host.canonicalize()?;
+        let (root, d) = declaration(&host)?;
         let config = d.config_inputs.files(&host, &root)?;
         if let Some(e) = &d.report_execution {
             if e.toolchain != "lean-toolchain"

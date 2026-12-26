@@ -104,7 +104,27 @@ fn tool(key: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn phase(name: &str, logs: &Path, cmd: &mut Command) -> Result<i32> {
+pub(super) fn selector() -> Result<PathBuf> {
+    let path = tool("STRATALINT_LEAN_SCOPE_SELECTOR")?;
+    if !path.ends_with("trureturing-scoped-report") || path.canonicalize()? != path {
+        return Err("expected the pinned Inspector".into());
+    }
+    Ok(path)
+}
+
+pub(super) fn prebuilt(host: &Path) -> Result<Command> {
+    let mut command = Command::new(tool("TRURETURING_FROZEN_RUNTIME")?);
+    command
+        .arg("--host-root")
+        .arg(host)
+        .args(["prebuilt", "--"])
+        .arg(tool("LAKE_BIN")?)
+        .arg("-d")
+        .arg(host.join("tools/lean-inspector-reg"));
+    Ok(command)
+}
+
+pub(super) fn phase(name: &str, logs: &Path, cmd: &mut Command) -> Result<i32> {
     let stdout = logs.join(format!("{name}.stdout.log"));
     let stderr = logs.join(format!("{name}.stderr.log"));
     writeln!(
@@ -113,8 +133,6 @@ fn phase(name: &str, logs: &Path, cmd: &mut Command) -> Result<i32> {
     )?;
     let status = cmd
         .env("FULL_BUILD", "0")
-        .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")
-        .env_remove("STRATALINT_INSPECTOR_UTILITY_INPUT")
         .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
         .stdin(Stdio::null())
         .stdout(File::create_new(&stdout)?)
@@ -162,13 +180,9 @@ pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
     if !destination.is_absolute() || destination.try_exists()? || destination.is_symlink() {
         return Err("expected a new absolute private discovery directory".into());
     }
-    let runtime = tool("TRURETURING_FROZEN_RUNTIME")?;
-    let lake = tool("LAKE_BIN")?;
-    let selector = tool("STRATALINT_LEAN_SCOPE_SELECTOR")?;
-    let reader = selector.with_file_name("trureturing-compiler-publication");
-    if !selector.ends_with("trureturing-scoped-report")
-        || selector.canonicalize()? != selector
-        || !reader.is_file()
+    let mut supervisor = prebuilt(&host)?;
+    let reader = selector()?.with_file_name("trureturing-compiler-publication");
+    if !reader.is_file()
         || reader.canonicalize()? != reader
         || access(&reader, Access::EXEC_OK).is_err()
     {
@@ -180,10 +194,16 @@ pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
     let dir = tmp.path().canonicalize()?;
     let logs = dir.join("logs");
     fs::create_dir(&logs)?;
+    let mut publication = Command::new(reader);
+    for command in [&mut supervisor, &mut publication] {
+        command
+            .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")
+            .env_remove("STRATALINT_INSPECTOR_UTILITY_INPUT");
+    }
     let code = phase(
         "utility-workspace",
         &logs,
-        Command::new(reader).args(["report-utility-workspace", "--targets", &roots.join(" ")]),
+        publication.args(["report-utility-workspace", "--targets", &roots.join(" ")]),
     )?;
     if code != 0 {
         return Ok(code);
@@ -198,13 +218,7 @@ pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
     let code = phase(
         "scope",
         &logs,
-        Command::new(runtime)
-            .arg("--host-root")
-            .arg(&host)
-            .args(["prebuilt", "--"])
-            .arg(lake)
-            .arg("-d")
-            .arg(host.join("tools/lean-inspector-reg"))
+        supervisor
             .args(["script", "run", "leanInspector/reportScope"])
             .arg(&input)
             .arg(&output),

@@ -27,7 +27,7 @@ pub fn registered_component(component: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use filesystem::{load, Object};
+pub use filesystem::{load, Inventory, Object};
 
 #[cfg(not(verus_keep_ghost))]
 mod filesystem {
@@ -36,7 +36,7 @@ mod filesystem {
     use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
     use rustix::io::Errno;
     use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
-    use serde::{Deserialize, Deserializer};
+    use serde::{Deserialize, Deserializer, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::fs::File;
@@ -62,7 +62,8 @@ mod filesystem {
 
     // Serde also accepts structs encoded as positional arrays. The authored declaration
     // requires JSON objects, with duplicate and unknown fields rejected at every level.
-    #[derive(PartialEq, Eq)]
+    #[derive(PartialEq, Eq, Serialize)]
+    #[serde(transparent)]
     pub struct Object<T>(pub T);
     impl<T> std::ops::Deref for Object<T> {
         type Target = T;
@@ -112,9 +113,9 @@ mod filesystem {
         scribe_content: Object<PathSet>,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
-    struct Execution {
+    pub(crate) struct Execution {
         toolchain: String,
         tools: Vec<String>,
         platform: Vec<String>,
@@ -324,6 +325,8 @@ mod filesystem {
 
     pub struct Inventory {
         pub modules: BTreeMap<String, String>,
+        pub config: BTreeSet<String>,
+        pub execution: Option<Object<Execution>>,
         sources: BTreeSet<String>,
         root: OwnedFd,
     }
@@ -428,6 +431,8 @@ mod filesystem {
         }
         Ok(Inventory {
             modules: result,
+            config,
+            execution: d.0.report_execution,
             sources,
             root,
         })

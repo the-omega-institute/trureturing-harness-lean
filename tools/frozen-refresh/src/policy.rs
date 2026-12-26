@@ -76,3 +76,32 @@ pub fn membership_status(status: i32, has_output: bool) -> u8 {
         2
     }
 }
+
+pub enum Preparation {
+    Host,
+    Frozen,
+    Reject,
+}
+
+/// Missing and invalid selections have different semantics.
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == Preparation::Host) == !specified,
+    (route == Preparation::Frozen) == (specified && executable),
+    (route == Preparation::Reject) == (specified && !executable)))]
+pub fn prepare_route(specified: bool, executable: bool) -> Preparation {
+    if !specified {
+        Preparation::Host
+    } else if executable {
+        Preparation::Frozen
+    } else {
+        Preparation::Reject
+    }
+}
+
+/// The host owns the release pairing. A single-component rollback to
+/// a known pre-handoff preparer must stop before activation.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (fixed && !(preparer && pre_handoff))))]
+pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> bool {
+    fixed && !(preparer && pre_handoff)
+}

@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 tempfile = "3"
+rustix = { version = "1", features = ["fs"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

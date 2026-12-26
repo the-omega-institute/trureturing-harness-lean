@@ -43,28 +43,32 @@ pub(super) fn capture(cmd: &mut Command, stdout: &mut File) -> io::Result<i32> {
         // The outer cache owner reads text. Preserve the failed child's
         // status even if its diagnostics contain invalid UTF-8 or CRLF.
         for stream in [stdout, &mut stderr] {
-            let mut input = BufReader::new(stream);
-            let mut line = Vec::new();
-            while input.read_until(b'\n', &mut line)? != 0 {
-                let text = String::from_utf8_lossy(&line);
-                let diagnostic = if text.contains('\r') {
-                    err.write_all(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes())
-                } else {
-                    err.write_all(text.as_bytes())
-                };
-                // The child has already failed. A closed diagnostic pipe must
-                // not replace its status with a second failure or a panic.
-                if diagnostic.is_err() {
-                    return Ok(prepare::code(status));
-                }
-                line.clear();
+            // The child has already failed. A closed diagnostic pipe must
+            // not replace its status with a second failure or a panic.
+            if diagnostic(stream, &mut err).is_err() {
+                return Ok(prepare::code(status));
             }
         }
     }
     Ok(prepare::code(status))
 }
 
-fn utility_input(file: &File, saved: &Path) -> Result<(Value, Value)> {
+pub(super) fn diagnostic(stream: impl io::Read, err: &mut impl Write) -> io::Result<()> {
+    let mut input = BufReader::new(stream);
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? != 0 {
+        let text = String::from_utf8_lossy(&line);
+        if text.contains('\r') {
+            err.write_all(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes())
+        } else {
+            err.write_all(text.as_bytes())
+        }?;
+        line.clear();
+    }
+    Ok(())
+}
+
+pub(super) fn validate_utilities(utilities: &Value, inputs: &Value) -> Result<()> {
     const FIELDS: [&str; 9] = [
         "modulePath",
         "claimGid",
@@ -76,16 +80,6 @@ fn utility_input(file: &File, saved: &Path) -> Result<(Value, Value)> {
         "resultModule",
         "resultSelector",
     ];
-    let mut reader = BufReader::new(file);
-    let mut first = Vec::new();
-    let mut second = Vec::new();
-    reader.read_until(b'\n', &mut first)?;
-    reader.read_until(b'\n', &mut second)?;
-    if !first.ends_with(b"\n") || second.is_empty() || !reader.fill_buf()?.is_empty() {
-        return Err("expected exactly two utility documents".into());
-    }
-    let utilities = lake::parse(&first)?;
-    let inputs = lake::parse(&second)?;
     let present = |field: &Value| field.as_str().is_some_and(|s| !s.is_empty());
     for row in utilities.as_array().ok_or("expected a utility array")? {
         if !row.as_object().is_some_and(|o| o.len() == FIELDS.len())
@@ -104,11 +98,26 @@ fn utility_input(file: &File, saved: &Path) -> Result<(Value, Value)> {
             return Err("invalid authoritative utility scope input".into());
         }
     }
+    Ok(())
+}
+
+fn utility_input(file: &File, saved: &Path) -> Result<(Value, Value)> {
+    let mut reader = BufReader::new(file);
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    reader.read_until(b'\n', &mut first)?;
+    reader.read_until(b'\n', &mut second)?;
+    if !first.ends_with(b"\n") || second.is_empty() || !reader.fill_buf()?.is_empty() {
+        return Err("expected exactly two utility documents".into());
+    }
+    let utilities = lake::parse(&first)?;
+    let inputs = lake::parse(&second)?;
+    validate_utilities(&utilities, &inputs)?;
     File::create_new(saved)?.write_all(&first)?;
     Ok((utilities, inputs))
 }
 
-fn read_scope(path: &Path) -> Result<File> {
+pub(super) fn read_scope(path: &Path) -> Result<File> {
     let file = File::from(open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,

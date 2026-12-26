@@ -31,5 +31,9 @@ harness = false
 name = "targets"
 harness = false
 
+[[test]]
+name = "discovery"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

@@ -1,6 +1,10 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 mod compiler;
+mod discovery;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/discovery.rs"]
+mod discovery_cases;
 mod inventory;
 mod lake;
 mod link;
@@ -150,6 +154,11 @@ fn main() {
         third.as_deref(),
         args.next(),
     ) {
+        (Some("discover-report-scope"), Some(roots), Some(dir), None)
+            if valid(roots) && valid(dir) =>
+        {
+            discovery::run(roots, std::path::Path::new(dir))
+        }
         (Some("record-prepared"), None, None, None) => {
             receipt::record(&[], Default::default()).map(|()| 0)
         }
@@ -172,14 +181,20 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR");
             std::process::exit(64);
         }
     };
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("lean-report build: {error}");
+            use std::io::Write;
+            let label = if first.as_deref() == Some(std::ffi::OsStr::new("discover-report-scope")) {
+                "lean-report-scoped"
+            } else {
+                "lean-report build"
+            };
+            let _ = writeln!(std::io::stderr(), "{label}: {error}");
             std::process::exit(2);
         }
     }
@@ -195,9 +210,14 @@ mod admission_tests {
     fn process_results_match_command_cases() {
         for status in 0..=255 {
             assert_eq!(super::policy::process_code(status), status);
+            assert_eq!(
+                super::policy::report_exit(status),
+                if status <= 125 { status } else { 1 }
+            );
         }
         for signal in 1..=127 {
             assert_eq!(super::policy::process_code(-signal), 128 + signal);
+            assert_eq!(super::policy::report_exit(-signal), 1);
         }
     }
 }

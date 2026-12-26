@@ -1,6 +1,9 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod observation;
 mod policy;
+mod slots;
+mod supervisor;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
     use crate::policy::{batch_end, module_segment};
@@ -230,7 +233,13 @@ mod refresh {
             )
         }
 
-        fn produce(&self, root: &Path, targets: &str, batch: &Path) -> io::Result<()> {
+        fn produce(
+            &self,
+            root: &Path,
+            targets: &str,
+            batch: &Path,
+            supervisor: &Path,
+        ) -> io::Result<()> {
             let mut command = self.activate(
                 root,
                 &root.join("Meta/frozen-membership"),
@@ -255,13 +264,8 @@ mod refresh {
             // Both executable identities were resolved before nested activation.
             execute(
                 command
-                    .args([
-                        "tools/scripts/report/report-supervisor.sh",
-                        "--role",
-                        "lean-producer",
-                        "--lean-slot",
-                        "--",
-                    ])
+                    .arg(supervisor)
+                    .args(["--role", "lean-producer", "--lean-slot", "--"])
                     .arg(&self.prepare)
                     .args(["produce-scoped-report", targets])
                     .arg(batch),
@@ -412,7 +416,7 @@ mod refresh {
             let profile = root.join("Meta/research-deposit-ledger");
             let writer = pin(&profile, LEDGER, "missing frozen annotation writer version")?;
             let preparation = FrozenPrepare::resolve(&root)?;
-            let measurer = env::current_exe()?.canonicalize()?;
+            let driver = env::current_exe()?.canonicalize()?;
             let producer = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
                 .unwrap_or_else(|| root.join(PRODUCER).into_os_string());
             let temporary = tempfile::Builder::new()
@@ -464,7 +468,7 @@ mod refresh {
                     )?;
                 }
                 if let Some(worker) = worker {
-                    if let Err(error) = worker.produce(&root, &targets, &directory) {
+                    if let Err(error) = worker.produce(&root, &targets, &directory, &driver) {
                         if recovery_needed(&directory).unwrap_or(true) {
                             let _ = temporary.keep();
                             return Err(io::Error::other(format!(
@@ -492,7 +496,7 @@ mod refresh {
                 let mut align = Command::new("mise");
                 align
                     .env("MISE_ACTIVATE_AGGRESSIVE", "1")
-                    .env("STRATALINT_FROZEN_REFRESH_MEASURER", &measurer)
+                    .env("STRATALINT_FROZEN_REFRESH_MEASURER", &driver)
                     .arg("-C")
                     .arg(&profile)
                     .arg("exec")
@@ -522,6 +526,9 @@ mod refresh {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|s| s == "--role") {
+        return supervisor::entry(&args[1..]);
+    }
     if let [command, module] = args.as_slice() {
         if command == "membership" {
             return refresh::membership(module).unwrap_or_else(|error| {
@@ -557,6 +564,10 @@ fn main() -> std::process::ExitCode {
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/refresh.rs"]
 mod refresh_cases;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/supervisor.rs"]
+mod supervisor_cases;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/measurement.rs"]

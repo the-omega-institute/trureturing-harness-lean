@@ -3469,6 +3469,43 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/frozen-refresh/tests/refresh.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/tests/supervisor.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/src/observation.rs",
+      "owner": "frozen-refresh",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/slots.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/supervisor.rs"
         }
       ],
       "verification": {
@@ -3484,6 +3521,76 @@
     {
       "path": "tools/frozen-refresh/src/policy.rs",
       "owner": "frozen-refresh-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/observation.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/slots.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/supervisor.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/src/slots.rs",
+      "owner": "frozen-refresh",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/supervisor.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/src/supervisor.rs",
+      "owner": "frozen-refresh",
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
@@ -3562,6 +3669,31 @@
     },
     {
       "path": "tools/frozen-refresh/tests/refresh.rs",
+      "owner": "frozen-refresh-policy",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/tests/supervisor.rs",
       "owner": "frozen-refresh-policy",
       "surface": "test",
       "cost": "unmeasured",

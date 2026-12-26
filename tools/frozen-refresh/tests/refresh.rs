@@ -140,6 +140,13 @@ fn shim(tool: &str, args: &[String]) {
             fs::write(report, targets).unwrap();
         }
         "align" => {
+            // A producer selected for preparation alone must not leak into
+            // the writer. An explicit caller setting is still inherited.
+            let expected = env::var_os("EXPECTED_DLL").unwrap();
+            assert_eq!(
+                env::var_os(PRODUCER),
+                (Path::new(&expected) != root.join(DEFAULT_DLL)).then_some(expected)
+            );
             assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
             assert_eq!(
                 env::var_os(MEASURER).unwrap(),
@@ -321,7 +328,7 @@ fn batches(root: &Path, paths: &[String], custom: bool, fail: Option<(usize, &st
         cmd.env("EXPECTED_DLL", root.join(DEFAULT_DLL));
     }
     // Check both silent and noisy downstream commands, including signal exits.
-    let noisy = custom || fail.is_some();
+    let noisy = custom || fail.is_some_and(|(_, _, exit)| exit < 0);
     if noisy {
         cmd.env("NOISY", "1");
     }
@@ -413,6 +420,7 @@ fn main() {
         for code in [19, -15] {
             batches(root, &one, false, Some((0, step, code)));
         }
+        batches(root, &one, true, Some((0, step, 19)));
     }
     batches(root, &one, false, None);
     batches(root, &one, true, None);

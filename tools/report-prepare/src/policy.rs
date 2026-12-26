@@ -60,3 +60,118 @@ pub fn complete_membership(rows: &[Member]) -> bool {
     }
     true
 }
+
+/// Recheck the reader every time. Only the other two programs can use a
+/// matching (file identity, output hash) observation from an earlier request.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (fresh_match || (!reader && memo_match))))]
+pub fn program_matched(reader: bool, memo_match: bool, fresh_match: bool) -> bool {
+    fresh_match || (!reader && memo_match)
+}
+
+/// Every checked native program contributes exactly once. No partial result
+/// survives a failed workspace reader or a changed snapshot.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (programs == 3 && memo_entries == 2 && reader_success && unchanged)))]
+pub fn publish_programs(
+    programs: usize,
+    memo_entries: usize,
+    reader_success: bool,
+    unchanged: bool,
+) -> bool {
+    programs == 3 && memo_entries == 2 && reader_success && unchanged
+}
+
+// Same Lake descriptor grammar as the installed report trace reader.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (key.len() == 16 && forall|i: int| 0 <= i < key.len() ==>
+        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub fn lake_hash(key: &[u8]) -> bool {
+    if key.len() != 16 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= key.len(),
+            forall|j: int| 0 <= j < i ==> (48 <= #[trigger] key@[j] <= 57 || 97 <= key@[j] <= 102),
+        decreases key.len() - i,
+    ))]
+    while i < key.len() {
+        let c = key[i];
+        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+pub enum ImportKind {
+    Legacy,
+    Public,
+    Meta,
+    All,
+}
+
+/// A legacy module always consumes the legacy export. A modern importAll
+/// takes precedence over the meta bit.
+#[cfg_attr(verus_keep_ghost, verus_spec(kind => ensures
+    (kind == ImportKind::Legacy) == !modern,
+    (kind == ImportKind::All) == (modern && all),
+    (kind == ImportKind::Meta) == (modern && !all && meta),
+    (kind == ImportKind::Public) == (modern && !all && !meta)))]
+pub fn import_kind(modern: bool, meta: bool, all: bool) -> ImportKind {
+    if !modern {
+        ImportKind::Legacy
+    } else if all {
+        ImportKind::All
+    } else if meta {
+        ImportKind::Meta
+    } else {
+        ImportKind::Public
+    }
+}
+
+/// The hash does not cover labels. A full trace must have the expected tree.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (hash_matches && ((synthetic && empty) || (!synthetic && same_tree)))))]
+pub fn native_matches(hash_matches: bool, synthetic: bool, empty: bool, same_tree: bool) -> bool {
+    hash_matches && if synthetic { empty } else { same_tree }
+}
+
+/// A failed child ends the writer request immediately. The recorder is only
+/// reachable after all four successful results, in order.
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Utility,
+    Discovery,
+    Selector,
+    Build,
+    Record,
+    Failed(i32),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    code != 0 ==> next == Phase::Failed(code),
+    code == 0 ==> next == match current {
+        Phase::Utility => Phase::Discovery,
+        Phase::Discovery => Phase::Selector,
+        Phase::Selector => Phase::Build,
+        Phase::Build => Phase::Record,
+        _ => current,
+    }))]
+pub fn after(current: Phase, code: i32) -> Phase {
+    if code != 0 {
+        return Phase::Failed(code);
+    }
+    match current {
+        Phase::Utility => Phase::Discovery,
+        Phase::Discovery => Phase::Selector,
+        Phase::Selector => Phase::Build,
+        Phase::Build => Phase::Record,
+        _ => current,
+    }
+}

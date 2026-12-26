@@ -1,11 +1,22 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod compiler;
 mod inventory;
+mod lake;
+mod link;
 mod policy;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/prepared.rs"]
+mod prepared;
+mod receipt;
 mod scope;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/scope_targets.rs"]
 mod scope_targets;
+mod writer;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/writer.rs"]
+mod writer_tests;
 
 #[cfg(not(verus_keep_ghost))]
 mod prepare {
@@ -90,21 +101,42 @@ mod prepare {
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    let (Some(flag), Some(roots), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS");
-        std::process::exit(64);
-    };
-    if (flag != "--targets" && flag != "--scope-targets") || roots.is_empty() {
-        eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS");
-        std::process::exit(64);
-    }
-    let result = std::env::current_dir().and_then(|root| {
-        if flag == "--scope-targets" {
-            scope::run(&root, &roots)
-        } else {
-            prepare::run(&root, &roots)
+    let first = args.next();
+    let second = args.next();
+    let third = args.next();
+    let valid = |s: &std::ffi::OsStr| !s.is_empty();
+    let result: receipt::Result<i32> = match (
+        first.as_deref().and_then(std::ffi::OsStr::to_str),
+        second.as_deref(),
+        third.as_deref(),
+        args.next(),
+    ) {
+        (Some("record-prepared"), None, None, None) => {
+            receipt::record(&[], Default::default()).map(|()| 0)
         }
-    });
+        (Some("compile-scope-with-writer"), Some(flag), Some(roots), None)
+            if flag == "--targets" && valid(roots) =>
+        {
+            writer::run(roots)
+        }
+        (Some(flag @ ("--targets" | "--scope-targets")), Some(roots), None, None)
+            if valid(roots) =>
+        {
+            std::env::current_dir()
+                .and_then(|root| {
+                    if flag == "--scope-targets" {
+                        scope::run(&root, roots)
+                    } else {
+                        prepare::run(&root, roots)
+                    }
+                })
+                .map_err(Into::into)
+        }
+        _ => {
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS");
+            std::process::exit(64);
+        }
+    };
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {

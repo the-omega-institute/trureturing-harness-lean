@@ -217,6 +217,7 @@ dependencies = [
 name = "trureturing-report-prepare"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "regex",
  "rustix",
  "serde",

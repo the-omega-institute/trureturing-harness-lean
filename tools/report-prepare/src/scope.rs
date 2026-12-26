@@ -32,7 +32,7 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn module_name(name: &str) -> bool {
+pub(crate) fn module_name(name: &str) -> bool {
     name.split('.').all(|segment| {
         let mut bytes = segment.bytes();
         matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
@@ -40,7 +40,7 @@ fn module_name(name: &str) -> bool {
     })
 }
 
-fn ordered(items: &[String]) -> bool {
+pub(crate) fn ordered(items: &[String]) -> bool {
     items.windows(2).all(|pair| pair[0] < pair[1])
 }
 
@@ -66,17 +66,23 @@ fn rows(input: &[Object<Row>]) -> io::Result<BTreeMap<&str, &Row>> {
     Ok(names)
 }
 
-fn check(host: &Path, request: &str, scope: &Scope) -> io::Result<()> {
+pub(crate) fn roots(request: &str) -> io::Result<BTreeSet<&str>> {
     let roots: BTreeSet<_> = request
         .split(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
         .filter(|s| !s.is_empty())
         .collect();
-    if roots.is_empty()
-        || !roots.iter().all(|r| module_name(r))
-        || !roots
-            .iter()
-            .copied()
-            .eq(scope.roots.iter().map(String::as_str))
+    if roots.is_empty() || !roots.iter().all(|r| module_name(r)) {
+        return Err(invalid("invalid scope roots"));
+    }
+    Ok(roots)
+}
+
+fn check(host: &Path, request: &str, scope: &Scope) -> io::Result<()> {
+    let roots = roots(request)?;
+    if !roots
+        .iter()
+        .copied()
+        .eq(scope.roots.iter().map(String::as_str))
     {
         return Err(invalid("scoped roots do not match the independent request"));
     }
@@ -118,7 +124,7 @@ fn check(host: &Path, request: &str, scope: &Scope) -> io::Result<()> {
 
 // The pinned selector decides which imports to omit. Check the wire contract,
 // explicit roots and target namespace before exposing any Lake arguments.
-fn check_targets(scope: &Scope, output: &[u8]) -> io::Result<()> {
+fn check_targets(scope: &Scope, output: &[u8]) -> io::Result<Vec<String>> {
     let targets: Vec<String> = serde_json::from_slice(output)?;
     let contains = |name: &str| {
         scope
@@ -143,7 +149,7 @@ fn check_targets(scope: &Scope, output: &[u8]) -> io::Result<()> {
             "invalid preparation targets from the scope selector",
         ));
     }
-    Ok(())
+    Ok(targets)
 }
 
 pub fn run(host: &Path, request: &OsStr) -> io::Result<i32> {
@@ -159,22 +165,36 @@ pub fn run(host: &Path, request: &OsStr) -> io::Result<i32> {
     let mut input = tempfile::tempfile()?;
     io::copy(&mut io::stdin().lock(), &mut input)?;
     input.rewind()?;
-    let scope: Object<Scope> = serde_json::from_reader(io::BufReader::new(&input))?;
-    check(host, request, &scope)?;
-    input.rewind()?;
-    let result = Command::new(selector)
-        .arg("--preparation-targets")
-        .current_dir(host)
-        .stdin(input)
-        .stderr(Stdio::inherit())
-        .output()?;
+    let (result, _) = select(host, request, &mut Command::new(selector), input)?;
     if !result.status.success() {
         return Ok(crate::prepare::code(result.status));
     }
-    check_targets(&scope, &result.stdout)?;
     // Stdout silently ignores EBADF, even on flush. A read-only output
     // descriptor must fail the handoff instead of claiming success.
     let output = io::stdout().as_fd().try_clone_to_owned()?;
     std::fs::File::from(output).write_all(&result.stdout)?;
     Ok(0)
+}
+
+pub(crate) fn select(
+    host: &Path,
+    request: &str,
+    selector: &mut Command,
+    mut input: std::fs::File,
+) -> io::Result<(std::process::Output, Vec<String>)> {
+    let scope: Object<Scope> = serde_json::from_reader(io::BufReader::new(&input))?;
+    check(host, request, &scope)?;
+    input.rewind()?;
+    let result = selector
+        .arg("--preparation-targets")
+        .current_dir(host)
+        .stdin(input)
+        .stderr(Stdio::inherit())
+        .output()?;
+    let targets = if result.status.success() {
+        check_targets(&scope, &result.stdout)?
+    } else {
+        Vec::new()
+    };
+    Ok((result, targets))
 }

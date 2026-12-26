@@ -236,6 +236,19 @@ impl Reader {
         lake::parse(&line)
     }
 
+    // All workspace requests already have their replies. An unsolicited
+    // byte is conclusive even if the process never closes its output.
+    // On failure Drop collects the reader before the caller can proceed.
+    fn finish_workspace(mut self) -> Result<bool> {
+        self.child.stdin.take();
+        if !self.output.fill_buf()?.is_empty() {
+            return Ok(false);
+        }
+        let status = self.child.wait()?;
+        self.waited = true;
+        Ok(status.success())
+    }
+
     pub(super) fn finish(&mut self) -> Result<bool> {
         self.child.stdin.take();
         let extra = io::copy(&mut self.output, &mut io::sink())?;
@@ -318,7 +331,15 @@ fn memo_bytes(entries: &BTreeMap<&str, Value>) -> Result<Vec<u8>> {
     Ok((encoded.replace(',', ", ").replace(':', ": ") + "\n").into_bytes())
 }
 
-pub(crate) fn record(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result<()> {
+/// A checked workspace owns the open reader and the original observations.
+/// Opening it may consult the memo but never creates or replaces one.
+struct CheckedWorkspace {
+    session: Session,
+    records: BTreeMap<&'static str, Value>,
+    verified: usize,
+}
+
+fn open_checked(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result<CheckedWorkspace> {
     let root = std::env::current_dir()?.canonicalize()?;
     let dir = root.join(DIR);
     let bin = dir.join("bin");
@@ -377,7 +398,29 @@ pub(crate) fn record(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result
         }
         verified += 1;
     }
-    let reader_success = session.reader.finish()?;
+    let stable = session.snapshot.unchanged();
+    if !policy::checked_programs(verified, records.len(), stable.is_ok()) {
+        stable?;
+        return Err("incomplete prepared workspace".into());
+    }
+    Ok(CheckedWorkspace {
+        session,
+        records,
+        verified,
+    })
+}
+
+pub(crate) fn record(inputs: &[(&str, &Path)], snapshot: Snapshot) -> Result<()> {
+    let CheckedWorkspace {
+        session,
+        records,
+        verified,
+    } = open_checked(inputs, snapshot)?;
+    let dir = session.root.join(DIR);
+    let memo = dir.join(MEMO);
+    // The writer closes the reader before the final stability check.
+    // A change while the child is exiting must still prevent publication.
+    let reader_success = session.reader.finish_workspace()?;
     let mut pending = tempfile::Builder::new()
         .prefix("report-program-hashes.json.")
         .tempfile_in(&dir)?;

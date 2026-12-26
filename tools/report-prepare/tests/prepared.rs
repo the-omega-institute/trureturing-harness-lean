@@ -291,6 +291,11 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
             };
             assert_eq!(request, json!(["native-config", program, deps]));
             event(&format!("native-config {program}"));
+            if case == "transient override" && program == "inputDiscovery" {
+                // Present at workspace admission but absent again after EOF.
+                // A check performed only after the child exits will miss it.
+                write(&root.join(REG).join(".lake/package-overrides.json"), b"[]");
+            }
             let c = c_file(root, module);
             let mut objects = json!([[
                 module,
@@ -363,6 +368,25 @@ fn shim(lean: bool) {
     match case.as_str() {
         "reader exit" | "writer reader exit" => process::exit(37),
         "trailing reply" => emit(json!([])),
+        "transient override" => {
+            fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap()
+        }
+        "stalled tail" => {
+            // Send an unsolicited byte and hold the pipe open. The recorder
+            // must reject the byte and collect this reader without waiting
+            // for another frame. Bound the fixture if that regresses.
+            write(&root.join("reader-pid"), process::id().to_string());
+            io::stdout().write_all(b"[").unwrap();
+            io::stdout().flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            event("reader watchdog expired");
+        }
+        "late executable" => {
+            let program = binary(&root, "reportInspector");
+            let next = program.with_extension("replacement");
+            fs::copy(&program, &next).unwrap();
+            fs::rename(next, program).unwrap();
+        }
         "config changed" => write(&root.join(REG).join(".lake/package-overrides.json"), b"[]"),
         _ => (),
     }
@@ -495,6 +519,36 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
             "early EOF" => assert_eq!(events, ["prefix", "reader", "configuration-files"]),
             "writer rename" => {
                 check_events(root, &events, &["reportInspector", "inputDiscovery"], case)
+            }
+            "stalled tail" => {
+                assert!(
+                    !log.contains("watchdog"),
+                    "recorder waited for the reader watchdog: {log}"
+                );
+                check_events(root, &events, &[], case);
+                let pid = fs::read_to_string(root.join("reader-pid"))
+                    .unwrap()
+                    .parse::<i32>()
+                    .unwrap();
+                assert!(pid > 0);
+                // Signal 0 queries the process table without sending a signal.
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+            }
+            "transient override" => {
+                assert!(events.contains(&"native-config inputDiscovery"));
+                assert!(
+                    error.contains("changed program input")
+                        && error.contains("package-overrides.json"),
+                    "{error}"
+                );
+            }
+            "late executable" => {
+                check_events(root, &events, &[], case);
+                assert!(
+                    error.contains("changed program input") && error.contains("reportInspector"),
+                    "{error}"
+                );
             }
             "writer reader exit" | "reader exit" | "trailing reply" | "config changed" => {
                 check_events(root, &events, &[], case)
@@ -678,6 +732,17 @@ fn main() {
     }
     fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap();
     check(root, "restored", Some(&[]));
+    check(root, "transient override", None);
+    // Rejection can collect the child before its EOF cleanup runs.
+    let overrides = root.join(REG).join(".lake/package-overrides.json");
+    if overrides.exists() {
+        fs::remove_file(overrides).unwrap();
+    }
+    check(root, "override restored", Some(&[]));
+    check(root, "stalled tail", None);
+    check(root, "tail restored", Some(&[]));
+    check(root, "late executable", None);
+    check(root, "late executable restored", Some(&["reportInspector"]));
     exercise_writer(root);
     modern_trace(root);
 }

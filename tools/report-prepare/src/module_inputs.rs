@@ -108,7 +108,14 @@ pub(super) fn prepare(
     for path in &dirs {
         directory(path)?;
     }
-    materialize(&host, &base, scope, &claims, wanted, observed)
+    materialize(
+        &host,
+        &base.canonicalize()?,
+        scope,
+        &claims,
+        wanted,
+        observed,
+    )
 }
 
 // Globs see the spelling stored on disk, including existing upper-case
@@ -138,7 +145,12 @@ fn materialize(
     wanted: Option<&BTreeSet<String>>,
     observed: &Snapshot,
 ) -> Result<()> {
-    let dir = base.join("inputs");
+    // Even a missing leaf will be enumerated through the physical
+    // directory spelling (for example INPUTS on a case-folding volume).
+    let mut dir = base.join("inputs");
+    if wanted.is_none_or(|set| !set.is_empty()) {
+        dir = dir.canonicalize()?;
+    }
     let mut modules = Vec::new();
     let mut paths = Vec::new();
     for row in scope["modules"].as_array().ok_or("missing scope members")? {

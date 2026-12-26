@@ -192,6 +192,18 @@ pub(super) fn exercise(binary: &Path) {
         fs::write(&declaration, registration().to_string()).unwrap();
         fs::rename(&upper, &a).unwrap();
         recover();
+        let caps = base.join("INPUTS");
+        fs::rename(&inputs, &caps).unwrap();
+        fs::remove_file(&b).unwrap();
+        register(".lake/build/lean-inspector/I*/D5.B.json");
+        fs::write(&a, b"preserve").unwrap();
+        run("missing under alias", true, false, "registered input");
+        assert!(!b.exists());
+        assert_eq!(fs::read(&a).unwrap(), b"preserve");
+        fs::write(&declaration, registration().to_string()).unwrap();
+        recover();
+        assert!(b.is_file());
+        fs::rename(&caps, &inputs).unwrap();
     }
     register(".lake/build/lean-inspector/inputs/D5.B*.json");
     fs::remove_file(&b).unwrap();

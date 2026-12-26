@@ -23,7 +23,8 @@ const LOGS: [(&str, &str); 3] = [
 
 fn scope() -> Value {
     let row = json!({"module":"D5.A","source_path":"D5/A.lean","imports":[]});
-    json!({"roots":["D5.A"],"modules":[row],"dependencies":[row]})
+    let other = json!({"module":"Helper","source_path":"Helper.lean","imports":[]});
+    json!({"roots":["D5.A"],"modules":[row],"dependencies":[row,other]})
 }
 fn utilities() -> Value {
     json!([{"modulePath":"D5/A.lean","claimGid":"a","claimModule":"D5.A","claimSelector":"c","claimSourcePath":"D5/A.lean","claimSourceSha256":"abc","resultGid":"b","resultModule":"D5.A","resultSelector":"r"}])
@@ -40,7 +41,7 @@ fn execution() -> Value {
 }
 fn registration() -> Value {
     let paths = |names: &[&str]| json!({"include":names.iter().map(|p|json!({"pattern":p,"optional":false})).collect::<Vec<_>>(),"exclude":[]});
-    json!({"schema_version":1,"report_execution":execution(),"report_modules":paths(&["D5/**/*.lean"]),"inspector_sources":paths(&[]),
+    json!({"schema_version":1,"report_execution":execution(),"report_modules":paths(&["D5/**/*.lean"]),"inspector_sources":paths(&[]),"dependency_sources":paths(&["Helper.lean"]),
     "config_inputs":paths(&["lean-toolchain","inputs/*.txt"]),"producer_scopes":{"lean-report":paths(&["lean-report-inputs.json","tools/scripts/report/lean-report-selection.py"]),"scribe-content":paths(&[])}})
 }
 fn fixture(root: &Path, case: &str) {
@@ -59,6 +60,7 @@ fn fixture(root: &Path, case: &str) {
         "lean-toolchain",
         "inputs/config.txt",
         "D5/A.lean",
+        "Helper.lean",
         "tools/scripts/report/lean-report-selection.py",
         "guard",
     ] {
@@ -142,7 +144,7 @@ fn capture(root: &Path, case: &str, second: bool) {
         .unwrap()
         .iter()
         .map(|v| v.as_str().unwrap())
-        .chain(["D5/A.lean"])
+        .chain(["D5/A.lean", "Helper.lean"])
     {
         let fill = if fs::read_to_string(name).unwrap() == "original" {
             "0"
@@ -162,6 +164,13 @@ fn capture(root: &Path, case: &str, second: bool) {
         "alien utility" => value["utilities"] = requested_utilities(),
         "bad digest" => value["files"]["D5/A.lean"] = json!("a"),
         "missing key" => value["execution"]["environment"] = json!({}),
+        "missing config" | "swapped path" => {
+            let files = value["files"].as_object_mut().unwrap();
+            let digest = files.remove("inputs/config.txt").unwrap();
+            if case == "swapped path" {
+                files.insert("inputs/other.txt".into(), digest);
+            }
+        }
         "wrong type" => value["files"] = json!(false),
         "missing data" => value = json!({}),
         "changed execution" if second => {
@@ -217,6 +226,7 @@ fn supervisor(root: &Path, case: &str) {
     println!("native stdout");
     eprintln!("native stderr");
     match case {
+        "changed dependency" => fs::write("Helper.lean", "changed").unwrap(),
         "changed source" => fs::write("D5/A.lean", "changed").unwrap(),
         "new config" => fs::write("inputs/new.txt", "new").unwrap(),
         "changed config" => fs::write("inputs/config.txt", "changed").unwrap(),
@@ -321,6 +331,20 @@ fn main() {
         count += 1;
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(code), "{case} {err}");
+        assert!(!err.contains("panicked"), "{case} {err}");
+        if matches!(
+            case,
+            "changed source"
+                | "changed config"
+                | "changed dependency"
+                | "new config"
+                | "changed execution"
+        ) {
+            assert!(
+                err.contains("scoped inputs changed during report production"),
+                "{case} {err}"
+            );
+        }
         assert!(out.stdout.is_empty());
         assert_eq!(
             fs::read_to_string(root.join("calls")).unwrap(),
@@ -410,6 +434,8 @@ fn main() {
         "alien utility",
         "bad digest",
         "missing key",
+        "missing config",
+        "swapped path",
         "wrong type",
         "wrong platform",
         "missing data",
@@ -424,6 +450,7 @@ fn main() {
     }
     for case in [
         "late failure",
+        "changed dependency",
         "changed source",
         "changed config",
         "new config",

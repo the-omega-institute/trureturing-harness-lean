@@ -372,6 +372,24 @@ mod refresh {
         Ok(std::process::ExitCode::from(code))
     }
 
+    // The publisher normally removes its private backup. After a
+    // failed restoration it reports an in-place .previous-* directory.
+    // Do not let the enclosing temporary directory erase that evidence.
+    fn recovery_needed(directory: &Path) -> io::Result<bool> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".previous-")
+                && entry.file_type()?.is_dir()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn run() -> io::Result<()> {
         let mut paths = Vec::new();
         let state = Path::new(STATE);
@@ -446,7 +464,16 @@ mod refresh {
                     )?;
                 }
                 if let Some(worker) = worker {
-                    worker.produce(&root, &targets, &directory)?;
+                    if let Err(error) = worker.produce(&root, &targets, &directory) {
+                        if recovery_needed(&directory).unwrap_or(true) {
+                            let _ = temporary.keep();
+                            return Err(io::Error::other(format!(
+                                "{error}\nFrozen report recovery directory: {}",
+                                directory.display()
+                            )));
+                        }
+                        return Err(error);
+                    }
                 } else {
                     execute(
                         Command::new("bash")

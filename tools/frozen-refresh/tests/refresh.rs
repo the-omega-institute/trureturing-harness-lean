@@ -243,6 +243,14 @@ fn worker_args(root: &Path, args: &[String], targets: &str) {
     assert!(env::var_os(PRODUCER).is_none());
     fs::write("last report", report.to_str().unwrap()).unwrap();
     // Even a late diagnostic failure can leave a complete report.
+    if env::var("FAIL").unwrap() == "1:report"
+        && env::var_os("ROLLBACK_FAILED").is_some()
+        && report.is_file()
+    {
+        let backup = dir.join(".previous-attempt/raw-lean-report.json");
+        fs::create_dir(backup.parent().unwrap()).unwrap();
+        fs::rename(&report, backup).unwrap();
+    }
     fs::write(report, targets).unwrap();
 }
 
@@ -530,7 +538,22 @@ fn invoke(root: &Path, cmd: &mut Command, expected: &[&str], status: i32) -> Out
     );
     if report.exists() {
         let path = fs::read_to_string(report).unwrap();
-        assert!(!Path::new(&path).parent().unwrap().exists(), "{path}");
+        let parent = Path::new(&path).parent().unwrap();
+        if cmd.get_envs().any(|(name, _)| name == "ROLLBACK_FAILED") {
+            assert_eq!(parent.parent().unwrap(), root.join("temp files"));
+            let prior =
+                fs::read_to_string(parent.join(".previous-attempt/raw-lean-report.json")).unwrap();
+            assert_eq!(
+                prior,
+                (0..32)
+                    .map(|n| format!("D5.A{n:02}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "D5.A32");
+            fs::remove_dir_all(parent).unwrap();
+        }
+        assert!(!parent.exists(), "{path}");
     }
     assert_eq!(fs::read_dir(root.join("temp files")).unwrap().count(), 0);
     result
@@ -652,10 +675,14 @@ fn route_batches(
     route: &str,
 ) {
     let selected = route != "host";
+    let recovery = fail == Some((1, "report", 2));
     let mut sources = paths.to_vec();
     sources.sort();
     let mut cmd = command(root);
     cmd.env("SOURCES", sources.join("\n"));
+    if recovery {
+        cmd.env("ROLLBACK_FAILED", "1");
+    }
     if custom && paths.len() == 1 {
         cmd.env(PRODUCER, "").env("EXPECTED_DLL", "");
     } else if custom {
@@ -739,6 +766,14 @@ fn route_batches(
     }
     let start = Instant::now();
     let result = invoke(root, &mut cmd, &calls, i32::from(fail.is_some()));
+    if recovery {
+        let path = fs::read_to_string(root.join("last report")).unwrap();
+        let parent = Path::new(&path).parent().unwrap();
+        err.push_str(&format!(
+            "Frozen report recovery directory: {}\n",
+            parent.display()
+        ));
+    }
     assert_eq!(result.stdout, out.as_bytes(), "{fail:?}");
     assert_eq!(result.stderr, err.as_bytes(), "{fail:?}");
     for (i, source) in sources.iter().enumerate() {
@@ -855,7 +890,7 @@ fn main() {
     for source in &paths {
         write(&state(root, source), "original");
     }
-    for code in [19, -15] {
+    for code in [19, -15, 2] {
         route_batches(root, &paths, true, Some((1, "report", code)), "slot");
     }
     route_batches(root, &paths, true, None, "slot");

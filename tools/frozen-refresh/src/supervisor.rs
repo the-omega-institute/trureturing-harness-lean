@@ -157,7 +157,8 @@ impl Config {
 
 // A full worker stderr sink must not block cancellation, deadline
 // enforcement or release of the slot. Each fixed diagnostic fits
-// in one portable PIPE_BUF write. Do not change shared file flags.
+// in one portable PIPE_BUF write. Give the consumer one sampling
+// interval to drain a burst. Do not change shared file flags.
 pub(super) fn diagnostic(line: &str) {
     let mut fd = libc::pollfd {
         fd: 2,
@@ -167,7 +168,8 @@ pub(super) fn diagnostic(line: &str) {
     // SAFETY: fd is a single initialized pollfd. The message slice
     // is valid for the whole call and the descriptor is borrowed.
     unsafe {
-        if line.len() <= 512 && libc::poll(&mut fd, 1, 0) == 1 && fd.revents & libc::POLLOUT != 0 {
+        if line.len() <= 512 && libc::poll(&mut fd, 1, 100) == 1 && fd.revents & libc::POLLOUT != 0
+        {
             libc::write(2, line.as_ptr().cast(), line.len());
         }
     }

@@ -544,8 +544,13 @@ fn broken_pipes(f: &Fixture) {
             case.cmd.env("TEST_BULK", "1").env("TEST_EXIT", worker);
             let (reader, writer) = io::pipe().unwrap();
             drop(reader);
+            let log = case.batch.join("stderr");
             if closed == "stdout" {
-                case.cmd.stdout(writer);
+                // Diagnostics are best effort on a full pipe. Keep their sink
+                // writable even if the test process is descheduled.
+                case.cmd
+                    .stdout(writer)
+                    .stderr(File::create_new(&log).unwrap());
             } else {
                 case.cmd.stderr(writer);
             }
@@ -556,13 +561,13 @@ fn broken_pipes(f: &Fixture) {
             assert!(case.batch.join("ready").is_file(), "{name}: worker aborted");
             if closed == "stdout" {
                 let prefix = [ERR, &payload(128)].concat();
-                let rest = output
-                    .stderr
+                let stderr = fs::read(log).unwrap();
+                let rest = stderr
                     .strip_prefix(prefix.as_slice())
                     .unwrap_or_else(|| panic!("{name}: corrupt stderr"));
                 let err = std::str::from_utf8(rest).unwrap();
                 observation(err);
-                assert!(err.contains(INCOMPLETE), "{name}: {err}");
+                assert!(err.lines().any(|line| line == INCOMPLETE), "{name}: {err}");
             } else {
                 assert!(
                     output.stdout == [OUT, &payload(11)].concat(),
@@ -603,6 +608,7 @@ fn slow_tails(f: &Fixture) {
         let (mut reader, writer, filled) = full_pipe();
         case.cmd.stdout(writer).env("TEST_EXIT", "0");
         bounded(&mut case.cmd);
+        let start = Instant::now();
         let mut child = case.cmd.spawn().unwrap();
         drop(case.cmd); // Only the supervisor may keep the write end open.
         let mut errors = io::BufReader::new(child.stderr.take().unwrap());
@@ -625,9 +631,19 @@ fn slow_tails(f: &Fixture) {
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(expected), "{name}");
         if expected != 0 {
+            // Reject a supervisor that discards the tail on the first
+            // blocked write instead of allowing the two-second drain.
+            assert!(
+                start.elapsed() >= Duration::from_secs(2),
+                "{name}: early exit"
+            );
             reader.read_to_end(&mut bytes).unwrap();
         }
-        assert!(bytes.starts_with(&vec![0; filled]), "{name}: lost prefill");
+        assert_eq!(
+            bytes.iter().take_while(|&&b| b == 0).count(),
+            filled,
+            "{name}"
+        );
         assert_eq!(
             &bytes[filled..],
             if expected == 0 { OUT } else { &[] },

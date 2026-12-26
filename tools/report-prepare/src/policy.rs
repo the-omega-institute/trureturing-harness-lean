@@ -22,13 +22,6 @@ pub fn route(selected: bool, runtime_ok: bool, selector_ok: bool) -> Route {
     }
 }
 
-/// Unset and empty producer selections both request the host's default build.
-#[cfg_attr(verus_keep_ghost, verus_spec(build => ensures
-    build == (selection.len() == 0)))]
-pub fn needs_producer_build(selection: &[u8]) -> bool {
-    selection.is_empty()
-}
-
 /// POSIX wait observations supplied by the process runner are either an exit
 /// code or a terminating signal, just as in Python's subprocess.returncode.
 #[cfg_attr(verus_keep_ghost, verus_spec(code => requires

@@ -17,7 +17,6 @@ const RUNTIME: &str = "TRURETURING_FROZEN_RUNTIME";
 const SELECTOR: &str = "STRATALINT_LEAN_SCOPE_SELECTOR";
 const PREPARE: &str = "TRURETURING_REPORT_PREPARE";
 const PRODUCER: &str = "STRATALINT_LEAN_PRODUCER_DLL";
-const DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 const ROOTS: &str = " D5.S3.One\tD5.S3.A' D5.S3.One ";
 const CASES: [(i32, i32); 5] = [(3, 3), (23, 23), (127, 127), (255, 255), (-15, 143)];
 
@@ -61,7 +60,6 @@ fn shim() {
             guard.read_exact_at(&mut bytes, 0).unwrap();
             assert_eq!(&bytes, b"inherited");
             assert!(env::var_os(PRODUCER).is_none());
-            assert!(!root.join(DLL).exists());
             if env::var_os("LARGE").is_some() {
                 io::stderr().write_all(&vec![b'e'; 262144]).unwrap();
                 io::stdout().write_all(&vec![b'o'; 262144]).unwrap();
@@ -70,23 +68,7 @@ fn shim() {
                 io::stdout().write_all(b"out\r\nend\r").unwrap();
             }
         }
-        "dotnet" => {
-            assert_eq!(
-                args,
-                [
-                    "build",
-                    "tools/StrataLint.Lean/StrataLint.Lean.csproj",
-                    "-c",
-                    "Release",
-                    "--nologo"
-                ]
-            );
-            println!("producer-build");
-            if env::var_os("OMIT").is_none() {
-                fs::create_dir_all(Path::new(DLL).parent().unwrap()).unwrap();
-                fs::write(DLL, b"dll").unwrap();
-            }
-        }
+        "dotnet" => panic!("unexpected local build"),
         "bash" => {
             assert_eq!(
                 args,
@@ -96,11 +78,7 @@ fn shim() {
                     &env::var("EXPECTED").unwrap()
                 ]
             );
-            let expected = if env::var_os("CUSTOM").is_some() {
-                root.join("custom producer")
-            } else {
-                root.join(DLL)
-            };
+            let expected = root.join("custom producer");
             assert_eq!(PathBuf::from(env::var_os(PRODUCER).unwrap()), expected);
             assert_eq!(env::var_os(SELECTOR), env::var_os("CUSTOM"));
             print!("out 1\r\nout 2\r");
@@ -266,26 +244,18 @@ fn host(f: &Fixture) {
         cmd.args(["--targets", ROOTS]);
         cmd
     };
-    f.run(targets().env("OMIT", "1"), 2, "dotnet\n");
+    f.run(&mut targets(), 2, "");
+    f.run(targets().env(PRODUCER, ""), 2, "");
     fs::write(f.root.join("relative.dll"), "").unwrap();
     for path in [Path::new("relative.dll"), &f.root.join("missing"), &f.root] {
         let out = f.run(targets().env(PRODUCER, path), 2, "");
         assert!(String::from_utf8_lossy(&out.stderr).contains("missing prebuilt Lean producer DLL"));
     }
-    for empty in [false, true] {
-        let mut cmd = targets();
-        if empty {
-            cmd.env(PRODUCER, "");
-        }
-        let out = f.run(&mut cmd, 0, "dotnet\nbash\n");
-        assert_eq!(out.stdout, b"producer-build\n");
-        assert!(out.stderr.is_empty());
-    }
     let producer = f.root.join("custom producer");
     fs::write(&producer, "").unwrap();
     let out = f.run(
         targets()
-            .env(PRODUCER, producer)
+            .env(PRODUCER, &producer)
             .env(SELECTOR, "custom-selector")
             .env("CUSTOM", "custom-selector"),
         0,
@@ -293,17 +263,14 @@ fn host(f: &Fixture) {
     );
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
     for (child, code) in CASES {
-        f.run(
-            targets().env("EXIT_dotnet", child.to_string()),
-            code,
-            "dotnet\n",
-        );
         let out = f.run(
-            targets().env("EXIT_bash", child.to_string()),
+            targets()
+                .env(PRODUCER, &producer)
+                .env("EXIT_bash", child.to_string()),
             code,
-            "dotnet\nbash\n",
+            "bash\n",
         );
-        assert_eq!(out.stdout, b"producer-build\n");
+        assert!(out.stdout.is_empty());
         assert_eq!(out.stderr, b"out 1\nout 2\nerr\n");
     }
     for args in [
@@ -316,9 +283,12 @@ fn host(f: &Fixture) {
         f.run(f.command().args(args), 64, "");
     }
     f.run(
-        f.command().args(["--targets", "  "]).env("EXPECTED", "  "),
+        f.command()
+            .args(["--targets", "  "])
+            .env("EXPECTED", "  ")
+            .env(PRODUCER, &producer),
         0,
-        "dotnet\nbash\n",
+        "bash\n",
     );
 }
 

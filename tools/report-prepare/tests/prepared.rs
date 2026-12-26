@@ -1,6 +1,6 @@
 #![cfg(not(verus_keep_ghost))]
 
-//! Exercise record-prepared with a private toolchain and a JSONL workspace reader.
+//! Check writer receipts with a private toolchain and a JSONL workspace reader.
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -335,9 +335,7 @@ fn shim(lean: bool) {
     let root = PathBuf::from(env::var_os("HOST").unwrap());
     let prefix = root.join("tool chain");
     let case = env::var("CASE").unwrap();
-    if case.starts_with("writer ") {
-        inputs();
-    }
+    inputs();
     assert_eq!(env::current_dir().unwrap(), root);
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     if lean {
@@ -361,9 +359,7 @@ fn shim(lean: bool) {
         }
         emit(reply);
     }
-    if case.starts_with("writer ") {
-        inputs();
-    }
+    inputs();
     event("EOF");
     match case.as_str() {
         "reader exit" | "writer reader exit" => process::exit(37),
@@ -467,22 +463,17 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
         .env("PATH", root.join("empty"))
         .env("LEAN", root.join("tool chain/bin/lean"))
         .env("CASE", case);
-    let writer = case.starts_with("writer ");
-    if writer {
-        let double = env::current_exe().unwrap();
-        cmd.args(["compile-scope-with-writer", "--targets", "A"])
-            .env("TRURETURING_COMPILER_PUBLICATION", &double)
-            .env("LAKE_BIN", &double)
-            .env("STRATALINT_LEAN_SCOPE_SELECTOR", &double)
-            .env("FULL_BUILD", "1")
-            .env(SCOPE, "old")
-            .env(UTILITY, "old");
-    } else {
-        cmd.arg("record-prepared");
-    }
+    let double = env::current_exe().unwrap();
+    cmd.args(["compile-scope-with-writer", "--targets", "A"])
+        .env("TRURETURING_COMPILER_PUBLICATION", &double)
+        .env("LAKE_BIN", &double)
+        .env("STRATALINT_LEAN_SCOPE_SELECTOR", &double)
+        .env("FULL_BUILD", "1")
+        .env(SCOPE, "old")
+        .env(UTILITY, "old");
     let result = cmd.output().unwrap();
     let elapsed = start.elapsed();
-    if writer {
+    {
         let paths = root.join("build-inputs");
         for path in fs::read_to_string(&paths).unwrap().lines() {
             assert!(!Path::new(path).exists(), "leaked {path}");
@@ -579,11 +570,7 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
             "{case}"
         );
     }
-    let entry = if writer {
-        "compile-scope-with-writer"
-    } else {
-        "record-prepared"
-    };
+    let entry = "compile-scope-with-writer";
     println!("{entry} {case} exit={code} elapsed={elapsed:?}");
 }
 
@@ -600,7 +587,7 @@ fn main() {
     if command.ends_with("lean") || command.ends_with("reportWorkspace") {
         return shim(command.ends_with("lean"));
     }
-    if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"writer ")) {
+    if env::var_os("CASE").is_some() {
         return build_tool();
     }
     let temp = tempfile::Builder::new()
@@ -626,6 +613,19 @@ fn main() {
     for (name, module) in PROGRAMS {
         install(root, name, module);
     }
+    let declaration = "lean-report-inputs.json";
+    let loader = "tools/scripts/report/lean-report-selection.py";
+    for file in [loader, "A.lean"] {
+        write(&root.join(file), b"");
+    }
+    let files = |names: &[&str]| json!({"include":names.iter().map(|p|json!({"pattern":p,"optional":false})).collect::<Vec<_>>(),"exclude":[]});
+    write(&root.join(declaration),json!({
+        "schema_version":1,"report_modules":files(&["A.lean"]),
+        "inspector_sources":files(&[]),"config_inputs":files(&[]),
+        "producer_scopes":{"lean-report":files(&[declaration,loader]),"scribe-content":files(&[])}
+    }).to_string());
+    let parent = fs::File::create_new(root.join("writer.lock")).unwrap();
+    parent.try_lock().unwrap();
     let both = ["reportInspector", "inputDiscovery"];
     check(root, "prefix failure", None);
     check(root, "cold", Some(&both));
@@ -745,6 +745,7 @@ fn main() {
     check(root, "late executable restored", Some(&["reportInspector"]));
     exercise_writer(root);
     modern_trace(root);
+    parent.unlock().unwrap();
 }
 
 const UTILITY: &str = "STRATALINT_INSPECTOR_UTILITY_INPUT";
@@ -795,22 +796,9 @@ fn build_tool() {
 }
 
 fn exercise_writer(root: &Path) {
-    let declaration = "lean-report-inputs.json";
-    let loader = "tools/scripts/report/lean-report-selection.py";
-    for file in [loader, "A.lean"] {
-        write(&root.join(file), b"");
-    }
-    let files = |names: &[&str]| json!({"include":names.iter().map(|p|json!({"pattern":p,"optional":false})).collect::<Vec<_>>(),"exclude":[]});
-    write(&root.join(declaration),json!({
-        "schema_version":1,"report_modules":files(&["A.lean"]),
-        "inspector_sources":files(&[]),"config_inputs":files(&[]),
-        "producer_scopes":{"lean-report":files(&[declaration,loader]),"scribe-content":files(&[])}
-    }).to_string());
     let memo = root.join(BUILD).join(MEMO);
     let old = root.join("original");
     fs::rename(&memo, &old).unwrap();
-    let parent = fs::File::create_new(root.join("writer.lock")).unwrap();
-    parent.try_lock().unwrap();
     check(
         root,
         "writer cold",
@@ -828,7 +816,6 @@ fn exercise_writer(root: &Path) {
     fs::rename(&memo, root.join("saved-directory")).unwrap();
     fs::rename(&prior, &memo).unwrap();
     check(root, "writer restored", Some(&[]));
-    parent.unlock().unwrap();
 }
 
 // Change one root to an ordinary five-part module. Use a second known

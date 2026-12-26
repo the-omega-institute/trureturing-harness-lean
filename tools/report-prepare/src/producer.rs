@@ -148,7 +148,7 @@ pub(super) fn run(raw: &OsStr, batch: &Path) -> Result<i32> {
     let scope = temp.path().join("scope");
     let work = temp.path().join("work");
     let lake = discovery::ordinary_lake()?;
-    let code = discovery::discover(&host, roots, inventory, &scope, Some(&lake))?;
+    let code = discovery::discover(&host, roots, inventory, &scope, &lake)?;
     if !policy::advance_report(code) {
         return Ok(code);
     }
@@ -170,7 +170,7 @@ pub(super) fn run(raw: &OsStr, batch: &Path) -> Result<i32> {
         )?;
     }
     retain(&host, &scope.join("logs"), &logs, &STARTUP, true)?;
-    let result = report::build(raw, &scope, &work, Some(&lake), || {
+    let result = report::build(raw, &scope, &work, &lake, || {
         publication::check_logs(&host, &logs, &BUILD)
     });
     let ok = result

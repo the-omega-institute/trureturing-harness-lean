@@ -4497,31 +4497,6 @@
       }
     },
     {
-      "path": "tools/report-prepare/tests/scope_targets.rs",
-      "owner": "report-prepare-policy",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-prepare.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:report-prepare-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/report-prepare/src/main.rs",
-            "operation": "verify.report-prepare-policy"
-          }
-        ]
-      }
-    },
-    {
       "path": "tools/report-prepare/tests/prepared.rs",
       "owner": "report-prepare-policy",
       "surface": "test",
@@ -4597,57 +4572,7 @@
       }
     },
     {
-      "path": "tools/report-prepare/tests/discovery.rs",
-      "owner": "report-prepare-policy",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-prepare.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:report-prepare-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/report-prepare/src/main.rs",
-            "operation": "verify.report-prepare-policy"
-          }
-        ]
-      }
-    },
-    {
       "path": "tools/report-prepare/tests/report.rs",
-      "owner": "report-prepare-policy",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-prepare.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:report-prepare-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/report-prepare/src/main.rs",
-            "operation": "verify.report-prepare-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/report-prepare/tests/aggregate.rs",
       "owner": "report-prepare-policy",
       "surface": "test",
       "cost": "unmeasured",

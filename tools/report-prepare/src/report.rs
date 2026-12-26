@@ -164,15 +164,11 @@ impl Inputs {
     }
 }
 
-pub(super) fn run(raw: &OsStr, dir: &Path, work: &Path) -> Result<i32> {
-    build(raw, dir, work, None, || Ok(()))
-}
-
 pub(super) fn build(
     raw: &OsStr,
     dir: &Path,
     work: &Path,
-    lake: Option<&Path>,
+    lake: &Path,
     before_build: impl FnOnce() -> Result<()>,
 ) -> Result<i32> {
     let roots = raw.to_str().ok_or("invalid scope roots")?;

@@ -1156,8 +1156,8 @@ fn check_rows(case: &str) {
 fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     let first: Value = serde_json::from_slice(&fs::read(initial.join(RESULT)).unwrap()).unwrap();
     let work = root.join("work");
-    let batch = root.join("private batch");
-    fs::create_dir(&batch).unwrap();
+    let batch = root.join("private batch/nested");
+    fs::create_dir_all(&batch).unwrap();
     fs::create_dir_all(work.join("staged")).unwrap();
     let old_stage = work.join("staged").join(RAW);
     fs::write(&old_stage, b"never consume").unwrap();
@@ -1170,14 +1170,20 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
         fixture(root, "");
         if matches!(
             case,
-            "registered output" | "optional output" | "excluded output"
+            "registered output"
+                | "optional output"
+                | "excluded output"
+                | "prefix existing"
+                | "prefix absent"
+                | "pruned directory"
         ) {
             let mut manifest = registration();
             let present = case == "registered output";
-            let name = if present {
-                "private batch/report.json"
-            } else {
-                "private batch/*.sha256"
+            let name = match case {
+                "registered output" => "private batch/nested/report.json",
+                "prefix existing" | "prefix absent" => "PRIVATE BATCH/nested/*.sha256",
+                "pruned directory" => "**/report.json.sha256",
+                _ => "private batch/nested/*.sha256",
             };
             manifest["config_inputs"]["include"]
                 .as_array_mut()
@@ -1185,13 +1191,18 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
                 .push(json!({"pattern":name,"optional":!present}));
             if present {
                 fs::write(target(""), "original").unwrap();
+            } else if case == "prefix existing" {
+                fs::write(target(".sha256"), "existing").unwrap();
             } else {
+                if case == "pruned directory" {
+                    manifest["config_inputs"]["exclude"] = json!(["private batch/*"]);
+                }
                 if target(".sha256").exists() {
                     fs::remove_file(target(".sha256")).unwrap();
                 }
                 if case == "excluded output" {
                     manifest["config_inputs"]["exclude"] =
-                        json!(["private batch/report.json.sha256"]);
+                        json!(["private batch/nested/report.json.sha256"]);
                 }
             }
             fs::write(root.join("lean-report-inputs.json"), manifest.to_string()).unwrap();
@@ -1214,7 +1225,7 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
         let seed = root.join(".lake/lean-report-seed-base.json");
         if case == "dangling seed" {
             assert!(!target("").exists());
-            symlink("../private batch/report.json", &seed).unwrap();
+            symlink("../private batch/nested/report.json", &seed).unwrap();
         }
         let before = SUFFIXES.map(|s| fs::read(target(s)).ok());
         let start = Instant::now();
@@ -1324,6 +1335,15 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     run("registered output", "", 2);
     run("optional output", "", 2);
     run("excluded output", "CV", 0);
+    let folds = root.join("PRIVATE BATCH/nested").is_dir();
+    for case in ["prefix absent", "prefix existing"] {
+        if folds {
+            run(case, "", 2);
+        } else {
+            run(case, "CV", 0);
+        }
+    }
+    run("pruned directory", "CV", 0);
     run("restored", "CV", 0);
     println!("publication: {count} cases passed");
 }

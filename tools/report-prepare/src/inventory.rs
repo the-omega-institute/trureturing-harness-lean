@@ -204,6 +204,15 @@ mod filesystem {
         }
     }
 
+    fn walk_prefix(pattern: &str) -> Option<&str> {
+        let (literal, _) = pattern.split_once('*')?;
+        Some(literal.rsplit_once('/').map_or("", |(p, _)| p))
+    }
+
+    fn excluded(path: &[u8], excludes: &[Regex]) -> bool {
+        excludes.iter().any(|e| e.is_match(path))
+    }
+
     fn walk(
         parent: &OwnedFd,
         prefix: &[u8],
@@ -227,7 +236,7 @@ mod filesystem {
             };
             if kind == FileType::Directory {
                 path.push(b'/');
-                if excludes.iter().any(|e| e.is_match(&path)) {
+                if excluded(&path, excludes) {
                     continue;
                 }
                 match openat(parent, filename, DIRECTORY, Mode::empty()) {
@@ -243,7 +252,7 @@ mod filesystem {
                 {
                     continue;
                 }
-                if !matches.is_match(&path) || excludes.iter().any(|e| e.is_match(&path)) {
+                if !matches.is_match(&path) || excluded(&path, excludes) {
                     continue;
                 }
                 if !valid_path(&path) {
@@ -289,8 +298,7 @@ mod filesystem {
             for item in &self.include {
                 let p = &item.pattern;
                 let mut matched = BTreeSet::new();
-                if let Some((literal, _)) = p.split_once('*') {
-                    let prefix = literal.rsplit_once('/').map_or("", |(a, _)| a);
+                if let Some(prefix) = walk_prefix(p) {
                     if let Some(fd) = checked_dir(root, prefix)? {
                         let display = if prefix.is_empty() {
                             String::new()
@@ -299,7 +307,7 @@ mod filesystem {
                         };
                         walk(&fd, display.as_bytes(), &glob(p)?, &excludes, &mut matched)?;
                     }
-                } else if !excludes.iter().any(|e| e.is_match(p.as_bytes()))
+                } else if !excluded(p.as_bytes(), &excludes)
                     && host.join(p).symlink_metadata().is_ok()
                 {
                     let (prefix, leaf) = p.rsplit_once('/').unwrap_or(("", p));
@@ -376,6 +384,54 @@ mod filesystem {
         Ok((root, d))
     }
 
+    // Mirror files(): the declared prefix is opened by the OS. Below
+    // it the walk uses directory entry spellings and prunes excluded
+    // directories before testing their descendants.
+    fn prospective(
+        host: &Path,
+        name: &Path,
+        pattern: &str,
+        matches: &Regex,
+        excludes: &[Regex],
+        folds: &impl Fn() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let Some(prefix) = walk_prefix(pattern) else {
+            let p = pattern.as_bytes();
+            let n = name.as_os_str().as_bytes();
+            return Ok(
+                !excluded(p, excludes) && (n == p || (n.eq_ignore_ascii_case(p) && folds()?))
+            );
+        };
+        let mut observed = Path::new(prefix).to_path_buf();
+        let tail = match name.strip_prefix(prefix) {
+            Ok(tail) => tail.to_path_buf(),
+            Err(_) => {
+                let physical = match host.join(prefix).canonicalize() {
+                    Ok(dir) => dir,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e),
+                };
+                let path = host.join(name);
+                let Ok(tail) = path.strip_prefix(physical) else {
+                    return Ok(false);
+                };
+                tail.to_path_buf()
+            }
+        };
+        let mut parts = tail.iter().peekable();
+        while let Some(part) = parts.next() {
+            observed.push(part);
+            if parts.peek().is_some() {
+                observed.push("");
+                if excluded(observed.as_os_str().as_bytes(), excludes) {
+                    return Ok(false);
+                }
+            }
+        }
+        let bytes = observed.as_os_str().as_bytes();
+        Ok(matches.is_match(bytes) && !excluded(bytes, excludes))
+    }
+
     // Check prospective names as well as present files. An absent optional
     // match can invalidate this very capture when the report is installed.
     pub fn check_outputs(
@@ -408,17 +464,7 @@ mod filesystem {
             for item in &paths.include {
                 let pattern = glob(&item.pattern)?;
                 for path in &relative {
-                    let name = path.as_os_str().as_bytes();
-                    // Literal registrations use filesystem lookup. Glob
-                    // matches use the actual directory entries, byte for byte.
-                    let alias = !item.pattern.contains('*')
-                        && name != item.pattern.as_bytes()
-                        && name.eq_ignore_ascii_case(item.pattern.as_bytes())
-                        && folds()?;
-                    let observed = if alias { item.pattern.as_bytes() } else { name };
-                    if pattern.is_match(observed)
-                        && !excludes.iter().any(|re| re.is_match(observed))
-                    {
+                    if prospective(host, path, &item.pattern, &pattern, &excludes, &folds)? {
                         return Err(invalid(format!(
                             "report destination is a registered input: {}",
                             path.display()

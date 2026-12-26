@@ -165,6 +165,15 @@ impl Inputs {
 }
 
 pub(super) fn run(raw: &OsStr, dir: &Path, work: &Path) -> Result<i32> {
+    build(raw, dir, work, || Ok(()))
+}
+
+pub(super) fn build(
+    raw: &OsStr,
+    dir: &Path,
+    work: &Path,
+    before_build: impl FnOnce() -> Result<()>,
+) -> Result<i32> {
     let roots = raw.to_str().ok_or("invalid scope roots")?;
     if !work.is_absolute() || work.try_exists()? || work.is_symlink() {
         return Err("expected physical discovery and new absolute work paths".into());
@@ -173,6 +182,7 @@ pub(super) fn run(raw: &OsStr, dir: &Path, work: &Path) -> Result<i32> {
     let inputs = Inputs::load(dir, &mut observed)?;
     let mut command = discovery::prebuilt(&inputs.host)?;
     let before = inputs.capture(roots)?;
+    before_build()?;
     observed.unchanged()?;
     fs::DirBuilder::new().mode(0o700).create(work)?;
     let logs = work.canonicalize()?;

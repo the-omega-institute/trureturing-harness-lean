@@ -170,21 +170,38 @@ pub(super) fn phase(name: &str, logs: &Path, cmd: &mut Command) -> Result<i32> {
     Ok(code)
 }
 
-pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
-    let host = env::current_dir()?.canonicalize()?;
+pub(super) fn admission<'a>(
+    host: &Path,
+    raw: &'a OsStr,
+) -> Result<(Vec<&'a str>, inventory::Inventory)> {
     let raw = raw.to_str().ok_or("invalid roots")?;
     let roots: Vec<_> = scope::roots(raw)?.into_iter().collect();
-    let registered = inventory::load(&host)?;
+    let registered = inventory::load(host)?;
     if !roots
         .iter()
         .all(|name| registered.modules.contains_key(*name))
     {
         return Err("scoped roots must be registered report modules".into());
     }
+    Ok((roots, registered))
+}
+
+pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
+    let host = env::current_dir()?.canonicalize()?;
+    let (roots, registered) = admission(&host, raw)?;
+    discover(&host, roots, registered, destination)
+}
+
+pub(super) fn discover(
+    host: &Path,
+    roots: Vec<&str>,
+    registered: inventory::Inventory,
+    destination: &Path,
+) -> Result<i32> {
     if !destination.is_absolute() || destination.try_exists()? || destination.is_symlink() {
         return Err("expected a new absolute private discovery directory".into());
     }
-    let mut supervisor = prebuilt(&host)?;
+    let mut supervisor = prebuilt(host)?;
     let reader = selector()?.with_file_name("trureturing-compiler-publication");
     if !reader.is_file()
         || reader.canonicalize()? != reader
@@ -231,7 +248,7 @@ pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
         return Ok(code);
     }
     snapshot.track(&output)?;
-    scope::validated(&host, raw, &writer::read_scope(&output)?)?;
+    scope::validated(host, &roots.join(" "), &writer::read_scope(&output)?)?;
     save(&dir.join("utility-input.json"), &manifest["utilities"])?;
     snapshot.unchanged()?;
     renameat_with(CWD, &dir, CWD, destination, RenameFlags::NOREPLACE)?;

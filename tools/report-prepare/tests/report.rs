@@ -122,7 +122,13 @@ fn capture(root: &Path, case: &str, second: bool) {
         ["--capture-inputs", "--", root.to_str().unwrap()]
     );
     let data: Value = serde_json::from_reader(io::stdin()).unwrap();
-    let config = if case == "upper leaf" {
+    let config = if case == "registered summary" {
+        json!([
+            "inputs/config.txt",
+            "inputs/logs/work.json",
+            "lean-toolchain"
+        ])
+    } else if case == "upper leaf" {
         json!([
             "inputs/config.txt",
             "lean-toolchain",
@@ -279,6 +285,9 @@ fn child(case: &str) {
     assert_eq!(&bytes, b"original");
     let path = PathBuf::from(env::args_os().next().unwrap());
     let mut calls = File::options().append(true).open("calls").unwrap();
+    if env::var_os("PRODUCE_TEST").is_some() {
+        return produce_child(&root, case, &mut calls, &path);
+    }
     if path == root.join("fixed").join(SELECTOR) {
         match env::args().nth(1).as_deref() {
             Some("--read-canonical-report") => return read_canonical(case),
@@ -497,6 +506,7 @@ fn main() {
     let first = root.join(format!("past-{count}"));
     stage_cases(&root, &binary, &guard, &first);
     publish_cases(&root, &binary, &guard, &first);
+    produce_cases(&root, &binary, &guard);
 }
 
 const RAW: &str = "raw-lean-report.json";
@@ -1383,4 +1393,510 @@ fn publish_cases(root: &Path, binary: &Path, guard: &File, initial: &Path) {
     run("outside-wrong statement", "CV", 2);
     run("outside-restored", "CV", 0);
     println!("publication: {count} cases passed");
+}
+
+// Use the real producer and module ZIP, with this same Rust process acting
+// as the fixed installation, both supervisor calls and the Inspector.
+fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
+    let batch = PathBuf::from(env::var_os("PUBLISH_BATCH").unwrap());
+    let args: Vec<_> = env::args().skip(1).collect();
+    let call = &args[0];
+    assert!(!batch.join("report.json.input.attestation").exists());
+    if path == root.join("fixed/trureturing-compiler-publication") {
+        assert_eq!(args, ["report-utility-workspace", "--targets", "D5.A"]);
+        assert_eq!(env::var("FULL_BUILD").unwrap(), "0");
+        calls.write_all(b"U").unwrap();
+        if case == "workspace failed" {
+            process::exit(17);
+        }
+        let rows = requested_utilities();
+        println!(
+            "{}",
+            json!({"modules":["D5.A"],"utilities":{"D5/A.lean":rows[0],"D5/Z.lean":rows[1]},"scope_inputs":{"D5/A.lean":["D5.A"]}})
+        );
+        return;
+    }
+    if path == root.join("runtime") {
+        assert_eq!(env::var("FULL_BUILD").unwrap(), "0");
+        assert_eq!(
+            &args[..7],
+            [
+                "--host-root",
+                root.to_str().unwrap(),
+                "prebuilt",
+                "--",
+                root.join("lake").to_str().unwrap(),
+                "-d",
+                root.join("tools/lean-inspector-reg").to_str().unwrap()
+            ]
+        );
+        if args[7] == "script" {
+            calls.write_all(b"D").unwrap();
+            assert_eq!(&args[7..10], ["script", "run", "leanInspector/reportScope"]);
+            assert_eq!(args.len(), 12);
+            let request: Value = serde_json::from_slice(&fs::read(&args[10]).unwrap()).unwrap();
+            assert_eq!(request["roots"], json!(["D5.A"]));
+            if case == "scope failed" {
+                process::exit(29);
+            }
+            fs::write(&args[11], scope().to_string()).unwrap();
+            return;
+        }
+        calls.write_all(b"B").unwrap();
+        assert_eq!(&args[7..], ["build", ":moduleReports"]);
+        for (key, expected) in [
+            ("STRATALINT_INSPECTOR_SCOPE_FILE", scope()),
+            ("STRATALINT_INSPECTOR_UTILITY_INPUT", requested_utilities()),
+        ] {
+            let input: Value =
+                serde_json::from_slice(&fs::read(env::var_os(key).unwrap()).unwrap()).unwrap();
+            assert_eq!(input, expected);
+        }
+        let mut activity = File::options()
+            .append(true)
+            .open(env::var_os(LOGS[0].0).unwrap())
+            .unwrap();
+        match case {
+            "malformed work" => activity.write_all(b"{}\n").unwrap(),
+            "malformed UTF8" => activity.write_all(b"\xff").unwrap(),
+            "missing name" => writeln!(activity, "{}", json!({"operation":"extract"})).unwrap(),
+            "warm" => (),
+            _ => {
+                for op in ["discover", "extract", "extract"] {
+                    write!(activity, "{}\r\n", json!({"operation":op,"module":"D5.A"})).unwrap();
+                }
+            }
+        }
+        if case == "build failed" {
+            println!("first stream");
+            eprintln!("second stream");
+            process::exit(31);
+        }
+        if case == "build signal" {
+            kill_process(getpid(), Signal::TERM).unwrap();
+        }
+        if case == "bad output" {
+            io::stdout().write_all(b"\xff").unwrap();
+        }
+        if case != "warm" {
+            println!("✔ [1/9] (Optional) Built pkg/D5.A:lean (12ms)\r\n✔ [2/9] Built D5.A");
+            println!(
+                "✔ [3/9] Built Unknown\n✔ [3/9] Built Other:exe\n✔ [3/9] Built Other and more"
+            );
+            println!("✔ [4/9] Replayed Other\n✔ [5/9] Built Linked\n✔ [6/9] Built Hidden");
+            eprintln!("✔ [7/9] Built app\r✔ [8/9] Built pkg/Helper:lean\n✔ [9/9] Built D5.A");
+        }
+        if case == "module missing" {
+            fs::remove_file(".lake/build/lean-inspector/modules/D5.A.zip").unwrap();
+        }
+        return;
+    }
+    assert_eq!(path, root.join("fixed").join(SELECTOR));
+    match call.as_str() {
+        "--capture-inputs" => {
+            let second = fs::read("calls").unwrap().contains(&b'B');
+            calls.write_all(b"C").unwrap();
+            capture(root, case, second);
+        }
+        "--write-scoped-sidecars" => {
+            calls.write_all(b"S").unwrap();
+            let data: Value = serde_json::from_reader(io::stdin()).unwrap();
+            assert_eq!(args[1], "--");
+            assert_eq!(
+                data["module_origins"]["D5.A"]["report_sha256"],
+                origin_digest(case)
+            );
+            let mut zip =
+                zip::ZipArchive::new(io::Cursor::new(bundle(&data["inputs"], case))).unwrap();
+            for suffix in [".sha256", ".input.attestation", ".provenance.json"] {
+                let mut member = zip.by_name(&format!("{RAW}{suffix}")).unwrap();
+                io::copy(
+                    &mut member,
+                    &mut File::create_new(format!("{}{suffix}", args[2])).unwrap(),
+                )
+                .unwrap();
+            }
+            if case == "sidecar failed" {
+                process::exit(15);
+            }
+            println!("written");
+        }
+        "--verify-captured-inputs" => {
+            calls.write_all(b"V").unwrap();
+            let data: Value = serde_json::from_reader(io::stdin()).unwrap();
+            assert_eq!(data["expected"], data["current"]);
+            assert_eq!(data["inputs"], data["current"]);
+            assert_eq!(fs::read_to_string(&args[2]).unwrap(), scoped_report(case));
+            if case == "rejected attestation" {
+                process::exit(2);
+            }
+            println!("accepted");
+        }
+        "--read-canonical-report" => read_canonical(case),
+        "--verify-captured-rows" => check_rows(case),
+        _ => {
+            calls.write_all(b"A").unwrap();
+            assert_eq!(args.len(), 2);
+            let ids: Value = serde_json::from_slice(&fs::read(&args[0]).unwrap()).unwrap();
+            assert_eq!(ids[0]["module"], "D5.A");
+            let rows: Vec<_> = io::stdin().lock().lines().map(Result::unwrap).collect();
+            assert_eq!(rows, [wire(case)]);
+            fs::write(&args[1], scoped_report(case)).unwrap();
+        }
+    }
+}
+
+fn produce_module(root: &Path, case: &str) {
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+    let file = root.join(".lake/build/lean-inspector/modules/D5.A.zip");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut zip = ZipWriter::new(File::create(file).unwrap());
+    let mut member = |suffix: &str, data: &[u8]| {
+        zip.start_file(
+            format!("{RAW}{suffix}"),
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(data).unwrap();
+    };
+    member(
+        "",
+        format!(
+            "{{\"modules\": [{}], \"schema\": \"stratalint-raw-lean-report-v4\"}}\n",
+            wire(case)
+        )
+        .as_bytes(),
+    );
+    let origin = json!({"module":"D5.A","report_sha256":origin_digest(case),"producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64),"input_projection":{"module":"D5.A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
+    member(".provenance.json", origin.to_string().as_bytes());
+    member(".materials.zip", &material_zip(case));
+    zip.finish().unwrap();
+}
+
+fn produce_cases(root: &Path, binary: &Path, guard: &File) {
+    let temp = tempfile::Builder::new()
+        .prefix("frozen-refresh-")
+        .tempdir()
+        .unwrap();
+    let batch = temp.path().canonicalize().unwrap();
+    let output = batch.join("report.json");
+    let default_logs = batch.join("report.json.logs");
+    let seal = batch.join("report.json.input.attestation");
+    fs::copy(
+        env::current_exe().unwrap(),
+        root.join("fixed/trureturing-compiler-publication"),
+    )
+    .unwrap();
+    let build = root.join(".lake/build");
+    for path in [
+        "lib/lean/D5/A.olean",
+        "lib/lean/Helper.olean",
+        "lib/lean/Other.olean",
+        "bin/app",
+        "lib/lean/Hidden.olean.trace",
+        "other/lib/lean/Skip.olean",
+    ] {
+        let path = build.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    fs::create_dir_all(root.join("external/lib/lean")).unwrap();
+    fs::write(root.join("external/lib/lean/Linked.olean"), "").unwrap();
+    symlink(root.join("external"), build.join("foreign")).unwrap();
+    let mut count = 0;
+    let mut run = |case: &str, calls: &str, code: i32| {
+        fixture(root, "");
+        produce_module(root, case);
+        let old = fs::read(&output).ok();
+        let location = match case {
+            "absolute logs" => root.join("other logs"),
+            "seal directory" => seal.join("nested"),
+            "batch directory" => {
+                symlink(&batch, root.join("batch-link")).unwrap();
+                root.join("batch-link/report.json.input.attestation")
+            }
+            "relative logs" => PathBuf::from("custom/logs"),
+            "glob directory" | "existing glob directory" => root.join("inputs/run.txt"),
+            "optional file directory" => root.join("inputs/optional.txt"),
+            "glob root" | "glob ancestor" | "glob sibling" => root.join("inputs/summary"),
+            "registered logs" | "registered summary" => PathBuf::from("inputs/logs"),
+            _ => PathBuf::new(),
+        };
+        let logs = if location.as_os_str().is_empty() {
+            default_logs.clone()
+        } else {
+            root.join(&location)
+        };
+        let pattern = match case {
+            "optional file directory" => Some("inputs/optional.txt"),
+            "glob root" => Some("inputs/summary/work.json/*.txt"),
+            "glob ancestor" => Some("inputs/summary/work.json/nested/*.txt"),
+            "glob sibling" => Some("inputs/summary/work.json.old/*.txt"),
+            _ => None,
+        };
+        if let Some(pattern) = pattern {
+            let mut manifest = registration();
+            manifest["config_inputs"]["include"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"pattern":pattern,"optional":true}));
+            fs::write(root.join("lean-report-inputs.json"), manifest.to_string()).unwrap();
+        }
+        let registered = match case {
+            "registered logs" => Some("scope.exit.log"),
+            "registered summary" => Some("work.json"),
+            _ => None,
+        };
+        if let Some(name) = registered {
+            let mut manifest = registration();
+            manifest["config_inputs"]["include"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"pattern":format!("inputs/logs/{name}"),"optional":false}));
+            fs::write(root.join("lean-report-inputs.json"), manifest.to_string()).unwrap();
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(logs.join(name), "original").unwrap();
+        }
+        if case == "bad log directory" {
+            fs::rename(&logs, root.join("earlier-logs")).unwrap();
+            fs::write(&logs, "owned").unwrap();
+        }
+        let prior_summary = fs::read(logs.join("work.json")).ok();
+        let activity = match case {
+            "relative activity" => PathBuf::from("producer.jsonl"),
+            "absolute activity" => root.join("producer.jsonl"),
+            "input activity" => root.join("inputs/config.txt"),
+            "linked activity" => {
+                fs::hard_link(root.join("inputs/config.txt"), root.join("link.jsonl")).unwrap();
+                root.join("link.jsonl")
+            }
+            "aliased activity" => {
+                symlink(root.join("inputs"), root.join("configuration")).unwrap();
+                root.join("configuration/config.txt")
+            }
+            "phase activity" => logs.join("report.exit.log"),
+            "batch activity" => output.clone(),
+            "seal activity" => seal.clone(),
+            _ => PathBuf::new(),
+        };
+        if case == "phase activity" {
+            fs::write(&activity, b"prior phase").unwrap();
+        }
+        if case == "blocked work log" {
+            fs::remove_file(logs.join("module-work.jsonl")).unwrap();
+            fs::create_dir(logs.join("module-work.jsonl")).unwrap();
+        }
+        if case == "relative activity" {
+            fs::write(root.join(&activity), b"prior\n").unwrap();
+        }
+        fs::write(&seal, b"previous seal").unwrap();
+        if case == "summary blocked" {
+            fs::remove_file(logs.join("work.json")).unwrap();
+            fs::create_dir(logs.join("work.json")).unwrap();
+        }
+        let start = Instant::now();
+        let result = Command::new(binary)
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", root.join("bad"))
+            .env("ROOT", root)
+            .env("REPORT_CASE", case)
+            .env("PRODUCE_TEST", "1")
+            .env("STRATALINT_INSPECTOR_ACTIVITY", &activity)
+            .env("STRATALINT_LEAN_REPORT_LOG_DIR", &location)
+            .env("PUBLISH_BATCH", &batch)
+            .env("GIT_COMMON_DIR", "inherited git")
+            .env("LEAN_PATH", "chosen")
+            .env("GUARD", guard.as_raw_fd().to_string())
+            .env("STRATALINT_LEAN_PRODUCER_DLL", "must not run")
+            .env(
+                "STRATALINT_LEAN_SCOPE_SELECTOR",
+                root.join("fixed").join(SELECTOR),
+            )
+            .env("TRURETURING_FROZEN_RUNTIME", root.join("runtime"))
+            .env("LAKE_BIN", root.join("lake"))
+            .args([
+                "produce-scoped-report",
+                if case == "bad root" {
+                    "Unknown"
+                } else {
+                    "D5.A D5.A"
+                },
+            ])
+            .arg(&batch)
+            .output()
+            .unwrap();
+        let us = start.elapsed().as_micros();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{case}: {stderr} {stdout}"
+        );
+        assert!(!stderr.contains("panicked"), "{case}: {stderr}");
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            calls,
+            "{case}: {stderr}"
+        );
+        assert!(fs::read_dir(&batch).unwrap().all(|e| {
+            let name = e.unwrap().file_name();
+            name.to_str().unwrap().starts_with("report.json")
+        }));
+        if code == 0 {
+            let expected = if case == "warm" {
+                json!({"compiled_module_names":[],"compiled_modules":0,"extracted_module_names":[],"extracted_modules":0,"selected_modules":1})
+            } else {
+                json!({"compiled_module_names":["D5.A","Helper","app"],"compiled_modules":3,"extracted_module_names":["D5.A"],"extracted_modules":1,"selected_modules":1})
+            };
+            let summary = expected
+                .to_string()
+                .replace("\":", "\": ")
+                .replace(',', ", ")
+                + "\n";
+            assert_eq!(fs::read_to_string(logs.join("work.json")).unwrap(), summary);
+            let report = scoped_report(case);
+            assert_eq!(fs::read_to_string(&output).unwrap(), report);
+            let digest = format!("{:x}", Sha256::digest(report.as_bytes()));
+            assert_eq!(
+                stdout,
+                format!("LEAN_INSPECTOR_AGGREGATE modules=1 declarations=2\nLEAN_INSPECTOR_SCOPED_WORK {summary}SCOPED_LEAN_REPORT path={} sha256={digest}\n", output.display())
+            );
+            if !activity.as_os_str().is_empty() {
+                let rows = if case == "relative activity" { 1 } else { 2 };
+                let record = "{\"kind\": \"aggregate\", \"count\": 1}\n";
+                assert_eq!(
+                    fs::read_to_string(root.join(&activity)).unwrap(),
+                    format!("prior\n{}", record.repeat(rows))
+                );
+            }
+            assert!(fs::read(logs.join("native-work.jsonl")).unwrap().is_empty());
+            assert_eq!(
+                fs::read_to_string(batch.join("report.json.sha256")).unwrap(),
+                format!("{digest}  report.json\n")
+            );
+            let log_names: Vec<_> = fs::read_dir(&logs)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(log_names.len(), 14, "{case}: {log_names:?}");
+            assert_eq!(fs::read(logs.join("report.exit.log")).unwrap(), b"0\n");
+            assert_ne!(fs::read(&seal).unwrap(), b"previous seal");
+            println!("produce-{case} {us} us");
+        } else {
+            assert!(
+                !stdout.contains("SCOPED_WORK") && !stdout.contains("SCOPED_LEAN_REPORT"),
+                "{stdout}"
+            );
+            if case == "bad root" {
+                assert_eq!(fs::read(&seal).unwrap(), b"previous seal");
+            } else if matches!(
+                case,
+                "malformed work"
+                    | "malformed UTF8"
+                    | "missing name"
+                    | "bad output"
+                    | "summary blocked"
+                    | "registered summary"
+                    | "glob root"
+                    | "glob ancestor"
+            ) {
+                assert_ne!(fs::read(&seal).unwrap(), b"previous seal");
+            } else {
+                assert!(!seal.exists(), "{case}");
+                assert_eq!(fs::read(&output).ok(), old);
+            }
+            if let Some(name) = registered {
+                assert_eq!(fs::read(logs.join(name)).unwrap(), b"original");
+                assert!(stderr.contains("registered input"), "{stderr}");
+            }
+            if case == "bad log directory" {
+                assert_eq!(fs::read(&logs).unwrap(), b"owned");
+                fs::remove_file(&logs).unwrap();
+                fs::rename(root.join("earlier-logs"), &logs).unwrap();
+            } else if case != "summary blocked" {
+                assert_eq!(
+                    fs::read(logs.join("work.json")).ok(),
+                    prior_summary,
+                    "{case}"
+                );
+            }
+            if case == "build failed" {
+                assert!(stderr.contains("first stream\nsecond stream\n"));
+                assert_eq!(fs::read(logs.join("report.exit.log")).unwrap(), b"31\n");
+            }
+        }
+        assert_eq!(
+            fs::read(root.join("inputs/config.txt")).unwrap(),
+            b"original"
+        );
+        if case == "phase activity" {
+            assert_eq!(
+                fs::read(logs.join("report.exit.log")).unwrap(),
+                b"prior phase"
+            );
+        }
+        if case == "optional file directory" {
+            assert!(!logs.exists());
+        }
+        if case == "blocked work log" {
+            fs::remove_dir(logs.join("module-work.jsonl")).unwrap();
+        }
+        if case == "summary blocked" {
+            fs::remove_dir(logs.join("work.json")).unwrap();
+        }
+        count += 1;
+    };
+    let all = "UDCBCASCV";
+    run("cold", all, 0);
+    run("warm", all, 0);
+    run("bad root", "", 2);
+    run("bad log directory", "UD", 2);
+    run("blocked work log", "UDC", 2);
+    run("registered logs", "UD", 2);
+    run("registered summary", all, 2);
+    run("relative activity", all, 0);
+    run("absolute activity", all, 0);
+    for case in [
+        "input activity",
+        "aliased activity",
+        "linked activity",
+        "phase activity",
+        "batch activity",
+        "seal activity",
+    ] {
+        run(case, "UD", 2);
+    }
+    run("seal directory", "UD", 2);
+    run("batch directory", "UD", 2);
+    run("glob directory", all, 0);
+    run("existing glob directory", all, 0);
+    run("optional file directory", "UD", 2);
+    run("glob root", all, 2);
+    run("glob ancestor", all, 2);
+    run("glob sibling", all, 0);
+    run("relative logs", all, 0);
+    run("absolute logs", all, 0);
+    run("workspace failed", "U", 17);
+    run("scope failed", "UD", 29);
+    run("early failure", "UDC", 2);
+    run("build failed", "UDCB", 31);
+    run("build signal", "UDCB", 1);
+    run("late failure", "UDCBC", 2);
+    run("module missing", "UDCBC", 2);
+    run("sidecar failed", "UDCBCAS", 2);
+    for case in [
+        "wrong statement",
+        "rejected attestation",
+        "malformed work",
+        "malformed UTF8",
+        "missing name",
+        "bad output",
+        "summary blocked",
+    ] {
+        run(case, all, 2);
+    }
+    run("restored", all, 0);
+    println!("production: {count} cases passed");
 }

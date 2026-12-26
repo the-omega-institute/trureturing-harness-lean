@@ -402,6 +402,17 @@ mod filesystem {
                 !excluded(p, excludes) && (n == p || (n.eq_ignore_ascii_case(p) && folds()?))
             );
         };
+        // checked_dir opens the full literal glob prefix even for
+        // optional registrations. Installing a regular file in its
+        // place (or at any parent) would break the next inventory.
+        let pattern_dir = prefix.as_bytes();
+        let out = name.as_os_str().as_bytes();
+        if let Some(head) = pattern_dir.get(..out.len()) {
+            let boundary = pattern_dir.len() == out.len() || pattern_dir[out.len()] == b'/';
+            if boundary && (head == out || (head.eq_ignore_ascii_case(out) && folds()?)) {
+                return Ok(true);
+            }
+        }
         let mut observed = Path::new(prefix).to_path_buf();
         let tail = match name.strip_prefix(prefix) {
             Ok(tail) => tail.to_path_buf(),
@@ -437,6 +448,7 @@ mod filesystem {
     pub fn check_outputs(
         host: &Path,
         outputs: &[std::path::PathBuf],
+        kind: FileType,
         folds: impl Fn() -> io::Result<bool>,
     ) -> io::Result<()> {
         let relative: Vec<_> = outputs
@@ -462,6 +474,12 @@ mod filesystem {
                 .map(|p| glob(p))
                 .collect::<io::Result<Vec<_>>>()?;
             for item in &paths.include {
+                // walk() recurses through directories but only matches files.
+                // A literal registration, even optional, requires a regular
+                // file once that exact path exists.
+                if kind == FileType::Directory && walk_prefix(&item.pattern).is_some() {
+                    continue;
+                }
                 let pattern = glob(&item.pattern)?;
                 for path in &relative {
                     if prospective(host, path, &item.pattern, &pattern, &excludes, &folds)? {

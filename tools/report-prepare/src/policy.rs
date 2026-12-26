@@ -334,3 +334,17 @@ pub fn install_member(step: usize) -> usize {
 pub fn batch_candidate(stable: bool, protected: bool) -> bool {
     stable && !protected
 }
+
+/// A successful exit is the only way to advance the report producer.
+#[cfg_attr(verus_keep_ghost, verus_spec(advance => ensures advance == (code == 0)))]
+pub fn advance_report(code: i32) -> bool {
+    code == 0
+}
+
+/// A successful caption counts only when its target is a known project
+/// output with the default or Lean facet. Extraction uses a separate log.
+#[cfg_attr(verus_keep_ghost, verus_spec(count => ensures
+    count == (known && (default || lean))))]
+pub fn count_compiled(known: bool, default: bool, lean: bool) -> bool {
+    known && (default || lean)
+}

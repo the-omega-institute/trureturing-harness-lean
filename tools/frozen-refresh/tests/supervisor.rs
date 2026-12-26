@@ -3,11 +3,12 @@
 //! Exercise the supervisor entry in the selected frozen-refresh executable.
 //! The worker and PATH tools are symlinks to this test. Use real child
 //! processes, shared slot records, descriptor inheritance and per-run scratch.
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::io::{fcntl_dupfd_cloexec, fcntl_setfd, FdFlags};
 use rustix::process::{kill_process, Pid, Signal};
 use std::env;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{symlink, MetadataExt};
 use std::os::unix::net::UnixStream;
@@ -29,6 +30,7 @@ const CLOCK: &str = "STRATALINT_SUPERVISOR_CLOCK";
 const DEADLINE: &str = "PREFLIGHT_DEADLINE_AT";
 const EXPIRED: &str = "PREFLIGHT_BUDGET_EXHAUSTED owner=outer-deadline";
 const BULK_BYTES: usize = 512 * 1024 + 137;
+const INCOMPLETE: &str = "report-supervisor: incomplete worker output";
 
 fn batch() -> PathBuf {
     env::var_os("TEST_BATCH").unwrap().into()
@@ -378,6 +380,7 @@ fn admission(f: &Fixture) {
         (LIMIT, "65"),
         (LOCK, "0"),
         (BUILD, "86401"),
+        (BUILD, "08"),
         (DEADLINE, "invalid"),
     ] {
         let mut bad = f.case(&format!("reject {key} {value}"), true);
@@ -428,6 +431,7 @@ fn deadlines(f: &Fixture) {
     f.clean();
     for (name, seconds, deadline, diagnostic) in [
         ("inner deadline", "1", None, "build exceeded 1s"),
+        ("octal deadline", "010", None, "build exceeded 8s"),
         ("outer deadline", "0", Some("2000000001"), EXPIRED),
     ] {
         let mut case = f.case(name, true);
@@ -520,6 +524,140 @@ fn descriptors(f: &Fixture) {
     f.clean();
 }
 
+// Bound even a regression that blocks the supervisor in a sink write and
+// prevents its own deadline from running. The worker does not inherit alarms.
+fn bounded(cmd: &mut Command) {
+    // SAFETY: alarm is async-signal-safe and applies only to the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::alarm(12);
+            Ok(())
+        });
+    }
+}
+
+fn broken_pipes(f: &Fixture) {
+    for closed in ["stdout", "stderr"] {
+        for (worker, expected) in [("19", 19), ("0", 125)] {
+            let name = format!("closed {closed} exit {worker}");
+            let mut case = f.case(&name, true);
+            case.cmd.env("TEST_BULK", "1").env("TEST_EXIT", worker);
+            let (reader, writer) = io::pipe().unwrap();
+            drop(reader);
+            if closed == "stdout" {
+                case.cmd.stdout(writer);
+            } else {
+                case.cmd.stderr(writer);
+            }
+            bounded(&mut case.cmd);
+            let output = case.cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{name}");
+            // The worker creates ready only after BOTH large writes finish.
+            assert!(case.batch.join("ready").is_file(), "{name}: worker aborted");
+            if closed == "stdout" {
+                let prefix = [ERR, &payload(128)].concat();
+                let rest = output
+                    .stderr
+                    .strip_prefix(prefix.as_slice())
+                    .unwrap_or_else(|| panic!("{name}: corrupt stderr"));
+                let err = std::str::from_utf8(rest).unwrap();
+                observation(err);
+                assert!(err.contains(INCOMPLETE), "{name}: {err}");
+            } else {
+                assert!(
+                    output.stdout == [OUT, &payload(11)].concat(),
+                    "{name}: corrupt stdout"
+                );
+            }
+            f.clean();
+            println!("{name} exit={expected}");
+        }
+    }
+}
+
+// Fill a real pipe without assuming the host's pipe capacity. Restore the
+// original flags so a blocking write in the supervisor is observable.
+fn full_pipe() -> (io::PipeReader, io::PipeWriter, usize) {
+    let (reader, mut writer) = io::pipe().unwrap();
+    let flags = fcntl_getfl(&writer).unwrap();
+    fcntl_setfl(&writer, flags | OFlags::NONBLOCK).unwrap();
+    let mut filled = 0;
+    for block in [&[0u8; 4096][..], &[0][..]] {
+        loop {
+            match writer.write(block) {
+                Ok(0) => panic!("pipe fill made no progress"),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("pipe fill failed: {e}"),
+            }
+            assert!(filled <= 8 * 1024 * 1024);
+        }
+    }
+    fcntl_setfl(&writer, flags).unwrap();
+    (reader, writer, filled)
+}
+
+fn slow_tails(f: &Fixture) {
+    for (name, expected) in [("tail released", 0), ("tail expired", 125)] {
+        let mut case = f.case(name, true);
+        let (mut reader, writer, filled) = full_pipe();
+        case.cmd.stdout(writer).env("TEST_EXIT", "0");
+        bounded(&mut case.cmd);
+        let mut child = case.cmd.spawn().unwrap();
+        drop(case.cmd); // Only the supervisor may keep the write end open.
+        let mut errors = io::BufReader::new(child.stderr.take().unwrap());
+        let mut stderr = Vec::new();
+        // stderr must progress despite the full stdout pipe. The worker holds
+        // active from before ERR until exit, so no sleep guesses its lifetime.
+        while !stderr.ends_with(ERR) {
+            assert!(
+                stderr.len() < 1024 && errors.read_until(b'\n', &mut stderr).unwrap() > 0,
+                "{name}"
+            );
+        }
+        let active = File::open(case.batch.join("active")).unwrap();
+        active.lock().unwrap();
+        assert!(case.batch.join("ready").is_file(), "{name}: worker aborted");
+        let mut bytes = Vec::new();
+        if expected == 0 {
+            reader.read_to_end(&mut bytes).unwrap();
+        }
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(expected), "{name}");
+        if expected != 0 {
+            reader.read_to_end(&mut bytes).unwrap();
+        }
+        assert!(bytes.starts_with(&vec![0; filled]), "{name}: lost prefill");
+        assert_eq!(
+            &bytes[filled..],
+            if expected == 0 { OUT } else { &[] },
+            "{name}"
+        );
+        errors.read_to_end(&mut stderr).unwrap();
+        let err = String::from_utf8_lossy(&stderr);
+        observation(&err);
+        assert_eq!(err.contains(INCOMPLETE), expected == 125, "{name}: {err}");
+        f.clean();
+        println!("{name} exit={expected}");
+    }
+}
+
+// Resource or error diagnostics must not block releasing the lease if
+// the consumer of stderr stops reading before the worker exits.
+fn full_diagnostic_sink(f: &Fixture) {
+    let mut case = f.case("blocked diagnostics", true);
+    let (reader, writer, _) = full_pipe();
+    case.cmd.stderr(writer);
+    bounded(&mut case.cmd);
+    let result = case.cmd.output().unwrap();
+    assert_eq!(result.status.code(), Some(125));
+    assert_eq!(result.stdout, OUT);
+    assert!(case.batch.join("ready").is_file());
+    drop(reader);
+    f.clean();
+    println!("blocked diagnostics exit=125");
+}
+
 fn streams_and_cleanup(f: &Fixture) {
     let mut bulk = f.case("concurrent streams", true);
     bulk.cmd.env("TEST_BULK", "1").env("TEST_EXIT", "23");
@@ -590,6 +728,9 @@ fn main() {
     .unwrap();
     admission(&fixture);
     descriptors(&fixture);
+    broken_pipes(&fixture);
+    slow_tails(&fixture);
+    full_diagnostic_sink(&fixture);
     streams_and_cleanup(&fixture);
     deadlines(&fixture);
     contention(&fixture);

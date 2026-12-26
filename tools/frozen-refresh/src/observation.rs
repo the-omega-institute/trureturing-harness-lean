@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -52,6 +52,17 @@ pub struct Observation {
     peak: Option<Usage>,
 }
 
+struct Members {
+    confirmed: Vec<Process>,
+    unresolved: bool,
+}
+
+impl Members {
+    fn any_live(&self) -> bool {
+        self.unresolved || !self.confirmed.is_empty()
+    }
+}
+
 impl Observation {
     // The supervisor keeps both readers open through cleanup. The worker may
     // already have closed or redirected either output when we get here.
@@ -79,33 +90,58 @@ impl Observation {
 
     fn unavailable(&mut self, operation: &str) {
         if self.peak.take().is_some() {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "RESOURCE_OBSERVATION_UNAVAILABLE stage={STAGE} operation={operation} exit=2"
-            );
+            crate::supervisor::diagnostic(&format!(
+                "RESOURCE_OBSERVATION_UNAVAILABLE stage={STAGE} operation={operation} exit=2\n"
+            ));
         }
     }
 
     // The leader belongs to a private group. Descendants may change group,
     // close the marker or be reparented between observations. Preserve birth
     // identities across these transitions, even after a failed resource read.
-    fn collect(&mut self, pids: impl IntoIterator<Item = Pid>) -> Vec<Process> {
+    fn collect(
+        &mut self,
+        listed: io::Result<Vec<Pid>>,
+        mut process: impl FnMut(Pid) -> io::Result<Process>,
+    ) -> Members {
         let me = std::process::id() as Pid;
         if self.leader <= 1 || self.leader == me {
-            return Vec::new();
+            return Members {
+                confirmed: Vec::new(),
+                unresolved: true,
+            };
         }
+        // An omitted PID is not evidence of exit. Probe every remembered
+        // identity once, including those absent from the process listing.
+        let mut unresolved = listed.is_err();
+        let mut pids = listed.unwrap_or_default();
+        pids.extend(self.known.keys().copied());
+        pids.push(self.leader);
+        pids.sort_unstable();
+        pids.dedup();
         let mut live = BTreeMap::new();
         for pid in pids {
             if pid <= 1 || pid == me {
                 continue;
             }
-            match os::process(pid) {
-                Ok(p) if !p.zombie => {
-                    live.insert(pid, p);
+            match process(pid) {
+                Ok(p) => {
+                    if p.zombie || self.known.get(&pid).is_some_and(|&birth| birth != p.birth) {
+                        self.known.remove(&pid);
+                    }
+                    if !p.zombie {
+                        live.insert(pid, p);
+                    }
                 }
-                Err(e) if pid == self.leader && !gone(&e) => self.unavailable("members"),
+                Err(e) if gone(&e) => {
+                    self.known.remove(&pid);
+                }
+                Err(_) if pid == self.leader || self.known.contains_key(&pid) => unresolved = true,
                 _ => (),
             }
+        }
+        if unresolved {
+            self.unavailable("members");
         }
         let mut owned = Vec::new();
         let mut children = BTreeMap::<Pid, Vec<Pid>>::new();
@@ -114,7 +150,7 @@ impl Observation {
                 || p.group == self.leader
                 || self.known.get(&p.pid) == Some(&p.birth)
                 || (self.evidence.inherited(p.pid)
-                    && os::process(p.pid).is_ok_and(|now| now.birth == p.birth))
+                    && process(p.pid).is_ok_and(|now| now.birth == p.birth))
             {
                 owned.push(*p);
             } else {
@@ -128,48 +164,35 @@ impl Observation {
                 for pid in ids {
                     let child = live[&pid];
                     if child.birth >= parent.birth
-                        && os::process(pid)
+                        && process(pid)
                             .is_ok_and(|now| now.birth == child.birth && now.parent == parent.pid)
-                        && os::process(parent.pid).is_ok_and(|now| now.birth == parent.birth)
+                        && process(parent.pid).is_ok_and(|now| now.birth == parent.birth)
                     {
                         owned.push(child);
                     }
                 }
             }
         }
-        // A process may briefly be invisible. Only forget it on definite
-        // exit or reuse, and always recheck before delivering a signal.
-        self.known.retain(|pid, birth| match live.get(pid) {
-            Some(p) => *birth == p.birth,
-            None => match os::process(*pid) {
-                Ok(p) => !p.zombie && *birth == p.birth,
-                Err(e) => !gone(&e),
-            },
-        });
         for p in &owned {
             self.known.insert(p.pid, p.birth);
         }
-        owned
+        Members {
+            confirmed: owned,
+            unresolved,
+        }
     }
 
-    fn members(&mut self) -> Vec<Process> {
-        match os::pids() {
-            Ok(ids) => self.collect(ids),
-            Err(_) => {
-                self.unavailable("members");
-                let ids: Vec<_> = self.known.keys().copied().chain([self.leader]).collect();
-                self.collect(ids)
-            }
-        }
+    fn members(&mut self) -> Members {
+        self.collect(os::pids(), os::process)
     }
 
     pub fn sample(&mut self) {
         let members = self.members();
-        self.measure(&members);
+        self.measure(&members.confirmed);
     }
 
     pub fn any_live(&mut self) -> bool {
-        !self.members().is_empty()
+        self.members().any_live()
     }
 
     fn measure(&mut self, members: &[Process]) {
@@ -197,12 +220,13 @@ impl Observation {
     }
 
     pub fn signal_known(&mut self, signal: libc::c_int) {
-        self.members();
-        self.signal_collected(signal);
+        let members = self.members();
+        self.signal_collected(members.confirmed, signal);
     }
 
-    fn signal_collected(&self, signal: libc::c_int) {
-        for (&pid, &birth) in self.known.iter().rev() {
+    fn signal_collected(&self, mut confirmed: Vec<Process>, signal: libc::c_int) {
+        confirmed.sort_unstable_by_key(|p| p.pid);
+        for Process { pid, birth, .. } in confirmed.into_iter().rev() {
             if pid != self.leader {
                 os::signal(pid, signal, |now| eligible(now, birth, self.leader));
             }
@@ -244,9 +268,9 @@ fn emit(peak: Option<Usage>) {
             .then(|| limit.assume_init().rlim_cur)
     }
     .filter(|&n| n != libc::RLIM_INFINITY);
-    let _ = writeln!(io::stderr().lock(),
-        "RESOURCE_OBSERVATION stage={STAGE} disk_free_kb={} fd_soft_limit={} fd_peak={} rss_peak_kb={}",
-        value(disk), value(soft), value(peak.map(|p| p.fds)), value(peak.map(|p| p.rss_kb)));
+    crate::supervisor::diagnostic(&format!(
+        "RESOURCE_OBSERVATION stage={STAGE} disk_free_kb={} fd_soft_limit={} fd_peak={} rss_peak_kb={}\n",
+        value(disk), value(soft), value(peak.map(|p| p.fds)), value(peak.map(|p| p.rss_kb))));
 }
 
 pub fn idle() {
@@ -535,7 +559,7 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command, Stdio};
@@ -604,7 +628,9 @@ mod tests {
             .find_map(|line| line.unwrap().split_once("DESC=")?.1.parse().ok())
             .unwrap();
         let mut obs = Observation::new(parent.0.id(), marker.path(), [-1; 2]);
-        let members = obs.collect([child, parent.pid(), child]);
+        let members = obs
+            .collect(Ok(vec![child, parent.pid(), child]), os::process)
+            .confirmed;
         assert_eq!(members.len(), 2);
         assert_eq!(
             obs.known.get(&child),
@@ -644,6 +670,79 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_descendant_blocks_cleanup_until_resolved() {
+        // No process table or signal syscall is used for these identities.
+        let leader = Process {
+            pid: 2_000_000_001,
+            birth: 10,
+            parent: 1,
+            group: 2_000_000_001,
+            zombie: true,
+            #[cfg(target_os = "linux")]
+            pages: 0,
+        };
+        let child = Process {
+            pid: leader.pid + 1,
+            group: leader.pid + 1,
+            birth: 11,
+            zombie: false,
+            ..leader
+        };
+        let mut obs = Observation {
+            leader: leader.pid,
+            evidence: Evidence {
+                marker: None,
+                pipes: vec![],
+            },
+            known: BTreeMap::new(),
+            peak: Some(Usage {
+                fds: 5,
+                rss_kb: 100,
+            }),
+        };
+        let scan = |obs: &mut Observation, listed, read: io::Result<Process>| {
+            let mut read = Some(read);
+            obs.collect(listed, |pid| {
+                if pid == leader.pid {
+                    return Ok(leader);
+                }
+                assert_eq!(pid, child.pid);
+                read.take().unwrap()
+            })
+        };
+        for end in [
+            Err(io::Error::from_raw_os_error(libc::ESRCH)),
+            Err(io::Error::from_raw_os_error(libc::ENOENT)),
+            Ok(Process {
+                zombie: true,
+                ..child
+            }),
+            Ok(Process { birth: 12, ..child }),
+        ] {
+            obs.known.insert(child.pid, child.birth);
+            for ids in [vec![child.pid], vec![]] {
+                let pending = scan(
+                    &mut obs,
+                    Ok(ids),
+                    Err(io::ErrorKind::PermissionDenied.into()),
+                );
+                assert!(pending.any_live());
+                assert!(pending.confirmed.is_empty());
+                assert_eq!(obs.known.get(&child.pid), Some(&child.birth));
+                assert!(obs.peak.is_none());
+            }
+            let recovered = scan(&mut obs, Ok(vec![]), Ok(child));
+            assert_eq!(recovered.confirmed, [child]);
+            assert!(!scan(&mut obs, Ok(vec![]), end).any_live());
+            assert!(obs.known.is_empty());
+            assert!(obs.peak.is_none());
+        }
+        let unknown = obs.collect(Err(io::ErrorKind::PermissionDenied.into()), |_| Ok(leader));
+        assert!(unknown.any_live() && unknown.confirmed.is_empty());
+        assert!(!obs.collect(Ok(vec![]), |_| Ok(leader)).any_live());
+    }
+
+    #[test]
     fn observation_tracks_detached() {
         if let Some(path) = std::env::var_os("OBSERVATION_TEST_MARKER") {
             let file = fs::File::open(path).unwrap();
@@ -671,7 +770,7 @@ mod tests {
         ];
         let mut obs = Observation::new(leader.0.id(), marker.path(), readers);
         let ids = [&leader, &outsider, &marked, &out, &err].map(Peer::pid);
-        let members = obs.collect(ids);
+        let members = obs.collect(Ok(ids.to_vec()), os::process).confirmed;
         assert_eq!(members.len(), 4);
         assert!(!obs.known.contains_key(&outsider.pid()));
         obs.measure(&members);
@@ -685,7 +784,13 @@ mod tests {
             marker.path(),
             [-1, other.as_file().as_raw_fd()],
         );
-        assert_eq!(fallback.collect(ids).len(), 2);
+        assert_eq!(
+            fallback
+                .collect(Ok(ids.to_vec()), os::process)
+                .confirmed
+                .len(),
+            2
+        );
         assert!(fallback.known.contains_key(&marked.pid()));
         // Drop all inheritance evidence: only previously verified identities
         // remain eligible. A different birth is a different process.
@@ -694,10 +799,15 @@ mod tests {
             pipes: vec![],
         };
         *obs.known.get_mut(&out.pid()).unwrap() ^= 1;
-        assert_eq!(obs.collect(ids).len(), 3);
+        let mut confirmed = obs.collect(Ok(ids.to_vec()), os::process).confirmed;
+        assert_eq!(confirmed.len(), 3);
         assert!(!obs.known.contains_key(&out.pid()));
-        *obs.known.get_mut(&marked.pid()).unwrap() ^= 1;
-        obs.signal_collected(libc::SIGKILL);
+        confirmed
+            .iter_mut()
+            .find(|p| p.pid == marked.pid())
+            .unwrap()
+            .birth ^= 1;
+        obs.signal_collected(confirmed, libc::SIGKILL);
         for mut peer in [err, marked, out, leader, outsider] {
             let expected = (peer.pid() == ids[4]).then_some(libc::SIGKILL);
             assert_eq!(peer.0.wait().unwrap().signal(), expected);

@@ -61,15 +61,27 @@ fn decimal(value: &OsStr) -> Option<u64> {
     text.parse().ok()
 }
 
-fn setting(key: &str, default: u64, max: u64, allow_zero: bool) -> io::Result<u64> {
+// The #94 holder delegates zero-prefixed build budgets. Unlike the
+// explicitly decimal outer deadline, those use shell integer syntax.
+fn setting_value(text: &OsStr, max: u64, build: bool) -> Option<u64> {
+    let value = text.to_str()?;
+    let seconds = if value.starts_with('0') {
+        if !build {
+            return None;
+        }
+        u64::from_str_radix(value, 8).ok()?
+    } else {
+        decimal(text)?
+    };
+    (seconds <= max).then_some(seconds)
+}
+
+fn setting(key: &str, default: u64, max: u64, build: bool) -> io::Result<u64> {
     let Some(value) = configured(key) else {
         return Ok(default);
     };
-    let min = u64::from(!allow_zero);
-    decimal(&value)
-        .filter(|v| {
-            (min..=max).contains(v) && (allow_zero || !value.as_encoded_bytes().starts_with(b"0"))
-        })
+    let min = u64::from(!build);
+    setting_value(&value, max, build)
         .ok_or_else(|| io::Error::other(format!("{key} must be {min}..{max}")))
 }
 
@@ -143,14 +155,29 @@ impl Config {
     }
 }
 
+// A full worker stderr sink must not block cancellation, deadline
+// enforcement or release of the slot. Each fixed diagnostic fits
+// in one portable PIPE_BUF write. Do not change shared file flags.
+pub(super) fn diagnostic(line: &str) {
+    let mut fd = libc::pollfd {
+        fd: 2,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: fd is a single initialized pollfd. The message slice
+    // is valid for the whole call and the descriptor is borrowed.
+    unsafe {
+        if line.len() <= 512 && libc::poll(&mut fd, 1, 0) == 1 && fd.revents & libc::POLLOUT != 0 {
+            libc::write(2, line.as_ptr().cast(), line.len());
+        }
+    }
+}
+
 fn expired(outer: bool, seconds: u64) {
     if outer {
-        let _ = writeln!(
-            io::stderr(),
-            "PREFLIGHT_BUDGET_EXHAUSTED owner=outer-deadline"
-        );
+        diagnostic("PREFLIGHT_BUDGET_EXHAUSTED owner=outer-deadline\n");
     } else {
-        let _ = writeln!(io::stderr(),"report-supervisor: build exceeded {seconds}s wall-clock budget; terminating to release the lean slot (#403)");
+        diagnostic(&format!("report-supervisor: build exceeded {seconds}s wall-clock budget; terminating to release the lean slot (#403)\n"));
     }
 }
 
@@ -218,6 +245,7 @@ struct Relay<R> {
     start: usize,
     end: usize,
     done: bool,
+    failed: bool,
 }
 
 impl<R: Read + AsRawFd> Relay<R> {
@@ -229,6 +257,7 @@ impl<R: Read + AsRawFd> Relay<R> {
             start: 0,
             end: 0,
             done: false,
+            failed: false,
         }
     }
     fn interest(&self) -> libc::pollfd {
@@ -245,15 +274,14 @@ impl<R: Read + AsRawFd> Relay<R> {
             revents: 0,
         }
     }
-    fn ready(&mut self) -> io::Result<()> {
-        if self.start == self.end {
-            self.start = 0;
-            self.end = self.source.read(&mut self.pending)?;
-            self.done = self.end == 0;
+    fn ready(&mut self) {
+        let reading = self.start == self.end;
+        let result = if reading {
+            self.source.read(&mut self.pending)
         } else {
             let len = (self.end - self.start).min(512);
-            // The caller owns the destination. Avoid changing its shared
-            // file status flags and avoid retrying a write across a signal.
+            // SAFETY: the pending bytes are initialized and the borrowed
+            // destination stays open. Never change shared status flags.
             let n = unsafe {
                 libc::write(
                     self.destination,
@@ -262,11 +290,31 @@ impl<R: Read + AsRawFd> Relay<R> {
                 )
             };
             if n < 0 {
-                return Err(io::Error::last_os_error());
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
             }
-            self.start += n as usize;
+        };
+        match result {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Ok(n) if reading => {
+                self.done = n == 0;
+                self.start = 0;
+                self.end = if self.failed { 0 } else { n };
+            }
+            Ok(n) if n > 0 => self.start += n,
+            _ => {
+                // A closed sink must not kill the producer or starve its
+                // other stream. Continue draining this pipe to EOF.
+                self.failed = true;
+                self.done = reading;
+                self.start = self.end;
+            }
         }
-        Ok(())
     }
 }
 
@@ -291,6 +339,9 @@ impl Relays {
     fn finished(&self) -> bool {
         self.stdout.done && self.stderr.done
     }
+    fn delivered(&self) -> bool {
+        self.finished() && !self.stdout.failed && !self.stderr.failed
+    }
     fn relay(&mut self, ms: i32) -> io::Result<()> {
         let mut pipes = [self.stdout.interest(), self.stderr.interest()];
         // These two borrowed descriptors stay open throughout the call.
@@ -302,10 +353,10 @@ impl Relays {
             return Err(error);
         }
         if pipes[0].revents != 0 {
-            self.stdout.ready()?;
+            self.stdout.ready();
         }
         if pipes[1].revents != 0 {
-            self.stderr.ready()?;
+            self.stderr.ready();
         }
         Ok(())
     }
@@ -399,10 +450,10 @@ fn supervise(
     obs.finish();
     let status = status?;
     if incomplete {
-        let _ = writeln!(io::stderr(), "report-supervisor: worker cleanup incomplete");
-        if matches!(outcome, Ok(false)) && status.success() {
-            return Ok(125);
-        }
+        diagnostic("report-supervisor: worker cleanup incomplete\n");
+    }
+    if !pipes.delivered() {
+        diagnostic("report-supervisor: incomplete worker output\n");
     }
     let code = status
         .code()
@@ -410,7 +461,7 @@ fn supervise(
     Ok(completion(
         INTERRUPT.load(Ordering::Relaxed),
         outcome?,
-        code,
+        crate::policy::worker_result(code, !incomplete, pipes.delivered()),
     ))
 }
 
@@ -504,6 +555,28 @@ pub fn entry(args: &[OsString]) -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegated_settings_preserve_the_build_clock_radix() {
+        for (value, expected) in [
+            ("0", Some(0)),
+            ("00", Some(0)),
+            ("010", Some(8)),
+            ("08", None),
+            ("0250600", Some(86400)),
+            ("0250601", None),
+            ("+1", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                setting_value(OsStr::new(value), 86400, true),
+                expected,
+                "{value}"
+            );
+            assert_eq!(setting_value(OsStr::new(value), 86400, false), None);
+        }
+        assert_eq!(decimal(OsStr::new("010")), Some(10));
+    }
 
     #[test]
     fn only_the_two_ordinary_producer_forms_are_valid() {

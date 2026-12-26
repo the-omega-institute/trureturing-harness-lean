@@ -180,6 +180,20 @@ pub fn deadline(start: u64, seconds: u64, outer: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Never align the ledger after incomplete teardown or undelivered
+/// output. Preserve a nonzero worker status under either failure.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == 0) == (child == 0 && clean && delivered),
+    child != 0 ==> result == child,
+    child == 0 && !(clean && delivered) ==> result == 125))]
+pub fn worker_result(child: u8, clean: bool, delivered: bool) -> u8 {
+    if child == 0 && !(clean && delivered) {
+        125
+    } else {
+        child
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(code => requires signal <= 127,
     ensures
     signal > 0 ==> code == 128 + signal,

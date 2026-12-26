@@ -1,6 +1,27 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+pub enum Route {
+    Host,
+    Frozen,
+    Reject,
+}
+
+/// Only an absent runtime permits the independent host producer path.
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == Route::Host) == !selected,
+    (route == Route::Frozen) == (selected && runtime_ok && selector_ok),
+    (route == Route::Reject) == (selected && !(runtime_ok && selector_ok))))]
+pub fn route(selected: bool, runtime_ok: bool, selector_ok: bool) -> Route {
+    if !selected {
+        Route::Host
+    } else if runtime_ok && selector_ok {
+        Route::Frozen
+    } else {
+        Route::Reject
+    }
+}
+
 /// Unset and empty producer selections both request the host's default build.
 #[cfg_attr(verus_keep_ghost, verus_spec(build => ensures
     build == (selection.len() == 0)))]

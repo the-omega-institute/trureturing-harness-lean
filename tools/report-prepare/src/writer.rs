@@ -30,7 +30,7 @@ fn tool(key: &str) -> Result<Command> {
 
 // Both streams can exceed pipe capacity. On failure the scope phase replays
 // stdout before stderr. On success only the publication phase consumes stdout.
-fn capture(cmd: &mut Command, stdout: &mut File) -> Result<i32> {
+pub(super) fn capture(cmd: &mut Command, stdout: &mut File) -> io::Result<i32> {
     let mut stderr = tempfile::tempfile()?;
     let status = cmd
         .stdout(stdout.try_clone()?)

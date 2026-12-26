@@ -87,7 +87,7 @@ pub(super) fn origin(row: &Value, name: &str) -> Result<()> {
     validate_projection(&row["input_projection"], name)
 }
 
-pub(super) fn validate_projection(projection: &Value, name: &str) -> Result<()> {
+fn validate_projection(projection: &Value, name: &str) -> Result<()> {
     if projection.as_object().is_none_or(|o| o.len() != 3)
         || projection["schema"] != "stratalint-judge-input-projection-v1"
         || projection["module"] != name

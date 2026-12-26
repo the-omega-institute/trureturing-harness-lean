@@ -98,7 +98,7 @@ fn request(data: &[u8], roots: &[&str], modules: Vec<&String>) -> Result<Value> 
     Ok(json!({"roots":roots,"modules":modules,"utilities":rows,"utility_inputs":inputs}))
 }
 
-pub(super) fn tool(key: &str) -> Result<PathBuf> {
+fn tool(key: &str) -> Result<PathBuf> {
     let path = env::var_os(key)
         .map(PathBuf::from)
         .ok_or_else(|| format!("expected an absolute {key}"))?;
@@ -221,17 +221,14 @@ pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
     discover(&host, roots, registered, destination, None)
 }
 
-pub(super) fn check_destination(destination: &Path) -> Result<()> {
+fn check_destination(destination: &Path) -> Result<()> {
     if !destination.is_absolute() || destination.try_exists()? || destination.is_symlink() {
         return Err("expected a new absolute private discovery directory".into());
     }
     Ok(())
 }
 
-pub(super) fn in_private_dir(
-    destination: &Path,
-    operation: impl FnOnce(&Path) -> Result<i32>,
-) -> Result<i32> {
+fn in_private_dir(destination: &Path, operation: impl FnOnce(&Path) -> Result<i32>) -> Result<i32> {
     let tmp = tempfile::Builder::new()
         .prefix(".discovery-")
         .tempdir_in(destination.parent().ok_or("missing parent")?)?;

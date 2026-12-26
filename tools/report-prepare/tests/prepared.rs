@@ -1,14 +1,6 @@
 #![cfg(not(verus_keep_ghost))]
 
 //! Exercise record-prepared with a private toolchain and a JSONL workspace reader.
-#[path = "prepared/compiled.rs"]
-mod compiled;
-#[path = "prepared/direct.rs"]
-mod direct;
-#[path = "prepared/projection.rs"]
-mod projection;
-#[path = "prepared/recovery.rs"]
-mod recovery;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -188,22 +180,7 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
     let query = request.as_array().unwrap();
     let op = query[0].as_str().unwrap();
     let arg = || query[1].as_str().unwrap();
-    if case.starts_with("direct ") {
-        if op == "scope-modules" {
-            return direct::scope(root, &query[1], case);
-        }
-        if op == "hashes"
-            && query[2]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p == root.join("Claim/D.lean").to_str().unwrap())
-        {
-            return direct::hashes(root, query, case);
-        }
-    }
     match op {
-        "scope-modules" => compiled::respond(root, &query[1], case),
         "configuration-files" => {
             assert_eq!(query.len(), 1);
             event(op);
@@ -361,12 +338,6 @@ fn shim(lean: bool) {
     if case.starts_with("writer ") {
         inputs();
     }
-    if case.starts_with("compiled ") || case.starts_with("direct ") {
-        compiled::environment();
-        if !lean {
-            write(&root.join("compiled-reader"), process::id().to_string());
-        }
-    }
     assert_eq!(env::current_dir().unwrap(), root);
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     if lean {
@@ -380,14 +351,8 @@ fn shim(lean: bool) {
     }
     assert_eq!(args, [root.join(REG), prefix]);
     event("reader");
-    let discovery = match case.as_str() {
-        "direct projection late program" => json!(root.join("selected-discovery")),
-        "direct projection wrong program" => json!(binary(&root, "reportInspector")),
-        "direct projection no program" | "direct covered" => Value::Null,
-        _ => json!(binary(&root, "inputDiscovery")),
-    };
     emit(json!({"search_path":[root.join(BUILD).join("lib/lean")],
-                "executable":binary(&root,"reportInspector"), "discovery":discovery}));
+                "executable":binary(&root,"reportInspector"), "discovery":binary(&root,"inputDiscovery")}));
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str(&line.unwrap()).unwrap();
         let reply = response(&root, request, &case);
@@ -400,25 +365,8 @@ fn shim(lean: bool) {
         inputs();
     }
     event("EOF");
-    if case.starts_with("direct projection ") {
-        projection::on_eof(&root, &case);
-    }
     match case.as_str() {
-        "direct late part" => write(
-            &olean(&root, "A").with_extension("olean.private"),
-            "changed",
-        ),
-        "direct late source" => write(&root.join("A.lean"), "changed"),
-        "direct late input" => write(
-            &root.join(".lake/build/lean-inspector/inputs/A.json"),
-            "changed",
-        ),
-        "compiled late registration" => write(&root.join("lean-report-inputs.json"), "{}"),
-        "compiled transient configuration" => {
-            fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap()
-        }
-        "compiled late source" => write(&root.join("A.lean"), b"edited"),
-        "compiled reader exit" | "reader exit" | "writer reader exit" => process::exit(37),
+        "reader exit" | "writer reader exit" => process::exit(37),
         "trailing reply" => emit(json!([])),
         "transient override" => {
             fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap()
@@ -652,12 +600,6 @@ fn main() {
     if command.ends_with("lean") || command.ends_with("reportWorkspace") {
         return shim(command.ends_with("lean"));
     }
-    if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"direct ")) {
-        return direct::child();
-    }
-    if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"compiled ")) {
-        return compiled::publication();
-    }
     if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"writer ")) {
         return build_tool();
     }
@@ -802,8 +744,6 @@ fn main() {
     check(root, "late executable", None);
     check(root, "late executable restored", Some(&["reportInspector"]));
     exercise_writer(root);
-    compiled::exercise(root);
-    direct::exercise(root);
     modern_trace(root);
 }
 

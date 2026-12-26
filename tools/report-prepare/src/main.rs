@@ -4,23 +4,11 @@ mod aggregate;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/aggregate.rs"]
 mod aggregate_tests;
-mod compiled;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/prepared/compiled.rs"]
-mod compiled_cases;
 mod compiler;
-mod direct;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/prepared/direct.rs"]
-mod direct_cases;
 mod discovery;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/discovery.rs"]
 mod discovery_cases;
-mod facts;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/report/facts.rs"]
-mod facts_cases;
 #[path = "../../compiled-judge-runtime/src/inspector_directory.rs"]
 mod inspector_directory;
 #[path = "../../compiled-judge-runtime/src/inspector_material.rs"]
@@ -31,25 +19,13 @@ mod inventory;
 mod lake;
 mod link;
 mod materials;
-mod module_inputs;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/report/module_inputs.rs"]
-mod module_inputs_cases;
 mod policy;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/prepared.rs"]
 mod prepared;
 mod producer;
-mod projection;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/prepared/projection.rs"]
-mod projection_cases;
 mod publication;
 mod receipt;
-mod recovery;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/prepared/recovery.rs"]
-mod recovery_cases;
 mod report;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/report.rs"]
@@ -230,19 +206,6 @@ fn main() {
                 std::path::Path::new(&work),
             )
         }
-        (Some("protected-facts"), Some(roots), Some(dir), None)
-            if roots != "--prepare-inputs" && valid(roots) && valid(dir) =>
-        {
-            facts::run(roots, std::path::Path::new(dir), false)
-        }
-        (Some("protected-facts"), Some(flag), Some(roots), Some(dir))
-            if flag == "--prepare-inputs"
-                && valid(roots)
-                && valid(&dir)
-                && args.next().is_none() =>
-        {
-            facts::run(roots, std::path::Path::new(&dir), true)
-        }
         (Some("build-scoped-reports"), Some(roots), Some(dir), Some(work))
             if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
         {
@@ -257,19 +220,8 @@ fn main() {
         {
             aggregate::run(std::path::Path::new(work), std::path::Path::new(output))
         }
-        (Some("discover-report-scope"), Some(flag), Some(roots), Some(dir))
-            if (flag == "--prebuilt" || flag == "--direct-inputs")
-                && valid(roots)
-                && valid(&dir)
-                && args.next().is_none() =>
-        {
-            compiled::run(roots, std::path::Path::new(&dir), flag == "--direct-inputs")
-        }
         (Some("discover-report-scope"), Some(roots), Some(dir), None)
-            if roots != "--prebuilt"
-                && roots != "--direct-inputs"
-                && valid(roots)
-                && valid(dir) =>
+            if valid(roots) && valid(dir) =>
         {
             discovery::run(roots, std::path::Path::new(dir))
         }
@@ -295,7 +247,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope [--prebuilt | --direct-inputs] ROOTS ABS_PRIVATE_DIR | protected-facts [--prepare-inputs] ROOTS ABS_DISCOVERY | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
             std::process::exit(64);
         }
     };
@@ -307,7 +259,6 @@ fn main() {
                 first.as_deref().and_then(std::ffi::OsStr::to_str),
                 Some(
                     "discover-report-scope"
-                        | "protected-facts"
                         | "build-scoped-reports"
                         | "aggregate-scoped-reports"
                         | "stage-scoped-report"

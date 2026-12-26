@@ -56,57 +56,6 @@ On success the directory appears atomically with the canonical `scope-request.js
 
 The caller owns the successful directory and its lifetime. This entry does not take a build writer, run the preparation selector, build `:moduleReports`, verify or publish a report, or update the ledger. Those stages require separate evidence. The Rust fixtures use process doubles for publication and the runtime.
 
-### Discovery inside an admitted prebuilt read
-
-Use `trureturing-report-prepare discover-report-scope --prebuilt ROOTS ABS_PRIVATE_DIR` from the physical checkout while holding the installation and workspace reader locks. Keep them through exit. Use the same prepared programs and Lean prefix as the recorder. Set `TRURETURING_COMPILER_PUBLICATION` to the installed absolute executable supporting `lean-utility-input --with-scope --targets ROOTS`. The caller controls this path. The command runs with the scoped child environment and uses no Lake invocation or second cache guard.
-
-The reader verifies the three prepared programs, reuses their memo when valid and leaves it untouched. It reads the two utility documents and follows compiled imports through one live workspace in batches of up to 128. Registered dependencies add their claim modules. Only explicit roots add their input modules. An optional import skipped outside workspace libraries can still be required later. The reader follows external package imports and emits only registered host sources. The pinned Lean program compares source and compiled headers. Rust checks the replies, locations and registration. Verus checks traversal eligibility, resolution, reply counts and completion from the observed inputs.
-
-Success exposes the selected modules, the original utility input and the utility, utility-scope and scope logs in a new private directory. The caller owns this directory. Failures keep it absent. Exit codes follow discovery above. The session checks observed files before reader shutdown and again after collection. These checks rely on the caller keeping the checkout stable. This step neither withdraws the report seal nor publishes a report. The ordinary Lake path still uses its single utility workspace.
-
-### Choosing protected inputs for direct extraction
-
-Under the same prebuilt reader locks, run `trureturing-report-prepare protected-facts ROOTS ABS_DISCOVERY` from the checkout with the original roots in one argument. Use the private directory from compiled discovery and the physical `STRATALINT_LEAN_SCOPE_SELECTOR` installation. The reader checks registration and captures inputs before it reads `STRATALINT_REPORT_FACT_SELECTION`. This command reads files and writes a private JSON plan to stdout. Consume the plan only after exit 0. Usage errors return 64. Data, capture and I/O failures return 2 with a diagnostic on stderr.
-
-An absent or empty variable or an empty `keys` object sets `selected` to false. Otherwise the selection must use `lean-report-fact-selection-v1` with module names and lowercase SHA-256 addresses. The second utility document adds inputs of the original roots to the material `roots`. Inputs of that fixed set also seed the dependency walk. Each path stops at its first matching gzip bundle in `.lake/build/lean-inspector/report-facts`. Missing files and stale addresses leave imports eligible. Invalid gzip, duplicate fields, incomplete matching bundles and conflicting report origins fail. Origin conflicts are checked even for modules outside the scope.
-
-Count `hits` separately from the registered `modules` covered by those hits. Each module carries the expanded row and its origin. An empty module map requires ordinary extraction, including when there are hits. Otherwise `missing` names the modules still requiring fresh extraction. The producer must retain the original observations and use the separate protected row digests for final verification. This step never publishes a report or updates the ledger.
-
-Production Verus checks the two utility passes' eligibility rule, exact address comparison, miss versus incomplete address and digest equality. Rust supplies the graph, filesystem stamps, JSON, gzip and collection operations. The caller keeps the checkout and installations stable. Header numbers remain raw for the next consumer. Acceptance by this selector alone does not establish that a later reader supports the full numeric range or that the report digest matches the row.
-
-### Preparing inputs for direct extraction
-
-Under those same locks, `trureturing-report-prepare protected-facts --prepare-inputs ROOTS ABS_DISCOVERY` also prepares the initial extraction inputs before returning the plan. Use a stable checkout and physical cache directories. Full coverage skips this pass. With no covered members it prepares the entire scope. Otherwise it prepares only the missing members in discovery order.
-
-The producer keeps the original utility document sent to capture. Before writing, it checks every obligation, even outside the selected members. Claim sources must be safe regular files with the stated `sha256:` digest over their original bytes. Duplicate paths, stale claims, links and conflicts with registered inputs fail. For each requested module, the producer writes `.lake/build/lean-inspector/inputs/NAME.json` with the source path, obligation and claim module. Modules without obligations have empty utility and claim arrays. These files participate in trace identity, so the canonical encoding and final newline matter. The producer writes `report-format` last.
-
-Equal files keep their timestamps. Changed files are replaced atomically one at a time to preserve restored hard links. A later failure can leave a completed prefix. Repair the cause and retry under the locks. A failed command supplies no usable plan. Verus covers the initial pass decision, exact claim digest comparison and replacement decision. The filesystem observations, hashing, set membership and encoding remain trusted. This step does not run extraction, recover named materials or publish an archive.
-
-### Checking the compiled inputs for direct extraction
-
-Run `trureturing-report-prepare discover-report-scope --direct-inputs ROOTS ABS_PRIVATE_DIR` under both prebuilt reader locks from the physical checkout. Use the same installation, scoped environment, compiler publication executable and selector as compiled discovery and protected input preparation. Supply a fresh directory name. The preparer checks the final directory, its logs and its files for conflicts with registered inputs before capture. Keep the locks and files stable through exit.
-
-The preparer uses one workspace reader for discovery, program checks and compiler verification. It captures the scope and prepares the initial missing inputs as above. For each pending module and claim it checks the original import order and modes, compiler settings and artifact hashes. Compiler sources use Lake text hashes. Report sources, utility JSON, report format and compiled parts use binary hashes. A source can appear in both batches. Equal paths within a batch are read once.
-
-On success the private discovery contains `direct-inputs.json`. Its `plan` preserves the protected facts. Each `pending` entry has the classifier's ordered inputs and dependency hash, the report prefix through the module and claim exports, and the format row. A later consumer must classify the module before adding any required registry export ahead of that row. Full coverage gives an empty list and skips extraction inputs. The file alone never authorizes cache reuse or publication.
-
-The reader must exit successfully and the observed inputs must remain stable before the directory appears. Bad usage returns 64. A failed utility keeps its scoped exit mapping. Other errors return 2. Repair the cause and retry with a fresh directory. Already written cache inputs may remain. Verus checks the import modes, resolved path byte equality, export counts and completion decision. Rust and the workspace supply path resolution, ordered headers, Lake file hashes, trace reconstruction and file observations.
-
-### Reusing and recovering input classifications
-
-For pending modules, the direct command takes a shared lock on `.lake/build/lean-inspector/report-candidates.lock` after compiler checks and holds it through the private handoff. It may create the lock file. Keep the enclosing prebuilt locks in place. The workspace must select the verified `inputDiscovery` program. A missing or different program fails the command. Full protected coverage skips the lookup.
-
-A hit adds `live` to the pending row. It contains the validated projection, a `judged` flag indicating nonempty inputs and the evidence kind. If `live` is absent after both lookup and recovery, the caller must run discovery. A miss gives no information about the number of inputs.
-
-* `direct` requires a valid `judge-inputs/M.json` and a matching `M.projection-receipt.json` file. It binds the module, algorithm, classifier dependency hash and the SHA-256 digests of the discovery program and raw projection bytes. A malformed or mismatched receipt yields a miss even with a valid Lake trace.
-* `lake-zero` requires no receipt file and an empty projection. The nonsynthetic `M.json.trace` must have null outputs, the expected dependency hash and ordered tree and the exact zero-input log entry. Only file labels can include a publisher path. The raw `M.json.hash` bytes must equal the projection's Lake binary hash with no newline.
-
-After a live miss, the preparer tries `judge-inputs/M.json.classification.json` (`adjacent`) and then `report-candidates/M.classification.json` (`restored`). The first successful recovery wins. Each proof must bind the module, algorithm, compiler input hash and a valid projection. An optional `discovery_sha256` must match the selected program. Both empty and nonempty projections are eligible.
-
-The worker reopens `judge-inputs/M.json` by name. An equal parsed value keeps the original bytes and sidecars. An unreadable or malformed file prevents recovery. For a missing or different value, the preparer removes the old trace and hash in that order and atomically replaces the JSON. A failed attempt can leave a removed sidecar. Retry under the locks. The direct receipt and program memo remain untouched.
-
-A change to an accepted observation through reader shutdown invalidates the handoff. Verus checks the live evidence decision, proof eligibility and whether to keep or replace the projection. Rust validates the schema, calculates digests and handles file observations, locking and installation.
-
 ## Building the selected module reports
 
 Run `trureturing-report-prepare build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK` in the same checkout, using the original roots and the physical discovery directory. Keep both that directory and the new work path under a private, stable parent. Use the same installed executables as discovery. The caller owns the files and the lifetime of the workspace.

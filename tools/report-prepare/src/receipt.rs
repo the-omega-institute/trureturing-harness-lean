@@ -174,14 +174,21 @@ impl Reader {
             .ok_or_else(|| "expected a child input pipe".into())
     }
 
-    fn start(root: &Path, program: &Path, inputs: &[(&str, &Path)]) -> Result<Self> {
+    fn start(root: &Path, program: &Path, mode: AccessMode) -> Result<Self> {
         let lean = std::env::var_os("LEAN")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "lean".into());
-        let configure = |cmd: &mut Command| {
-            if !inputs.is_empty() {
+        let configure = |cmd: &mut Command| match mode {
+            AccessMode::Read => {
+                cmd.env("FULL_BUILD", "0")
+                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+                    .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")
+                    .env_remove("STRATALINT_INSPECTOR_UTILITY_INPUT");
+            }
+            AccessMode::Record(inputs) if !inputs.is_empty() => {
                 cmd.env("FULL_BUILD", "0").envs(inputs.iter().copied());
             }
+            AccessMode::Record(_) => (),
         };
         let mut lean = Command::new(lean);
         configure(&mut lean);
@@ -258,14 +265,48 @@ impl Reader {
     }
 }
 
+enum AccessMode<'a> {
+    Read,
+    Record(&'a [(&'a str, &'a Path)]),
+}
+
 pub(crate) struct Session {
     pub root: PathBuf,
     snapshot: Snapshot,
     reader: Reader,
     locations: BTreeMap<String, Value>,
+    pub(super) scoped: BTreeMap<String, crate::compiled::Header>,
 }
 
 impl Session {
+    // A reader has no commit operation. Only record() keeps the memo records.
+    pub(super) fn read_only() -> Result<Self> {
+        Ok(open_checked(AccessMode::Read, Snapshot::default())?.session)
+    }
+    pub(super) fn finish_read(self) -> Result<()> {
+        // A failed live check drops and collects the child immediately.
+        let live = self.snapshot.unchanged();
+        let collected = live.is_ok() && self.reader.finish_workspace()?;
+        let final_snapshot = self.snapshot.unchanged();
+        if !policy::complete_read(live.is_ok(), collected, final_snapshot.is_ok()) {
+            live?;
+            final_snapshot?;
+            return Err("workspace reader failed at completion".into());
+        }
+        Ok(())
+    }
+    pub(super) fn observe_location(&mut self, name: &str, location: Value) -> Result<()> {
+        if let Some(original) = self.locations.get(name) {
+            if original != &location {
+                return Err(
+                    format!("module location changed during scope selection: {name}").into(),
+                );
+            }
+        } else {
+            self.locations.insert(name.to_owned(), location);
+        }
+        Ok(())
+    }
     pub fn query(&mut self, value: Value) -> Result<Value> {
         let input = self
             .reader
@@ -339,7 +380,7 @@ struct CheckedWorkspace {
     verified: usize,
 }
 
-fn open_checked(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result<CheckedWorkspace> {
+fn open_checked(mode: AccessMode, mut snapshot: Snapshot) -> Result<CheckedWorkspace> {
     let root = std::env::current_dir()?.canonicalize()?;
     let dir = root.join(DIR);
     let bin = dir.join("bin");
@@ -356,12 +397,13 @@ fn open_checked(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result<Chec
     if !policy::program_matched(true, false, bootstrap["outputs"] == digest) {
         return Err("workspace reader bytes differ from their Lake trace".into());
     }
-    let reader = Reader::start(&root, &workspace, inputs)?;
+    let reader = Reader::start(&root, &workspace, mode)?;
     let mut session = Session {
         root,
         snapshot,
         reader,
         locations: BTreeMap::new(),
+        scoped: BTreeMap::new(),
     };
     let (configs, overrides): (Vec<PathBuf>, PathBuf) =
         serde_json::from_value(session.query(json!(["configuration-files"]))?)?;
@@ -415,7 +457,7 @@ pub(crate) fn record(inputs: &[(&str, &Path)], snapshot: Snapshot) -> Result<()>
         session,
         records,
         verified,
-    } = open_checked(inputs, snapshot)?;
+    } = open_checked(AccessMode::Record(inputs), snapshot)?;
     let dir = session.root.join(DIR);
     let memo = dir.join(MEMO);
     // The writer closes the reader before the final stability check.

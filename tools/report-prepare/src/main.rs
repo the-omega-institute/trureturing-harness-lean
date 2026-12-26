@@ -4,6 +4,10 @@ mod aggregate;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/aggregate.rs"]
 mod aggregate_tests;
+mod compiled;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/prepared/compiled.rs"]
+mod compiled_cases;
 mod compiler;
 mod discovery;
 #[cfg(verus_keep_ghost)]
@@ -220,8 +224,13 @@ fn main() {
         {
             aggregate::run(std::path::Path::new(work), std::path::Path::new(output))
         }
+        (Some("discover-report-scope"), Some(flag), Some(roots), Some(dir))
+            if flag == "--prebuilt" && valid(roots) && valid(&dir) && args.next().is_none() =>
+        {
+            compiled::run(roots, std::path::Path::new(&dir))
+        }
         (Some("discover-report-scope"), Some(roots), Some(dir), None)
-            if valid(roots) && valid(dir) =>
+            if roots != "--prebuilt" && valid(roots) && valid(dir) =>
         {
             discovery::run(roots, std::path::Path::new(dir))
         }
@@ -247,7 +256,7 @@ fn main() {
                 .map_err(Into::into)
         }
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
+            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope [--prebuilt] ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH | check-scoped-driver ROOTS ABS_BATCH");
             std::process::exit(64);
         }
     };

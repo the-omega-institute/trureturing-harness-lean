@@ -27,11 +27,14 @@ pub fn registered_component(component: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(super) const DECLARATION: &str = "lean-report-inputs.json";
+
+#[cfg(not(verus_keep_ghost))]
 pub use filesystem::{check_outputs, load, Inventory, Object};
 
 #[cfg(not(verus_keep_ghost))]
 mod filesystem {
-    use super::{include_satisfied, registered_byte, registered_component};
+    use super::{include_satisfied, registered_byte, registered_component, DECLARATION};
     use regex::bytes::Regex;
     use rustix::fs::{open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags};
     use rustix::io::Errno;
@@ -46,7 +49,6 @@ mod filesystem {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    const DECLARATION: &str = "lean-report-inputs.json";
     const LOADER: &str = "tools/scripts/report/lean-report-selection.py";
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)

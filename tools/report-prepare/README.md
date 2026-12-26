@@ -56,6 +56,14 @@ On success the directory appears atomically with the canonical `scope-request.js
 
 The caller owns the successful directory and its lifetime. This entry does not take a build writer, run the preparation selector, build `:moduleReports`, verify or publish a report, or update the ledger. Those stages require separate evidence. The Rust fixtures use process doubles for publication and the runtime.
 
+### Discovery inside an admitted prebuilt read
+
+Use `trureturing-report-prepare discover-report-scope --prebuilt ROOTS ABS_PRIVATE_DIR` from the physical checkout while holding the installation and workspace reader locks. Keep them through exit. Use the same prepared programs and Lean prefix as the recorder. Set `TRURETURING_COMPILER_PUBLICATION` to the installed absolute executable supporting `lean-utility-input --with-scope --targets ROOTS`. The caller controls this path. The command runs with the scoped child environment and uses no Lake invocation or second cache guard.
+
+The reader verifies the three prepared programs, reuses their memo when valid and leaves it untouched. It reads the two utility documents and follows compiled imports through one live workspace in batches of up to 128. Registered dependencies add their claim modules. Only explicit roots add their input modules. An optional import skipped outside workspace libraries can still be required later. The reader follows external package imports and emits only registered host sources. The pinned Lean program compares source and compiled headers. Rust checks the replies, locations and registration. Verus checks traversal eligibility, resolution, reply counts and completion from the observed inputs.
+
+Success exposes the selected modules, the original utility input and the utility, utility-scope and scope logs in a new private directory. The caller owns this directory. Failures keep it absent. Exit codes follow discovery above. The session checks observed files before reader shutdown and again after collection. These checks rely on the caller keeping the checkout stable. This step neither withdraws the report seal nor publishes a report. The ordinary Lake path still uses its single utility workspace.
+
 ## Building the selected module reports
 
 Run `trureturing-report-prepare build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK` in the same checkout, using the original roots and the physical discovery directory. Keep both that directory and the new work path under a private, stable parent. Use the same installed executables as discovery. The caller owns the files and the lifetime of the workspace.

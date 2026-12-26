@@ -77,25 +77,12 @@ pub fn membership_status(status: i32, has_output: bool) -> u8 {
     }
 }
 
-pub enum Preparation {
-    Host,
-    Frozen,
-    Reject,
-}
-
-/// Missing and invalid selections have different semantics.
-#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
-    (route == Preparation::Host) == !specified,
-    (route == Preparation::Frozen) == (specified && executable),
-    (route == Preparation::Reject) == (specified && !executable)))]
-pub fn prepare_route(specified: bool, executable: bool) -> Preparation {
-    if !specified {
-        Preparation::Host
-    } else if executable {
-        Preparation::Frozen
-    } else {
-        Preparation::Reject
-    }
+/// A frozen batch must have a runtime and cannot fall back to a
+/// different producer when a caller requests an unsupported mode.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (runtime && !driver && !manifest)))]
+pub fn allow_batch(runtime: bool, driver: bool, manifest: bool) -> bool {
+    runtime && !driver && !manifest
 }
 
 /// The host owns the release pairing. A single-component rollback to
@@ -104,55 +91,6 @@ pub fn prepare_route(specified: bool, executable: bool) -> Preparation {
     ok == (fixed && !(preparer && pre_handoff))))]
 pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> bool {
     fixed && !(preparer && pre_handoff)
-}
-
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub enum ReportRoute {
-    Host,
-    Ordinary,
-    ExplicitLake,
-    InvalidDriver,
-}
-
-// The selected host parser ignores the protected manifest for explicit
-// Lake. Invalid values require admission, but cannot request production.
-#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
-    (route == ReportRoute::Ordinary) == (selected && driver.is_none() && manifest.len() == 0),
-    (route == ReportRoute::ExplicitLake) == (selected && driver.is_some()
-        && driver.unwrap().len() == 4
-        && driver.unwrap()[0] == 108 && driver.unwrap()[1] == 97
-        && driver.unwrap()[2] == 107 && driver.unwrap()[3] == 101),
-    (route == ReportRoute::InvalidDriver) == (selected && driver.is_some()
-        && route != ReportRoute::ExplicitLake
-        && !(driver.unwrap().len() == 6
-            && driver.unwrap()[0] == 100 && driver.unwrap()[1] == 105
-            && driver.unwrap()[2] == 114 && driver.unwrap()[3] == 101
-            && driver.unwrap()[4] == 99 && driver.unwrap()[5] == 116))))]
-pub fn report_route(selected: bool, manifest: &[u8], driver: Option<&[u8]>) -> ReportRoute {
-    if !selected {
-        return ReportRoute::Host;
-    }
-    match driver {
-        // Exact ASCII bytes of "lake".
-        Some(d) if d.len() == 4 && d[0] == 108 && d[1] == 97 && d[2] == 107 && d[3] == 101 => {
-            ReportRoute::ExplicitLake
-        }
-        // Exact ASCII bytes of "direct" still require the locked workspace.
-        Some(d)
-            if d.len() == 6
-                && d[0] == 100
-                && d[1] == 105
-                && d[2] == 114
-                && d[3] == 101
-                && d[4] == 99
-                && d[5] == 116 =>
-        {
-            ReportRoute::Host
-        }
-        Some(_) => ReportRoute::InvalidDriver,
-        None if manifest.is_empty() => ReportRoute::Ordinary,
-        _ => ReportRoute::Host,
-    }
 }
 
 /// A lease can be released only by the holder of the same directory and record.

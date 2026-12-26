@@ -17,7 +17,6 @@ const STATE: &str = "Golden/Frozen/state";
 const PROFILE: &str = "Meta/research-deposit-ledger";
 const VERSION: &str = "0.1.0-alpha.40.pr.521";
 const PRODUCER: &str = "STRATALINT_LEAN_PRODUCER_DLL";
-const DEFAULT_DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 const CUSTOM_DLL: &str = "caller supplied.dll";
 const MEASURER: &str = "STRATALINT_FROZEN_REFRESH_MEASURER";
 const INTERFACE: &str = "TRURETURING_FROZEN_INTERFACE_INVENTORY";
@@ -136,9 +135,7 @@ fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
 fn configured(cmd: &mut Command, root: &Path) {
     cmd.env(RUNTIME, root.join("B54 runtime"))
         .env(SELECTOR, root.join("wrong program"))
-        .env("GIT_COMMON_DIR", "shared directory")
-        .env("STRATALINT_REPORT_FACT_SELECTION", "selected report.json")
-        .env("STRATALINT_SCOPED_REPORT_DRIVER", "direct");
+        .env("GIT_COMMON_DIR", "shared directory");
 }
 
 fn prepare_args(root: &Path, args: &[String], targets: &str) {
@@ -278,7 +275,7 @@ fn worker_args(root: &Path, args: &[String], targets: &str) {
     fs::write(report, targets).unwrap();
 }
 
-fn selected_cases(root: &Path, one: &[String]) {
+fn selected_cases(root: &Path) {
     let packages = root.join("pinned packages");
     let preparer = packages.join(PREPARE).join("0.1.0-test.921").join(PREPARE);
     let inspector = packages.join(REPORTER).join("0.1.0-alpha.19.pr.517");
@@ -350,19 +347,6 @@ fn selected_cases(root: &Path, one: &[String]) {
         reject("FAIL", "", n);
         fs::rename(kept, path).unwrap();
     }
-    // A same-name executable on PATH must not repair a withdrawn pin.
-    for (path, count) in [(&preparer, 2), (&selector, 4)] {
-        let kept = path.with_extension("saved");
-        fs::rename(path, &kept).unwrap();
-        reject("STRATALINT_SCOPED_REPORT_DRIVER", "lake", count);
-        fs::rename(kept, path).unwrap();
-    }
-    for code in [19, -15] {
-        run_batches(root, one, true, Some((0, "prepare", code)), true);
-    }
-    // Stop at a report fault before any ledger call, then restore that same request.
-    run_batches(root, one, false, Some((0, "report", 19)), true);
-    run_batches(root, one, false, None, true);
 }
 
 fn shim(tool: &str, args: &[String]) {
@@ -403,12 +387,9 @@ fn shim(tool: &str, args: &[String]) {
         return;
     }
 
-    let selected = env::var_os(RUNTIME).is_some();
     let step = match tool {
         "mise" if args.iter().any(|s| s == "--targets") => "prepare",
-        "python3" if !selected => "prepare",
         "mise" if args.iter().any(|s| s == "produce-scoped-report") => "report",
-        "bash" => "report",
         "mise" => "align",
         _ => {
             trace(tool);
@@ -420,7 +401,7 @@ fn shim(tool: &str, args: &[String]) {
         .lines()
         .filter(|line| *line != "native worker")
         .count()
-        .checked_sub(if selected { 1 + BINDINGS.len() } else { 1 })
+        .checked_sub(1 + BINDINGS.len())
         .expect("missing pin");
     assert_eq!(step, STEPS[index % 3]);
     let batch = index / 3;
@@ -432,72 +413,12 @@ fn shim(tool: &str, args: &[String]) {
         .map(|s| s.strip_suffix(".lean").unwrap().replace('/', "."))
         .collect::<Vec<_>>()
         .join(" ");
-    let route = env::var("CASE").unwrap_or_default();
-    let ordinary = matches!(route.as_str(), "slot" | "plain" | "empty facts");
-    if ordinary && step == "report" {
-        assert_eq!(tool, "mise", "ordinary batch must use pinned activation");
-        worker_args(&root, args, &targets);
-    } else if selected && step == "prepare" {
-        prepare_args(&root, args, &targets);
-    } else if step != "align" {
-        assert_eq!(
-            env::var_os(PRODUCER).unwrap(),
-            env::var_os("EXPECTED_DLL").unwrap()
-        );
-    }
     match step {
-        "prepare" if selected => (),
-        "prepare" => assert_eq!(
-            args,
-            [
-                "-B",
-                "tools/lean-inspector/build_inputs.py",
-                "prepare",
-                "--targets",
-                &targets,
-            ]
-        ),
-        "report" if ordinary => (),
-        "report" => {
-            assert_eq!(tool, "bash");
-            if selected {
-                let facts = env::var("STRATALINT_REPORT_FACT_SELECTION").ok();
-                let driver = env::var("STRATALINT_SCOPED_REPORT_DRIVER").ok();
-                let expected = match route.as_str() {
-                    "facts" => (Some("selected report.json"), None),
-                    "driver" => (None, Some("direct")),
-                    _ => (Some("selected report.json"), Some("direct")),
-                };
-                assert_eq!((facts.as_deref(), driver.as_deref()), expected);
-                assert_eq!(env::var_os(SELECTOR).unwrap(), root.join("wrong program"));
-            }
-            assert_eq!(args.len(), 5);
-            assert_eq!(
-                &args[..4],
-                [
-                    "tools/scripts/report/lean-report-scoped.sh",
-                    "--targets",
-                    &targets,
-                    "--output",
-                ]
-            );
-            let report = Path::new(&args[4]);
-            assert!(report.is_absolute());
-            assert_eq!(
-                report.parent().unwrap().parent().unwrap(),
-                root.join("temp files")
-            );
-            fs::write("last report", &args[4]).unwrap();
-            fs::write(report, targets).unwrap();
-        }
+        "prepare" => prepare_args(&root, args, &targets),
+        "report" => worker_args(&root, args, &targets),
         "align" => {
-            // A producer selected for preparation alone must not leak into
-            // the writer. An explicit caller setting is still inherited.
-            let expected = env::var_os("EXPECTED_DLL").unwrap();
-            assert_eq!(
-                env::var_os(PRODUCER),
-                (Path::new(&expected) != root.join(DEFAULT_DLL)).then_some(expected)
-            );
+            // Only a caller's explicit setting may reach the ledger.
+            assert_eq!(env::var_os(PRODUCER), env::var_os("EXPECTED_DLL"));
             assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
             assert_eq!(
                 env::var_os(MEASURER).unwrap(),
@@ -684,22 +605,12 @@ fn validation(root: &Path) {
 }
 
 fn batches(root: &Path, paths: &[String], custom: bool, fail: Option<(usize, &str, i32)>) {
-    run_batches(root, paths, custom, fail, false);
-}
-fn run_batches(
-    root: &Path,
-    paths: &[String],
-    custom: bool,
-    fail: Option<(usize, &str, i32)>,
-    selected: bool,
-) {
-    route_batches(
-        root,
-        paths,
-        custom,
-        fail,
-        if selected { "both" } else { "host" },
-    );
+    let route = if root.join("Meta/lean-report-slot/mise.toml").is_file() {
+        "slot"
+    } else {
+        "plain"
+    };
+    route_batches(root, paths, custom, fail, route);
 }
 fn route_batches(
     root: &Path,
@@ -708,7 +619,6 @@ fn route_batches(
     fail: Option<(usize, &str, i32)>,
     route: &str,
 ) {
-    let selected = route != "host";
     let recovery = fail == Some((1, "report", 2));
     let mut sources = paths.to_vec();
     sources.sort();
@@ -722,8 +632,6 @@ fn route_batches(
     } else if custom {
         cmd.env(PRODUCER, CUSTOM_DLL)
             .env("EXPECTED_DLL", CUSTOM_DLL);
-    } else {
-        cmd.env("EXPECTED_DLL", root.join(DEFAULT_DLL));
     }
     // Check both silent and noisy downstream commands, including signal exits.
     let noisy = custom || fail.is_some_and(|(_, _, exit)| exit < 0);
@@ -731,36 +639,23 @@ fn route_batches(
         cmd.env("NOISY", "1");
     }
     let mut calls = vec!["pin"];
-    if selected {
-        configured(&mut cmd, root);
-        calls.extend(BINDINGS);
-        cmd.env("CASE", route);
-        if route != "both" {
-            cmd.env_remove("STRATALINT_SCOPED_REPORT_DRIVER")
-                .env_remove("STRATALINT_REPORT_FACT_SELECTION")
-                .env("LAKE_BIN", root.join("lake path"))
-                .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs");
-            if matches!(route, "plain" | "slot" | "empty facts") {
-                cmd.env("TMPDIR", root.join("temp alias"));
-            }
-            match route {
-                "facts" => {
-                    cmd.env("STRATALINT_REPORT_FACT_SELECTION", "selected report.json");
-                }
-                "driver" => {
-                    cmd.env("STRATALINT_SCOPED_REPORT_DRIVER", "direct");
-                }
-                "empty facts" => {
-                    cmd.env("STRATALINT_REPORT_FACT_SELECTION", "")
-                        .env("LAKE_BIN", "");
-                }
-                "plain" => {
-                    cmd.env_remove("LAKE_BIN");
-                }
-                "slot" => (),
-                _ => panic!("unknown test case"),
-            }
+    configured(&mut cmd, root);
+    calls.extend(BINDINGS);
+    cmd.env("CASE", route)
+        .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs")
+        .env("TMPDIR", root.join("temp alias"));
+    match route {
+        "empty facts" => {
+            cmd.env("STRATALINT_REPORT_FACT_SELECTION", "")
+                .env("LAKE_BIN", "");
         }
+        "plain" => {
+            cmd.env_remove("LAKE_BIN");
+        }
+        "slot" => {
+            cmd.env("LAKE_BIN", root.join("lake path"));
+        }
+        _ => panic!("unknown test case"),
     }
     let mut out = String::new();
     let mut err = String::new();
@@ -815,7 +710,7 @@ fn route_batches(
         );
     }
     println!(
-        "selectors={} failure={fail:?} pinned={selected} route={route} elapsed={:?}",
+        "selectors={} failure={fail:?} route={route} elapsed={:?}",
         sources.len(),
         start.elapsed()
     );
@@ -827,14 +722,11 @@ fn supervised(root: &Path, source: &str, delegated: bool, code: i32) {
     let pool = root.join("supervision");
     let mut cmd = command(root);
     configured(&mut cmd, root);
-    cmd.env_remove("STRATALINT_SCOPED_REPORT_DRIVER")
-        .env_remove("STRATALINT_REPORT_FACT_SELECTION")
-        .env("CASE", if delegated { "plain" } else { "slot" })
+    cmd.env("CASE", if delegated { "plain" } else { "slot" })
         .env("SUPERVISE", if delegated { "delegated" } else { "held" })
         .env("STRATALINT_SUPERVISOR_ROOT", &pool)
         .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs")
         .env("SOURCES", source)
-        .env("EXPECTED_DLL", root.join(DEFAULT_DLL))
         .env("WORKER_EXIT", code.to_string());
     if delegated {
         cmd.env_remove("LAKE_BIN");
@@ -872,335 +764,19 @@ fn supervised(root: &Path, source: &str, delegated: bool, code: i32) {
     }
 }
 
-// The host override entered the supervisor directly, even with a
-// configured #94 profile. Use the real supervisor, not the mise double.
-fn explicit_lake(
-    root: &Path,
-    sources: &[String],
-    facts: Option<&str>,
-    lake: Option<&str>,
-    fail: Option<usize>,
-) {
-    let mut sources = sources.to_owned();
-    sources.sort();
-    let pool = root.join("supervision");
-    let mut cmd = command(root);
-    configured(&mut cmd, root);
-    cmd.env("STRATALINT_SCOPED_REPORT_DRIVER", "lake")
-        .env("STRATALINT_SUPERVISOR_ROOT", &pool)
-        .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs")
-        .env("CASE", "lake")
-        .env("SOURCES", sources.join("\n"))
-        .env(PRODUCER, CUSTOM_DLL)
-        .env("EXPECTED_DLL", CUSTOM_DLL);
-    if let Some(path) = facts {
-        cmd.env("STRATALINT_REPORT_FACT_SELECTION", path)
-            .env("EXPECTED_FACTS", path);
-    } else {
-        cmd.env_remove("STRATALINT_REPORT_FACT_SELECTION");
-    }
-    if let Some(path) = lake {
-        let path = if path.is_empty() {
-            PathBuf::new()
-        } else {
-            root.join(path)
-        };
-        cmd.env("LAKE_BIN", &path).env("EXPECTED_LAKE", path);
-    }
-    if let Some(at) = fail {
-        cmd.env("FAIL", format!("{at}:report"))
-            .env("EXIT_CODE", "19");
-    }
-    let mut calls = vec!["pin"];
-    calls.extend(BINDINGS);
-    let mut completed = 0;
-    for (batch, paths) in sources.chunks(32).enumerate() {
-        calls.extend(["prepare", "report"]);
-        if Some(batch) == fail {
-            break;
-        }
-        calls.push("align");
-        completed += paths.len();
-    }
-    let started = Instant::now();
-    let output = invoke(root, &mut cmd, &calls, i32::from(fail.is_some()));
-    let err = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(
-        err.matches("RESOURCE_OBSERVATION stage=report-supervisor-lean-producer ")
-            .count(),
-        calls.iter().filter(|&&call| call == "report").count(),
-        "{err}"
-    );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let reports = calls.iter().filter(|&&step| step == "report").count();
-    for n in 0..reports {
-        assert_eq!(
-            stdout
-                .lines()
-                .filter(|&s| s == format!("explicit worker {n}"))
-                .count(),
-            1
-        );
-        assert_eq!(
-            err.lines()
-                .filter(|&s| s == format!("explicit diagnostic {n}"))
-                .count(),
-            1
-        );
-    }
-    assert!(!err.contains("panicked"), "{err}");
-    assert_eq!(
-        err.contains("FROZEN_REFRESH_FAILED exit=19"),
-        fail.is_some(),
-        "{err}"
-    );
-    assert_eq!(stdout.contains("FROZEN_REFRESH_OK"), fail.is_none());
-    for (i, source) in sources.iter().enumerate() {
-        assert_eq!(
-            fs::read_to_string(state(root, source)).unwrap(),
-            if i < completed { "aligned" } else { "original" }
-        );
-    }
-    for path in ["runs", "slots"] {
-        assert_eq!(fs::read_dir(pool.join(path)).unwrap().count(), 0);
-    }
-    println!(
-        "explicit Lake selectors={} facts={facts:?} lake={lake:?} failed={fail:?} elapsed={:?}",
-        sources.len(),
-        started.elapsed()
-    );
-}
-
-fn invalid_overrides(root: &Path, source: &str) {
-    use std::os::unix::ffi::OsStrExt;
-    let pool = root.join("supervision");
-    write(&state(root, source), "original");
-    for (raw, fault, exit) in [
-        (b"".as_slice(), "prepare", 19),
-        (b"Lake", "deadline", 2),
-        (b"lake ", "slot", 2),
-        (b"lake ", "old", 64),
-        (b"direct ", "unexpected success", 2),
-        (b"", "", 2),
-        (b"DIRECT", "", 2),
-        (b"lake\xff", "", 2),
-        (b" ", "", 2),
-    ] {
-        let start = Instant::now();
-        let mut cmd = command(root);
-        configured(&mut cmd, root);
-        let driver = std::ffi::OsStr::from_bytes(raw);
-        cmd.env("SOURCES", source)
-            .env("STRATALINT_SCOPED_REPORT_DRIVER", driver)
-            .env("EXPECTED_DRIVER", driver)
-            .env("STRATALINT_SUPERVISOR_ROOT", &pool)
-            .env("CASE", "invalid")
-            .env("FAULT", fault);
-        let mut calls = vec!["pin"];
-        calls.extend(BINDINGS);
-        calls.push("prepare");
-        match fault {
-            "prepare" => {
-                cmd.env("FAIL", "0:prepare").env("EXIT_CODE", "19");
-            }
-            "slot" => {
-                write(
-                    &pool.join("slots/slot-1.lock/owner"),
-                    &format!("{}|Thu Jan 1 00:00:00 2026\n", process::id()),
-                );
-                cmd.env("HOLDER_PID", process::id().to_string())
-                    .env("STRATALINT_LEAN_MAX_CONCURRENCY", "1")
-                    .env("STRATALINT_LOCK_TIMEOUT_SECONDS", "1");
-            }
-            "deadline" => {
-                cmd.env("PREFLIGHT_DEADLINE_AT", "1");
-            }
-            _ => calls.push("report"),
-        }
-        let result = invoke(root, &mut cmd, &calls, 1);
-        let stderr = String::from_utf8(result.stderr).unwrap();
-        assert!(
-            stderr
-                .lines()
-                .any(|line| line == format!("FROZEN_REFRESH_FAILED exit={exit}")),
-            "{stderr}"
-        );
-        assert_eq!(
-            stderr.contains("PREFLIGHT_BUDGET_EXHAUSTED"),
-            fault == "deadline",
-            "{stderr}"
-        );
-        assert_eq!(
-            stderr.contains("must be lake or direct"),
-            fault.is_empty(),
-            "{stderr}"
-        );
-        assert_eq!(
-            stderr
-                .matches("RESOURCE_OBSERVATION stage=report-supervisor-lean-producer ")
-                .count(),
-            usize::from(fault != "prepare"),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("panicked"), "{stderr}");
-        assert_eq!(result.stdout, b"FROZEN_REFRESH_BATCH selectors=1-1/1\n");
-        assert_eq!(fs::read(state(root, source)).unwrap(), b"original");
-        assert_eq!(
-            stderr.contains("timed out waiting for a Lean slot"),
-            fault == "slot",
-            "{stderr}"
-        );
-        if fault == "slot" {
-            assert!(stderr.contains("command=test holder"), "{stderr}");
-            let slot = pool.join("slots/slot-1.lock");
-            let owner = slot.join("owner");
-            assert_eq!(
-                fs::read_to_string(&owner).unwrap(),
-                format!("{}|Thu Jan 1 00:00:00 2026\n", process::id())
-            );
-            fs::remove_file(owner).unwrap();
-            fs::remove_dir(slot).unwrap();
-        }
-        for name in ["runs", "slots"] {
-            assert_eq!(fs::read_dir(pool.join(name)).unwrap().count(), 0);
-        }
-        println!(
-            "invalid override {raw:?} {fault} elapsed={:?}",
-            start.elapsed()
-        );
-    }
-}
-
-fn invalid_worker(args: &[String]) {
-    let root = pinned_worker_root();
-    assert_eq!(args.len(), 4);
-    assert_eq!(args[1], "check-scoped-driver");
-    assert_eq!(args[2], "D5.Selected");
-    assert_eq!(
-        Path::new(&args[3]).parent(),
-        Some(root.join("temp files").as_path())
-    );
-    assert_eq!(
-        env::var_os("STRATALINT_SCOPED_REPORT_DRIVER"),
-        env::var_os("EXPECTED_DRIVER")
-    );
-    assert_eq!(
-        env::var("STRATALINT_REPORT_FACT_SELECTION").unwrap(),
-        "selected report.json"
-    );
-    trace("report");
-    match env::var("FAULT").unwrap().as_str() {
-        "old" => process::exit(64),
-        "unexpected success" => {
-            fs::write(Path::new(&args[3]).join("report.json"), "stale").unwrap();
-        }
-        _ => {
-            eprintln!("lean-report-scoped: STRATALINT_SCOPED_REPORT_DRIVER must be lake or direct");
-            process::exit(2)
-        }
-    }
-}
-
-fn pinned_worker_root() -> PathBuf {
-    let root = env::current_dir().unwrap();
-    assert_eq!(root, PathBuf::from(env::var_os("HOST").unwrap()));
-    assert_eq!(
-        env::current_exe().unwrap().canonicalize().unwrap(),
-        root.join("pinned packages")
-            .join(PREPARE)
-            .join("0.1.0-test.921")
-            .join(PREPARE)
-    );
-    assert_eq!(
-        env::var_os(SELECTOR).unwrap(),
-        root.join("pinned packages")
-            .join(REPORTER)
-            .join("0.1.0-alpha.19.pr.517")
-            .join(READER)
-    );
-    assert_eq!(env::var_os(RUNTIME).unwrap(), root.join("B54 runtime"));
-    assert_eq!(env::var_os("PATH").unwrap(), root.join("bin"));
-    assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "0");
-    assert!(env::var_os(PRODUCER).is_none());
-    assert!(root.join("supervision/slots/slot-1.lock/owner").is_file());
-    assert!(env::temp_dir().starts_with(root.join("supervision/runs")));
-    root
-}
-
-fn lake_worker(args: &[String]) {
-    let root = pinned_worker_root();
-    assert_eq!(env::var_os("LAKE_BIN"), env::var_os("EXPECTED_LAKE"));
-    assert_eq!(
-        env::var_os("STRATALINT_REPORT_FACT_SELECTION"),
-        env::var_os("EXPECTED_FACTS")
-    );
-    assert_eq!(env::var("STRATALINT_SCOPED_REPORT_DRIVER").unwrap(), "lake");
-    assert_eq!(
-        env::var("STRATALINT_LEAN_REPORT_LOG_DIR").unwrap(),
-        "retained logs"
-    );
-    let batch = fs::read_to_string("calls")
-        .unwrap()
-        .lines()
-        .filter(|s| *s == "report")
-        .count();
-    let wanted = env::var("SOURCES")
-        .unwrap()
-        .lines()
-        .skip(batch * 32)
-        .take(32)
-        .map(|s| s.strip_suffix(".lean").unwrap().replace('/', "."))
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert_eq!(args.len(), 4);
-    assert_eq!(args[1], "produce-scoped-report");
-    assert_eq!(args[2], wanted);
-    let directory = Path::new(&args[3]);
-    assert_eq!(directory.canonicalize().unwrap(), directory);
-    assert_eq!(directory.parent().unwrap(), root.join("temp files"));
-    let report = directory.join("report.json");
-    if batch > 0 {
-        assert_eq!(
-            fs::read_to_string("last report").unwrap(),
-            report.to_str().unwrap()
-        );
-    }
-    println!("explicit worker {batch}");
-    eprintln!("explicit diagnostic {batch}");
-    trace("report");
-    fs::write("last report", report.to_str().unwrap()).unwrap();
-    fs::write(report, wanted).unwrap();
-    if env::var("FAIL").unwrap() == format!("{batch}:report") {
-        process::exit(19);
-    }
-}
-
 fn main() {
     let args: Vec<_> = env::args().collect();
     let tool = Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
     if tool == "ps" {
-        if args[1] == "-ww" {
-            assert_eq!(env::var("FAULT").as_deref(), Ok("slot"));
-            let pid = env::var("HOLDER_PID").unwrap();
-            assert_eq!(&args[1..], ["-ww", "-o", "command=", "-p", &pid]);
-            println!("test holder");
-            return;
-        }
         let parent = rustix::process::getppid()
             .unwrap()
             .as_raw_nonzero()
             .to_string();
         assert_eq!(&args[1..4], ["-o", "lstart=", "-p"]);
         assert_eq!(args.len(), 5);
-        assert!(args[4] == parent || env::var("HOLDER_PID").ok().as_ref() == Some(&args[4]));
+        assert_eq!(args[4], parent);
         println!("Thu Jan 1 00:00:00 2026");
         return;
-    }
-    if tool == PREPARE && env::var("CASE").as_deref() == Ok("invalid") {
-        return invalid_worker(&args);
-    }
-    if tool == PREPARE && env::var("CASE").as_deref() == Ok("lake") {
-        return lake_worker(&args);
     }
     if tool == PREPARE && env::var_os("SUPERVISE").is_some() {
         trace("native worker");
@@ -1259,8 +835,27 @@ fn main() {
     assert_eq!(result.stdout, b"FROZEN_REFRESH_OK selectors=0\n");
     assert!(result.stderr.is_empty());
     let one = [select(root, "D5/Selected")];
-    selected_cases(root, &one);
+    selected_cases(root);
     symlink(root.join("temp files"), root.join("temp alias")).unwrap();
+    // A missing parent and unsupported requests fail before preparation.
+    let before = fs::read(state(root, &one[0])).unwrap();
+    let result = invoke(root, &mut command(root), &["pin"], 1);
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(RUNTIME));
+    for (name, value) in [
+        ("STRATALINT_SCOPED_REPORT_DRIVER", "direct"),
+        ("STRATALINT_SCOPED_REPORT_DRIVER", "lake"),
+        ("STRATALINT_SCOPED_REPORT_DRIVER", ""),
+        ("STRATALINT_SCOPED_REPORT_DRIVER", "Lake"),
+        ("STRATALINT_REPORT_FACT_SELECTION", "report.json"),
+    ] {
+        let mut cmd = command(root);
+        configured(&mut cmd, root);
+        let result = invoke(root, cmd.env(name, value), &["pin"], 1);
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("no report overrides"));
+        assert_eq!(fs::read(state(root, &one[0])).unwrap(), before);
+    }
     write(&state(root, &one[0]), "original");
     // A preparer that rejects the new worker command must stop alignment,
     // even when the supervisor has left a report in the batch.
@@ -1271,25 +866,14 @@ fn main() {
         supervised(root, &one[0], true, code);
     }
     write(&state(root, &one[0]), "original");
-    explicit_lake(root, &one, None, None, Some(0));
-    explicit_lake(root, &one, None, None, None);
     let slot = root.join("Meta/lean-report-slot/mise.toml");
     write(&slot, "configured");
     for code in [19, 0] {
         supervised(root, &one[0], false, code);
     }
-    for route in ["slot", "empty facts", "facts", "driver"] {
+    for route in ["slot", "empty facts"] {
         route_batches(root, &one, false, None, route);
     }
-    invalid_overrides(root, &one[0]);
-    explicit_lake(root, &one, Some(""), Some(""), None);
-    explicit_lake(
-        root,
-        &one,
-        Some("missing manifest.json"),
-        Some("Lake Tool/bin/lake"),
-        None,
-    );
     fs::remove_file(slot).unwrap();
     write(&state(root, &one[0]), "original");
     for failure in ["empty", "blank", "bad pin"] {
@@ -1321,7 +905,6 @@ fn main() {
         .rev()
         .map(|i| select(root, &format!("D5/A{i:02}")))
         .collect();
-    run_batches(root, &paths, false, None, true);
     batches(root, &paths, false, None);
     for source in &paths {
         write(&state(root, source), "original");
@@ -1338,14 +921,9 @@ fn main() {
         1,
     );
     fs::remove_file(state(root, &late)).unwrap();
-    run_batches(root, &paths, true, Some((1, "prepare", 19)), true);
-    run_batches(root, &paths, true, None, true);
+    batches(root, &paths, true, Some((1, "prepare", 19)));
+    batches(root, &paths, true, None);
     write(&root.join("Meta/lean-report-slot/mise.toml"), "configured");
-    for source in &paths {
-        write(&state(root, source), "original");
-    }
-    explicit_lake(root, &paths, Some("missing manifest.json"), None, Some(1));
-    explicit_lake(root, &paths, Some("missing manifest.json"), None, None);
     for source in &paths {
         write(&state(root, source), "original");
     }

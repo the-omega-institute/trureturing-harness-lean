@@ -1,14 +1,6 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-/// The default only applies to an absent variable. An empty byte string
-/// is a present override and must pass the same exact-name check.
-#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
-    valid == (!present || lake || direct)))]
-pub fn valid_driver(present: bool, lake: bool, direct: bool) -> bool {
-    !present || lake || direct
-}
-
 pub enum Route {
     Host,
     Frozen,
@@ -372,24 +364,15 @@ pub fn search_lake(configured_len: usize) -> bool {
     configured_len == 0
 }
 
-pub enum WorkEvent {
-    Extract,
-    Classify,
-    Ignore,
-}
-
-/// The explicit Lake report counts discoveries independently of
-/// extraction. The ordinary producer keeps its five-field record.
-#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
-    (action == WorkEvent::Extract) == extract,
-    (action == WorkEvent::Classify) == (!extract && explicit_lake && discover),
-    (action == WorkEvent::Ignore) == (!extract && !(explicit_lake && discover))))]
-pub fn work_event(explicit_lake: bool, extract: bool, discover: bool) -> WorkEvent {
-    if extract {
-        WorkEvent::Extract
-    } else if explicit_lake && discover {
-        WorkEvent::Classify
+/// Other events do not contribute to the extraction count. A missing
+/// module on a real extraction must stop publication of the work summary.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_ok() == (!extraction || named),
+    result.is_ok() ==> (result.unwrap() == extraction)))]
+pub fn count_extraction(extraction: bool, named: bool) -> Result<bool, ()> {
+    if extraction && !named {
+        Err(())
     } else {
-        WorkEvent::Ignore
+        Ok(extraction)
     }
 }

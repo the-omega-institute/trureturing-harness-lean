@@ -6,7 +6,7 @@ mod slots;
 mod supervisor;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
-    use crate::policy::{batch_end, module_segment, report_route, ReportRoute};
+    use crate::policy::{batch_end, module_segment};
     use std::env;
     use std::fs;
     use std::io;
@@ -16,7 +16,6 @@ mod refresh {
 
     const STATE: &str = "Golden/Frozen/state";
     const LEDGER: &str = "trureturing-lean-deposit";
-    const PRODUCER: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 
     fn invalid(entry: &Path) -> io::Error {
         io::Error::other(format!(
@@ -179,35 +178,34 @@ mod refresh {
     // Only the parent supplies the runtime. The membership profile also
     // contains an independent reader with the same command name.
     impl FrozenPrepare {
-        fn resolve(root: &Path) -> io::Result<Option<Self>> {
-            use crate::policy::{prepare_route, Preparation};
+        fn resolve(root: &Path) -> io::Result<Self> {
             let runtime = env::var_os(RUNTIME).map(PathBuf::from);
-            match prepare_route(
-                runtime.is_some(),
+            let driver = env::var_os("STRATALINT_SCOPED_REPORT_DRIVER");
+            let manifest = env::var_os("STRATALINT_REPORT_FACT_SELECTION").unwrap_or_default();
+            if !crate::policy::allow_batch(
                 runtime.as_deref().is_some_and(executable),
+                driver.is_some(),
+                !manifest.is_empty(),
             ) {
-                Preparation::Host => Ok(None),
-                Preparation::Reject => Err(io::Error::other(format!(
-                    "expected an absolute executable for {RUNTIME}"
-                ))),
-                Preparation::Frozen => {
-                    let profile = root.join("Meta/report-prepare");
-                    let (spec, dir) = installation(&profile, PREPARE)?;
-                    let prepare = installed(&dir, PREPARE)?;
-                    let (inspector_spec, package) =
-                        installation(&root.join("Meta/frozen-membership"), REPORT)?;
-                    let inspector = package.join("tools/lean-inspector");
-                    installed(&inspector, REPORT)?;
-                    let selector = installed(&inspector, "bin/trureturing-scoped-report")?;
-                    Ok(Some(Self {
-                        profile,
-                        spec,
-                        prepare,
-                        selector,
-                        inspector_spec,
-                    }))
-                }
+                return Err(io::Error::other(format!(
+                    "frozen refresh requires an absolute executable for {RUNTIME} and no report overrides"
+                )));
             }
+            let profile = root.join("Meta/report-prepare");
+            let (spec, dir) = installation(&profile, PREPARE)?;
+            let prepare = installed(&dir, PREPARE)?;
+            let (inspector_spec, package) =
+                installation(&root.join("Meta/frozen-membership"), REPORT)?;
+            let inspector = package.join("tools/lean-inspector");
+            installed(&inspector, REPORT)?;
+            let selector = installed(&inspector, "bin/trureturing-scoped-report")?;
+            Ok(Self {
+                profile,
+                spec,
+                prepare,
+                selector,
+                inspector_spec,
+            })
         }
 
         fn bind(&self, mut command: Command) -> Command {
@@ -238,10 +236,14 @@ mod refresh {
             )
         }
 
-        // Only the ordinary profile activates the Inspector and optional
-        // #94 launcher. Explicit Lake inherits the caller's PATH and
-        // delegates admission directly to this driver's supervisor.
-        fn ordinary(&self, root: &Path, supervisor: &Path) -> Command {
+        // Activate the same pinned Inspector for both slot admission modes.
+        fn produce(
+            &self,
+            root: &Path,
+            supervisor: &Path,
+            targets: &str,
+            batch: &Path,
+        ) -> io::Result<()> {
             let mut command = Self::activate(
                 root,
                 &root.join("Meta/frozen-membership"),
@@ -263,21 +265,11 @@ mod refresh {
                     .args(["trureturing-lean-slot", "run"]);
             }
             command.arg(supervisor);
-            command
-        }
-
-        fn worker(
-            &self,
-            command: Command,
-            operation: &str,
-            targets: &str,
-            batch: &Path,
-        ) -> io::Result<()> {
             execute(
                 self.bind(command)
                     .args(["--role", "lean-producer", "--lean-slot", "--"])
                     .arg(&self.prepare)
-                    .args([operation, targets])
+                    .args(["produce-scoped-report", targets])
                     .arg(batch),
             )
         }
@@ -427,23 +419,10 @@ mod refresh {
             let writer = pin(&profile, LEDGER, "missing frozen annotation writer version")?;
             let preparation = FrozenPrepare::resolve(&root)?;
             let driver = env::current_exe()?.canonicalize()?;
-            let producer = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
-                .unwrap_or_else(|| root.join(PRODUCER).into_os_string());
             let temporary = tempfile::Builder::new()
                 .prefix("frozen-refresh-")
                 .tempdir()?;
-            let selection = env::var_os("STRATALINT_REPORT_FACT_SELECTION").unwrap_or_default();
-            let configured = env::var_os("STRATALINT_SCOPED_REPORT_DRIVER");
-            let route = report_route(
-                preparation.is_some(),
-                selection.as_encoded_bytes(),
-                configured.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
-            );
-            let directory = if !matches!(route, ReportRoute::Host) {
-                temporary.path().canonicalize()?
-            } else {
-                temporary.path().to_owned()
-            };
+            let directory = temporary.path().canonicalize()?;
             let report = directory.join("report.json");
             let mut start = 0;
             while start < end {
@@ -462,66 +441,16 @@ mod refresh {
                     start + 1,
                     paths.len()
                 );
-                if let Some(preparation) = &preparation {
-                    preparation.run(&root, &targets)?;
-                } else {
-                    execute(
-                        Command::new("python3")
-                            .args([
-                                "-B",
-                                "tools/lean-inspector/build_inputs.py",
-                                "prepare",
-                                "--targets",
-                                &targets,
-                            ])
-                            .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
-                    )?;
-                }
-                let worker = match (&preparation, &route) {
-                    (Some(frozen), ReportRoute::Ordinary) => {
-                        Some((frozen, frozen.ordinary(&root, &driver)))
+                preparation.run(&root, &targets)?;
+                if let Err(error) = preparation.produce(&root, &driver, &targets, &directory) {
+                    if recovery_needed(&directory).unwrap_or(true) {
+                        let _ = temporary.keep();
+                        return Err(io::Error::other(format!(
+                            "{error}\nFrozen report recovery directory: {}",
+                            directory.display()
+                        )));
                     }
-                    (Some(frozen), ReportRoute::InvalidDriver) => {
-                        // A previous preparer must reject the new command. Never
-                        // let a successful validation (or stale report) reach align.
-                        frozen.worker(
-                            Command::new(&driver),
-                            "check-scoped-driver",
-                            &targets,
-                            &directory,
-                        )?;
-                        return Err(io::Error::other("FROZEN_REFRESH_FAILED exit=2"));
-                    }
-                    (Some(frozen), ReportRoute::ExplicitLake) => {
-                        Some((frozen, Command::new(&driver)))
-                    }
-                    _ => None,
-                };
-                if let Some((frozen, command)) = worker {
-                    if let Err(error) =
-                        frozen.worker(command, "produce-scoped-report", &targets, &directory)
-                    {
-                        if recovery_needed(&directory).unwrap_or(true) {
-                            let _ = temporary.keep();
-                            return Err(io::Error::other(format!(
-                                "{error}\nFrozen report recovery directory: {}",
-                                directory.display()
-                            )));
-                        }
-                        return Err(error);
-                    }
-                } else {
-                    execute(
-                        Command::new("bash")
-                            .args([
-                                "tools/scripts/report/lean-report-scoped.sh",
-                                "--targets",
-                                &targets,
-                                "--output",
-                            ])
-                            .arg(&report)
-                            .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
-                    )?;
+                    return Err(error);
                 }
                 // Run the profile's writer from the consumer checkout. Its
                 // measurement callback must re-enter this exact driver.
@@ -612,28 +541,14 @@ mod membership_cases;
 #[cfg(test)]
 mod admission_tests {
     #[test]
-    fn explicit_lake_requires_a_selected_runtime_and_exact_driver_bytes() {
-        use super::policy::{report_route, ReportRoute};
-        for selected in [false, true] {
-            for facts in [b"".as_slice(), b"manifest", b" "] {
-                for raw in [
-                    None,
-                    Some(b"lake".as_slice()),
-                    Some(b"direct"),
-                    Some(b""),
-                    Some(b"lake "),
-                    Some(b"Lake"),
-                    Some(b"lake\xff"),
-                ] {
-                    let actual = report_route(selected, facts, raw);
-                    let expected = match (selected, raw, facts) {
-                        (true, Some(b"lake"), _) => ReportRoute::ExplicitLake,
-                        (true, Some(b"direct"), _) => ReportRoute::Host,
-                        (true, Some(_), _) => ReportRoute::InvalidDriver,
-                        (true, None, b"") => ReportRoute::Ordinary,
-                        _ => ReportRoute::Host,
-                    };
-                    assert_eq!(actual, expected, "{selected} {facts:?} {raw:?}");
+    fn only_ordinary_batches_under_the_frozen_runtime_can_proceed() {
+        for runtime in [false, true] {
+            for driver in [false, true] {
+                for facts in [false, true] {
+                    assert_eq!(
+                        super::policy::allow_batch(runtime, driver, facts),
+                        (runtime, driver, facts) == (true, false, false)
+                    );
                 }
             }
         }

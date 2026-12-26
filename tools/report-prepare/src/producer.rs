@@ -69,30 +69,16 @@ fn lines(path: &Path, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
 }
 
 fn observation(host: &Path, logs: &Path, selected: usize) -> Result<Value> {
-    use policy::WorkEvent;
-    let explicit_lake =
-        std::env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").as_deref() == Some(OsStr::new("lake"));
     let mut extracted = BTreeSet::new();
-    let mut classified = BTreeSet::new();
     lines(&logs.join("module-work.jsonl"), |line| {
         let row = lake::parse(line.as_bytes())?;
         let operation = row["operation"].as_str().ok_or("missing work operation")?;
-        let (names, missing) = match policy::work_event(
-            explicit_lake,
-            operation == "extract",
-            operation == "discover",
-        ) {
-            WorkEvent::Extract => (&mut extracted, "missing extracted module"),
-            WorkEvent::Classify => (&mut classified, "missing discovered module"),
-            WorkEvent::Ignore => return Ok(()),
-        };
-        names.insert(
-            row["module"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or(missing)?
-                .to_owned(),
-        );
+        let name = row["module"].as_str().unwrap_or_default();
+        if policy::count_extraction(operation == "extract", !name.is_empty())
+            .map_err(|()| "missing extracted module")?
+        {
+            extracted.insert(name.to_owned());
+        }
         Ok(())
     })?;
     let names = output_names(&host.join(".lake/build"));
@@ -112,13 +98,8 @@ fn observation(host: &Path, logs: &Path, selected: usize) -> Result<Value> {
             Ok(())
         })?;
     }
-    let mut summary = json!({"selected_modules":selected,"extracted_modules":extracted.len(),
+    let summary = json!({"selected_modules":selected,"extracted_modules":extracted.len(),
         "compiled_modules":compiled.len(),"extracted_module_names":extracted,"compiled_module_names":compiled});
-    if explicit_lake {
-        summary["classified_modules"] = json!(classified.len());
-        summary["classified_module_names"] = json!(classified);
-        summary["compile_observation"] = json!("lake-build-captions");
-    }
     Ok(summary)
 }
 
@@ -155,25 +136,6 @@ fn retain(host: &Path, src: &Path, logs: &Path, names: &[&str], complete: bool) 
         saved.persist(logs.join(name)).map_err(|e| e.error)?;
     }
     Ok(())
-}
-
-// This request can never enter production, even if an intervening
-// launcher changes the environment. Check the same inputs in the same
-// order as the scoped reader, without withdrawing its previous seal.
-pub(super) fn check_driver(raw: &OsStr, batch: &Path) -> Result<i32> {
-    let host = std::env::current_dir()?.canonicalize()?;
-    let roots = discovery::parse_roots(raw)?;
-    publication::check_destination(&host, batch)?;
-    discovery::registered(&host, &roots)?;
-    let value = std::env::var_os("STRATALINT_SCOPED_REPORT_DRIVER");
-    if !policy::valid_driver(
-        value.is_some(),
-        value.as_deref() == Some(OsStr::new("lake")),
-        value.as_deref() == Some(OsStr::new("direct")),
-    ) {
-        return Err("STRATALINT_SCOPED_REPORT_DRIVER must be lake or direct".into());
-    }
-    Ok(0)
 }
 
 pub(super) fn run(raw: &OsStr, batch: &Path) -> Result<i32> {

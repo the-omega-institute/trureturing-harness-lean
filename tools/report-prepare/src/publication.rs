@@ -193,7 +193,7 @@ fn registered_inputs(
     Ok(())
 }
 
-pub(super) fn check_destination(host: &Path, dir: &Path) -> Result<fs::Metadata> {
+fn check_destination(host: &Path, dir: &Path) -> Result<fs::Metadata> {
     let parent = dir.metadata()?;
     if !check(dir, host, &parent)? {
         return Err("scoped output aliases the canonical report or receipt".into());

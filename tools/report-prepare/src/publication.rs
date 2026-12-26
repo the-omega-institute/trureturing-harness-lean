@@ -307,10 +307,6 @@ pub(super) fn invalidate(host: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> Result<i32> {
-    publish(roots, discovery, work, dir).map(|_| 0)
-}
-
 pub(super) fn publish(roots: &OsStr, discovery: &Path, work: &Path, dir: &Path) -> Result<String> {
     let host = std::env::current_dir()?.canonicalize()?;
     let (parent, observed) = admit(&host, dir)?;

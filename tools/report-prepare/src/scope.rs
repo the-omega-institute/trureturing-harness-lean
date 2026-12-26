@@ -6,10 +6,8 @@ use crate::inventory::{self, Object};
 use crate::policy::{complete_membership, Member};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::io::{self, Seek, Write};
-use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
+use std::io::{self, Seek};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[derive(Serialize, Deserialize)]
@@ -149,30 +147,6 @@ fn check_targets(scope: &Scope, output: &[u8]) -> io::Result<Vec<String>> {
         ));
     }
     Ok(targets)
-}
-
-pub fn run(host: &Path, request: &OsStr) -> io::Result<i32> {
-    let request = request
-        .to_str()
-        .ok_or_else(|| invalid("invalid scope roots"))?;
-    let selector = std::env::var_os("STRATALINT_LEAN_SCOPE_SELECTOR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| invalid("an absolute STRATALINT_LEAN_SCOPE_SELECTOR is required"))?;
-    // Use the very same bytes for validation and handoff. A file avoids a
-    // blocked pipe if the selector fails without consuming a large request.
-    let mut input = tempfile::tempfile()?;
-    io::copy(&mut io::stdin().lock(), &mut input)?;
-    input.rewind()?;
-    let (result, _) = select(host, request, &mut Command::new(selector), input)?;
-    if !result.status.success() {
-        return Ok(crate::prepare::code(result.status));
-    }
-    // Stdout silently ignores EBADF, even on flush. A read-only output
-    // descriptor must fail the handoff instead of claiming success.
-    let output = io::stdout().as_fd().try_clone_to_owned()?;
-    std::fs::File::from(output).write_all(&result.stdout)?;
-    Ok(0)
 }
 
 pub(super) fn validated(

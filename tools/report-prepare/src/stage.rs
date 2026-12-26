@@ -4,7 +4,6 @@
 use crate::aggregate::{self, BUNDLE, ORIGIN, RAW};
 use crate::receipt::{Result, Snapshot};
 use crate::{lake, policy, report::Inputs, writer};
-use rustix::fs::{renameat_with, RenameFlags, CWD};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -97,17 +96,6 @@ fn evidence(dir: &Path, current: &Value, expected: &Value) -> Result<(Value, Val
         "inputs": record["inputs"], "current":current, "expected":expected}),
         origin_data,
     ))
-}
-
-pub(super) fn run(raw: &OsStr, discovery: &Path, work: &Path) -> Result<i32> {
-    let destination = work.join("staged");
-    if destination.try_exists()? || destination.is_symlink() {
-        return Err("expected no staged report".into());
-    }
-    let (temp, _) = validate(raw, discovery, work, work)?;
-    renameat_with(CWD, temp.path(), CWD, destination, RenameFlags::NOREPLACE)?;
-    let _ = temp.keep();
-    Ok(0)
 }
 
 pub(super) fn validate(

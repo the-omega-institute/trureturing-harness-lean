@@ -1,14 +1,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 mod aggregate;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/aggregate.rs"]
-mod aggregate_tests;
 mod compiler;
 mod discovery;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/discovery.rs"]
-mod discovery_cases;
 #[path = "../../compiled-judge-runtime/src/inspector_directory.rs"]
 mod inspector_directory;
 #[path = "../../compiled-judge-runtime/src/inspector_material.rs"]
@@ -32,9 +26,6 @@ mod report;
 mod report_tests;
 mod rows;
 mod scope;
-#[cfg(verus_keep_ghost)]
-#[path = "../tests/scope_targets.rs"]
-mod scope_targets;
 mod stage;
 mod writer;
 #[cfg(verus_keep_ghost)]
@@ -43,7 +34,7 @@ mod writer_tests;
 
 #[cfg(not(verus_keep_ghost))]
 mod prepare {
-    use crate::policy::{needs_producer_build, process_code, route, Route};
+    use crate::policy::{process_code, route, Route};
     use rustix::fs::{access, Access};
     use std::ffi::OsStr;
     use std::fs::File;
@@ -51,9 +42,6 @@ mod prepare {
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus};
-
-    const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
-    const DLL: &str = "tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll";
 
     pub(super) fn code(status: ExitStatus) -> i32 {
         let wait_result = status
@@ -117,19 +105,8 @@ mod prepare {
     }
 
     fn host(root: &Path, targets: &OsStr) -> io::Result<i32> {
-        let configured = std::env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap_or_default();
-        let producer = if needs_producer_build(configured.as_encoded_bytes()) {
-            let status = Command::new("dotnet")
-                .current_dir(root)
-                .args(["build", PROJECT, "-c", "Release", "--nologo"])
-                .status()?;
-            if !status.success() {
-                return Ok(code(status));
-            }
-            root.join(DLL)
-        } else {
-            PathBuf::from(configured)
-        };
+        let producer =
+            PathBuf::from(std::env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap_or_default());
         if !producer.is_absolute() || !producer.is_file() {
             return Err(io::Error::other(format!(
                 "missing prebuilt Lean producer DLL: {}",
@@ -178,71 +155,16 @@ fn main() {
         {
             producer::run(roots, std::path::Path::new(batch))
         }
-        (Some("publish-scoped-report"), Some(roots), Some(dir), Some(work))
-            if valid(roots) && valid(dir) && valid(&work) && args.len() == 1 =>
-        {
-            let batch = args.next().unwrap();
-            if !valid(&batch) {
-                std::process::exit(64);
-            }
-            publication::run(
-                roots,
-                std::path::Path::new(dir),
-                std::path::Path::new(&work),
-                std::path::Path::new(&batch),
-            )
-        }
-        (Some("stage-scoped-report"), Some(roots), Some(dir), Some(work))
-            if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
-        {
-            stage::run(
-                roots,
-                std::path::Path::new(dir),
-                std::path::Path::new(&work),
-            )
-        }
-        (Some("build-scoped-reports"), Some(roots), Some(dir), Some(work))
-            if valid(roots) && valid(dir) && valid(&work) && args.next().is_none() =>
-        {
-            report::run(
-                roots,
-                std::path::Path::new(dir),
-                std::path::Path::new(&work),
-            )
-        }
-        (Some("aggregate-scoped-reports"), Some(work), Some(output), None)
-            if valid(work) && valid(output) =>
-        {
-            aggregate::run(std::path::Path::new(work), std::path::Path::new(output))
-        }
-        (Some("discover-report-scope"), Some(roots), Some(dir), None)
-            if valid(roots) && valid(dir) =>
-        {
-            discovery::run(roots, std::path::Path::new(dir))
-        }
-        (Some("record-prepared"), None, None, None) => {
-            receipt::record(&[], Default::default()).map(|()| 0)
-        }
         (Some("compile-scope-with-writer"), Some(flag), Some(roots), None)
             if flag == "--targets" && valid(roots) =>
         {
             writer::run(roots)
         }
-        (Some(flag @ ("--targets" | "--scope-targets")), Some(roots), None, None)
-            if valid(roots) =>
-        {
-            std::env::current_dir()
-                .and_then(|root| {
-                    if flag == "--scope-targets" {
-                        scope::run(&root, roots)
-                    } else {
-                        prepare::run(&root, roots)
-                    }
-                })
-                .map_err(Into::into)
-        }
+        (Some("--targets"), Some(roots), None, None) if valid(roots) => std::env::current_dir()
+            .and_then(|root| prepare::run(&root, roots))
+            .map_err(Into::into),
         _ => {
-            eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared | compile-scope-with-writer --targets ROOTS | discover-report-scope ROOTS ABS_PRIVATE_DIR | build-scoped-reports ROOTS ABS_DISCOVERY ABS_WORK | aggregate-scoped-reports ABS_WORK ABS_PRIVATE_ZIP | stage-scoped-report ROOTS ABS_DISCOVERY ABS_WORK | publish-scoped-report ROOTS ABS_DISCOVERY ABS_WORK ABS_BATCH | produce-scoped-report ROOTS ABS_BATCH");
+            eprintln!("usage: trureturing-report-prepare --targets ROOTS | compile-scope-with-writer --targets ROOTS | produce-scoped-report ROOTS ABS_BATCH");
             std::process::exit(64);
         }
     };
@@ -250,17 +172,7 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(error) => {
             use std::io::Write;
-            let label = if matches!(
-                first.as_deref().and_then(std::ffi::OsStr::to_str),
-                Some(
-                    "discover-report-scope"
-                        | "build-scoped-reports"
-                        | "aggregate-scoped-reports"
-                        | "stage-scoped-report"
-                        | "publish-scoped-report"
-                        | "produce-scoped-report"
-                )
-            ) {
+            let label = if first.as_deref() == Some(std::ffi::OsStr::new("produce-scoped-report")) {
                 "lean-report-scoped"
             } else {
                 "lean-report build"

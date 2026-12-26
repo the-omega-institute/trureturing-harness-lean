@@ -132,18 +132,13 @@ pub(super) fn ordinary_lake() -> Result<PathBuf> {
         .ok_or_else(|| "an installed Lake toolchain is required (LAKE_BIN)".into())
 }
 
-// Independent subcommands retain their strict, explicit LAKE_BIN contract.
-pub(super) fn prebuilt(host: &Path, lake: Option<&Path>) -> Result<Command> {
+pub(super) fn prebuilt(host: &Path, lake: &Path) -> Result<Command> {
     let mut command = Command::new(tool("TRURETURING_FROZEN_RUNTIME")?);
     command
         .arg("--host-root")
         .arg(host)
         .args(["prebuilt", "--"]);
-    if let Some(path) = lake {
-        command.env("LAKE_BIN", path).arg(path);
-    } else {
-        command.arg(tool("LAKE_BIN")?);
-    }
+    command.env("LAKE_BIN", lake).arg(lake);
     command.arg("-d").arg(host.join("tools/lean-inspector-reg"));
     Ok(command)
 }
@@ -215,12 +210,6 @@ pub(super) fn admission<'a>(
     Ok((roots, registered))
 }
 
-pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
-    let host = env::current_dir()?.canonicalize()?;
-    let (roots, registered) = admission(&host, raw)?;
-    discover(&host, roots, registered, destination, None)
-}
-
 fn check_destination(destination: &Path) -> Result<()> {
     if !destination.is_absolute() || destination.try_exists()? || destination.is_symlink() {
         return Err("expected a new absolute private discovery directory".into());
@@ -249,7 +238,7 @@ pub(super) fn discover(
     roots: Vec<&str>,
     registered: inventory::Inventory,
     destination: &Path,
-    lake: Option<&Path>,
+    lake: &Path,
 ) -> Result<i32> {
     check_destination(destination)?;
     let mut supervisor = prebuilt(host, lake)?;
@@ -263,9 +252,7 @@ pub(super) fn discover(
     in_private_dir(destination, |dir| {
         let logs = dir.join("logs");
         let mut publication = Command::new(reader);
-        if let Some(path) = lake {
-            publication.env("LAKE_BIN", path);
-        }
+        publication.env("LAKE_BIN", lake);
         for command in [&mut supervisor, &mut publication] {
             command
                 .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")

@@ -258,10 +258,6 @@ pub(super) fn activity_path() -> Option<std::path::PathBuf> {
         .map(Into::into)
 }
 
-pub(super) fn run(work: &Path, output: &Path) -> Result<i32> {
-    assemble(work, output, activity_path().as_deref()).map(|_| 0)
-}
-
 pub(super) fn assemble(work: &Path, output: &Path, activity: Option<&Path>) -> Result<usize> {
     if !work.is_absolute()
         || work.canonicalize()? != work

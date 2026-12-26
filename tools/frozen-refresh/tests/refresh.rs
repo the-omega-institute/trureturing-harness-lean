@@ -55,7 +55,7 @@ const BINDINGS: [&str; 4] = ["prepare pin", "prepare root", "report pin", "repor
 
 fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
     let (profile, tool, version) = if step < 2 {
-        ("Meta/report-prepare", PREPARE, "0.1.0-alpha.7.pr.901")
+        ("Meta/report-prepare", PREPARE, "0.1.0-alpha.8.pr.901")
     } else {
         ("Meta/frozen-membership", REPORTER, "0.1.0-alpha.19.pr.517")
     };
@@ -76,6 +76,10 @@ fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
         );
         if failure == "blank version" {
             println!("   ");
+            return;
+        }
+        if let Some(previous) = failure.strip_prefix("legacy:") {
+            println!("0.1.0-alpha.{previous}");
             return;
         }
         if failure == "moving version" {
@@ -139,7 +143,7 @@ fn prepare_args(root: &Path, args: &[String], targets: &str) {
     let installs = root.join("pinned packages");
     let prepare = installs
         .join(PREPARE)
-        .join("0.1.0-alpha.7.pr.901")
+        .join("0.1.0-alpha.8.pr.901")
         .join(PREPARE);
     assert_eq!(
         args,
@@ -147,7 +151,7 @@ fn prepare_args(root: &Path, args: &[String], targets: &str) {
             "-C",
             root.join("Meta/report-prepare").to_str().unwrap(),
             "exec",
-            "http:trureturing-report-prepare@0.1.0-alpha.7.pr.901",
+            "http:trureturing-report-prepare@0.1.0-alpha.8.pr.901",
             "--",
             "/usr/bin/env",
             "-C",
@@ -174,7 +178,7 @@ fn selected_cases(root: &Path, one: &[String]) {
     let packages = root.join("pinned packages");
     let preparer = packages
         .join(PREPARE)
-        .join("0.1.0-alpha.7.pr.901")
+        .join("0.1.0-alpha.8.pr.901")
         .join(PREPARE);
     let inspector = packages.join(REPORTER).join("0.1.0-alpha.19.pr.517");
     let frontend = inspector.join("tools/lean-inspector").join(REPORTER);
@@ -218,6 +222,11 @@ fn selected_cases(root: &Path, one: &[String]) {
     }
     for (i, phase) in BINDINGS.iter().enumerate() {
         reject("FAIL", phase, i + 1);
+    }
+    for old in [
+        "1.pr.87", "2.pr.185", "3.pr.188", "4.pr.190", "5.pr.233", "6.pr.233", "7.pr.233",
+    ] {
+        reject("FAIL", &format!("legacy:{old}"), 1);
     }
     for (case, n) in [
         ("blank version", 1),
@@ -624,6 +633,13 @@ fn run_batches(
 fn main() {
     let args: Vec<_> = env::args().collect();
     let tool = Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
+    if matches!(
+        tool,
+        PREPARE | REPORTER | "trureturing-scoped-report" | "B54 runtime"
+    ) {
+        trace(tool);
+        process::exit(71);
+    }
     if matches!(tool, "mise" | "python3" | "bash" | "dotnet") {
         return shim(tool, &args[1..]);
     }

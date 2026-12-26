@@ -118,9 +118,15 @@ mod refresh {
     fn installation(profile: &Path, tool: &str) -> io::Result<(String, PathBuf)> {
         let spec = pin(profile, tool, &format!("missing frozen {tool} version"))?;
         let version = spec.split_once('@').map_or("", |(_, version)| version);
-        if !release_version(version) {
+        // The first seven published preparers all accept --targets but
+        // would launch dotnet instead of handing off to the supervisor.
+        let previous = version
+            .strip_prefix("0.1.0-alpha.")
+            .and_then(|suffix| suffix.split_once(".pr."))
+            .is_some_and(|(index, _)| matches!(index, "1" | "2" | "3" | "4" | "5" | "6" | "7"));
+        if !crate::policy::allow_installation(release_version(version), tool == PREPARE, previous) {
             return Err(io::Error::other(format!(
-                "expected a fixed frozen {tool} version"
+                "expected a compatible fixed frozen {tool} version"
             )));
         }
         let result = Command::new("mise")

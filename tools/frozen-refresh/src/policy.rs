@@ -97,3 +97,11 @@ pub fn prepare_route(specified: bool, executable: bool) -> Preparation {
         Preparation::Reject
     }
 }
+
+/// The host owns the release pairing. A single-component rollback to
+/// a known pre-handoff preparer must stop before activation.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (fixed && !(preparer && pre_handoff))))]
+pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> bool {
+    fixed && !(preparer && pre_handoff)
+}

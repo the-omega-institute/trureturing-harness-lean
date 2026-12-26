@@ -40,12 +40,50 @@ fn prefer_worker(union: u32, added: u32, best_union: u32, best_added: u32) -> bo
     union < best_union || (union == best_union && added < best_added)
 }
 
+// Each module belongs to its sole worker, or to the common layer if shared.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|i: int| 0 <= i < 4 ==> index / 64 < #[trigger] workers[i]@.len(),
+    ensures ({
+        let word = (index / 64) as int;
+        let mask = 1u64 << (index % 64);
+        let a = workers[0]@[word] & mask != 0;
+        let b = workers[1]@[word] & mask != 0;
+        let c = workers[2]@[word] & mask != 0;
+        let d = workers[3]@[word] & mask != 0;
+        &&& (result.is_some() ==> result.unwrap() < 5)
+        &&& (result == None::<usize> <==> !a && !b && !c && !d)
+        &&& (result == Some(0usize) <==> (a && (b || c || d)) || (b && (c || d)) || (c && d))
+        &&& (result == Some(1usize) <==> a && !b && !c && !d)
+        &&& (result == Some(2usize) <==> !a && b && !c && !d)
+        &&& (result == Some(3usize) <==> !a && !b && c && !d)
+        &&& (result == Some(4usize) <==> !a && !b && !c && d)
+    })))]
+fn owner_layer(workers: &[Vec<u64>; 4], index: usize) -> Option<usize> {
+    let word = index / 64;
+    let mask = 1u64 << (index % 64);
+    match (
+        workers[0][word] & mask != 0,
+        workers[1][word] & mask != 0,
+        workers[2][word] & mask != 0,
+        workers[3][word] & mask != 0,
+    ) {
+        (false, false, false, false) => None,
+        (true, false, false, false) => Some(1),
+        (false, true, false, false) => Some(2),
+        (false, false, true, false) => Some(3),
+        (false, false, false, true) => Some(4),
+        _ => Some(0),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use native::{parse, verify, verify_args, worker};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{admit_frame, prefer_worker, publish_layer, split_batch, verify_stage, STAGES};
+    use super::{
+        admit_frame, owner_layer, prefer_worker, publish_layer, split_batch, verify_stage, STAGES,
+    };
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -140,7 +178,7 @@ mod native {
             return Err("cycle in Lean compiler scope".into());
         }
         let mut layers: [Layer; 5] = std::array::from_fn(|_| Layer::default());
-        let mut workers = vec![vec![0u64; words]; 4];
+        let mut workers = std::array::from_fn(|_| vec![0u64; words]);
         let mut terminals: Vec<_> = (0..rows.len()).filter(|&i| parents[i].is_empty()).collect();
         terminals.sort_by_cached_key(|&i| {
             let size: u32 = closures[i].iter().map(|w| w.count_ones()).sum();
@@ -168,11 +206,9 @@ mod native {
         }
 
         let mut common = vec![false; rows.len()];
-        for index in 0..rows.len() {
-            let mut owners = (0..4).filter(|&i| workers[i][index / 64] & (1 << (index % 64)) != 0);
-            let sole = owners.next().ok_or("incomplete compiler partition")?;
-            let layer = if owners.next().is_some() { 0 } else { sole + 1 };
-            common[index] = layer == 0;
+        for (index, shared) in common.iter_mut().enumerate() {
+            let layer = owner_layer(&workers, index).ok_or("incomplete compiler partition")?;
+            *shared = layer == 0;
             layers[layer].owned.push(index);
         }
         for &index in &layers[0].owned {
@@ -408,6 +444,59 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn ownership_depends_only_on_the_selected_bit_in_each_worker() {
+            for owners in 0u8..16 {
+                let expected = match owners.count_ones() {
+                    0 => None,
+                    1 => Some(owners.trailing_zeros() as usize + 1),
+                    _ => Some(0),
+                };
+                for bit in 0..64 {
+                    let mask = 1u64 << bit;
+                    let workers = std::array::from_fn(|i| {
+                        let word = if owners & (1 << i) != 0 { mask } else { !mask };
+                        vec![!word, word]
+                    });
+                    assert_eq!(owner_layer(&workers, bit + 64), expected);
+                }
+            }
+        }
+
+        #[test]
+        fn partition_rejects_invalid_scopes_and_retries_across_words() {
+            let mut rows = BTreeMap::new();
+            let failure =
+                |rows: &BTreeMap<String, Value>| partition(rows).err().unwrap().to_string();
+            assert_eq!(failure(&rows), "compile scope is empty");
+            rows.insert("M01".into(), json!({"imports": ["M00"]}));
+            assert_eq!(failure(&rows), "incomplete import observation");
+            rows.insert("M00".into(), json!({"imports": ["M01"]}));
+            assert_eq!(failure(&rows), "cycle in Lean compiler scope");
+
+            // Two terminals share a chain spanning the bitset boundary.
+            rows.insert("M00".into(), json!({"imports": []}));
+            for i in 2..=64 {
+                rows.insert(
+                    format!("M{i:02}"),
+                    json!({"imports": [format!("M{:02}", i-1)]}),
+                );
+            }
+            for name in ["M65", "M66"] {
+                rows.insert(name.into(), json!({"imports": ["M64"]}));
+            }
+            for name in ["M67", "M68"] {
+                rows.insert(name.into(), json!({"imports": []}));
+            }
+            let [shared, a, b, c, d] = partition(&rows).unwrap();
+            assert_eq!(shared.owned, (0..=64).collect::<Vec<_>>());
+            assert_eq!(shared.roots, [64]);
+            for (layer, terminal) in [a, b, c, d].iter().zip(65..=68) {
+                assert_eq!(layer.owned, [terminal]);
+                assert_eq!(layer.roots, [terminal]);
+            }
+        }
 
         #[test]
         fn verification_accepts_scoped_requests_and_rejects_missing_values() {

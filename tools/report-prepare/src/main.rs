@@ -1,7 +1,14 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod compiler;
 mod inventory;
+mod lake;
+mod link;
 mod policy;
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/prepared.rs"]
+mod prepared;
+mod receipt;
 mod scope;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/scope_targets.rs"]
@@ -90,12 +97,20 @@ mod prepare {
 #[cfg(not(verus_keep_ghost))]
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    let (Some(flag), Some(roots), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS");
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("record-prepared")) && args.len() == 0 {
+        if let Err(error) = receipt::record() {
+            eprintln!("lean-report build: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
+    let (Some(flag), Some(roots), None) = (first, args.next(), args.next()) else {
+        eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared");
         std::process::exit(64);
     };
     if (flag != "--targets" && flag != "--scope-targets") || roots.is_empty() {
-        eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS");
+        eprintln!("usage: trureturing-report-prepare (--targets | --scope-targets) ROOTS | record-prepared");
         std::process::exit(64);
     }
     let result = std::env::current_dir().and_then(|root| {

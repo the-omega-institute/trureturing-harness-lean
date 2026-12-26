@@ -18,5 +18,9 @@ rustix = { version = "1", features = ["process"] }
 name = "scope_targets"
 harness = false
 
+[[test]]
+name = "prepared"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

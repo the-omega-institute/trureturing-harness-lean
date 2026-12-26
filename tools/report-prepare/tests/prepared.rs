@@ -1,6 +1,8 @@
 #![cfg(not(verus_keep_ghost))]
 
 //! Exercise record-prepared with a private toolchain and a JSONL workspace reader.
+#[path = "prepared/compiled.rs"]
+mod compiled;
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -181,6 +183,7 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
     let op = query[0].as_str().unwrap();
     let arg = || query[1].as_str().unwrap();
     match op {
+        "scope-modules" => compiled::respond(root, &query[1], case),
         "configuration-files" => {
             assert_eq!(query.len(), 1);
             event(op);
@@ -338,6 +341,12 @@ fn shim(lean: bool) {
     if case.starts_with("writer ") {
         inputs();
     }
+    if case.starts_with("compiled ") {
+        compiled::environment();
+        if !lean {
+            write(&root.join("compiled-reader"), process::id().to_string());
+        }
+    }
     assert_eq!(env::current_dir().unwrap(), root);
     let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
     if lean {
@@ -366,7 +375,12 @@ fn shim(lean: bool) {
     }
     event("EOF");
     match case.as_str() {
-        "reader exit" | "writer reader exit" => process::exit(37),
+        "compiled late registration" => write(&root.join("lean-report-inputs.json"), "{}"),
+        "compiled transient configuration" => {
+            fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap()
+        }
+        "compiled late source" => write(&root.join("A.lean"), b"edited"),
+        "compiled reader exit" | "reader exit" | "writer reader exit" => process::exit(37),
         "trailing reply" => emit(json!([])),
         "transient override" => {
             fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap()
@@ -600,6 +614,9 @@ fn main() {
     if command.ends_with("lean") || command.ends_with("reportWorkspace") {
         return shim(command.ends_with("lean"));
     }
+    if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"compiled ")) {
+        return compiled::publication();
+    }
     if env::var_os("CASE").is_some_and(|s| s.as_encoded_bytes().starts_with(b"writer ")) {
         return build_tool();
     }
@@ -744,6 +761,7 @@ fn main() {
     check(root, "late executable", None);
     check(root, "late executable restored", Some(&["reportInspector"]));
     exercise_writer(root);
+    compiled::exercise(root);
     modern_trace(root);
 }
 

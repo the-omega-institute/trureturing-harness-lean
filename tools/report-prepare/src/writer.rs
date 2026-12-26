@@ -101,7 +101,11 @@ pub(super) fn validate_utilities(utilities: &Value, inputs: &Value) -> Result<()
     Ok(())
 }
 
-fn utility_input(file: &File, saved: &Path) -> Result<(Value, Value)> {
+pub(super) fn utility_input(
+    file: &File,
+    saved: &Path,
+    scope: Option<&Path>,
+) -> Result<(Value, Value)> {
     let mut reader = BufReader::new(file);
     let mut first = Vec::new();
     let mut second = Vec::new();
@@ -114,6 +118,9 @@ fn utility_input(file: &File, saved: &Path) -> Result<(Value, Value)> {
     let inputs = lake::parse(&second)?;
     validate_utilities(&utilities, &inputs)?;
     File::create_new(saved)?.write_all(&first)?;
+    if let Some(path) = scope {
+        File::create_new(path)?.write_all(&second)?;
+    }
     Ok((utilities, inputs))
 }
 
@@ -175,7 +182,7 @@ pub(crate) fn run(request: &OsStr) -> Result<i32> {
                     &mut stream,
                 )?;
                 if code == 0 {
-                    let (utilities, utility_inputs) = utility_input(&stream, &utility)?;
+                    let (utilities, utility_inputs) = utility_input(&stream, &utility, None)?;
                     snapshot.track(&utility)?;
                     let modules: Vec<_> = inventory.modules.keys().collect();
                     serde_json::to_writer(

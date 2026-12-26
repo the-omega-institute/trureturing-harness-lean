@@ -90,6 +90,55 @@ pub fn complete_membership(rows: &[Member]) -> bool {
     true
 }
 
+/// A skipped import can still be selected as an explicit utility target.
+/// An already traversed module never needs a second header.
+#[cfg_attr(verus_keep_ghost, verus_spec(ask => ensures
+    ask == (!visited && (required || !excluded))))]
+pub fn query_module(visited: bool, required: bool, excluded: bool) -> bool {
+    !visited && (required || !excluded)
+}
+
+pub enum Resolution {
+    Skip,
+    Traverse,
+    Reject,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Resolution::Skip) == (!required && !member),
+    (result == Resolution::Traverse) == ((required || member) && target && compiled && source && matched),
+    (result == Resolution::Reject) == ((required || member) && !(target && compiled && source && matched))))]
+pub fn resolve_module(
+    required: bool,
+    member: bool,
+    target: bool,
+    compiled: bool,
+    source: bool,
+    matched: bool,
+) -> Resolution {
+    if !required && !member {
+        Resolution::Skip
+    } else if target && compiled && source && matched {
+        Resolution::Traverse
+    } else {
+        Resolution::Reject
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (requests > 0 && requests <= 128 && requests == replies)))]
+pub fn scope_batch(requests: usize, replies: usize) -> bool {
+    requests > 0 && requests <= 128 && requests == replies
+}
+
+/// The reader may change its environment while it is answering, or
+/// replace an input while handling EOF. Neither observation suffices alone.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (live && collected && final_snapshot)))]
+pub fn complete_read(live: bool, collected: bool, final_snapshot: bool) -> bool {
+    live && collected && final_snapshot
+}
+
 /// Recheck the reader every time. Only the other two programs can use a
 /// matching (file identity, output hash) observation from an earlier request.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures

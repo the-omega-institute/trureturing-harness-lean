@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 const PARTS: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig", "ir"];
 
 // ReportWorkspace.wireHeader: module, isExported, isMeta, importAll.
-type Import = (String, bool, bool, bool);
+pub(super) type Import = (String, bool, bool, bool);
 type Pair = [u64; 2]; // transitive imports, artifacts
 
 struct Module {

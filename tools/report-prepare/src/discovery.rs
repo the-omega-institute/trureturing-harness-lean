@@ -98,7 +98,7 @@ fn request(data: &[u8], roots: &[&str], modules: Vec<&String>) -> Result<Value> 
     Ok(json!({"roots":roots,"modules":modules,"utilities":rows,"utility_inputs":inputs}))
 }
 
-fn tool(key: &str) -> Result<PathBuf> {
+pub(super) fn tool(key: &str) -> Result<PathBuf> {
     let path = env::var_os(key)
         .map(PathBuf::from)
         .ok_or_else(|| format!("expected an absolute {key}"))?;
@@ -221,6 +221,32 @@ pub(crate) fn run(raw: &OsStr, destination: &Path) -> Result<i32> {
     discover(&host, roots, registered, destination, None)
 }
 
+pub(super) fn check_destination(destination: &Path) -> Result<()> {
+    if !destination.is_absolute() || destination.try_exists()? || destination.is_symlink() {
+        return Err("expected a new absolute private discovery directory".into());
+    }
+    Ok(())
+}
+
+pub(super) fn in_private_dir(
+    destination: &Path,
+    operation: impl FnOnce(&Path) -> Result<i32>,
+) -> Result<i32> {
+    let tmp = tempfile::Builder::new()
+        .prefix(".discovery-")
+        .tempdir_in(destination.parent().ok_or("missing parent")?)?;
+    let dir = tmp.path().canonicalize()?;
+    let logs = dir.join("logs");
+    fs::create_dir(&logs)?;
+    let code = operation(&dir)?;
+    if code != 0 {
+        return Ok(code);
+    }
+    renameat_with(CWD, &dir, CWD, destination, RenameFlags::NOREPLACE)?;
+    let _ = tmp.keep();
+    Ok(0)
+}
+
 pub(super) fn discover(
     host: &Path,
     roots: Vec<&str>,
@@ -228,9 +254,7 @@ pub(super) fn discover(
     destination: &Path,
     lake: Option<&Path>,
 ) -> Result<i32> {
-    if !destination.is_absolute() || destination.try_exists()? || destination.is_symlink() {
-        return Err("expected a new absolute private discovery directory".into());
-    }
+    check_destination(destination)?;
     let mut supervisor = prebuilt(host, lake)?;
     let reader = selector()?.with_file_name("trureturing-compiler-publication");
     if !reader.is_file()
@@ -239,52 +263,47 @@ pub(super) fn discover(
     {
         return Err("expected the pinned Inspector and publication reader".into());
     }
-    let tmp = tempfile::Builder::new()
-        .prefix(".discovery-")
-        .tempdir_in(destination.parent().ok_or("missing parent")?)?;
-    let dir = tmp.path().canonicalize()?;
-    let logs = dir.join("logs");
-    fs::create_dir(&logs)?;
-    let mut publication = Command::new(reader);
-    if let Some(path) = lake {
-        publication.env("LAKE_BIN", path);
-    }
-    for command in [&mut supervisor, &mut publication] {
-        command
-            .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")
-            .env_remove("STRATALINT_INSPECTOR_UTILITY_INPUT");
-    }
-    let code = phase(
-        "utility-workspace",
-        &logs,
-        publication.args(["report-utility-workspace", "--targets", &roots.join(" ")]),
-    )?;
-    if code != 0 {
-        return Ok(code);
-    }
-    let data = fs::read(logs.join("utility-workspace.stdout.log"))?;
-    let manifest = request(&data, &roots, registered.modules.keys().collect())?;
-    let input = dir.join("scope-request.json");
-    let output = dir.join("selected-modules.json");
-    save(&input, &manifest)?;
-    let mut snapshot = Snapshot::default();
-    snapshot.track(&input)?;
-    let code = phase(
-        "scope",
-        &logs,
-        supervisor
-            .args(["script", "run", "leanInspector/reportScope"])
-            .arg(&input)
-            .arg(&output),
-    )?;
-    if code != 0 {
-        return Ok(code);
-    }
-    snapshot.track(&output)?;
-    scope::validated(host, &roots.join(" "), &writer::read_scope(&output)?)?;
-    save(&dir.join("utility-input.json"), &manifest["utilities"])?;
-    snapshot.unchanged()?;
-    renameat_with(CWD, &dir, CWD, destination, RenameFlags::NOREPLACE)?;
-    let _ = tmp.keep();
-    Ok(0)
+    in_private_dir(destination, |dir| {
+        let logs = dir.join("logs");
+        let mut publication = Command::new(reader);
+        if let Some(path) = lake {
+            publication.env("LAKE_BIN", path);
+        }
+        for command in [&mut supervisor, &mut publication] {
+            command
+                .env_remove("STRATALINT_INSPECTOR_SCOPE_FILE")
+                .env_remove("STRATALINT_INSPECTOR_UTILITY_INPUT");
+        }
+        let code = phase(
+            "utility-workspace",
+            &logs,
+            publication.args(["report-utility-workspace", "--targets", &roots.join(" ")]),
+        )?;
+        if code != 0 {
+            return Ok(code);
+        }
+        let data = fs::read(logs.join("utility-workspace.stdout.log"))?;
+        let manifest = request(&data, &roots, registered.modules.keys().collect())?;
+        let input = dir.join("scope-request.json");
+        let output = dir.join("selected-modules.json");
+        save(&input, &manifest)?;
+        let mut snapshot = Snapshot::default();
+        snapshot.track(&input)?;
+        let code = phase(
+            "scope",
+            &logs,
+            supervisor
+                .args(["script", "run", "leanInspector/reportScope"])
+                .arg(&input)
+                .arg(&output),
+        )?;
+        if code != 0 {
+            return Ok(code);
+        }
+        snapshot.track(&output)?;
+        scope::validated(host, &roots.join(" "), &writer::read_scope(&output)?)?;
+        save(&dir.join("utility-input.json"), &manifest["utilities"])?;
+        snapshot.unchanged()?;
+        Ok(0)
+    })
 }

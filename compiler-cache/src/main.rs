@@ -1,5 +1,6 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod actions_identity;
 mod leaf;
 mod legacy_seed;
 mod module_settings;

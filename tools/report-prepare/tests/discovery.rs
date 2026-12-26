@@ -153,7 +153,11 @@ fn child(stage: &str, case: &str, args: &[String]) {
             fs::write(output, response(case)).unwrap();
             fs::write(output.with_file_name("utility-input.json"), "wrong").unwrap();
         }
-        "link" => symlink(root.join("D5/A.lean"), output).unwrap(),
+        "link" => {
+            let target = root.join("valid-scope.json");
+            fs::write(&target, response(case)).unwrap();
+            symlink(target, output).unwrap();
+        }
         "fifo" => {
             let fifo = std::ffi::CString::new(args[11].as_bytes()).unwrap();
             // SAFETY: fifo owns the NUL-terminated path for this call.
@@ -342,6 +346,12 @@ fn main() {
             }
             if code == 19 || code == 1 {
                 assert!(err.contains("out\nerr\u{fffd}\n"), "{err}");
+            }
+            if case.ends_with("term") {
+                assert!(err.contains("command failed with exit -15"), "{err}");
+            }
+            if case.ends_with("126") {
+                assert!(err.contains("command failed with exit 126"), "{err}");
             }
             if code == 37 {
                 assert!(err.contains(&format!("{}{}", "o".repeat(262144), "e".repeat(262144))));

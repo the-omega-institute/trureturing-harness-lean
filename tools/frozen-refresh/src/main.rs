@@ -6,7 +6,7 @@ mod slots;
 mod supervisor;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
-    use crate::policy::{batch_end, module_segment};
+    use crate::policy::{batch_end, module_segment, report_route, ReportRoute};
     use std::env;
     use std::fs;
     use std::io;
@@ -210,12 +210,17 @@ mod refresh {
             }
         }
 
-        fn activate(&self, root: &Path, profile: &Path, spec: &str) -> Command {
+        fn bind(&self, mut command: Command) -> Command {
+            command
+                .env("STRATALINT_LEAN_SCOPE_SELECTOR", &self.selector)
+                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+            command
+        }
+
+        fn activate(root: &Path, profile: &Path, spec: &str) -> Command {
             let mut command = Command::new("mise");
             command
                 .env("MISE_ACTIVATE_AGGRESSIVE", "1")
-                .env("STRATALINT_LEAN_SCOPE_SELECTOR", &self.selector)
-                .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
                 .arg("-C")
                 .arg(profile)
                 .arg("exec")
@@ -227,20 +232,17 @@ mod refresh {
 
         fn run(&self, root: &Path, targets: &str) -> io::Result<()> {
             execute(
-                self.activate(root, &self.profile, &self.spec)
+                self.bind(Self::activate(root, &self.profile, &self.spec))
                     .arg(&self.prepare)
                     .args(["--targets", targets]),
             )
         }
 
-        fn produce(
-            &self,
-            root: &Path,
-            targets: &str,
-            batch: &Path,
-            supervisor: &Path,
-        ) -> io::Result<()> {
-            let mut command = self.activate(
+        // Only the ordinary profile activates the Inspector and optional
+        // #94 launcher. Explicit Lake inherits the caller's PATH and
+        // delegates admission directly to this driver's supervisor.
+        fn ordinary(&self, root: &Path, supervisor: &Path) -> Command {
+            let mut command = Self::activate(
                 root,
                 &root.join("Meta/frozen-membership"),
                 &self.inspector_spec,
@@ -260,11 +262,13 @@ mod refresh {
                     .arg(root)
                     .args(["trureturing-lean-slot", "run"]);
             }
-            // The slot forwards the switch when it cannot take admission.
-            // Both executable identities were resolved before nested activation.
+            command.arg(supervisor);
+            command
+        }
+
+        fn produce(&self, command: Command, targets: &str, batch: &Path) -> io::Result<()> {
             execute(
-                command
-                    .arg(supervisor)
+                self.bind(command)
                     .args(["--role", "lean-producer", "--lean-slot", "--"])
                     .arg(&self.prepare)
                     .args(["produce-scoped-report", targets])
@@ -423,13 +427,13 @@ mod refresh {
                 .prefix("frozen-refresh-")
                 .tempdir()?;
             let selection = env::var_os("STRATALINT_REPORT_FACT_SELECTION").unwrap_or_default();
-            let ordinary = crate::policy::ordinary_report(
+            let configured = env::var_os("STRATALINT_SCOPED_REPORT_DRIVER");
+            let route = report_route(
                 preparation.is_some(),
                 selection.as_encoded_bytes(),
-                env::var_os("STRATALINT_SCOPED_REPORT_DRIVER").is_some(),
+                configured.as_deref().map(std::ffi::OsStr::as_encoded_bytes),
             );
-            let worker = preparation.as_ref().filter(|_| ordinary);
-            let directory = if worker.is_some() {
+            let directory = if !matches!(route, ReportRoute::Host) {
                 temporary.path().canonicalize()?
             } else {
                 temporary.path().to_owned()
@@ -467,8 +471,17 @@ mod refresh {
                             .env("STRATALINT_LEAN_PRODUCER_DLL", &producer),
                     )?;
                 }
-                if let Some(worker) = worker {
-                    if let Err(error) = worker.produce(&root, &targets, &directory, &driver) {
+                let worker = match (&preparation, &route) {
+                    (Some(frozen), ReportRoute::Ordinary) => {
+                        Some((frozen, frozen.ordinary(&root, &driver)))
+                    }
+                    (Some(frozen), ReportRoute::ExplicitLake) => {
+                        Some((frozen, Command::new(&driver)))
+                    }
+                    _ => None,
+                };
+                if let Some((frozen, command)) = worker {
+                    if let Err(error) = frozen.produce(command, &targets, &directory) {
                         if recovery_needed(&directory).unwrap_or(true) {
                             let _ = temporary.keep();
                             return Err(io::Error::other(format!(
@@ -579,6 +592,32 @@ mod membership_cases;
 
 #[cfg(test)]
 mod admission_tests {
+    #[test]
+    fn explicit_lake_requires_a_selected_runtime_and_exact_driver_bytes() {
+        use super::policy::{report_route, ReportRoute};
+        for selected in [false, true] {
+            for facts in [b"".as_slice(), b"manifest", b" "] {
+                for raw in [
+                    None,
+                    Some(b"lake".as_slice()),
+                    Some(b"direct"),
+                    Some(b""),
+                    Some(b"lake "),
+                    Some(b"Lake"),
+                    Some(b"lake\xff"),
+                ] {
+                    let actual = report_route(selected, facts, raw);
+                    let expected = match (selected, raw, facts) {
+                        (true, Some(b"lake"), _) => ReportRoute::ExplicitLake,
+                        (true, None, b"") => ReportRoute::Ordinary,
+                        _ => ReportRoute::Host,
+                    };
+                    assert_eq!(actual, expected, "{selected} {facts:?} {raw:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn module_segment_boundaries() {
         for (inputs, expected) in [

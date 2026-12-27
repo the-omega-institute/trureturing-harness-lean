@@ -8175,7 +8175,7 @@ fn stage_candidate_before_final_publication() {
         ("cold-resume", "cache\n", true),
         ("concurrent", "upload\ncache\n", true),
         ("report", "upload\ncache\n", true),
-        ("report-resume", "cache\n", true),
+        ("cold-report-resume", "cache\n", true),
         ("created", "create\nupload\ncache\n", true),
         ("resume", "cache\n", true),
         ("final", "upload\ncache\n", true),
@@ -8190,7 +8190,7 @@ fn stage_candidate_before_final_publication() {
         ("cache-unavailable", "upload\ncache\n", true),
     ] {
         let dir = Fixture::new(&format!("stage-{case}"));
-        let report = matches!(case, "report" | "cold-report" | "report-resume");
+        let report = matches!(case, "report" | "cold-report" | "cold-report-resume");
         let suffix = if report { "-report" } else { "" };
         let kind = if report { "report" } else { "compiler" };
         let tag = format!("lean-modules-{source}{suffix}");
@@ -8319,14 +8319,16 @@ fn stage_candidate_before_final_publication() {
         let data = serde_json::to_vec(&index).unwrap();
         let hash = format!("{:x}", Sha256::digest(&data));
         dir.file("plan", plan.to_string());
-        dir.file(
-            "partials",
-            if case == "resume" {
-                String::from("unused")
-            } else {
-                index["shards"].to_string()
-            },
-        );
+        if !cold {
+            dir.file(
+                "partials",
+                if case == "resume" {
+                    String::from("unused")
+                } else {
+                    index["shards"].to_string()
+                },
+            );
+        }
         dir.file("data", &data);
         let receipt = &index["shards"][if split { "child" } else { "one" }];
         let shard = json!({"id":7,"name":receipt["asset"],"label":fingerprint,"state":"uploaded","size":receipt["bytes"],"digest":format!("sha256:{}",receipt["sha256"].as_str().unwrap())});
@@ -8368,7 +8370,7 @@ fn stage_candidate_before_final_publication() {
         }
         if matches!(
             case,
-            "resume" | "final" | "conflict" | "cold-resume" | "report-resume"
+            "resume" | "final" | "conflict" | "cold-resume" | "cold-report-resume"
         ) {
             let mut stored = candidate.clone();
             if case == "conflict" {
@@ -8543,7 +8545,7 @@ echo cache >> writes
         );
         assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
         let expected = match case {
-            "report-resume" => format!("candidate_sha256={hash}\nreport_sha256={hash}\n"),
+            "cold-report-resume" => format!("candidate_sha256={hash}\nreport_sha256={hash}\n"),
             "report" | "cold-report" => format!("report_sha256={hash}\n"),
             "resume" | "final" | "cold-resume" => format!("candidate_sha256={hash}\n"),
             _ => String::new(),

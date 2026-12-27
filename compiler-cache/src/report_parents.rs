@@ -248,6 +248,10 @@ pub(crate) mod runtime {
         })
     }
 
+    pub(crate) fn refresh(reads: &impl ReportReads, run: u64, attempt: u64) -> PinResult<Parent> {
+        session(reads, run, Some(attempt), read_run(reads, run)?)
+    }
+
     fn source_pin(raw: &[u8], digest: &str) -> PinResult<String> {
         let observed = format!("sha256:{:x}", Sha256::digest(raw));
         if !equal_bytes(observed.as_bytes(), digest.as_bytes()) {
@@ -291,7 +295,10 @@ pub(crate) mod runtime {
         Ok(std::str::from_utf8(source)?.to_owned())
     }
 
-    fn recorded_parent_source(reads: &impl ReportReads, run: u64) -> PinResult<Option<String>> {
+    pub(crate) fn recorded_parent_source(
+        reads: &impl ReportReads,
+        run: u64,
+    ) -> PinResult<Option<String>> {
         let name = format!("generation-pin-{run}");
         let mut pin = None;
         for page in reads.pages(&format!("actions/runs/{run}/artifacts?per_page=100"))? {
@@ -398,8 +405,7 @@ pub(crate) mod runtime {
                 Some("session")
                     if current.is_none() && pinned == Some(true) && started.is_none() =>
                 {
-                    let row = read_run(reads, run)?;
-                    current = Some(session(reads, run, Some(attempt), row)?.live);
+                    current = Some(refresh(reads, run, attempt)?.live);
                 }
                 Some("jobs") if started.is_none() => {
                     started = Some(writer_started(reads, run, attempt)?)

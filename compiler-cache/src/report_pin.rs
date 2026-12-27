@@ -223,9 +223,32 @@ pub(crate) mod runtime {
         }
     }
 
-    struct Publisher {
+    pub(crate) struct Publisher {
         github: Github,
         reader: RefCell<Option<Reader>>,
+    }
+
+    impl Publisher {
+        pub(crate) fn new(temp: &Path) -> PinResult<Self> {
+            if !temp.is_absolute() {
+                return Err("expected an absolute runner temporary directory".into());
+            }
+            Ok(Self {
+                github: Github::new(
+                    &env::var("GITHUB_REPOSITORY")?,
+                    &env::var("GITHUB_SERVER_URL")?,
+                    temp,
+                ),
+                reader: RefCell::new(None),
+            })
+        }
+
+        pub(crate) fn finish(self) -> PinResult<()> {
+            if let Some(reader) = self.reader.into_inner() {
+                reader.finish()?;
+            }
+            Ok(())
+        }
     }
 
     impl Reads for Publisher {
@@ -471,21 +494,12 @@ pub(crate) mod runtime {
             requested: requested.to_str().ok_or("invalid backfill commit")?,
             temp: &temp,
         };
-        let reads = Publisher {
-            github: Github::new(
-                &env::var("GITHUB_REPOSITORY")?,
-                &env::var("GITHUB_SERVER_URL")?,
-                &temp,
-            ),
-            reader: RefCell::new(None),
-        };
+        let reads = Publisher::new(&temp)?;
         let result = select(&reads, &run).and_then(|(selection, fresh)| {
             let fields = hints(&reads, &selection, !run.requested.is_empty())?;
             Ok((selection, fresh, fields))
         });
-        if let Some(reader) = reads.reader.into_inner() {
-            reader.finish()?;
-        }
+        reads.finish()?;
         let (selection, fresh, fields) = result?;
         publish(&temp, &output, &selection, fresh, fields)
     }

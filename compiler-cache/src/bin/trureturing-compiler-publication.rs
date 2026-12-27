@@ -57,10 +57,16 @@ mod pin_selection;
 mod pin_transport;
 #[path = "../report_backlog.rs"]
 mod report_backlog;
+#[path = "../report_follow.rs"]
+mod report_follow;
 #[path = "../report_parents.rs"]
 mod report_parents;
 #[path = "../report_pin.rs"]
 mod report_pin;
+#[path = "../report_plan_archive.rs"]
+mod report_plan_archive;
+#[path = "../report_plan_job.rs"]
+mod report_plan_job;
 #[path = "../report_publication.rs"]
 mod report_publication;
 
@@ -729,6 +735,12 @@ fn request<T: DeserializeOwned>() -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
+        [command, source] if command == "follow-compiler-plan" => {
+            Ok(report_follow::runtime::follow(source, io::stdin().lock())?)
+        }
+        [command, source] if command == "compiler-published" => {
+            Ok(report_follow::runtime::published(source)?)
+        }
         [command, root, version, module, admission] if command == "checkout" => {
             Ok(serde_json::to_value(checkout(
                 Path::new(root),

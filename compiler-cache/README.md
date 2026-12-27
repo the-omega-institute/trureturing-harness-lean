@@ -62,6 +62,33 @@ Verus checks retry eligibility, source binding, ordering and output decisions
 over the observations. GitHub responses, archive decoding, subprocess I/O and
 the Actions file writes are checked separately.
 
+## Following a compiler plan
+
+A Report coordinator polls `trureturing-compiler-publication follow-compiler-plan SOURCE`
+with one JSON object on stdin. Start with `{"preferred_run":null,"session":null}`
+or set `preferred_run` to the compiler run selected by the pin. Set
+`TRURETURING_REPORT_PLAN`, `TRURETURING_REPORT_SESSION` and `TRURETURING_REPORT_PHASE`
+to the same installed runtime. Keep the GitHub and runner environment used
+for source selection.
+
+The JSON response has a `state` field. On `reuse`, keep the verified plan.
+On `wait`, clear the session and defer new work. On `replace`, validate the
+returned `plan` against the checkout before saving it and its `session`.
+Pass the entire session back on the next poll and set `preferred_run` to
+its `run`. The session records the consuming attempt, artifact ID and digest.
+If the latest jobs query fails with HTTP 500, 502, 503 or 504, the reader
+can select an inherited plan from the job history.
+
+`trureturing-compiler-publication compiler-published SOURCE` checks the
+compiler release once for the coordinator's pinned source. It returns JSON
+`true` for a published compiler and `false` for a missing or staged release.
+Check the exit status before using either command's response. Neither command
+writes the saved plan, Actions outputs, caches or releases.
+
+Verus checks session reuse, job and artifact selection, archive acceptance
+and completion decisions over the supplied observations. GitHub transport,
+digest computation, decoding and the external reader are tested separately.
+
 ## Report publication checks
 
 Both commands take a source commit on the first-parent chain of protected

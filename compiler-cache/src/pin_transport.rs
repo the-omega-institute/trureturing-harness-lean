@@ -162,6 +162,31 @@ pub(crate) mod runtime {
         sleep: fn(Duration),
     }
 
+    // The plan reader needs the final HTTP status, not a substring from a
+    // transport diagnostic or a JSON error. Keep the CLI diagnostic intact.
+    #[derive(Debug)]
+    struct HttpFailure {
+        status: u16,
+        message: String,
+    }
+
+    impl std::fmt::Display for HttpFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "GitHub read failed (HTTP {}): {}",
+                self.status, self.message
+            )
+        }
+    }
+    impl std::error::Error for HttpFailure {}
+
+    pub(crate) fn http_status(error: &(dyn std::error::Error + 'static)) -> Option<u16> {
+        error
+            .downcast_ref::<HttpFailure>()
+            .map(|failure| failure.status)
+    }
+
     enum Read<'a> {
         Json { optional: bool },
         Asset,
@@ -280,6 +305,17 @@ pub(crate) mod runtime {
                     Reply::Body => return Ok(Some(result)),
                     Reply::Missing => return Ok(None),
                     Reply::Refused => {
+                        if matches!(read, Read::Json { .. })
+                            && output.status.code() == Some(1)
+                            && status >= 400
+                            && message.trim_end().ends_with(&format!("(HTTP {status})"))
+                        {
+                            return Err(HttpFailure {
+                                status,
+                                message: message.trim().into(),
+                            }
+                            .into());
+                        }
                         return Err(format!(
                             "GitHub read failed (HTTP {status}): {}",
                             message.trim()
@@ -546,6 +582,22 @@ pub(crate) mod runtime {
             );
             assert_eq!(client.asset(7)?, b"HTTP/2 404\n\n\x00\xff");
             Ok(())
+        }
+
+        #[test]
+        fn history_requires_a_consistent_terminal_http_failure() {
+            for (exit, message, expected) in [
+                (1, "gh: unavailable (HTTP 503)\n", Some(503)),
+                (1, "HTTP 503 before disconnection", None),
+                (1, "gh: forbidden (HTTP 403)", None),
+                (2, "gh: unavailable (HTTP 503)", None),
+            ] {
+                let client = mock(Path::new("."), move |_, _, _| {
+                    Ok(output(exit, "HTTP/2 503\n\n{}", message))
+                });
+                let err = client.pages("jobs").unwrap_err();
+                assert_eq!(http_status(err.as_ref()), expected);
+            }
         }
 
         #[test]

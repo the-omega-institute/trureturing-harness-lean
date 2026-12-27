@@ -152,7 +152,7 @@ jobs:
           REPLAY_COMMANDS="$inputs/commands" CATALOG_HEAD="$inputs/head" \
           COMPILER_CACHE_PACKAGE="$install_root/trureturing-compiler-cache" \
             cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
-              --ignored --exact installed::catalog installed::compiler_pin installed::report_pin installed::report_publication --nocapture
+              --ignored --exact installed::catalog installed::compiler_pin installed::report_pin installed::report_publication installed::report_follow --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-compiler-cache-${{ matrix.runner }}

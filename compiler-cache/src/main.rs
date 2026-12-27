@@ -1,9 +1,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 mod leaf;
-mod legacy_seed;
 mod module_settings;
-mod observer_io;
 mod policy;
 mod shard;
 
@@ -266,53 +264,6 @@ fn main() -> std::process::ExitCode {
         .map(std::path::PathBuf::from)
         .collect();
     let result = match paths.as_slice() {
-        [command, root, state, args @ ..]
-            if matches!(
-                command.to_str(),
-                Some("actions-shard-restore-plan" | "actions-shard-install")
-            ) =>
-        {
-            if !matches!(state.to_str(), Some("complete" | "resume")) {
-                eprintln!("expected complete or resume shard state");
-                return std::process::ExitCode::from(2);
-            }
-            let result = if command.as_os_str() == "actions-shard-install" {
-                legacy_seed::runtime::checkout_install(root, state, args)
-            } else {
-                legacy_seed::runtime::checkout_plan(root, state, args)
-            };
-            match result {
-                Ok(status) => return status,
-                Err(error) => {
-                    eprintln!("Actions shard {}: {error}", command.display());
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-        }
-        [command, root, state] if command.as_os_str() == "actions-shard-identity" => {
-            if !matches!(state.to_str(), Some("complete" | "resume")) {
-                eprintln!("expected complete or resume shard state");
-                return std::process::ExitCode::from(2);
-            }
-            match legacy_seed::runtime::checkout_identity(root, state) {
-                Ok(identity) => println!("{identity}"),
-                Err(error) => {
-                    eprintln!("Actions shard identity: {error}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-            Ok(())
-        }
-        [command, index] if command.as_os_str() == "legacy-seed-key" => {
-            match legacy_seed::runtime::validate(index) {
-                Ok(key) => println!("{key}"),
-                Err(error) => {
-                    eprintln!("legacy seed: {error}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-            Ok(())
-        }
         [command, root, name] if command.as_os_str() == "leaf-input" => {
             let resolved = serde_json::from_reader(std::io::stdin().lock())
                 .map_err(Box::<dyn Error>::from)

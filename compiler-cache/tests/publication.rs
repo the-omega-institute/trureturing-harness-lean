@@ -1082,34 +1082,6 @@ fn cold_support_skips_an_absent_compile_action() {
 }
 
 #[test]
-fn invalid_source_cannot_replace_a_previous_preparation() {
-    let root = std::env::temp_dir().join(format!("pr-invalid-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&root).unwrap();
-    // A failed source check returns before the material observer can replace
-    // the previous preparation, even when its package is unavailable.
-    let previous = root.join("issued-preparation");
-    fs::create_dir(&previous).unwrap();
-    fs::write(previous.join("preparation.json"), b"previous").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
-        .arg("pack-preparation")
-        .arg(&root)
-        .arg(&previous)
-        .env("PR_SOURCE", "{}")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(
-        out.stderr,
-        b"PR_CACHE_ERROR invalid source identity fields\n"
-    );
-    assert_eq!(
-        fs::read(previous.join("preparation.json")).unwrap(),
-        b"previous"
-    );
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn catalog_requires_no_python_and_never_creates_on_interruption() {
     use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("catalog-{}", uuid::Uuid::new_v4()));

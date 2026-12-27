@@ -92,24 +92,6 @@ checkout supplies its registered Lake workspace and build launcher.
 
 For a prebuilt protected verification source, `trureturing-compiler-publication publish-verified-indexed REPOSITORY SOURCE_REF SOURCE_SHA` writes a v5 indexed snapshot or v6 physical volumes. The consuming checkout supplies its pinned Lake packer, authenticated GitHub transport, locks, scoped restore and full restore. The Rust writer admits the draft locator, checks the scoped byte count and file comparisons and requires successful full installation before promotion. It accepts predecessor retirement for a read-back physical publication, then the host verifies the predecessor's namespace and ownership. Build-and-publish and unindexed operations retain their existing entry.
 
-`trureturing-compiler-cache actions-shard-restore-plan ROOT STATE --index FILE`
-reads the snapshot and selects the entries requested by the actual restore
-action. Omitting targets restores the project entries. Passing an empty
-`--targets-file` selects nothing. A nonempty file or repeated `--target`
-options select matching groups from the observed Lean import closure and the
-registered extras. The command returns the address map consumed by the cache
-transport.
-
-`trureturing-compiler-cache actions-shard-identity ROOT STATE` reads the
-complete or resume binding and owner for the Actions shard restore. The
-checkpoint wire observer reads Lake configuration, the Git checkout, the
-runner environment and the independently registered Inspector workspace. Rust
-selects the runtime and historical fields and hashes their canonical wire
-encoding. The result contains the material prefix, snapshot prefix, legacy
-prefix and producer owner consumed by the cache action.
-
-`trureturing-compiler-cache legacy-seed-key INDEX` reads a complete historical Actions shard index and prints its snapshot key. It validates the owner, group hashes, module membership, and required artifact inventory. The action uses the key to match a cache entry before checking its publisher and fetching payloads. The original v1 and runtime-bound v2 addresses use Python’s canonical JSON encoding. A rejected index exits 1.
-
 The protected plan and writer retry use
 `trureturing-compiler-publication check-staged-compiler --repository ROOT --plan PLAN`.
 The plan is the caller's saved module plan. ROOT is the compiler checkout and the
@@ -201,62 +183,3 @@ The Omega batch restores selected targets with `restore-published-compiler`.
 On a pull request, `--lake-seed` requests the Lake products for that selection.
 The fetch command separately uses the current reader in `lib/lake-seed` for
 approved production and exact non-indexed candidate requests.
-
-## Bind a PR preparation to its producer
-
-`trureturing-compiler-publication preparation-context ROOT prepare` checks the
-producer workflow dispatch, Git checkout, synthetic merge parents, protected
-target history, PR head and label, and the original PR workflow run and
-attempt. It reads the dispatch identity from `PR_SOURCE` and the checkout and
-workflow variables supplied by GitHub Actions. On success it prints a JSON
-object containing the source identity and verified producer runtime. Rejected
-inputs exit 2 with a `PR_CACHE_ERROR` diagnostic.
-
-Use `pack` for the same check after the producer has run. That operation
-accepts a matching merged PR and permits the preparation label to have been
-removed.
-
-The Rust command invokes `gh api` directly with closed stdin. Each request
-has its own 60 seconds from spawn to successful exit and both output streams
-closing. This limit is independent of the Release operation budget. A
-nonzero exit preserves the trimmed stderr diagnostic. A timeout preserves
-diagnostics read so far and reports the timeout, even if a helper holds a
-pipe after `gh` exits. On timeout, SIGINT or SIGTERM, the supervisor kills
-the request process group and waits for its direct child. It then propagates
-a received signal. A failed check stops before the packer can replace an
-existing preparation.
-
-Verus covers the deadline comparison, the decision to decode a completed
-reply, PR eligibility and source attempt selection. Process and pipe state,
-the clock, Git, GitHub replies and JSON decoding are external observations.
-The pack material observer and the separate adoption command still use
-Python 3.
-
-### Pack the native PR preparation
-
-Run `trureturing-compiler-publication pack-preparation ROOT DIRECTORY` for a
-native preparation. Add `--anchor SHA` to prepare registered project shards
-and the native dependency archive. An optional `--previous-index FILE` reuses
-the layout from the same protected target. The component calls the same Rust
-source validator as `preparation-context ROOT pack`.
-
-The Rust decisions check the build-work observation, native directories,
-fixed anchor and prior target. The component's pinned Lake inventory and
-archive codec read the checkout, gather registered files and produce the
-historical index and payload formats. The command writes the artifact name and
-path to the Action output and prints the packed receipt. A rejected source,
-work observation or prior index leaves the previous preparation intact.
-
-### Adopt a PR preparation
-
-Use `trureturing-compiler-publication adopt-preparation ROOT` on the PR head
-or its actual merge. The command reads the Actions event and validates the
-checkout, PR, target branch, source run, producer attempt, artifact identity,
-and registered native inputs. It clears the earlier adoption marker before
-looking up a preparation. A missing or incompatible preparation produces an
-`adopted=false` output. Accepted material restores the cache directories and
-writes the adoption receipt. Invalid input exits 2.
-
-Pass `--cache-action NODE ACTION` to include sharded preparations. Earlier
-sharded artifacts can use this Action to fetch referenced material. The
-`--require-pr-opt-in` option checks the live opt-in label on a PR checkout.

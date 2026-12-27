@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/282-approved-release-seed, feature/284-candidate-release-restore, feature/protected-production-v4-fetch, feature/actions-shard-restore-identity, feature/actions-shard-restore-plan]
+    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/legacy-complete-seed-index, feature/staged-compiler-publication-check, feature/compiler-cache-release-checkpoints, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/282-approved-release-seed, feature/284-candidate-release-restore, feature/protected-production-v4-fetch]
   push:
     branches: [dev]
 permissions:
@@ -61,7 +61,6 @@ jobs:
             cargo test --locked --all-targets
           )
           python3 -B compiler-cache/tests/admission.py "$CHRONO_CACHE" compiler-cache/target/release/trureturing-compiler-cache
-          python3 -B compiler-cache/tests/legacy_seed.py compiler-cache/target/release/trureturing-compiler-cache legacy-seed-key
       - name: Verify the production compiler and report entry points
         if: matrix.runner != 'ubuntu-24.04-arm'
         run: |
@@ -88,7 +87,6 @@ jobs:
           issued="$stage/trureturing-compiler-cache"
           test "$(cat "$issued/SOURCE_COMMIT")" = a0254e68a576c02faebd7299344d2fe224f1cb0f
           mv "$issued/lib/publication" publication-observations
-          mv "$issued/lib/checkpoint" checkpoint-observations
           mv "$issued/lib/lake-seed/3965a19507e1736dfd1a6239cd9b0d0b4c12df32" lake-seed-observations
           (
             cd lake-seed-observations
@@ -112,12 +110,6 @@ jobs:
             mkdir -p "$package/lib/publication/$(dirname "$path")"
             cp "publication-observations/$path" "$package/lib/publication/$path"
           done < "$inputs"
-          checkpoint_inputs="$GITHUB_WORKSPACE/compiler-cache/checkpoint-inputs.sha256"
-          (cd checkpoint-observations && shasum -a 256 --check "$checkpoint_inputs")
-          while read -r digest path; do
-            mkdir -p "$package/lib/checkpoint/$(dirname "$path")"
-            cp "checkpoint-observations/$path" "$package/lib/checkpoint/$path"
-          done < "$checkpoint_inputs"
           compiler-cache/target/release/trureturing-compiler-publication --package-lake-seed lake-seed-observations "$package/lib/lake-seed"
           install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-compiler-publication,trureturing-report-admission,trureturing-lean-cache-fetch} "$package/bin/"
           "$package/bin/trureturing-lean-cache-fetch" --package-scripts "$package/bin"
@@ -129,15 +121,7 @@ jobs:
               cargo test --locked --test staged_compiler -- --ignored
           )
           COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
-            --test package_replays -- --ignored --exact installed::preparation_adoption_help
-          COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
             --test package_replays -- --ignored --exact installed::approved_seed
-          COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
-            --test package_replays -- --ignored --exact installed::actions_shard_identity
-          COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
-            --test package_replays -- --ignored --exact installed::actions_shard_plan
-          COMPILER_CACHE_PACKAGE="$package" cargo test --locked --manifest-path compiler-cache/Cargo.toml \
-            --test package_replays -- --ignored --exact installed::actions_shard_install
           tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
       - name: Replay the packaged checkpoint commands with pinned Lean
         env:
@@ -167,8 +151,6 @@ jobs:
           install_root="$RUNNER_TEMP/sparse-install"
           mkdir -p "$install_root"
           tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
-          COMPILER_CACHE_PACKAGE="$install_root/trureturing-compiler-cache" \
-            cargo test --locked --manifest-path compiler-cache/Cargo.toml --test pr_preparation
           COMPILER_CACHE_PACKAGE="$install_root/trureturing-compiler-cache" COMPILER_CACHE_SOURCE="$PACKAGE_SOURCE" \
             cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
               --ignored --exact installed::sparse --nocapture

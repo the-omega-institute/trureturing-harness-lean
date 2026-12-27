@@ -27,10 +27,6 @@ unicode-general-category = "1"
 libc = "0.2"
 
 [[test]]
-name = "pr_preparation"
-harness = false
-
-[[test]]
 name = "package_commands"
 path = "tests/fixtures/package_commands.rs"
 harness = false

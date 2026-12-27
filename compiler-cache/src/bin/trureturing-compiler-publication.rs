@@ -82,15 +82,6 @@ mod module_page;
 #[path = "../custom_v4.rs"]
 mod custom_v4;
 
-#[path = "../preparation_adopt.rs"]
-mod preparation_adopt;
-
-#[path = "../preparation_pack.rs"]
-mod preparation_pack;
-
-#[path = "../pr_preparation.rs"]
-mod pr_preparation;
-
 #[path = "../public_preflight.rs"]
 mod public_preflight;
 
@@ -177,10 +168,6 @@ mod cold_support;
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/publication.rs"]
 mod publication_fixtures;
-
-#[cfg(verus_keep_ghost)]
-#[path = "../../tests/pr_preparation.rs"]
-mod pr_preparation_fixtures;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/staged_compiler.rs"]
@@ -1069,39 +1056,6 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "module-request" || arg == "module-result")
     {
         return module_publication::runtime::run(&args);
-    }
-    if args.first().is_some_and(|arg| arg == "adopt-preparation") {
-        return match preparation_adopt::runtime::run(&args[1..]) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::from(2),
-            Err(error) => {
-                eprintln!("PR_CACHE_ERROR {error}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    if args.first().is_some_and(|arg| arg == "pack-preparation") {
-        return match preparation_pack::runtime::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("PR_CACHE_ERROR {error}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    if let [command, root, mode] = args.as_slice() {
-        if command == "preparation-context" {
-            return match pr_preparation::runtime::context(Path::new(root), mode) {
-                Ok(record) => {
-                    println!("{record}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("PR_CACHE_ERROR {error}");
-                    ExitCode::from(2)
-                }
-            };
-        }
     }
     if let [op, requested, observed] = args.as_slice() {
         if op == "--match-approved-producer" {

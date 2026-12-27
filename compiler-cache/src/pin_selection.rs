@@ -62,6 +62,19 @@ enum Admission {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action is Accept) == (valid == Some(true) || (valid is None && !required)),
+    (action is Skip) == (valid is None && required),
+    (action is Reject) == (valid == Some(false)),
+))]
+fn receipt_status(required: bool, valid: Option<bool>) -> Admission {
+    match valid {
+        Some(false) => Admission::Reject,
+        None if required => Admission::Skip,
+        _ => Admission::Accept,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
     (action is Accept) == (tag@ == expected@ && draft == Some(false) && prerelease == Some(false)),
     (action is Skip) == (tag@ == expected@ && (draft == Some(true)
         || (draft == Some(false) && prerelease == Some(true)))),
@@ -653,14 +666,19 @@ pub(crate) mod runtime {
             report,
         );
         if check_receipt(report, required) {
-            if let Some(receipt) = uploaded(assets, RECEIPT)? {
+            let valid = if let Some(receipt) = uploaded(assets, RECEIPT)? {
                 let evidence =
                     serde_json::to_vec(&json!({"index_digest": index["digest"], "version": tag}))?;
-                if !authentic(receipt, &evidence) {
+                Some(authentic(receipt, &evidence))
+            } else {
+                None
+            };
+            match receipt_status(required, valid) {
+                Admission::Reject => {
                     return Err(format!("promotion differs from its index for {tag}").into());
                 }
-            } else if required {
-                return Ok(None);
+                Admission::Skip => return Ok(None),
+                Admission::Accept => (),
             }
         }
         Ok(Some(read_asset(reads, index)?))

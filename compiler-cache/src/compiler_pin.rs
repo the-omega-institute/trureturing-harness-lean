@@ -11,6 +11,16 @@ fn protected_tip(protected: bool, tip: &[u8]) -> bool {
     protected && commit_id(tip)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(fits => ensures
+    fits == (limit is None || prior as int + length as int <= limit->Some_0 as int)
+))]
+fn fits_file_limit(prior: u64, length: usize, limit: Option<u64>) -> bool {
+    match limit {
+        None => true,
+        Some(max) => prior <= max && (length as u64) <= max - prior,
+    }
+}
+
 enum Start {
     Choose,
     Skip,
@@ -239,10 +249,21 @@ pub(crate) mod runtime {
         Ok(fs::read_to_string(file)?.trim().to_owned())
     }
 
+    // Exceeding RLIMIT_FSIZE can terminate the process before write_all
+    // returns an error, leaving a partial Actions field or source pin.
+    fn check_size(prior: u64, data: &str) -> std::io::Result<()> {
+        use rustix::process::{Resource, getrlimit};
+        if !super::fits_file_limit(prior, data.len(), getrlimit(Resource::Fsize).current) {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(())
+    }
+
     // The runner consumes the step's command file even after a failed step.
     // Keep any earlier outputs and retract an incomplete set of pin fields.
     pub(crate) fn append(output: &mut fs::File, fields: &str) -> std::io::Result<()> {
         let prior = output.metadata()?.len();
+        check_size(prior, fields)?;
         if let Err(error) = output.write_all(fields.as_bytes()) {
             output.set_len(prior)?;
             return Err(error);
@@ -256,6 +277,8 @@ pub(crate) mod runtime {
             append(&mut output, fields)?;
             return Ok(());
         };
+        let line = format!("{source}\n");
+        check_size(0, &line)?;
         let dir = run.temp.join("pin");
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => (),
@@ -273,7 +296,9 @@ pub(crate) mod runtime {
             .write(true)
             .mode(0o600)
             .open(&file)?;
-        if let Err(error) = writeln!(target, "{source}").and_then(|()| append(&mut output, fields))
+        if let Err(error) = target
+            .write_all(line.as_bytes())
+            .and_then(|()| append(&mut output, fields))
         {
             fs::remove_file(file)?;
             return Err(error.into());

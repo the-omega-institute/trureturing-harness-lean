@@ -82,7 +82,7 @@ fn publication(path: &str, case: &str) -> Value {
     record("release");
     let (name, label) = match case {
         "report-staged" => ("candidate-index.json", ""),
-        "report-receipt" | "report-marker" => ("index.json", ""),
+        "report-receipt" | "report-marker" | "report-unconfirmed" => ("index.json", ""),
         _ if suffix.is_empty() => ("index.json", "verified-compiler-index"),
         _ => ("index.json", "verified-report-index"),
     };

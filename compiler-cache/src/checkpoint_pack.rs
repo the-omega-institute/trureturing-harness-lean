@@ -326,7 +326,6 @@ pub(crate) mod runtime {
             owner_matches,
             groups.len(),
             entries.as_object().unwrap().len(),
-            false,
         ) {
             return Err(if owner_matches {
                 "cold Release checkpoint contains no verified shard material"

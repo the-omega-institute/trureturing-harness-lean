@@ -3,17 +3,16 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures allowed == (
-    protected && integration && scenario && writes && (push || dispatch)
+    protected && integration && scenario && writes && dispatch
 )))]
 pub fn authorize(
     protected: bool,
     integration: bool,
     scenario: bool,
     writes: bool,
-    push: bool,
     dispatch: bool,
 ) -> bool {
-    protected && integration && scenario && writes && (push || dispatch)
+    protected && integration && scenario && writes && dispatch
 }
 
 #[cfg(verus_keep_ghost)]
@@ -99,21 +98,16 @@ pub fn predecessor(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures allowed == (
-    authorized && index_matches && requested == verified && (restoring || requested > 0)
+    authorized && index_matches && requested == verified && requested > 0
 )))]
-pub fn commit(
-    authorized: bool,
-    index_matches: bool,
-    requested: usize,
-    verified: usize,
-    restoring: bool,
-) -> bool {
-    authorized && index_matches && requested == verified && (restoring || requested > 0)
+pub fn commit(authorized: bool, index_matches: bool, requested: usize, verified: usize) -> bool {
+    authorized && index_matches && requested == verified && requested > 0
 }
 
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::{authorize, earlier, predecessor};
+    use crate::publication_policy::{approved_producer, commit_id, lowercase_hex};
     use crate::{
         checkpoint_archive::runtime::restore, checkpoint_binding::runtime::binding,
         checkpoint_index::runtime::read, checkpoint_pack::runtime::pack, progress::runtime::guard,
@@ -136,43 +130,17 @@ pub mod runtime {
         env::var(name).unwrap_or_default()
     }
 
-    fn branch_suffix(value: &str, prefix: &str) -> bool {
-        value.strip_prefix(prefix).is_some_and(|suffix| {
-            !suffix.is_empty()
-                && suffix
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._/-".contains(&c))
-        })
-    }
-
-    fn hex(value: &str, len: usize) -> bool {
-        value.len() == len
-            && value
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    }
-
     fn decimal(value: &str) -> bool {
         !value.starts_with('0') && !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
-    }
-
-    fn manual() -> bool {
-        let reference = env("STRATALINT_CACHE_SOURCE_REF");
-        let source = env("STRATALINT_CACHE_SOURCE_COMMIT");
-        env("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            && env("STRATALINT_CACHE_SOURCE_VALIDATED") == "true"
-            && (reference == "refs/heads/dev"
-                || branch_suffix(&reference, "refs/heads/integration-"))
-            && reference == env("GITHUB_REF")
-            && hex(&source, 40)
-            && source != "0".repeat(40)
-            && source == env("STRATALINT_CACHE_CHECKED_OUT_SHA")
     }
 
     fn entries(record: &Value, restoring: bool) -> Result<BTreeMap<String, String>> {
         let mut selected: BTreeMap<String, String> =
             serde_json::from_value(record["entries"].clone())?;
-        if selected.values().any(|value| !hex(value, 64)) {
+        if selected
+            .values()
+            .any(|value| !lowercase_hex(value.as_bytes(), 64))
+        {
             return Err("invalid checkpoint digest".into());
         }
         if restoring {
@@ -259,8 +227,7 @@ pub mod runtime {
             let key = key.to_str().ok_or("invalid checkpoint flag")?;
             if !matches!(
                 key,
-                "--repository"
-                    | "--state"
+                "--state"
                     | "--artifact-directory"
                     | "--index"
                     | "--anchor"
@@ -275,18 +242,17 @@ pub mod runtime {
         if value("--state") != Some("resume") {
             return Err("expected --state resume".into());
         }
-        let root = flags
-            .get("--repository")
-            .map(PathBuf::from)
-            .unwrap_or(env::current_dir()?)
-            .canonicalize()?;
+        if restoring && (flags.contains_key("--anchor") || flags.contains_key("--index")) {
+            return Err("checkpoint restore reads the artifact index".into());
+        }
+        let root = env::current_dir()?.canonicalize()?;
         let artifact = std::path::absolute(
             flags
                 .get("--artifact-directory")
                 .ok_or("missing checkpoint directory")?,
         )?;
         let anchor = value("--anchor").unwrap_or_default();
-        if !restoring && !hex(anchor, 40) {
+        if !restoring && !commit_id(anchor.as_bytes()) {
             return Err("checkpoint packing requires a fixed dev history anchor".into());
         }
         let index = if restoring {
@@ -294,14 +260,24 @@ pub mod runtime {
         } else {
             flags.get("--index").map(std::path::absolute).transpose()?
         };
+        if index.is_none()
+            && (flags.contains_key("--previous-run") || flags.contains_key("--previous-attempt"))
+        {
+            return Err("checkpoint continuation requires an index".into());
+        }
         let previous_attempt = value("--previous-attempt").unwrap_or_default();
         if index.is_some() && !decimal(previous_attempt) {
             return Err("prior checkpoint requires its producing attempt".into());
         }
         let reference = env("GITHUB_REF");
         let scenario = env("STRATALINT_SHARD_VERIFICATION");
-        let manual = manual();
-        let dispatch = manual
+        let source = env("STRATALINT_CACHE_SOURCE_COMMIT");
+        let dispatch = env("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            && env("STRATALINT_CACHE_SOURCE_VALIDATED") == "true"
+            && env("STRATALINT_CACHE_SOURCE_REF") == reference
+            && commit_id(source.as_bytes())
+            && source != "0".repeat(40)
+            && source == env("STRATALINT_CACHE_CHECKED_OUT_SHA")
             && env("GITHUB_WORKFLOW_REF")
                 == format!(
                     "{}/.github/workflows/ci-publication-verify.yml@{}",
@@ -320,7 +296,6 @@ pub mod runtime {
                 }),
             matches!(scenario.as_str(), "release-none" | "release-partial"),
             env("STRATALINT_CACHE_WRITES") == "true",
-            env("GITHUB_EVENT_NAME") == "push",
             dispatch,
         );
         if !allowed {
@@ -334,13 +309,14 @@ pub mod runtime {
             .map(std::path::absolute)
             .transpose()?;
         let _installation = installation_guard(&root)?;
-        // The command runs in its own process. The shared graph reader resolves
-        // Git, Lean and registered source paths from the selected checkout.
-        env::set_current_dir(&root)?;
         let identity = binding(&root)?;
         let run = env("GITHUB_RUN_ID");
         let attempt = env("GITHUB_RUN_ATTEMPT");
-        if identity["verification"] != json!({"scenario":scenario,"run":run})
+        let head = identity["source_commit"]
+            .as_str()
+            .ok_or("missing checkpoint HEAD")?;
+        if !approved_producer(source.as_bytes(), head.as_bytes())
+            || identity["verification"] != json!({"scenario":scenario,"run":run})
             || !decimal(&attempt)
             || !decimal(&run)
         {
@@ -348,8 +324,8 @@ pub mod runtime {
         }
         let owner =
             json!({"run":run,"attempt":attempt,"ref":reference,"commit":identity["source_commit"]});
-        let previous_run = value("--previous-run").unwrap_or(&run);
         let prior = if let Some(index) = index {
+            let previous_run = value("--previous-run").ok_or("missing previous run")?;
             let mut prior_binding = identity.clone();
             prior_binding["verification"]["run"] = json!(previous_run);
             let mut prior_owner = owner.clone();
@@ -364,7 +340,7 @@ pub mod runtime {
                     !entries(&record, false)?.is_empty(),
                     previous_run == run,
                     earlier(previous_attempt.as_bytes(), attempt.as_bytes()),
-                    manual,
+                    dispatch,
                 )
             {
                 return Err("cold Release checkpoint has a different run or attempt".into());

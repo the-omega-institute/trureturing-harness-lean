@@ -20,11 +20,6 @@ fn catalog_sources() -> [&'static [u8]; 2] {
 mod catalog;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn checkpoint_driver() -> &'static [u8] {
-    include_bytes!("checkpoint.py")
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn sparse_drivers() -> [(&'static str, &'static [u8]); 2] {
     [
         ("sparse_package.py", include_bytes!("sparse_package.py")),
@@ -573,8 +568,182 @@ cat headers.json
     #[test]
     #[ignore = "requires the assembled compiler package and pinned Lake"]
     fn checkpoint() {
-        Drivers::stage("checkpoint", &[("checkpoint.py", checkpoint_driver())])
-            .run("checkpoint.py", &[publication()]);
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = shard_checkout("checkpoint");
+        let root = &fixture.0;
+        for (dir, name, build) in [
+            ("Reg", "reg", "../.lake/build/reg"),
+            (
+                "tools/lean-inspector-reg",
+                "inspectorReg",
+                "../../.lake/build/regInspector",
+            ),
+            (
+                "tools/lean-inspector-interface",
+                "interface",
+                "../../.lake/build/interface",
+            ),
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(
+                root.join(dir).join("lakefile.toml"),
+                format!("name = \"{name}\"\nbuildDir = \"{build}\"\n"),
+            )
+            .unwrap();
+        }
+        fs::create_dir(root.join("D5")).unwrap();
+        fs::write(root.join("D5/A.lean"), "def a := 1\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["add", "D5", "Reg", "tools"]);
+        git(&[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "checkpoint sources",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        let build = root.join(".lake/build");
+        let module = build.join("lib/lean/D5/A.olean");
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        assert!(
+            Command::new("lean")
+                .current_dir(root)
+                .arg("-o")
+                .arg(&module)
+                .arg("D5/A.lean")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let compiled = fs::read(&module).unwrap();
+        assert!(!compiled.is_empty());
+        let extra = build.join("lib/fixture.bin");
+        fs::write(&extra, b"progress").unwrap();
+        fs::set_permissions(&extra, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let output = root.join("outputs");
+        let repo = "the-omega-institute/trureturing";
+        let branch = "refs/heads/integration-ci-checkpoint-tests";
+        let command = |run: &str, attempt: &str, op: &str, directory: &str| {
+            let mut cmd = Command::new(publication());
+            cmd.current_dir(root).env_clear();
+            for key in ["PATH", "HOME", "ELAN_HOME"] {
+                if let Some(value) = env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            cmd.env("GITHUB_RUN_ID", run)
+                .env("GITHUB_RUN_ATTEMPT", attempt)
+                .env("GITHUB_REPOSITORY", repo)
+                .env("GITHUB_REF", branch)
+                .env("GITHUB_REF_PROTECTED", "true")
+                .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+                .env(
+                    "GITHUB_WORKFLOW_REF",
+                    format!("{repo}/.github/workflows/ci-publication-verify.yml@{branch}"),
+                )
+                .env("STRATALINT_CACHE_SOURCE_REF", branch)
+                .env("STRATALINT_CACHE_SOURCE_COMMIT", &commit)
+                .env("STRATALINT_CACHE_CHECKED_OUT_SHA", &commit)
+                .env("STRATALINT_CACHE_SOURCE_VALIDATED", "true")
+                .env("STRATALINT_CACHE_WRITES", "true")
+                .env("STRATALINT_SHARD_VERIFICATION", "release-none")
+                .env("GITHUB_OUTPUT", &output)
+                .args([op, "--state", "resume", "--artifact-directory", directory]);
+            cmd
+        };
+        let check = |cmd: &mut Command, expected| {
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(expected), "{cmd:?} {out:?}");
+        };
+        let index = |dir: &str| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(root.join(dir).join("index.json")).unwrap()).unwrap()
+        };
+        let pack = ["--anchor", &commit];
+        let previous = ["--previous-run", "17", "--previous-attempt", "1"];
+        check(command("17", "1", "checkpoint-pack", "first").args(pack), 0);
+        let first = index("first");
+        assert_eq!(first["binding"]["source_commit"], commit);
+        assert_eq!(first["entries"].as_object().unwrap().len(), 2);
+        let restore = |attempt: &str| {
+            let mut cmd = command("17", attempt, "checkpoint-restore", "first");
+            cmd.args(previous);
+            cmd
+        };
+        fs::write(&module, b"local").unwrap();
+        let wrong = "b".repeat(40);
+        check(&mut restore("1"), 1);
+        check(restore("2").env("GITHUB_EVENT_NAME", "push"), 1);
+        check(restore("2").env("GITHUB_REF_PROTECTED", "false"), 1);
+        check(
+            restore("2")
+                .env("STRATALINT_CACHE_SOURCE_COMMIT", &wrong)
+                .env("STRATALINT_CACHE_CHECKED_OUT_SHA", &wrong),
+            1,
+        );
+        assert_eq!(fs::read(&module).unwrap(), b"local");
+        let digest = first["entries"]["extras"].as_str().unwrap();
+        let payload = root.join(format!("first/payload/{digest}.tar.gz"));
+        let bytes = fs::read(&payload).unwrap();
+        fs::remove_file(&payload).unwrap();
+        check(&mut restore("2"), 1);
+        fs::write(&payload, b"damaged").unwrap();
+        check(&mut restore("2"), 1);
+        assert_eq!(fs::read(&module).unwrap(), b"local");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "available=2\n");
+
+        fs::write(payload, bytes).unwrap();
+        fs::remove_dir_all(&build).unwrap();
+        check(&mut restore("2"), 0);
+        assert_eq!(fs::read(&module).unwrap(), compiled);
+        assert_eq!(
+            fs::metadata(&extra).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        fs::remove_dir_all(root.join("first/payload")).unwrap();
+        fs::write(&extra, b"more progress").unwrap();
+        check(
+            command("17", "2", "checkpoint-pack", "next")
+                .args(pack)
+                .args(["--index", "first/index.json"])
+                .args(previous),
+            0,
+        );
+        assert_eq!(index("next")["owner"]["attempt"], "2");
+        fs::remove_dir_all(&build).unwrap();
+        check(
+            command("18", "1", "checkpoint-restore", "next").args([
+                "--previous-run",
+                "17",
+                "--previous-attempt",
+                "2",
+            ]),
+            0,
+        );
+        assert_eq!(fs::read(&module).unwrap(), compiled);
+        assert_eq!(fs::read(&extra).unwrap(), b"more progress");
+        assert_eq!(
+            fs::read_to_string(output).unwrap(),
+            "available=2\n".repeat(4)
+        );
     }
 
     #[test]

@@ -38,20 +38,40 @@ fn direct_tag(kind: &[u8], sha: &[u8], source: &[u8]) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(needed => ensures
     needed == (!(marker is Some && marker->Some_0@ == source@)
-        && label@ != "verified-compiler-index".spec_bytes())
+        && label@ != (if report { "verified-report-index".spec_bytes() } else { "verified-compiler-index".spec_bytes() }))
 ))]
-fn needs_receipt(marker: Option<&[u8]>, source: &[u8], label: &[u8]) -> bool {
+fn needs_receipt(marker: Option<&[u8]>, source: &[u8], label: &[u8], report: bool) -> bool {
     let marked = match marker {
         Some(sha) => equal_bytes(sha, source),
         None => false,
     };
-    !marked && !verified_index("index.json".as_bytes(), label, false)
+    !marked && !verified_index("index.json".as_bytes(), label, report)
+}
+
+// Report consumers must also authenticate a receipt supplied alongside a
+// verified index. A labeled compiler index is already authoritative.
+#[cfg_attr(verus_keep_ghost, verus_spec(read => ensures read == (report || required)))]
+fn check_receipt(report: bool, required: bool) -> bool {
+    report || required
 }
 
 enum Admission {
     Accept,
     Skip,
     Reject,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    (action is Accept) == (valid == Some(true) || (valid is None && !required)),
+    (action is Skip) == (valid is None && required),
+    (action is Reject) == (valid == Some(false)),
+))]
+fn receipt_status(required: bool, valid: Option<bool>) -> Admission {
+    match valid {
+        Some(false) => Admission::Reject,
+        None if required => Admission::Skip,
+        _ => Admission::Accept,
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
@@ -487,14 +507,20 @@ pub(crate) mod runtime {
 
     type Rows = BTreeMap<String, Value>;
 
-    fn marker_source(reads: &impl Reads) -> PinResult<Option<String>> {
-        let refs = reads.api("git/matching-refs/heads/lean-modules-published")?;
+    pub(crate) fn marker_source(reads: &impl Reads, report: bool) -> PinResult<Option<String>> {
+        let name = if report {
+            "heads/lean-modules-published-report"
+        } else {
+            "heads/lean-modules-published"
+        };
+        let refs = reads.api(&format!("git/matching-refs/{name}"))?;
+        let expected = format!("refs/{name}");
         let mut marker = None;
-        for row in refs.as_array().ok_or("invalid compiler marker refs")? {
-            if field(row, "ref")? == "refs/heads/lean-modules-published" {
+        for row in refs.as_array().ok_or("invalid publication marker refs")? {
+            if field(row, "ref")? == expected {
                 let sha = field(&row["object"], "sha")?;
                 if marker.is_some() || !commit_id(sha.as_bytes()) {
-                    return Err("expected one lowercase 40-hex compiler marker".into());
+                    return Err("expected one lowercase 40-hex publication marker".into());
                 }
                 marker = Some(sha.to_owned());
             }
@@ -524,7 +550,7 @@ pub(crate) mod runtime {
         value.as_str().unwrap_or_default().as_bytes()
     }
 
-    fn exact_release(
+    pub(crate) fn exact_release(
         reads: &impl Reads,
         tag: &str,
         source: &str,
@@ -563,7 +589,7 @@ pub(crate) mod runtime {
         Ok(assets)
     }
 
-    fn uploaded<'a>(assets: &'a Rows, name: &str) -> PinResult<Option<&'a Value>> {
+    pub(crate) fn uploaded<'a>(assets: &'a Rows, name: &str) -> PinResult<Option<&'a Value>> {
         let Some(row) = assets.get(name) else {
             return Ok(None);
         };
@@ -620,33 +646,42 @@ pub(crate) mod runtime {
         }
     }
 
-    fn promoted_index(
+    // Report receipts, when present, bind the index even after the label is set.
+    pub(crate) fn promoted_index(
         reads: &impl Reads,
         tag: &str,
         source: &str,
         assets: &Rows,
         marker: Option<&str>,
-    ) -> PinResult<Option<Document>> {
+        report: bool,
+    ) -> PinResult<Option<Value>> {
         let Some(index) = uploaded(assets, INDEX_ASSET)? else {
             uploaded(assets, CANDIDATE)?;
             return Ok(None);
         };
-        if needs_receipt(
+        let required = needs_receipt(
             marker.map(str::as_bytes),
             source.as_bytes(),
             bytes(&index["label"]),
-        ) {
-            let Some(receipt) = uploaded(assets, RECEIPT)? else {
-                return Ok(None);
+            report,
+        );
+        if check_receipt(report, required) {
+            let valid = if let Some(receipt) = uploaded(assets, RECEIPT)? {
+                let evidence =
+                    serde_json::to_vec(&json!({"index_digest": index["digest"], "version": tag}))?;
+                Some(authentic(receipt, &evidence))
+            } else {
+                None
             };
-            // Historical receipts commit to these exact compact bytes.
-            let evidence =
-                serde_json::to_vec(&json!({"index_digest": index["digest"], "version": tag}))?;
-            if !authentic(receipt, &evidence) {
-                return Err(format!("compiler promotion differs from its index for {tag}").into());
+            match receipt_status(required, valid) {
+                Admission::Reject => {
+                    return Err(format!("promotion differs from its index for {tag}").into());
+                }
+                Admission::Skip => return Ok(None),
+                Admission::Accept => (),
             }
         }
-        Ok(Some(document(read_asset(reads, index)?)))
+        Ok(Some(read_asset(reads, index)?))
     }
 
     fn pending_plan(reads: &impl Reads, assets: &Rows) -> PinResult<Option<(Role, Document)>> {
@@ -671,7 +706,7 @@ pub(crate) mod runtime {
         if !commit_id(tip.as_bytes()) {
             return Err("invalid protected dev tip".into());
         }
-        let marker = marker_source(reads)?;
+        let marker = marker_source(reads, false)?;
         let refs = std::cell::RefCell::new(publication_refs(reads)?);
         let remaining = std::cell::Cell::new(refs.borrow().len());
         let mut recent = Vec::new();
@@ -712,8 +747,8 @@ pub(crate) mod runtime {
                 let tag = format!("lean-modules-{source}");
                 let assets = exact_release(reads, &tag, source, &object)?;
                 let mark = if publishing { marker.as_deref() } else { None };
-                if let Some(doc) = promoted_index(reads, &tag, source, &assets, mark)? {
-                    Ok(Some((Role::Published, doc)))
+                if let Some(doc) = promoted_index(reads, &tag, source, &assets, mark, false)? {
+                    Ok(Some((Role::Published, document(doc))))
                 } else if publishing {
                     Ok(None)
                 } else {

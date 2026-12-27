@@ -45,6 +45,25 @@ mod installed {
     use std::path::PathBuf;
     use std::process::Command;
 
+    fn restrict_file_size(cmd: &mut Command, max: usize) {
+        use std::os::unix::process::CommandExt;
+        let limit = libc::rlimit {
+            rlim_cur: max as libc::rlim_t,
+            rlim_max: max as libc::rlim_t,
+        };
+        // SAFETY: the child uses only signal and setrlimit before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::signal(libc::SIGXFSZ, libc::SIG_DFL) == libc::SIG_ERR
+                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
     struct Drivers(PathBuf);
 
     impl Drivers {
@@ -69,6 +88,28 @@ mod installed {
                 .status()
                 .unwrap();
             assert!(status.success(), "{script}: {status}");
+        }
+
+        fn pin_command(&self) -> Command {
+            let commands = env::var_os("REPLAY_COMMANDS").expect("set REPLAY_COMMANDS");
+            let bin = self.0.join("bin");
+            let temp = self.0.join("runner temp");
+            fs::create_dir(&bin).unwrap();
+            fs::create_dir(&temp).unwrap();
+            for name in ["git", "gh"] {
+                std::os::unix::fs::symlink(&commands, bin.join(name)).unwrap();
+            }
+            let mut cmd = Command::new(publication());
+            cmd.current_dir(&self.0)
+                .env_clear()
+                .env("PATH", bin)
+                .env("RUNNER_TEMP", temp)
+                .env("GITHUB_OUTPUT", self.0.join("output"))
+                .env("GITHUB_WORKSPACE", &self.0)
+                .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
+                .env("GITHUB_SERVER_URL", "https://github.com")
+                .env("GH_TOKEN", "local-fixture");
+            cmd
         }
     }
 
@@ -110,8 +151,6 @@ mod installed {
     fn compiler_pin() {
         use std::time::{Duration, Instant};
 
-        let commands = env::var_os("REPLAY_COMMANDS").expect("set REPLAY_COMMANDS");
-        let binary = publication();
         let [published, oldest, preferred, tip] = ["a", "b", "c", "d"].map(|s| s.repeat(40));
         let publish = "upload=true";
         let prior = "x=1\n";
@@ -119,6 +158,7 @@ mod installed {
         let stale = "upload=false\nsuperseded=true";
         let queued = "upload=false\nsuperseded=true\nskipped_unpinned=true";
         for (case, attempt, workflow, pin) in [
+            ("short-source", 1, &tip, None),
             ("short-output", 1, &tip, None),
             ("tip", 1, &tip, Some((tip.as_str(), publish))),
             ("truncated", 1, &tip, None),
@@ -142,55 +182,29 @@ mod installed {
             };
             let dir = Drivers::stage(case, &[("output", prior.as_bytes())]);
             let root = &dir.0;
-            let bin = root.join("bin");
             let temp = root.join("runner temp");
             let output = root.join("output");
-            fs::create_dir(&bin).unwrap();
-            fs::create_dir(&temp).unwrap();
-            for name in ["git", "gh"] {
-                std::os::unix::fs::symlink(&commands, bin.join(name)).unwrap();
-            }
-            let mut cmd = Command::new(&binary);
+            let mut cmd = dir.pin_command();
             cmd.arg("pin-compiler")
-                .current_dir(root)
-                .env_clear()
-                .env("PATH", bin)
-                .env("RUNNER_TEMP", &temp)
-                .env("GITHUB_OUTPUT", &output)
-                .env("GITHUB_WORKSPACE", root)
-                .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
-                .env("GITHUB_SERVER_URL", "https://github.com")
                 .env("GITHUB_WORKFLOW_SHA", workflow)
                 .env("GITHUB_RUN_ID", "97123")
                 .env("GITHUB_RUN_ATTEMPT", attempt.to_string())
-                .env("GH_TOKEN", "local-fixture")
                 .env("COMPILER_RESUME_SOURCE", resume)
                 .env(
                     "PIN_CASE",
-                    if case == "short-output" { "tip" } else { case },
+                    if matches!(case, "short-output" | "short-source") {
+                        "tip"
+                    } else {
+                        case
+                    },
                 );
-            if case == "short-output" {
-                use std::os::unix::process::CommandExt;
-                // Fit the source line after the existing output. Even from offset
-                // zero, the new fields must exceed the limit on an append handle.
-                let source_len = format!("source={tip}\n").len();
-                let cap = (prior.len() + source_len) as libc::rlim_t;
-                assert!(prior.len() < "upload=true\n".len());
-                let limit = libc::rlimit {
-                    rlim_cur: cap,
-                    rlim_max: cap,
+            if matches!(case, "short-output" | "short-source") {
+                let cap = if case == "short-source" {
+                    tip.len()
+                } else {
+                    prior.len() + format!("source={tip}\n").len()
                 };
-                // SAFETY: the child uses only signal and setrlimit before exec.
-                unsafe {
-                    cmd.pre_exec(move || {
-                        if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
-                            || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
+                restrict_file_size(&mut cmd, cap);
             }
             let until = Instant::now() + Duration::from_secs(15);
             let out = operation_budget::output_until(&mut cmd, until).unwrap();
@@ -236,8 +250,8 @@ mod installed {
                 "failed-download" | "restored" | "published" | "superseded"
             );
             assert_eq!(root.join("download").exists(), downloaded, "{case}");
-            if case == "short-output" {
-                let mut retry = Command::new(&binary);
+            if matches!(case, "short-output" | "short-source") {
+                let mut retry = Command::new(cmd.get_program());
                 retry
                     .args(cmd.get_args())
                     .current_dir(root)
@@ -258,5 +272,115 @@ mod installed {
                 assert!(fs::read_dir(&temp).unwrap().next().is_none());
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires the installed compiler and staged replay commands"]
+    fn report_publication() {
+        use std::time::{Duration, Instant};
+
+        let check = |command: &str, cases: &[(&str, bool, &str)]| {
+            // Retry in the same workspace with the original Actions output intact.
+            let dir = Drivers::stage(command, &[("output", b"x=1\n")]);
+            let mut cmd = dir.pin_command();
+            cmd.arg(command).arg("a".repeat(40));
+            let reads = dir.0.join("reads");
+            for &(case, success, expected) in cases {
+                fs::write(&reads, "").unwrap();
+                cmd.env("PIN_CASE", case);
+                let until = Instant::now() + Duration::from_secs(15);
+                let out = operation_budget::output_until(&mut cmd, until).unwrap();
+                if let Ok(error) = fs::read_to_string(dir.0.join("unexpected")) {
+                    panic!("{case}: {error}");
+                }
+                assert_eq!(
+                    fs::read_to_string(&reads).unwrap().trim(),
+                    expected,
+                    "{case}: {out:?}"
+                );
+                assert_eq!(
+                    out.status.code(),
+                    Some(if success { 0 } else { 1 }),
+                    "{case}: {out:?}"
+                );
+                assert!(out.stdout.is_empty(), "{case}: {out:?}");
+                assert_eq!(out.stderr.is_empty(), success, "{case}: {out:?}");
+                let output = if success && command == "require-compiler-release" {
+                    "x=1\nready=true\n"
+                } else {
+                    "x=1\n"
+                };
+                assert_eq!(
+                    fs::read_to_string(dir.0.join("output")).unwrap(),
+                    output,
+                    "{case}"
+                );
+                assert!(
+                    fs::read_dir(dir.0.join("runner temp"))
+                        .unwrap()
+                        .next()
+                        .is_none(),
+                    "{case}"
+                );
+            }
+        };
+        // The readers still have space for their log. Only the Actions
+        // output file has less room than the complete ready field.
+        let prior = vec![b'x'; 65536 - 4];
+        let dir = Drivers::stage("short-ready", &[("output", &prior), ("reads", b"")]);
+        let output = dir.0.join("output");
+        let mut cmd = dir.pin_command();
+        cmd.arg("require-compiler-release")
+            .arg("a".repeat(40))
+            .env("PIN_CASE", "compiler-ready");
+        let mut limited = Command::new(cmd.get_program());
+        limited
+            .current_dir(&dir.0)
+            .args(cmd.get_args())
+            .env_clear()
+            .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())));
+        restrict_file_size(&mut limited, 65536);
+        let until = Instant::now() + Duration::from_secs(15);
+        let failed = operation_budget::output_until(&mut limited, until).unwrap();
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        assert_eq!(fs::read(&output).unwrap(), prior);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("reads")).unwrap().trim(),
+            "branch compare history refs release marker index"
+        );
+        let restored = operation_budget::output_until(&mut cmd, until).unwrap();
+        assert!(restored.status.success(), "{restored:?}");
+        assert_eq!(
+            fs::read(output).unwrap(),
+            [prior.as_slice(), b"ready=true\n"].concat()
+        );
+
+        let history = "branch compare history";
+        let refs = format!("{history} refs");
+        let release = format!("{refs} release");
+        let marker = format!("{release} marker");
+        let index = format!("{marker} index");
+        check(
+            "require-compiler-release",
+            &[
+                ("compiler-off-chain", false, history),
+                ("compiler-legacy", false, &index),
+                ("compiler-ready", true, &index),
+            ],
+        );
+        check(
+            "confirm-report",
+            &[
+                ("report-unprotected", false, "branch"),
+                ("report-prefix", false, &refs),
+                ("report-staged", false, &release),
+                ("report-foreign-compiler", false, &index),
+                ("report-conflict", false, &marker),
+                ("report-unconfirmed", false, &marker),
+                ("report-receipt", true, &index),
+                ("report-marker", true, &index),
+                ("report-verified", true, &index),
+            ],
+        );
     }
 }

@@ -35,7 +35,7 @@ pub fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
     && value@.subrange(0, front@.len() as int) == front@
     && value@.subrange(front@.len() as int, value@.len() as int) == back@
 )))]
-fn joined(value: &[u8], front: &[u8], back: &[u8]) -> bool {
+pub(crate) fn joined(value: &[u8], front: &[u8], back: &[u8]) -> bool {
     let boundary = front.len();
     boundary <= value.len()
         && value.len() - boundary == back.len()

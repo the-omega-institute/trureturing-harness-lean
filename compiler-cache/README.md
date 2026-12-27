@@ -40,6 +40,23 @@ Verus checks the production decisions for retry eligibility, publication
 identity, resume ordering and ancestry given the observed inputs. Git, GitHub,
 JSON decoding, digest computation and file operations are outside the proofs.
 
+## Report publication checks
+
+Both commands take a source commit on the first-parent chain of protected
+`dev`. Run them in the same GitHub Actions environment as `pin-compiler`.
+
+- `trureturing-compiler-publication require-compiler-release SOURCE` waits
+  60 seconds between reads while the compiler release is missing or staged.
+  It appends `ready=true` to `GITHUB_OUTPUT` only for a published split compiler
+  index. A combined index or a conflicting release fails the check.
+- `trureturing-compiler-publication confirm-report SOURCE` checks the Report
+  once. It requires the matching compiler version and validates any uploaded
+  promotion receipt, even for a verified index. It writes no Actions outputs.
+
+The same production Verus root checks the two decisions, including index
+identity and which promotion receipts to read. Transport, decoding, hashing,
+timing and Actions output writes are tested separately.
+
 ## Module publication requests
 
 The [module Action](https://github.com/the-omega-institute/trureturing/blob/136bdc9db7bfd05ec3a2038ae5a19054cc48646d/.github/actions/lean-cache-shards/run.mjs#L800) supplies its existing environment and working directory to `trureturing-compiler-publication module-request OPERATION`. Supported operations are `module-plan`, `module-stage`, `module-promote` and `restore-published`. A successful request returns a JSON object. Pass its `args` array unchanged to the module executor with `LEAN_MODULE_ACTIONS_CACHE=1`. A null array means the selected target file was empty and no executor is needed. A failed request stops the action.

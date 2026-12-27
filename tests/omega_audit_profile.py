@@ -74,6 +74,36 @@ with tempfile.TemporaryDirectory() as folder:
         "2-0": {"wave": 2, "keys": ["hosted"], "seconds": 439, "audit_stage": 1},
         "2-1": {"wave": 2, "keys": ["paired"], "seconds": 159},
     }, assignments
+    # A strict-only batch has no hosted cost. It takes its share after every independent peer
+    # has returned its unused time, so the large hosted batch moves ahead of it.
+    strict = [f"strict{i}" for i in range(121)]
+    units.update({key: audit(f"D5.S{i}", [f"Q{i}"], backends=["strict"]) | {"deps": []}
+                  for i, key in enumerate(strict)})
+    for key in ("compile", "hosted", "paired", "reg", "d5", "single", "border", "p16"):
+        units[key]["deps"] = []
+    plan.write_text(json.dumps({"compiler_dag": {"units": units}}))
+    peers = [["reg", "d5"], ["border", "p16"], ["hosted"], ["paired"]]
+
+    def phases(groups):
+        reply = allocate([[], [], groups], 600)
+        assert reply.returncode == 0, reply.stderr
+        rows = json.loads(reply.stdout)
+        assert [row["keys"] for row in rows.values()] == groups, rows
+        assert sum(row["seconds"] for row in rows.values()) == 600, rows
+        return [3 if row.get("deferred") else row.get("audit_stage", 0) for row in rows.values()]
+
+    assert phases(peers) == [3, 2, 1, 0], phases(peers)
+    pair = [strict[:61], strict[61:]]
+    assert phases(peers + pair) == [3, 1, 1, 0, 2, 2], phases(peers + pair)
+    # Shorter strict batches leave the hosted order alone, and so does a same-wave dependency.
+    short = [strict[:59], strict[59:117]]
+    assert phases(peers + short) == [3, 2, 1, 0, 2, 0], phases(peers + short)
+    units["p16"]["deps"] = ["hosted"]
+    plan.write_text(json.dumps({"compiler_dag": {"units": units}}))
+    # "reg" and "d5" hold the tail. "hosted" now feeds a peer, so it keeps stage one.
+    big = [["reg", "d5"], ["border", "p16"], ["hosted"]] + pair
+    assert phases(big) == [3, 2, 1, 2, 2], phases(big)
+
     empty = allocate([[], [], []], 0.5)
     assert empty.returncode == 0 and json.loads(empty.stdout) == {}, empty
     for rejected in (allocate(waves, 0.5), allocate(waves, 7201), allocate([], -0.0),

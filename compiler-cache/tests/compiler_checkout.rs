@@ -735,6 +735,134 @@ fn compiler_checkout_with_history(mode: &str) {
     );
 }
 
+fn replay_saved_compiler_plan() {
+    let source = SOURCE;
+    let tag = format!("lean-modules-{source}");
+    for (case, code) in [
+        ("work", 0),
+        ("empty", 0),
+        ("absent", 3),
+        ("no-asset", 3),
+        ("starter", 3),
+        ("unprotected", 1),
+        ("wrong-kind", 1),
+        ("wrong-tag", 1),
+        ("wrong-source", 1),
+        ("wrong-schema", 1),
+        ("bad-lanes", 1),
+        ("bad-shards", 1),
+        ("occupied", 1),
+        ("corrupt", 1),
+        ("failed", 1),
+        ("bad-release", 1),
+        ("bad-capacity", 1),
+        ("dirty", 1),
+        ("moved", 1),
+        ("during-download", 1),
+    ] {
+        let dir = fixture(&format!("replay-{case}"));
+        let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler",
+            "source":source,"version":tag,"shards":{"a":{}},"lanes":[["a"]]});
+        match case {
+            "empty" => plan["lanes"] = json!([]),
+            "wrong-kind" => plan["kind"] = json!("report"),
+            "wrong-source" => plan["source"] = json!("b".repeat(40)),
+            "wrong-tag" => plan["version"] = json!("other"),
+            "wrong-schema" => plan["schema"] = json!("old"),
+            "bad-lanes" => plan["lanes"] = json!(null),
+            "bad-shards" => plan["shards"] = json!([]),
+            _ => {}
+        }
+        let bytes = format!("{plan}\n");
+        dir.file("saved", &bytes);
+        let mut asset = json!({"name":PLAN,"id":17,"state":"uploaded",
+            "size":bytes.len(),"digest":format!("sha256:{:x}",Sha256::digest(bytes.as_bytes()))});
+        if matches!(case, "occupied" | "starter") {
+            asset["state"] = json!("starter");
+        }
+        if case == "starter" {
+            asset["size"] = json!(0);
+        }
+        let assets = if case == "no-asset" {
+            vec![]
+        } else {
+            vec![asset]
+        };
+        dir.file(
+            "release",
+            json!({"tag_name":tag,"draft":false,"prerelease":false,
+            "assets":assets})
+            .to_string(),
+        );
+        dir.file(
+            "reference",
+            json!({"ref":format!("refs/tags/{tag}"),
+            "object":{"type":"commit","sha":if case=="bad-release" {"other"} else {source}}})
+            .to_string(),
+        );
+        dir.file("replay-case", case);
+        let output = dir.file("outputs", "");
+        let result = publication(&dir, "replay-compiler-plan", "compiler")
+            .env(
+                "GITHUB_REF_PROTECTED",
+                if case == "unprotected" {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
+            .env(
+                "SHARD_MIB",
+                if case == "bad-capacity" {
+                    "2048"
+                } else {
+                    "256"
+                },
+            )
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{case}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let requests = match case {
+            "unprotected" | "bad-capacity" | "dirty" | "moved" => 0,
+            "absent" | "failed" => 1,
+            "bad-release" | "no-asset" | "starter" | "occupied" => 2,
+            _ => 3,
+        };
+        let calls = dir.0.join("calls");
+        if requests == 0 {
+            assert!(!calls.exists(), "{case}");
+        } else {
+            let expected = [
+                format!("releases/tags/{tag}"),
+                format!("git/ref/tags/{tag}"),
+                "releases/assets/17".to_owned(),
+            ];
+            let actual = fs::read_to_string(calls).unwrap();
+            assert!(
+                actual
+                    .lines()
+                    .eq(expected[..requests].iter().map(String::as_str)),
+                "{case}: {actual}"
+            );
+        }
+        if code == 0 {
+            assert_eq!(result.stdout, bytes.as_bytes());
+            assert_eq!(
+                fs::read_to_string(output).unwrap(),
+                format!("matrix={{\"lane\": []}}\nhas_work={}\n", case != "empty")
+            );
+        } else {
+            assert!(result.stdout.is_empty(), "{case}");
+            assert!(fs::read(output).unwrap().is_empty(), "{case}");
+        }
+    }
+}
+
 fn append(file: &str, line: &str) {
     writeln!(
         fs::OpenOptions::new()
@@ -752,6 +880,7 @@ fn send(file: &str) {
 }
 
 fn git(args: &[&str]) {
+    let replay = fs::read_to_string("replay-case").ok();
     match args {
         ["rev-parse", "--show-prefix"] => println!(),
         [
@@ -773,16 +902,24 @@ fn git(args: &[&str]) {
                 _ => panic!("unexpected ls-files {args:?}"),
             }
         }
-        ["rev-parse", "HEAD"]
-        | ["rev-parse", "--verify", "HEAD"]
-        | [
+        ["rev-parse", "HEAD"] | ["rev-parse", "--verify", "HEAD"] => println!("{SOURCE}"),
+        [
             "--no-optional-locks",
             "-C",
             ".",
             "rev-parse",
             "--verify",
             "HEAD",
-        ] => println!("{SOURCE}"),
+        ] => {
+            println!(
+                "{}",
+                if replay.as_deref() == Some("moved") {
+                    "other"
+                } else {
+                    SOURCE
+                }
+            );
+        }
         [
             "--no-optional-locks",
             "-C",
@@ -794,7 +931,24 @@ fn git(args: &[&str]) {
             paths @ ..,
         ] => {
             assert!(paths.contains(&"*.lean") && paths.contains(&"lean-report-inputs.json"));
-            if !fs::read("Trureturing.lean").unwrap().is_empty() {
+            if let Some(case) = replay {
+                assert_eq!(
+                    paths,
+                    [
+                        "*.lean",
+                        "lean-toolchain",
+                        "*lake-manifest.json",
+                        "*lakefile.toml",
+                        "Meta/tools-release.json",
+                        "lean-report-inputs.json",
+                        "src/D5Checks/*.py",
+                        "src/OmegaChecks/*.py"
+                    ]
+                );
+                if case == "dirty" || (case == "during-download" && Path::new("calls").exists()) {
+                    println!("?? Extra.lean");
+                }
+            } else if !fs::read("Trureturing.lean").unwrap().is_empty() {
                 println!(" M Trureturing.lean");
             }
         }
@@ -1026,6 +1180,28 @@ fn gh(args: &[&str]) {
             } else {
                 assert!(tail.is_empty());
             }
+            if let Ok(case) = fs::read_to_string("replay-case") {
+                append("calls", path);
+                if path == format!("releases/tags/{tag}") {
+                    match case.as_str() {
+                        "absent" | "failed" => {
+                            eprintln!("(HTTP {})", if case == "absent" { 404 } else { 503 });
+                            process::exit(1);
+                        }
+                        _ => send("release"),
+                    }
+                } else if path == format!("git/ref/tags/{tag}") {
+                    send("reference");
+                } else {
+                    assert_eq!(path, "releases/assets/17");
+                    let mut payload = fs::read("saved").unwrap();
+                    if case == "corrupt" {
+                        payload[0] ^= 1;
+                    }
+                    io::stdout().write_all(&payload).unwrap();
+                }
+                return;
+            }
             match path {
                 "releases/tags/lean-cache-objects-v1" => {
                     append("calls", "bucket");
@@ -1100,6 +1276,7 @@ fn main() {
             }
         }
         name if name.starts_with("compiler_checkout-") => {
+            replay_saved_compiler_plan();
             bound_interface_keys();
             compiler_source_keys();
             module_inventory();
@@ -1122,7 +1299,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, published selection, report checkout, {} compiler history cases and replay passed",
+                "Module inventory, source keys, published selection, report checkout, {} compiler history cases and 20 replay cases passed",
                 cases.len()
             );
         }

@@ -234,10 +234,21 @@ pub(crate) mod runtime {
         Ok(fs::read_to_string(file)?.trim().to_owned())
     }
 
+    // The runner consumes the step's command file even after a failed step.
+    // Keep any earlier outputs and retract an incomplete set of pin fields.
+    fn append(output: &mut fs::File, fields: &str) -> std::io::Result<()> {
+        let prior = output.metadata()?.len();
+        if let Err(error) = output.write_all(fields.as_bytes()) {
+            output.set_len(prior)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn emit(run: &Run<'_>, source: Option<&str>, fields: &str) -> PinResult<()> {
         let mut output = fs::OpenOptions::new().append(true).open(run.output)?;
         let Some(source) = source else {
-            output.write_all(fields.as_bytes())?;
+            append(&mut output, fields)?;
             return Ok(());
         };
         let dir = run.temp.join("pin");
@@ -257,10 +268,9 @@ pub(crate) mod runtime {
             .write(true)
             .mode(0o600)
             .open(&file)?;
-        if let Err(error) =
-            writeln!(target, "{source}").and_then(|()| output.write_all(fields.as_bytes()))
+        if let Err(error) = writeln!(target, "{source}").and_then(|()| append(&mut output, fields))
         {
-            let _ = fs::remove_file(file);
+            fs::remove_file(file)?;
             return Err(error.into());
         }
         Ok(())

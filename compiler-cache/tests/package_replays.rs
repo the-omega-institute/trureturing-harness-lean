@@ -118,6 +118,7 @@ mod installed {
         let stale = "upload=false\nsuperseded=true";
         let queued = "upload=false\nsuperseded=true\nskipped_unpinned=true";
         for (case, attempt, workflow, pin) in [
+            ("short-output", 1, &tip, None),
             ("tip", 1, &tip, Some((tip.as_str(), publish))),
             ("truncated", 1, &tip, None),
             ("broken-release", 1, &tip, None),
@@ -163,7 +164,30 @@ mod installed {
                 .env("GITHUB_RUN_ATTEMPT", attempt.to_string())
                 .env("GH_TOKEN", "local-fixture")
                 .env("COMPILER_RESUME_SOURCE", resume)
-                .env("PIN_CASE", case);
+                .env(
+                    "PIN_CASE",
+                    if case == "short-output" { "tip" } else { case },
+                );
+            if case == "short-output" {
+                use std::os::unix::process::CommandExt;
+                // Leave room for the source line but not the upload flag.
+                let cap = (b"prior=value\n".len() + 48) as libc::rlim_t;
+                let limit = libc::rlimit {
+                    rlim_cur: cap,
+                    rlim_max: cap,
+                };
+                // SAFETY: the child uses only signal and setrlimit before exec.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                            || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
             let until = Instant::now() + Duration::from_secs(15);
             let out = operation_budget::output_until(&mut cmd, until).unwrap();
             if let Ok(error) = fs::read_to_string(root.join("unexpected")) {
@@ -190,7 +214,7 @@ mod installed {
                 .map(|(source, flags)| format!("source={source}\n{flags}\n"))
                 .unwrap_or_default();
             assert_eq!(
-                fs::read_to_string(output).unwrap(),
+                fs::read_to_string(&output).unwrap(),
                 format!("prior=value\n{fields}"),
                 "{case}"
             );
@@ -208,6 +232,24 @@ mod installed {
                 "failed-download" | "restored" | "published" | "superseded"
             );
             assert_eq!(root.join("download").exists(), downloaded, "{case}");
+            if case == "short-output" {
+                let mut retry = Command::new(&binary);
+                retry
+                    .args(cmd.get_args())
+                    .current_dir(root)
+                    .env_clear()
+                    .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())));
+                let retried = operation_budget::output_until(&mut retry, until).unwrap();
+                assert!(retried.status.success(), "{retried:?}");
+                assert_eq!(
+                    fs::read_to_string(temp.join("pin/source")).unwrap(),
+                    format!("{tip}\n")
+                );
+                assert_eq!(
+                    fs::read_to_string(&output).unwrap(),
+                    format!("prior=value\nsource={tip}\nupload=true\n")
+                );
+            }
             if case == "failed-download" {
                 assert!(fs::read_dir(&temp).unwrap().next().is_none());
             }

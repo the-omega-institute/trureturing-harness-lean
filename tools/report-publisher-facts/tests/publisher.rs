@@ -393,6 +393,9 @@ mod cases {
     }
 
     fn mock_git(args: &[String]) {
+        let root = env::temp_dir();
+        assert_eq!(env::current_dir().unwrap(), root.join("checkout"));
+        assert!(io::stdin().lock().fill_buf().unwrap().is_empty());
         match args[0].as_str() {
             "rev-parse" => {
                 assert_eq!(args, ["rev-parse", "--verify", "HEAD"]);
@@ -400,15 +403,111 @@ mod cases {
             }
             "status" => {
                 assert_eq!(
-                    &args[1..4],
-                    ["--porcelain=v1", "--untracked-files=all", "--"]
+                    args,
+                    [
+                        "status",
+                        "--porcelain=v1",
+                        "--untracked-files=all",
+                        "--",
+                        "*.lean",
+                        "lean-toolchain",
+                        "*lake-manifest.json",
+                        "*lakefile.toml",
+                        "Meta/tools-release.json",
+                        "lean-report-inputs.json",
+                        "src/D5Checks/*.py",
+                        "src/OmegaChecks/*.py",
+                    ]
                 );
-                if Path::new("dirty").exists() {
+                if Path::new("A.lean").exists() {
                     println!(" M A.lean");
+                }
+                if Path::new("new.lean").exists() {
+                    println!("?? new.lean");
                 }
             }
             _ => panic!("unexpected git request"),
         }
+        // Record only validated calls. A panicking mock must not count as a refusal.
+        let mut calls = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("calls"))
+            .unwrap();
+        writeln!(calls, "{}", args[0]).unwrap();
+        if root.join(&args[0]).exists() {
+            eprintln!("injected git failure");
+            std::process::exit(128);
+        }
+    }
+
+    fn publication(root: &Path, mut ask: impl FnMut(&str, Value, Value)) {
+        let checkout = root.join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let head = "a".repeat(40);
+        let rev = "b".repeat(40);
+        let version = "v4.31.0-rc.1";
+        let mathlib = json!({"name":"mathlib", "rev":rev, "inputRev":version});
+        let manifest = checkout.join("lake-manifest.json");
+        let clean = json!({"packages":[mathlib]}).to_string();
+        fs::write(&manifest, &clean).unwrap();
+        let request = json!([checkout, head, rev, version, null]);
+        let calls = root.join("calls");
+        let mut check = |request: &Value, expected: Value, trace: &str| {
+            fs::write(&calls, []).unwrap();
+            ask("report-publication", request.clone(), expected);
+            assert_eq!(fs::read_to_string(&calls).unwrap(), trace, "{request}");
+        };
+        let both = "rev-parse\nstatus\n";
+        check(&request, json!(head), both);
+        for (lane, expected, trace) in [
+            (json!([0, 1]), json!(head), both),
+            (json!([1, 2]), json!(head), both),
+            (json!([2, 2]), Value::Null, both),
+            (json!([0, 0]), Value::Null, both),
+            (json!([-1, 2]), Value::Null, ""),
+        ] {
+            let mut plan = request.clone();
+            plan[4] = lane;
+            check(&plan, expected, trace);
+        }
+        for (index, value) in [(1, json!(rev)), (2, json!(head)), (3, json!("v4.31.0"))] {
+            let mut plan = request.clone();
+            plan[index] = value;
+            check(&plan, Value::Null, both);
+        }
+        fs::write(checkout.join("notes.txt"), []).unwrap();
+        check(&request, json!(head), both);
+        for file in ["A.lean", "new.lean"] {
+            fs::write(checkout.join(file), []).unwrap();
+            check(&request, Value::Null, both);
+            fs::remove_file(checkout.join(file)).unwrap();
+        }
+        for (op, trace) in [("rev-parse", "rev-parse\n"), ("status", both)] {
+            fs::write(root.join(op), []).unwrap();
+            check(&request, Value::Null, trace);
+            fs::remove_file(root.join(op)).unwrap();
+            check(&request, json!(head), both);
+        }
+        for bad in [
+            "{".to_owned(),
+            json!({"packages":[]}).to_string(),
+            json!({"packages":[mathlib, mathlib]}).to_string(),
+        ] {
+            fs::write(&manifest, bad).unwrap();
+            check(&request, Value::Null, both);
+        }
+        fs::write(&manifest, clean).unwrap();
+        check(&request, json!(head), both);
+
+        let stable = "v4.35.0";
+        let mut pinned = mathlib;
+        pinned["inputRev"] = json!(stable);
+        fs::write(&manifest, json!({"packages":[pinned]}).to_string()).unwrap();
+        check(
+            &json!([checkout, head, rev, stable, [0, 1]]),
+            json!(head),
+            both,
+        );
     }
 
     fn reader(root: &Path, install: &Path) -> Child {
@@ -462,21 +561,7 @@ mod cases {
             json!([[[["A"], []], [["B"], []]], ["A"], []]),
             json!([[0]]),
         );
-        let revision = "b".repeat(40);
-        fs::write(
-            root.join("lake-manifest.json"),
-            json!({"packages":[{"name":"mathlib","rev":revision,"inputRev":"v4.35.0"}]})
-                .to_string(),
-        )
-        .unwrap();
-        let publication = json!([root, "a".repeat(40), revision, "v4.35.0", [0, 1]]);
-        ask(
-            "report-publication",
-            publication.clone(),
-            json!("a".repeat(40)),
-        );
-        fs::write(root.join("dirty"), []).unwrap();
-        ask("report-publication", publication, Value::Null);
+        publication(root, &mut ask);
         let stage = root.join("stage");
         let live = root.join("live");
         let modules = "lean-inspector/modules";

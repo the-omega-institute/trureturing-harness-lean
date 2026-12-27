@@ -142,7 +142,7 @@ pub(crate) mod runtime {
         time::{Duration, Instant},
     };
 
-    type Runner = dyn Fn(&mut Command, Instant) -> PinResult<Output> + Send + Sync;
+    type Runner = dyn Fn(&mut Command, u64) -> PinResult<Output> + Send + Sync;
 
     pub(crate) struct Github {
         repository: String,
@@ -200,18 +200,16 @@ pub(crate) mod runtime {
                 repository: repository.to_owned(),
                 server_url: server_url.to_owned(),
                 temp: temp.to_owned(),
-                run: Box::new(output_until),
+                run: Box::new(|command, seconds| {
+                    output_until(command, Instant::now() + Duration::from_secs(seconds))
+                }),
                 sleep: std::thread::sleep,
             }
         }
 
-        fn execute(&self, command: &mut Command, seconds: u64) -> PinResult<Output> {
-            (self.run)(command, Instant::now() + Duration::from_secs(seconds))
-        }
-
         fn quota(&self, headers: &mut BTreeMap<String, String>) -> PinResult<()> {
             // gh run download does not expose rate limit headers.
-            let output = self.execute(
+            let output = (self.run)(
                 Command::new("gh").args([
                     "api",
                     "rate_limit",
@@ -239,7 +237,7 @@ pub(crate) mod runtime {
                         return Err("source pin download requires an empty directory".into());
                     }
                 }
-                let output = self.execute(command, 120)?;
+                let output = (self.run)(command, 120)?;
                 let message = String::from_utf8_lossy(&output.stderr);
                 let success = output.status.success();
                 let mut result = response(
@@ -302,7 +300,7 @@ pub(crate) mod runtime {
         }
 
         fn git(&self, command: &mut Command, seconds: u64) -> PinResult<Vec<u8>> {
-            let output = self.execute(
+            let output = (self.run)(
                 command.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE"),
                 seconds,
             )?;
@@ -469,11 +467,7 @@ pub(crate) mod runtime {
             execute: impl Fn(&str, Vec<&str>, u64) -> PinResult<Output> + Send + Sync + 'static,
         ) -> Github {
             let mut client = Github::new("owner/repo", "https://github.com", temp);
-            client.run = Box::new(move |cmd, until| {
-                let seconds = until
-                    .duration_since(Instant::now())
-                    .as_nanos()
-                    .div_ceil(1_000_000_000) as u64;
+            client.run = Box::new(move |cmd, seconds| {
                 execute(
                     cmd.get_program().to_str().unwrap(),
                     cmd.get_args().map(|v| v.to_str().unwrap()).collect(),
@@ -643,6 +637,21 @@ pub(crate) mod runtime {
             assert!(download(&path).is_err());
             assert_eq!(*count.lock().unwrap(), 3);
             assert_eq!(fs::read_to_string(path.join("source"))?, format!("{TIP}\n"));
+            Ok(())
+        }
+
+        #[test]
+        fn a_partial_download_cannot_be_reused_for_a_retry() -> PinResult<()> {
+            let dir = Scratch::named(&std::env::temp_dir(), "pin-partial-test")?;
+            let partial = dir.0.join("source");
+            let mut client = mock(&dir.0, move |_, _, _| {
+                assert!(!partial.exists());
+                fs::write(&partial, b"incomplete")?;
+                Ok(output(1, "", "gh: rate limit (HTTP 429)"))
+            });
+            client.sleep = |wait| assert_eq!(wait.as_secs(), 60);
+            assert!(client.download("9", "generation-pin-9", &dir.0).is_err());
+            assert_eq!(fs::read(dir.0.join("source"))?, b"incomplete");
             Ok(())
         }
 

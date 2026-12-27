@@ -1208,7 +1208,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/package.py"
+          "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
         },
         {
           "kind": "runtime-input",
@@ -1236,7 +1236,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/package.py"
+          "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
         },
         {
           "kind": "runtime-input",
@@ -1493,7 +1493,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/package.py"
+          "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
         },
         {
           "kind": "test-execution",
@@ -2031,31 +2031,6 @@
       }
     },
     {
-      "path": "tools/compiled-judge-runtime/package.py",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          }
-        ]
-      }
-    },
-    {
       "path": "tools/compiled-judge-runtime/lean-archive-fetch.patch",
       "owner": "compiled-judge-runtime",
       "surface": "product",
@@ -2143,7 +2118,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/package.py"
+          "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
         },
         {
           "kind": "runtime-input",
@@ -2319,31 +2294,6 @@
     },
     {
       "path": "tools/compiled-judge-runtime/src/worker_package_archive.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/src/worker_package_source.rs",
       "owner": "compiled-judge-runtime",
       "surface": "product",
       "cost": "unmeasured",

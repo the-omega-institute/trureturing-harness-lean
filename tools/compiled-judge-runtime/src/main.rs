@@ -28,8 +28,6 @@ mod runtime;
 mod scoped_install;
 #[cfg(verus_keep_ghost)]
 mod worker_package_archive;
-#[cfg(verus_keep_ghost)]
-mod worker_package_source;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

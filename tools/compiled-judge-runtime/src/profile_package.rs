@@ -36,9 +36,7 @@ pub(crate) use release::assemble;
 mod release {
     use super::{layout, recipe};
     use crate::issued_inputs::{original, Issued};
-    use crate::native::{publish, Result, RUNTIME};
-    use crate::worker_package_archive::package;
-    use crate::worker_package_source::write_blob;
+    use crate::native::{package_runtime, publish, write_blob, Result, RUNTIME};
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeSet, fs, path::Path};
 
@@ -137,7 +135,7 @@ mod release {
             let mut compiled = false;
             for pin in pins.iter().filter(|p| p.build == build) {
                 let name = format!("{}.tar.gz", pin.version);
-                let files = original(&originals.join(&name), pin.digest)?;
+                let mut files = original(&originals.join(&name), pin.digest)?;
                 if !compiled {
                     if build == "snapshot" {
                         let (snapshot, mode) =
@@ -151,7 +149,7 @@ mod release {
                     publish(
                         &source,
                         &root,
-                        Some(&root.join("nuget")),
+                        &root.join("nuget"),
                         (build == "base").then_some(symbols.as_path()),
                     )?;
                     compiled = true;
@@ -159,7 +157,7 @@ mod release {
                 let payload = tempfile::tempdir_in(&root)?;
                 let mut replaced = 0;
                 let mut debug = 0;
-                let launcher = files.get(RUNTIME).is_some_and(|(_, mode)| *mode == 0o755);
+                let (launcher, mode) = files.remove(RUNTIME).ok_or("missing profile launcher")?;
                 let metadata = files.contains_key("provenance.json")
                     && files.contains_key("runtime-files.txt");
                 for (path, (bytes, mode)) in files {
@@ -176,10 +174,11 @@ mod release {
                     };
                     write_blob(&payload.path().join(path), &data, mode)?;
                 }
-                if !layout(launcher, metadata, replaced, pin.symbols, debug) {
+                if !layout(mode == 0o755, metadata, replaced, pin.symbols, debug) {
                     return Err(format!("unexpected profile layout: {name}").into());
                 }
-                package(payload.path(), &ready.join(name))?;
+                write_blob(&payload.path().join(RUNTIME), &launcher, mode)?;
+                package_runtime(payload.path(), &ready.join(name), &launcher)?;
             }
         }
         fs::rename(ready, output)?;

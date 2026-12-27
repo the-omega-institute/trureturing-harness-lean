@@ -97,10 +97,16 @@ pub mod runtime {
     }
 
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
+        if args.is_empty() {
+            return read(capture(false)?);
+        }
+        scoped_workspace(args)
+    }
+
+    fn scoped_workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
-            [] => return read(capture(false)?),
             [flag, names] if flag == "--targets" => names.to_str().ok_or("invalid targets")?,
-            _ => return Err("usage: report-utility-workspace [--targets MODULES]".into()),
+            _ => return Err("usage: report-utility-workspace --targets MODULES".into()),
         };
         let roots: BTreeSet<_> = targets.split_whitespace().collect();
         if roots.is_empty() {
@@ -165,7 +171,7 @@ pub mod runtime {
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
-        match workspace(args) {
+        match scoped_workspace(args) {
             Ok(v) => {
                 println!("{v}");
                 ExitCode::SUCCESS

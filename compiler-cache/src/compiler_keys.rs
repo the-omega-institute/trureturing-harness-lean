@@ -57,10 +57,10 @@ fn report_failure(restore: bool, reader_failed: bool, missing_claim: bool) -> bo
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(read => ensures
-    read == (checkout && selected > 0)
+    read == (selected > 0)
 ))]
-fn needs_workspace(checkout: bool, selected: usize) -> bool {
-    checkout && selected > 0
+fn needs_workspace(selected: usize) -> bool {
+    selected > 0
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(keep => ensures
@@ -268,20 +268,21 @@ pub mod runtime {
         Ok(order)
     }
 
-    fn project_reports(input: Value) -> Result<Value> {
+    type Rows = BTreeMap<String, Value>;
+    type Selection = BTreeMap<String, String>;
+    type Graph = BTreeMap<String, Vec<String>>;
+
+    fn project_reports(
+        targets: &Rows,
+        selected: &Selection,
+        utilities: &Rows,
+        graph: &Graph,
+        order: Vec<&str>,
+    ) -> Result<Rows> {
         const REGISTRY: &str = "LeanInformationAudit.TemplateEnrollment";
         const FORMAT: &str = "stratalint-raw-lean-report-v4";
-        let targets = input["targets"]
-            .as_object()
-            .ok_or("missing compiler targets")?;
-        let utilities = input["utilities"].as_object().ok_or("missing utilities")?;
-        let selected = input["selected"].as_object().ok_or("missing selection")?;
-        let mut graph = BTreeMap::new();
-        for (name, row) in targets {
-            graph.insert(name.clone(), serde_json::from_value(row["deps"].clone())?);
-        }
         let mut registered = BTreeSet::new();
-        for name in dependency_order(&graph)? {
+        for name in order {
             if may_register(
                 name == "LeanInformationAuditInterface.Contract.Catalog",
                 name == "LeanInformationAuditInterface.Contract.Registration",
@@ -291,12 +292,9 @@ pub mod runtime {
             }
         }
         let mut reports = BTreeMap::new();
-        let mut empty = BTreeMap::new();
         for (name, path) in selected {
             let mut row = targets.get(name).ok_or("unknown report target")?.clone();
-            let utility = utilities
-                .get(path.as_str().ok_or("invalid report path")?)
-                .unwrap_or(&Value::Null);
+            let utility = utilities.get(path).unwrap_or(&Value::Null);
             let mut deps = BTreeSet::from([name.as_str()]);
             if !utility.is_null() {
                 deps.insert(
@@ -305,27 +303,23 @@ pub mod runtime {
                         .ok_or("missing claim module")?,
                 );
             }
-            let key = |deps: &BTreeSet<&str>| -> Result<String> {
-                let mut keys = Vec::new();
-                for n in deps {
-                    let compiler = targets
-                        .get(*n)
-                        .ok_or_else(|| format!("unknown report dependency {n}"))?;
-                    keys.push((*n, compiler["key"].as_str().ok_or("missing compiler key")?));
-                }
-                fingerprint(&json!(["report-v1", name, FORMAT, utility, keys]))
-            };
             if needs_registry(registered.contains(name.as_str()), deps.contains(REGISTRY)) {
-                // Only producer-checked empty input projections can use this alternative.
-                empty.insert(name, json!({"key":key(&deps)?,"deps":deps}));
                 deps.insert(REGISTRY);
             }
+            let mut keys = Vec::new();
+            for n in &deps {
+                let compiler = targets
+                    .get(*n)
+                    .ok_or_else(|| format!("unknown report dependency {n}"))?;
+                keys.push((*n, compiler["key"].as_str().ok_or("missing compiler key")?));
+            }
+            let key = fingerprint(&json!(["report-v1", name, FORMAT, utility, keys]))?;
             row["compiler_input"] = row["key"].take();
-            row["key"] = json!(key(&deps)?);
+            row["key"] = json!(key);
             row["report_inputs"] = json!(deps);
-            reports.insert(name, row);
+            reports.insert(name.clone(), row);
         }
-        Ok(json!({"targets":reports,"empty_projections":empty}))
+        Ok(reports)
     }
 
     fn import_closure(
@@ -346,27 +340,28 @@ pub mod runtime {
     }
 
     #[derive(serde::Deserialize)]
-    struct Scope {
-        targets: BTreeMap<String, Value>,
-        reported: Option<BTreeMap<String, String>>,
+    #[serde(deny_unknown_fields)]
+    struct Checkout {
+        targets: Rows,
         requested: Option<BTreeSet<String>>,
         scope_roots: Option<BTreeSet<String>>,
-        #[serde(default)]
-        scope_inputs: BTreeMap<String, BTreeSet<String>>,
-        utilities: Option<BTreeMap<String, Value>>,
-        #[serde(default)]
-        utility_error: bool,
         #[serde(default)]
         restore_only: bool,
     }
 
-    fn resolve_scope(mut req: Scope, checkout: bool) -> Result<Value> {
-        let reported = req.reported.unwrap_or_default();
+    struct Scope {
+        reports: Rows,
+        utilities: Rows,
+        wanted: BTreeSet<String>,
+        graph: Graph,
+    }
+
+    fn resolve_scope(req: &mut Checkout, reported: &Selection) -> Result<Scope> {
         let mut graph = BTreeMap::new();
         for (name, row) in &req.targets {
             graph.insert(name.clone(), serde_json::from_value(row["deps"].clone())?);
         }
-        dependency_order(&graph)?;
+        let order = dependency_order(&graph)?;
         if !reported.keys().all(|name| graph.contains_key(name)) {
             return Err("reported module is outside the compiler release".into());
         }
@@ -382,69 +377,41 @@ pub mod runtime {
                 .collect()
         };
         let mut selected = select(&wanted);
-        let roots: BTreeSet<_> = req
-            .requested
-            .iter()
-            .flatten()
-            .filter(|n| selected.contains_key(*n))
-            .cloned()
-            .collect();
-        let count = selected.keys().map(|n| n.chars().count() + 1).sum();
-        let subset = explicit_subset(req.requested.is_some(), count)
-            .then(|| selected.keys().collect::<Vec<_>>());
-        let mut output = json!({"subset":subset,"roots":roots,"wanted":wanted,"selected":selected});
-        if needs_workspace(checkout, selected.len()) {
-            let args = match subset {
-                Some(names) => vec![
-                    OsString::from("--targets"),
-                    OsString::from(
-                        names
-                            .into_iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
-                ],
-                None => Vec::new(),
+        let mut utilities = Rows::new();
+        if needs_workspace(selected.len()) {
+            let count = selected.keys().map(|n| n.chars().count() + 1).sum();
+            let args = if explicit_subset(req.requested.is_some(), count) {
+                let names = selected.keys().map(String::as_str).collect::<Vec<_>>();
+                vec![OsString::from("--targets"), OsString::from(names.join(" "))]
+            } else {
+                Vec::new()
             };
             match crate::utility_workspace::runtime::workspace(&args) {
                 Ok(mut inputs) => {
-                    req.scope_inputs = serde_json::from_value(inputs["scope_inputs"].take())?;
-                    req.utilities = Some(serde_json::from_value(inputs["utilities"].take())?);
+                    utilities = serde_json::from_value(inputs["utilities"].take())?;
+                    if let (Some(scope), Some(requested)) = (&mut req.scope_roots, &req.requested) {
+                        let roots: Vec<_> =
+                            requested.iter().filter_map(|n| selected.get(n)).collect();
+                        if !roots.is_empty() {
+                            let extra: BTreeMap<String, BTreeSet<String>> =
+                                serde_json::from_value(inputs["scope_inputs"].take())?;
+                            for path in roots {
+                                if let Some(names) = extra.get(path) {
+                                    scope.extend(names.iter().cloned());
+                                }
+                            }
+                            wanted.extend(import_closure(&graph, scope));
+                            selected = select(&wanted);
+                        }
+                    }
                 }
                 Err(e) if !report_failure(req.restore_only, true, false) => {
                     eprintln!(
                         "Report inputs unavailable; restoring matching compiler artifacts: {e}"
                     );
-                    req.utility_error = true;
+                    selected.clear();
                 }
                 Err(e) => return Err(e),
-            }
-        }
-        // Resolve the parser scope before any claim or utility references expand it.
-        if !selected.is_empty() && req.utilities.is_none() && !req.utility_error {
-            return Ok(output);
-        }
-        let utilities = req.utilities.unwrap_or_default();
-        if checkout {
-            output["reported"] = json!(reported);
-            output["utilities"] = json!(utilities);
-        }
-        let mut scope_roots = req.scope_roots;
-        if !selected.is_empty() && req.utility_error {
-            if report_failure(req.restore_only, true, false) {
-                return Err("report utility inputs unavailable".into());
-            }
-            selected.clear();
-        } else if !selected.is_empty() {
-            if let Some(scope) = scope_roots.as_mut().filter(|_| !roots.is_empty()) {
-                for name in &roots {
-                    if let Some(extra) = req.scope_inputs.get(&reported[name]) {
-                        scope.extend(extra.iter().cloned());
-                    }
-                }
-                wanted.extend(import_closure(&graph, scope));
-                selected = select(&wanted);
             }
             let mut missing = Vec::new();
             for (name, path) in &selected {
@@ -462,84 +429,45 @@ pub mod runtime {
                 selected.remove(&name);
             }
         }
-        let mut rows = req.targets;
-        let mut projected =
-            project_reports(json!({"targets":rows,"selected":selected,"utilities":utilities}))?;
-        let mut support = BTreeSet::new();
-        for name in reported.keys() {
-            if selected.contains_key(name) {
-                let report = projected["targets"][name].take();
-                support.extend(serde_json::from_value::<Vec<String>>(
-                    report["report_inputs"].clone(),
-                )?);
-                rows.insert(name.clone(), report);
-            } else {
-                let row = rows.get_mut(name).ok_or("missing report row")?;
-                row["compiler_input"] = row["key"].take();
-                row["report_inputs"] = json!([]);
-            }
-        }
-        let supporting = import_closure(&graph, &support);
-        output["supporting"] = json!(supporting.difference(&wanted).collect::<Vec<_>>());
-        output["targets"] = json!(rows);
-        output["scope_roots"] = json!(scope_roots);
-        output["wanted"] = json!(wanted);
-        output["selected"] = json!(selected);
-        output["empty_projections"] = projected["empty_projections"].take();
-        Ok(output)
+        let reports = project_reports(&req.targets, &selected, &utilities, &graph, order)?;
+        Ok(Scope {
+            reports,
+            utilities,
+            wanted,
+            graph,
+        })
     }
 
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Checkout {
-        targets: BTreeMap<String, Value>,
-        requested: Option<BTreeSet<String>>,
-        scope_roots: Option<BTreeSet<String>>,
-        #[serde(default)]
-        restore_only: bool,
-    }
-
-    pub(crate) fn checkout_reports(data: &[u8]) -> Result<Value> {
-        let Checkout {
-            targets,
-            requested,
-            scope_roots,
-            restore_only,
-        } = serde_json::from_slice(data)?;
-        let reported = crate::report_selection::runtime::modules()?;
-        resolve_scope(
-            Scope {
-                targets,
-                reported,
-                requested,
-                scope_roots,
-                restore_only,
-                scope_inputs: BTreeMap::new(),
-                utilities: None,
-                utility_error: false,
-            },
-            true,
-        )
+    pub(crate) fn checkout_reports(targets: Value) -> Result<Rows> {
+        let reported = crate::report_selection::runtime::modules()?.unwrap_or_default();
+        let mut req = Checkout {
+            targets: serde_json::from_value(targets)?,
+            requested: None,
+            scope_roots: None,
+            restore_only: false,
+        };
+        Ok(resolve_scope(&mut req, &reported)?.reports)
     }
 
     pub fn checkout(file: &std::ffi::OsStr) -> ExitCode {
-        report_result(
-            fs::read(file)
-                .map_err(Into::into)
-                .and_then(|data| checkout_reports(&data)),
-        )
-    }
-
-    pub fn report(file: &std::ffi::OsStr, scope: bool) -> ExitCode {
-        report_result(fs::read(file).map_err(Into::into).and_then(|data| {
-            if scope {
-                resolve_scope(serde_json::from_slice(&data)?, false)
-            } else {
-                project_reports(serde_json::from_slice(&data)?)
+        let result = (|| -> Result<Value> {
+            let mut req: Checkout = serde_json::from_slice(&fs::read(file)?)?;
+            let reported = crate::report_selection::runtime::modules()?.unwrap_or_default();
+            let mut scope = resolve_scope(&mut req, &reported)?;
+            for name in reported.keys() {
+                let row = req.targets.get_mut(name).ok_or("missing report row")?;
+                if let Some(report) = scope.reports.remove(name) {
+                    *row = report;
+                } else {
+                    row["compiler_input"] = row["key"].take();
+                    row["report_inputs"] = json!([]);
+                }
             }
-        }))
-    }
-    fn report_result(result: Result<Value>) -> ExitCode {
+            Ok(
+                json!({"targets":req.targets, "reported":reported, "utilities":scope.utilities,
+                      "scope_roots":req.scope_roots}),
+            )
+        })();
         match result {
             Ok(value) => {
                 println!("{value}");
@@ -601,30 +529,28 @@ pub mod runtime {
             if !roots.iter().all(|root| data["targets"].get(root).is_some()) {
                 return Ok(None);
             }
-            let projection = resolve_scope(
-                Scope {
-                    targets: serde_json::from_value(data["targets"].clone())?,
-                    reported: Some(reported),
-                    requested: (!roots.is_empty()).then(|| roots.clone()),
-                    scope_roots: Some(roots),
-                    restore_only: true,
-                    scope_inputs: BTreeMap::new(),
-                    utilities: None,
-                    utility_error: false,
-                },
-                true,
-            )?;
-            let wanted: BTreeSet<String> = serde_json::from_value(projection["wanted"].clone())?;
-            let supporting: BTreeSet<String> =
-                serde_json::from_value(projection["supporting"].clone())?;
-            for (name, path) in projection["selected"]
-                .as_object()
-                .ok_or("invalid report scope")?
-            {
-                data["reports"][name] = projection["targets"][name].clone();
-                data["modules"][name]["report_utility"] =
-                    projection["utilities"][path.as_str().ok_or("invalid report path")?].clone();
+            let mut req = Checkout {
+                targets: serde_json::from_value(data["targets"].clone())?,
+                requested: (!roots.is_empty()).then(|| roots.clone()),
+                scope_roots: Some(roots),
+                restore_only: true,
+            };
+            let Scope {
+                reports,
+                utilities,
+                wanted,
+                graph,
+            } = resolve_scope(&mut req, &reported)?;
+            let mut support = BTreeSet::new();
+            for (name, report) in reports {
+                support.extend(serde_json::from_value::<Vec<String>>(
+                    report["report_inputs"].clone(),
+                )?);
+                data["reports"][&name] = report;
+                data["modules"][&name]["report_utility"] =
+                    utilities.get(&reported[&name]).cloned().unwrap_or_default();
             }
+            let supporting = import_closure(&graph, &support);
             // Keep the original compiler keys. Projected keys also bind the report inputs.
             data["targets"]
                 .as_object_mut()

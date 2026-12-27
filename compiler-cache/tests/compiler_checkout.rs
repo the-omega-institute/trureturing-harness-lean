@@ -2,11 +2,11 @@
 
 //! Exercise the publication binary with a private PATH containing only Rust mocks.
 #[path = "fixtures/checkout.rs"]
-mod checkout;
+mod fixture_dir;
 #[path = "fixtures/worker.rs"]
 mod worker;
 
-use checkout::Fixture;
+use fixture_dir::Fixture;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +21,59 @@ const REPO: &str = "the-omega-institute/trureturing";
 const SOURCE: &str = "1234567890abcdef1234567890abcdef12345678";
 const PLAN: &str = "compiler-plan-v2.json";
 const LAYOUT: &str = "publication-layout.json";
+
+mod checkout {
+    use super::{Fixture, fs, json};
+
+    pub(super) fn workspace(d: &Fixture) {
+        for (dir, name) in [
+            ("Reg", "reg"),
+            ("tools/lean-inspector-interface", "leanInspectorInterface"),
+            ("tools/lean-inspector-reg", "regInspector"),
+        ] {
+            fs::create_dir_all(d.0.join(dir)).unwrap();
+            d.file(
+                &format!("{dir}/lakefile.toml"),
+                format!(
+                    "name='{name}'\nbuildDir='{}{}.lake/build/{name}'",
+                    "../",
+                    if dir == "Reg" { "" } else { "../" }
+                ),
+            );
+        }
+        for folder in ["D5", "src", "Meta"] {
+            fs::create_dir(d.0.join(folder)).unwrap();
+        }
+        d.file("lakefile.toml", "name='trureturing'");
+        d.file("lean-toolchain", "leanprover/lean4:v4.35.0");
+    }
+
+    // The fixtures pin Lean and clear ELAN_TOOLCHAIN. Both ARM hosts share one ordered partition set.
+    pub(super) fn environment(revision: &str) -> serde_json::Value {
+        let hosts: &[&str] = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => &["linux-x64"],
+            ("macos" | "linux", "aarch64") => &["darwin-arm64", "linux-arm64"],
+            _ => panic!("missing checkout environment for this platform"),
+        };
+        let partitions: Vec<_> = hosts
+            .iter()
+            .map(|host| format!("{revision}/{host}"))
+            .collect();
+        json!(["leanprover/lean4:v4.35.0", partitions, ""])
+    }
+
+    pub(super) fn sources(d: &Fixture) {
+        workspace(d);
+        let mathlib = json!({"name":"mathlib","rev":"a".repeat(40)});
+        d.file(
+            "lake-manifest.json",
+            json!({"packages":[mathlib]}).to_string(),
+        );
+        d.file("D5/Root.lean", "import Leaf");
+        d.file("D5/Other.lean", "");
+        d.file("src/Leaf.lean", "");
+    }
+}
 
 fn fixture(case: &str) -> Fixture {
     let d = Fixture::new(case);
@@ -392,6 +445,91 @@ fn check_plan_registration(d: &Fixture, op: &str, command: &impl Fn(&str) -> Com
     fs::write(manifest, "tools/lean-inspector/Registered.lean\n").unwrap();
 }
 
+fn report_registry_inputs() {
+    let d = fixture("report-registry");
+    plan_checkout_source(&d, true);
+    let registry = "LeanInformationAudit.TemplateEnrollment";
+    let registration = "LeanInformationAuditInterface.Contract.Registration";
+    let mut request = json!({
+        "targets":{
+            "Trureturing":{"key":"compiler","deps":["Bridge"]},
+            "Bridge":{"key":"bridge","deps":[registration]},
+            (registration):{"key":"register","deps":[]}
+        },
+        "requested":["Trureturing"],"scope_roots":[]
+    });
+    let run = |req: &Value| {
+        command(&d, "checkout-report-targets")
+            .arg(d.file("request", req.to_string()))
+            .output()
+            .unwrap()
+    };
+    let missing = run(&request);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains(registry));
+    // A transitive registration binds the enrollment key even outside the import closure.
+    request["targets"][registry] = json!({"key":"enrollment","deps":[]});
+    let out = run(&request);
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let address = json!([
+        "report-v1",
+        "Trureturing",
+        "stratalint-raw-lean-report-v4",
+        null,
+        [[registry, "enrollment"], ["Trureturing", "compiler"]]
+    ]);
+    request["targets"]["Trureturing"] = json!({
+        "compiler_input":"compiler","deps":["Bridge"],"key":digest(address.to_string().as_bytes()),
+        "report_inputs":[registry,"Trureturing"]
+    });
+    assert_eq!(
+        result,
+        json!({"targets":request["targets"],"reported":{"Trureturing":"Trureturing.lean"},
+        "utilities":{},"scope_roots":[]})
+    );
+}
+
+fn report_expectations(tag: &str, rev: &str, compiler_key: Option<&Value>) -> (Value, Value) {
+    let version = format!("{tag}-report");
+    let mut plan = json!({
+        "schema":"lean-module-shards-v1","source":SOURCE,"version":version,
+        "kind":"report","mathlib":rev,"mathlib_version":"v4.35.0","base_version":null,
+        "compiler_version":tag,"source_only":true,"capacity":268435456,
+        "targets":{},"shards":{},"inherited":{},"lanes":[]
+    });
+    let mut layout = json!({
+        "version":version,"kind":"report","mathlib_version":"v4.35.0",
+        "base_version":null,"capacity":268435456,"partials":{},"groups":{}
+    });
+    // One compiler member owns the entire report shard and the layout has the same inputs.
+    let mut members = json!([]);
+    if let Some(key) = compiler_key {
+        let address = json!([
+            "report-v1",
+            "Trureturing",
+            "stratalint-raw-lean-report-v4",
+            null,
+            [["Trureturing", key]]
+        ]);
+        let report_key = digest(address.to_string().as_bytes());
+        plan["targets"]["Trureturing"] = json!({
+            "compiler_input":key,"deps":[],"key":report_key,"report_inputs":["Trureturing"],"shard":"A"
+        });
+        plan["lanes"] = json!([["A"]]);
+        layout["groups"]["A"] = json!(["Trureturing"]);
+        members = json!([["Trureturing", report_key]]);
+    }
+    let inputs = json!([["lean-module-shards-v1", "report"], rev, members]);
+    layout["fingerprint"] = json!(digest(inputs.to_string().as_bytes()));
+    if compiler_key.is_some() {
+        plan["shards"]["A"] = json!({"key":"k-report","asset":"k-report","members":["Trureturing"],
+            "artifact_kind":"report","fingerprint":layout["fingerprint"]});
+    }
+    (plan, layout)
+}
+
 fn plan_report_checkout() {
     for pending in [true, false] {
         let d = fixture(if pending {
@@ -419,42 +557,18 @@ fn plan_report_checkout() {
             "compiler",
             json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[item]}).to_string(),
         );
-        if !pending {
-            let select = |roots: &str| {
-                command("select-published-compiler")
-                    .arg(&tag)
-                    .arg(d.file("roots", roots))
-                    .output()
-                    .unwrap()
-            };
-            let missing = select("Missing");
-            assert_eq!(missing.status.code(), Some(1));
-            assert!(missing.stdout.is_empty());
-            assert!(
-                String::from_utf8_lossy(&missing.stderr).contains("unknown Lean module: Missing")
-            );
-            let found = select("Trureturing\nTrureturing\n");
-            assert!(found.status.success(), "{found:?}");
-            let selected: Value = serde_json::from_slice(&found.stdout).unwrap();
-            assert_eq!(selected["exact"], json!(["Trureturing"]));
-        }
         let catalog = |assets: Value| {
             json!({"tag_name":format!("{tag}-report"),"draft":false,"prerelease":false,"assets":assets}).to_string()
         };
         d.file("current", catalog(json!([])));
-        let request=d.file("reference",json!({"targets":targets,"capacity":268435456,"workers":20,"mathlib":rev,"mathlib_version":"v4.35.0"}).to_string());
-        let observation = command("observe-report-plan")
-            .arg(request)
-            .output()
-            .unwrap();
-        assert!(observation.status.success(), "{observation:?}");
-        let expected: Value = serde_json::from_slice(&observation.stdout).unwrap();
-        let data = expected["layout"].to_string();
-        d.file("expected", &data);
-        d.file(
-            "stored",
-            catalog(json!([asset(2, "publication-layout.json", &data)])),
+        let (mut expected, layout) = report_expectations(
+            &tag,
+            &rev,
+            pending.then_some(&targets["Trureturing"]["key"]),
         );
+        let data = layout.to_string();
+        let stored = asset(2, LAYOUT, &data);
+        d.file("stored", catalog(json!([stored])));
         let op = "plan-report-checkout";
         if pending {
             check_plan_registration(&d, op, &command);
@@ -494,19 +608,47 @@ fn plan_report_checkout() {
                 .ends_with(".partial")
         }));
         fs::remove_dir(&file).unwrap();
-        for _ in 0..2 {
+        assert_eq!(fs::read_to_string(d.0.join(LAYOUT)).unwrap(), data);
+        let mut damaged = layout.clone();
+        damaged["fingerprint"] = json!("0".repeat(64));
+        d.file(LAYOUT, damaged.to_string());
+        let corrupt = command(op).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&corrupt.stderr)
+                .contains("Release asset readback differs from metadata"),
+            "{corrupt:?}"
+        );
+        assert!(
+            !corrupt.status.success() && corrupt.stdout.is_empty(),
+            "{corrupt:?}"
+        );
+        if pending {
+            // An intact layout can still reassign a member to the wrong compiler shard.
+            let mut changed = layout.clone();
+            changed["groups"] = json!({"B":["Trureturing"]});
+            let bytes = changed.to_string();
+            d.file(LAYOUT, &bytes);
+            d.file("current", catalog(json!([asset(2, LAYOUT, &bytes)])));
+            let conflict = command(op).output().unwrap();
+            assert_eq!(conflict.status.code(), Some(1), "{conflict:?}");
+            assert!(conflict.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&conflict.stderr)
+                    .contains("saved report layout differs from compiler groups"),
+                "{conflict:?}"
+            );
+            d.file("current", catalog(json!([stored])));
+        }
+        assert!(!file.exists());
+        assert_eq!(fs::read_to_string(&outputs).unwrap(), "");
+        assert_eq!(fs::read_to_string(&writes).unwrap(), "upload\n");
+        d.file(LAYOUT, &data);
+        for capacity in ["256", "128"] {
             d.file("outputs", "");
-            let out = command(op).output().unwrap();
+            let out = command(op).env("SHARD_MIB", capacity).output().unwrap();
             assert!(out.status.success(), "{out:?}");
-            let n = usize::from(pending);
-            assert_eq!(
-                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-                json!({"shards":n,"lanes":n})
-            );
-            assert_eq!(
-                fs::read_to_string(&file).unwrap(),
-                format!("{}\n", expected["plan"])
-            );
+            assert!(out.stdout.is_empty());
+            assert_eq!(fs::read_to_string(&file).unwrap(), format!("{expected}\n"));
             assert_eq!(
                 fs::read_to_string(&outputs).unwrap(),
                 if pending {
@@ -514,6 +656,26 @@ fn plan_report_checkout() {
                 } else {
                     "matrix={\"lane\": []}\nhas_work=false\n"
                 }
+            );
+        }
+        if pending {
+            // Only a shard matching this checkout's fingerprint can discharge its lane.
+            let mut shard = asset(3, "k-report", "report bytes");
+            shard["label"] = layout["fingerprint"].clone();
+            let mut row = expected["shards"]["A"].clone();
+            row["version"] = expected["version"].clone();
+            row["bytes"] = shard["size"].clone();
+            row["sha256"] = json!(digest(b"report bytes"));
+            expected["inherited"]["A"] = row;
+            expected["lanes"] = json!([]);
+            d.file("current", catalog(json!([stored, shard])));
+            d.file("outputs", "");
+            let recovered = command(op).output().unwrap();
+            assert!(recovered.status.success(), "{recovered:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), format!("{expected}\n"));
+            assert_eq!(
+                fs::read_to_string(&outputs).unwrap(),
+                "matrix={\"lane\": []}\nhas_work=false\n"
             );
         }
         assert_eq!(fs::read_to_string(&writes).unwrap(), "upload\n");
@@ -1166,6 +1328,526 @@ fn replay_saved_compiler_plan() {
     }
 }
 
+mod restore {
+    use super::*;
+    use std::io::BufRead;
+
+    const OTHER: &str = "D5.S0.Foo.Other";
+    pub(super) const FILE: &str = "D5/S0/Foo/Other.lean";
+    pub(super) const CATALOG: &str =
+        "tools/lean-inspector-interface/LeanInformationAuditInterface/Contract/Catalog.lean";
+    pub(super) const REGISTRY: &str =
+        "tools/lean-inspector/LeanInformationAudit/TemplateEnrollment.lean";
+    pub(super) const DRIVER: &str = "trureturing-compiled-judge-runtime";
+
+    fn consumer(d: &Fixture, case: &str, op: &str) -> Command {
+        let mut cmd = command(d, op);
+        cmd.env("RESTORE_CASE", case);
+        cmd
+    }
+
+    pub(super) fn release(case: &str, path: &str, tag: &str, companion: &str) {
+        if path == format!("releases/tags/{tag}") {
+            send("compiler-release");
+        } else if path == format!("releases/tags/{companion}") {
+            if case.starts_with("mixed") && case != "mixed-paired" {
+                eprintln!("gh: Not Found (HTTP 404)");
+                process::exit(1);
+            }
+            send("report-release");
+        } else {
+            let id = path
+                .strip_prefix("releases/assets/")
+                .expect("unexpected restore request");
+            assert!(matches!(id, "12" | "13" | "14" | "15" | "16"));
+            if id == "14" && case == "changed" {
+                append("src/Leaf.lean", "changed");
+            }
+            send(&format!("asset-{id}"));
+        }
+    }
+
+    pub(super) fn checks(args: &[&str]) {
+        assert_eq!(args, ["report-archive-checks"]);
+        for line in io::stdin().lock().lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let op = request[0].as_str().unwrap();
+            let input = &request[1];
+            append(".lake/calls", op);
+            let reply = match op {
+                "report-shard" => {
+                    assert_eq!(fs::read(input[0].as_str().unwrap()).unwrap(), b"report");
+                    assert_eq!(input[4], json!([OTHER]));
+                    assert_eq!(input[5], json!([OTHER]));
+                    json!({"members":{(OTHER):[format!("lean-inspector/modules/{OTHER}.zip")]},"proofs":{}})
+                }
+                "report-projection-shard" => {
+                    assert_eq!(input[1], json!([OTHER]));
+                    json!({"members":{},"proofs":{}})
+                }
+                "report-traces" => {
+                    assert_eq!(input[2], json!([OTHER]));
+                    json!([{(OTHER):"hash"},{},[]])
+                }
+                "report-source" => {
+                    assert_eq!(input[2], OTHER);
+                    assert_eq!(input[3], FILE);
+                    let zip = Path::new(input[1].as_str().unwrap());
+                    assert!(zip.ends_with(format!("lean-inspector/modules/{OTHER}.zip")));
+                    if env::var("RESTORE_CASE").as_deref() == Ok("mixed") {
+                        assert!(zip.is_file());
+                    }
+                    json!(env::var("RESTORE_CASE").unwrap() != "bad-source")
+                }
+                "report-hash-stream" => json!([]),
+                "report-install" => {
+                    assert!(input[2][OTHER].is_array());
+                    assert_eq!(input[3], json!([]));
+                    json!([OTHER])
+                }
+                "report-projections" => {
+                    assert_eq!(input[2], json!([OTHER]));
+                    json!(true)
+                }
+                _ => panic!("unexpected report request {request}"),
+            };
+            println!("{reply}");
+            io::stdout().flush().unwrap();
+        }
+    }
+
+    fn archive(case: &str) -> Vec<u8> {
+        let mut manifest = json!({});
+        for name in ["Leaf", "D5.Root", OTHER] {
+            let stem = name.replace('.', "/");
+            let mut paths = vec![format!("lib/lean/{stem}.trace")];
+            let mut files = vec![
+                format!("lib/lean/{stem}.olean"),
+                format!("lib/lean/{stem}.ilean"),
+                format!("ir/{stem}.c"),
+            ];
+            if case == "bitcode" && name == "D5.Root" {
+                files.push(format!("ir/{stem}.bc"));
+            }
+            for path in files {
+                paths.push(format!("{path}.hash"));
+                paths.push(path);
+            }
+            if name == OTHER && case.starts_with("mixed") && case != "mixed-missing" {
+                for ext in ["zip", "zip.hash", "zip.trace"] {
+                    paths.push(format!("lean-inspector/modules/{OTHER}.{ext}"));
+                }
+                manifest[name]["report"] = json!(true);
+            }
+            manifest[name]["build"] = json!(".");
+            manifest[name]["paths"] = json!(paths);
+        }
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut add = |path: &str, bytes: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(bytes.len() as u64);
+            tar.append_data(&mut header, path, bytes).unwrap();
+        };
+        add("shard-members.json", manifest.to_string().as_bytes());
+        for member in manifest.as_object().unwrap().values() {
+            for path in member["paths"].as_array().unwrap() {
+                let path = path.as_str().unwrap();
+                add(
+                    path,
+                    if path.starts_with("lib/lean/") && path.ends_with(".trace") {
+                        br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#
+                    } else if path.ends_with(".hash") {
+                        b"2097dbbab075d7a5"
+                    } else {
+                        b"example"
+                    },
+                );
+            }
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn asset(d: &Fixture, id: u8, name: &str, bytes: impl AsRef<[u8]>) -> Value {
+        let data = bytes.as_ref();
+        d.file(&format!("asset-{id}"), data);
+        let label = match id {
+            12 => "verified-compiler-index",
+            15 => "verified-report-index",
+            _ => "",
+        };
+        json!({"id":id,"name":name,"label":label,"state":"uploaded","size":data.len(),
+               "digest":format!("sha256:{}",digest(data))})
+    }
+
+    fn hosted(d: &Fixture, cmd: &mut Command) {
+        cmd.env(
+            "TRURETURING_CACHE_RUNTIME_HOST",
+            d.0.canonicalize().unwrap(),
+        )
+        .env(
+            "TRURETURING_CACHE_RUNTIME_FILES",
+            fs::read_to_string(d.0.join("runtime-files.txt")).unwrap(),
+        );
+    }
+
+    fn releases(d: &Fixture, case: &str, paired: bool, tag: &str) {
+        let mut producer = consumer(d, case, "compiler-source-keys");
+        let registry = matches!(case, "registered" | "hosted");
+        if registry {
+            hosted(d, &mut producer);
+        }
+        let keys = key_output(&producer.output().unwrap());
+        let mut targets = keys["targets"].clone();
+        let mixed = case.starts_with("mixed");
+        let mut report = Value::Null;
+        if paired {
+            d.file("scope",json!({"targets":targets,"requested":["D5.Root"],"scope_roots":["D5.Root"],"restore_only":true}).to_string());
+            let output = consumer(d, case, "checkout-report-targets")
+                .arg("scope")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{case} {output:?}");
+            let scope: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if registry {
+                assert!(
+                    scope["targets"]["D5.Root"]["report_inputs"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("LeanInformationAudit.TemplateEnrollment"))
+                );
+            }
+            report = scope["targets"][OTHER].clone();
+            report["shard"] = json!("one");
+            if mixed {
+                targets[OTHER] = report.clone();
+                if case == "mixed-wrong-key" {
+                    targets[OTHER]["key"] = json!("f".repeat(64));
+                }
+                if case == "mixed-no-inputs" {
+                    targets[OTHER]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("report_inputs");
+                }
+            }
+        }
+        // This release contains only the root and the two restorable dependencies.
+        targets
+            .as_object_mut()
+            .unwrap()
+            .retain(|name, _| matches!(name.as_str(), "D5.Root" | "Leaf" | OTHER));
+        for row in targets.as_object_mut().unwrap().values_mut() {
+            row["shard"] = json!("one");
+        }
+        targets["D5.Root"]["key"] = json!("d".repeat(64));
+        if case == "miss" {
+            targets["Leaf"]["key"] = json!("e".repeat(64));
+        }
+        let schema = "lean-module-shards-v1";
+        let mathlib = "a".repeat(40);
+        let bytes = archive(case);
+        let mut index = json!({"schema":schema,"source":SOURCE,"version":tag,"mathlib":mathlib,
+            "targets":targets,"shards":{"one":{"version":tag,"key":"one","asset":"one.tar.gz",
+            "sha256":digest(&bytes),"bytes":bytes.len(),"members":[OTHER,"D5.Root","Leaf"]}}});
+        if !mixed {
+            index["kind"] = json!("compiler");
+            index["shards"]["one"]["artifact_kind"] = json!("compiler");
+        }
+        let plan = json!({"schema":schema,"source":SOURCE,"version":tag,"kind":"compiler","mathlib":mathlib,
+            "compiler_dag":{"environment":checkout::environment(&mathlib)}});
+        let assets = [
+            asset(d, 12, "index.json", index.to_string()),
+            asset(d, 13, PLAN, plan.to_string()),
+            asset(d, 14, "one.tar.gz", bytes),
+        ];
+        d.file(
+            "compiler-release",
+            json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":assets}).to_string(),
+        );
+        if case == "corrupt" {
+            d.file("asset-14", b"broken");
+        }
+        if paired && (!mixed || case == "mixed-paired") {
+            if case == "projection" {
+                report["key"] = json!("f".repeat(64));
+            }
+            let fingerprint = digest(
+                json!([[schema, "report"], mathlib, [[OTHER, report["key"]]]])
+                    .to_string()
+                    .as_bytes(),
+            );
+            let companion = format!("{tag}-report");
+            let index = json!({"schema":schema,"kind":"report","version":companion,"compiler_version":tag,
+                "source":SOURCE,"mathlib":mathlib,"targets":{(OTHER):report},"shards":{"one":{
+                "key":"one-report","asset":"one-report","version":companion,"members":[OTHER],
+                "fingerprint":fingerprint,"artifact_kind":"report","bytes":6,"sha256":digest(b"report")}}});
+            let assets = [
+                asset(d, 15, "index.json", index.to_string()),
+                asset(d, 16, "one-report", b"report"),
+            ];
+            d.file(
+                "report-release",
+                json!({"tag_name":companion,"draft":false,"prerelease":false,"assets":assets})
+                    .to_string(),
+            );
+            if case == "bad-report" {
+                d.file("asset-16", b"damage");
+            }
+        }
+    }
+
+    fn registration(d: &Fixture) {
+        for path in [
+            "Meta/checkpoint-workspace/mise.toml",
+            CATALOG,
+            REGISTRY,
+            "tools/lean-inspector/lakefile.lean",
+        ] {
+            fs::create_dir_all(d.0.join(path).parent().unwrap()).unwrap();
+            d.file(path, "");
+        }
+        d.file("runtime-files.txt", format!("{REGISTRY}\n{CATALOG}\n"));
+        d.file("workspace-runtime", "");
+    }
+
+    fn local(d: &Fixture, tag: &str, lib: &Path) {
+        let lake = d.0.join(".lake");
+        let fetch = |args: &[&str], ok: bool| {
+            let out = consumer(d, "registered", "fetch-local-compiler")
+                .arg(tag)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), ok, "{out:?}");
+            let line = std::str::from_utf8(&out.stdout).unwrap();
+            serde_json::from_str::<Value>(line.strip_prefix("LEAN_CACHE_FETCH ").unwrap()).unwrap()
+        };
+        fs::create_dir(d.0.join(".git")).unwrap();
+        symlink(env::current_exe().unwrap(), d.0.join("lake")).unwrap();
+        fs::rename(
+            d.0.join("lean-report-inputs.json"),
+            lake.join("pending-inputs"),
+        )
+        .unwrap();
+        let scoped = fetch(&["keep", "D5.Root"], true);
+        assert_eq!(scoped["status"], "scoped");
+        assert_eq!(scoped["reports_restored"], 1);
+        assert_eq!(scoped["compiler_restored"], 2);
+        assert!(lib.join("Leaf.olean").is_file());
+        assert_eq!(fetch(&["keep"], true)["status"], "skipped");
+        let private = lib.join("private.olean");
+        fs::write(&private, "keep").unwrap();
+        fs::create_dir_all(d.0.join(".config/mise/conf.d")).unwrap();
+        let pin = d.file(".config/mise/conf.d/reg-interface.toml", "");
+        assert_eq!(
+            fetch(&["refresh"], false)["reason"],
+            "failed to prepare the pinned Reg interface"
+        );
+        assert_eq!(fs::read(&private).unwrap(), b"keep");
+        assert_eq!(fs::read(lake.join("prepare")).unwrap(), b"Reg\n");
+        fs::remove_file(pin).unwrap();
+        let raw = fs::read(d.0.join("asset-14")).unwrap();
+        d.file("asset-14", b"broken");
+        assert_eq!(fetch(&["refresh"], false)["status"], "miss");
+        assert_eq!(fs::read(&private).unwrap(), b"keep");
+        d.file("asset-14", raw);
+        assert_eq!(fetch(&["refresh"], true)["status"], "unpacked");
+        assert!(!private.exists());
+        assert!(lib.join("Leaf.olean").is_file());
+        fs::remove_dir_all(lake.join("build")).unwrap();
+        fs::remove_file(lake.join("calls")).unwrap();
+        fs::remove_file(d.0.join("registrations")).unwrap();
+    }
+
+    fn published(case: &str) {
+        let d = fixture(case);
+        checkout::sources(&d);
+        fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
+        fs::rename(d.0.join("D5/Other.lean"), d.0.join(FILE)).unwrap();
+        let registered = matches!(case, "registered" | "hosted");
+        let paired = case.starts_with("mixed")
+            || registered
+            || matches!(case, "paired" | "projection" | "bad-source" | "bad-report");
+        let expanded = paired || case == "report";
+        if expanded || case == "bad-registration" {
+            let empty = json!({"include":[],"exclude":[]});
+            let manifest = "lean-report-inputs.json";
+            d.file(manifest,json!({"schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+                "report_modules":{"include":[{"pattern":"D5/**/*.lean","optional":false}],"exclude":[]},
+                "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+                {"pattern":manifest,"optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
+            d.file("D5/Root.lean","/- GID: D5/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=consumer=D5/S0/Foo/Other.u\n   digest: bound -/\nimport Leaf\n");
+        }
+        if case == "bad-registration" {
+            d.file("lean-report-inputs.json", "{}");
+        }
+        let tag = format!("lean-modules-{SOURCE}");
+        if registered {
+            registration(&d);
+        }
+        releases(&d, case, paired, &tag);
+        let lake = d.0.join(".lake");
+        let lib = lake.join("build/lib/lean");
+        if case == "unsafe" {
+            symlink(&d.0, &lake).unwrap();
+        } else {
+            fs::create_dir_all(&lib).unwrap();
+        }
+        if case == "conflict" {
+            fs::write(lib.join("Leaf.olean"), "keep").unwrap();
+        }
+        if case == "registered" {
+            local(&d, &tag, &lib);
+        }
+        d.file("roots", "D5.Root\n");
+        let mut cmd = consumer(&d, case, "restore-published-compiler");
+        cmd.args([&tag, "roots"]);
+        if case == "hosted" {
+            hosted(&d, &mut cmd);
+        }
+        if matches!(case, "seed" | "bitcode") {
+            cmd.arg("--lake-seed");
+        }
+        if paired {
+            symlink(env::current_exe().unwrap(), d.0.join(DRIVER)).unwrap();
+            cmd.args(["--reports", DRIVER]);
+        }
+        let output = cmd.output().unwrap();
+        if case == "bad-registration" {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Report scope unavailable"),
+                "{output:?}"
+            );
+        }
+        let ok = !matches!(case, "corrupt" | "changed" | "unsafe");
+        assert_eq!(output.status.success(), ok, "{case} {output:?}");
+        assert_eq!(
+            lib.join("D5/S0/Foo/Other.olean").exists(),
+            expanded,
+            "{case} {output:?}"
+        );
+        assert_eq!(lib.join("D5/Root.olean").exists(), case == "seed", "{case}");
+        if !ok {
+            assert_eq!(output.status.code(), Some(1));
+            let expected = match case {
+                "corrupt" => "compiler asset length differs",
+                "unsafe" => "unsafe Lake directory",
+                "changed" => "compiler inputs differ",
+                _ => unreachable!(),
+            };
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "{case} {output:?}"
+            );
+            assert!(output.stdout.is_empty() && !lib.join("Leaf.olean").exists());
+            return;
+        }
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let hit = !matches!(case, "conflict" | "miss");
+        assert_eq!(
+            value["restored"],
+            if expanded {
+                json!([OTHER, "Leaf"])
+            } else if hit {
+                json!(["Leaf"])
+            } else {
+                json!([])
+            },
+            "{case}"
+        );
+        assert_eq!(
+            value["seeded"],
+            if case == "seed" {
+                json!(["D5.Root"])
+            } else {
+                json!([])
+            },
+            "{case}"
+        );
+        assert_eq!(lib.join("Leaf.trace").exists(), hit, "{case}");
+        if case == "conflict" {
+            assert_eq!(fs::read(lib.join("Leaf.olean")).unwrap(), b"keep");
+        }
+        if registered {
+            assert_eq!(d.0.join("registrations").exists(), case == "registered");
+        }
+        if paired {
+            let calls = fs::read_to_string(lake.join("calls")).unwrap_or_default();
+            let expected = &[
+                "report-traces",
+                "report-source",
+                "report-hash-stream",
+                "report-install",
+            ];
+            let steps = match case {
+                "mixed" => expected.to_vec(),
+                "paired" | "mixed-paired" | "registered" | "hosted" => {
+                    [&["report-shard"][..], expected].concat()
+                }
+                "projection" => vec!["report-projection-shard", "report-projections"],
+                "bad-source" => vec!["report-shard", "report-traces", "report-source"],
+                "bad-report" | "mixed-wrong-key" | "mixed-no-inputs" | "mixed-missing" => vec![],
+                _ => unreachable!(),
+            };
+            assert_eq!(calls.lines().collect::<Vec<_>>(), steps, "{case} {value}");
+            let error = match case {
+                "mixed-missing" => Some("missing combined report member"),
+                "bad-source" => Some("source differs"),
+                "bad-report" => Some("digest mismatch"),
+                _ => None,
+            };
+            if let Some(reason) = error {
+                assert!(
+                    value["report_error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains(reason)),
+                    "{case} {value}"
+                );
+            } else {
+                assert!(
+                    value.get("report_error").is_none(),
+                    "{case} {value} {output:?}"
+                );
+            }
+            if steps.contains(&"report-install") {
+                assert_eq!(value["reports"], json!([OTHER]));
+            }
+        }
+    }
+
+    pub(super) fn exercise() {
+        for case in [
+            "mixed",
+            "mixed-wrong-key",
+            "mixed-no-inputs",
+            "mixed-paired",
+            "mixed-missing",
+            "paired",
+            "registered",
+            "hosted",
+            "exact",
+            "seed",
+            "bitcode",
+            "corrupt",
+            "conflict",
+            "unsafe",
+            "changed",
+            "miss",
+            "report",
+            "bad-registration",
+            "projection",
+            "bad-source",
+            "bad-report",
+        ] {
+            published(case);
+        }
+    }
+}
+
 fn append(file: &str, line: &str) {
     writeln!(
         fs::OpenOptions::new()
@@ -1182,9 +1864,192 @@ fn send(file: &str) {
     io::stdout().write_all(&fs::read(file).unwrap()).unwrap();
 }
 
+fn checkout_report_targets() {
+    let d = fixture("checkout-report-targets");
+    let run = |request: &Value, ok: bool| {
+        let out = command(&d, "checkout-report-targets")
+            .arg(d.file("request", request.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let root = "D5.S0.Foo.Root";
+    let other = "D5.S0.Foo.Other";
+    let targets = json!({(root):{"key":"first","deps":[]},(other):{"key":"second","deps":[]}});
+    let mut req = json!({"targets":targets});
+    assert_eq!(run(&req, true)["targets"], targets);
+    d.file("workspace-index", b"");
+    d.file(
+        "workspace-others",
+        "D5/S0/Foo/Root.lean\0D5/S0/Foo/Other.lean\0",
+    );
+    let manifest = "lean-report-inputs.json";
+    let empty = json!({"include":[],"exclude":[]});
+    d.file(manifest,json!({
+        "schema_version":1,"config_inputs":empty,"inspector_sources":empty,
+        "report_modules":{"include":[{"pattern":"D5/**/*.lean","optional":false}],"exclude":[]},
+        "producer_scopes":{"scribe-content":empty,"lean-report":{"include":[
+        {"pattern":manifest,"optional":false},{"pattern":"tools/scripts/report/lean-report-selection.py","optional":false}],"exclude":[]}}}).to_string());
+    fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
+    let path = "D5/S0/Foo/Root.lean";
+    let header = "/- GID: D5/S0/Foo/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=";
+    d.file(
+        path,
+        format!("{header}consumer=D5/S0/Foo/Other.u\n   digest: bound -/\n"),
+    );
+    d.file("D5/S0/Foo/Other.lean", "");
+    let original = fs::read(d.0.join(path)).unwrap();
+    let all = run(&req, true);
+    assert_eq!(all["targets"][root]["compiler_input"], "first");
+    assert_eq!(all["targets"][other]["report_inputs"], json!([other]));
+    assert!(all["targets"][root]["key"].is_string());
+    req["requested"] = json!([root]);
+    let one = run(&req, true);
+    assert_eq!(one["targets"][root], all["targets"][root]);
+    assert_eq!(one["targets"][other]["key"], Value::Null);
+    req["scope_roots"] = json!([]);
+    let expanded = run(&req, true);
+    assert_eq!(expanded["targets"], all["targets"]);
+    assert_eq!(expanded["scope_roots"], json!([other]));
+    for field in [
+        "utilities",
+        "reported",
+        "scope_inputs",
+        "selected",
+        "utility_error",
+    ] {
+        let mut bad = req.clone();
+        bad[field] = json!({});
+        run(&bad, false);
+    }
+    d.file(path,format!("{header}refutes=task:D5-T0001; result=D5/S0/Foo/Root.r; claim=D5/S0/Foo/Absent.c\n   digest: bound -/\n"));
+    run(&req, false);
+    req["restore_only"] = json!(true);
+    let restored = run(&req, true);
+    assert_eq!(restored["utilities"], json!({}));
+    assert_eq!(restored["targets"][root]["compiler_input"], "first");
+    assert_eq!(restored["targets"][root]["key"], Value::Null);
+    req["requested"] = json!([]);
+    req["restore_only"] = json!(false);
+    let nothing = run(&req, true);
+    for name in [root, other] {
+        assert_eq!(nothing["targets"][name]["key"], Value::Null);
+        assert_eq!(
+            nothing["targets"][name]["compiler_input"],
+            targets[name]["key"]
+        );
+    }
+    d.file(path, original);
+    assert_eq!(run(&json!({"targets":targets}), true), all);
+}
+
+fn capture_report_workspace() {
+    let d = fixture("report-workspace");
+    let run = |args: &[&str], ok: bool| {
+        let out = command(&d, "report-utility-workspace")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{out:?}");
+        if !ok {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let header = |fields: &str| {
+        format!(
+            "/- GID: D5/S0/Foo/Test\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis={fields}\n   digest: value -/\n"
+        )
+    };
+    fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
+    fs::create_dir(d.0.join("Reg")).unwrap();
+    let root = "D5/S0/Foo/Root.lean";
+    let claim = "D5/S0/Foo/Claim.lean";
+    d.file(
+        "workspace-index",
+        format!("100644 {SOURCE} 0\t{root}\x00100644 {SOURCE} 0\t{claim}\0"),
+    );
+    d.file(
+        "workspace-others",
+        "D5/S0/Foo/Input.lean\0D5/S0/Foo/Child.lean\0Reg/Proof.lean\0",
+    );
+    d.file(claim, "new bytes\r\n");
+    d.file("D5/Ignore.lean", [255]);
+    d.file(root,header("consumer=D5/S0/Foo/Input.x")+"module\n/- /- import D5.Fake -/ -/\npublic meta import all Reg.\u{ab}Proof\u{bb}\nimport Mathlib\ndef z := \"import D5.Missing\"\n");
+    d.file(
+        "D5/S0/Foo/Input.lean",
+        header("consumer=D5/S0/Foo/Absent.x"),
+    );
+    d.file("Reg/Proof.lean", "import D5.S0.Foo.Child\n");
+    d.file(
+        "D5/S0/Foo/Child.lean",
+        header("refutes=task:D5-T0001; result=D5/S0/Foo/Other.x; claim=D5/S0/Foo/Claim.c")
+            + "import D5.S0.Foo.Root\n",
+    );
+    let args = ["--targets", "D5.S0.Foo.Root D5.S0.Foo.Root"];
+    let original = fs::read(d.0.join(root)).unwrap();
+    let scoped = run(&args, true);
+    assert_eq!(
+        scoped["modules"],
+        json!([
+            "D5.S0.Foo.Child",
+            "D5.S0.Foo.Claim",
+            "D5.S0.Foo.Input",
+            "D5.S0.Foo.Root",
+            "Reg.Proof"
+        ])
+    );
+    assert_eq!(
+        scoped["utilities"]["D5/S0/Foo/Child.lean"]["claimSourceSha256"],
+        format!("sha256:{:x}", Sha256::digest(b"new bytes\r\n"))
+    );
+    d.file("workspace-prefix", "D5/\n");
+    run(&args, false);
+    fs::remove_file(d.0.join("workspace-prefix")).unwrap();
+    assert_eq!(run(&args, true), scoped);
+    for bad in [
+        "",
+        "Reg.Missing",
+        "D5.S0.Foo.Input",
+        "D5.S0.Foo.Child",
+        "Mathlib",
+        "../",
+    ] {
+        run(&["--targets", bad], false);
+    }
+    for invalid in [
+        "import Reg.Bad",
+        "import Trureturing",
+        "import",
+        "/- open",
+        "import D5.\u{ab}Broken",
+    ] {
+        d.file(root, invalid);
+        run(&args, false);
+    }
+    d.file(root, "import Reg.Proof");
+    fs::remove_file(d.0.join(claim)).unwrap();
+    run(&args, false);
+    std::os::unix::fs::symlink("Root.lean", d.0.join(claim)).unwrap();
+    run(&args, false);
+    fs::remove_file(d.0.join(claim)).unwrap();
+    d.file(claim, "new bytes\r\n");
+    d.file(root, original);
+    assert_eq!(run(&args, true), scoped);
+}
+
 fn git(args: &[&str]) {
     let replay = fs::read_to_string("replay-case").ok();
     match args {
+        ["rev-parse", "--show-prefix"] if Path::new("workspace-prefix").exists() => {
+            send("workspace-prefix")
+        }
         ["rev-parse", "--show-prefix"] => println!(),
         [
             "--no-optional-locks",
@@ -1199,7 +2064,18 @@ fn git(args: &[&str]) {
                 ["--", "D5", "Trureturing.lean", ":(glob)Meta/*"]
                     | ["--", "D5", "Trureturing.lean", ":(glob)Meta/*", "Reg"]
             ));
+            if Path::new("workspace-index").exists() {
+                return match options {
+                    ["--stage"] => send("workspace-index"),
+                    ["--others", "--exclude-standard"] => send("workspace-others"),
+                    _ => panic!("unexpected inventory options {options:?}"),
+                };
+            }
             match options {
+                ["--stage"] if env::var_os("RESTORE_CASE").is_some() => {
+                    print!("100644 {SOURCE} 0\tD5/Root.lean\0");
+                    print!("100644 {SOURCE} 0\t{}\0", restore::FILE);
+                }
                 ["--stage"] => print!("100644 {SOURCE} 0\tTrureturing.lean\0"),
                 ["--others", "--exclude-standard"] => (),
                 _ => panic!("unexpected ls-files {args:?}"),
@@ -1251,6 +2127,10 @@ fn git(args: &[&str]) {
                 if case == "dirty" || (case == "during-download" && Path::new("calls").exists()) {
                     println!("?? Extra.lean");
                 }
+            } else if env::var_os("RESTORE_CASE").is_some() {
+                if !fs::read("src/Leaf.lean").unwrap().is_empty() {
+                    println!(" M src/Leaf.lean");
+                }
             } else if !fs::read("Trureturing.lean").unwrap().is_empty() {
                 println!(" M Trureturing.lean");
             }
@@ -1273,7 +2153,12 @@ fn git(args: &[&str]) {
                 [] | ["tools/lean-inspector"]
                     | ["tools/lean-inspector", "tools/lean-inspector-interface"]
             ));
-            if Path::new("tracked").exists() {
+            if env::var_os("RESTORE_CASE").is_some() {
+                print!("D5/Root.lean\0{}\0src/Leaf.lean\0", restore::FILE);
+                if Path::new(restore::CATALOG).is_file() {
+                    assert!(extra.is_empty());
+                }
+            } else if Path::new("tracked").exists() {
                 send("tracked");
                 if !Path::new("Meta/tools-release.json").exists() {
                     assert_eq!(
@@ -1333,7 +2218,15 @@ fn lean(args: &[&str]) {
                 "D5/Root.lean" => vec!["Leaf", "Init"],
                 "Reg/Two.lean" => vec!["Leaf"],
                 name if name.starts_with("D5/Batch") => vec![],
-                "D5/Other.lean" => vec!["Init"],
+                "D5/Other.lean" | restore::FILE | restore::CATALOG | restore::REGISTRY => {
+                    vec!["Init"]
+                }
+                "src/Leaf.lean"
+                    if env::var_os("RESTORE_CASE").is_some()
+                        && Path::new(restore::CATALOG).exists() =>
+                {
+                    vec!["LeanInformationAuditInterface.Contract.Catalog"]
+                }
                 "src/Leaf.lean" if Path::new("cycle").exists() => vec!["D5.Root"],
                 "src/Leaf.lean" => vec!["Mathlib.Data"],
                 _ => panic!("unexpected Lean input {path}"),
@@ -1381,6 +2274,19 @@ fn mise(args: &[&str]) {
     if args
         == [
             "-C",
+            &format!("{ceiling}/report-publisher-facts"),
+            "exec",
+            tool,
+            "--",
+            driver,
+            "report-archive-checks",
+        ]
+    {
+        return restore::checks(&args[6..]);
+    }
+    if args
+        == [
+            "-C",
             &profile,
             "exec",
             tool,
@@ -1392,6 +2298,11 @@ fn mise(args: &[&str]) {
         ]
     {
         append("registrations", "registered");
+        if env::var("RESTORE_CASE").as_deref() == Ok("registered")
+            && Path::new(".lake/pending-inputs").exists()
+        {
+            fs::rename(".lake/pending-inputs", "lean-report-inputs.json").unwrap();
+        }
         if env::var("FAIL_REGISTER").as_deref() == Ok("1") {
             process::exit(1)
         }
@@ -1463,7 +2374,7 @@ fn gh(args: &[&str]) {
             if report() {
                 assert_eq!(*target, report_tag);
                 assert_eq!(name, LAYOUT);
-                assert_eq!(fs::read(path).unwrap(), fs::read("expected").unwrap());
+                fs::copy(path, LAYOUT).unwrap();
                 fs::copy("stored", "current").unwrap();
                 append("writes", "upload");
             } else {
@@ -1505,6 +2416,11 @@ fn gh(args: &[&str]) {
                 assert_eq!(tail, ["-H", "Accept: application/octet-stream"]);
             } else {
                 assert!(tail.is_empty());
+            }
+            if path.starts_with("releases/") {
+                if let Ok(case) = env::var("RESTORE_CASE") {
+                    return restore::release(&case, path, &tag, &report_tag);
+                }
             }
             if Path::new("receipt-units").exists() {
                 if path == format!("git/matching-refs/tags/{tag}-part-") {
@@ -1555,7 +2471,7 @@ fn gh(args: &[&str]) {
                     );
                 }
                 "releases/assets/1" => send(if report() { "index" } else { LAYOUT }),
-                "releases/assets/2" => send(if report() { "expected" } else { PLAN }),
+                "releases/assets/2" => send(if report() { LAYOUT } else { PLAN }),
                 "releases/assets/3" if !report() => send("candidate-index.json"),
                 _ if path
                     == format!(
@@ -1603,6 +2519,12 @@ fn main() {
         "node" => node(&args),
         "gh" => gh(&args),
         "bash" => worker::build(&args),
+        restore::DRIVER => restore::checks(&args),
+        "lake" if env::var("RESTORE_CASE").as_deref() == Ok("registered") => {
+            assert_eq!(args, ["-d", "Reg", "env", "true"]);
+            append(".lake/prepare", "Reg");
+            process::exit(1);
+        }
         "lake" => worker::plugin(&args),
         "stager" => worker::stage(&args),
         "mise" => mise(&args),
@@ -1615,6 +2537,7 @@ fn main() {
             }
         }
         name if name.starts_with("compiler_checkout-") => {
+            restore::exercise();
             pending_compiler_lanes();
             worker::exercise();
             compiler_unit_receipts();
@@ -1622,6 +2545,9 @@ fn main() {
             bound_interface_keys();
             compiler_source_keys();
             module_inventory();
+            report_registry_inputs();
+            capture_report_workspace();
+            checkout_report_targets();
             plan_report_checkout();
             let cases = [
                 "unavailable",
@@ -1641,7 +2567,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, published selection, report checkout, {} compiler history cases, 20 replay cases, shard batches, unit receipts and compiler workers passed",
+                "Module inventory, source keys, 21 published restores, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, shard batches, unit receipts and compiler workers passed",
                 cases.len()
             );
         }

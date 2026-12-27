@@ -29,7 +29,6 @@ pub mod runtime {
         collections::{BTreeMap, BTreeSet},
         error::Error,
         fs::File,
-        process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     const MANIFEST: &str = "lean-report-inputs.json";
@@ -281,18 +280,5 @@ pub mod runtime {
             modules.insert(name, path);
         }
         Ok(Some(modules))
-    }
-    pub fn run() -> ExitCode {
-        use std::io::Write;
-        match modules()
-            .and_then(|m| Ok(serde_json::to_vec(&m)?))
-            .and_then(|bytes| Ok(std::io::stdout().lock().write_all(&bytes)?))
-        {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("report selection: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

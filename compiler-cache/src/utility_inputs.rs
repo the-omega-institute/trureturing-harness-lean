@@ -44,9 +44,6 @@ pub mod runtime {
     use std::{
         collections::{BTreeMap, BTreeSet},
         error::Error,
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
     };
     use unicode_general_category::{GeneralCategory, get_general_category};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -240,20 +237,5 @@ pub mod runtime {
                 "resultGid":result.value,"resultModule":result.module(),"resultSelector":result.selector}));
         }
         Ok(json!({"scope_inputs":scopes,"utilities":utilities}))
-    }
-    pub fn run(file: &OsStr) -> ExitCode {
-        match fs::read(file)
-            .map_err(Into::into)
-            .and_then(|data| read(serde_json::from_slice(&data)?))
-        {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("utility inputs: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

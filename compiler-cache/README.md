@@ -74,8 +74,6 @@ The protected verification job can call `trureturing-compiler-publication select
 
 The protected general lookup runs `trureturing-compiler-publication select-verification-base [--previous-commit-only]`. The verifier accepts the first supported candidate in publication order across the host's compatible partitions. Legacy v4 archives require a verified producer. Indexed v5 archives and v6 volumes also require current Lake inputs. The direct sparse lookup retains its named v6 namespace requirement.
 
-For verification jobs, `trureturing-compiler-publication install-verification-base TAG PRODUCER MANIFEST_SHA256` installs the selected predecessor in the current protected checkout. It compares the producer and downloaded manifest digest before authenticating provenance and indexed Lake inputs. Native v6 volumes can use sparse installation when requested. A declined sparse plan uses the full restore under the same cache lock. The pinned host provides authenticated manifest and payload I/O, atomic installation and the existing GitHub outputs.
-
 The sparse installer is `trureturing-compiler-publication install-sparse-base
 MODE TAG PRODUCER MANIFEST_SHA256`. It reads the selected checkout and uses the
 package's pinned publication observations for Release metadata and ranges. The

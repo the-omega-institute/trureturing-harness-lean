@@ -424,29 +424,23 @@ fn occupied_part(exists: bool, starter: bool, count: usize) -> bool {
     starter || (!exists && count >= 900)
 }
 
-enum Unavailable {
-    Retry,
-    Rebuild,
-    Skip,
-    Missing,
+#[cfg_attr(verus_keep_ghost, verus_spec(optional => ensures
+    (optional is Some) == (coherent && (!fallback || candidate)),
+    optional is Some ==> optional->Some_0 == candidate
+))]
+fn optional_restore(coherent: bool, candidate: bool, fallback: bool) -> Option<bool> {
+    if coherent && (!fallback || candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(choice => ensures
-    (choice is Retry) == (coherent && conflict),
-    (choice is Rebuild) == !coherent,
-    (choice is Skip) == (coherent && !conflict && candidate),
-    (choice is Missing) == (coherent && !conflict && !candidate)
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (conflicts == 0 && !skipped)
 ))]
-fn unavailable(coherent: bool, conflict: bool, candidate: bool) -> Unavailable {
-    if !coherent {
-        Unavailable::Rebuild
-    } else if conflict {
-        Unavailable::Retry
-    } else if candidate {
-        Unavailable::Skip
-    } else {
-        Unavailable::Missing
-    }
+fn retry_complete(conflicts: usize, skipped: bool) -> bool {
+    conflicts == 0 && !skipped
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -540,13 +534,13 @@ enum RestoreChoice {
 
 #[cfg_attr(verus_keep_ghost,verus_spec(choice => ensures
     (choice is Use) == complete,
-    (choice is Skip) == (!complete && coherent && candidate),
-    (choice is Reject) == (!complete && !(coherent && candidate))
+    (choice is Skip) == (!complete && candidate),
+    (choice is Reject) == (!complete && !candidate)
 ))]
-fn output_choice(complete: bool, coherent: bool, candidate: bool) -> RestoreChoice {
+fn output_choice(complete: bool, candidate: bool) -> RestoreChoice {
     if complete {
         RestoreChoice::Use
-    } else if coherent && candidate {
+    } else if candidate {
         RestoreChoice::Skip
     } else {
         RestoreChoice::Reject
@@ -569,8 +563,8 @@ fn compiler_output(required: bool, present: bool, hash: bool) -> bool {
 
 #[cfg_attr(verus_keep_ghost,verus_spec(choice => ensures
     (choice is Use) == (build && plugin && (extras || (conditional && plain))),
-    (choice is Skip) == (!(choice is Use) && coherent && candidate),
-    (choice is Reject) == (!(choice is Use) && !(coherent && candidate))
+    (choice is Skip) == (!(choice is Use) && candidate),
+    (choice is Reject) == (!(choice is Use) && !candidate)
 ))]
 fn restore_choice(
     build: bool,
@@ -578,16 +572,12 @@ fn restore_choice(
     extras: bool,
     conditional: bool,
     plain: bool,
-    coherent: bool,
     candidate: bool,
 ) -> RestoreChoice {
-    if build && plugin && (extras || (conditional && plain)) {
-        RestoreChoice::Use
-    } else if coherent && candidate {
-        RestoreChoice::Skip
-    } else {
-        RestoreChoice::Reject
-    }
+    output_choice(
+        build && plugin && (extras || (conditional && plain)),
+        candidate,
+    )
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
@@ -1673,28 +1663,23 @@ pub mod runtime {
                 }
                 let staged: BTreeSet<_> = names.intersection(&candidates).copied().collect();
                 let exact: BTreeSet<_> = names.difference(&candidates).copied().collect();
-                let request = json!([
-                    archive,
-                    size,
-                    digest,
-                    row["fingerprint"],
-                    row["members"],
-                    names,
-                    stage
-                ]);
                 let result = if mixed {
-                    let plan = ArchivePlan {
-                        source: head.to_owned(),
-                        rows: json!({(group):row}),
-                        dag: Value::Null,
-                        owners: Value::Null,
-                        fallbacks: Value::Null,
-                    };
-                    inspect_archive(&plan, group, &archive, None, None, Some((&exact, &stage)))?
-                } else if staged.is_empty() {
-                    check("report-shard", request)?
+                    combined_files(head, row, &archive, &exact, &stage)?
                 } else {
-                    check("report-projection-shard", json!([request, staged]))?
+                    let request = json!([
+                        archive,
+                        size,
+                        digest,
+                        row["fingerprint"],
+                        row["members"],
+                        names,
+                        stage
+                    ]);
+                    if staged.is_empty() {
+                        check("report-shard", request)?
+                    } else {
+                        check("report-projection-shard", json!([request, staged]))?
+                    }
                 };
                 let files = result["members"]
                     .as_object()
@@ -1783,7 +1768,6 @@ pub mod runtime {
         if !fs::symlink_metadata(&lake)?.is_dir() {
             return Err("unsafe Lake directory".into());
         }
-        let build = dest.as_os_str().to_owned();
         let mut targets = json!({});
         let mut owners = json!({});
         let mut rows = json!({});
@@ -1814,7 +1798,7 @@ pub mod runtime {
                 &scratch.0,
                 row["bytes"].as_u64().ok_or("missing published size")?,
             )?;
-            let (_, archive) =
+            let archive =
                 worker_archive(row, &scratch)?.ok_or("missing published compiler archive")?;
             let request = RestoreRequest {
                 members: names.iter().map(|n| n.to_string()).collect(),
@@ -1825,21 +1809,14 @@ pub mod runtime {
                     .map(str::to_owned)
                     .collect(),
                 candidates: false,
-                verify_outputs: true,
             };
-            let result = read_archive(&plan, group, &archive, Some(request), Some((&build, true)))?;
-            conflicts.extend(serde_json::from_value::<Vec<String>>(
-                result["conflicts"].clone(),
-            )?);
-            for name in result["restored"]
-                .as_object()
-                .ok_or("missing installed compiler members")?
-                .keys()
-            {
+            let result = read_archive(&plan, group, &archive, &request, dest)?;
+            conflicts.extend(result.conflicts);
+            for name in result.restored {
                 if seeds.contains(name.as_str()) {
-                    seeded.insert(name.clone());
+                    seeded.insert(name);
                 } else {
-                    restored.insert(name.clone());
+                    restored.insert(name);
                 }
             }
         }
@@ -3018,20 +2995,6 @@ pub mod runtime {
         pub(crate) fallbacks: Value,
     }
 
-    fn archive_plan(path: &OsString, receipts: &OsString) -> Result<ArchivePlan> {
-        use crate::compiler_receipts::runtime::{checked as check_rows, restore_inputs};
-        let (source, mut plan) = checked_compiler_plan(path)?;
-        let received = check_rows(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
-        let mut inputs = restore_inputs(&plan, &json!([]), received)?;
-        Ok(ArchivePlan {
-            source,
-            rows: inputs["rows"].take(),
-            dag: plan["compiler_dag"].take(),
-            owners: inputs["owners"].take(),
-            fallbacks: inputs["fallbacks"].take(),
-        })
-    }
-
     fn archive_unit(row: &Value) -> Result<Option<&str>> {
         let asset = field(row, "asset")?;
         if asset.starts_with("compiler-unit-") {
@@ -3047,7 +3010,7 @@ pub mod runtime {
         }
     }
 
-    fn worker_archive(row: &Value, scratch: &Scratch) -> Result<Option<(&'static str, PathBuf)>> {
+    fn worker_archive(row: &Value, scratch: &Scratch) -> Result<Option<PathBuf>> {
         let digest = field(row, "sha256")?;
         let size = row["bytes"].as_u64().unwrap_or(0);
         if !receipt_metadata(true, size, digest.as_bytes()) {
@@ -3055,7 +3018,6 @@ pub mod runtime {
         }
         let unit_fp = archive_unit(row)?;
         let file = scratch.0.join("archive");
-        let mut transport = "actions-cache";
         let mut payload = file.clone();
         if field(row, "version")? == "actions-cache" {
             let fp = unit_fp.ok_or("missing compiler unit fingerprint")?;
@@ -3093,13 +3055,12 @@ pub mod runtime {
                 if !verified_payload(&payload, size, digest)? {
                     return Err("invalid compiler release payload".into());
                 }
-                transport = "github-release";
             }
         }
         if let Some(fp) = unit_fp {
             check_unit_header(&payload, fp)?;
         }
-        Ok(Some((transport, payload)))
+        Ok(Some(payload))
     }
 
     pub(crate) fn plugin_paths(name: &str, root: &str, portable: bool) -> BTreeSet<String> {
@@ -3213,15 +3174,10 @@ pub mod runtime {
         Ok(allowed)
     }
 
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct RestoreRequest {
         members: Vec<String>,
         candidates: bool,
-        #[serde(skip)]
         lake_seeds: BTreeSet<String>,
-        #[serde(default)]
-        verify_outputs: bool,
     }
 
     struct TraceOutputs {
@@ -3299,20 +3255,19 @@ pub mod runtime {
             })
     }
 
+    struct Selection {
+        files: BTreeMap<String, Value>,
+        skipped: bool,
+    }
+
     fn selected_files(
         request: &RestoreRequest,
         traces: &BTreeMap<Vec<u8>, TraceOutputs>,
         resolved: &ArchivePlan,
         owner: &str,
         manifest: &BTreeMap<String, Value>,
-        digest: &str,
-    ) -> Result<Value> {
+    ) -> Result<Selection> {
         let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
-        let coherent = resolved
-            .dag
-            .get("coherent")
-            .map_or(Some(false), Value::as_bool)
-            .ok_or("invalid compiler coherence flag")?;
         let mut selected = BTreeMap::new();
         let mut skipped = BTreeSet::new();
         for name in &request.members {
@@ -3344,7 +3299,6 @@ pub mod runtime {
                 module["extra_builds"] == *extra,
                 module["conditional_backends"] == true,
                 *extra == empty,
-                coherent,
                 candidate,
             ) {
                 RestoreChoice::Use => (),
@@ -3376,8 +3330,7 @@ pub mod runtime {
                 skipped.insert(name);
                 continue;
             }
-            if coherent
-                && request.candidates
+            if request.candidates
                 && plugin
                 && !plugin_paths(name, field(entry, "build")?, false)
                     .iter()
@@ -3386,25 +3339,22 @@ pub mod runtime {
                 skipped.insert(name);
                 continue;
             }
-            if request.verify_outputs {
-                match output_choice(
-                    complete_outputs(name, entry, &paths, traces),
-                    coherent,
-                    candidate,
-                ) {
-                    RestoreChoice::Use => (),
-                    RestoreChoice::Skip => {
-                        skipped.insert(name);
-                        continue;
-                    }
-                    RestoreChoice::Reject => {
-                        return Err(format!("invalid compiler outputs for {name}").into());
-                    }
+            match output_choice(complete_outputs(name, entry, &paths, traces), candidate) {
+                RestoreChoice::Use => (),
+                RestoreChoice::Skip => {
+                    skipped.insert(name);
+                    continue;
+                }
+                RestoreChoice::Reject => {
+                    return Err(format!("invalid compiler outputs for {name}").into());
                 }
             }
-            selected.insert(name, paths);
+            selected.insert(name.clone(), json!(paths));
         }
-        Ok(json!({"sha256":digest,"selected":selected,"skipped":skipped}))
+        Ok(Selection {
+            files: selected,
+            skipped: !skipped.is_empty(),
+        })
     }
 
     #[derive(Default)]
@@ -3564,25 +3514,22 @@ pub mod runtime {
     }
 
     fn stage_selected(
-        copy: &std::path::Path,
+        checked: &CheckedArchive,
         root: &std::path::Path,
-        result: &Value,
-        verified: bool,
+        selected: &BTreeMap<String, Value>,
     ) -> Result<()> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let mut pending = BTreeSet::new();
-        for files in result["selected"]
-            .as_object()
-            .ok_or("missing compiler selection")?
-            .values()
-        {
+        for files in selected.values() {
             for file in files.as_array().ok_or("invalid selected files")? {
                 pending.insert(file.as_str().ok_or("invalid selected file")?);
             }
         }
+        let mut verified = true;
         // Reopen the private copy only after all traces and the inventory have passed.
         fs::DirBuilder::new().mode(0o700).create(root)?;
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(copy)?));
+        let copy = fs::File::open(checked.scratch.0.join("archive"))?;
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(copy));
         for entry in tar.entries()? {
             let mut entry = entry?;
             let name = entry.path_bytes();
@@ -3594,8 +3541,9 @@ pub mod runtime {
             fs::create_dir_all(target.parent().ok_or("missing output parent")?)?;
             let mut output = fs::File::create_new(&target)?;
             let count = std::io::copy(&mut entry, &mut output)?;
-            if !staged_output(entry.header().entry_type().is_file(), entry.size(), count) {
-                return Err("invalid staged compiler output".into());
+            verified = staged_output(entry.header().entry_type().is_file(), entry.size(), count);
+            if !verified {
+                break;
             }
             output.set_permissions(fs::Permissions::from_mode(entry.header().mode()? & 0o777))?;
             if pending.is_empty() {
@@ -3603,7 +3551,12 @@ pub mod runtime {
             }
         }
         if !stage_complete(verified, pending.len()) {
-            return Err("missing or unchecked staged compiler output".into());
+            return Err(if verified {
+                "missing or unchecked staged compiler output"
+            } else {
+                "invalid staged compiler output"
+            }
+            .into());
         }
         Ok(())
     }
@@ -3806,34 +3759,36 @@ pub mod runtime {
         Ok(())
     }
 
+    struct Installed {
+        restored: BTreeSet<String>,
+        conflicts: Vec<String>,
+        skipped: bool,
+    }
+
     fn install_selected(
         dest: &std::path::Path,
         stage: &std::path::Path,
-        mut result: Value,
+        selection: Selection,
         manifest: &BTreeMap<String, Value>,
         modules: &Value,
         source: &str,
-    ) -> Result<Value> {
+    ) -> Result<Installed> {
         let mut install = BTreeSet::new();
-        let mut restored = BTreeMap::new();
-        let mut conflicts = BTreeSet::new();
+        let mut restored = BTreeSet::new();
+        let mut conflicts = Vec::new();
         let mut overlays = BTreeMap::new();
-        for (name, files) in result["selected"]
-            .as_object()
-            .ok_or("missing staged selection")?
-        {
+        for (name, files) in &selection.files {
             let module = &modules[name];
-            let extra = manifest[name]
-                .get("extra_builds")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
+            let extra = manifest[name]["extra_builds"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty());
             let mut missing = BTreeSet::new();
             let mut blocked = 0;
             for item in files.as_array().ok_or("missing staged paths")? {
                 let path = item.as_str().ok_or("invalid staged path")?;
                 let trace = compare_trace(
                     path.ends_with(".trace"),
-                    extra.as_array().is_some_and(|v| !v.is_empty()),
+                    extra,
                     module["conditional_backends"] == true,
                     module["plugin_input"] == true,
                 );
@@ -3848,63 +3803,36 @@ pub mod runtime {
             if restore_module(blocked) {
                 add_overlays(&mut overlays, module, files)?;
                 install.extend(missing);
-                restored.insert(name.clone(), extra);
+                restored.insert(name.clone());
             } else {
-                conflicts.insert(name.clone());
+                conflicts.push(name.clone());
             }
         }
         check_overlays(&overlays, manifest)?;
-        result["restored"] = json!(restored);
-        result["conflicts"] = json!(conflicts);
         verify_checkout(source)?;
         crate::scoped_install::install(dest, stage, &install)?;
         for (target, source) in overlays {
             copy_overlay(dest, dest, &source, &target)?;
         }
-        Ok(result)
+        Ok(Installed {
+            restored,
+            conflicts,
+            skipped: selection.skipped,
+        })
     }
 
-    fn inventory_archive(
-        args: &[OsString],
-        request: Option<&OsString>,
-        destination: Option<(&OsString, bool)>,
-    ) -> Result<Value> {
-        let [path, receipts, key, archive] = args else {
-            return Err("usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE".into());
-        };
-        let resolved = archive_plan(path, receipts)?;
-        let request = request
-            .map(|file| -> Result<RestoreRequest> { Ok(serde_json::from_slice(&fs::read(file)?)?) })
-            .transpose()?;
-        read_archive(
-            &resolved,
-            key.to_str().ok_or("invalid owner")?,
-            std::path::Path::new(archive),
-            request,
-            destination,
-        )
-    }
-
-    fn read_archive(
-        resolved: &ArchivePlan,
-        key: &str,
-        archive: &std::path::Path,
-        request: Option<RestoreRequest>,
-        destination: Option<(&OsString, bool)>,
-    ) -> Result<Value> {
-        inspect_archive(resolved, key, archive, request, destination, None)
+    struct CheckedArchive {
+        scratch: Scratch,
+        manifest: BTreeMap<String, Value>,
+        traces: BTreeMap<Vec<u8>, TraceOutputs>,
     }
 
     fn inspect_archive(
-        resolved: &ArchivePlan,
-        key: &str,
+        row: &Value,
         archive: &std::path::Path,
-        mut request: Option<RestoreRequest>,
-        destination: Option<(&OsString, bool)>,
-        reports: Option<(&BTreeSet<&str>, &std::path::Path)>,
-    ) -> Result<Value> {
+        compiler_dest: Option<&std::path::Path>,
+    ) -> Result<CheckedArchive> {
         use std::io::Read;
-        let row = resolved.rows.get(key).ok_or("unknown archive owner")?;
         let size = row["bytes"].as_u64().ok_or("missing archive size")?;
         let digest = field(row, "sha256")?;
         let kind = row
@@ -3921,22 +3849,14 @@ pub mod runtime {
             return Err("invalid compiler archive metadata".into());
         }
         // Only parse the private copy whose complete compressed digest was checked.
-        let restore = destination.is_some_and(|(_, restore)| restore);
-        let destination = destination
-            .map(|(path, _)| std::path::absolute(path))
-            .transpose()?;
-        let stage = match destination.as_deref() {
-            Some(dest) => {
-                if !restore && dest.try_exists()? {
-                    return Err("compiler staging destination exists".into());
-                }
-                Scratch::in_directory(dest.parent().ok_or("missing compiler staging parent")?)?
-            }
-            None => Scratch::new()?,
+        let stage = if let Some(dest) = compiler_dest {
+            let scratch =
+                Scratch::in_directory(dest.parent().ok_or("missing compiler staging parent")?)?;
+            check_space(&scratch.0, size)?;
+            scratch
+        } else {
+            Scratch::new()?
         };
-        if destination.is_some() {
-            check_space(&stage.0, size)?;
-        }
         let copy = stage.0.join("archive");
         let mut output = fs::File::create_new(&copy)?;
         std::io::copy(
@@ -4007,13 +3927,6 @@ pub mod runtime {
                 }
             }
         }
-        if destination.is_some() {
-            request
-                .as_mut()
-                .ok_or("missing stage request")?
-                .verify_outputs = true;
-        }
-        let verify = request.as_ref().is_some_and(|r| r.verify_outputs);
         let mut traces = BTreeMap::new();
         for entry in entries {
             let mut entry = entry?;
@@ -4025,7 +3938,7 @@ pub mod runtime {
             }
             let size = entry.size();
             let mut stream = (&mut entry).take(size);
-            if verify && stream.get_ref().path_bytes().ends_with(b".trace") {
+            if compiler_dest.is_some() && stream.get_ref().path_bytes().ends_with(b".trace") {
                 // Bad output metadata only affects a selected module. Always drain the entry.
                 if let Some(outputs) = TraceOutputs::read(&mut stream) {
                     traces.insert(stream.get_ref().path_bytes().into_owned(), outputs);
@@ -4040,71 +3953,82 @@ pub mod runtime {
             return Err("missing compiler archive entries".into());
         }
         std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
-        if let Some((names, root)) = reports {
-            let mut files = BTreeMap::new();
-            for &name in names {
-                // declared_paths already required the report triplet for this member.
-                if kind != Some("combined")
-                    || manifest.get(name).is_none_or(|m| m["report"] != true)
-                {
-                    return Err("missing combined report member".into());
-                }
-                files.insert(
-                    name,
-                    ["zip", "zip.hash", "zip.trace"]
-                        .map(|ext| format!("lean-inspector/modules/{name}.{ext}")),
-                );
-            }
-            stage_selected(&copy, root, &json!({"selected": files}), true)?;
-            verify_checkout(&resolved.source)?;
-            return Ok(json!({"members":files,"proofs":{}}));
-        }
-        let result = match request {
-            Some(request) => selected_files(&request, &traces, resolved, key, &manifest, digest)?,
-            None => json!({"sha256":digest,"members":manifest}),
-        };
-        if let Some(dest) = destination {
-            use rustix::fs::{CWD, RenameFlags, renameat_with};
-            let root = stage.0.join("selected");
-            stage_selected(&copy, &root, &result, verify)?;
-            let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
-            let mut checks = BackendChecks::default();
-            for (name, files) in result["selected"].as_object().ok_or("missing selection")? {
-                checks.collect(
-                    &root,
-                    name,
-                    &manifest[name],
-                    modules[name]["conditional_backends"] == true,
-                    files,
-                )?;
-            }
-            checks.verify(&stage.0)?;
-            if restore {
-                return install_selected(
-                    &dest,
-                    &root,
-                    result,
-                    &manifest,
-                    &modules,
-                    &resolved.source,
-                );
-            }
-            verify_checkout(&resolved.source)?;
-            renameat_with(CWD, &root, CWD, dest, RenameFlags::NOREPLACE)?;
-            return Ok(result);
-        }
-        verify_checkout(&resolved.source)?;
-        Ok(result)
+        Ok(CheckedArchive {
+            scratch: stage,
+            manifest,
+            traces,
+        })
     }
 
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
+    fn combined_files(
+        source: &str,
+        row: &Value,
+        archive: &std::path::Path,
+        names: &BTreeSet<&str>,
+        root: &std::path::Path,
+    ) -> Result<Value> {
+        let checked = inspect_archive(row, archive, None)?;
+        let mut files = BTreeMap::new();
+        for &name in names {
+            // declared_paths only permits reports in combined shards and requires the triplet.
+            if checked
+                .manifest
+                .get(name)
+                .is_none_or(|m| m["report"] != true)
+            {
+                return Err("missing combined report member".into());
+            }
+            files.insert(
+                name.to_owned(),
+                json!(
+                    ["zip", "zip.hash", "zip.trace"]
+                        .map(|ext| format!("lean-inspector/modules/{name}.{ext}"))
+                ),
+            );
+        }
+        stage_selected(&checked, root, &files)?;
+        verify_checkout(source)?;
+        Ok(json!({"members":files,"proofs":{}}))
+    }
+
+    fn read_archive(
+        resolved: &ArchivePlan,
+        key: &str,
+        archive: &std::path::Path,
+        request: &RestoreRequest,
+        dest: &std::path::Path,
+    ) -> Result<Installed> {
+        let row = resolved.rows.get(key).ok_or("unknown archive owner")?;
+        let checked = inspect_archive(row, archive, Some(dest))?;
+        let selection = selected_files(request, &checked.traces, resolved, key, &checked.manifest)?;
+        let root = checked.scratch.0.join("selected");
+        stage_selected(&checked, &root, &selection.files)?;
+        let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
+        let mut checks = BackendChecks::default();
+        for (name, files) in &selection.files {
+            checks.collect(
+                &root,
+                name,
+                &checked.manifest[name],
+                modules[name]["conditional_backends"] == true,
+                files,
+            )?;
+        }
+        checks.verify(&checked.scratch.0)?;
+        install_selected(
+            dest,
+            &root,
+            selection,
+            &checked.manifest,
+            &modules,
+            &resolved.source,
+        )
+    }
+
     pub(crate) struct MemberRequest {
         pub(crate) members: Vec<String>,
         pub(crate) installed: Vec<String>,
-        #[serde(default)]
         pub(crate) candidates: bool,
-        #[serde(default)]
         pub(crate) fallbacks: bool,
     }
 
@@ -4142,29 +4066,14 @@ pub mod runtime {
         Ok(())
     }
 
-    fn restore_members(args: &[OsString]) -> Result<Option<Value>> {
-        let [path, receipts, request] = args else {
-            return Err("usage: restore-compiler-members PLAN RECEIPTS REQUEST".into());
-        };
-        let req: MemberRequest = serde_json::from_slice(&fs::read(request)?)?;
-        let plan = archive_plan(path, receipts)?;
-        let modules = crate::compiler_workers::runtime::checked_modules(&plan.dag)?;
-        apply_restore(&plan, &modules, req)
-    }
-
     pub(crate) fn apply_restore(
         plan: &ArchivePlan,
         modules: &Value,
         req: MemberRequest,
-    ) -> Result<Option<Value>> {
-        let coherent = plan
-            .dag
-            .get("coherent")
-            .map_or(Some(false), Value::as_bool)
-            .ok_or("invalid compiler coherence flag")?;
-        if req.fallbacks && !req.candidates {
-            return Err("fallback compiler inputs must be candidates".into());
-        }
+    ) -> Result<Option<Vec<String>>> {
+        let optional =
+            optional_restore(plan.dag["coherent"] == true, req.candidates, req.fallbacks)
+                .ok_or("expected a coherent compiler restore with optional fallbacks")?;
         let owners = if req.fallbacks {
             &plan.fallbacks
         } else {
@@ -4190,12 +4099,8 @@ pub mod runtime {
                 groups.entry(key).or_default().push(name);
             }
         }
-        let mut restored = BTreeMap::new();
-        let mut rebuild = BTreeSet::new();
-        let mut skipped = BTreeSet::new();
         let lake = env::current_dir()?.join(".lake");
         let build = lake.join("build");
-        let destination = build.clone().into_os_string();
         for (owner, names) in groups {
             let row = &plan.rows[owner];
             if !fs::symlink_metadata(&lake)?.is_dir() {
@@ -4208,63 +4113,41 @@ pub mod runtime {
                     .as_u64()
                     .ok_or("missing compiler archive size")?,
             )?;
-            let Some((_, archive)) = worker_archive(row, &scratch)? else {
-                match unavailable(coherent, false, req.candidates) {
-                    Unavailable::Rebuild => rebuild.extend(names),
-                    Unavailable::Skip => skipped.extend(names),
-                    Unavailable::Missing => {
-                        verify_checkout(&plan.source)?;
-                        return Ok(None);
-                    }
-                    Unavailable::Retry => unreachable!(),
+            let Some(archive) = worker_archive(row, &scratch)? else {
+                if optional {
+                    continue;
                 }
-                continue;
+                verify_checkout(&plan.source)?;
+                return Ok(None);
             };
             let install = |members| {
                 read_archive(
                     plan,
                     owner,
                     &archive,
-                    Some(RestoreRequest {
+                    &RestoreRequest {
                         members,
-                        candidates: req.candidates,
+                        candidates: optional,
                         lake_seeds: BTreeSet::new(),
-                        verify_outputs: true,
-                    }),
-                    Some((&destination, true)),
+                    },
+                    &build,
                 )
             };
-            let mut result = install(names)?;
-            restored.extend(serde_json::from_value::<BTreeMap<String, Value>>(
-                result["restored"].take(),
-            )?);
-            skipped.extend(serde_json::from_value::<Vec<String>>(
-                result["skipped"].take(),
-            )?);
-            let conflicts: Vec<String> = serde_json::from_value(result["conflicts"].take())?;
+            let result = install(names)?;
+            installed.extend(result.restored);
+            let conflicts = result.conflicts;
             if !conflicts.is_empty() {
                 verify_checkout(&plan.source)?;
                 clear_conflicts(&build, &conflicts, modules)?;
-                match unavailable(coherent, true, req.candidates) {
-                    Unavailable::Rebuild => rebuild.extend(conflicts),
-                    Unavailable::Retry => {
-                        let mut retry = install(conflicts)?;
-                        if retry["conflicts"] != json!([]) || retry["skipped"] != json!([]) {
-                            return Err("failed to restore pinned compiler artifact".into());
-                        }
-                        restored.extend(serde_json::from_value::<BTreeMap<String, Value>>(
-                            retry["restored"].take(),
-                        )?);
-                    }
-                    _ => unreachable!(),
+                let retry = install(conflicts)?;
+                if !retry_complete(retry.conflicts.len(), retry.skipped) {
+                    return Err("failed to restore pinned compiler artifact".into());
                 }
+                installed.extend(retry.restored);
             }
         }
-        installed.extend(restored.keys().cloned());
         verify_checkout(&plan.source)?;
-        Ok(Some(
-            json!({"installed":installed, "restored":restored, "skipped":skipped, "rebuild":rebuild}),
-        ))
+        Ok(Some(installed.into_iter().collect()))
     }
 
     fn snapshot_output(
@@ -4449,52 +4332,21 @@ pub mod runtime {
         Ok(path)
     }
 
-    fn pack_unit(args: &[OsString], publish: bool) -> Result<Value> {
-        let (path,receipts,key,dest) = match (publish,args) {
-            (true,[path,receipts,key]) => {
-                crate::module_publication::runtime::check_compiler_worker()?;
-                (path,receipts,key,None)
-            }
-            (false,[path,receipts,key,dest]) => (path,receipts,key,Some(std::path::absolute(dest)?)),
-            _ => return Err("expected pack-compiler-unit PLAN RECEIPTS UNIT DESTINATION or publish-compiler-unit PLAN RECEIPTS UNIT".into()),
-        };
-        let (source, plan) = checked_compiler_plan(path)?;
-        let key = key.to_str().ok_or("invalid compiler unit")?;
-        let row = crate::compiler_receipts::runtime::pending_unit(
-            &plan,
-            &serde_json::from_slice(&fs::read(receipts)?)?,
-            key,
-        )?;
-        let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
-        save_unit(&source, &plan, &modules, row, key, dest, |_, _, _| Ok(()))
-    }
-
     pub(crate) fn save_unit(
         source: &str,
-        plan: &Value,
         modules: &Value,
         mut row: Value,
         key: &str,
-        dest: Option<PathBuf>,
         before_save: impl FnOnce(
             &std::path::Path,
             &std::path::Path,
             &BTreeMap<String, Value>,
         ) -> Result<()>,
     ) -> Result<Value> {
-        if dest
-            .as_ref()
-            .map(|p| p.try_exists())
-            .transpose()?
-            .unwrap_or(false)
-            || !fs::symlink_metadata(".lake")?.is_dir()
-        {
-            return Err("occupied destination or invalid Lake directory".into());
+        if !fs::symlink_metadata(".lake")?.is_dir() {
+            return Err("invalid Lake directory".into());
         }
-        let parent = match &dest {
-            Some(path) => path.parent().ok_or("missing archive parent")?.to_path_buf(),
-            None => env::current_dir()?.join(".lake"),
-        };
+        let parent = env::current_dir()?.join(".lake");
         let scratch = Scratch::named(&parent, "lean-compiler-pack")?;
         let root = env::current_dir()?.join(".lake/build");
         let manifest = pack_manifest(
@@ -4508,28 +4360,23 @@ pub mod runtime {
         let bytes = std::io::copy(&mut fs::File::open(&archive)?, &mut digest)?;
         row["bytes"] = json!(bytes);
         row["sha256"] = json!(format!("{:x}", digest.finalize()));
-        row["version"] = plan["version"].clone();
         verify_checkout(source)?;
         before_save(&root, &scratch.0.join("files"), &manifest)?;
-        if let Some(dest) = dest {
-            fs::hard_link(archive, dest)?;
-        } else {
-            let id = row["cache_id"].as_str().unwrap_or(key);
-            checked(
-                Command::new("node")
-                    .args([
-                        ".github/actions/lean-cache-shards/run.mjs",
-                        "compiler-cache-put",
-                        "unit",
-                        id,
-                        field(&row, "sha256")?,
-                        &bytes.to_string(),
-                    ])
-                    .arg(archive)
-                    .output()?,
-            )?;
-            row["version"] = json!("actions-cache");
-        }
+        let id = row["cache_id"].as_str().unwrap_or(key);
+        checked(
+            Command::new("node")
+                .args([
+                    ".github/actions/lean-cache-shards/run.mjs",
+                    "compiler-cache-put",
+                    "unit",
+                    id,
+                    field(&row, "sha256")?,
+                    &bytes.to_string(),
+                ])
+                .arg(archive)
+                .output()?,
+        )?;
+        row["version"] = json!("actions-cache");
         Ok(row)
     }
 
@@ -4542,9 +4389,8 @@ pub mod runtime {
     }
 
     impl ShardPublisher {
-        fn new(plan: &Value, group: &str, lane: &OsString) -> Result<Self> {
+        fn new(plan: &Value, group: &str, lane: usize) -> Result<Self> {
             crate::module_publication::runtime::check_compiler_worker()?;
-            let lane = lane.to_str().ok_or("invalid lane")?.parse::<usize>()?;
             let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
             let mut owners = Vec::new();
             for (index, names) in lanes.iter().enumerate() {
@@ -4579,7 +4425,7 @@ pub mod runtime {
             path: &std::path::Path,
             digest: &str,
             bytes: u64,
-        ) -> Result<String> {
+        ) -> Result<()> {
             if !verified_payload(path, bytes, digest)? {
                 return Err("local compiler asset changed".into());
             }
@@ -4616,7 +4462,7 @@ pub mod runtime {
                 }
                 if let Some(row) = existing {
                     if matches(row) {
-                        return Ok(tag);
+                        return Ok(());
                     }
                     return Err(format!("immutable compiler asset conflict: {name}").into());
                 }
@@ -4627,7 +4473,7 @@ pub mod runtime {
                     .output()?;
                 if out.status.success() {
                     if matches(&serde_json::from_slice(&out.stdout)?) {
-                        return Ok(tag);
+                        return Ok(());
                     }
                     return Err("unexpected compiler asset receipt".into());
                 }
@@ -4639,7 +4485,7 @@ pub mod runtime {
                 let catalog = assets(&refreshed)?;
                 let current = catalog.get(name);
                 if current.is_some_and(|v| matches(v)) {
-                    return Ok(tag);
+                    return Ok(());
                 }
                 if !occupied_part(
                     current.is_some(),
@@ -4658,7 +4504,7 @@ pub mod runtime {
             group: &str,
             parent: &Value,
             dir: &std::path::Path,
-            rows: &mut BTreeMap<String, Value>,
+            rows: &BTreeMap<String, Value>,
         ) -> Result<()> {
             use crate::staged_compiler::runtime::{fingerprint, wire_json};
             if rows.len() > 1 {
@@ -4683,48 +4529,11 @@ pub mod runtime {
                 let path = dir.join(format!("{name}.tar.gz"));
                 let digest = field(row, "sha256")?;
                 let bytes = row["bytes"].as_u64().ok_or("missing compiler shard size")?;
-                let tag = self.stage(field(row, "asset")?, &path, digest, bytes)?;
+                self.stage(field(row, "asset")?, &path, digest, bytes)?;
                 cache_module(field(row, "key")?, digest, &path);
-                row["version"] = json!(tag);
-                row.as_object_mut()
-                    .ok_or("invalid shard row")?
-                    .remove("split_required");
             }
             Ok(())
         }
-    }
-
-    fn pack_physical(args: &[OsString]) -> Result<Value> {
-        let [command, path, receipts, group, destination] = args else {
-            return Err("expected shard command PLAN RECEIPTS GROUP DESTINATION or publish-compiler-shards PLAN RECEIPTS GROUP LANE".into());
-        };
-        let group = group.to_str().ok_or("invalid compiler group")?;
-        let (source, plan) = checked_compiler_plan(path)?;
-        let received = crate::compiler_receipts::runtime::checked(
-            &plan,
-            &serde_json::from_slice(&fs::read(receipts)?)?,
-        )?;
-        let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
-        let publisher = if command == "publish-compiler-shards" {
-            Some(ShardPublisher::new(&plan, group, destination)?)
-        } else {
-            None
-        };
-        let dest = if publisher.is_some() {
-            env::current_dir()?.join(".lake")
-        } else {
-            std::path::absolute(destination)?
-        };
-        pack_group(
-            &source,
-            plan,
-            &received,
-            &modules,
-            group,
-            dest,
-            command != "pack-compiler-shard",
-            publisher,
-        )
     }
 
     pub(crate) fn publish_group(
@@ -4732,31 +4541,11 @@ pub mod runtime {
         received: &Value,
         modules: &Value,
         group: &str,
-        lane: &OsString,
-    ) -> Result<Value> {
+        lane: usize,
+    ) -> Result<()> {
         let publisher = ShardPublisher::new(plan, group, lane)?;
-        pack_group(
-            field(plan, "source")?,
-            plan.clone(),
-            received,
-            modules,
-            group,
-            env::current_dir()?.join(".lake"),
-            true,
-            Some(publisher),
-        )
-    }
-
-    fn pack_group(
-        source: &str,
-        mut plan: Value,
-        received: &Value,
-        modules: &Value,
-        group: &str,
-        dest: PathBuf,
-        measure: bool,
-        publisher: Option<ShardPublisher>,
-    ) -> Result<Value> {
+        let source = field(plan, "source")?;
+        let mut plan = plan.clone();
         use crate::compiler_receipts::runtime::{
             Physical, Selected, assembly_rows, origin, physical_row,
         };
@@ -4766,10 +4555,9 @@ pub mod runtime {
             .ok_or("invalid compiler capacity")?;
         if plan["compiler_dag"]["coherent"] != true
             || plan["inherited"].get(group).is_some()
-            || (publisher.is_none() && dest.try_exists()?)
             || !fs::symlink_metadata(".lake")?.is_dir()
         {
-            return Err("expected new coherent compiler shard and vacant destination".into());
+            return Err("expected new coherent compiler shard and valid Lake directory".into());
         }
         let row = plan["shards"]
             .get(group)
@@ -4820,15 +4608,11 @@ pub mod runtime {
             .cloned()
             .collect::<BTreeSet<_>>();
         reserved.remove(group);
-        let parent = if publisher.is_some() {
-            dest.as_path()
-        } else {
-            dest.parent().ok_or("missing shard parent")?
-        };
-        let scratch = Scratch::named(parent, "lean-compiler-shard")?;
+        let parent = env::current_dir()?.join(".lake");
+        let scratch = Scratch::named(&parent, "lean-compiler-shard")?;
         let root = env::current_dir()?.join(".lake/build");
         // Reuse one validated snapshot even when a child overflows again.
-        let snapshot = pack_manifest(&root, &scratch, &modules, members)?;
+        let snapshot = pack_manifest(&root, &scratch, modules, members)?;
         let staging = scratch.0.join("archives");
         fs::create_dir(&staging)?;
         let mut outputs = BTreeMap::new();
@@ -4884,7 +4668,7 @@ pub mod runtime {
             Physical::default().add(&plan, &observed, field(&output, "asset")?)?;
             let bytes = fs::metadata(&archive)?.len();
             let split = crate::shard_plan::split_required(manifest.len(), bytes, capacity);
-            if split && measure {
+            if split {
                 fs::remove_file(archive)?;
                 for (child, members) in
                     crate::shard_plan::runtime::measured_children(&name, sizes, capacity)?
@@ -4900,127 +4684,18 @@ pub mod runtime {
             }
             output["bytes"] = json!(bytes);
             output["sha256"] = json!(format!("{:x}", digest.finalize()));
-            output["module_sizes"] = json!(sizes);
-            output["split_required"] = json!(split);
-            if !measure {
-                verify_checkout(&source)?;
-                fs::hard_link(archive, dest)?;
-                return Ok(output);
-            }
             reserved.insert(name.clone());
             fs::hard_link(&archive, staging.join(format!("{name}.tar.gz")))?;
             fs::remove_file(archive)?;
             outputs.insert(name, output);
         }
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        verify_checkout(&source)?;
-        if let Some(publisher) = publisher {
-            publisher.publish(
-                group,
-                &original.ok_or("missing planned group")?,
-                &staging,
-                &mut outputs,
-            )?;
-            return Ok(json!(outputs));
-        }
-        renameat_with(CWD, &staging, CWD, dest, RenameFlags::NOREPLACE)?;
-        Ok(json!(outputs))
-    }
-
-    pub fn pack_shard_command(args: &[OsString]) -> ExitCode {
-        match pack_physical(args) {
-            Ok(row) => {
-                println!("{row}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
-    }
-
-    pub fn pack_unit_command(args: &[OsString], publish: bool) -> ExitCode {
-        match pack_unit(args, publish) {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
-    }
-
-    pub fn restore_command(args: &[OsString]) -> ExitCode {
-        match restore_members(args) {
-            Ok(Some(v)) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => ExitCode::from(4),
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
-    }
-
-    pub fn inventory_command(
-        args: &[OsString],
-        request: Option<&OsString>,
-        destination: Option<(&OsString, bool)>,
-    ) -> ExitCode {
-        match inventory_archive(args, request, destination) {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
-    }
-
-    fn download(args: &[OsString]) -> Result<ExitCode> {
-        let [path, receipts, key, dest] = args else {
-            return Err("usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION".into());
-        };
-        let resolved = archive_plan(path, receipts)?;
-        let row = resolved
-            .rows
-            .get(key.to_str().ok_or("invalid archive owner")?)
-            .ok_or("unknown archive owner")?;
-        let dest = std::path::absolute(dest)?;
-        if dest.try_exists()? {
-            return Err("compiler archive destination exists".into());
-        }
-        let parent = dest.parent().ok_or("missing compiler archive directory")?;
-        let scratch = Scratch::in_directory(parent)?;
-        let result = worker_archive(row, &scratch)?;
-        verify_checkout(&resolved.source)?;
-        let Some((transport, payload)) = result else {
-            return Ok(ExitCode::from(4));
-        };
-        // Keep publication atomic and never replace an existing destination.
-        fs::hard_link(payload, dest)?;
-        println!(
-            "{}",
-            json!({"source":transport,"sha256":row["sha256"],"bytes":row["bytes"]})
-        );
-        Ok(ExitCode::SUCCESS)
-    }
-
-    pub fn fetch_command(args: &[OsString]) -> ExitCode {
-        match download(args) {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
+        verify_checkout(source)?;
+        publisher.publish(
+            group,
+            &original.ok_or("missing planned group")?,
+            &staging,
+            &outputs,
+        )
     }
 
     pub(crate) fn coherent_units(

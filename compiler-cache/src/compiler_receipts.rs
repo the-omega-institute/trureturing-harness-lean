@@ -750,35 +750,6 @@ pub(crate) mod runtime {
         Ok(json!({"steps":steps,"rows":rows,"owners":owners,"fallbacks":fallbacks}))
     }
 
-    pub fn check_command(
-        path: &std::ffi::OsStr,
-        receipts: &std::ffi::OsStr,
-        assignment: Option<&std::ffi::OsStr>,
-    ) -> std::process::ExitCode {
-        use crate::module_promotion::runtime::{checked_compiler_plan, verify_checkout};
-        use std::process::ExitCode;
-        let run = || -> Result<()> {
-            let (source, plan) = checked_compiler_plan(path)?;
-            let rows = checked(&plan, &serde_json::from_slice(&std::fs::read(receipts)?)?)?;
-            let rows = match assignment {
-                Some(path) => {
-                    restore_inputs(&plan, &serde_json::from_slice(&std::fs::read(path)?)?, rows)?
-                }
-                None => rows,
-            };
-            verify_checkout(&source)?;
-            serde_json::to_writer(std::io::stdout().lock(), &rows)?;
-            Ok(())
-        };
-        match run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
-    }
-
     // Recover the complete, ordered ownership list for the selected address.
     // Two compressed alternatives cannot jointly cover one logical unit.
     pub(crate) fn complete_rows(
@@ -852,5 +823,108 @@ pub(crate) mod runtime {
             receipts.insert(key.to_owned(), row);
         }
         Ok(Value::Object(receipts))
+    }
+
+    #[test]
+    fn worker_receipts_and_prerequisites() {
+        use sha2::{Digest, Sha256};
+        let source = "b".repeat(40);
+        let version = format!("lean-modules-{source}");
+        let check = |plan: &Value, receipts: &Value, ok: bool| {
+            let result = checked(plan, receipts);
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            if ok {
+                assert_eq!(result.unwrap(), *receipts);
+            }
+        };
+        let hash = |v: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap()));
+        let mut plan = json!({"kind":"compiler","version":version,"source":source,"mathlib":"mathlib","mathlib_version":"v4.29.0","schema":"lean-module-shards-v1","targets":{"A":{"key":"a"},"B":{"key":"b"}},"compiler_dag":{"units":{}}});
+        let mut receipts = json!({});
+        let mut deps = json!([]);
+        let mut parents = json!([]);
+        let mut keys = vec![];
+        for (name, input) in [("A", "a"), ("B", "b")] {
+            let key = hash(json!([
+                "lean-compiler-unit-v3",
+                "mathlib",
+                [[name, input]],
+                true
+            ]));
+            let id = hash(json!(["lean-compiler-checkpoint-v3", key, parents]));
+            let asset = format!("compiler-unit-{key}.tar.gz");
+            plan["compiler_dag"]["units"][&key] =
+                json!({"context":true,"members":[name],"deps":deps});
+            receipts[&key] = json!({"key":asset,"asset":asset,"fingerprint":key,"members":[name],"artifact_kind":"compiler","cache_id":id,"version":"actions-cache","sha256":"c".repeat(64),"bytes":45});
+            deps = json!([key]);
+            parents = json!([[key, id, "c".repeat(64)]]);
+            keys.push(key);
+        }
+        check(&plan, &receipts, true);
+        let first = &keys[0];
+        let second = &keys[1];
+        let restore = |plan: &Value, order: Value, received: Value, ok: bool| {
+            let result =
+                checked(plan, &received).and_then(|rows| restore_inputs(plan, &order, rows));
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            result.unwrap_or(Value::Null)
+        };
+        let mut worker = plan.clone();
+        worker["compiler_dag"]["names"] = json!(["A", "B"]);
+        worker["compiler_dag"]["seeds"] =
+            json!({"rows":{"old":{"asset":"old"}},"owners":{"A":"old"},"fallbacks":{"B":"old"}});
+        // zlib-compressed little-endian masks for the empty set and bit zero.
+        worker["compiler_dag"]["units"][first]["restore"] = json!("eAEDAAAAAAE=");
+        worker["compiler_dag"]["units"][second]["restore"] = json!("eAFjBAAAAgAC");
+        let parent = json!({(first):receipts[first]});
+        let task = restore(&worker, json!([second]), parent.clone(), true);
+        assert_eq!(task["owners"]["A"], *first);
+        assert_eq!(task["rows"][first], receipts[first]);
+        assert_eq!(task["fallbacks"]["B"], "old");
+        assert_eq!(task["steps"], json!([{"unit":second,"restore":["A"]}]));
+        let batch = restore(&worker, json!(keys), json!({}), true);
+        assert_eq!(batch["steps"][0]["restore"], json!([]));
+        assert_eq!(batch["steps"][1]["restore"], json!(["A"]));
+        assert_eq!(
+            restore(&worker, json!([]), receipts.clone(), true)["steps"],
+            json!([])
+        );
+        for invalid in [
+            json!([second]),
+            json!([second, first]),
+            json!([first, first]),
+            json!(["unknown"]),
+        ] {
+            restore(&worker, invalid, json!({}), false);
+        }
+        let mut changed = worker.clone();
+        changed["targets"]["B"]["key"] = json!("different");
+        restore(&changed, json!([second]), parent.clone(), false);
+        let mut truncated = worker.clone();
+        truncated["compiler_dag"]["units"][second]["restore"] = json!("eAFjBAA=");
+        restore(&truncated, json!([second]), parent.clone(), false);
+        worker["compiler_dag"]["names"] = json!([]);
+        restore(&worker, json!([second]), parent, false);
+        let mut missing = receipts.clone();
+        missing.as_object_mut().unwrap().remove(first);
+        check(&plan, &missing, false);
+        for (k, v) in [
+            ("bytes", json!(0)),
+            ("sha256", json!("4".repeat(64))),
+            ("cache_id", json!("e".repeat(64))),
+            ("physical", json!([])),
+            ("physical", json!([{}])),
+            ("members", json!(["B"])),
+        ] {
+            let mut altered = receipts.clone();
+            altered[first][k] = v;
+            check(&plan, &altered, false);
+        }
+        let key = hash(json!(["lean-compiler-unit-v2", "mathlib", [["A", "a"]]]));
+        let asset = format!("compiler-unit-{key}.tar.gz");
+        plan["compiler_dag"]["units"] = json!({(key.clone()):{"members":["A"],"part":20}});
+        for part in [19, 20, 27, 28] {
+            let old = json!({(key.clone()):{"key":asset,"asset":asset,"fingerprint":key,"members":["A"],"artifact_kind":"compiler","version":format!("{version}-part-{part}"),"sha256":"1".repeat(64),"bytes":1}});
+            check(&plan, &old, (20..28).contains(&part));
+        }
     }
 }

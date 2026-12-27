@@ -26,12 +26,11 @@ pub mod runtime {
         collections::{BTreeMap, BTreeSet},
         env,
         error::Error,
-        ffi::OsStr,
         fs::{self, File},
         io::{self, Read, Write},
         os::unix::fs::DirBuilderExt,
         path::{Component, Path, PathBuf},
-        process::{Command, ExitCode, Stdio},
+        process::{Command, Stdio},
     };
 
     const PARTS: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig", "ir"];
@@ -340,18 +339,5 @@ pub mod runtime {
             }
         }
         Ok(json!({"archive":req.sha256,"modules":result}))
-    }
-    pub fn run(path: &OsStr) -> ExitCode {
-        let request = || -> Result<Value> { read(serde_json::from_slice(&fs::read(path)?)?) };
-        match request() {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler archive: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

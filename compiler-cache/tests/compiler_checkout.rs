@@ -3,6 +3,8 @@
 //! Exercise the publication binary with a private PATH containing only Rust mocks.
 #[path = "fixtures/checkout.rs"]
 mod checkout;
+#[path = "fixtures/worker.rs"]
+mod worker;
 
 use checkout::Fixture;
 use serde_json::{Value, json};
@@ -838,6 +840,142 @@ fn compiler_checkout_with_history(mode: &str) {
     }
 }
 
+fn pending_compiler_lanes() {
+    let dir = fixture("pending-compiler");
+    dir.file("Trureturing.lean", "");
+    let source = SOURCE;
+    let tag = format!("lean-modules-{source}");
+    dir.file(
+        "release",
+        json!({"tag_name":tag,"draft":false,"assets":[]}).to_string(),
+    );
+    let run = |plan: &Value, resume: bool, success: bool| {
+        let mut cmd = command(&dir, "compiler-pending-shards");
+        cmd.arg(dir.file("plan", plan.to_string()));
+        if resume {
+            cmd.arg("--resume");
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.success(), success, "{result:?}");
+        if !success {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut plan = json!({"source":source,"version":tag,"schema":"lean-module-shards-v1","kind":"compiler",
+        "mathlib":"mathlib","targets":{},"shards":{},"inherited":{},"lanes":[["A"],["B"],["C"]],
+        "compiler_dag":{"units":{},"seeds":{"owners":{},"rows":{}}}});
+    for (name, deps) in [("A", json!([])), ("B", json!(["A"])), ("C", json!(["B"]))] {
+        let key = format!("mathlib-{name}.tar.gz");
+        plan["targets"][name] = json!({"shard":name,"key":name});
+        plan["shards"][name] =
+            json!({"key":key,"asset":key,"members":[name],"fingerprint":"b".repeat(64)});
+        plan["compiler_dag"]["units"][name] = json!({"deps":deps,"members":[name]});
+    }
+    let mut warm = plan["shards"]["B"].clone();
+    warm["version"] = json!(tag);
+    warm["sha256"] = json!("c".repeat(64));
+    warm["bytes"] = json!(120);
+    plan["inherited"]["B"] = warm.clone();
+    let mut task = plan.clone();
+    task["lanes"] = json!([["B"], ["A"]]);
+    task["compiler_dag"]["coherent"] = json!(true);
+    let batch = |input: &Value, assignment: Value, expected: bool| {
+        let receipt = dir.0.join("batch-result.json");
+        let prior = fs::read(&receipt).ok();
+        let out = command(&dir, "run-compiler-shard-batch")
+            .arg(dir.file("batch-plan", input.to_string()))
+            .arg(dir.file("batch-assignment", assignment.to_string()))
+            .arg(dir.file("receipts", "{}"))
+            .arg(&receipt)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), expected, "{out:?}");
+        if expected {
+            let result = json!({"lanes":assignment});
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                result
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(&receipt).unwrap()).unwrap(),
+                result
+            );
+            fs::remove_file(receipt).unwrap();
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert_eq!(fs::read(&receipt).ok(), prior);
+        }
+    };
+    batch(&task, json!([0]), true);
+    for invalid in [
+        json!([0, 1]),
+        json!([]),
+        json!([0, 0]),
+        json!([0, 2]),
+        json!([-1]),
+        json!(["0"]),
+    ] {
+        batch(&task, invalid, false);
+    }
+    let mut missing = task.clone();
+    missing["compiler_dag"]
+        .as_object_mut()
+        .unwrap()
+        .remove("coherent");
+    batch(&missing, json!([0]), false);
+    for value in [json!(false), Value::Null, json!("true")] {
+        let mut invalid = task.clone();
+        invalid["compiler_dag"]["coherent"] = value;
+        batch(&invalid, json!([0]), false);
+    }
+    batch(&plan, json!([0]), false);
+    for lanes in [
+        json!([["B"], ["B"]]),
+        json!([["B", "B"]]),
+        json!([["unknown"]]),
+        json!([["C"]]),
+        json!([["B", "C"]]),
+    ] {
+        let mut invalid = task.clone();
+        invalid["lanes"] = lanes;
+        batch(&invalid, json!([0]), false);
+    }
+    let existing = dir.file("batch-result.json", "original");
+    batch(&task, json!([0]), false);
+    fs::remove_file(existing).unwrap();
+    batch(&task, json!([0]), true);
+    let pending =
+        json!({"lanes":[0,2],"units":["A","B","C"],"lane_units":{"0":["A"],"2":["A","B","C"]}});
+    assert_eq!(run(&plan, false, true), pending);
+    let resumed = run(&plan, true, true);
+    assert_eq!(
+        resumed["pending"],
+        json!({"lanes":[0,2],"units":["A","C"],"lane_units":{"0":["A"],"2":["A","C"]}})
+    );
+    let dag = &resumed["resume_plan"]["compiler_dag"];
+    assert_eq!(dag["units"]["C"]["deps"], json!(["A"]));
+    assert_eq!(dag["units"]["A"]["next"], json!(["C"]));
+    assert!(dag["units"].get("B").is_none());
+    let owner = format!("{tag}/mathlib-B.tar.gz");
+    assert_eq!(dag["seeds"]["owners"]["B"], owner);
+    assert_eq!(dag["seeds"]["rows"][owner], warm);
+    plan["compiler_dag"]["coherent"] = json!(true);
+    let resumed = run(&plan, true, true);
+    assert_eq!(resumed["resume_plan"], plan);
+    let mut coherent = pending;
+    coherent["receipts"] = json!({});
+    assert_eq!(resumed["pending"], coherent);
+    plan["compiler_dag"]["units"]["A"]["deps"] = json!(["C"]);
+    run(&plan, true, false);
+    plan["compiler_dag"]["coherent"] = json!(false);
+    run(&plan, true, false);
+    plan["source"] = json!("b".repeat(40));
+    run(&plan, false, false);
+}
+
 fn compiler_unit_receipts() {
     let dir = fixture("unit-receipts");
     let source = SOURCE;
@@ -1174,6 +1312,9 @@ fn git(args: &[&str]) {
 }
 
 fn lean(args: &[&str]) {
+    if let ["--run", reader] = args {
+        return worker::hashes(reader);
+    }
     assert_eq!(args, ["--deps-json", "--stdin"]);
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).unwrap();
@@ -1300,6 +1441,13 @@ fn node(args: &[&str]) {
             fs::write("catalog", bytes).unwrap();
             append("writes", "catalog");
         }
+        [
+            ".github/actions/lean-cache-shards/run.mjs",
+            op,
+            "unit",
+            id,
+            rest @ ..,
+        ] => worker::cache(op, id, rest),
         _ => panic!("unexpected node {args:?}"),
     }
 }
@@ -1350,6 +1498,9 @@ fn gh(args: &[&str]) {
         }
         ["api", "--allow-escape-sequences", uri, tail @ ..] => {
             let path = uri.strip_prefix(&format!("repos/{REPO}/")).unwrap();
+            if Path::new("worker-assets").exists() && path.starts_with("releases/") {
+                return worker::release(path, tail, &tag);
+            }
             if path.starts_with("releases/assets/") {
                 assert_eq!(tail, ["-H", "Accept: application/octet-stream"]);
             } else {
@@ -1451,6 +1602,9 @@ fn main() {
         "lean" => lean(&args),
         "node" => node(&args),
         "gh" => gh(&args),
+        "bash" => worker::build(&args),
+        "lake" => worker::plugin(&args),
+        "stager" => worker::stage(&args),
         "mise" => mise(&args),
         "inventory" => {
             assert_eq!(args, [env::current_dir().unwrap().to_str().unwrap()]);
@@ -1461,6 +1615,8 @@ fn main() {
             }
         }
         name if name.starts_with("compiler_checkout-") => {
+            pending_compiler_lanes();
+            worker::exercise();
             compiler_unit_receipts();
             replay_saved_compiler_plan();
             bound_interface_keys();
@@ -1485,7 +1641,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, published selection, report checkout, {} compiler history cases, 20 replay cases and unit receipts passed",
+                "Module inventory, source keys, published selection, report checkout, {} compiler history cases, 20 replay cases, shard batches, unit receipts and compiler workers passed",
                 cases.len()
             );
         }

@@ -7900,6 +7900,35 @@
       }
     },
     {
+      "path": "compiler-cache/tests/fixtures/checkpoint_commands.rs",
+      "owner": "compiler-cache-fixtures",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/package_commands.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/package_replays.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/tests/fixtures/package_commands.rs",
       "owner": "compiler-cache-fixtures",
       "surface": "test",

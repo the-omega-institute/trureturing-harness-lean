@@ -8,10 +8,11 @@ mod operation_budget;
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external]
-fn catalog_sources() -> [&'static [u8]; 2] {
+fn replay_sources() -> [&'static [u8]; 3] {
     [
         include_bytes!("catalog/replay.rs"),
         include_bytes!("fixtures/package_commands.rs"),
+        include_bytes!("fixtures/checkpoint_commands.rs"),
     ]
 }
 
@@ -116,51 +117,34 @@ mod installed {
         drivers.run("approved_seed_route.py", &[package().into()]);
     }
 
-    fn shard_checkout(name: &str) -> Drivers {
-        let fixture = Drivers::stage(name, &[
+    #[test]
+    #[ignore = "requires the installed publisher and Rust command mocks"]
+    fn checkpoint() {
+        for scenario in ["release-none", "release-partial"] {
+            checkpoint_mode(scenario);
+        }
+    }
+
+    fn checkpoint_mode(scenario: &str) {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let commands = PathBuf::from(env::var_os("REPLAY_COMMANDS").expect("set REPLAY_COMMANDS"));
+        assert!(commands.is_absolute() && commands.is_file());
+        let fixture = Drivers::stage("checkpoint", &[
             ("lean-toolchain", b"leanprover/lean4:v4.35.0"),
             ("lakefile.toml", b"name = 'fixture'"),
             ("Meta/FILEMAP.toml", br#"files = [{pattern = "Meta/ci-cache-paths.json"}]"#),
             ("Meta/ci-cache-paths.json", br#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build/lib"]}}"#),
             ("lake-manifest.json", br#"{"packages":[{"name":"mathlib","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#),
             ("lean-report-inputs.json", br#"{"report_execution":{"environment":["LEAN_OPTS"]}}"#),
+            ("D5/A.lean", b"def a := 1\n"),
         ]);
         let root = &fixture.0;
-        for args in [
-            vec!["init", "--quiet"],
-            vec!["add", "."],
-            vec![
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@localhost",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "-m",
-                "fixture",
-            ],
-        ] {
-            assert!(
-                Command::new("git")
-                    .current_dir(root)
-                    .args(args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        for name in ["git", "lean"] {
+            symlink(&commands, bin.join(name)).unwrap();
         }
-        fixture
-    }
-
-    #[test]
-    #[ignore = "requires the assembled compiler package and pinned Lake"]
-    fn checkpoint() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let fixture = shard_checkout("checkpoint");
-        let root = &fixture.0;
         for (dir, name, build) in [
             ("Reg", "reg", "../.lake/build/reg"),
             (
@@ -181,49 +165,12 @@ mod installed {
             )
             .unwrap();
         }
-        fs::create_dir(root.join("D5")).unwrap();
-        fs::write(root.join("D5/A.lean"), "def a := 1\n").unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .current_dir(root)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
-        git(&["add", "D5", "Reg", "tools"]);
-        git(&[
-            "-c",
-            "user.name=fixture",
-            "-c",
-            "user.email=fixture@localhost",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "checkpoint sources",
-        ]);
-        let commit = git(&["rev-parse", "HEAD"]);
+        let commit = "c".repeat(40);
         let build = root.join(".lake/build");
         let module = build.join("lib/lean/D5/A.olean");
         fs::create_dir_all(module.parent().unwrap()).unwrap();
-        assert!(
-            Command::new("lean")
-                .current_dir(root)
-                .arg("-o")
-                .arg(&module)
-                .arg("D5/A.lean")
-                .status()
-                .unwrap()
-                .success()
-        );
-        let compiled = fs::read(&module).unwrap();
-        assert!(!compiled.is_empty());
+        let compiled = b"checkpoint module";
+        fs::write(&module, compiled).unwrap();
         let extra = build.join("lib/fixture.bin");
         fs::write(&extra, b"progress").unwrap();
         fs::set_permissions(&extra, fs::Permissions::from_mode(0o640)).unwrap();
@@ -233,13 +180,11 @@ mod installed {
         let branch = "refs/heads/integration-ci-checkpoint-tests";
         let command = |run: &str, attempt: &str, op: &str, directory: &str| {
             let mut cmd = Command::new(publication());
-            cmd.current_dir(root).env_clear();
-            for key in ["PATH", "HOME", "ELAN_HOME"] {
-                if let Some(value) = env::var_os(key) {
-                    cmd.env(key, value);
-                }
-            }
-            cmd.env("GITHUB_RUN_ID", run)
+            cmd.current_dir(root)
+                .env_clear()
+                .env("PATH", &bin)
+                .env("CHECKPOINT_COMMANDS", "1")
+                .env("GITHUB_RUN_ID", run)
                 .env("GITHUB_RUN_ATTEMPT", attempt)
                 .env("GITHUB_REPOSITORY", repo)
                 .env("GITHUB_REF", branch)
@@ -254,7 +199,7 @@ mod installed {
                 .env("STRATALINT_CACHE_CHECKED_OUT_SHA", &commit)
                 .env("STRATALINT_CACHE_SOURCE_VALIDATED", "true")
                 .env("STRATALINT_CACHE_WRITES", "true")
-                .env("STRATALINT_SHARD_VERIFICATION", "release-none")
+                .env("STRATALINT_SHARD_VERIFICATION", scenario)
                 .env("GITHUB_OUTPUT", &output)
                 .args([op, "--state", "resume", "--artifact-directory", directory]);
             cmd
@@ -268,6 +213,24 @@ mod installed {
         };
         let pack = ["--anchor", &commit];
         let previous = ["--previous-run", "17", "--previous-attempt", "1"];
+        for (flag, diagnostic) in [
+            ("CHECKPOINT_HEAD_FAILURE", "fixture HEAD failure"),
+            ("CHECKPOINT_HEADER_FAILURE", "fixture header failure"),
+        ] {
+            let failed = command("17", "1", "checkpoint-pack", "first")
+                .args(pack)
+                .env(flag, "1")
+                .output()
+                .unwrap();
+            assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+            assert!(failed.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&failed.stderr).contains(diagnostic),
+                "{failed:?}"
+            );
+            assert!(!root.join("first/index.json").exists());
+            assert!(!output.exists() || fs::read(&output).unwrap().is_empty());
+        }
         check(command("17", "1", "checkpoint-pack", "first").args(pack), 0);
         let first = index("first");
         assert_eq!(first["binding"]["source_commit"], commit);

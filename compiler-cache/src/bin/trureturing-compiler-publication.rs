@@ -141,9 +141,6 @@ mod sparse_manifest;
 #[path = "../sparse_select.rs"]
 mod sparse_select;
 
-#[path = "../lake_seed.rs"]
-mod lake_seed;
-
 #[path = "../cold_support.rs"]
 mod cold_support;
 
@@ -851,27 +848,6 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "module-request" || arg == "module-result")
     {
         return module_publication::runtime::run(&args);
-    }
-    if let [op, requested, observed] = args.as_slice() {
-        if op == "--match-approved-producer" {
-            return if publication_policy::approved_producer(
-                requested.as_encoded_bytes(),
-                observed.as_encoded_bytes(),
-            ) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-        }
-    }
-    if args.first().is_some_and(|arg| arg == "--package-lake-seed") {
-        return match lake_seed::package(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Lake seed packaging: {error}");
-                ExitCode::FAILURE
-            }
-        };
     }
     if args
         .first()

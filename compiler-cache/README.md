@@ -68,8 +68,6 @@ On a fresh checkout with a pinned Reg interface, the reader runs `lake -d Reg en
 
 An unscoped fetch stages the matching products under `.lake`. It preserves a populated build unless `REFRESH_STALE=1` was requested. A scoped fetch restores compatible members of the requested import closure. Both use the local build guard and reject linked worktrees. Verus checks the native route in `src/route_policy.rs`. Git, filesystem operations, locking, the GitHub API and the report runtime remain external inputs.
 
-`LEAN_COMPILER_CACHE=bundle` selects the consuming checkout's pinned tools even when `LEAN_CACHE_REPOSITORY` points at a historical checkout. For a separate historical input, run `make -C "$HISTORICAL_CHECKOUT" install-tools` before invoking this compatibility reader. It reads the input revision’s installed Inspector package sources to reconstruct its module graph. The consuming checkout supplies the reader that interprets the release’s promotion marker.
-
 The protected verification job can call `trureturing-compiler-publication select-sparse-verification [--previous-commit-only]` from the checked-out host with its pinned tools installed. Set `LEAN_CACHE_RELEASE_SPARSE_ONLY=1` and use the job's verification namespace and GitHub identity. The Rust selector examines candidates in publication order and decides whether to inspect, skip or accept each volume. Its Verus predicates check the physical schema, exact namespace and the strict-ancestor option before inspection, then require authenticated producer ancestry and matching Lake inputs to accept the candidate. The embedded observation driver uses the pinned host's shared install lock, protected publisher identity checks, Release manifest validation, Lake observation and existing result writer. It writes the selected tag, producer and digest to the existing GitHub outputs. The host can revert the single sparse verification step to its pinned `select-base` command.
 
 The protected general lookup runs `trureturing-compiler-publication select-verification-base [--previous-commit-only]`. The verifier accepts the first supported candidate in publication order across the host's compatible partitions. Legacy v4 archives require a verified producer. Indexed v5 archives and v6 volumes also require current Lake inputs. The direct sparse lookup retains its named v6 namespace requirement.
@@ -153,5 +151,4 @@ the lookup to native physical volumes in the requested namespace.
 
 The Omega batch restores selected targets with `restore-published-compiler`.
 On a pull request, `--lake-seed` requests the Lake products for that selection.
-The fetch command separately uses the current reader in `lib/lake-seed` for
-approved production and exact non-indexed candidate requests.
+The fetch command accepts indexed production inputs. A source override or an unsupported publication request returns a miss.

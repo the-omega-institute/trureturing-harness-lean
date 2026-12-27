@@ -203,8 +203,6 @@ def exercise(chrono, admission, stage):
     check(2)
     archive.write_bytes(empty)
     check(2)
-    from route import exercise_route
-    exercise_route(Path(admission).resolve().with_name("trureturing-lean-cache-fetch"))
     from leaf import exercise_leaf
     exercise_leaf(admission)
     from install import exercise_install

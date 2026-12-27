@@ -1,9 +1,4 @@
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn http_fixture() -> &'static [u8] {
-    include_bytes!("fixtures/staged_http.py")
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn curl_fixture() -> &'static str {
     include_str!("fixtures/staged_curl.sh")
 }
@@ -8180,6 +8175,7 @@ fn stage_candidate_before_final_publication() {
         ("cold-resume", "cache\n", true),
         ("concurrent", "upload\ncache\n", true),
         ("report", "upload\ncache\n", true),
+        ("cold-report-resume", "cache\n", true),
         ("created", "create\nupload\ncache\n", true),
         ("resume", "cache\n", true),
         ("final", "upload\ncache\n", true),
@@ -8194,7 +8190,7 @@ fn stage_candidate_before_final_publication() {
         ("cache-unavailable", "upload\ncache\n", true),
     ] {
         let dir = Fixture::new(&format!("stage-{case}"));
-        let report = matches!(case, "report" | "cold-report");
+        let report = matches!(case, "report" | "cold-report" | "cold-report-resume");
         let suffix = if report { "-report" } else { "" };
         let kind = if report { "report" } else { "compiler" };
         let tag = format!("lean-modules-{source}{suffix}");
@@ -8323,14 +8319,16 @@ fn stage_candidate_before_final_publication() {
         let data = serde_json::to_vec(&index).unwrap();
         let hash = format!("{:x}", Sha256::digest(&data));
         dir.file("plan", plan.to_string());
-        dir.file(
-            "partials",
-            if case == "resume" {
-                String::from("unused")
-            } else {
-                index["shards"].to_string()
-            },
-        );
+        if !cold {
+            dir.file(
+                "partials",
+                if case == "resume" {
+                    String::from("unused")
+                } else {
+                    index["shards"].to_string()
+                },
+            );
+        }
         dir.file("data", &data);
         let receipt = &index["shards"][if split { "child" } else { "one" }];
         let shard = json!({"id":7,"name":receipt["asset"],"label":fingerprint,"state":"uploaded","size":receipt["bytes"],"digest":format!("sha256:{}",receipt["sha256"].as_str().unwrap())});
@@ -8370,7 +8368,10 @@ fn stage_candidate_before_final_publication() {
             dir.file("split", &body);
             entries.push(json!({"name":format!("split-{identity}.json"),"id":15,"size":body.len(),"state":"uploaded","digest":format!("sha256:{:x}",Sha256::digest(body.as_bytes()))}));
         }
-        if matches!(case, "resume" | "final" | "conflict" | "cold-resume") {
+        if matches!(
+            case,
+            "resume" | "final" | "conflict" | "cold-resume" | "cold-report-resume"
+        ) {
             let mut stored = candidate.clone();
             if case == "conflict" {
                 plan["targets"]["A"]["key"] = json!("changed");
@@ -8544,6 +8545,7 @@ echo cache >> writes
         );
         assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
         let expected = match case {
+            "cold-report-resume" => format!("candidate_sha256={hash}\nreport_sha256={hash}\n"),
             "report" | "cold-report" => format!("report_sha256={hash}\n"),
             "resume" | "final" | "cold-resume" => format!("candidate_sha256={hash}\n"),
             _ => String::new(),
@@ -8593,6 +8595,7 @@ fn promote_verified_indexes_without_live_writes() {
         ("missing", "compiler", "", false),
         ("bad-shard", "compiler", "", false),
         ("digest", "compiler", "", false),
+        ("report-digest", "report", "", false),
         ("fork", "compiler", "", false),
         ("unprotected", "compiler", "", false),
         ("wrong-ref", "compiler", "", false),
@@ -8818,7 +8821,11 @@ esac
             .env("STRATALINT_CACHE_WRITES", "true")
             .env(
                 format!("LEAN_{}_VERIFIED_INDEX_SHA256", kind.to_uppercase()),
-                if case == "digest" { &hash } else { &digest },
+                if matches!(case, "digest" | "report-digest") {
+                    &hash
+                } else {
+                    &digest
+                },
             )
             .output()
             .unwrap();
@@ -8832,6 +8839,13 @@ esac
             writes,
             "{case}: {result:?}"
         );
+        if case == "report-digest" {
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("report publication requires the verified index digest"),
+                "{result:?}"
+            );
+        }
         if success {
             let status = if case == "audit" {
                 "verified"
@@ -8874,11 +8888,8 @@ fn protected_check_runs_through_publication_cli() {
         );
     }
 
-    let legacy = std::env::var_os("STAGED_LEGACY").is_some_and(|v| v == "1");
-    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap_or_else(|| {
-        assert!(!legacy, "STAGED_LEGACY=1 requires the #201 package binary");
-        env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()
-    });
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .expect("requires the installed compiler publication binary");
     let source = "a".repeat(40);
     let version = format!("lean-modules-{source}");
     let schema = "lean-module-shards-v1";
@@ -8926,9 +8937,6 @@ fn protected_check_runs_through_publication_cli() {
         ("prerelease-removed", Some("uploaded"), None),
     ] {
         let prerelease = case.starts_with("prerelease-");
-        if prerelease && legacy {
-            continue;
-        }
         let fixture = Fixture::new(&format!("staged-{case}"));
         let plan_path = fixture.file("plan.json", serde_json::to_vec(&plan).unwrap());
         let trace = fixture.0.join("http.log");
@@ -9015,39 +9023,25 @@ fn protected_check_runs_through_publication_cli() {
             .env("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS", "15")
             .env("GH_TOKEN", "fixture");
         let python = fixture.0.join("called-python");
-        if legacy {
-            tool(&fixture, "curl", "#!/bin/sh\nexit 88\n");
-            fixture.file("sitecustomize.py", http_fixture());
-            let routes =
-                json!({catalog_url.clone(): catalog, asset_url.clone(): asset, (api_url): api});
-            let wire = fixture.file("routes.json", serde_json::to_vec(&routes).unwrap());
-            let path = std::env::var_os("PATH").unwrap();
-            let search = std::iter::once(fixture.0.clone()).chain(std::env::split_paths(&path));
-            command
-                .env("PATH", std::env::join_paths(search).unwrap())
-                .env("PYTHONPATH", &fixture.0)
-                .env("STAGED_HTTP_FIXTURE", wire);
-        } else {
-            command
-                .env("PATH", &fixture.0)
-                .env("STAGED_CATALOG_URL", &catalog_url)
-                .env("STAGED_ASSET_URL", &asset_url)
-                .env("STAGED_API_URL", api_url);
-            for name in ["python", "python3"] {
-                tool(
-                    &fixture,
-                    name,
-                    "#!/bin/sh\n: > \"$STAGED_FIXTURE/called-python\"\nexit 85\n",
-                );
-            }
-            tool(&fixture, "curl", curl_fixture());
-            for (name, reply) in [
-                ("catalog.http", catalog),
-                ("asset.http", asset),
-                ("api.http", api),
-            ] {
-                http(&fixture, name, reply);
-            }
+        command
+            .env("PATH", &fixture.0)
+            .env("STAGED_CATALOG_URL", &catalog_url)
+            .env("STAGED_ASSET_URL", &asset_url)
+            .env("STAGED_API_URL", api_url);
+        for name in ["python", "python3"] {
+            tool(
+                &fixture,
+                name,
+                "#!/bin/sh\n: > \"$STAGED_FIXTURE/called-python\"\nexit 85\n",
+            );
+        }
+        tool(&fixture, "curl", curl_fixture());
+        for (name, reply) in [
+            ("catalog.http", catalog),
+            ("asset.http", asset),
+            ("api.http", api),
+        ] {
+            http(&fixture, name, reply);
         }
         let cached = case.starts_with("cache-");
         if cached {
@@ -9078,13 +9072,41 @@ exec /bin/cat "$STAGED_FIXTURE/cache" > "$5"
 "#,
             );
         }
+        // A failed transport or an incomplete HTTP head must never count as a 404.
+        if case == "absent" {
+            let path = fixture.0.join("catalog.http");
+            let complete = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            for (fault, partial) in [
+                ("missing reply", None),
+                (
+                    "truncated header",
+                    Some(b"HTTP/1.1 404 Fixture\r\nContent-Length:"),
+                ),
+            ] {
+                if let Some(bytes) = partial {
+                    fs::write(&path, bytes).unwrap();
+                }
+                let failed = command.output().unwrap();
+                assert_eq!(failed.status.code(), Some(1), "{fault}: {failed:?}");
+                assert!(failed.stdout.is_empty());
+                assert_eq!(failed.stderr, b"GitHub connection interrupted\n");
+                assert!(fs::read(&outputs).unwrap().is_empty());
+                assert_eq!(
+                    fs::read_to_string(&trace).unwrap(),
+                    format!("GET {catalog_url}\n")
+                );
+                fs::remove_file(&trace).unwrap();
+            }
+            fs::write(path, complete).unwrap();
+        }
         let output = command.output().unwrap();
         assert!(!python.exists(), "{case}: unexpected Python observer");
         assert_eq!(
             output.status.code(),
             Some(i32::from(status.is_none())),
-            "{case}: {:?}",
-            output
+            "{case}: {output:?}, request trace: {:?}",
+            fs::read_to_string(&trace)
         );
         assert!(output.stdout.is_empty(), "{case}");
         let mut lines = String::new();
@@ -9118,15 +9140,11 @@ exec /bin/cat "$STAGED_FIXTURE/cache" > "$5"
             "wrong-source" => "module index identity differs from its version\n",
             "forbidden" => "HTTP 403: {\"message\":\"denied\"}\n",
             "rate-limit" => "GitHub rate limit requires 60s beyond the remaining Release budget\n",
-            "malformed-index" if legacy => {
-                "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\n"
-            }
             "malformed-index" => "EOF while parsing an object at line 1 column 1\n",
-            "duplicate-field" if legacy => "duplicate field in generation index\n",
             "duplicate-field" => "kind: duplicate JSON field",
             _ => "",
         };
-        if case == "duplicate-field" && !legacy {
+        if case == "duplicate-field" {
             assert!(stderr.starts_with(error), "{case}: {stderr}");
         } else {
             assert_eq!(stderr, error, "{case}");
@@ -9144,115 +9162,5 @@ exec /bin/cat "$STAGED_FIXTURE/cache" > "$5"
             requests.push_str(&format!("GET {api_url}\n"));
         }
         assert_eq!(fs::read_to_string(trace).unwrap(), requests, "{case}");
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
-#[ignore = "requires the assembled compiler-cache Release layout"]
-fn report_index_digest_runs_through_publication_cli() {
-    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap();
-    let fixture = Fixture::new("report-digest");
-    let expected = br#"{"a":[true,null,18446744073709551615],"z":{"a":"\n\t\u0000\u007f","b":"\u00e9\ud83d\ude00","\ue000":1,"\ud800\udc00":2}}"#;
-    let expected_output = format!("sha256={:x}\n", Sha256::digest(expected));
-    let unordered = "{ \"z\" : {\"𐀀\":2,\"b\":\"é😀\",\"\":1,\"a\":\"\\n\\t\\u0000\\u007f\" },\n \"a\": [ true,null,18446744073709551615 ] }\r\n";
-    for (name, input) in [
-        ("canonical", expected.as_slice()),
-        ("unordered", unordered.as_bytes()),
-    ] {
-        let path = fixture.file(name, input);
-        let output = Command::new(&executable)
-            .arg("report-index-digest")
-            .arg(path)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
-        assert_eq!(output.stdout, expected_output.as_bytes(), "{name}");
-        assert!(output.stderr.is_empty(), "{name}");
-    }
-
-    let python_values = [
-        (
-            "integers",
-            br#"[-0,18446744073709551615,18446744073709551616,-9223372036854775809,1234567890123456789012345678901234567890]"#.as_slice(),
-            br#"[0,18446744073709551615,18446744073709551616,-9223372036854775809,1234567890123456789012345678901234567890]"#.as_slice(),
-        ),
-        (
-            "floats",
-            br#"[-0.0,1E-7,1e-4,1e15,1e16,1.0000000000000001,1.7976931348623157e308,4.9406564584124654e-324,-1e-400,1e309,NaN,-Infinity]"#,
-            br#"[-0.0,1e-07,0.0001,1000000000000000.0,1e+16,1.0,1.7976931348623157e+308,5e-324,-0.0,Infinity,NaN,-Infinity]"#,
-        ),
-        (
-            "surrogates-and-duplicates",
-            br#"{"\ud800":"\udfff","\ud800\udc00":0,"\ue000":1,"z":{"a":1,"\u0061":"a\/b\u0008\u000c\u000d\u000a\u0009\u001f\u007f"},"\udc00":"\ud834\u0061"}"#,
-            br#"{"z":{"a":"a/b\b\f\r\n\t\u001f\u007f"},"\ud800":"\udfff","\udc00":"\ud834a","\ue000":1,"\ud800\udc00":0}"#,
-        ),
-    ];
-    for (name, input, canonical) in python_values {
-        let output = Command::new(&executable)
-            .arg("report-index-digest")
-            .arg(fixture.file(name, input))
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
-        let expected = format!("sha256={:x}\n", Sha256::digest(canonical));
-        assert_eq!(output.stdout, expected.as_bytes(), "{name}");
-        assert!(output.stderr.is_empty(), "{name}");
-    }
-
-    for (name, input) in [
-        ("missing", None),
-        ("malformed", Some(b"{\"kind\":".as_slice())),
-        ("trailing", Some(b"{} {}")),
-        ("invalid-utf8", Some(b"\"\xff\"")),
-        ("invalid-escape", Some(br#""\ud80g""#)),
-        ("utf8-bom", Some(b"\xef\xbb\xbf{}")),
-    ] {
-        let path = match input {
-            Some(data) => fixture.file(name, data),
-            None => fixture.0.join(name),
-        };
-        let output = Command::new(&executable)
-            .arg("report-index-digest")
-            .arg(path)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
-        assert!(output.stdout.is_empty(), "{name}");
-        assert!(!output.stderr.is_empty(), "{name}");
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
-#[ignore = "requires the assembled compiler-cache Release layout"]
-fn report_index_digest_respects_python_integer_digit_limit() {
-    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap();
-    let fixture = Fixture::new("report-digest-digit-limit");
-    for digits in [640, 641] {
-        let decimal = format!("-{}", "9".repeat(digits));
-        let index = fixture.file(&digits.to_string(), &decimal);
-        let original = Command::new("python3")
-            .args(["-c", "import json,sys; json.load(open(sys.argv[1]))"])
-            .arg(&index)
-            .env("PYTHONINTMAXSTRDIGITS", "640")
-            .output()
-            .unwrap();
-        let output = Command::new(&executable)
-            .arg("report-index-digest")
-            .arg(index)
-            .env("PYTHONINTMAXSTRDIGITS", "640")
-            .output()
-            .unwrap();
-        if original.status.success() {
-            assert!(output.status.success(), "{output:?}");
-            let expected = format!("sha256={:x}\n", Sha256::digest(decimal.as_bytes()));
-            assert_eq!(output.stdout, expected.as_bytes());
-            assert!(output.stderr.is_empty());
-        } else {
-            assert_eq!(output.status.code(), Some(1), "{output:?}");
-            assert!(output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("integer string conversion"));
-        }
     }
 }

@@ -838,6 +838,68 @@ fn compiler_checkout_with_history(mode: &str) {
     }
 }
 
+fn compiler_unit_receipts() {
+    let dir = fixture("unit-receipts");
+    let source = SOURCE;
+    let version = format!("lean-modules-{source}");
+    let invoke = |plan: &Value| {
+        command(&dir, "compiler-receipts")
+            .arg(dir.file("plan", plan.to_string()))
+            .output()
+            .unwrap()
+    };
+    let run = |plan: &Value| {
+        let result = invoke(plan);
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler","version":version,"source":source});
+    dir.file("Trureturing.lean", "changed");
+    let dirty = invoke(&plan);
+    assert_eq!(dirty.status.code(), Some(1));
+    assert!(dirty.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&dirty.stderr).contains("compiler inputs differ"));
+    dir.file("Trureturing.lean", "");
+    assert_eq!(run(&plan), json!({}));
+    plan["compiler_dag"] = json!({"units":{},"coherent":true});
+    assert_eq!(run(&plan), json!({}));
+    let key = "e".repeat(64);
+    let asset = format!("compiler-unit-{key}.tar.gz");
+    let tag = format!("{version}-part-10000009");
+    let digest = "b".repeat(64);
+    plan["compiler_dag"] =
+        json!({"units":{(key.clone()):{"asset":asset,"members":["C","A"],"part":10000002}}});
+    dir.file(
+        "receipt-units",
+        json!([{"id":key,"sha256":digest,"bytes":12}]).to_string(),
+    );
+    let mut row = json!({"key":asset,"asset":asset,"fingerprint":key,"members":["A","C"],"artifact_kind":"compiler","version":"actions-cache","sha256":digest,"bytes":12});
+    assert_eq!(run(&plan), json!({(key.clone()):row}));
+    dir.file("receipt-units", "invalid");
+    let invalid = invoke(&plan);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    dir.file("receipt-units", "[]");
+    dir.file(
+        "receipt-tags",
+        json!([{"ref":format!("refs/tags/{tag}")}]).to_string(),
+    );
+    dir.file("release",json!({"tag_name":tag,"draft":false,"assets":[{"name":asset,"digest":format!("sha256:{digest}"),"state":"uploaded","size":52}]}).to_string());
+    row["version"] = json!(tag);
+    row["bytes"] = json!(52);
+    for part in [10000009, 10000002, 10000001] {
+        plan["compiler_dag"]["units"][&key]["part"] = json!(part);
+        assert_eq!(
+            run(&plan),
+            if part == 10000001 {
+                json!({})
+            } else {
+                json!({(key.clone()):row})
+            }
+        );
+    }
+}
+
 fn replay_saved_compiler_plan() {
     let source = SOURCE;
     let tag = format!("lean-modules-{source}");
@@ -1212,7 +1274,13 @@ fn node(args: &[&str]) {
             "compiler-cache-list",
             "unit",
             path,
-        ] => fs::write(path, "[]").unwrap(),
+        ] => {
+            if Path::new("receipt-units").exists() {
+                fs::copy("receipt-units", path).unwrap();
+            } else {
+                fs::write(path, "[]").unwrap();
+            }
+        }
         [
             ".github/actions/lean-cache-shards/run.mjs",
             "compiler-cache-put",
@@ -1286,6 +1354,15 @@ fn gh(args: &[&str]) {
                 assert_eq!(tail, ["-H", "Accept: application/octet-stream"]);
             } else {
                 assert!(tail.is_empty());
+            }
+            if Path::new("receipt-units").exists() {
+                if path == format!("git/matching-refs/tags/{tag}-part-") {
+                    send("receipt-tags");
+                } else {
+                    assert_eq!(path, format!("releases/tags/{tag}-part-10000009"));
+                    send("release");
+                }
+                return;
             }
             if let Ok(case) = fs::read_to_string("replay-case") {
                 append("calls", path);
@@ -1384,6 +1461,7 @@ fn main() {
             }
         }
         name if name.starts_with("compiler_checkout-") => {
+            compiler_unit_receipts();
             replay_saved_compiler_plan();
             bound_interface_keys();
             compiler_source_keys();
@@ -1407,7 +1485,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, published selection, report checkout, {} compiler history cases and 20 replay cases passed",
+                "Module inventory, source keys, published selection, report checkout, {} compiler history cases, 20 replay cases and unit receipts passed",
                 cases.len()
             );
         }

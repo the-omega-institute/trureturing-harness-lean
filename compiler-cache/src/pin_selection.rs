@@ -130,6 +130,38 @@ enum Role {
     Plan,
 }
 
+// An invalid row occupies its slot. Only a missing or unstarted upload can
+// yield to a lower priority asset in the same release.
+struct Pending<T> {
+    candidate: Option<T>,
+    layout: Option<T>,
+    plan: Option<T>,
+    index: Option<T>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    if rows.candidate is Some {
+        selected == Some((Role::Candidate, rows.candidate->Some_0))
+    } else if rows.layout is Some {
+        selected == Some((Role::Layout, rows.layout->Some_0))
+    } else if rows.plan is Some {
+        selected == Some((Role::Plan, rows.plan->Some_0))
+    } else if rows.index is Some {
+        selected == Some((Role::PendingIndex, rows.index->Some_0))
+    } else {
+        selected is None
+    }
+))]
+fn first_pending<T>(rows: Pending<T>) -> Option<(Role, T)> {
+    match (rows.candidate, rows.layout, rows.plan, rows.index) {
+        (Some(row), _, _, _) => Some((Role::Candidate, row)),
+        (_, Some(row), _, _) => Some((Role::Layout, row)),
+        (_, _, Some(row), _) => Some((Role::Plan, row)),
+        (_, _, _, Some(row)) => Some((Role::PendingIndex, row)),
+        _ => None,
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
     spec fn wire(s: String) -> Seq<u8> {
@@ -618,17 +650,17 @@ pub(crate) mod runtime {
     }
 
     fn pending_plan(reads: &impl Reads, assets: &Rows) -> PinResult<Option<(Role, Document)>> {
-        for (name, role) in [
-            (CANDIDATE, Role::Candidate),
-            (LAYOUT, Role::Layout),
-            (PLAN_ASSET, Role::Plan),
-            (INDEX_ASSET, Role::PendingIndex),
-        ] {
-            if let Some(row) = uploaded(assets, name)? {
-                return Ok(Some((role, document(read_asset(reads, row)?))));
-            }
-        }
-        Ok(None)
+        // Only inspect the in-memory listing here. Fetch one body after selection.
+        let rows = Pending {
+            candidate: uploaded(assets, CANDIDATE).transpose(),
+            layout: uploaded(assets, LAYOUT).transpose(),
+            plan: uploaded(assets, PLAN_ASSET).transpose(),
+            index: uploaded(assets, INDEX_ASSET).transpose(),
+        };
+        let Some((role, row)) = first_pending(rows) else {
+            return Ok(None);
+        };
+        Ok(Some((role, document(read_asset(reads, row?)?))))
     }
 
     pub(crate) fn select(
@@ -812,6 +844,39 @@ pub(crate) mod runtime {
         fn plan(sha: &str) -> Value {
             json!({"version":format!("lean-modules-{sha}"), "source":sha,
                 "kind":"compiler","schema":"lean-module-shards-v1"})
+        }
+
+        #[test]
+        fn a_valid_plan_cannot_mask_a_conflicting_layout() {
+            let valid_plan = plan(OLD).to_string();
+            for source in [NEW, OLD] {
+                let layout = plan(source).to_string().into_bytes();
+                let calls = vec![
+                    Marker(json!([])),
+                    Tags(vec![json!([])]),
+                    Tags(vec![json!([tag(OLD)])]),
+                    History(TIP, None, vec![TIP, OLD]),
+                    release(
+                        OLD,
+                        json!([
+                            row("compiler-plan-v2.json", 1, valid_plan.as_bytes()),
+                            row("publication-layout.json", 2, &layout),
+                        ]),
+                    ),
+                    Asset(2, layout),
+                ];
+                let result = run(calls, None);
+                if source == NEW {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("publication-layout.json")
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), (None, OLD.into()));
+                }
+            }
         }
 
         #[test]

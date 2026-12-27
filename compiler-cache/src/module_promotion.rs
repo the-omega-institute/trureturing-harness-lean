@@ -4334,7 +4334,6 @@ pub mod runtime {
 
     pub(crate) fn save_unit(
         source: &str,
-        plan: &Value,
         modules: &Value,
         mut row: Value,
         key: &str,
@@ -4361,7 +4360,6 @@ pub mod runtime {
         let bytes = std::io::copy(&mut fs::File::open(&archive)?, &mut digest)?;
         row["bytes"] = json!(bytes);
         row["sha256"] = json!(format!("{:x}", digest.finalize()));
-        row["version"] = plan["version"].clone();
         verify_checkout(source)?;
         before_save(&root, &scratch.0.join("files"), &manifest)?;
         let id = row["cache_id"].as_str().unwrap_or(key);

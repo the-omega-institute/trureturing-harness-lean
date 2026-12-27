@@ -1378,8 +1378,7 @@ esac
                 }
             }
         }
-        let bytes =
-            compiler_test_archive(&manifest, br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#, "");
+        let bytes = compiler_test_archive(&manifest);
         let sha = format!("{:x}", Sha256::digest(&bytes));
         let mut targets = current["targets"].clone();
         for row in targets.as_object_mut().unwrap().values_mut() {
@@ -2974,7 +2973,7 @@ fn plan_shards_and_assign_workers() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn compiler_test_archive(manifest: &Value, trace: &[u8], fault: &str) -> Vec<u8> {
+fn compiler_test_archive(manifest: &Value) -> Vec<u8> {
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),
         flate2::Compression::fast(),
@@ -2982,9 +2981,6 @@ fn compiler_test_archive(manifest: &Value, trace: &[u8], fault: &str) -> Vec<u8>
     let mut add = |name: &str, data: &[u8]| {
         let mut h = tar::Header::new_gnu();
         h.set_mode(0o644);
-        if fault == "mode" && name == "ir/B.c" {
-            h.as_gnu_mut().unwrap().mode[0] = b'x';
-        }
         h.set_size(data.len() as u64);
         tar.append_data(&mut h, name, data).unwrap();
     };
@@ -2993,16 +2989,9 @@ fn compiler_test_archive(manifest: &Value, trace: &[u8], fault: &str) -> Vec<u8>
         for path in member["paths"].as_array().unwrap() {
             let path = path.as_str().unwrap();
             let body: &[u8] = match path {
-                "lib/lean/A.trace" => br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#,
-                "lib/lean/B.trace" | "native/lib/lean/B.trace" => trace,
                 "lib/lean/Leaf.trace"
                 | "lib/lean/D5/Root.trace"
-                | "lib/lean/D5/S0/Foo/Other.trace" => trace,
-                "ir/B.c.o.export.trace" => {
-                    br#"{"depHash":"00000000000006bb","outputs":"2097dbbab075d7a5.o"}"#
-                }
-                "native/ir/B.c.hash" if fault == "sidecar" => b"0000000000000000",
-                "native/ir/B.c" if fault == "content" => b"modified",
+                | "lib/lean/D5/S0/Foo/Other.trace" => br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#,
                 _ if path.ends_with(".hash") => b"2097dbbab075d7a5",
                 _ => b"example",
             };

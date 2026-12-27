@@ -379,19 +379,12 @@ pub mod runtime {
             build_roots(&modules, &names(&unit["roots"])?)?;
             build_plugins(&modules, &members)?;
             check()?;
-            let saved = save_unit(
-                &source,
-                &plan,
-                &modules,
-                row,
-                key,
-                |root, files, manifest| {
-                    share_snapshot(root, files, &modules, manifest)?;
-                    check()?;
-                    pinned.extend(trace_identities(&modules, &members)?);
-                    Ok(())
-                },
-            )?;
+            let saved = save_unit(&source, &modules, row, key, |root, files, manifest| {
+                share_snapshot(root, files, &modules, manifest)?;
+                check()?;
+                pinned.extend(trace_identities(&modules, &members)?);
+                Ok(())
+            })?;
             select_row(&mut selected, key, &saved, &members);
             for name in members {
                 if !installed.contains(&name) {

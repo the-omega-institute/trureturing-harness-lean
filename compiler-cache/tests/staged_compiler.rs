@@ -1,9 +1,4 @@
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn http_fixture() -> &'static [u8] {
-    include_bytes!("fixtures/staged_http.py")
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn curl_fixture() -> &'static str {
     include_str!("fixtures/staged_curl.sh")
 }
@@ -8874,11 +8869,8 @@ fn protected_check_runs_through_publication_cli() {
         );
     }
 
-    let legacy = std::env::var_os("STAGED_LEGACY").is_some_and(|v| v == "1");
-    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY").unwrap_or_else(|| {
-        assert!(!legacy, "STAGED_LEGACY=1 requires the #201 package binary");
-        env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()
-    });
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .expect("requires the installed compiler publication binary");
     let source = "a".repeat(40);
     let version = format!("lean-modules-{source}");
     let schema = "lean-module-shards-v1";
@@ -8926,9 +8918,6 @@ fn protected_check_runs_through_publication_cli() {
         ("prerelease-removed", Some("uploaded"), None),
     ] {
         let prerelease = case.starts_with("prerelease-");
-        if prerelease && legacy {
-            continue;
-        }
         let fixture = Fixture::new(&format!("staged-{case}"));
         let plan_path = fixture.file("plan.json", serde_json::to_vec(&plan).unwrap());
         let trace = fixture.0.join("http.log");
@@ -9015,39 +9004,25 @@ fn protected_check_runs_through_publication_cli() {
             .env("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS", "15")
             .env("GH_TOKEN", "fixture");
         let python = fixture.0.join("called-python");
-        if legacy {
-            tool(&fixture, "curl", "#!/bin/sh\nexit 88\n");
-            fixture.file("sitecustomize.py", http_fixture());
-            let routes =
-                json!({catalog_url.clone(): catalog, asset_url.clone(): asset, (api_url): api});
-            let wire = fixture.file("routes.json", serde_json::to_vec(&routes).unwrap());
-            let path = std::env::var_os("PATH").unwrap();
-            let search = std::iter::once(fixture.0.clone()).chain(std::env::split_paths(&path));
-            command
-                .env("PATH", std::env::join_paths(search).unwrap())
-                .env("PYTHONPATH", &fixture.0)
-                .env("STAGED_HTTP_FIXTURE", wire);
-        } else {
-            command
-                .env("PATH", &fixture.0)
-                .env("STAGED_CATALOG_URL", &catalog_url)
-                .env("STAGED_ASSET_URL", &asset_url)
-                .env("STAGED_API_URL", api_url);
-            for name in ["python", "python3"] {
-                tool(
-                    &fixture,
-                    name,
-                    "#!/bin/sh\n: > \"$STAGED_FIXTURE/called-python\"\nexit 85\n",
-                );
-            }
-            tool(&fixture, "curl", curl_fixture());
-            for (name, reply) in [
-                ("catalog.http", catalog),
-                ("asset.http", asset),
-                ("api.http", api),
-            ] {
-                http(&fixture, name, reply);
-            }
+        command
+            .env("PATH", &fixture.0)
+            .env("STAGED_CATALOG_URL", &catalog_url)
+            .env("STAGED_ASSET_URL", &asset_url)
+            .env("STAGED_API_URL", api_url);
+        for name in ["python", "python3"] {
+            tool(
+                &fixture,
+                name,
+                "#!/bin/sh\n: > \"$STAGED_FIXTURE/called-python\"\nexit 85\n",
+            );
+        }
+        tool(&fixture, "curl", curl_fixture());
+        for (name, reply) in [
+            ("catalog.http", catalog),
+            ("asset.http", asset),
+            ("api.http", api),
+        ] {
+            http(&fixture, name, reply);
         }
         let cached = case.starts_with("cache-");
         if cached {
@@ -9078,13 +9053,41 @@ exec /bin/cat "$STAGED_FIXTURE/cache" > "$5"
 "#,
             );
         }
+        // A failed transport or an incomplete HTTP head must never count as a 404.
+        if case == "absent" {
+            let path = fixture.0.join("catalog.http");
+            let complete = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            for (fault, partial) in [
+                ("missing reply", None),
+                (
+                    "truncated header",
+                    Some(b"HTTP/1.1 404 Fixture\r\nContent-Length:"),
+                ),
+            ] {
+                if let Some(bytes) = partial {
+                    fs::write(&path, bytes).unwrap();
+                }
+                let failed = command.output().unwrap();
+                assert_eq!(failed.status.code(), Some(1), "{fault}: {failed:?}");
+                assert!(failed.stdout.is_empty());
+                assert_eq!(failed.stderr, b"GitHub connection interrupted\n");
+                assert!(fs::read(&outputs).unwrap().is_empty());
+                assert_eq!(
+                    fs::read_to_string(&trace).unwrap(),
+                    format!("GET {catalog_url}\n")
+                );
+                fs::remove_file(&trace).unwrap();
+            }
+            fs::write(path, complete).unwrap();
+        }
         let output = command.output().unwrap();
         assert!(!python.exists(), "{case}: unexpected Python observer");
         assert_eq!(
             output.status.code(),
             Some(i32::from(status.is_none())),
-            "{case}: {:?}",
-            output
+            "{case}: {output:?}, request trace: {:?}",
+            fs::read_to_string(&trace)
         );
         assert!(output.stdout.is_empty(), "{case}");
         let mut lines = String::new();
@@ -9118,15 +9121,11 @@ exec /bin/cat "$STAGED_FIXTURE/cache" > "$5"
             "wrong-source" => "module index identity differs from its version\n",
             "forbidden" => "HTTP 403: {\"message\":\"denied\"}\n",
             "rate-limit" => "GitHub rate limit requires 60s beyond the remaining Release budget\n",
-            "malformed-index" if legacy => {
-                "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\n"
-            }
             "malformed-index" => "EOF while parsing an object at line 1 column 1\n",
-            "duplicate-field" if legacy => "duplicate field in generation index\n",
             "duplicate-field" => "kind: duplicate JSON field",
             _ => "",
         };
-        if case == "duplicate-field" && !legacy {
+        if case == "duplicate-field" {
             assert!(stderr.starts_with(error), "{case}: {stderr}");
         } else {
             assert_eq!(stderr, error, "{case}");

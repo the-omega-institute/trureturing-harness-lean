@@ -8450,31 +8450,6 @@
       }
     },
     {
-      "path": "compiler-cache/tests/fixtures/staged_http.py",
-      "owner": "compiler-cache-tests",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiler-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
-            "operation": "verify.compiler-cache-publication"
-          }
-        ]
-      }
-    },
-    {
       "path": "compiler-cache/tests/fixtures/staged_curl.sh",
       "owner": "compiler-cache-tests",
       "surface": "test",
@@ -8782,10 +8757,6 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/fixtures/staged_http.py"
         },
         {
           "kind": "runtime-input",

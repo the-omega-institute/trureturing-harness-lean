@@ -139,40 +139,32 @@ mod prepare {
 
 #[cfg(not(verus_keep_ghost))]
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    let second = args.next();
-    let third = args.next();
-    let valid = |s: &std::ffi::OsStr| !s.is_empty();
-    let result: receipt::Result<i32> = match (
-        first.as_deref().and_then(std::ffi::OsStr::to_str),
-        second.as_deref(),
-        third.as_deref(),
-        args.next(),
-    ) {
-        (Some("produce-scoped-report"), Some(roots), Some(batch), None)
-            if valid(roots) && valid(batch) =>
-        {
-            producer::run(roots, std::path::Path::new(batch))
-        }
-        (Some("compile-scope-with-writer"), Some(flag), Some(roots), None)
-            if flag == "--targets" && valid(roots) =>
-        {
-            writer::run(roots)
-        }
-        (Some("--targets"), Some(roots), None, None) if valid(roots) => std::env::current_dir()
-            .and_then(|root| prepare::run(&root, roots))
+    use policy::Command;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let bytes: Vec<_> = args.iter().map(|s| s.as_bytes()).collect();
+    let command = policy::command(&bytes);
+    let result: receipt::Result<i32> = match command {
+        Command::Produce(roots, batch) => producer::run(
+            OsStr::from_bytes(roots),
+            std::path::Path::new(OsStr::from_bytes(batch)),
+        ),
+        Command::Compile(roots) => writer::run(OsStr::from_bytes(roots)),
+        Command::Prepare(roots) => std::env::current_dir()
+            .and_then(|root| prepare::run(&root, OsStr::from_bytes(roots)))
             .map_err(Into::into),
-        _ => {
+        Command::Usage(code) => {
             eprintln!("usage: trureturing-report-prepare --targets ROOTS | compile-scope-with-writer --targets ROOTS | produce-scoped-report ROOTS ABS_BATCH");
-            std::process::exit(64);
+            std::process::exit(code);
         }
     };
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {
             use std::io::Write;
-            let label = if first.as_deref() == Some(std::ffi::OsStr::new("produce-scoped-report")) {
+            let label = if matches!(command, Command::Produce(..)) {
                 "lean-report-scoped"
             } else {
                 "lean-report build"

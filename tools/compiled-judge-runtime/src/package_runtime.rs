@@ -1,6 +1,82 @@
 //! Assemble the three-argument compiled judge runtime distribution.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
+enum Issuer {
+    Runtime,
+    Restore,
+    Profiles,
+    Reject,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == (arg@ == spelling@)))]
+fn same_bytes(arg: &[u8], spelling: &[u8]) -> bool {
+    if arg.len() != spelling.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= arg.len(), spelling.len() == arg.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] arg@[j] == spelling@[j],
+        decreases arg.len() - i,
+    ))]
+    while i < arg.len() {
+        if arg[i] != spelling[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(arg@ =~= spelling@); }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (regular && !seen && mode == 0o755u32 && actual@ == expected@),
+))]
+fn launcher_matches(regular: bool, seen: bool, mode: u32, actual: &[u8], expected: &[u8]) -> bool {
+    regular && !seen && mode == 0o755 && same_bytes(actual, expected)
+}
+
+// The caller splits at most once. A second slash cannot match a platform.
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    ({
+        let supported = platform.spec_bytes() == "linux-x86_64".spec_bytes()
+            || platform.spec_bytes() == "linux-aarch64".spec_bytes()
+            || platform.spec_bytes() == "macos-aarch64".spec_bytes();
+        let restore = prefix matches Some(s) && s.spec_bytes() == "restore633".spec_bytes();
+        let profiles = prefix matches Some(s) && s.spec_bytes() == "profiles".spec_bytes();
+        (selected is Runtime) == (supported && (prefix is None))
+        && (selected is Restore) == (supported && restore)
+        && (selected is Profiles) == (supported && profiles)
+        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles))
+    }),
+))]
+fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("restore633");
+        reveal_strlit("profiles");
+        assert("restore633".is_ascii());
+        assert("profiles".is_ascii());
+        vstd::string::is_ascii_spec_bytes("restore633");
+        vstd::string::is_ascii_spec_bytes("profiles");
+        assert("restore633".spec_bytes().len() != "profiles".spec_bytes().len());
+    }
+    if !same_bytes(platform.as_bytes(), "linux-x86_64".as_bytes())
+        && !same_bytes(platform.as_bytes(), "linux-aarch64".as_bytes())
+        && !same_bytes(platform.as_bytes(), "macos-aarch64".as_bytes())
+    {
+        return Issuer::Reject;
+    }
+    match prefix {
+        None => Issuer::Runtime,
+        Some(kind) if same_bytes(kind.as_bytes(), "restore633".as_bytes()) => Issuer::Restore,
+        Some(kind) if same_bytes(kind.as_bytes(), "profiles".as_bytes()) => Issuer::Profiles,
+        _ => Issuer::Reject,
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (count == 181 && unique == 181 && license && valid_paths),
@@ -43,8 +119,6 @@ mod issued_inputs;
 mod profile_package;
 #[cfg(not(verus_keep_ghost))]
 mod worker_package_archive;
-#[cfg(not(verus_keep_ghost))]
-mod worker_package_source;
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
@@ -53,14 +127,14 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{runtime_manifest, supplement};
+    use super::{issuer, runtime_manifest, supplement, Issuer};
     use crate::worker_package_archive::package;
-    use crate::worker_package_source::{extract, file_error};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256, Sha512};
     use std::collections::HashSet;
     use std::env;
     use std::fs;
+    use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
@@ -131,6 +205,26 @@ mod native {
     pub(super) const FROZEN: &str = include_str!("../frozen-inputs.txt");
     pub(super) const ARCHIVE: &str = include_str!("../archive-inputs.txt");
     const RESTORE: &[u8] = include_bytes!("../restore_pr_reports.py");
+
+    fn file_error(error: std::io::Error, path: &Path) -> String {
+        let Some(n) = error.raw_os_error() else {
+            return error.to_string();
+        };
+        let message = error.to_string();
+        let reason = message.split(" (os error ").next().unwrap_or(&message);
+        format!("[Errno {n}] {reason}: '{}'", path.display())
+    }
+
+    pub(super) fn write_blob(target: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+        let parent = target.parent().ok_or("missing source parent")?;
+        fs::create_dir_all(parent).map_err(|e| file_error(e, parent))?;
+        let mut file = fs::File::create_new(target).map_err(|e| file_error(e, target))?;
+        file.write_all(bytes)?;
+        drop(file);
+        fs::set_permissions(target, fs::Permissions::from_mode(mode))
+            .map_err(|e| file_error(e, target))?;
+        Ok(())
+    }
 
     pub(super) fn manifest<'a>(
         files: &'a str,
@@ -314,19 +408,8 @@ mod native {
         Ok(())
     }
 
-    fn check_archive(root: &Path, cache: Option<&Path>) -> Result<()> {
-        let packages = if let Some(cache) = cache {
-            cache.join("packages")
-        } else {
-            // The offline Git replay uses the caller's local NuGet configuration.
-            let assets = root.join(PROJECT).with_file_name("obj/project.assets.json");
-            let assets: Value = serde_json::from_reader(fs::File::open(assets)?)?;
-            PathBuf::from(
-                assets["project"]["restore"]["packagesPath"]
-                    .as_str()
-                    .ok_or("missing NuGet packages path")?,
-            )
-        };
+    fn check_archive(cache: &Path) -> Result<()> {
+        let packages = cache.join("packages");
         let archive = packages.join(format!(
             "yamldotnet/{YAML_DOTNET_NEW}/yamldotnet.{YAML_DOTNET_NEW}.nupkg"
         ));
@@ -341,13 +424,11 @@ mod native {
         Ok(())
     }
 
-    fn publish_command(root: &Path, managed: &Path, cache: Option<&Path>) -> Command {
+    fn publish_command(root: &Path, managed: &Path, cache: &Path) -> Command {
         let mut cmd = Command::new("dotnet");
-        if let Some(cache) = cache {
-            cmd.env("NUGET_PACKAGES", cache.join("packages"))
-                .env("NUGET_HTTP_CACHE_PATH", cache.join("http-cache"));
-        }
         cmd.current_dir(root)
+            .env("NUGET_PACKAGES", cache.join("packages"))
+            .env("NUGET_HTTP_CACHE_PATH", cache.join("http-cache"))
             .env("MSBUILDDISABLENODEREUSE", "1")
             .args([
                 "publish",
@@ -369,7 +450,7 @@ mod native {
     pub(super) fn publish(
         root: &Path,
         payload: &Path,
-        cache: Option<&Path>,
+        cache: &Path,
         symbols: Option<&Path>,
     ) -> Result<String> {
         let global = root.join("global.json");
@@ -409,7 +490,7 @@ mod native {
             }
         }
         check_publish(&managed)?;
-        check_archive(root, cache)?;
+        check_archive(cache)?;
         Ok(version)
     }
 
@@ -470,16 +551,66 @@ mod native {
         diagnostic
     }
 
-    fn assemble(repo: &Path, runtime: &Path, output: &Path) -> Result<()> {
-        let output = std::path::absolute(output)?;
-        let issuer = env::var_os("TRURETURING_RUNTIME_ISSUER");
-        let issuer = issuer
-            .as_deref()
-            .map(|s| s.to_str().ok_or("invalid issuer platform"))
-            .transpose()?;
-        if let Some(platform) = issuer.and_then(|s| s.strip_prefix("profiles/")) {
-            return crate::profile_package::assemble(repo, runtime, &output, platform);
+    // Read the staged archive before publishing it. A pinned launcher is data only.
+    pub(super) fn package_runtime(payload: &Path, output: &Path, expected: &[u8]) -> Result<()> {
+        package(payload, output)?;
+        let reader = flate2::read::GzDecoder::new(fs::File::open(output)?);
+        let mut archive = tar::Archive::new(reader);
+        let mut seen = false;
+        for item in archive.entries()? {
+            let mut item = item?;
+            if item.path_bytes().as_ref() != RUNTIME.as_bytes() {
+                continue;
+            }
+            let mut actual = Vec::new();
+            item.read_to_end(&mut actual)?;
+            if !super::launcher_matches(
+                item.header().entry_type().is_file(),
+                seen,
+                item.header().mode()?,
+                &actual,
+                expected,
+            ) {
+                return Err("unexpected runtime launcher bytes, type, count or mode".into());
+            }
+            seen = true;
         }
+        if !seen {
+            return Err("missing runtime launcher".into());
+        }
+        Ok(())
+    }
+
+    fn select(raw: Option<&std::ffi::OsStr>) -> (Issuer, &str) {
+        let value = raw.and_then(|s| s.to_str()).unwrap_or_default();
+        let (prefix, platform) = match value.split_once('/') {
+            Some((prefix, platform)) => (Some(prefix), platform),
+            None => (None, value),
+        };
+        (issuer(prefix, platform), platform)
+    }
+
+    fn assemble(
+        raw: Option<&std::ffi::OsStr>,
+        issued_dir: &Path,
+        runtime: &Path,
+        output: &Path,
+    ) -> Result<()> {
+        let (mode, platform) = select(raw);
+        let restore = match mode {
+            Issuer::Reject => return Err("missing or invalid TRURETURING_RUNTIME_ISSUER".into()),
+            Issuer::Profiles => {
+                return crate::profile_package::assemble(
+                    issued_dir,
+                    runtime,
+                    &std::path::absolute(output)?,
+                    platform,
+                );
+            }
+            Issuer::Restore => true,
+            Issuer::Runtime => false,
+        };
+        let output = std::path::absolute(output)?;
         let paths = manifest(FILES, FROZEN, ARCHIVE)?;
         let executable = runtime.canonicalize().map_err(|e| file_error(e, runtime))?;
         let meta = executable.metadata()?;
@@ -497,53 +628,44 @@ mod native {
             .map_err(staging_error)?;
         let stage = temp.path().canonicalize()?;
         let payload = stage.join("payload");
-        let repo = repo.canonicalize().or_else(|_| std::path::absolute(repo))?;
-        let restore = issuer.and_then(|s| s.strip_prefix("restore633/"));
         let source = stage.join("source");
-        if let Some(platform) = restore {
+        let launcher = if restore {
             crate::issued_inputs::Issued::restore633(
-                &repo,
+                issued_dir,
                 platform,
                 &executable,
                 &source,
                 &payload,
-            )?;
-        } else if let Some(platform) = issuer {
-            let issued = crate::issued_inputs::Issued::open(&repo, platform)?;
+            )?
+        } else {
+            let issued = crate::issued_inputs::Issued::open(issued_dir, platform)?;
             inputs(&stage, &payload, &paths, |dest, paths, revision| {
                 issued.extract(dest, paths, revision)
             })?;
-        } else {
-            inputs(&stage, &payload, &paths, |dest, paths, revision| {
-                extract(&repo, dest, paths, revision)
-            })?;
-        }
-        let cache = issuer.map(|_| stage.join("nuget"));
-        let sdk = publish(&source, &payload, cache.as_deref(), None)?;
+            let bytes = fs::read(&executable).map_err(|e| file_error(e, &executable))?;
+            write_blob(&payload.join(RUNTIME), &bytes, 0o755)?;
+            bytes
+        };
+        let sdk = publish(&source, &payload, &stage.join("nuget"), None)?;
         // The restore archive already contains its authenticated launcher and metadata.
-        if restore.is_none() {
+        if !restore {
             fs::write(payload.join("runtime-files.txt"), FILES)?;
-            let installed = payload.join(RUNTIME);
-            fs::copy(&executable, &installed).map_err(|e| file_error(e, &executable))?;
-            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
             fs::write(payload.join("provenance.json"), provenance(&sdk)?)?;
         }
         let archive = stage.join("runtime.tar.gz");
-        package(&payload, &archive)?;
+        package_runtime(&payload, &archive, &launcher)?;
         fs::hard_link(archive, output)?;
         Ok(())
     }
 
-    const USAGE: &str = "usage: package.py [-h] tools_git runtime_binary output";
-    const HELP: &str = "Package the original compiled-judge inputs and managed cache reader.
+    const USAGE: &str = "usage: package-runtime [-h] issued_dir runtime_or_profiles output";
+    const HELP: &str =
+        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, restore633/PLATFORM or profiles/PLATFORM.
+PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
 
-positional arguments:
-  tools_git       local Git repository containing the pinned tools commit
-  runtime_binary  built native runtime executable for this platform
-  output          new .tar.gz path with an existing parent directory
-
-options:
-  -h, --help      show this help message and exit";
+  issued_dir           directory containing pinned Lean and Scribe archives
+  runtime_or_profiles  native launcher or, for profiles, original archive directory
+  output               new archive or profile directory under an existing parent";
 
     fn arguments(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<[PathBuf; 3]>> {
         let mut paths = Vec::new();
@@ -555,22 +677,17 @@ options:
                 options = false;
                 continue;
             }
-            if options && matches!(text.as_ref(), "-h" | "--h" | "--he" | "--hel" | "--help") {
+            if options && matches!(text.as_ref(), "-h" | "--help") {
                 return Ok(None);
             }
-            if paths.len() == 3
-                || (options
-                    && text.starts_with('-')
-                    && text != "-"
-                    && text[1..].parse::<f64>().is_err())
-            {
+            if paths.len() == 3 || (options && text.starts_with('-') && text != "-") {
                 unknown.push(text.into_owned());
             } else {
                 paths.push(PathBuf::from(arg));
             }
         }
         if paths.len() < 3 {
-            let names = ["tools_git", "runtime_binary", "output"];
+            let names = ["issued_dir", "runtime_or_profiles", "output"];
             return Err(format!(
                 "the following arguments are required: {}",
                 names[paths.len()..].join(", ")
@@ -584,18 +701,23 @@ options:
     }
 
     pub(super) fn run() -> ExitCode {
-        let [repo, binary, output] = match arguments(env::args_os().skip(1)) {
+        let [issued_dir, binary, output] = match arguments(env::args_os().skip(1)) {
             Ok(Some(paths)) => paths,
             Ok(None) => {
                 println!("{USAGE}\n\n{HELP}");
                 return ExitCode::SUCCESS;
             }
             Err(error) => {
-                eprintln!("{USAGE}\npackage.py: error: {error}");
+                eprintln!("{USAGE}\npackage-runtime: error: {error}");
                 return ExitCode::from(2);
             }
         };
-        match assemble(&repo, &binary, &output) {
+        match assemble(
+            env::var_os("TRURETURING_RUNTIME_ISSUER").as_deref(),
+            &issued_dir,
+            &binary,
+            &output,
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("compiled judge runtime: {error}");
@@ -675,13 +797,123 @@ options:
         fn argument_diagnostics_and_literal_dash_paths() -> Result<()> {
             assert!(arguments(["--help"].into_iter().map(Into::into))?.is_none());
             assert_eq!(
-                arguments(["repo"].into_iter().map(Into::into))
+                arguments(["issued"].into_iter().map(Into::into))
                     .unwrap_err()
                     .to_string(),
-                "the following arguments are required: runtime_binary, output"
+                "the following arguments are required: runtime_or_profiles, output"
             );
-            let args = ["repo", "binary", "--", "-out"].into_iter().map(Into::into);
+            let args = ["issued", "binary", "--", "-out"]
+                .into_iter()
+                .map(Into::into);
             assert_eq!(arguments(args)?.unwrap()[2], Path::new("-out"));
+            Ok(())
+        }
+
+        #[test]
+        fn all_issued_routes_preserve_the_selected_platform() {
+            for platform in ["macos-aarch64", "linux-aarch64", "linux-x86_64"] {
+                for (prefix, mode) in [
+                    ("", Issuer::Runtime),
+                    ("restore633/", Issuer::Restore),
+                    ("profiles/", Issuer::Profiles),
+                ] {
+                    let value = format!("{prefix}{platform}");
+                    assert_eq!(select(Some(value.as_ref())), (mode, platform));
+                }
+            }
+        }
+
+        #[test]
+        fn reject_invalid_issuer_before_any_io() -> Result<()> {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let dir = tempfile::tempdir()?;
+            let missing = dir.path().join("missing");
+            let output = dir.path().join("output");
+            for raw in [
+                None,
+                Some(OsStr::from_bytes(b"\xff")),
+                Some(OsStr::new("")),
+                Some(OsStr::new("/linux-aarch64")),
+                Some(OsStr::new("linux-x86_64/")),
+                Some(OsStr::new("linux-x86_64\n")),
+                Some(OsStr::new("restore633/")),
+                Some(OsStr::new("restore633/windows")),
+                Some(OsStr::new("profiles/../macos-aarch64")),
+                Some(OsStr::new("profiles/restore633/macos-aarch64")),
+                Some(OsStr::new("other/linux-x86_64")),
+            ] {
+                let err = assemble(raw, &missing, &missing, &output).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "missing or invalid TRURETURING_RUNTIME_ISSUER"
+                );
+                assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn missing_inputs_leave_no_partial_package() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let output = dir.path().join("out");
+            for raw in [
+                "linux-x86_64",
+                "restore633/linux-aarch64",
+                "profiles/macos-aarch64",
+            ] {
+                let input = if raw.starts_with("profiles/") {
+                    dir.path().to_owned()
+                } else {
+                    env::current_exe()?
+                };
+                let err = assemble(Some(raw.as_ref()), dir.path(), &input, &output).unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<std::io::Error>()
+                        .map(std::io::Error::kind),
+                    Some(std::io::ErrorKind::NotFound)
+                );
+                assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn issued_members_are_exclusive_and_keep_the_requested_mode() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("nested/launcher");
+            write_blob(&path, b"original", 0o755)?;
+            assert!(write_blob(&path, b"duplicate", 0o644).is_err());
+            assert_eq!(fs::read(&path)?, b"original");
+            assert_eq!(path.metadata()?.permissions().mode() & 0o7777, 0o755);
+            Ok(())
+        }
+
+        #[test]
+        fn archived_launcher_must_match_bytes_and_mode_before_publication() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let payload = dir.path().join("payload");
+            let launcher = payload.join(RUNTIME);
+            let output = dir.path().join("staged.tar.gz");
+            fs::create_dir(&payload)?;
+            let check = || package_runtime(&payload, &output, b"original");
+            assert_eq!(check().unwrap_err().to_string(), "missing runtime launcher");
+            write_blob(&launcher, b"modified", 0o755)?;
+            assert!(check().is_err());
+            fs::write(&launcher, b"original")?;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o644))?;
+            assert!(check().is_err());
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+            check()?;
+            for (regular, seen, mode) in [
+                (false, false, 0o755),
+                (true, true, 0o755),
+                (true, false, 0o700),
+            ] {
+                assert!(!super::super::launcher_matches(
+                    regular, seen, mode, b"x", b"x"
+                ));
+            }
             Ok(())
         }
 
@@ -689,9 +921,14 @@ options:
         fn missing_output_parent_reports_the_attempted_directory() -> Result<()> {
             let dir = tempfile::tempdir()?;
             let output = dir.path().join("missing/out");
-            let error = assemble(dir.path(), &env::current_exe()?, &output)
-                .unwrap_err()
-                .to_string();
+            let error = assemble(
+                Some("macos-aarch64".as_ref()),
+                dir.path(),
+                &env::current_exe()?,
+                &output,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.starts_with("[Errno 2]") && error.contains("/missing/.compiled-judge-"),
                 "{error}"
@@ -775,8 +1012,9 @@ options:
             assert!(prepare("../invalid", &binary).is_err());
             assert!(prepare(&platform, &dir.join("trureturing-scribe.tar.gz")).is_err());
             assert!(!payload.exists() && !source.exists());
-            prepare(&platform, &binary)?;
-            assert_eq!(fs::read(payload.join(RUNTIME))?, fs::read(binary)?);
+            let launcher = prepare(&platform, &binary)?;
+            assert_eq!(launcher, fs::read(binary)?);
+            assert_eq!(fs::read(payload.join(RUNTIME))?, launcher);
             assert_eq!(
                 fs::read(source.join(FETCH))?,
                 fs::read(payload.join(FETCH))?
@@ -841,68 +1079,56 @@ options:
         }
 
         #[test]
-        fn only_issued_builds_override_the_offline_nuget_cache() {
+        fn publish_always_uses_private_nuget_caches() {
             let root = Path::new("private stage/source");
             let managed = Path::new("private stage/payload/managed");
-            for cache in [None, Some(Path::new("private stage/nuget"))] {
-                let cmd = publish_command(root, managed, cache);
-                assert_eq!(cmd.get_program(), "dotnet");
-                assert_eq!(cmd.get_current_dir(), Some(root));
-                assert!(cmd.get_args().eq([
-                    "publish",
-                    PROJECT,
-                    "--configuration",
-                    "Release",
-                    "--self-contained",
-                    "false",
-                    "-p:UseAppHost=false",
-                    "-p:RestoreLockedMode=true",
-                    "-p:ContinuousIntegrationBuild=true",
-                    "-p:PathMap=private stage/source=/trureturing-tools",
-                    "--output",
-                    "private stage/payload/managed",
-                ]));
-                let mut expected = vec![("MSBUILDDISABLENODEREUSE", Some("1"))];
-                if cache.is_some() {
-                    expected.extend([
-                        (
-                            "NUGET_HTTP_CACHE_PATH",
-                            Some("private stage/nuget/http-cache"),
-                        ),
-                        ("NUGET_PACKAGES", Some("private stage/nuget/packages")),
-                    ]);
-                }
-                let mut vars: Vec<_> = cmd
-                    .get_envs()
-                    .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|p| p.to_str())))
-                    .collect();
-                vars.sort_unstable();
-                assert_eq!(vars, expected);
-            }
+            let cache = Path::new("private stage/nuget");
+            let cmd = publish_command(root, managed, cache);
+            assert_eq!(cmd.get_program(), "dotnet");
+            assert_eq!(cmd.get_current_dir(), Some(root));
+            assert!(cmd.get_args().eq([
+                "publish",
+                PROJECT,
+                "--configuration",
+                "Release",
+                "--self-contained",
+                "false",
+                "-p:UseAppHost=false",
+                "-p:RestoreLockedMode=true",
+                "-p:ContinuousIntegrationBuild=true",
+                "-p:PathMap=private stage/source=/trureturing-tools",
+                "--output",
+                "private stage/payload/managed",
+            ]));
+            let expected = [
+                ("MSBUILDDISABLENODEREUSE", Some("1")),
+                (
+                    "NUGET_HTTP_CACHE_PATH",
+                    Some("private stage/nuget/http-cache"),
+                ),
+                ("NUGET_PACKAGES", Some("private stage/nuget/packages")),
+            ];
+            let mut vars: Vec<_> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|p| p.to_str())))
+                .collect();
+            vars.sort_unstable();
+            assert_eq!(vars, expected);
         }
 
         #[test]
-        fn stale_archive_in_the_selected_offline_cache_is_rejected() -> Result<()> {
+        fn missing_or_stale_private_archive_is_rejected() -> Result<()> {
             let dir = tempfile::tempdir()?;
-            let assets = dir
-                .path()
-                .join(PROJECT)
-                .with_file_name("obj/project.assets.json");
-            fs::create_dir_all(assets.parent().unwrap())?;
-            let cache = dir.path().join("offline cache");
-            let archive = cache.join("yamldotnet/18.1.2/yamldotnet.18.1.2.nupkg");
+            let cache = dir.path().join("private cache");
+            let archive = cache.join("packages/yamldotnet/18.1.2/yamldotnet.18.1.2.nupkg");
             fs::create_dir_all(archive.parent().unwrap())?;
-            fs::write(
-                &assets,
-                json!({"project":{"restore":{"packagesPath":cache}}}).to_string(),
-            )?;
-            assert!(check_archive(dir.path(), None)
+            assert!(check_archive(&cache)
                 .unwrap_err()
                 .to_string()
                 .contains("yamldotnet.18.1.2.nupkg"));
             fs::write(archive, b"stale")?;
             assert_eq!(
-                check_archive(dir.path(), None).unwrap_err().to_string(),
+                check_archive(&cache).unwrap_err().to_string(),
                 "unexpected YamlDotNet archive SHA-512"
             );
             Ok(())
@@ -968,23 +1194,26 @@ options:
         }
 
         #[test]
-        fn executable_check_precedes_output_and_git() -> Result<()> {
+        fn executable_check_precedes_output_and_archives() -> Result<()> {
             let dir = tempfile::tempdir()?;
             let output = dir.path().join("output");
             let file = dir.path().join("input");
             fs::write(&output, b"keep")?;
             fs::write(&file, b"no")?;
-            let error = assemble(dir.path(), &file, &output).unwrap_err();
+            let error =
+                assemble(Some("macos-aarch64".as_ref()), dir.path(), &file, &output).unwrap_err();
             assert!(error
                 .to_string()
                 .starts_with("expected a native executable at "));
             fs::set_permissions(&file, fs::Permissions::from_mode(0o100))?;
-            let error = assemble(dir.path(), &file, &output).unwrap_err();
+            let error =
+                assemble(Some("macos-aarch64".as_ref()), dir.path(), &file, &output).unwrap_err();
             assert!(error.to_string().starts_with("output already exists: "));
             assert_eq!(fs::read(&output)?, b"keep");
             let link = dir.path().join("link");
             symlink("missing", &link)?;
-            let error = assemble(dir.path(), &file, &link).unwrap_err();
+            let error =
+                assemble(Some("macos-aarch64".as_ref()), dir.path(), &file, &link).unwrap_err();
             assert!(error.to_string().starts_with("output already exists: "));
             assert!(link.is_symlink());
             Ok(())

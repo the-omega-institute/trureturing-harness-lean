@@ -45,10 +45,9 @@ pub(crate) use release::{original, Issued, MANIFEST};
 mod release {
     use super::{admit, complete, supplement};
     use crate::native::{
-        Result, BUILD, BUILD_LAUNCHER, DRIVERS, FETCH, MANAGED, PREPARE, PREPARE_ROOT, PR_FACETS,
-        READER, REPORT, REPORT_SOURCES, REVISION,
+        write_blob, Result, BUILD, BUILD_LAUNCHER, DRIVERS, FETCH, MANAGED, PREPARE, PREPARE_ROOT,
+        PR_FACETS, READER, REPORT, REPORT_SOURCES, REVISION,
     };
-    use crate::worker_package_source::write_blob;
     use flate2::read::GzDecoder;
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, fs, io::Read, path::Path};
@@ -284,7 +283,7 @@ mod release {
             executable: &Path,
             source: &Path,
             payload: &Path,
-        ) -> Result<()> {
+        ) -> Result<Vec<u8>> {
             let (pin, launcher) = match platform {
                 "macos-aarch64" => (
                     "0ce9c602a766a4e430dfcadf7dc8fed2792c0a711b8e1ffd8ab9ae9014cf2aab",
@@ -320,7 +319,8 @@ mod release {
             for (name, (bytes, mode)) in issued.runtime {
                 write_blob(&payload.join(name), &bytes, mode)?;
             }
-            write_blob(&payload.join(crate::native::RUNTIME), &binary, 0o755)
+            write_blob(&payload.join(crate::native::RUNTIME), &binary, 0o755)?;
+            Ok(binary)
         }
 
         pub(crate) fn extract(&self, dest: &Path, paths: &[&str], revision: &str) -> Result<()> {

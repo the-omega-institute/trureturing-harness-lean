@@ -82,15 +82,6 @@ mod module_page;
 #[path = "../custom_v4.rs"]
 mod custom_v4;
 
-#[path = "../preparation_adopt.rs"]
-mod preparation_adopt;
-
-#[path = "../preparation_pack.rs"]
-mod preparation_pack;
-
-#[path = "../pr_preparation.rs"]
-mod pr_preparation;
-
 #[path = "../public_preflight.rs"]
 mod public_preflight;
 
@@ -99,19 +90,6 @@ mod write_snapshot;
 
 #[path = "../observer_io.rs"]
 mod observer_io;
-
-#[path = "../checkpoint.rs"]
-mod checkpoint;
-#[path = "../checkpoint_archive.rs"]
-mod checkpoint_archive;
-#[path = "../checkpoint_binding.rs"]
-mod checkpoint_binding;
-#[path = "../checkpoint_index.rs"]
-mod checkpoint_index;
-#[path = "../checkpoint_layout.rs"]
-mod checkpoint_layout;
-#[path = "../checkpoint_pack.rs"]
-mod checkpoint_pack;
 
 #[path = "../catalog_rate.rs"]
 mod catalog_rate;
@@ -176,10 +154,6 @@ mod cold_support;
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/publication.rs"]
 mod publication_fixtures;
-
-#[cfg(verus_keep_ghost)]
-#[path = "../../tests/pr_preparation.rs"]
-mod pr_preparation_fixtures;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/staged_compiler.rs"]
@@ -1069,39 +1043,6 @@ fn main() -> ExitCode {
     {
         return module_publication::runtime::run(&args);
     }
-    if args.first().is_some_and(|arg| arg == "adopt-preparation") {
-        return match preparation_adopt::runtime::run(&args[1..]) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::from(2),
-            Err(error) => {
-                eprintln!("PR_CACHE_ERROR {error}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    if args.first().is_some_and(|arg| arg == "pack-preparation") {
-        return match preparation_pack::runtime::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("PR_CACHE_ERROR {error}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    if let [command, root, mode] = args.as_slice() {
-        if command == "preparation-context" {
-            return match pr_preparation::runtime::context(Path::new(root), mode) {
-                Ok(record) => {
-                    println!("{record}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("PR_CACHE_ERROR {error}");
-                    ExitCode::from(2)
-                }
-            };
-        }
-    }
     if let [op, requested, observed] = args.as_slice() {
         if op == "--match-approved-producer" {
             return if publication_policy::approved_producer(
@@ -1115,16 +1056,13 @@ fn main() -> ExitCode {
         }
     }
     if args.first().is_some_and(|arg| arg == "--package-lake-seed") {
-        return match lake_seed::runtime::package(&args[1..]) {
+        return match lake_seed::package(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Lake seed packaging: {error}");
                 ExitCode::FAILURE
             }
         };
-    }
-    if args.first().is_some_and(|arg| arg == "restore-lake-seed") {
-        return lake_seed::runtime::run(&args[1..]);
     }
     if args
         .first()
@@ -1227,12 +1165,6 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "check-staged-compiler")
     {
         return staged_compiler::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "checkpoint-pack" || arg == "checkpoint-restore")
-    {
-        return checkpoint::runtime::run(&args);
     }
     if args.first().is_some_and(|arg| arg == "probe-producer") {
         return probe_producer(&args[1..]).unwrap_or_else(|error| {

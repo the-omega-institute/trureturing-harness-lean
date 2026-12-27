@@ -1,11 +1,23 @@
-//! Drivers for the installed-package regressions. The Python files exercise
-//! the shell, GitHub transport and Lake boundaries using the native package.
-//! Verus records these external inputs. Cargo runs the regressions.
+//! Installed-package regressions. Verus records the external inputs while
+//! Cargo runs the assertions against the assembled candidate.
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn checkpoint_driver() -> &'static [u8] {
-    include_bytes!("checkpoint.py")
+#[cfg(not(verus_keep_ghost))]
+#[allow(dead_code)]
+#[path = "../src/operation_budget.rs"]
+mod operation_budget;
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external]
+fn catalog_sources() -> [&'static [u8]; 2] {
+    [
+        include_bytes!("catalog/replay.rs"),
+        include_bytes!("fixtures/package_commands.rs"),
+    ]
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[path = "catalog/replay.rs"]
+mod catalog;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn sparse_drivers() -> [(&'static str, &'static [u8]); 2] {
@@ -19,20 +31,8 @@ fn sparse_drivers() -> [(&'static str, &'static [u8]); 2] {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn catalog_drivers() -> [(&'static str, &'static [u8]); 3] {
-    [
-        ("replay.py", include_bytes!("catalog/replay.py")),
-        ("original.json", include_bytes!("catalog/original.json")),
-        (
-            "transport/sitecustomize.py",
-            include_bytes!("catalog/transport/sitecustomize.py"),
-        ),
-    ]
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn lake_seed_driver() -> &'static [u8] {
-    include_bytes!("lake_seed.py")
+fn catalog_record() -> &'static [u8] {
+    include_bytes!("catalog/original.json")
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -47,16 +47,6 @@ fn approved_seed_drivers() -> [(&'static str, &'static [u8]); 2] {
             include_bytes!("approved_seed_inputs.py"),
         ),
     ]
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn actions_shard_index_fixture() -> &'static [u8] {
-    include_bytes!("fixtures/actions_shard_index.py")
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn actions_shard_install_fixture() -> &'static [u8] {
-    include_bytes!("fixtures/actions_shard_install.py")
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -114,38 +104,6 @@ mod installed {
     }
 
     #[test]
-    #[ignore = "requires the installed compiler-cache package"]
-    fn preparation_adoption_help() {
-        let command = package().join("bin/trureturing-compiler-publication");
-        for flag in ["-h", "--help"] {
-            let help = Command::new(&command)
-                .args(["adopt-preparation", flag])
-                .output()
-                .unwrap();
-            assert!(
-                help.status.success(),
-                "{}",
-                String::from_utf8_lossy(&help.stderr)
-            );
-            let text = String::from_utf8(help.stdout).unwrap();
-            assert!(text.starts_with("usage: trureturing-compiler-publication adopt-preparation"));
-            assert!(text.contains("--require-pr-opt-in"));
-            assert!(help.stderr.is_empty());
-        }
-        let invalid = Command::new(command)
-            .args(["adopt-preparation", ".", "--unknown"])
-            .output()
-            .unwrap();
-        assert_eq!(invalid.status.code(), Some(2));
-        assert!(invalid.stdout.is_empty());
-        assert!(
-            String::from_utf8(invalid.stderr)
-                .unwrap()
-                .contains("unrecognized arguments: --unknown")
-        );
-    }
-
-    #[test]
     #[ignore = "requires the assembled compiler package"]
     fn approved_seed() {
         let drivers = Drivers::stage("approved-seed", &approved_seed_drivers());
@@ -158,420 +116,6 @@ mod installed {
         drivers.run("approved_seed_route.py", &[package().into()]);
     }
 
-    fn shard_checkout(name: &str) -> Drivers {
-        let fixture = Drivers::stage(name, &[
-            ("lean-toolchain", b"leanprover/lean4:v4.35.0"),
-            ("lakefile.toml", b"name = 'fixture'"),
-            ("Meta/FILEMAP.toml", br#"files = [{pattern = "Meta/ci-cache-paths.json"}]"#),
-            ("Meta/ci-cache-paths.json", br#"{"schema_version":1,"layers":{"dependency":[".lake/packages"],"project":[".lake/build/lib"]}}"#),
-            ("lake-manifest.json", br#"{"packages":[{"name":"mathlib","rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#),
-            ("lean-report-inputs.json", br#"{"report_execution":{"environment":["LEAN_OPTS"]}}"#),
-        ]);
-        let root = &fixture.0;
-        for args in [
-            vec!["init", "--quiet"],
-            vec!["add", "."],
-            vec![
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@localhost",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "-m",
-                "fixture",
-            ],
-        ] {
-            assert!(
-                Command::new("git")
-                    .current_dir(root)
-                    .args(args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        fixture
-    }
-
-    #[test]
-    #[ignore = "requires the assembled compiler package"]
-    fn actions_shard_identity() {
-        let fixture = shard_checkout("shard-identity");
-        let root = &fixture.0;
-        let package = package();
-        let executable = package.join("bin/trureturing-compiler-cache");
-        let wire = package.join("lib/checkpoint/tools/scripts/worktree/lean_actions_shards.py");
-        let compare = |state: &str, run: &str, attempt: &str, expected: i32| {
-            let mut old = Command::new("python3");
-            old.arg("-B")
-                .arg(&wire)
-                .args(["identity", "--state", state]);
-            let mut new = Command::new(&executable);
-            new.arg("actions-shard-identity").arg(root).arg(state);
-            let results = [old, new].map(|mut command| {
-                command
-                    .current_dir(root)
-                    .envs([
-                        ("GITHUB_EVENT_NAME", "push"),
-                        ("GITHUB_REF_PROTECTED", "true"),
-                        (
-                            "GITHUB_REF",
-                            "refs/heads/integration-ci-shard-identity-tests",
-                        ),
-                        ("GITHUB_REPOSITORY", "the-omega-institute/trureturing"),
-                        ("STRATALINT_CACHE_WRITES", "true"),
-                        ("GITHUB_RUN_ID", run),
-                        ("GITHUB_RUN_ATTEMPT", attempt),
-                    ])
-                    .env_remove("STRATALINT_SHARD_VERIFICATION");
-                let output = command.output().unwrap();
-                assert_eq!(
-                    output.status.code(),
-                    Some(expected),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                if expected == 0 {
-                    Some(serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap())
-                } else {
-                    None
-                }
-            });
-            assert_eq!(results[0], results[1]);
-        };
-        for state in ["complete", "resume"] {
-            compare(state, "17", "1", 0);
-            compare(state, "invalid", "1", 1);
-            compare(state, "17", "", 1);
-        }
-        compare("invalid", "17", "1", 2);
-    }
-
-    fn shard_scope_workspace(root: &std::path::Path) -> String {
-        use serde_json::json;
-        use std::os::unix::fs::PermissionsExt;
-
-        for (dir, name, build) in [
-            ("Reg", "reg", "../.lake/build/reg"),
-            (
-                "tools/lean-inspector-reg",
-                "regInspector",
-                "../../.lake/build/regInspector",
-            ),
-            (
-                "tools/lean-inspector-interface",
-                "interface",
-                "../../.lake/build/interface",
-            ),
-        ] {
-            fs::create_dir_all(root.join(dir)).unwrap();
-            fs::write(
-                root.join(dir).join("lakefile.toml"),
-                format!("name='{name}'\nbuildDir='{build}'\n"),
-            )
-            .unwrap();
-        }
-        fs::create_dir(root.join("D5")).unwrap();
-        let mut query = String::from("arg --deps-json\narg --stdin\n");
-        let mut headers = Vec::new();
-        for (name, dependency) in [
-            ("Example", "D5.Middle"),
-            ("Leaf", ""),
-            ("Middle", "D5.Leaf"),
-            ("Other", ""),
-            ("Peer", ""),
-            ("Side", ""),
-        ] {
-            let path = format!("D5/{name}.lean");
-            let mut imports = vec![
-                json!({"module": "Init", "isMeta": false}),
-                json!({"module": "Init", "isMeta": true}),
-            ];
-            let mut source = String::new();
-            if !dependency.is_empty() {
-                source = format!("import {dependency}\n");
-                imports.push(json!({"module": dependency}));
-            }
-            fs::write(root.join(&path), source).unwrap();
-            headers.push(json!({"errors": [], "result": {"imports": imports}}));
-            query.push_str(&path);
-            query.push('\n');
-        }
-        // The package replay runs before the workflow installs Lean.
-        fs::write(
-            root.join("headers.json"),
-            json!({"imports": headers}).to_string(),
-        )
-        .unwrap();
-        let lean = root.join("lean");
-        fs::write(
-            &lean,
-            r#"#!/bin/sh
-set -eu
-printf 'arg %s\n' "$@" >> queries
-cat >> queries
-cat headers.json
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(lean, fs::Permissions::from_mode(0o755)).unwrap();
-        query
-    }
-
-    fn shard_scope_group(
-        record: &mut serde_json::Value,
-        group: &[&[&str]],
-        payload: &str,
-    ) -> String {
-        use serde_json::json;
-        use sha2::{Digest, Sha256};
-
-        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(group).unwrap()));
-        for &name in group.iter().copied().flatten() {
-            record["sources"][name] = json!("e".repeat(64));
-        }
-        record["layout"][&key] = json!(group);
-        record["entries"][&key] = json!(payload.repeat(64));
-        record["fingerprints"][&key] = json!("f".repeat(64));
-        key
-    }
-
-    #[test]
-    #[ignore = "requires the assembled compiler package"]
-    fn actions_shard_plan() {
-        use serde_json::{Value, json};
-
-        let fixture = shard_checkout("shard-plan");
-        let root = &fixture.0;
-        let query = shard_scope_workspace(root);
-        let queries = root.join("queries");
-        let path = format!("{}:{}", root.display(), env::var("PATH").unwrap());
-        let package = package();
-        let compiler = package.join("bin/trureturing-compiler-cache");
-        let oracle = package.join("lib/checkpoint/tools/scripts/worktree/lean_actions_shards.py");
-        let generator = root.join("actions_shard_index.py");
-        fs::write(&generator, actions_shard_index_fixture()).unwrap();
-        let index = root.join("index.json");
-        let variables = [
-            ("GITHUB_RUN_ID", "17"),
-            ("GITHUB_RUN_ATTEMPT", "1"),
-            ("GITHUB_REF", "refs/heads/dev"),
-        ];
-        assert!(
-            Command::new("python3")
-                .current_dir(root)
-                .envs(variables)
-                .args(["-I", "-B"])
-                .arg(generator)
-                .arg(&package)
-                .arg(root)
-                .arg(&index)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let compare = |extra: &[&str], expected: Result<Value, (i32, &str)>, trace: &str| {
-            let mut historical = Command::new("python3");
-            historical
-                .arg("-B")
-                .arg(&oracle)
-                .args(["restore-plan", "--state", "complete"]);
-            let mut candidate = Command::new(&compiler);
-            candidate
-                .arg("actions-shard-restore-plan")
-                .arg(root)
-                .arg("complete");
-            for (label, mut command) in [("script", historical), ("package", candidate)] {
-                fs::write(&queries, "").unwrap();
-                let output = command
-                    .current_dir(root)
-                    .envs(variables)
-                    .env("PATH", &path)
-                    .arg("--index")
-                    .arg(&index)
-                    .args(extra)
-                    .output()
-                    .unwrap();
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let context = format!("{label} {extra:?}: {stderr}");
-                assert_eq!(
-                    output.status.code(),
-                    Some(expected.as_ref().err().map_or(0, |e| e.0)),
-                    "{context}"
-                );
-                assert_eq!(fs::read_to_string(&queries).unwrap(), trace, "{context}");
-                match &expected {
-                    Ok(plan) => {
-                        assert!(stderr.is_empty(), "{context}");
-                        assert_eq!(
-                            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-                            *plan,
-                            "{context}"
-                        );
-                        if label == "package" {
-                            assert_eq!(output.stdout, format!("{plan}\n").as_bytes(), "{context}");
-                        }
-                    }
-                    Err((_, diagnostic)) => {
-                        assert!(output.stdout.is_empty(), "{context}");
-                        assert!(stderr.trim_end().ends_with(diagnostic), "{context}");
-                    }
-                }
-            }
-        };
-        let mut record: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
-        let example = record["layout"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .next()
-            .unwrap()
-            .clone();
-        let shared =
-            shard_scope_group(&mut record, &[&["D5.Side"], &["D5.Peer", "D5.Middle"]], "a");
-        // Two physical groups can refer to the same payload.
-        let leaf = shard_scope_group(&mut record, &[&["D5.Leaf"]], "b");
-        let other = shard_scope_group(&mut record, &[&["D5.Other"]], "9");
-        let entries = record["entries"].clone();
-        assert_eq!(entries[&example], entries[&leaf]);
-        let selected = |groups: &[&str]| {
-            let mut plan = json!({"extras": entries["extras"]});
-            for &key in groups {
-                plan[key] = entries[key].clone();
-            }
-            Ok(plan)
-        };
-        let save = |record: &Value| fs::write(&index, serde_json::to_vec(record).unwrap()).unwrap();
-        save(&record);
-        let all: [&str; 4] = [&example, &shared, &leaf, &other];
-        compare(&[], selected(&all), "");
-        fs::write(root.join("empty.txt"), "").unwrap();
-        compare(&["--targets-file", "empty.txt"], Ok(json!({})), "");
-        fs::write(root.join("targets"), " \n\t\u{3000}").unwrap();
-        compare(&["--targets-file", "targets"], Ok(json!({})), "");
-        compare(
-            &["--target", "D5.Example"],
-            selected(&[&example, &shared, &leaf]),
-            &query,
-        );
-        // Neither a sibling shard nor a sibling module pulls in Middle's imports.
-        for target in ["D5.Side", "D5.Peer"] {
-            compare(&["--target", target], selected(&[&shared]), &query);
-        }
-        compare(
-            &[
-                "--target",
-                "D5.Middle",
-                "--target",
-                "D5.Other",
-                "--target",
-                "D5.Middle",
-            ],
-            selected(&[&shared, &leaf, &other]),
-            &query,
-        );
-        fs::write(
-            root.join("targets"),
-            "D5.Middle\u{3000}D5.Other\r\nD5.Middle\t",
-        )
-        .unwrap();
-        compare(
-            &["--targets-file", "targets"],
-            selected(&[&shared, &leaf, &other]),
-            &query,
-        );
-        compare(&["--target", ""], Err((1, "KeyError: ''")), &query);
-        compare(
-            &["--target", "D5.Unknown", "--target", "D5.Last"],
-            Err((1, "KeyError: 'D5.Last'")),
-            &query,
-        );
-        record["binding"].as_object_mut().unwrap().remove("runtime");
-        save(&record);
-        compare(&[], selected(&all), "");
-        for field in ["entries", "fingerprints"] {
-            record[field].as_object_mut().unwrap().remove(&leaf);
-        }
-        save(&record);
-        compare(&["--target", "D5.Leaf"], selected(&[]), &query);
-        let headers = root.join("headers.json");
-        let mut broken: Value = serde_json::from_slice(&fs::read(&headers).unwrap()).unwrap();
-        broken["imports"][3]["errors"] = json!(["parse"]);
-        fs::write(headers, broken.to_string()).unwrap();
-        compare(
-            &["--target", "D5.Unknown"],
-            Err((1, "invalid Lean module header for D5.Other: ['parse']")),
-            &query,
-        );
-        fs::rename(&index, root.join("previous.json")).unwrap();
-        compare(
-            &["--target", "D5.Unknown"],
-            Err((1, "Actions shard index missing")),
-            "",
-        );
-        record["binding"]["execution"] = json!("unexpected");
-        save(&record);
-        let incompatible = Err((1, "incompatible Actions shard index binding"));
-        compare(&[], incompatible.clone(), "");
-        compare(&["--targets-file", "empty.txt"], incompatible.clone(), "");
-        compare(&["--target", "D5.Unknown"], incompatible, "");
-        compare(
-            &["--targets-file", "missing.txt"],
-            Err((1, "No such file or directory: 'missing.txt'")),
-            "",
-        );
-        compare(
-            &["--target", "D5.Example", "--targets-file", "missing.txt"],
-            Err((
-                2,
-                "argument --targets-file: not allowed with argument --target",
-            )),
-            "",
-        );
-    }
-
-    #[test]
-    #[ignore = "requires the assembled compiler package"]
-    fn actions_shard_install() {
-        let fixture = shard_checkout("shard-install");
-        let script = fixture.0.join("install.py");
-        fs::write(&script, actions_shard_install_fixture()).unwrap();
-        let result = Command::new("python3")
-            .current_dir(&fixture.0)
-            .env("GITHUB_RUN_ID", "17")
-            .env("GITHUB_RUN_ATTEMPT", "1")
-            .env(
-                "GITHUB_REF",
-                "refs/heads/integration-ci-shard-install-tests",
-            )
-            .env("GITHUB_EVENT_NAME", "push")
-            .env("GITHUB_REF_PROTECTED", "true")
-            .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
-            .env("STRATALINT_CACHE_WRITES", "true")
-            .env_remove("STRATALINT_SHARD_VERIFICATION")
-            .arg("-B")
-            .arg(script)
-            .arg(package())
-            .arg(&fixture.0)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
-
-    #[test]
-    #[ignore = "requires the assembled compiler package and pinned Lake"]
-    fn checkpoint() {
-        Drivers::stage("checkpoint", &[("checkpoint.py", checkpoint_driver())])
-            .run("checkpoint.py", &[publication()]);
-    }
-
     #[test]
     #[ignore = "requires the extracted compiler archive and pinned Lake"]
     fn sparse() {
@@ -581,76 +125,9 @@ cat headers.json
     }
 
     #[test]
-    #[ignore = "requires the assembled compiler package, its two source issuers and pinned Lake"]
-    fn lake_seed() {
-        let args = |observations, issuer: &str| {
-            [
-                publication(),
-                env::var_os(observations).expect("set issuer observations checkout"),
-                env::var_os("PREVIOUS_COMPILER_PUBLICATION")
-                    .expect("set PREVIOUS_COMPILER_PUBLICATION"),
-                issuer.into(),
-            ]
-        };
-        let drivers = Drivers::stage("lake-seed", &[("lake_seed.py", lake_seed_driver())]);
-        drivers.run(
-            "lake_seed.py",
-            &args(
-                "LAKE_SEED_CURRENT",
-                "3965a19507e1736dfd1a6239cd9b0d0b4c12df32",
-            ),
-        );
-        drivers.run(
-            "lake_seed.py",
-            &args(
-                "LAKE_SEED_HISTORICAL",
-                "2357651bf339ec2e691a62f4a8dc8445a09276d4",
-            ),
-        );
-    }
-
-    // Match the independent #205 reference before executing any of its Python.
-    // The package being tested contains adapted readers, so use the recovered
-    // issuer and copy only its declared scripts into the fresh driver directory.
-    fn stage_catalog_reference(drivers: &Drivers) {
-        use sha2::{Digest, Sha256};
-
-        let root = PathBuf::from(env::var_os("LAKE_SEED_CURRENT").expect("set LAKE_SEED_CURRENT"));
-        // Both a source checkout and a recovered issuer supply the same scripts.
-        let manifest = include_str!("../lake-seed-inputs.sha256");
-        assert_eq!(
-            format!("{:x}", Sha256::digest(manifest.as_bytes())),
-            "b5129cc4c46bc493aa37927cb23d8abea29285ae8a9fcc570eec6f4169b8713c",
-            "wrong catalog issuer manifest"
-        );
-        for row in manifest.lines() {
-            let (digest, name) = row.split_once("  ").unwrap();
-            if !name.starts_with("tools/scripts/") {
-                continue;
-            }
-            let path = root.join(name);
-            assert!(fs::symlink_metadata(&path).unwrap().is_file(), "{name}");
-            let bytes = fs::read(path).unwrap();
-            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
-            let staged = drivers.0.join(name);
-            fs::create_dir_all(staged.parent().unwrap()).unwrap();
-            fs::write(staged, bytes).unwrap();
-        }
-    }
-
-    #[test]
-    #[ignore = "requires the compiler archive and original catalog issuer inputs"]
+    #[ignore = "requires the installed compiler and authenticated catalog inputs"]
     fn catalog() {
-        let drivers = Drivers::stage("catalog", &catalog_drivers());
-        let mut arguments = vec![publication()];
-        if let Some(archive) = env::var_os("COMPILER_CACHE_CATALOG_TOOLS") {
-            arguments.extend(["--archive".into(), archive]);
-        } else {
-            stage_catalog_reference(&drivers);
-        }
-        if let Some(objects) = env::var_os("COMPILER_CACHE_CATALOG_OBJECTS") {
-            arguments.extend(["--host-objects".into(), objects]);
-        }
-        drivers.run("replay.py", &arguments);
+        let driver = Drivers::stage("catalog", &[]);
+        super::catalog::replay(&driver.0, &PathBuf::from(publication()));
     }
 }

@@ -1,6 +1,23 @@
-//! Drivers for the installed-package regressions. The Python files exercise
-//! the shell, GitHub transport and Lake boundaries using the native package.
-//! Verus records these external inputs. Cargo runs the regressions.
+//! Installed-package regressions. Verus records the external inputs while
+//! Cargo runs the assertions against the assembled candidate.
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(dead_code)]
+#[path = "../src/operation_budget.rs"]
+mod operation_budget;
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external]
+fn catalog_sources() -> [&'static [u8]; 2] {
+    [
+        include_bytes!("catalog/replay.rs"),
+        include_bytes!("fixtures/package_commands.rs"),
+    ]
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[path = "catalog/replay.rs"]
+mod catalog;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn checkpoint_driver() -> &'static [u8] {
@@ -19,15 +36,8 @@ fn sparse_drivers() -> [(&'static str, &'static [u8]); 2] {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn catalog_drivers() -> [(&'static str, &'static [u8]); 3] {
-    [
-        ("replay.py", include_bytes!("catalog/replay.py")),
-        ("original.json", include_bytes!("catalog/original.json")),
-        (
-            "transport/sitecustomize.py",
-            include_bytes!("catalog/transport/sitecustomize.py"),
-        ),
-    ]
+fn catalog_record() -> &'static [u8] {
+    include_bytes!("catalog/original.json")
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
@@ -575,48 +585,10 @@ cat headers.json
             .run("sparse_package.py", &[package().into(), source]);
     }
 
-    // Match the independent #205 reference before executing any of its Python.
-    // The package being tested contains adapted readers, so use the recovered
-    // issuer and copy only its declared scripts into the fresh driver directory.
-    fn stage_catalog_reference(drivers: &Drivers) {
-        use sha2::{Digest, Sha256};
-
-        let root = PathBuf::from(env::var_os("LAKE_SEED_CURRENT").expect("set LAKE_SEED_CURRENT"));
-        // Both a source checkout and a recovered issuer supply the same scripts.
-        let manifest = include_str!("../lake-seed-inputs.sha256");
-        assert_eq!(
-            format!("{:x}", Sha256::digest(manifest.as_bytes())),
-            "b5129cc4c46bc493aa37927cb23d8abea29285ae8a9fcc570eec6f4169b8713c",
-            "wrong catalog issuer manifest"
-        );
-        for row in manifest.lines() {
-            let (digest, name) = row.split_once("  ").unwrap();
-            if !name.starts_with("tools/scripts/") {
-                continue;
-            }
-            let path = root.join(name);
-            assert!(fs::symlink_metadata(&path).unwrap().is_file(), "{name}");
-            let bytes = fs::read(path).unwrap();
-            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
-            let staged = drivers.0.join(name);
-            fs::create_dir_all(staged.parent().unwrap()).unwrap();
-            fs::write(staged, bytes).unwrap();
-        }
-    }
-
     #[test]
-    #[ignore = "requires the compiler archive and original catalog issuer inputs"]
+    #[ignore = "requires the installed compiler and authenticated catalog inputs"]
     fn catalog() {
-        let drivers = Drivers::stage("catalog", &catalog_drivers());
-        let mut arguments = vec![publication()];
-        if let Some(archive) = env::var_os("COMPILER_CACHE_CATALOG_TOOLS") {
-            arguments.extend(["--archive".into(), archive]);
-        } else {
-            stage_catalog_reference(&drivers);
-        }
-        if let Some(objects) = env::var_os("COMPILER_CACHE_CATALOG_OBJECTS") {
-            arguments.extend(["--host-objects".into(), objects]);
-        }
-        drivers.run("replay.py", &arguments);
+        let driver = Drivers::stage("catalog", &[]);
+        super::catalog::replay(&driver.0, &PathBuf::from(publication()));
     }
 }

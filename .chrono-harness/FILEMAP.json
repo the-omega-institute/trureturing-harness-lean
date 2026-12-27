@@ -8215,7 +8215,11 @@
       "edges": [
         {
           "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/catalog/replay.py"
+          "to": "file:compiler-cache/tests/catalog/replay.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/package_replays.rs"
         },
         {
           "kind": "test-execution",
@@ -8228,22 +8232,14 @@
       }
     },
     {
-      "path": "compiler-cache/tests/catalog/replay.py",
-      "owner": "compiler-cache-fixtures",
+      "path": "compiler-cache/tests/catalog/replay.rs",
+      "owner": "compiler-cache-tests",
       "surface": "test",
       "cost": "unmeasured",
       "edges": [
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/tests/package_replays.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/catalog/original.json"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/catalog/transport/sitecustomize.py"
         },
         {
           "kind": "test-execution",
@@ -8261,14 +8257,22 @@
       }
     },
     {
-      "path": "compiler-cache/tests/catalog/transport/sitecustomize.py",
+      "path": "compiler-cache/tests/fixtures/package_commands.rs",
       "owner": "compiler-cache-fixtures",
       "surface": "test",
       "cost": "unmeasured",
       "edges": [
         {
           "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/catalog/replay.py"
+          "to": "file:compiler-cache/tests/catalog/replay.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/package_replays.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
         },
         {
           "kind": "test-execution",

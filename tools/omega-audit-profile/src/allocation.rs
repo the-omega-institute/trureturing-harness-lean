@@ -204,6 +204,16 @@ pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
         } else {
             BTreeSet::new()
         };
+        // Isolated strict-only batches can reuse verified unused peer allowance.
+        let mut strict = BTreeSet::new();
+        for &slot in &independent {
+            let share = shares.get(&batches[slot].id);
+            if share.is_some_and(|share| !share.deferred && matches!(share.stage, 0 | 2))
+                && is_strict_audit_batch(&groups[slot], &dag.units)?
+            {
+                strict.insert(slot);
+            }
+        }
         let mut has_deferred = false;
         for (slot, (keys, batch)) in groups.into_iter().zip(batches).enumerate() {
             let share = shares
@@ -219,16 +229,12 @@ pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
             )
             .ok_or_else(|| format!("invalid allowance or stage for {}", batch.id))?;
             has_deferred |= share.deferred;
-            // Isolated strict-only batches can reuse verified unused peer allowance.
-            let stage = if share.stage == 0
-                && !share.deferred
-                && independent.contains(&slot)
-                && is_strict_audit_batch(&keys, &dag.units)?
-            {
-                1
-            } else {
-                share.stage
-            };
+            let stage = policy::return_order(
+                share.stage,
+                strict.contains(&slot),
+                !strict.is_empty(),
+                independent.contains(&slot),
+            );
             assignments.push((
                 batch.id,
                 Assignment {

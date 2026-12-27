@@ -60,3 +60,20 @@ pub fn accept_share(
         Some(remaining - seconds)
     }
 }
+
+// A strict-only batch reports no hosted cost, so its share can be far below its need.
+// It runs last and an independent large peer moves up, which returns that peer's unused time first.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    strict_only ==> result == 2,
+    !strict_only && stage == 2 && wave_has_strict && independent ==> result == 1,
+    !strict_only && !(stage == 2 && wave_has_strict && independent) ==> result == stage,
+))]
+pub fn return_order(stage: u8, strict_only: bool, wave_has_strict: bool, independent: bool) -> u8 {
+    if strict_only {
+        2
+    } else if stage == 2 && wave_has_strict && independent {
+        1
+    } else {
+        stage
+    }
+}

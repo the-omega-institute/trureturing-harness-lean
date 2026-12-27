@@ -48,6 +48,35 @@ fn pin_expected(name: &[u8], success: bool, skipped_without_pin: bool) -> bool {
         && (equal_bytes(name, "pin".as_bytes()) || equal_bytes(name, "publish / pin".as_bytes()))
 }
 
+struct Pin<'a> {
+    source: &'a str,
+    upload: bool,
+}
+
+// Only a fresh choice can create an artifact. A saved pin remains authoritative
+// even when selection has moved forward since the first attempt.
+#[cfg_attr(verus_keep_ghost, verus_spec(pin => ensures
+    (pin is Some) == ((plan is Choose && restored is None) || (plan is Restore && restored is Some)),
+    pin is Some ==> (
+        (pin->Some_0.upload == (plan is Choose))
+        && (plan is Choose ==> pin->Some_0.source@ == selected@)
+        && (plan is Restore ==> pin->Some_0.source@ == restored->Some_0@)
+    )
+))]
+fn bind<'a>(plan: &Start, selected: &'a str, restored: Option<&'a str>) -> Option<Pin<'a>> {
+    match (plan, restored) {
+        (Start::Choose, None) => Some(Pin {
+            source: selected,
+            upload: true,
+        }),
+        (Start::Restore, Some(source)) => Some(Pin {
+            source,
+            upload: false,
+        }),
+        _ => None,
+    }
+}
+
 enum Decision {
     Publish,
     Published,
@@ -106,7 +135,7 @@ fn decide(
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Decision, Start, decide, pin_expected, protected_tip, start};
+    use super::{Decision, Pin, Start, bind, decide, pin_expected, protected_tip, start};
     use crate::module_promotion::runtime::Scratch;
     use crate::publication_policy::commit_id;
     use serde_json::Value;
@@ -240,9 +269,8 @@ pub(crate) mod runtime {
     fn pin(reads: &impl Reads, run: &Run<'_>) -> PinResult<()> {
         let name = format!("generation-pin-{}", run.id);
         let (plan, tip) = plan(reads, run, &name)?;
-        let saved = match plan {
-            Start::Choose => false,
-            Start::Restore => true,
+        match plan {
+            Start::Choose | Start::Restore => (),
             Start::Skip => {
                 return emit(
                     run,
@@ -253,11 +281,13 @@ pub(crate) mod runtime {
             Start::Reject => return Err("missing, expired or duplicate compiler source pin".into()),
         };
         let (marker, selected) = crate::pin_selection::runtime::select(reads, &tip, run.preferred)?;
-        let source = if saved {
-            restore(reads, run, &name)?
+        let prior = if matches!(plan, Start::Restore) {
+            Some(restore(reads, run, &name)?)
         } else {
-            selected.clone()
+            None
         };
+        let Pin { source, upload } =
+            bind(&plan, &selected, prior.as_deref()).ok_or("inconsistent compiler pin")?;
         if !commit_id(source.as_bytes()) {
             return Err("invalid pinned commit".into());
         }
@@ -297,8 +327,8 @@ pub(crate) mod runtime {
         };
         emit(
             run,
-            Some(&source),
-            &format!("source={source}\nupload={}\n{extra}", !saved),
+            Some(source),
+            &format!("source={source}\nupload={upload}\n{extra}"),
         )
     }
 

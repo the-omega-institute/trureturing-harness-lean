@@ -8,10 +8,11 @@ mod operation_budget;
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external]
-fn catalog_sources() -> [&'static [u8]; 2] {
+fn publication_sources() -> [&'static [u8]; 3] {
     [
         include_bytes!("catalog/replay.rs"),
         include_bytes!("fixtures/package_commands.rs"),
+        include_bytes!("fixtures/pin_commands.rs"),
     ]
 }
 
@@ -102,5 +103,109 @@ mod installed {
     fn catalog() {
         let driver = Drivers::stage("catalog", &[]);
         super::catalog::replay(&driver.0, &PathBuf::from(publication()));
+    }
+
+    #[test]
+    #[ignore = "requires the installed compiler and staged replay commands"]
+    fn compiler_pin() {
+        use std::time::{Duration, Instant};
+
+        let commands = env::var_os("REPLAY_COMMANDS").expect("set REPLAY_COMMANDS");
+        let binary = publication();
+        let [published, oldest, preferred, tip] = ["a", "b", "c", "d"].map(|s| s.repeat(40));
+        let publish = "upload=true";
+        let done = "upload=false\nalready_published=true";
+        let stale = "upload=false\nsuperseded=true";
+        let queued = "upload=false\nsuperseded=true\nskipped_unpinned=true";
+        for (case, attempt, workflow, pin) in [
+            ("tip", 1, &tip, Some((tip.as_str(), publish))),
+            ("truncated", 1, &tip, None),
+            ("oldest", 1, &tip, Some((&oldest, publish))),
+            ("preferred", 1, &tip, Some((&preferred, publish))),
+            // Both runs lack an artifact. Only the queued run skipped pinning.
+            ("queued", 2, &oldest, Some(("", queued))),
+            ("lost", 2, &oldest, None),
+            ("expired", 2, &oldest, None),
+            ("failed-download", 2, &oldest, None),
+            ("restored", 3, &oldest, Some((&oldest, "upload=false"))),
+            ("published", 2, &published, Some((&published, done))),
+            ("superseded", 2, &preferred, Some(("", stale))),
+        ] {
+            let resume = if case == "preferred" {
+                preferred.as_str()
+            } else {
+                ""
+            };
+            let dir = Drivers::stage(case, &[("output", b"prior=value\n")]);
+            let root = &dir.0;
+            let bin = root.join("bin");
+            let temp = root.join("runner temp");
+            let output = root.join("output");
+            fs::create_dir(&bin).unwrap();
+            fs::create_dir(&temp).unwrap();
+            for name in ["git", "gh"] {
+                std::os::unix::fs::symlink(&commands, bin.join(name)).unwrap();
+            }
+            let mut cmd = Command::new(&binary);
+            cmd.arg("pin-compiler")
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", bin)
+                .env("RUNNER_TEMP", &temp)
+                .env("GITHUB_OUTPUT", &output)
+                .env("GITHUB_WORKSPACE", root)
+                .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
+                .env("GITHUB_SERVER_URL", "https://github.com")
+                .env("GITHUB_WORKFLOW_SHA", workflow)
+                .env("GITHUB_RUN_ID", "97123")
+                .env("GITHUB_RUN_ATTEMPT", attempt.to_string())
+                .env("GH_TOKEN", "local-fixture")
+                .env("COMPILER_RESUME_SOURCE", resume)
+                .env("PIN_CASE", case);
+            let until = Instant::now() + Duration::from_secs(15);
+            let out = operation_budget::output_until(&mut cmd, until).unwrap();
+            if let Ok(error) = fs::read_to_string(root.join("unexpected")) {
+                panic!("{case}: {error}");
+            }
+            assert_eq!(
+                out.status.code(),
+                Some(if pin.is_some() { 0 } else { 1 }),
+                "{case}: {out:?}"
+            );
+            if pin.is_none() {
+                assert!(!out.stderr.is_empty(), "{case}: silent rejection");
+            }
+            if matches!(case, "queued" | "lost") {
+                assert!(root.join("prior-job").is_file(), "{case}");
+            }
+            if case == "truncated" {
+                assert!(root.join("second-walk").is_file());
+            }
+            let fields = pin
+                .map(|(source, flags)| format!("source={source}\n{flags}\n"))
+                .unwrap_or_default();
+            assert_eq!(
+                fs::read_to_string(output).unwrap(),
+                format!("prior=value\n{fields}"),
+                "{case}"
+            );
+            let file = temp.join("pin/source");
+            match pin {
+                None | Some(("", _)) => assert!(!file.try_exists().unwrap(), "{case}"),
+                Some((source, _)) => assert_eq!(
+                    fs::read_to_string(file).unwrap(),
+                    format!("{source}\n"),
+                    "{case}"
+                ),
+            }
+            let downloaded = matches!(
+                case,
+                "failed-download" | "restored" | "published" | "superseded"
+            );
+            assert_eq!(root.join("download").exists(), downloaded, "{case}");
+            if case == "failed-download" {
+                assert!(fs::read_dir(&temp).unwrap().next().is_none());
+            }
+        }
     }
 }

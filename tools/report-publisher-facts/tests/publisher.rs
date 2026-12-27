@@ -498,6 +498,16 @@ mod cases {
         }
         fs::write(&manifest, clean).unwrap();
         check(&request, json!(head), both);
+
+        let stable = "v4.35.0";
+        let mut pinned = mathlib;
+        pinned["inputRev"] = json!(stable);
+        fs::write(&manifest, json!({"packages":[pinned]}).to_string()).unwrap();
+        check(
+            &json!([checkout, head, rev, stable, [0, 1]]),
+            json!(head),
+            both,
+        );
     }
 
     fn reader(root: &Path, install: &Path) -> Child {

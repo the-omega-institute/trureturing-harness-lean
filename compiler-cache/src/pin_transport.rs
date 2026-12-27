@@ -214,6 +214,22 @@ pub(crate) mod runtime {
             }
         }
 
+        pub(crate) fn repository(&self) -> &str {
+            &self.repository
+        }
+
+        pub(crate) fn artifact(&self, id: u64) -> PinResult<Vec<u8>> {
+            let mut command = Command::new("gh");
+            command.arg("api").arg(format!(
+                "repos/{}/actions/artifacts/{id}/zip",
+                self.repository
+            ));
+            Ok(self
+                .gh(&mut command, Read::Asset)?
+                .ok_or("missing compiler artifact")?
+                .body)
+        }
+
         fn quota(&self, headers: &mut BTreeMap<String, String>) -> PinResult<()> {
             // gh run download does not expose rate limit headers.
             let output = (self.run)(

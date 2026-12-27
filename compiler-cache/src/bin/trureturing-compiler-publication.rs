@@ -55,6 +55,12 @@ mod compiler_receipts;
 mod pin_selection;
 #[path = "../pin_transport.rs"]
 mod pin_transport;
+#[path = "../report_backlog.rs"]
+mod report_backlog;
+#[path = "../report_parents.rs"]
+mod report_parents;
+#[path = "../report_pin.rs"]
+mod report_pin;
 #[path = "../report_publication.rs"]
 mod report_publication;
 
@@ -755,6 +761,9 @@ fn run(args: &[OsString]) -> Result<Value> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [command, source] = args.as_slice() {
+        if command == "pin-report-phase" {
+            return report_pin::runtime::run(source);
+        }
         if command == "require-compiler-release" {
             return report_publication::runtime::run(report_publication::Check::Compiler, source);
         }

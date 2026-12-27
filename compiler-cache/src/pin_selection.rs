@@ -528,7 +528,9 @@ pub(crate) mod runtime {
         Ok(marker)
     }
 
-    fn publication_refs(reads: &impl Reads) -> PinResult<BTreeMap<String, Option<Value>>> {
+    pub(crate) fn publication_refs(
+        reads: &impl Reads,
+    ) -> PinResult<BTreeMap<String, Option<Value>>> {
         let mut refs = BTreeMap::new();
         for page in reads.pages("git/matching-refs/tags/lean-modules-?per_page=100")? {
             for row in page.as_array().ok_or("invalid publication refs")? {
@@ -614,7 +616,7 @@ pub(crate) mod runtime {
         )
     }
 
-    fn read_asset(reads: &impl Reads, row: &Value) -> PinResult<Value> {
+    pub(crate) fn read_asset(reads: &impl Reads, row: &Value) -> PinResult<Value> {
         let id = row["id"]
             .as_u64()
             .filter(|&id| id > 0)

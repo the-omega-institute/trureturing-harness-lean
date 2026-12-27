@@ -276,6 +276,186 @@ mod installed {
 
     #[test]
     #[ignore = "requires the installed compiler and staged replay commands"]
+    fn report_pin() {
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+
+        let reader = PathBuf::from(env::var_os("REPLAY_COMMANDS").unwrap())
+            .canonicalize()
+            .unwrap();
+        let source = "a".repeat(40);
+        let check = |case: &str,
+                     phase: &str,
+                     attempt: &str,
+                     requested: &str,
+                     selection: Option<(&str, Option<u64>)>,
+                     extra: &[&str]| {
+            let dir = Drivers::stage(
+                &format!("report-pin-{case}"),
+                &[("output", b"x=1\n"), ("reads", b"")],
+            );
+            let output = dir.0.join("output");
+            let pin = dir.0.join("runner temp/pin/selection.json");
+            let mut cmd = dir.pin_command();
+            cmd.args(["pin-report-phase", phase])
+                .env("GITHUB_RUN_ID", "97123")
+                .env("GITHUB_RUN_ATTEMPT", attempt)
+                .env("REPORT_BACKFILL_SOURCE", requested)
+                .env("TRURETURING_REPORT_PHASE", &reader)
+                .env("TRURETURING_REPORT_SESSION", &reader)
+                .env(
+                    "PIN_CASE",
+                    if case == "backfill-staged" {
+                        "report-staged"
+                    } else if matches!(case, "pending" | "stale") {
+                        "report-prefix"
+                    } else {
+                        "report-verified"
+                    },
+                );
+
+            // Let the pin fit but reject its Actions fields. A retry must not
+            // collide with debris from the failed publication.
+            if case == "backfill" {
+                let mut limited = Command::new(cmd.get_program());
+                limited
+                    .args(cmd.get_args())
+                    .current_dir(&dir.0)
+                    .env_clear()
+                    .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+                    .env("REPORT_PIN_CASE", "backfill-limited");
+                let limit = json!({"source":source,"parent_run":null}).to_string().len() + 1;
+                restrict_file_size(&mut limited, limit);
+                let until = Instant::now() + Duration::from_secs(15);
+                let out = operation_budget::output_until(&mut limited, until).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+                assert!(dir.0.join("compiler-index").is_file());
+                assert!(pin.parent().unwrap().is_dir());
+                assert!(!pin.try_exists().unwrap());
+                assert_eq!(fs::read(&output).unwrap(), b"x=1\n");
+                fs::remove_file(dir.0.join("compiler-index")).unwrap();
+                fs::write(dir.0.join("reads"), "").unwrap();
+            }
+            let mut run = |scenario: &str, success: bool| {
+                cmd.env("REPORT_PIN_CASE", scenario);
+                let until = Instant::now() + Duration::from_secs(15);
+                let out = operation_budget::output_until(&mut cmd, until).unwrap();
+                if let Ok(error) = fs::read_to_string(dir.0.join("unexpected")) {
+                    panic!("{scenario}: {error}");
+                }
+                assert_eq!(
+                    out.status.code(),
+                    Some(if success { 0 } else { 1 }),
+                    "{scenario}: {out:?}"
+                );
+                assert!(out.stdout.is_empty(), "{scenario}: {out:?}");
+                assert_eq!(out.stderr.is_empty(), success, "{scenario}: {out:?}");
+                if !success {
+                    assert_eq!(fs::read(&output).unwrap(), b"x=1\n", "{scenario}");
+                    assert!(!pin.try_exists().unwrap(), "{scenario}: incomplete pin");
+                }
+            };
+            if case == "restore" {
+                // The failed download wrote plausible JSON. Retry in the same workspace.
+                run("partial", false);
+                assert!(dir.0.join("partial").is_file());
+            }
+            if case == "empty-pin" {
+                run("array-pin", false);
+                assert!(dir.0.join("array-pin").is_file());
+            }
+            run(case, selection.is_some());
+            if matches!(case, "lost" | "retry") {
+                assert!(dir.0.join("prior-job").is_file(), "{case}");
+            }
+            if matches!(case, "restore" | "backfill") {
+                let reads = fs::read_to_string(dir.0.join("reads")).unwrap();
+                assert!(reads.split_whitespace().any(|s| s == "index"), "{case}");
+            }
+            match case {
+                "empty-current" | "empty-backlog" | "active" | "pending" | "stale"
+                | "invalid-reply" | "retry" => {
+                    assert!(dir.0.join("reader-done").is_file(), "{case}");
+                }
+                "backfill" | "backfill-staged" => assert!(dir.0.join("compiler-index").is_file()),
+                "restore" => assert!(dir.0.join("restore").is_file()),
+                _ => (),
+            }
+            let Some((selected, parent)) = selection else {
+                return;
+            };
+            let fresh = !matches!(case, "restore" | "empty-pin");
+            assert_eq!(pin.try_exists().unwrap(), fresh, "{case}");
+            if fresh {
+                let data: Value = serde_json::from_slice(&fs::read(&pin).unwrap()).unwrap();
+                assert_eq!(data.get("source"), Some(&json!(selected)), "{case}");
+                assert_eq!(data.get("parent_run"), Some(&json!(parent)), "{case}");
+            }
+            let mut expected = vec![
+                "x=1".to_owned(),
+                format!("source={selected}"),
+                format!("upload={fresh}"),
+            ];
+            expected.extend(extra.iter().map(|s| s.to_string()));
+            let fields = fs::read_to_string(&output).unwrap();
+            let mut actual: Vec<_> = fields.lines().collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{case}");
+        };
+        let empty = Some(("", None));
+        let saved = Some((source.as_str(), None));
+        check("empty-current", "current", "1", "", empty, &[]);
+        check("empty-pin", "current", "2", "", empty, &[]);
+        check("retry", "current", "2", "", empty, &[]);
+        check("empty-backlog", "backlog", "1", "", empty, &[]);
+        check("extra-reply", "backlog", "1", "", None, &[]);
+        check("stale", "backlog", "1", "", None, &[]);
+        check(
+            "pending",
+            "backlog",
+            "1",
+            "",
+            Some((&source, Some(10))),
+            &["parent_run=10"],
+        );
+        check("invalid-reply", "current", "1", "", None, &[]);
+        check(
+            "active",
+            "current",
+            "1",
+            "",
+            Some((&source, Some(10))),
+            &["parent_run=10"],
+        );
+        check(
+            "restore",
+            "current",
+            "2",
+            "",
+            saved,
+            &["already_published=true"],
+        );
+        for case in ["lost", "expired", "duplicate"] {
+            check(case, "current", "2", "", None, &[]);
+        }
+        check("wrong-phase", "current", "1", &source, None, &[]);
+        for case in ["backfill-missing", "backfill-staged"] {
+            check(case, "backlog", "1", &source, None, &[]);
+        }
+        check(
+            "backfill",
+            "backlog",
+            "1",
+            &source,
+            saved,
+            &["already_published=true", &format!("cache_source={source}")],
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the installed compiler and staged replay commands"]
     fn report_publication() {
         use std::time::{Duration, Instant};
 

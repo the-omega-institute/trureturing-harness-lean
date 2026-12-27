@@ -1,5 +1,6 @@
 //! Private command boundaries for the installed publication CLI.
 mod pin_commands;
+mod report_follow;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -139,7 +140,7 @@ fn report_checks(case: &str) {
     }
 }
 
-fn generation_pin() -> Vec<u8> {
+fn generation_pin(source: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut zip = rawzip::ZipArchiveWriter::new(&mut bytes);
     let (mut entry, config) = zip
@@ -148,7 +149,7 @@ fn generation_pin() -> Vec<u8> {
         .start()
         .unwrap();
     let mut writer = config.wrap(&mut entry);
-    writeln!(writer, "{}", "a".repeat(40)).unwrap();
+    writeln!(writer, "{source}").unwrap();
     let descriptor = writer.finish().unwrap().1;
     entry.finish(descriptor).unwrap();
     zip.finish().unwrap();
@@ -279,7 +280,7 @@ fn report_pin(name: &str, args: &[&str], case: &str) {
         "actions/runs/10/artifacts?per_page=100"
             if matches!(case, "active" | "pending" | "stale") =>
         {
-            let bytes = generation_pin();
+            let bytes = generation_pin(&"a".repeat(40));
             let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
             fs::write("generation.zip", bytes).unwrap();
             json!({"artifacts":[{"name":"generation-pin-10","id":73,"expired":false,"digest":digest}]})
@@ -341,6 +342,9 @@ fn main() {
     let argv: Vec<_> = env::args().collect();
     let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
     let name = Path::new(&argv[0]).file_name().unwrap().to_str().unwrap();
+    if let Ok(case) = env::var("REPORT_FOLLOW_CASE") {
+        return report_follow::run(name, &args, &case);
+    }
     if let Ok(case) = env::var("REPORT_PIN_CASE") {
         return report_pin(name, &args, &case);
     }

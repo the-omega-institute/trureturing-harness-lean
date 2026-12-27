@@ -8,11 +8,12 @@ mod operation_budget;
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external]
-fn publication_sources() -> [&'static [u8]; 3] {
+fn publication_sources() -> [&'static [u8]; 4] {
     [
         include_bytes!("catalog/replay.rs"),
         include_bytes!("fixtures/package_commands.rs"),
         include_bytes!("fixtures/pin_commands.rs"),
+        include_bytes!("fixtures/report_follow.rs"),
     ]
 }
 
@@ -451,6 +452,251 @@ mod installed {
             &source,
             saved,
             &["already_published=true", &format!("cache_source={source}")],
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the installed compiler and staged replay commands"]
+    fn report_follow() {
+        use serde_json::{Value, json};
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        // The Report coordinator owns this file. A refresh returns data to
+        // the caller and must never replace its saved plan as a side effect.
+        let dir = Drivers::stage("follow", &[("output", b"x=1\n")]);
+        let root = &dir.0;
+        let mut command = dir.pin_command();
+        let saved = root.join("runner temp/report-progress/module-plan.json");
+        fs::create_dir(saved.parent().unwrap()).unwrap();
+        fs::write(&saved, b"original\n").unwrap();
+        let reader = fs::canonicalize(env::var_os("REPLAY_COMMANDS").unwrap()).unwrap();
+        for key in [
+            "TRURETURING_REPORT_PHASE",
+            "TRURETURING_REPORT_SESSION",
+            "TRURETURING_REPORT_PLAN",
+        ] {
+            command.env(key, &reader);
+        }
+        let source = "a".repeat(40);
+        let prior = json!({"preferred_run":10, "session":{"run":10, "attempt":1,
+            "artifact_id":71, "digest":format!("sha256:{}", "e".repeat(64))}});
+        let first = json!({"preferred_run":null, "session":null});
+        let run = |case: &str,
+                   request: Option<&Value>,
+                   expected: Option<Value>,
+                   events: &[&str]| {
+            fs::write(root.join("reads"), "").unwrap();
+            let mut cmd = Command::new(command.get_program());
+            cmd.current_dir(root)
+                .env_clear()
+                .envs(command.get_envs().map(|(k, v)| (k, v.unwrap())))
+                .env("REPORT_FOLLOW_CASE", case)
+                .env(
+                    "PIN_CASE",
+                    if case == "off-chain" {
+                        "compiler-off-chain"
+                    } else {
+                        "compiler-ready"
+                    },
+                );
+            let out = if let Some(input) = request {
+                fs::write(root.join("input"), input.to_string()).unwrap();
+                let digest = fs::read_to_string(root.join("digest")).unwrap();
+                cmd.args(["follow-compiler-plan", &source])
+                    .env("PLAN_DIGEST", digest)
+                    .stdin(fs::File::open(root.join("input")).unwrap());
+                if case == "split-reader" {
+                    cmd.env("TRURETURING_REPORT_PLAN", root.join("bin/gh"));
+                }
+                cmd.output().unwrap()
+            } else {
+                // The coordinator must regain control even before publication.
+                cmd.args(["compiler-published", &source]);
+                operation_budget::output_until(&mut cmd, Instant::now() + Duration::from_secs(15))
+                    .unwrap()
+            };
+            let reads = fs::read_to_string(root.join("reads")).unwrap();
+            if let Ok(error) = fs::read_to_string(root.join("unexpected")) {
+                panic!("{case}: {reads}: {error}");
+            }
+            assert!(out.status.code().is_some(), "{case}: {out:?}");
+            assert_eq!(
+                out.status.success(),
+                expected.is_some(),
+                "{case}: {reads}: {out:?}"
+            );
+            if let Some(expected) = expected {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                    expected,
+                    "{case}: {reads}"
+                );
+            } else {
+                assert!(
+                    out.stdout.is_empty() && !out.stderr.is_empty(),
+                    "{case}: {out:?}"
+                );
+            }
+            assert_eq!(fs::read(&saved).unwrap(), b"original\n", "{case}");
+            assert_eq!(fs::read(root.join("output")).unwrap(), b"x=1\n", "{case}");
+            // Check the observable ordering across gh, Git and the reader.
+            let mut trace = reads.split_whitespace();
+            for event in events {
+                assert!(
+                    trace.any(|s| s == *event),
+                    "{case}: expected {events:?} in {reads}"
+                );
+            }
+            let count = |event: &str| reads.split_whitespace().filter(|s| *s == event).count();
+            for event in ["job", "artifact", "download", "source", "latest-error"] {
+                assert_eq!(
+                    count(event),
+                    events.iter().filter(|s| **s == event).count(),
+                    "{case}: {event} in {reads}"
+                );
+            }
+        };
+
+        let plan = |source: &str| {
+            json!({"schema":"lean-module-shards-v1","source":source,
+            "version":format!("lean-modules-{source}"),"kind":"compiler",
+            "compiler_dag":{"imports":{"D5.Ready":["D5.Base"]}},"targets":["D5.Ready"]})
+        };
+        let stage = |doc: Value| {
+            let mut bytes = Vec::new();
+            let mut zip = rawzip::ZipArchiveWriter::new(&mut bytes);
+            for (name, data) in [
+                ("compiler-producer/inputs", "bundle".to_owned()),
+                ("module-plan.json", doc.to_string()),
+            ] {
+                let (mut entry, config) = zip
+                    .new_file(name)
+                    .compression_method(rawzip::CompressionMethod::STORE)
+                    .start()
+                    .unwrap();
+                let mut writer = config.wrap(&mut entry);
+                writer.write_all(data.as_bytes()).unwrap();
+                let descriptor = writer.finish().unwrap().1;
+                entry.finish(descriptor).unwrap();
+            }
+            zip.finish().unwrap();
+            let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+            fs::write(root.join("plan.zip"), bytes).unwrap();
+            fs::write(root.join("digest"), &digest).unwrap();
+            json!({"state":"replace","session":{"run":10,"attempt":2,"artifact_id":91,"digest":digest},"plan":doc})
+        };
+        let replacement = stage(plan(&source));
+        let reuse = Some(json!({"state":"reuse"}));
+        let wait = Some(json!({"state":"wait"}));
+        run("active", Some(&prior), reuse.clone(), &["active"]);
+        run("ended", Some(&prior), reuse, &["ended", "list"]);
+        run(
+            "locked",
+            Some(&prior),
+            wait.clone(),
+            &["changed", "list", "pin", "writer"],
+        );
+        let mut mismatch = prior.clone();
+        mismatch["preferred_run"] = json!(9);
+        run("mismatch", Some(&mismatch), None, &[]);
+        run("split-reader", Some(&first), None, &[]);
+        for case in ["not-found", "failed-latest", "disconnect"] {
+            run(case, Some(&first), None, &["writer", "latest-error"]);
+        }
+        run(
+            "failed-history",
+            Some(&prior),
+            None,
+            &["ended", "writer", "latest-error", "history-error"],
+        );
+        run(
+            "expired-rollover",
+            Some(&first),
+            wait.clone(),
+            &["writer", "job", "invalid-plan", "artifact", "changed"],
+        );
+        for case in ["expired", "duplicate"] {
+            run(case, Some(&first), None, &["writer", "job", "artifact"]);
+        }
+        run(
+            "off-chain",
+            Some(&first),
+            None,
+            &["job", "artifact", "history"],
+        );
+        run(
+            "repinned",
+            Some(&first),
+            None,
+            &["job", "artifact", "history", "pin"],
+        );
+        let selected = [
+            "pin", "writer", "job", "artifact", "active", "history", "pin", "job", "artifact",
+        ];
+        run("swapped", Some(&first), None, &selected);
+        let fetched = [&selected[..], &["download"]].concat();
+        run("interrupted", Some(&first), None, &fetched);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("plan.zip"))
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        run("tampered", Some(&first), None, &fetched);
+        let checked = [&fetched[..], &["source"]].concat();
+        stage(plan(&"b".repeat(40)));
+        run("foreign", Some(&first), None, &checked);
+        stage(plan(&source));
+        for (case, verdict) in [("late", "ended"), ("rollover", "changed")] {
+            run(
+                case,
+                Some(&first),
+                wait.clone(),
+                &[&checked[..], &[verdict]].concat(),
+            );
+        }
+        let accepted = [&checked[..], &["active"]].concat();
+        run("reader-failed", Some(&first), None, &accepted);
+        run(
+            "recovery",
+            Some(&first),
+            Some(replacement.clone()),
+            &accepted,
+        );
+        // A rerun consumes an inherited plan selected from paged job history.
+        run(
+            "history",
+            Some(&prior),
+            Some(replacement),
+            &[
+                "changed",
+                "pin",
+                "writer",
+                "latest-error",
+                "job",
+                "artifact",
+                "active",
+                "history",
+                "pin",
+                "latest-error",
+                "job",
+                "artifact",
+                "download",
+                "source",
+                "active",
+            ],
+        );
+
+        run("missing", None, Some(json!(false)), &["missing"]);
+        run("staged", None, Some(json!(false)), &["refs", "staged"]);
+        run("corrupt", None, None, &["refs", "release", "corrupt"]);
+        run(
+            "ready",
+            None,
+            Some(json!(true)),
+            &["refs", "release", "index"],
         );
     }
 

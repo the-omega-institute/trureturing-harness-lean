@@ -691,8 +691,10 @@ pub mod runtime {
 
     pub fn run() -> ExitCode {
         match targets(&[]) {
-            Ok(v) => {
-                println!("{v}");
+            Ok(mut data) => {
+                let output =
+                    Value::from_iter(["modules", "targets"].map(|name| (name, data[name].take())));
+                println!("{output}");
                 ExitCode::SUCCESS
             }
             Err(e) => {

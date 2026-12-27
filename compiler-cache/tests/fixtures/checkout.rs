@@ -47,6 +47,20 @@ pub fn workspace(d: &Fixture) {
     d.file("lean-toolchain", "leanprover/lean4:v4.35.0");
 }
 
+// The fixtures pin Lean and clear ELAN_TOOLCHAIN. Both ARM hosts share one ordered partition set.
+pub fn environment(revision: &str) -> serde_json::Value {
+    let hosts: &[&str] = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => &["linux-x64"],
+        ("macos" | "linux", "aarch64") => &["darwin-arm64", "linux-arm64"],
+        _ => panic!("missing checkout environment for this platform"),
+    };
+    let partitions: Vec<_> = hosts
+        .iter()
+        .map(|host| format!("{revision}/{host}"))
+        .collect();
+    json!(["leanprover/lean4:v4.35.0", partitions, ""])
+}
+
 pub fn sources(d: &Fixture) {
     workspace(d);
     let mathlib = json!({"name":"mathlib","rev":"a".repeat(40)});

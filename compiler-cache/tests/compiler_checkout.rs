@@ -40,8 +40,20 @@ fn command(d: &Fixture, op: &str) -> Command {
     cmd
 }
 
-fn standalone_reg_graph_and_keys() {
-    let d = fixture("standalone-reg");
+fn key_output(out: &std::process::Output) -> Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data.as_object().unwrap().len(), 2);
+    assert!(data["modules"].is_object() && data["targets"].is_object());
+    data
+}
+
+fn bound_interface_keys() {
+    let d = fixture("reg-interface");
     checkout::workspace(&d);
     for dir in [".config/mise/conf.d", "bound/src", "bound/config"] {
         fs::create_dir_all(d.0.join(dir)).unwrap();
@@ -59,23 +71,15 @@ fn standalone_reg_graph_and_keys() {
         "build":"lean-inspector/reg-interface","sources":["bound/src/Contract.lean"]});
     d.file("binding", binding.to_string());
     let reader = d.0.join("inventory");
-    let run = |operation: &str, explicit: bool, ok: bool| {
+    let run = |explicit: bool, ok: bool| {
         let visits = d.file("visits", "");
-        let mut cmd = command(&d, operation);
-        if operation == "compiler-source-graph" {
-            cmd.arg("Contract");
-        }
+        let mut cmd = command(&d, "compiler-source-keys");
         if explicit {
             cmd.env("TRURETURING_INTERFACE_INVENTORY", &reader);
         }
         let result = cmd.output().unwrap();
-        assert_eq!(
-            result.status.success(),
-            ok,
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
         if !ok {
+            assert_eq!(result.status.code(), Some(1));
             assert!(result.stdout.is_empty());
             return Value::Null;
         }
@@ -87,7 +91,7 @@ fn standalone_reg_graph_and_keys() {
                 "mise\ninventory\n"
             }
         );
-        let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let data = key_output(&result);
         assert_eq!(
             data["modules"]["Contract"]["source"],
             "bound/src/Contract.lean"
@@ -99,17 +103,10 @@ fn standalone_reg_graph_and_keys() {
         assert_eq!(data["modules"]["Contract"]["build"], binding["build"]);
         data
     };
-    let graph = run("compiler-source-graph", false, true);
-    assert_eq!(graph["roots"], json!(["Contract"]));
-    assert_eq!(graph["graph"], json!({"Contract":[]}));
-    let first = run("compiler-source-keys", true, true);
-    assert_eq!(first["roots"], json!(["Trureturing"]));
+    let first = run(true, true);
     assert_eq!(first["targets"]["Trureturing"]["deps"], json!(["Contract"]));
     d.file("bound/config/lakefile.lean", "-- changed");
-    assert_ne!(
-        first["targets"],
-        run("compiler-source-keys", false, true)["targets"]
-    );
+    assert_ne!(first["targets"], run(false, true)["targets"]);
     for sources in [
         json!([]),
         json!(["bound/src/Contract.lean", "bound/src/Contract.lean"]),
@@ -120,11 +117,14 @@ fn standalone_reg_graph_and_keys() {
         let mut bad = binding.clone();
         bad["sources"] = sources;
         d.file("binding", bad.to_string());
-        run("compiler-source-graph", true, false);
+        run(true, false);
     }
     d.file("binding", binding.to_string());
-    d.file("inventory-error", "");
-    run("compiler-source-keys", true, false);
+    let error = d.file("inventory-error", "");
+    run(true, false);
+    fs::remove_file(error).unwrap();
+    d.file("bound/config/lakefile.lean", "-- package");
+    assert_eq!(run(true, true), first);
 }
 
 fn compiler_source_keys() {
@@ -142,15 +142,10 @@ fn compiler_source_keys() {
             .env(key, value)
             .output()
             .unwrap();
-        assert_eq!(
-            out.status.success(),
-            ok,
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
         if ok {
-            serde_json::from_slice::<Value>(&out.stdout).unwrap()["targets"].clone()
+            key_output(&out)["targets"].take()
         } else {
+            assert_eq!(out.status.code(), Some(1));
             assert!(out.stdout.is_empty());
             Value::Null
         }
@@ -211,6 +206,100 @@ fn compiler_source_keys() {
         json!({"packages":[mathlib,mathlib]}).to_string(),
     );
     run("ELAN_TOOLCHAIN", "", false);
+}
+
+fn module_inventory() {
+    let d = fixture("inventory");
+    checkout::sources(&d);
+    fs::create_dir(d.0.join("tools/lean-inspector")).unwrap();
+    let inspector = "tools/lean-inspector/Bound.lean";
+    let installed = d.file(inspector, "");
+    d.file("tools/lean-inspector-reg/lakefile.toml",
+        "name='regInspector'\nbuildDir='../../.lake/build/regInspector'\n[[lean_lib]]\nname='Bound'");
+    d.file("Reg/Two.lean", "import Leaf");
+    let mut tracked = String::from("D5/Root.lean\0D5/Other.lean\0Reg/Two.lean\0src/Leaf.lean\0");
+    d.file("tracked", &tracked);
+    let run = || command(&d, "compiler-source-keys").output().unwrap();
+    let keys = || key_output(&run());
+    let reject = |reason: &str| {
+        let out = run();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    };
+    let initial = keys();
+    assert_eq!(initial["modules"]["Bound"]["package"], "regInspector");
+    assert_eq!(initial["targets"]["Reg.Two"]["deps"], json!(["Leaf"]));
+    assert_eq!(initial["targets"].as_object().unwrap().len(), 4);
+    assert!(initial["targets"].get("Bound").is_none());
+
+    fs::remove_file(d.0.join("src/Leaf.lean")).unwrap();
+    reject("missing or redirected source src/Leaf.lean");
+    d.file("src/Leaf.lean", "");
+    assert_eq!(keys(), initial);
+    let duplicate = d.file("src/Bound.lean", "");
+    d.file("tracked", format!("{tracked}src/Bound.lean\0"));
+    reject("ambiguous module ownership: Bound");
+    fs::remove_file(duplicate).unwrap();
+    d.file("tracked", &tracked);
+    assert_eq!(keys(), initial);
+    for (flag, reason) in [
+        ("parse-error", "invalid Lean header: D5.Root"),
+        ("truncate", "wrong number of Lean headers"),
+    ] {
+        let fault = d.file(flag, "");
+        reject(reason);
+        fs::remove_file(fault).unwrap();
+        assert_eq!(keys(), initial);
+    }
+
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    archive
+        .append_path_with_name(&installed, inspector)
+        .unwrap();
+    let bytes = archive.into_inner().unwrap().finish().unwrap();
+    let sha = digest(&bytes);
+    fs::create_dir_all(d.0.join("build/tools-releases")).unwrap();
+    let pin = d.file("Meta/tools-release.json", json!({"sha256":sha}).to_string());
+    let bundle = d.file(&format!("build/tools-releases/{sha}.tar.gz"), &bytes);
+    assert_eq!(keys(), initial);
+    fs::write(&installed, "import Init").unwrap();
+    reject("changed Inspector input");
+    fs::write(installed, "").unwrap();
+    fs::write(&bundle, "damaged").unwrap();
+    reject("incorrect release archive");
+    fs::write(bundle, bytes).unwrap();
+    assert_eq!(keys(), initial);
+    fs::remove_file(pin).unwrap();
+
+    // D5.Root and Reg.Two share Leaf. Read it once after the last root batch.
+    for roots in 4..=513 {
+        let path = format!("D5/Batch{roots}.lean");
+        d.file(&path, "");
+        tracked.push_str(&path);
+        tracked.push('\0');
+        if roots >= 512 {
+            d.file("tracked", &tracked);
+            let batches = d.file("batches", "");
+            let result = keys();
+            assert_eq!(result["targets"].as_object().unwrap().len(), roots + 1);
+            assert_eq!(result["targets"]["Leaf"], initial["targets"]["Leaf"]);
+            assert_eq!(
+                fs::read_to_string(batches).unwrap(),
+                if roots == 512 {
+                    "512\n1\n"
+                } else {
+                    "512\n1\n1\n"
+                }
+            );
+        }
+    }
 }
 
 fn publication(d: &Fixture, op: &str, kind: &str) -> Command {
@@ -312,11 +401,11 @@ fn plan_report_checkout() {
         let (tag, rev, root) = plan_checkout_source(&d, pending);
         let command = |op: &str| publication(&d, op, "report");
         let keys = command("compiler-source-keys").output().unwrap();
-        assert!(keys.status.success(), "{keys:?}");
-        let targets = serde_json::from_slice::<Value>(&keys.stdout).unwrap()["targets"].clone();
+        let targets = key_output(&keys)["targets"].take();
         let index=json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source,"version":tag,"mathlib":rev,
             "targets":{"Trureturing":{"shard":"A","key":targets["Trureturing"]["key"]}},
-            "shards":{"A":{"key":"k","members":["Trureturing"]}}}).to_string();
+            "shards":{"A":{"key":"k","members":["Trureturing"],"version":tag,
+                "asset":"A.tar.gz","sha256":"c".repeat(64),"bytes":32}}}).to_string();
         d.file("index", &index);
         let asset = |id: u8, name: &str, data: &str| {
             json!({"id":id,"name":name,"state":"uploaded","size":data.len(),
@@ -328,6 +417,25 @@ fn plan_report_checkout() {
             "compiler",
             json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[item]}).to_string(),
         );
+        if !pending {
+            let select = |roots: &str| {
+                command("select-published-compiler")
+                    .arg(&tag)
+                    .arg(d.file("roots", roots))
+                    .output()
+                    .unwrap()
+            };
+            let missing = select("Missing");
+            assert_eq!(missing.status.code(), Some(1));
+            assert!(missing.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&missing.stderr).contains("unknown Lean module: Missing")
+            );
+            let found = select("Trureturing\nTrureturing\n");
+            assert!(found.status.success(), "{found:?}");
+            let selected: Value = serde_json::from_slice(&found.stdout).unwrap();
+            assert_eq!(selected["exact"], json!(["Trureturing"]));
+        }
         let catalog = |assets: Value| {
             json!({"tag_name":format!("{tag}-report"),"draft":false,"prerelease":false,"assets":assets}).to_string()
         };
@@ -596,6 +704,10 @@ fn compiler_checkout_with_history(mode: &str) {
     let plan: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(plan["source"], SOURCE);
     assert_eq!(plan["compiler_dag"]["names"], json!(["Trureturing"]));
+    assert_eq!(
+        plan["compiler_dag"]["environment"],
+        checkout::environment(&"1".repeat(40))
+    );
     let layout: Value = serde_json::from_str(&read("publication-layout.json")).unwrap();
     if failure.is_some() {
         assert!(plan["legacy"].is_null() && layout["legacy"].is_null());
@@ -704,7 +816,18 @@ fn git(args: &[&str]) {
                 [] | ["tools/lean-inspector"]
                     | ["tools/lean-inspector", "tools/lean-inspector-interface"]
             ));
-            if Path::new("Trureturing.lean").exists() {
+            if Path::new("tracked").exists() {
+                send("tracked");
+                if !Path::new("Meta/tools-release.json").exists() {
+                    assert_eq!(
+                        extra,
+                        ["tools/lean-inspector", "tools/lean-inspector-interface"]
+                    );
+                    print!("tools/lean-inspector/Bound.lean\0");
+                } else {
+                    assert!(extra.is_empty());
+                }
+            } else if Path::new("Trureturing.lean").exists() {
                 print!("Trureturing.lean\0");
             } else {
                 print!("D5/Root.lean\0D5/Other.lean\0src/Leaf.lean\0");
@@ -735,13 +858,21 @@ fn lean(args: &[&str]) {
     assert_eq!(args, ["--deps-json", "--stdin"]);
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).unwrap();
-    let imports: Vec<_> = input
+    if Path::new("batches").exists() {
+        append("batches", &input.lines().count().to_string());
+    }
+    let mut imports: Vec<_> = input
         .lines()
         .map(|path| {
             let deps = match path {
                 "Trureturing.lean" if Path::new("binding").exists() => vec!["Contract"],
                 "Trureturing.lean" | "bound/src/Contract.lean" => vec![],
-                "D5/Root.lean" => vec!["Leaf"],
+                "D5/Root.lean" if Path::new("parse-error").exists() => {
+                    return json!({"errors":["parse"]});
+                }
+                "D5/Root.lean" => vec!["Leaf", "Init"],
+                "Reg/Two.lean" => vec!["Leaf"],
+                name if name.starts_with("D5/Batch") => vec![],
                 "D5/Other.lean" => vec!["Init"],
                 "src/Leaf.lean" if Path::new("cycle").exists() => vec!["D5.Root"],
                 "src/Leaf.lean" => vec!["Mathlib.Data"],
@@ -751,6 +882,9 @@ fn lean(args: &[&str]) {
             json!({"errors":[],"result":{"imports":modules}})
         })
         .collect();
+    if Path::new("truncate").exists() {
+        imports.pop();
+    }
     println!("{}", json!({"imports":imports}));
 }
 
@@ -966,8 +1100,9 @@ fn main() {
             }
         }
         name if name.starts_with("compiler_checkout-") => {
-            standalone_reg_graph_and_keys();
+            bound_interface_keys();
             compiler_source_keys();
+            module_inventory();
             plan_report_checkout();
             let cases = [
                 "unavailable",
@@ -987,7 +1122,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Compiler source keys, report checkout, {} compiler history cases and replay passed",
+                "Module inventory, source keys, published selection, report checkout, {} compiler history cases and replay passed",
                 cases.len()
             );
         }

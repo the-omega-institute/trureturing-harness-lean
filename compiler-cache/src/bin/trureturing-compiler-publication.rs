@@ -905,12 +905,6 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(), [cmd] if cmd == "compiler-source-keys") {
         return compiler_keys::runtime::run();
     }
-    if args
-        .first()
-        .is_some_and(|command| command == "compiler-source-graph")
-    {
-        return source_graph::runtime::run(&args[1..]);
-    }
     if matches!(args.as_slice(), [cmd, _] if cmd == "report-utility-inputs") {
         return utility_inputs::runtime::run(&args[1]);
     }

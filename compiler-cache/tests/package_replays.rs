@@ -114,6 +114,7 @@ mod installed {
         let binary = publication();
         let [published, oldest, preferred, tip] = ["a", "b", "c", "d"].map(|s| s.repeat(40));
         let publish = "upload=true";
+        let prior = "x=1\n";
         let done = "upload=false\nalready_published=true";
         let stale = "upload=false\nsuperseded=true";
         let queued = "upload=false\nsuperseded=true\nskipped_unpinned=true";
@@ -139,7 +140,7 @@ mod installed {
             } else {
                 ""
             };
-            let dir = Drivers::stage(case, &[("output", b"prior=value\n")]);
+            let dir = Drivers::stage(case, &[("output", prior.as_bytes())]);
             let root = &dir.0;
             let bin = root.join("bin");
             let temp = root.join("runner temp");
@@ -170,8 +171,11 @@ mod installed {
                 );
             if case == "short-output" {
                 use std::os::unix::process::CommandExt;
-                // Leave room for the source line but not the upload flag.
-                let cap = (b"prior=value\n".len() + 48) as libc::rlim_t;
+                // Fit the source line after the existing output. Even from offset
+                // zero, the new fields must exceed the limit on an append handle.
+                let source_len = format!("source={tip}\n").len();
+                let cap = (prior.len() + source_len) as libc::rlim_t;
+                assert!(prior.len() < "upload=true\n".len());
                 let limit = libc::rlimit {
                     rlim_cur: cap,
                     rlim_max: cap,
@@ -215,7 +219,7 @@ mod installed {
                 .unwrap_or_default();
             assert_eq!(
                 fs::read_to_string(&output).unwrap(),
-                format!("prior=value\n{fields}"),
+                format!("{prior}{fields}"),
                 "{case}"
             );
             let file = temp.join("pin/source");
@@ -247,7 +251,7 @@ mod installed {
                 );
                 assert_eq!(
                     fs::read_to_string(&output).unwrap(),
-                    format!("prior=value\nsource={tip}\nupload=true\n")
+                    format!("{prior}source={tip}\nupload=true\n")
                 );
             }
             if case == "failed-download" {

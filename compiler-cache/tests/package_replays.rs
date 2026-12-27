@@ -31,11 +31,6 @@ fn catalog_drivers() -> [(&'static str, &'static [u8]); 3] {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn lake_seed_driver() -> &'static [u8] {
-    include_bytes!("lake_seed.py")
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn approved_seed_drivers() -> [(&'static str, &'static [u8]); 2] {
     [
         (
@@ -578,35 +573,6 @@ cat headers.json
         let source = env::var_os("COMPILER_CACHE_SOURCE").expect("set COMPILER_CACHE_SOURCE");
         Drivers::stage("sparse", &sparse_drivers())
             .run("sparse_package.py", &[package().into(), source]);
-    }
-
-    #[test]
-    #[ignore = "requires the assembled compiler package, its two source issuers and pinned Lake"]
-    fn lake_seed() {
-        let args = |observations, issuer: &str| {
-            [
-                publication(),
-                env::var_os(observations).expect("set issuer observations checkout"),
-                env::var_os("PREVIOUS_COMPILER_PUBLICATION")
-                    .expect("set PREVIOUS_COMPILER_PUBLICATION"),
-                issuer.into(),
-            ]
-        };
-        let drivers = Drivers::stage("lake-seed", &[("lake_seed.py", lake_seed_driver())]);
-        drivers.run(
-            "lake_seed.py",
-            &args(
-                "LAKE_SEED_CURRENT",
-                "3965a19507e1736dfd1a6239cd9b0d0b4c12df32",
-            ),
-        );
-        drivers.run(
-            "lake_seed.py",
-            &args(
-                "LAKE_SEED_HISTORICAL",
-                "2357651bf339ec2e691a62f4a8dc8445a09276d4",
-            ),
-        );
     }
 
     // Match the independent #205 reference before executing any of its Python.

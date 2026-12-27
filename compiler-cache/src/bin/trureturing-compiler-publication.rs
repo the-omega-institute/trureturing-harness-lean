@@ -166,6 +166,7 @@ mod sparse_manifest;
 #[path = "../sparse_select.rs"]
 mod sparse_select;
 
+#[cfg(not(verus_keep_ghost))]
 #[path = "../lake_seed.rs"]
 mod lake_seed;
 
@@ -1115,16 +1116,13 @@ fn main() -> ExitCode {
         }
     }
     if args.first().is_some_and(|arg| arg == "--package-lake-seed") {
-        return match lake_seed::runtime::package(&args[1..]) {
+        return match lake_seed::package(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Lake seed packaging: {error}");
                 ExitCode::FAILURE
             }
         };
-    }
-    if args.first().is_some_and(|arg| arg == "restore-lake-seed") {
-        return lake_seed::runtime::run(&args[1..]);
     }
     if args
         .first()

@@ -193,34 +193,12 @@ supplies the Release observations and obtains the selected source through the
 existing protected publisher contract. `LEAN_CACHE_RELEASE_SPARSE_ONLY=1` limits
 the lookup to native physical volumes in the requested namespace.
 
-## Restore a scoped benchmark selection
+## Published compiler seeds
 
-```sh
-trureturing-compiler-publication restore-lake-seed --repository "$checkout" \
-  --targets-file "$targets" --issuer "$tools_source_sha" --utility-reader "$managed_reader"
-```
-
-Omit `--issuer` to use the current reader shipped in this release. This
-also selects the packaged reader when the measurement worktree contains a
-historical tools pin. It uses the release manifest for Inspector inputs outside
-the Git inventory, including paths with an ignored copy from another installation. Supply `--issuer` to replay the selected tools commit.
-
-The package includes readers for current tools source `3965a19507e1736dfd1a6239cd9b0d0b4c12df32`
-and the reviewed historical candidate `2357651bf339ec2e691a62f4a8dc8445a09276d4`.
-Other explicitly selected issuers use their own installed aggregate reader
-after the launcher checks the pin and installation stamp. Use `--version`
-to address a promoted Release. An omitted version uses the issuer's rolling
-publication lookup.
-
-Each issuer supplies its own scoped graph, compiler and report input keys,
-exact restore, compatible Lake seeding and missing-publication exit status.
-The installed launcher selects the reader and provides the verified
-Inspector input manifest for checkouts without an aggregate. The pinned
-reader retains its Git source query, which includes tracked files and
-nonignored untracked files. The caller supplies the matching managed utility
-reader. The historical benchmark builds it from the selected archive. A
-registered independent runtime can supply its assembly through
-`managed-lean-path` when it provides the selected issuer's utility parser.
+The Omega batch restores selected targets with `restore-published-compiler`.
+On a pull request, `--lake-seed` requests the Lake products for that selection.
+The fetch command separately uses the current reader in `lib/lake-seed` for
+approved production and exact non-indexed candidate requests.
 
 ## Bind a PR preparation to its producer
 

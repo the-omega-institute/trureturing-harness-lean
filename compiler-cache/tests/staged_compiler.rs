@@ -926,376 +926,6 @@ fn select_compiler_matrix() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn assemble_resolved_module_index() {
-    let dir = Fixture::new("assemble");
-    let source = "a".repeat(40);
-    let base = format!("lean-modules-{source}");
-    let schema = "lean-module-shards-v1";
-    let run = |plan: &Value, partials: &Value, expected: Option<&Value>| {
-        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
-            .env_clear()
-            .arg("assemble-module-index")
-            .arg(dir.file("plan.json", plan.to_string()))
-            .arg(dir.file("partials.json", partials.to_string()))
-            .output()
-            .unwrap();
-        if let Some(index) = expected {
-            assert!(out.status.success(), "{out:?}");
-            assert_eq!(
-                out.stdout,
-                index.to_string().replace('\u{03b1}', "\\u03b1").as_bytes()
-            );
-        } else {
-            assert_eq!(out.status.code(), Some(1), "{out:?}");
-            assert!(out.stdout.is_empty(), "{out:?}");
-            assert!(!out.stderr.is_empty());
-        }
-    };
-    for kind in ["compiler", "report"] {
-        let report = kind == "report";
-        let version = if report {
-            format!("{base}-report")
-        } else {
-            base.clone()
-        };
-        let inputs = json!([[schema, kind], "mathlib", [["A", "alpha"]]]);
-        let hash = format!("{:x}", Sha256::digest(inputs.to_string().as_bytes()));
-        let shard = json!({"members":["A"],"key":"physical","fingerprint":hash,"assembly":"unit"});
-        let mut issued = shard.clone();
-        issued["asset"] = json!("\u{03b1}");
-        let partials = json!({"one":issued});
-        let mut index = json!({"schema":schema,"version":version,"source":source,"mathlib":"mathlib",
-            "kind":kind,"targets":{"A":{"key":"alpha","shard":"one"}}});
-        if report {
-            index["compiler_version"] = json!(base);
-            index["combined_report_version"] = Value::Null;
-        }
-        let mut plan = index.clone();
-        plan["shards"] = json!({"one":shard});
-        plan["inherited"] = json!({});
-        index["shards"] = partials.clone();
-        run(&plan, &partials, Some(&index));
-        plan["compiler_dag"] = json!({"coherent":!report,"environment":{"os":"macos"}});
-        if !report {
-            index["compiler_environment"] = json!({"os":"macos"});
-            index["compiler_imports_verified"] = json!(1);
-        }
-        run(&plan, &partials, Some(&index));
-        let mut inherited = plan.clone();
-        inherited["inherited"] = partials.clone();
-        let mut alternate = partials.clone();
-        alternate["one"]["asset"] = json!("alternate");
-        run(&inherited, &alternate, Some(&index));
-        inherited["inherited"]["one"]["fingerprint"] = json!("foreign");
-        run(&inherited, &partials, Some(&index));
-        for field in ["fingerprint", "assembly", "members", "key"] {
-            let mut bad = partials.clone();
-            bad["one"][field] = json!("wrong");
-            if field == "key" && !report {
-                let mut other = index.clone();
-                other["shards"] = bad.clone();
-                run(&plan, &bad, Some(&other));
-            } else {
-                run(&plan, &bad, None);
-            }
-        }
-        run(&plan, &json!({}), None);
-        let mut bad = plan.clone();
-        bad["targets"]["A"]["key"] = json!("changed");
-        run(&bad, &partials, None);
-        bad = plan.clone();
-        bad["source"] = json!("b".repeat(40));
-        run(&bad, &partials, None);
-        plan["historical_index"] = json!(true);
-        run(&plan, &partials, None);
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
-fn reuse_immutable_index_after_repartition() {
-    let dir = Fixture::new("reuse");
-    let source = "a".repeat(40);
-    let tag = format!("lean-modules-{source}");
-    let schema = "lean-module-shards-v1";
-    for kind in ["compiler", "report", "historical"] {
-        let historical = kind == "historical";
-        let report = kind == "report";
-        let domain = if historical {
-            json!(schema)
-        } else {
-            json!([schema, kind])
-        };
-        let version = if report {
-            format!("{tag}-report")
-        } else {
-            tag.clone()
-        };
-        let inputs = json!([domain, "mathlib", [["A", "alpha"], ["B", "beta"]]]);
-        let address = format!("{:x}", Sha256::digest(serde_json::to_vec(&inputs).unwrap()));
-        let mut plan = json!({"schema":schema,"source":source,"version":version,"mathlib":"mathlib",
-            "kind":if report {"report"} else {"compiler"}, "historical_index":historical,
-            "targets":{"A":{"key":"alpha","shard":"one"},"B":{"key":"beta","shard":"two"}}});
-        if report {
-            plan["compiler_version"] = json!(tag);
-        } else if !historical {
-            plan["compiler_dag"] = json!({"coherent":true});
-        }
-        let mut index = plan.clone();
-        index.as_object_mut().unwrap().remove("historical_index");
-        index.as_object_mut().unwrap().remove("compiler_dag");
-        if historical {
-            index.as_object_mut().unwrap().remove("kind");
-        } else if !report {
-            index["compiler_imports_verified"] = json!(1);
-        }
-        for name in ["A", "B"] {
-            index["targets"][name]["shard"] = json!("both");
-        }
-        index["shards"] = json!({"both":{"members":["A","B"],"fingerprint":address}});
-        let test = |plan: &Value, index: &Value, ok: bool| {
-            let bytes = serde_json::to_vec_pretty(index).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
-                .env_clear()
-                .arg("reuse-module-index")
-                .arg(dir.file("plan.json", plan.to_string()))
-                .arg(dir.file("index.json", &bytes))
-                .output()
-                .unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(if ok { 0 } else { 1 }),
-                "{kind} {output:?}"
-            );
-            if ok {
-                assert_eq!(output.stdout, bytes);
-            } else {
-                assert!(output.stdout.is_empty());
-                assert!(!output.stderr.is_empty());
-            }
-        };
-        test(&plan, &index, true);
-        for (path, replacement) in [
-            ("/version", json!("other")),
-            ("/source", json!("other")),
-            ("/targets/A/key", json!("substitute")),
-            ("/shards", json!({})),
-            ("/shards/both/members", json!(["B", "A"])),
-            ("/shards/both/fingerprint", json!("other")),
-        ] {
-            let mut bad = index.clone();
-            *bad.pointer_mut(path).unwrap() = replacement;
-            test(&plan, &bad, false);
-        }
-        let mut bad = index.clone();
-        bad["kind"] = json!("invalid");
-        test(&plan, &bad, false);
-        if report {
-            bad = index.clone();
-            bad["compiler_version"] = json!("other");
-            test(&plan, &bad, false);
-        } else if !historical {
-            bad = index.clone();
-            bad.as_object_mut()
-                .unwrap()
-                .remove("compiler_imports_verified");
-            test(&plan, &bad, false);
-        }
-        let mut invalid_plan = plan.clone();
-        invalid_plan.as_object_mut().unwrap().remove("mathlib");
-        bad = index.clone();
-        bad.as_object_mut().unwrap().remove("mathlib");
-        let empty_revision = json!([domain, null, [["A", "alpha"], ["B", "beta"]]]);
-        bad["shards"]["both"]["fingerprint"] = json!(format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&empty_revision).unwrap())
-        ));
-        test(&invalid_plan, &bad, false);
-        invalid_plan = plan.clone();
-        invalid_plan["source"] = json!("different");
-        bad = index.clone();
-        bad["source"] = invalid_plan["source"].clone();
-        test(&invalid_plan, &bad, false);
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
-fn recover_release_receipts() {
-    use std::os::unix::fs::PermissionsExt;
-    for (case, kind, success) in [
-        ("current", "compiler", true),
-        ("absent", "compiler", true),
-        ("duplicate", "report", true),
-        ("starter", "report", true),
-        ("zero", "compiler", true),
-        ("bad-digest", "compiler", true),
-        ("legacy", "compiler", true),
-        ("assembly", "compiler", true),
-        ("conflict", "compiler", false),
-        ("gzip", "compiler", true),
-        ("short", "compiler", true),
-        ("bad-label", "report", true),
-        ("overflow", "report", true),
-        ("owned", "report", true),
-        ("wrong-source", "report", false),
-        ("two-owned", "report", false),
-        ("unowned", "report", false),
-        ("pages", "compiler", true),
-        ("draft", "report", false),
-    ] {
-        let dir = Fixture::new(&format!("receipts-{case}"));
-        let source = "a".repeat(40);
-        let suffix = if kind == "report" { "-report" } else { "" };
-        let tag = format!("lean-modules-{source}{suffix}");
-        let older = format!("lean-modules-{}{suffix}", "b".repeat(40));
-        let part = format!("{tag}-part-2");
-        let base = format!("lean-modules-{}{suffix}", "c".repeat(40));
-        let fp = "a".repeat(64);
-        let digest = "b".repeat(64);
-        let mut row = json!({"asset":"new.tar.gz","key":"new","fingerprint":fp,"members":["X"]});
-        if case == "assembly" {
-            row["assembly"] = json!("current");
-        }
-        let shared = matches!(case, "owned" | "wrong-source" | "unowned" | "pages");
-        let plan = json!({"schema":"lean-module-shards-v1","kind":kind,"version":tag,"source":source,"base_version":base,"mathlib":"math","source_only":!shared,"shards":{"x":row}});
-        dir.file("plan", plan.to_string());
-        let mut asset = json!({"id":6,"name":"new.tar.gz","state":"uploaded","digest":format!("sha256:{digest}"),"size":180,"label":fp});
-        if matches!(case, "legacy" | "assembly") {
-            asset["name"] = json!("math-x.tar.gz");
-        }
-        if case == "bad-label" {
-            asset["label"] = json!("other");
-        }
-        match case {
-            "starter" => asset["state"] = json!("starter"),
-            "zero" => asset["size"] = json!(0),
-            "bad-digest" => asset["digest"] = json!("sha256:xyz"),
-            _ => (),
-        }
-        if matches!(case, "gzip" | "short") {
-            asset["label"] = Value::Null;
-        }
-        let release = |name: &str, files: Vec<Value>| json!({"tag_name":name,"draft":case=="draft","assets":files});
-        let empty = matches!(case, "pages" | "overflow" | "unowned");
-        dir.file(
-            "current",
-            release(&tag, if empty { vec![] } else { vec![asset.clone()] }).to_string(),
-        );
-        if matches!(case, "owned" | "wrong-source") {
-            asset["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
-        }
-        dir.file("old", release(&older, vec![asset.clone()]).to_string());
-        if !matches!(case, "overflow" | "duplicate") {
-            asset["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
-        }
-        dir.file("part", release(&part, vec![asset.clone()]).to_string());
-        dir.file(
-            "extra",
-            release(&format!("{older}-part-2"), vec![asset]).to_string(),
-        );
-        let has_part = matches!(case, "overflow" | "two-owned" | "conflict" | "duplicate");
-        let mut refs = vec![json!({"ref":format!("refs/tags/{tag}-part-10000000")})];
-        if has_part {
-            refs.push(json!({"ref":format!("refs/tags/{part}")}));
-        }
-        dir.file("refs", json!(refs).to_string());
-        let page = |names: Vec<&str>, next: bool| json!({"data":{"repository":{"refs":{"nodes":names.into_iter().map(|n|json!({"name":n})).collect::<Vec<_>>(),"pageInfo":{"hasNextPage":next,"endCursor":"more"}}}}});
-        dir.file("first", page(vec![&tag], true).to_string());
-        let extra_tag = format!("{older}-part-2");
-        let stale_tag = format!("{tag}-part-3");
-        dir.file(
-            "second",
-            page(
-                if case == "unowned" {
-                    vec![&older, &extra_tag, &base]
-                } else {
-                    vec![&older, &base, &stale_tag]
-                },
-                false,
-            )
-            .to_string(),
-        );
-        let object = if case == "wrong-source" {
-            "0".repeat(40)
-        } else {
-            source.clone()
-        };
-        dir.file(
-            "commit",
-            json!({"object":{"type":"commit","sha":object}}).to_string(),
-        );
-        let mut bytes = vec![0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 0];
-        bytes.extend(fp.bytes());
-        if case != "short" {
-            bytes.push(0);
-        }
-        dir.file("gzip", bytes);
-        let gh = dir.file(
-            "gh",
-            r#"#!/bin/sh
-set -eu
-case "$*" in
- *graphql*cursor=more*) cat second ;;
- *graphql*) test "$SHARED" = true; cat first ;;
- *git/matching-refs/tags/"$TAG"-part-*) cat refs ;;
- *git/ref/tags/"$TAG") cat commit ;;
- *releases/tags/"$TAG") if [ "$CASE" = absent ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi; cat current ;;
- *releases/tags/"$TAG"-part-2) cat part ;;
- *releases/tags/"$OLDER") cat old ;;
- *releases/tags/"$OLDER"-part-2) cat extra ;;
- *releases/assets/6*"Range: bytes=0-74"*) cat gzip ;;
- *) echo "unexpected request: $*" >&2; exit 71 ;;
-esac
-"#,
-        );
-        fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
-            .env_clear()
-            .current_dir(&dir.0)
-            .args(["recover-module-receipts", "plan"])
-            .env("CASE", case)
-            .env("TAG", &tag)
-            .env("OLDER", &older)
-            .env("SHARED", shared.to_string())
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
-            .output()
-            .unwrap();
-        let err = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.success(), success, "{case}: {err}");
-        if !success {
-            assert!(
-                result.stdout.is_empty() && !err.contains("unexpected request"),
-                "{case}: {err}"
-            );
-            continue;
-        }
-        let actual: Value = serde_json::from_slice(&result.stdout).unwrap();
-        if matches!(
-            case,
-            "assembly" | "bad-label" | "short" | "starter" | "zero" | "bad-digest" | "absent"
-        ) {
-            assert_eq!(actual, json!({}), "{case}");
-            continue;
-        }
-        let mut expected = row;
-        if case == "legacy" {
-            expected["key"] = json!("math-x");
-            expected["asset"] = json!("math-x.tar.gz");
-        }
-        expected["sha256"] = json!(digest);
-        expected["bytes"] = json!(180);
-        expected["version"] = json!(match case {
-            "overflow" => part,
-            "pages" => older,
-            _ => tag,
-        });
-        assert_eq!(actual, json!({"x":expected}), "{case}");
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[test]
 fn read_published_module_baseline() {
     use std::os::unix::fs::PermissionsExt;
     let d = Fixture::new("published-baseline");
@@ -3261,7 +2891,12 @@ set -eu
 case "$3" in
     */git/ref/tags/*) printf '{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}' "${3##*/}" "$SOURCE" ;;
     */releases/tags/*-report) cat report ;;
+    */releases/tags/*-report-part-2) : > read-part; cat part ;;
     */git/matching-refs/tags/*-report-part-)
+        if [ "$CASE" = disputed ]; then
+            printf '[{"ref":"refs/tags/lean-modules-%s-report-part-2"}]' "$SOURCE"
+            exit 0
+        fi
         [ "$CASE" = recover ] || [ "$CASE" = cold ] || exit 17
         printf '[]' ;;
     */releases/tags/*)
@@ -3365,7 +3000,14 @@ esac
     row["sha256"] = json!(digest);
     row["version"] = index["version"].clone();
     let asset = json!({"name":row["asset"],"state":"uploaded","size":80,"digest":format!("sha256:{digest}"),"label":row["fingerprint"]});
-    for case in ["recover", "confirmed", "owner"] {
+    let mut conflicting = asset.clone();
+    conflicting["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
+    d.file(
+        "part",
+        json!({"tag_name":format!("{tag}-report-part-2"),"draft":false,"assets":[conflicting]})
+            .to_string(),
+    );
+    for case in ["disputed", "recover", "confirmed", "owner"] {
         if case == "confirmed" {
             index["shards"]["A"] = row.clone();
         }
@@ -3374,8 +3016,14 @@ esac
         }
         catalog("report", 2, &index, Some(asset.clone()));
         let out = run(case);
-        assert_eq!(out.status.success(), case != "owner", "{case} {out:?}");
-        if case != "owner" {
+        if matches!(case, "disputed" | "owner") {
+            assert_eq!(out.status.code(), Some(1), "{case} {out:?}");
+            assert!(out.stdout.is_empty());
+            if case == "disputed" {
+                assert!(d.0.join("read-part").is_file());
+            }
+        } else {
+            assert!(out.status.success(), "{case} {out:?}");
             let result: Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(result["plan"]["lanes"], json!([]));
             assert_eq!(result["plan"]["inherited"]["A"], row);
@@ -8157,6 +7805,11 @@ fn stage_candidate_before_final_publication() {
     for (case, writes, ok) in [
         ("cold", "upload\ncache\n", true),
         ("cold-report", "upload\ncache\n", true),
+        ("report-stale-key", "upload\ncache\n", true),
+        ("overflow", "upload\ncache\n", true),
+        ("disputed", "", false),
+        ("gzip", "upload\ncache\n", true),
+        ("truncated", "", false),
         ("cold-split", "upload\ncache\n", true),
         ("cold-legacy", "upload\ncache\n", true),
         ("cold-changed", "", false),
@@ -8176,6 +7829,10 @@ fn stage_candidate_before_final_publication() {
         ("cold-report-resume", "cache\n", true),
         ("created", "create\nupload\ncache\n", true),
         ("resume", "cache\n", true),
+        ("repartitioned", "cache\n", true),
+        ("wrong-member", "", false),
+        ("wrong-fingerprint", "", false),
+        ("unverified-imports", "", false),
         ("final", "upload\ncache\n", true),
         ("starter", "delete\nupload\ncache\n", true),
         ("occupied", "", false),
@@ -8189,7 +7846,10 @@ fn stage_candidate_before_final_publication() {
         ("cache-unavailable", "upload\ncache\n", true),
     ] {
         let dir = Fixture::new(&format!("stage-{case}"));
-        let report = matches!(case, "cold-report" | "cold-report-resume");
+        let report = matches!(
+            case,
+            "cold-report" | "cold-report-resume" | "report-stale-key"
+        );
         let suffix = if report { "-report" } else { "" };
         let kind = if report { "report" } else { "compiler" };
         let tag = format!("lean-modules-{source}{suffix}");
@@ -8212,6 +7872,13 @@ fn stage_candidate_before_final_publication() {
         if report {
             index["compiler_version"] = json!(format!("lean-modules-{source}"));
         }
+        let part = format!("{tag}-part-2");
+        if case == "overflow" {
+            index["shards"]["one"]["version"] = json!(part);
+        }
+        if matches!(case, "gzip" | "truncated") {
+            index["shards"]["one"]["bytes"] = json!(180);
+        }
         let mut plan = index.clone();
         plan["source_only"] = json!(true);
         plan["inherited"] = if matches!(case, "cold-inherited" | "created") {
@@ -8219,7 +7886,11 @@ fn stage_candidate_before_final_publication() {
         } else {
             json!({})
         };
-        if matches!(case, "cold-coherent" | "cold-resume") {
+        if case == "report-stale-key" {
+            plan["inherited"] = index["shards"].clone();
+            plan["inherited"]["one"]["key"] = json!("stale");
+        }
+        if matches!(case, "cold-coherent" | "cold-resume" | "unverified-imports") {
             plan["compiler_dag"] = json!({"coherent":true});
             if case == "cold-resume" {
                 index["compiler_imports_verified"] = json!(1);
@@ -8313,21 +7984,55 @@ fn stage_candidate_before_final_publication() {
             index["shards"]["one"]["assembly"] = json!(assembly);
             index["shards"]["one"]["asset"] = json!(format!("compiler-shard-{address}.tar.gz"));
         }
+        match case {
+            "repartitioned" => {
+                plan["targets"]["A"]["shard"] = json!("original");
+                plan["shards"] = json!({"original":plan["shards"]["one"]});
+            }
+            "wrong-member" => index["shards"]["one"]["members"] = json!(["B"]),
+            "wrong-fingerprint" => index["shards"]["one"]["fingerprint"] = json!("0".repeat(64)),
+            _ => (),
+        }
         let data = serde_json::to_vec(&index).unwrap();
         let hash = format!("{:x}", Sha256::digest(&data));
         dir.file("plan", plan.to_string());
         dir.file("data", &data);
         let receipt = &index["shards"][if split { "child" } else { "one" }];
-        let shard = json!({"id":7,"name":receipt["asset"],"label":fingerprint,"state":"uploaded","size":receipt["bytes"],"digest":format!("sha256:{}",receipt["sha256"].as_str().unwrap())});
+        let mut shard = json!({"id":7,"name":receipt["asset"],"label":fingerprint,"state":"uploaded","size":receipt["bytes"],"digest":format!("sha256:{}",receipt["sha256"].as_str().unwrap())});
+        if matches!(case, "gzip" | "truncated") {
+            shard["label"] = Value::Null;
+            let mut header = vec![0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 0];
+            header.extend(fingerprint.bytes());
+            if case == "gzip" {
+                header.push(0);
+            }
+            dir.file("header", header);
+        }
         let candidate = json!({"name":"candidate-index.json","id":11,"state":"uploaded","size":data.len(),"digest":format!("sha256:{hash}")});
         let release = |tag: &str, rows: &[Value]| json!({"tag_name":tag,"id":10,"assets":rows,"draft":false,"prerelease":false});
         dir.file(
             "prior",
             release(&owner, std::slice::from_ref(&shard)).to_string(),
         );
+        if matches!(case, "overflow" | "disputed") {
+            let mut extra = shard.clone();
+            if case == "disputed" {
+                extra["digest"] = json!(format!("sha256:{}", "d".repeat(64)));
+            }
+            dir.file(
+                "refs",
+                json!([{"ref":format!("refs/tags/{part}")}]).to_string(),
+            );
+            dir.file("part", release(&part, &[extra]).to_string());
+        }
         let mut entries = if matches!(
             case,
-            "created" | "missing" | "resume-missing" | "cold-dag-stale" | "cold-dag-missing"
+            "created"
+                | "overflow"
+                | "missing"
+                | "resume-missing"
+                | "cold-dag-stale"
+                | "cold-dag-missing"
         ) {
             vec![]
         } else {
@@ -8359,6 +8064,10 @@ fn stage_candidate_before_final_publication() {
             case,
             "resume"
                 | "resume-missing"
+                | "repartitioned"
+                | "wrong-member"
+                | "wrong-fingerprint"
+                | "unverified-imports"
                 | "final"
                 | "conflict"
                 | "cold-resume"
@@ -8400,10 +8109,17 @@ if [ "$1" = release ]; then
     exit 0
 fi
 case "$3" in
-    */git/matching-refs/tags/*) [ "$CASE" != cold-inherited ] && [ "$CASE" != cold-resume ] || exit 42; echo '[]' ;;
+    */git/matching-refs/tags/*) [ "$CASE" != cold-inherited ] && [ "$CASE" != cold-resume ] || exit 42
+       if [ -f refs ]; then cat refs; else echo '[]'; fi ;;
     */releases/assets/15) cat split ;;
-    */releases/assets/7) [ "$7" = "Range: bytes=0-$(($(wc -c < physical)-1))" ]; cat physical ;;
+    */releases/assets/7)
+        if [ -f header ]; then
+            [ "$7" = "Range: bytes=0-74" ]; cat header
+        else
+            [ "$7" = "Range: bytes=0-$(($(wc -c < physical)-1))" ]; cat physical
+        fi ;;
     */git/ref/tags/*) cat reference ;;
+    */releases/tags/*-part-2) cat part ;;
     */releases/tags/lean-modules-c*) cat prior ;;
     */releases/tags/*)
         if grep -q upload writes; then cat after
@@ -8538,8 +8254,10 @@ echo cache >> writes
         assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
         let expected = match case {
             "cold-report-resume" => format!("candidate_sha256={hash}\nreport_sha256={hash}\n"),
-            "cold-report" => format!("report_sha256={hash}\n"),
-            "resume" | "final" | "cold-resume" => format!("candidate_sha256={hash}\n"),
+            "cold-report" | "report-stale-key" => format!("report_sha256={hash}\n"),
+            "resume" | "repartitioned" | "final" | "cold-resume" => {
+                format!("candidate_sha256={hash}\n")
+            }
             _ => String::new(),
         };
         assert_eq!(fs::read_to_string(output).unwrap(), expected, "{case}");

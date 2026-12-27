@@ -1,23 +1,5 @@
 # Lean compiler module restore
 
-## Recovering physical shard receipts
-
-Run `trureturing-compiler-publication recover-module-receipts PLAN` with a compiler or report plan scoped to the missing physical shards. The command reads release catalogs and emits a JSON object keyed by shard name for `assemble-module-index`. It leaves unavailable shards out of the result. Callers still choose splits and coherent compiler dependencies before recovery.
-
-The lookup scans unfinished publications up to the base version, includes current overflow parts and skips unit catalogs. A source-only plan searches only the current source. Each selected asset must match the planned fingerprint by label or gzip header. Conflicting compiler receipts fail. Report conflicts require a unique current-source digest and a tag pointing to the planned source commit.
-
-## Assembling a new module index
-
-Run `trureturing-compiler-publication assemble-module-index PLAN PARTIALS` after resolving the physical shards, splits and compiler assembly identities. PLAN supplies the targets, shards and inherited receipts. PARTIALS is a JSON object keyed by shard name with any replacement receipts. A matching inherited receipt takes precedence. Report receipts must carry the planned key. Both kinds require matching members, fingerprints and any planned assembly identity.
-
-The command writes the compact ASCII JSON index to stdout without a trailing newline. It includes compiler environment data when present and records import verification for a coherent plan. An unavailable historical index, incomplete receipt set or invalid partition fails with exit 1 before output. The caller confirms remote availability and stages the returned bytes.
-
-## Reusing a staged module index
-
-On a staging retry, run `trureturing-compiler-publication reuse-module-index PLAN INDEX` with the original publication plan and the downloaded immutable index. The command emits the input index unchanged after validation. A mismatched plan or index exits 1 before any output. It accepts another physical partition of the same inputs when the declared members and fingerprints match. Historical compiler indexes use the original fingerprint domain without a publication kind.
-
-Verus checks the source tag, supported layouts, plan comparisons, membership and fingerprint gate, and import evidence decisions. File reads, JSON decoding, field observations, grouping and SHA-256 remain trusted. The caller still needs to confirm the availability and content of each physical asset before publishing.
-
 ## Staging the candidate index
 
 Run `trureturing-compiler-publication stage-module-index PLAN` from the protected source checkout for compiler or report plans. The publisher first looks for an immutable index. On a cold compiler stage it loads the addressed or historical split layouts, checks group ownership and member coverage, and regenerates child keys and fingerprints. Both kinds reuse matching inherited receipts and recover missing physical shards from Releases.

@@ -8155,7 +8155,6 @@ fn stage_candidate_before_final_publication() {
     let source = "a".repeat(40);
     let repo = "the-omega-institute/trureturing";
     for (case, writes, ok) in [
-        ("initial", "upload\ncache\n", true),
         ("cold", "upload\ncache\n", true),
         ("cold-report", "upload\ncache\n", true),
         ("cold-split", "upload\ncache\n", true),
@@ -8174,7 +8173,6 @@ fn stage_candidate_before_final_publication() {
         ("cold-inherited", "upload\ncache\n", true),
         ("cold-resume", "cache\n", true),
         ("concurrent", "upload\ncache\n", true),
-        ("report", "upload\ncache\n", true),
         ("cold-report-resume", "cache\n", true),
         ("created", "create\nupload\ncache\n", true),
         ("resume", "cache\n", true),
@@ -8187,10 +8185,11 @@ fn stage_candidate_before_final_publication() {
         ("bad-tag", "", false),
         ("unprotected", "", false),
         ("missing", "", false),
+        ("resume-missing", "", false),
         ("cache-unavailable", "upload\ncache\n", true),
     ] {
         let dir = Fixture::new(&format!("stage-{case}"));
-        let report = matches!(case, "report" | "cold-report" | "cold-report-resume");
+        let report = matches!(case, "cold-report" | "cold-report-resume");
         let suffix = if report { "-report" } else { "" };
         let kind = if report { "report" } else { "compiler" };
         let tag = format!("lean-modules-{source}{suffix}");
@@ -8214,22 +8213,20 @@ fn stage_candidate_before_final_publication() {
             index["compiler_version"] = json!(format!("lean-modules-{source}"));
         }
         let mut plan = index.clone();
-        plan["inherited"] = json!({});
-        let cold = case.starts_with("cold");
-        if cold {
-            plan["source_only"] = json!(true);
-            if case == "cold-inherited" {
-                plan["inherited"] = index["shards"].clone();
+        plan["source_only"] = json!(true);
+        plan["inherited"] = if matches!(case, "cold-inherited" | "created") {
+            index["shards"].clone()
+        } else {
+            json!({})
+        };
+        if matches!(case, "cold-coherent" | "cold-resume") {
+            plan["compiler_dag"] = json!({"coherent":true});
+            if case == "cold-resume" {
+                index["compiler_imports_verified"] = json!(1);
             }
-            if matches!(case, "cold-coherent" | "cold-resume") {
-                plan["compiler_dag"] = json!({"coherent":true});
-                if case == "cold-resume" {
-                    index["compiler_imports_verified"] = json!(1);
-                }
-            }
-            for k in ["bytes", "sha256", "version"] {
-                plan["shards"]["one"].as_object_mut().unwrap().remove(k);
-            }
+        }
+        for k in ["bytes", "sha256", "version"] {
+            plan["shards"]["one"].as_object_mut().unwrap().remove(k);
         }
         let split = matches!(
             case,
@@ -8319,16 +8316,6 @@ fn stage_candidate_before_final_publication() {
         let data = serde_json::to_vec(&index).unwrap();
         let hash = format!("{:x}", Sha256::digest(&data));
         dir.file("plan", plan.to_string());
-        if !cold {
-            dir.file(
-                "partials",
-                if case == "resume" {
-                    String::from("unused")
-                } else {
-                    index["shards"].to_string()
-                },
-            );
-        }
         dir.file("data", &data);
         let receipt = &index["shards"][if split { "child" } else { "one" }];
         let shard = json!({"id":7,"name":receipt["asset"],"label":fingerprint,"state":"uploaded","size":receipt["bytes"],"digest":format!("sha256:{}",receipt["sha256"].as_str().unwrap())});
@@ -8340,7 +8327,7 @@ fn stage_candidate_before_final_publication() {
         );
         let mut entries = if matches!(
             case,
-            "created" | "missing" | "cold-dag-stale" | "cold-dag-missing"
+            "created" | "missing" | "resume-missing" | "cold-dag-stale" | "cold-dag-missing"
         ) {
             vec![]
         } else {
@@ -8370,7 +8357,12 @@ fn stage_candidate_before_final_publication() {
         }
         if matches!(
             case,
-            "resume" | "final" | "conflict" | "cold-resume" | "cold-report-resume"
+            "resume"
+                | "resume-missing"
+                | "final"
+                | "conflict"
+                | "cold-resume"
+                | "cold-report-resume"
         ) {
             let mut stored = candidate.clone();
             if case == "conflict" {
@@ -8423,6 +8415,7 @@ case "$3" in
         cat before ;;
     */releases/assets/14) [ "$5" = DELETE ]; echo delete >> writes ;;
     */releases/assets/11)
+        : > read-index
         if [ "$CASE" = corrupt ]; then echo different; else cat data; fi ;;
     *) exit 31 ;;
 esac
@@ -8495,11 +8488,7 @@ echo cache >> writes
         let result = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
             .env_clear()
             .current_dir(&dir.0)
-            .args(if cold {
-                vec!["stage-module-index", "plan"]
-            } else {
-                vec!["stage-module-index", "plan", "partials"]
-            })
+            .args(["stage-module-index", "plan"])
             .env("CASE", case)
             .env(
                 "SOURCE",
@@ -8543,10 +8532,13 @@ echo cache >> writes
             writes,
             "{case} {result:?}"
         );
+        if case == "resume-missing" {
+            assert!(dir.0.join("read-index").is_file());
+        }
         assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
         let expected = match case {
             "cold-report-resume" => format!("candidate_sha256={hash}\nreport_sha256={hash}\n"),
-            "report" | "cold-report" => format!("report_sha256={hash}\n"),
+            "cold-report" => format!("report_sha256={hash}\n"),
             "resume" | "final" | "cold-resume" => format!("candidate_sha256={hash}\n"),
             _ => String::new(),
         };

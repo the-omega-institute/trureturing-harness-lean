@@ -5512,12 +5512,10 @@ pub mod runtime {
     }
 
     fn stage_bytes(args: &[OsString]) -> Result<Vec<u8>> {
-        use crate::staged_compiler::runtime::{assemble, check_plan};
+        use crate::staged_compiler::runtime::check_plan;
         use std::io::Write;
-        let (plan_path, partials) = match args {
-            [path] => (path, None),
-            [path, receipts] => (path, Some(receipts)),
-            _ => return Err("usage: stage-module-index PLAN [PARTIALS]".into()),
+        let [plan_path] = args else {
+            return Err("usage: stage-module-index PLAN".into());
         };
         let plan: Value = serde_json::from_slice(&fs::read(plan_path)?)?;
         let report = match field(&plan, "kind")? {
@@ -5561,10 +5559,7 @@ pub mod runtime {
         };
         let bytes = match existing {
             Some(asset) => read_bytes(asset)?,
-            None => match partials {
-                Some(file) => assemble(&plan, &serde_json::from_slice(&fs::read(file)?)?)?,
-                None => resolve_index(plan.clone(), report)?,
-            },
+            None => resolve_index(plan.clone(), report)?,
         };
         if bytes.len() as u64 > LIMIT {
             return Err("invalid candidate index size".into());

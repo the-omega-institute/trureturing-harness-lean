@@ -522,7 +522,12 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
             "malformed work" => activity.write_all(b"{}\n").unwrap(),
             "malformed UTF8" => activity.write_all(b"\xff").unwrap(),
             "missing name" => writeln!(activity, "{}", json!({"operation":"extract"})).unwrap(),
-            "warm" => (),
+            "warm" => writeln!(
+                activity,
+                "{}",
+                json!({"operation":"discover","module":"D5.A"})
+            )
+            .unwrap(),
             _ => {
                 for op in ["discover", "extract", "extract"] {
                     write!(activity, "{}\r\n", json!({"operation":op,"module":"D5.A"})).unwrap();

@@ -2,7 +2,7 @@
 
 ## Recovering physical shard receipts
 
-Run `trureturing-compiler-publication recover-module-receipts PLAN` with a compiler or report plan scoped to the missing physical shards. The command reads release catalogs and emits a JSON object keyed by shard name for `assemble-module-index` or `stage-module-index`. It leaves unavailable shards out of the result. Callers still choose splits and coherent compiler dependencies before recovery.
+Run `trureturing-compiler-publication recover-module-receipts PLAN` with a compiler or report plan scoped to the missing physical shards. The command reads release catalogs and emits a JSON object keyed by shard name for `assemble-module-index`. It leaves unavailable shards out of the result. Callers still choose splits and coherent compiler dependencies before recovery.
 
 The lookup scans unfinished publications up to the base version, includes current overflow parts and skips unit catalogs. A source-only plan searches only the current source. Each selected asset must match the planned fingerprint by label or gzip header. Conflicting compiler receipts fail. Report conflicts require a unique current-source digest and a tag pointing to the planned source commit.
 
@@ -24,11 +24,11 @@ Run `trureturing-compiler-publication stage-module-index PLAN` from the protecte
 
 For a coherent compiler plan the publisher calls the checkout's `.github/actions/lean-cache-shards/run.mjs compiler-cache-list unit` with a temporary output path. Each contextual unit uses the cache identities and output digests selected for its dependencies. An incomplete inventory triggers recovery from current-source physical checkpoints. The publisher reads the first tar member, `shard-members.json`, with separate 128 MiB bounds on compressed input and manifest bytes. It checks the assembly address and requires full unit coverage for one output. Child addresses are recomputed after splitting. Missing prerequisites, inconsistent origins and cycles stop publication before upload.
 
-The protected compiler or report publisher runs `trureturing-compiler-publication stage-module-index PLAN PARTIALS` from the source checkout. Supply a resolved plan and shard receipts in the same format as `assemble-module-index`. A matching staged or final index takes precedence over the receipts. Each shard must match its declared Release asset. The command checks the candidate after upload, returns its bytes on stdout and leaves verification and final publication to the subsequent jobs.
+Each shard must match its declared Release asset. The command checks the candidate after upload, returns its bytes on stdout and leaves verification and final publication to the subsequent jobs.
 
 The report writer receives `report_sha256` through `GITHUB_OUTPUT`. A retry that reuses an uploaded index also receives `candidate_sha256`. With `LEAN_MODULE_ACTIONS_CACHE=1` the existing Actions transport stores the verified bytes under the source-specific index key. Cache transport failure is nonfatal.
 
-Verus checks admission against the workflow, source identity and tag, the shard confirmation decisions, and the rules for upload, empty reservation recovery and readback. Git and GitHub responses, filesystem and JSON operations, hashing and cache transport are trusted inputs. The caller still resolves split layouts and compiler assembly receipts.
+Verus checks admission against the workflow, source identity and tag, the shard confirmation decisions, and the rules for upload, empty reservation recovery and readback. Git and GitHub responses, filesystem and JSON operations, hashing and cache transport are trusted inputs.
 
 ## Verified module index transfer
 

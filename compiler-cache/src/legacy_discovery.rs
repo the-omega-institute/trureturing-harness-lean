@@ -32,9 +32,6 @@ pub(crate) mod runtime {
     use std::{
         collections::{BTreeMap, BTreeSet},
         error::Error,
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Bucket = BTreeMap<String, Value>;
@@ -246,22 +243,8 @@ pub(crate) mod runtime {
             }
         }
         req["snapshots"] = Value::Array(snapshots);
-        req["confirmed"] = json!({});
         crate::compiler_legacy::runtime::select(serde_json::from_value(req)?, |sizes| {
             remote.confirm(sizes)
         })
-    }
-    pub fn run(path: &OsStr) -> ExitCode {
-        let exec = || -> Result<Value> { discover(serde_json::from_slice(&fs::read(path)?)?) };
-        match exec() {
-            Ok(result) => {
-                println!("{result}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("discover historical checkpoints: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

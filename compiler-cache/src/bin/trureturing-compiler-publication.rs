@@ -159,6 +159,10 @@ mod publication_fixtures;
 #[path = "../../tests/staged_compiler.rs"]
 mod staged_compiler_fixtures;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/compiler_checkout.rs"]
+mod compiler_checkout_fixtures;
+
 // The installed-package regressions execute these external inputs in Cargo.
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/package_replays.rs"]
@@ -898,23 +902,8 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(),[cmd,_] if cmd=="compiler-receipts") {
         return module_promotion::runtime::receipt_command(&args[1]);
     }
-    if matches!(args.as_slice(),[cmd,_] if cmd=="discover-legacy-inputs") {
-        return legacy_discovery::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(),[cmd,_,_] if cmd=="check-legacy-receipt") {
-        return legacy_receipt::runtime::run(&args[1], &args[2]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "legacy-checkpoint-keys")
-    {
-        return legacy_keys::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|command| command == "compiler-source-keys")
-    {
-        return compiler_keys::runtime::run(&args[1..]);
+    if matches!(args.as_slice(), [cmd] if cmd == "compiler-source-keys") {
+        return compiler_keys::runtime::run();
     }
     if args
         .first()
@@ -964,9 +953,6 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "select-compiler-inputs") {
         return compiler_selection::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "select-legacy-compiler-inputs") {
-        return compiler_legacy::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "read-compiler-archive") {
         return compiler_archive::runtime::run(&args[1]);

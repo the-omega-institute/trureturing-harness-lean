@@ -689,8 +689,8 @@ pub mod runtime {
         Ok((data, interface))
     }
 
-    pub fn run(args: &[OsString]) -> ExitCode {
-        match targets(args) {
+    pub fn run() -> ExitCode {
+        match targets(&[]) {
             Ok(v) => {
                 println!("{v}");
                 ExitCode::SUCCESS

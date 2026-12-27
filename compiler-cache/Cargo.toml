@@ -30,3 +30,7 @@ libc = "0.2"
 name = "package_commands"
 path = "tests/fixtures/package_commands.rs"
 harness = false
+
+[[test]]
+name = "compiler_checkout"
+harness = false

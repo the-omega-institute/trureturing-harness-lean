@@ -21,10 +21,10 @@ fn complete(expected: usize, derived: usize, distinct: bool) -> bool {
 pub(crate) mod runtime {
     use super::*;
     use crate::compiler_keys::runtime::{current_environment, dependency_order, file_sha};
-    use crate::source_graph::runtime::{INSPECTOR, REG, graph};
+    use crate::source_graph::runtime::{INSPECTOR, REG};
     use crate::staged_compiler::runtime::fingerprint;
     use serde_json::{Value, json};
-    use std::{collections::BTreeMap, ffi::OsString, fs, path::Path, process::ExitCode};
+    use std::{collections::BTreeMap, fs, path::Path};
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Configs = BTreeMap<String, Value>;
 
@@ -117,18 +117,5 @@ pub(crate) mod runtime {
             targets.insert(name, json!({"key":key,"deps":deps}));
         }
         Ok(json!({"domain":domain,"targets":targets}))
-    }
-
-    pub fn run(args: &[OsString]) -> ExitCode {
-        match graph(args).and_then(|(data, interface)| derive(&data, &interface)) {
-            Ok(result) => {
-                println!("{result}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("legacy checkpoint keys: {error}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

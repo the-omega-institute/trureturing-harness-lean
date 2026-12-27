@@ -50,10 +50,7 @@ pub(crate) mod runtime {
     use std::{
         collections::{BTreeMap, BTreeSet},
         error::Error,
-        ffi::OsStr,
-        fmt, fs,
-        io::Read,
-        process::ExitCode,
+        fmt,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     const LIMIT: u64 = 128 * 1024 * 1024;
@@ -244,24 +241,63 @@ pub(crate) mod runtime {
         }
         Ok(Some(index))
     }
-    fn verify(descriptor: &OsStr, path: &OsStr) -> Result<Option<Value>> {
-        let Unique(meta) = serde_json::from_reader(fs::File::open(descriptor)?.take(LIMIT + 1))?;
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        read_index(&meta, &bytes, |_, _| Ok(meta["run"].clone()))
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn receipt_distinguishes_invalid_data_from_conflicting_or_untrusted_inputs() {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    let volume = "5".repeat(64);
+    let key = "1".repeat(64);
+    let other = "2".repeat(64);
+    let source = "b".repeat(40);
+    let original = json!({"producer":{"run":"1","attempt":"2"},"source":source,"volumes":{(volume.clone()):8},
+        "targets":{"A":{"key":key,"deps":["Unavailable"],"paths":["A"],"volume":volume,"sha256":"a".repeat(64),"bytes":4,"offset":0},
+        "B":{"key":other,"deps":["A"],"paths":["B"],"volume":volume,"sha256":"b".repeat(64),"bytes":4,"offset":4}}});
+    let producer = json!({"repository":{"full_name":"the-omega-institute/trureturing"},
+        "event":"schedule","head_branch":"dev","path":".github/workflows/cache-release-publish.yml"});
+    let check = |bytes: String, publisher: &Value| {
+        let meta = json!({"digest":format!("{:x}", Sha256::digest(bytes.as_bytes())),
+            "source":source,"advertised":[other,key]});
+        runtime::read_index(&meta, bytes.as_bytes(), |run, attempt| {
+            assert_eq!((run, attempt), ("1", "2"));
+            Ok(publisher.clone())
+        })
+    };
+    assert_eq!(
+        check(original.to_string(), &producer).unwrap().as_ref(),
+        Some(&original)
+    );
+    let duplicated = original
+        .to_string()
+        .replace(r#""offset":0"#, r#""offset":0,"offset":0"#);
+    assert!(check(duplicated, &producer).unwrap().is_none());
+    for (field, bad) in [
+        ("bytes", json!(u64::MAX)),
+        ("offset", json!(3)),
+        ("deps", json!(["B"])),
+        ("paths", json!(["A/B"])),
+    ] {
+        let mut input = original.clone();
+        input["targets"]["B"][field] = bad;
+        assert!(check(input.to_string(), &producer).unwrap().is_none());
     }
-    pub fn run(descriptor: &OsStr, path: &OsStr) -> ExitCode {
-        match verify(descriptor, path) {
-            Ok(v) => {
-                println!("{}", json!(v));
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("generation checkpoint: {e}");
-                ExitCode::FAILURE
-            }
-        }
-    }
+    let mut conflict = original.clone();
+    conflict["targets"]["B"]["key"] = json!(key);
+    assert_eq!(
+        check(conflict.to_string(), &producer)
+            .unwrap_err()
+            .to_string(),
+        "conflicting artifacts for one input key"
+    );
+    let mut invalid = producer;
+    invalid["head_branch"] = json!("feature");
+    assert_eq!(
+        check(original.to_string(), &invalid)
+            .unwrap_err()
+            .to_string(),
+        "untrusted checkpoint producer"
+    );
 }

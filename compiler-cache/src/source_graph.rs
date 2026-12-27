@@ -584,10 +584,6 @@ pub mod runtime {
         Ok(data.imports)
     }
 
-    pub(crate) fn graph(args: &[OsString]) -> Result<(Value, PathBuf)> {
-        graph_for(args, false)
-    }
-
     pub(crate) fn graph_for(args: &[OsString], planning: bool) -> Result<(Value, PathBuf)> {
         let inv = inventory(planning)?;
         let requested: Option<Vec<String>> = if args.is_empty() {
@@ -658,7 +654,7 @@ pub mod runtime {
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
-        match graph(args) {
+        match graph_for(args, false) {
             Ok((data, _)) => {
                 println!("{data}");
                 ExitCode::SUCCESS

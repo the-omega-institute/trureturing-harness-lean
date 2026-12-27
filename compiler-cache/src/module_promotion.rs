@@ -1153,26 +1153,6 @@ pub mod runtime {
         Ok(Some(report))
     }
 
-    pub fn read_report_pair(version: &OsString) -> ExitCode {
-        let read = || -> Result<Option<Value>> {
-            let Some(bytes) = baseline(&["compiler".into(), version.clone()])? else {
-                return Ok(None);
-            };
-            report_companion(&serde_json::from_slice(&bytes)?)
-        };
-        match read() {
-            Ok(Some(report)) => {
-                println!("{report}");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => ExitCode::from(2),
-            Err(error) => {
-                eprintln!("published report companion: {error}");
-                ExitCode::FAILURE
-            }
-        }
-    }
-
     fn seed_environment(index: &Value, release: &Value, environment: &Value) -> Result<bool> {
         let catalog = assets(release)?;
         let legacy = matches!(
@@ -1267,11 +1247,9 @@ pub mod runtime {
         Ok(())
     }
 
-    fn published_selection(args: &[OsString], install: bool) -> Result<Option<Value>> {
+    fn published_restore(args: &[OsString]) -> Result<Option<Value>> {
         let (args, judge) = match args {
-            [prefix @ .., flag, runtime] if install && flag == "--reports" => {
-                (prefix, Some(runtime))
-            }
+            [prefix @ .., flag, runtime] if flag == "--reports" => (prefix, Some(runtime)),
             _ => (args, None),
         };
         let (version, roots, seed) = match args {
@@ -1279,7 +1257,7 @@ pub mod runtime {
             [v, r, flag] if flag == "--lake-seed" => (v, r, true),
             _ => {
                 return Err(
-                    "usage: select-published-compiler VERSION TARGETS_FILE [--lake-seed]".into(),
+                    "usage: restore-published-compiler VERSION TARGETS_FILE [--lake-seed] [--reports RUNTIME]".into(),
                 );
             }
         };
@@ -1290,7 +1268,7 @@ pub mod runtime {
         if roots.is_empty() {
             return Err("missing requested compiler targets".into());
         }
-        select_checkout(Some(version), &roots, seed, install, judge, None)
+        select_checkout(Some(version), &roots, seed, judge, None)
     }
 
     #[derive(Clone, Copy)]
@@ -1303,7 +1281,6 @@ pub mod runtime {
         version: Option<&OsString>,
         roots: &[OsString],
         seed: bool,
-        install: bool,
         judge: Option<&OsString>,
         local: Option<&std::path::Path>,
     ) -> Result<Option<Value>> {
@@ -1314,18 +1291,13 @@ pub mod runtime {
         };
         let index: Value = serde_json::from_slice(&bytes)?;
         validate_base(&index, "compiler")?;
-        let source = if install {
-            let head = crate::git(
-                std::path::Path::new("."),
-                &["rev-parse", "--verify", "HEAD"],
-                &[],
-            )
-            .map_err(|_| "cannot resolve compiler checkout")?;
-            verify_checkout(&head)?;
-            Some(head)
-        } else {
-            None
-        };
+        let head = crate::git(
+            std::path::Path::new("."),
+            &["rev-parse", "--verify", "HEAD"],
+            &[],
+        )
+        .map_err(|_| "cannot resolve compiler checkout")?;
+        verify_checkout(&head)?;
         // Reg's pinned inventory reads the Lake dependency checkout, even on a cache hit.
         if local.is_some()
             && std::path::Path::new(".config/mise/conf.d/reg-interface.toml").is_file()
@@ -1338,11 +1310,7 @@ pub mod runtime {
         {
             return Err("failed to prepare the pinned Reg interface".into());
         }
-        let checkout = if install {
-            crate::compiler_keys::runtime::restore_targets(roots, local.is_some())?
-        } else {
-            crate::compiler_keys::runtime::targets(roots)?
-        };
+        let checkout = crate::compiler_keys::runtime::restore_targets(roots, local.is_some())?;
         let compatible = seed
             && seed_environment(&index, &release, &checkout["environment"]).unwrap_or_else(|err| {
                 eprintln!("Lake seed environment unavailable: {err}");
@@ -1350,7 +1318,6 @@ pub mod runtime {
             });
         let mut selected = BTreeMap::<&str, Vec<&str>>::new();
         let mut assignments = BTreeMap::new();
-        let mut exact = Vec::new();
         let mut seeds = Vec::new();
         // The checkout graph is restricted to the roots and their transitive imports.
         for (name, row) in checkout["targets"]
@@ -1373,7 +1340,7 @@ pub mod runtime {
                 compatible,
                 ordinary_seed(&checkout["modules"][name]),
             ) {
-                PublishedChoice::Exact => exact.push(name),
+                PublishedChoice::Exact => (),
                 PublishedChoice::Seed => seeds.push(name),
                 PublishedChoice::Skip => continue,
             }
@@ -1382,35 +1349,30 @@ pub mod runtime {
             assignments.insert(name.as_str(), group);
         }
         check_selected(&index, &assignments)?;
-        if let Some(head) = source {
-            let live = env::current_dir()?.join(".lake/build");
-            let dest = local.unwrap_or(&live);
-            let mut result =
-                install_published(head.clone(), &index, &checkout, &selected, &seeds, dest)?;
-            if local.is_some() {
-                result["requested"] = json!(checkout["targets"].as_object().unwrap().len());
-                result["reports_requested"] =
-                    json!(checkout["reports"].as_object().map_or(0, |r| r.len()));
-            }
-            let reader = judge
-                .map(ReportReader::Executable)
-                .or(local.map(|_| ReportReader::Pinned));
-            if let Some(runtime) = reader {
-                match restore_reports(&head, &index, &checkout, runtime, dest) {
-                    Ok(reports) => result["reports"] = json!(reports),
-                    Err(e) if local.is_some() => return Err(e),
-                    Err(e) => {
-                        eprintln!("Module report restore failed: {e}");
-                        result["report_error"] = json!(e.to_string());
-                    }
-                }
-                verify_checkout(&head)?;
-            }
-            return Ok(Some(result));
+        let live = env::current_dir()?.join(".lake/build");
+        let dest = local.unwrap_or(&live);
+        let mut result =
+            install_published(head.clone(), &index, &checkout, &selected, &seeds, dest)?;
+        if local.is_some() {
+            result["requested"] = json!(checkout["targets"].as_object().unwrap().len());
+            result["reports_requested"] =
+                json!(checkout["reports"].as_object().map_or(0, |r| r.len()));
         }
-        Ok(Some(
-            json!({"version":index["version"],"selected":selected,"exact":exact,"seeds":seeds}),
-        ))
+        let reader = judge
+            .map(ReportReader::Executable)
+            .or(local.map(|_| ReportReader::Pinned));
+        if let Some(runtime) = reader {
+            match restore_reports(&head, &index, &checkout, runtime, dest) {
+                Ok(reports) => result["reports"] = json!(reports),
+                Err(e) if local.is_some() => return Err(e),
+                Err(e) => {
+                    eprintln!("Module report restore failed: {e}");
+                    result["report_error"] = json!(e.to_string());
+                }
+            }
+            verify_checkout(&head)?;
+        }
+        Ok(Some(result))
     }
 
     fn local_fetch(args: &[OsString]) -> Result<Value> {
@@ -1466,7 +1428,6 @@ pub mod runtime {
             (!tag.is_empty()).then_some(tag),
             roots,
             false,
-            true,
             None,
             Some(&output),
         )?
@@ -1517,8 +1478,8 @@ pub mod runtime {
         status
     }
 
-    pub fn select_published(args: &[OsString], install: bool) -> ExitCode {
-        match published_selection(args, install) {
+    pub fn restore_published(args: &[OsString]) -> ExitCode {
+        match published_restore(args) {
             Ok(Some(selection)) => {
                 println!("{selection}");
                 ExitCode::SUCCESS
@@ -2018,24 +1979,6 @@ pub mod runtime {
             writeln!(file, "candidate_sha256={digest}")?;
         }
         Ok(value)
-    }
-
-    pub fn read_baseline(args: &[OsString]) -> ExitCode {
-        use std::io::Write;
-        match baseline(args) {
-            Ok(Some(data)) => match std::io::stdout().lock().write_all(&data) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("published index output: {e}");
-                    ExitCode::FAILURE
-                }
-            },
-            Ok(None) => ExitCode::from(2),
-            Err(e) => {
-                eprintln!("published index: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 
     fn report_history(index: &Value, source: &str) -> Result<()> {

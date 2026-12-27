@@ -43,7 +43,7 @@ fn prepare_route(
 
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
-    check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
+    check_marker, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -327,11 +327,11 @@ mod runtime {
         )
     }
 
-    fn install_base(args: &[OsString], mode: Option<&str>) -> ExitCode {
-        fn run(args: &[OsString], mode: Option<&str>) -> Result<ExitCode> {
+    fn install_base(args: &[OsString], mode: &str) -> ExitCode {
+        fn run(args: &[OsString], mode: &str) -> Result<ExitCode> {
             let [tag, producer, digest] = args else {
                 return Err(
-                    "install-verification-base requires TAG PRODUCER MANIFEST_SHA256".into(),
+                    "install-sparse-base requires MODE TAG PRODUCER MANIFEST_SHA256".into(),
                 );
             };
             let (tag, producer, digest) = (
@@ -352,23 +352,18 @@ mod runtime {
                     "install-base requires an exact Release tag and producer commit".into(),
                 );
             }
-            let mut command = vec!["install", tag];
-            let inputs;
-            if let Some(mode) = mode {
-                inputs = packaged_inputs()?;
-                let path = inputs
-                    .to_str()
-                    .ok_or("invalid installed publication path")?;
-                command.extend([mode, path]);
-            }
-            observe(&command, |input, output| {
+            let inputs = packaged_inputs()?;
+            let path = inputs
+                .to_str()
+                .ok_or("invalid installed publication path")?;
+            observe(&["install", tag, mode, path], |input, output| {
                 installation(input, output, producer, digest)
             })
         }
         run(args, mode).unwrap_or_else(|error| {
             println!(
                 "LEAN_CACHE_INSTALL-BASE {}",
-                json!({"status":"failed","reason":format!("{}{error}", if mode == Some("production") { "" } else { "verification: " })})
+                json!({"status":"failed","reason":format!("{}{error}", if mode == "production" { "" } else { "verification: " })})
             );
             ExitCode::from(2)
         })
@@ -382,16 +377,10 @@ mod runtime {
         Ok(bin.join("../lib/publication/tools/scripts/worktree"))
     }
 
-    pub fn install(args: &[OsString]) -> ExitCode {
-        install_base(args, None)
-    }
-
     pub fn install_sparse(args: &[OsString]) -> ExitCode {
         match args.split_first() {
-            Some((mode, rest)) if mode == "production" => install_base(rest, Some("production")),
-            Some((mode, rest)) if mode == "verification" => {
-                install_base(rest, Some("verification"))
-            }
+            Some((mode, rest)) if mode == "production" => install_base(rest, "production"),
+            Some((mode, rest)) if mode == "verification" => install_base(rest, "verification"),
             _ => {
                 eprintln!("usage: install-sparse-base MODE TAG PRODUCER MANIFEST_SHA256");
                 ExitCode::from(2)

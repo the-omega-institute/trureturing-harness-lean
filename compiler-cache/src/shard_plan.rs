@@ -76,9 +76,6 @@ pub mod runtime {
         cmp::Reverse,
         collections::{BTreeMap, BTreeSet},
         error::Error,
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -153,8 +150,6 @@ pub mod runtime {
         previous: BTreeMap<String, Previous>,
         legacy: Option<Legacy>,
         groups: Option<Groups>,
-        #[serde(default)]
-        compiler_keys: BTreeMap<String, String>,
         #[serde(default)]
         confirmed: BTreeSet<String>,
     }
@@ -307,19 +302,18 @@ pub mod runtime {
         assert!(measured_children("A", overflow, u64::MAX).is_err());
     }
 
-    fn plan(mut req: Request) -> Result<Value> {
-        let report = match req.kind.as_str() {
-            "compiler" => false,
-            "report" => true,
+    fn plan(mut req: Request, compiler: Option<&CompilerIndex>) -> Result<Value> {
+        match (req.kind.as_str(), compiler) {
+            ("compiler", None) | ("report", Some(_)) => (),
             _ => return Err("invalid publication kind".into()),
-        };
+        }
         if req.capacity == 0 || req.workers == 0 {
             return Err("invalid planning limits".into());
         }
         let sizes = estimates(&req)?;
         let groups = match req.groups.take() {
             Some(g) => g,
-            None if report => return Err("missing compiler groups".into()),
+            None if compiler.is_some() => return Err("missing compiler groups".into()),
             None => partition(&sizes, req.capacity, |prefix| {
                 req.previous.contains_key(prefix)
             })?,
@@ -332,10 +326,15 @@ pub mod runtime {
         let mut missing = Vec::new();
         for (name, mut members) in groups {
             members.sort_unstable();
-            let key = if report {
+            let key = if let Some(index) = compiler {
                 format!(
                     "{}-report",
-                    req.compiler_keys.get(&name).ok_or("missing compiler key")?
+                    index
+                        .shards
+                        .get(&name)
+                        .map(|shard| shard.key.as_str())
+                        .filter(|key| !key.is_empty())
+                        .ok_or("missing compiler shard key")?
                 )
             } else {
                 format!("{}-{name}.tar.gz", req.mathlib_version)
@@ -356,7 +355,7 @@ pub mod runtime {
                 req.mathlib,
                 inputs
             ]))?;
-            if !req.confirmed.contains(&name) {
+            if compiler.is_some() && !req.confirmed.contains(&name) {
                 missing.push((Reverse(size), name.clone()));
             }
             shards.insert(name,json!({"key":key,"asset":key,"members":members,"fingerprint":digest,"artifact_kind":req.kind}));
@@ -364,12 +363,17 @@ pub mod runtime {
         if covered.len() != sizes.len() {
             return Err("incomplete shard layout".into());
         }
-        let lanes = distribute(missing, req.workers)?;
-        Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
+        if compiler.is_some() {
+            let lanes = distribute(missing, req.workers)?;
+            Ok(json!({"shards":shards,"lanes":lanes}))
+        } else {
+            // The compiler writer schedules after import selection and measured splits.
+            Ok(json!({"shards":shards,"sizes":sizes}))
+        }
     }
 
     pub(crate) fn compiler_groups(request: Value) -> Result<Value> {
-        plan(serde_json::from_value(request)?)
+        plan(serde_json::from_value(request)?, None)
     }
 
     pub(crate) fn cold_groups(owner: &str, members: &[Value], capacity: u64) -> Result<Value> {
@@ -395,7 +399,6 @@ pub mod runtime {
             request: mut req,
         } = input;
         if req.kind != "report"
-            || !req.compiler_keys.is_empty()
             || index.schema != "lean-module-shards-v1"
             || !same_compiler(
                 index.kind.as_deref().unwrap_or("compiler") == "compiler",
@@ -442,35 +445,9 @@ pub mod runtime {
         if req.groups.as_ref().is_some_and(|saved| saved != &groups) {
             return Err("saved report layout differs from compiler groups".into());
         }
-        for name in groups.keys() {
-            let key = &index.shards[name].key;
-            if key.is_empty() {
-                return Err("missing compiler shard key".into());
-            }
-            req.compiler_keys.insert(name.clone(), key.clone());
-        }
         req.groups = Some(groups);
-        let mut value = plan(req)?;
+        let mut value = plan(req, Some(&index))?;
         value["compiler_version"] = Value::String(index.version);
         Ok(value)
-    }
-
-    pub fn run(file: &OsStr, bind_report: bool) -> ExitCode {
-        match fs::read(file).map_err(Into::into).and_then(|data| {
-            if bind_report {
-                report_plan(serde_json::from_slice(&data)?)
-            } else {
-                plan(serde_json::from_slice(&data)?)
-            }
-        }) {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

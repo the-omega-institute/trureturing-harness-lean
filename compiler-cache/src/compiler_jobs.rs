@@ -250,7 +250,7 @@ pub(crate) mod runtime {
         if dispatch.workflow_id == 0 || dispatch.repo.is_empty() || dispatch.title.is_empty() {
             return Err("invalid compiler dispatch".into());
         }
-        if command == "select-compiler-runs" || command == "resolve-compiler-dispatch" {
+        if command == "resolve-compiler-dispatch" {
             let rows = request["rows"].as_array().ok_or("missing compiler runs")?;
             let ids: Vec<_> = rows
                 .iter()
@@ -262,9 +262,6 @@ pub(crate) mod runtime {
                         .ok_or("missing compiler run id")
                 })
                 .collect::<std::result::Result<_, _>>()?;
-            if command == "select-compiler-runs" {
-                return Ok(json!(ids));
-            }
             let observed = request["poll"]
                 .as_u64()
                 .ok_or("missing compiler poll number")?;

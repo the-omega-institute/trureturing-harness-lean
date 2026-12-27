@@ -4830,10 +4830,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/checkpoint.py"
         }
       ],
       "verification": {
@@ -8309,31 +8305,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/tests/catalog/replay.py"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
-            "operation": "verify.compiler-cache-publication"
-          }
-        ]
-      }
-    },
-    {
-      "path": "compiler-cache/tests/checkpoint.py",
-      "owner": "compiler-cache-fixtures",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/package_replays.rs"
         },
         {
           "kind": "test-execution",

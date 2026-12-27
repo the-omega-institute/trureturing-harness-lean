@@ -3,13 +3,6 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == ((!tag && !producer) || (tag && producer && dispatch && valid))
-))]
-fn seed_allowed(tag: bool, producer: bool, dispatch: bool, valid: bool) -> bool {
-    (!tag && !producer) || (tag && producer && dispatch && valid)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (!link && (regular || !required))
 ))]
 fn config_allowed(link: bool, regular: bool, required: bool) -> bool {
@@ -18,7 +11,7 @@ fn config_allowed(link: bool, regular: bool, required: bool) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{config_allowed, seed_allowed};
+    use super::config_allowed;
     use crate::checkpoint_archive::runtime::Registration;
     use crate::compiler_keys::runtime::file_sha;
     use crate::publication_policy::{commit_id, resolved_mathlib};
@@ -40,10 +33,6 @@ pub(crate) mod runtime {
         reference: String,
         run: String,
         scenario: String,
-        dispatch: bool,
-        tag: String,
-        producer: String,
-        target: String,
     }
 
     fn slug(value: &str) -> bool {
@@ -275,36 +264,17 @@ pub(crate) mod runtime {
         {
             return Err("producer repository is unavailable".into());
         }
-        let mut producer = json!({
+        let producer = json!({
             "repository":input.repository,"ref":input.reference,"inputs":execution,
             "mathlib":revision,"os":system,"arch":arch,
         });
-        let nonzero = |sha: &str| commit_id(sha.as_bytes()) && sha.bytes().any(|b| b != b'0');
-        if !seed_allowed(
-            !input.tag.is_empty(),
-            !input.producer.is_empty(),
-            input.dispatch,
-            slug(&input.tag) && nonzero(&input.producer) && nonzero(&input.target),
-        ) {
-            return Err(
-                "Release continuation requires a protected dispatch and both Release pins".into(),
-            );
-        }
-        if !input.tag.is_empty() {
-            producer["release_seed"] = json!({
-                "tag":input.tag,"producer":input.producer,"target":input.target,"run":input.run,
-            });
-        }
         registrations(root)?;
-        let mut result = json!({
+        Ok(json!({
             "schema":"lean-actions-shards-v1","mathlib":revision,"os":system,"arch":arch,
             "config":config,"execution":execution,"producer_resume":fingerprint(&producer)?,
             "source_commit":head()?,
-        });
-        if !input.scenario.is_empty() {
-            result["verification"] = json!({"scenario":input.scenario,"run":input.run});
-        }
-        Ok(result)
+            "verification":{"scenario":input.scenario,"run":input.run},
+        }))
     }
 
     fn variable(name: &str) -> Result<Option<String>> {
@@ -331,10 +301,6 @@ pub(crate) mod runtime {
             reference: get("GITHUB_REF")?,
             run,
             scenario: get("STRATALINT_SHARD_VERIFICATION")?,
-            dispatch: get("GITHUB_EVENT_NAME")? == "workflow_dispatch",
-            tag: get("STRATALINT_RELEASE_SEED_TAG")?,
-            producer: get("STRATALINT_RELEASE_SEED_PRODUCER")?,
-            target: get("STRATALINT_CACHE_SOURCE_COMMIT")?,
         };
         observe(&root, &input, platform(), variable, || {
             let bytes = checked(
@@ -403,15 +369,11 @@ pub(crate) mod runtime {
                 reference: "refs/heads/integration-ci-checkpoint-tests".into(),
                 run: "17".into(),
                 scenario: "release-none".into(),
-                dispatch: false,
-                tag: String::new(),
-                producer: String::new(),
-                target: String::new(),
             }
         }
 
         #[test]
-        fn historical_resume_and_dispatch_seed() -> Result<()> {
+        fn resume_binds_run_separately_from_producer() -> Result<()> {
             let tmp = fixture()?;
             let mut input = inputs();
             let read = |i: &Inputs| {
@@ -435,27 +397,10 @@ pub(crate) mod runtime {
                     "producer_resume":"e36250dac021fbed0889f2f18feb6d015a2f2a4269186113769e3ecfdc67338c"
                 })
             );
-            input.tag = "cache.1".into();
-            input.dispatch = true;
-            input.target = "c".repeat(40);
-            assert!(read(&input).is_err());
-            input.producer = "b".repeat(40);
-            let seeded = read(&input)?;
-            assert_eq!(
-                seeded["producer_resume"],
-                "ae2fe82104fd2e6db60a6827ebdfd737f2acebc7f5b4658436f39acf210b0a24"
-            );
             input.run = "18".into();
-            assert_ne!(read(&input)?["producer_resume"], seeded["producer_resume"]);
-            input.dispatch = false;
-            assert!(read(&input).is_err());
-            input.tag.clear();
-            input.producer.clear();
             let mut next = plain.clone();
             next["verification"]["run"] = json!("18");
             assert_eq!(read(&input)?, next);
-            input.scenario.clear();
-            assert!(read(&input)?.get("verification").is_none());
             Ok(())
         }
 

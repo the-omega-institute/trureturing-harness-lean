@@ -137,25 +137,27 @@ plan and index fields, canonical encoding and SHA-256, GitHub Release metadata
 and authenticated index bytes. The packaged CLI fixture controls the curl
 boundary and checks output bytes, exit codes and GETs.
 
-For protected cold verification runs the publication command also accepts
+In none or partial mode, the protected publication verification workflow
+uses two commands in the checked-out workspace. Manual runs can call
 `checkpoint-pack --state resume --artifact-directory DIRECTORY --anchor SHA`
 and `checkpoint-restore --state resume --artifact-directory DIRECTORY
 --previous-run RUN --previous-attempt ATTEMPT`. Pack accepts the previous index
 and its producing run/attempt when a checkpoint was resumed. The Rust entry
-authorizes the protected integration event and scenario, compares the source,
-run and attempt with the predecessor, selects the payload digests and requires
+checks the workflow, branch, scenario, write permission and validated commit
+against HEAD. A previous checkpoint must match the source and come from an
+earlier attempt of this run or an explicitly selected run. The command requires
 all selected material before authorizing a commit. It writes the number of
 distinct digests to the existing GitHub output after successful installation
 or packing. The production publication Verus root verifies the authorization,
 predecessor and commit predicates.
 
 Rust reads Lake configuration and the compiler source inventory, derives
-the layout and fingerprints, and writes the historical gzip/tar and JSON
-format. The index is published last. All selected payloads and native products
-are checked before installation with rollback. The historical Python modules
-remain available for package replay. The host's tools installation
-guard remains in force for aggregate pins and Reg workspaces. When the
-aggregate pin is absent, the independently installed public build workspace's
+the layout and fingerprints, and writes compressed tar payloads and a JSON
+index. The index is published last. All selected payloads and native products
+are checked before installation with rollback. The installed package test uses
+the Rust publication command to pack, restore and resume the build. The
+host holds the installation lock for aggregate pins and Reg workspaces.
+When the aggregate pin is absent, the independently installed public build workspace's
 registered tool sources supplement Git source discovery; its live pin and
 installed source bytes identify these inputs. The host must prepare those
 workspace inputs before checkpoint recovery. The package reads the same

@@ -22,6 +22,24 @@ Run the writer from the host checkout so it can use the matching mathlib release
 
 The production predicates verify repository matching, digest agreement, history admission, all shard confirmations, transfer selection and final acceptance. They trust the protected runner environment, Git and GitHub CLI observations, Serde decoding, filesystem and SHA-256. The command uses the runner's GitHub authorization and Git installation. Run `cargo test --locked --test staged_compiler promote_verified_indexes_without_live_writes` for isolated transfer cases.
 
+## Protected compiler source
+
+The compiler writer runs `trureturing-compiler-publication pin-compiler` before it
+checks out a source. The command reads protected `dev` history and GitHub release
+records. An eligible `COMPILER_RESUME_SOURCE` takes precedence among unfinished
+publications. Otherwise the oldest unfinished source precedes the current tip.
+
+A fresh selection writes one commit to `$RUNNER_TEMP/pin/source` and requests
+upload as `generation-pin-$GITHUB_RUN_ID`. A retry restores that run's saved
+commit. If previous work depends on an unavailable pin, selection fails. A
+queued workflow overtaken before selection sets `skipped_unpinned=true`.
+A superseded retry omits this flag. Both skips set an empty `source`,
+`upload=false` and `superseded=true` in `$GITHUB_OUTPUT`.
+
+Verus checks the production decisions for retry eligibility, publication
+identity, resume ordering and ancestry given the observed inputs. Git, GitHub,
+JSON decoding, digest computation and file operations are outside the proofs.
+
 ## Module publication requests
 
 The [module Action](https://github.com/the-omega-institute/trureturing/blob/136bdc9db7bfd05ec3a2038ae5a19054cc48646d/.github/actions/lean-cache-shards/run.mjs#L800) supplies its existing environment and working directory to `trureturing-compiler-publication module-request OPERATION`. Supported operations are `module-plan`, `module-stage`, `module-promote` and `restore-published`. A successful request returns a JSON object. Pass its `args` array unchanged to the module executor with `LEAN_MODULE_ACTIONS_CACHE=1`. A null array means the selected target file was empty and no executor is needed. A failed request stops the action.

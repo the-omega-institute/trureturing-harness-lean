@@ -1,4 +1,6 @@
-//! Private Git and curl command boundaries for the installed catalog opener.
+//! Private command boundaries for the installed publication CLI.
+mod pin_commands;
+
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -32,6 +34,9 @@ fn main() {
     let argv: Vec<_> = env::args().collect();
     let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
     match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
+        name @ ("gh" | "git") if env::var_os("PIN_CASE").is_some() => {
+            pin_commands::run(name, &args)
+        }
         "git" => git(&args),
         "curl" => curl(&args),
         name if name.starts_with("package_commands-") => {

@@ -45,10 +45,16 @@ mod compiler_jobs;
 mod compiler_matrix;
 #[path = "../compiler_pending.rs"]
 mod compiler_pending;
+#[path = "../compiler_pin.rs"]
+mod compiler_pin;
 #[path = "../compiler_ready.rs"]
 mod compiler_ready;
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
+#[path = "../pin_selection.rs"]
+mod pin_selection;
+#[path = "../pin_transport.rs"]
+mod pin_transport;
 
 #[path = "../compiler_archive.rs"]
 mod compiler_archive;
@@ -746,6 +752,9 @@ fn run(args: &[OsString]) -> Result<Value> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(), [cmd] if cmd == "pin-compiler") {
+        return compiler_pin::runtime::run();
+    }
     if args
         .first()
         .is_some_and(|command| command == "compiler-progress")

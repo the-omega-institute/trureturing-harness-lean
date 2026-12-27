@@ -238,7 +238,13 @@ pub fn run(name: &str, args: &[&str]) {
             assert_eq!(*url, format!("https://github.com/{REPO}.git"));
             assert_eq!(*tip, commit(4));
             let mut expected = vec!["--quiet", "--no-tags", "--filter=tree:0"];
-            if exact || Path::new("first-walk").exists() {
+            let unbounded = matches!(
+                env::var("REPORT_PIN_CASE").as_deref(),
+                Ok("pending" | "stale")
+            ) && !Path::new("first-walk").exists();
+            if unbounded {
+                fs::File::create_new("first-walk").unwrap();
+            } else if exact || Path::new("first-walk").exists() {
                 expected.push("--depth=4");
             }
             assert_eq!(*opts, expected);

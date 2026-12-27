@@ -307,11 +307,36 @@ mod installed {
                     "PIN_CASE",
                     if case == "backfill-staged" {
                         "report-staged"
+                    } else if matches!(case, "pending" | "stale") {
+                        "report-prefix"
                     } else {
                         "report-verified"
                     },
                 );
 
+            // Let the pin fit but reject its Actions fields. A retry must not
+            // collide with debris from the failed publication.
+            if case == "backfill" {
+                let mut limited = Command::new(cmd.get_program());
+                limited
+                    .args(cmd.get_args())
+                    .current_dir(&dir.0)
+                    .env_clear()
+                    .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+                    .env("REPORT_PIN_CASE", "backfill-limited");
+                let limit = json!({"source":source,"parent_run":null}).to_string().len() + 1;
+                restrict_file_size(&mut limited, limit);
+                let until = Instant::now() + Duration::from_secs(15);
+                let out = operation_budget::output_until(&mut limited, until).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+                assert!(dir.0.join("compiler-index").is_file());
+                assert!(pin.parent().unwrap().is_dir());
+                assert!(!pin.try_exists().unwrap());
+                assert_eq!(fs::read(&output).unwrap(), b"x=1\n");
+                fs::remove_file(dir.0.join("compiler-index")).unwrap();
+                fs::write(dir.0.join("reads"), "").unwrap();
+            }
             let mut run = |scenario: &str, success: bool| {
                 cmd.env("REPORT_PIN_CASE", scenario);
                 let until = Instant::now() + Duration::from_secs(15);
@@ -336,6 +361,10 @@ mod installed {
                 run("partial", false);
                 assert!(dir.0.join("partial").is_file());
             }
+            if case == "empty-pin" {
+                run("array-pin", false);
+                assert!(dir.0.join("array-pin").is_file());
+            }
             run(case, selection.is_some());
             if matches!(case, "lost" | "retry") {
                 assert!(dir.0.join("prior-job").is_file(), "{case}");
@@ -345,7 +374,8 @@ mod installed {
                 assert!(reads.split_whitespace().any(|s| s == "index"), "{case}");
             }
             match case {
-                "empty-current" | "empty-backlog" | "active" | "invalid-reply" | "retry" => {
+                "empty-current" | "empty-backlog" | "active" | "pending" | "stale"
+                | "invalid-reply" | "retry" => {
                     assert!(dir.0.join("reader-done").is_file(), "{case}");
                 }
                 "backfill" | "backfill-staged" => assert!(dir.0.join("compiler-index").is_file()),
@@ -355,7 +385,8 @@ mod installed {
             let Some((selected, parent)) = selection else {
                 return;
             };
-            let fresh = case != "restore";
+            let fresh = !matches!(case, "restore" | "empty-pin");
+            assert_eq!(pin.try_exists().unwrap(), fresh, "{case}");
             if fresh {
                 let data: Value = serde_json::from_slice(&fs::read(&pin).unwrap()).unwrap();
                 assert_eq!(data.get("source"), Some(&json!(selected)), "{case}");
@@ -376,8 +407,19 @@ mod installed {
         let empty = Some(("", None));
         let saved = Some((source.as_str(), None));
         check("empty-current", "current", "1", "", empty, &[]);
+        check("empty-pin", "current", "2", "", empty, &[]);
         check("retry", "current", "2", "", empty, &[]);
         check("empty-backlog", "backlog", "1", "", empty, &[]);
+        check("extra-reply", "backlog", "1", "", None, &[]);
+        check("stale", "backlog", "1", "", None, &[]);
+        check(
+            "pending",
+            "backlog",
+            "1",
+            "",
+            Some((&source, Some(10))),
+            &["parent_run=10"],
+        );
         check("invalid-reply", "current", "1", "", None, &[]);
         check(
             "active",

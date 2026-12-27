@@ -35,6 +35,13 @@ fn curl(args: &[&str]) {
 const REPO: &str = "the-omega-institute/trureturing";
 const START: &str = "2026-01-01T00:00:00Z";
 
+fn owners(case: &str) -> String {
+    let minimum = if case == "stale" { 2 } else { 1 };
+    json!({"schema":"report-progress-v1", "source":"a".repeat(40),
+        "compiler_parent":{"run":10, "attempt":minimum}})
+    .to_string()
+}
+
 // Fixed reader exchanges. Require a single stream for both phase and session.
 fn report_checks(case: &str) {
     let current = json!(["report-phase", ["current", [[START, 10, 1]]]]);
@@ -44,10 +51,54 @@ fn report_checks(case: &str) {
         "empty-current" | "retry" => {
             vec![(json!(["report-phase", ["current", []]]), json!("published"))]
         }
-        "empty-backlog" => vec![(
+        "empty-backlog" | "extra-reply" => vec![(
             json!(["report-phase", ["backlog", [[], [], null]]]),
             json!([]),
         )],
+        "pending" | "stale" => {
+            let history = ["d", "c", "b", "a"].map(|s| s.repeat(40));
+            let source = &history[3];
+            let (min, decision) = if case == "stale" {
+                (2, "stale")
+            } else {
+                (1, "compiler-active")
+            };
+            let mut reads = vec![
+                (
+                    json!(["report-phase", ["backlog", [history, [source], null]]]),
+                    json!([source]),
+                ),
+                (
+                    json!(["report-phase", ["release", ["missing", false, null]]]),
+                    json!("plan"),
+                ),
+                (
+                    json!(["report-phase", ["release", ["missing", true, "missing"]]]),
+                    json!("parent"),
+                ),
+                (current.clone(), json!([0])),
+                (active.clone(), json!("active")),
+                (admit.clone(), json!("admit")),
+                (
+                    json!([
+                        "report-phase",
+                        [
+                            "pending",
+                            ["missing", [10, min], [10, 1, "in_progress", null]]
+                        ]
+                    ]),
+                    json!(decision),
+                ),
+            ];
+            if case == "pending" {
+                reads.extend([
+                    (current, json!([0])),
+                    (active, json!("active")),
+                    (admit, json!("admit")),
+                ]);
+            }
+            reads
+        }
         "invalid-reply" => vec![(json!(["report-phase", ["current", []]]), Value::Null)],
         "active" => vec![
             (current.clone(), json!([0])),
@@ -83,6 +134,9 @@ fn report_checks(case: &str) {
         io::stdout().flush().unwrap();
     }
     assert!(lines.next().is_none(), "unexpected reader request");
+    if case == "extra-reply" {
+        println!("[]");
+    }
 }
 
 fn generation_pin() -> Vec<u8> {
@@ -133,20 +187,17 @@ fn report_pin(name: &str, args: &[&str], case: &str) {
             "--dir",
             dir,
         ] => {
-            assert!(matches!(case, "partial" | "restore"));
             let dir = Path::new(dir);
             assert!(dir.starts_with(env::var_os("RUNNER_TEMP").unwrap()));
             assert!(fs::read_dir(dir).unwrap().next().is_none());
-            let saved = if case == "partial" {
-                "b".repeat(40)
-            } else {
-                source.clone()
+            let saved = match case {
+                "array-pin" => json!(["", null]),
+                "empty-pin" => json!({"parent_run":null, "source":""}),
+                "partial" => json!({"parent_run":null, "source":"b".repeat(40)}),
+                "restore" => json!({"parent_run":null, "source":source}),
+                _ => panic!("unexpected pin download"),
             };
-            fs::write(
-                dir.join("selection.json"),
-                json!({"parent_run":null, "source":saved}).to_string(),
-            )
-            .unwrap();
+            fs::write(dir.join("selection.json"), saved.to_string()).unwrap();
             fs::File::create_new(case).unwrap();
             if case == "partial" {
                 eprintln!("incomplete Report download");
@@ -155,10 +206,17 @@ fn report_pin(name: &str, args: &[&str], case: &str) {
             return;
         }
         ["api", endpoint] if *endpoint == format!("repos/{REPO}/actions/artifacts/73/zip") => {
-            assert_eq!(case, "active");
+            assert!(matches!(case, "active" | "pending" | "stale"));
             io::stdout()
                 .write_all(&fs::read("generation.zip").unwrap())
                 .unwrap();
+            return;
+        }
+        ["api", "-H", "Accept: application/octet-stream", endpoint]
+            if *endpoint == format!("repos/{REPO}/releases/assets/3") =>
+        {
+            assert!(matches!(case, "pending" | "stale"));
+            print!("{}", owners(case));
             return;
         }
         ["api", "-H", "Accept: application/octet-stream", endpoint]
@@ -179,7 +237,7 @@ fn report_pin(name: &str, args: &[&str], case: &str) {
             let items = match case {
                 "lost" | "retry" => json!([{"name":"report-pin-backlog-97123", "expired":false}]),
                 "duplicate" => json!([pin, pin]),
-                "expired" | "partial" | "restore" => json!([pin]),
+                "expired" | "partial" | "restore" | "array-pin" | "empty-pin" => json!([pin]),
                 _ => panic!("unexpected pin inventory"),
             };
             json!({"artifacts":items})
@@ -197,7 +255,7 @@ fn report_pin(name: &str, args: &[&str], case: &str) {
         }
         "actions/workflows/cache-release-publish.yml/runs?branch=dev&status=in_progress&per_page=100"
         | "actions/runs/10"
-            if case == "active" =>
+            if matches!(case, "active" | "pending" | "stale") =>
         {
             let row = json!({"id":10,"run_attempt":1,"run_started_at":START,"status":"in_progress",
                 "conclusion":null,"path":".github/workflows/cache-release-publish.yml",
@@ -211,17 +269,42 @@ fn report_pin(name: &str, args: &[&str], case: &str) {
         }
         "actions/workflows/cache-release-publish.yml/runs?branch=dev&status=in_progress&per_page=100"
         | "actions/workflows/cache-release-publish.yml/runs?branch=dev&status=waiting&per_page=100"
-            if matches!(case, "active" | "empty-current" | "invalid-reply" | "retry") =>
+            if matches!(
+                case,
+                "active" | "pending" | "stale" | "empty-current" | "invalid-reply" | "retry"
+            ) =>
         {
             json!({"workflow_runs":[]})
         }
-        "actions/runs/10/artifacts?per_page=100" if case == "active" => {
+        "actions/runs/10/artifacts?per_page=100"
+            if matches!(case, "active" | "pending" | "stale") =>
+        {
             let bytes = generation_pin();
             let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
             fs::write("generation.zip", bytes).unwrap();
             json!({"artifacts":[{"name":"generation-pin-10","id":73,"expired":false,"digest":digest}]})
         }
-        "git/matching-refs/tags/lean-modules-" if case == "empty-backlog" => json!([]),
+        "git/matching-refs/tags/lean-modules-"
+            if matches!(case, "empty-backlog" | "extra-reply") =>
+        {
+            json!([])
+        }
+        "git/matching-refs/tags/lean-modules-" if matches!(case, "pending" | "stale") => {
+            json!([{"ref":format!("refs/tags/{tag}-report"),"object":{"type":"commit","sha":source}}])
+        }
+        _ if matches!(case, "pending" | "stale")
+            && path == format!("releases/tags/{tag}-report") =>
+        {
+            let bytes = owners(case);
+            json!({"tag_name":format!("{tag}-report"), "draft":false, "prerelease":false,
+                "assets":[{"id":3, "name":"report-compiler-owners-v1.json","state":"uploaded",
+                    "size":bytes.len(),"digest":format!("sha256:{:x}", Sha256::digest(bytes.as_bytes()))}]})
+        }
+        _ if matches!(case, "pending" | "stale")
+            && path == format!("git/matching-refs/tags/{tag}") =>
+        {
+            json!([])
+        }
         "git/matching-refs/tags/lean-modules-?per_page=100"
             if matches!(case, "empty-current" | "retry") =>
         {

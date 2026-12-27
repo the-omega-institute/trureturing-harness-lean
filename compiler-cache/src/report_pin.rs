@@ -319,7 +319,16 @@ pub(crate) mod runtime {
         if !file.symlink_metadata()?.is_file() {
             return Err("expected a regular Report selection".into());
         }
-        Ok(serde_json::from_slice(&fs::read(file)?)?)
+        decode_selection(&fs::read(file)?)
+    }
+
+    fn decode_selection(raw: &[u8]) -> PinResult<Selection> {
+        // Serde also accepts a struct as a positional array. A saved pin
+        // requires named fields. Decode directly to retain duplicate checks.
+        if !raw.trim_ascii_start().starts_with(b"{") {
+            return Err("Report selection must be a JSON object".into());
+        }
+        Ok(serde_json::from_slice(raw)?)
     }
 
     fn select(reads: &impl ReportReads, run: &Run<'_>) -> PinResult<(Selection, bool)> {
@@ -498,16 +507,17 @@ pub(crate) mod runtime {
         #[test]
         fn saved_selection_requires_both_fields() {
             for raw in [
+                r#"["",null]"#,
                 r#"{}"#,
                 r#"{"source":""}"#,
                 r#"{"source":"","parent_run":false}"#,
                 r#"{"source":"","source":"","parent_run":null}"#,
                 r#"{"source":"","parent_run":-1}"#,
             ] {
-                assert!(serde_json::from_str::<Selection>(raw).is_err());
+                assert!(decode_selection(raw.as_bytes()).is_err());
             }
             assert_eq!(
-                serde_json::from_str::<Selection>(r#"{"source":"","parent_run":null}"#).unwrap(),
+                decode_selection(br#" {"source":"","parent_run":null}"#).unwrap(),
                 Selection::default()
             );
         }

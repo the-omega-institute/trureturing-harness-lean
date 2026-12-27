@@ -849,18 +849,6 @@ fn main() -> ExitCode {
     {
         return module_publication::runtime::run(&args);
     }
-    if let [op, requested, observed] = args.as_slice() {
-        if op == "--match-approved-producer" {
-            return if publication_policy::approved_producer(
-                requested.as_encoded_bytes(),
-                observed.as_encoded_bytes(),
-            ) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-        }
-    }
     if args
         .first()
         .is_some_and(|arg| arg == "publish-candidate-v4")

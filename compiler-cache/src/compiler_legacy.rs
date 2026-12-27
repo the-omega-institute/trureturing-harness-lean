@@ -38,7 +38,7 @@ pub(crate) mod runtime {
     use crate::publication_policy::{commit_id, lowercase_hex};
     use serde::Deserialize;
     use serde_json::{Value, json};
-    use std::{collections::BTreeMap, ffi::OsStr, fs, process::ExitCode};
+    use std::collections::BTreeMap;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Rows = BTreeMap<String, Value>;
@@ -55,7 +55,6 @@ pub(crate) mod runtime {
         targets: Rows,
         modules: Rows,
         snapshots: Vec<Snapshot>,
-        confirmed: Volumes,
     }
     fn digest<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
         row[key]
@@ -103,7 +102,6 @@ pub(crate) mod runtime {
             targets,
             modules,
             snapshots,
-            ..
         } = req;
         if !commit_id(source.as_bytes()) {
             return Err("invalid legacy source".into());
@@ -182,22 +180,77 @@ pub(crate) mod runtime {
         }
         Ok(json!({"source":source,"targets":selected,"volumes":used}))
     }
+}
 
-    pub fn run(path: &OsStr) -> ExitCode {
-        let execute = || -> Result<Value> {
-            let mut req: Request = serde_json::from_slice(&fs::read(path)?)?;
-            let confirmed = std::mem::take(&mut req.confirmed);
-            select(req, |_| Ok(confirmed))
-        };
-        match execute() {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("legacy compiler inputs: {e}");
-                ExitCode::FAILURE
-            }
-        }
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn select_rechecks_prerequisites_after_confirmation() {
+    use serde_json::{Value, json};
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let va = "c".repeat(64);
+    let vb = "d".repeat(64);
+    let source = "f".repeat(40);
+    let module = json!({"plugin_input":false,"extra_builds":[]});
+    let targets = json!({"A":{"key":a,"deps":[]},"B":{"key":b,"deps":["A"]}});
+    let first =
+        json!({"key":a,"deps":[],"sha256":a,"volume":va,"paths":["A.olean"],"offset":0,"bytes":3});
+    let second = json!({"key":b,"deps":["A"],"sha256":b,"volume":vb,"paths":["B.olean"],"offset":0,"bytes":4});
+    let snap = json!({"targets":{"A":first,"B":second},"volumes":{va.clone():3,vb.clone():4}});
+    let input = json!({"source":source,"targets":targets,"modules":{"A":module,"B":module},"snapshots":[snap]});
+    let select = |request: &Value, available: Value| {
+        runtime::select(serde_json::from_value(request.clone()).unwrap(), |sizes| {
+            assert_eq!(json!(sizes), snap["volumes"]);
+            Ok(serde_json::from_value(available)?)
+        })
+        .unwrap()
+    };
+    let all = select(&input, snap["volumes"].clone());
+    assert_eq!(all["source"], source);
+    assert_eq!(all["targets"], snap["targets"]);
+    assert_eq!(all["volumes"], snap["volumes"]);
+    assert_eq!(select(&input, json!({vb.clone():4}))["targets"], json!({}));
+    assert_eq!(
+        select(&input, json!({va.clone():3,vb.clone():7}))["targets"],
+        json!({"A":first})
+    );
+    for (name, value) in [
+        ("plugin_input", json!(true)),
+        ("extra_builds", json!(["extra"])),
+    ] {
+        let mut req = input.clone();
+        req["modules"]["B"][name] = value;
+        assert_eq!(
+            select(&req, snap["volumes"].clone())["volumes"],
+            json!({va.clone():3})
+        );
     }
+    let mut changed = input.clone();
+    changed["targets"]["A"]["key"] = json!(b);
+    let missing = runtime::select(serde_json::from_value(changed.clone()).unwrap(), |sizes| {
+        assert!(sizes.is_empty());
+        Ok(sizes.clone())
+    })
+    .unwrap();
+    assert_eq!(missing["targets"], json!({}));
+    let mut duplicate = input.clone();
+    duplicate["snapshots"] = json!([snap, snap]);
+    assert_eq!(select(&duplicate, snap["volumes"].clone()), all);
+    let reject = |request| {
+        assert!(
+            runtime::select(serde_json::from_value(request).unwrap(), |_| panic!(
+                "invalid input reached confirmation"
+            ))
+            .is_err()
+        );
+    };
+    for (field, v) in [("sha256", json!(b)), ("paths", json!(["other.olean"]))] {
+        let mut req = duplicate.clone();
+        req["snapshots"][1]["targets"]["A"][field] = v;
+        reject(req);
+    }
+    duplicate["snapshots"][1]["volumes"][&va] = json!(30);
+    reject(duplicate);
+    changed["targets"]["A"]["deps"] = json!(["B"]);
+    reject(changed);
 }

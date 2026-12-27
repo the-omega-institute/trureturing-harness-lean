@@ -689,10 +689,12 @@ pub mod runtime {
         Ok((data, interface))
     }
 
-    pub fn run(args: &[OsString]) -> ExitCode {
-        match targets(args) {
-            Ok(v) => {
-                println!("{v}");
+    pub fn run() -> ExitCode {
+        match targets(&[]) {
+            Ok(mut data) => {
+                let output =
+                    Value::from_iter(["modules", "targets"].map(|name| (name, data[name].take())));
+                println!("{output}");
                 ExitCode::SUCCESS
             }
             Err(e) => {

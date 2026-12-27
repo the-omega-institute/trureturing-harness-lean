@@ -73,7 +73,7 @@ pub mod runtime {
         fs,
         io::{self, Seek, Write},
         path::{Component, Path, PathBuf},
-        process::{Command, ExitCode, Output, Stdio},
+        process::{Command, Output, Stdio},
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -584,24 +584,9 @@ pub mod runtime {
         Ok(data.imports)
     }
 
-    pub(crate) fn graph(args: &[OsString]) -> Result<(Value, PathBuf)> {
-        graph_for(args, false)
-    }
-
     pub(crate) fn graph_for(args: &[OsString], planning: bool) -> Result<(Value, PathBuf)> {
         let inv = inventory(planning)?;
-        let requested: Option<Vec<String>> = if args.is_empty() {
-            None
-        } else {
-            Some(
-                args.iter()
-                    .map(|a| a.to_str().map(str::to_owned).ok_or("invalid root"))
-                    .collect::<std::result::Result<_, _>>()?,
-            )
-        };
-        let roots: Names = if let Some(names) = &requested {
-            names.iter().cloned().collect()
-        } else {
+        let roots: Names = if args.is_empty() {
             inv.modules
                 .keys()
                 .filter(|name| {
@@ -609,6 +594,10 @@ pub mod runtime {
                 })
                 .cloned()
                 .collect()
+        } else {
+            args.iter()
+                .map(|a| a.to_str().map(str::to_owned).ok_or("invalid root"))
+                .collect::<std::result::Result<_, _>>()?
         };
         for root in &roots {
             if !inv.modules.contains_key(root) {
@@ -618,7 +607,7 @@ pub mod runtime {
         let mut graph = BTreeMap::new();
         let mut external = BTreeMap::new();
         let mut pending = roots.clone();
-        let mut seen = roots.clone();
+        let mut seen = roots;
         while !pending.is_empty() {
             let wave: Vec<_> = std::mem::take(&mut pending).into_iter().collect();
             for batch in wave.chunks(batch_size(wave.len())) {
@@ -651,22 +640,8 @@ pub mod runtime {
             }
         }
         Ok((
-            json!({"modules":inv.modules,"release_roots":inv.release_roots,"requested":requested,
-            "roots":roots,"graph":graph,"external":external}),
+            json!({"modules":inv.modules,"graph":graph,"external":external}),
             inv.config_dir,
         ))
-    }
-
-    pub fn run(args: &[OsString]) -> ExitCode {
-        match graph(args) {
-            Ok((data, _)) => {
-                println!("{data}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

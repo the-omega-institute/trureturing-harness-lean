@@ -72,11 +72,6 @@ verus_exec! {
         group && assembly && (!report || key)
     }
 
-    fn reusable_layout(compiler: bool, report: bool, historical: bool, addressed: bool, schema: bool) -> (accepted: bool)
-        ensures accepted == (schema && addressed && (compiler || (report && !historical))),
-    {
-        schema && addressed && (compiler || (report && !historical))
-    }
 
 }
 
@@ -421,52 +416,6 @@ pub mod runtime {
         }
         check_plan(plan, &index)?;
         Ok(wire_json(&index)?.into_bytes())
-    }
-
-    pub fn module_index(args: &[OsString], reuse: bool) -> ExitCode {
-        fn execute(args: &[OsString], reuse: bool) -> Result<()> {
-            let [plan, path] = args else {
-                return Err(if reuse {
-                    "usage: reuse-module-index PLAN INDEX"
-                } else {
-                    "usage: assemble-module-index PLAN PARTIALS"
-                }
-                .into());
-            };
-            let plan: Value = serde_json::from_slice(&std::fs::read(plan)?)?;
-            let report = plan["kind"] == "report";
-            let addressed = addressed_tag(
-                field(&plan, "version")?.as_bytes(),
-                field(&plan, "source")?.as_bytes(),
-                report,
-            );
-            if !reusable_layout(
-                plan["kind"] == "compiler",
-                report,
-                truthy(&plan["historical_index"]),
-                addressed,
-                plan["schema"] == SCHEMA,
-            ) {
-                return Err("invalid staged publication plan identity".into());
-            }
-            let bytes = std::fs::read(path)?;
-            let data: Value = serde_json::from_slice(&bytes)?;
-            let bytes = if reuse {
-                check_plan(&plan, &data)?;
-                bytes
-            } else {
-                assemble(&plan, &data)?
-            };
-            io::stdout().lock().write_all(&bytes)?;
-            Ok(())
-        }
-        match execute(args, reuse) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        }
     }
 
     pub(crate) fn check_plan(plan: &Value, index: &Value) -> Result<()> {

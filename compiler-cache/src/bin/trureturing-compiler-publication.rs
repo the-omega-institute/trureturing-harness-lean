@@ -1023,12 +1023,6 @@ fn main() -> ExitCode {
     }
     if args
         .first()
-        .is_some_and(|arg| arg == "recover-module-receipts")
-    {
-        return module_promotion::runtime::recover(&args[1..]);
-    }
-    if args
-        .first()
         .is_some_and(|command| command == "read-published-index")
     {
         return module_promotion::runtime::read_baseline(&args[1..]);
@@ -1062,15 +1056,6 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|arg| arg == "stage-module-index") {
         return module_promotion::runtime::stage(&args[1..]);
-    }
-    if args.first().is_some_and(|arg| arg == "reuse-module-index") {
-        return staged_compiler::runtime::module_index(&args[1..], true);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "assemble-module-index")
-    {
-        return staged_compiler::runtime::module_index(&args[1..], false);
     }
     if args
         .first()

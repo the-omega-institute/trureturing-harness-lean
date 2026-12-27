@@ -2403,14 +2403,6 @@ pub mod runtime {
             ))
     }
 
-    fn recover_bytes(args: &[OsString]) -> Result<Vec<u8>> {
-        let [path] = args else {
-            return Err("usage: recover-module-receipts PLAN".into());
-        };
-        let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
-        Ok(serde_json::to_vec(&recover_rows(&plan)?)?)
-    }
-
     #[derive(Default)]
     pub(crate) struct Catalogs(BTreeMap<String, Option<BTreeMap<String, Value>>>);
 
@@ -2625,17 +2617,6 @@ pub mod runtime {
             }
         }
         Ok(serde_json::to_value(receipts)?)
-    }
-
-    pub fn recover(args: &[OsString]) -> ExitCode {
-        use std::io::Write;
-        match recover_bytes(args).and_then(|data| Ok(std::io::stdout().lock().write_all(&data)?)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 
     pub(crate) fn load_splits(plan: &Value) -> Result<BTreeMap<String, Value>> {

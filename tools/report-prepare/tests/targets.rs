@@ -8,6 +8,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, FileExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output};
@@ -273,15 +274,6 @@ fn host(f: &Fixture) {
         assert!(out.stdout.is_empty());
         assert_eq!(out.stderr, b"out 1\nout 2\nerr\n");
     }
-    for args in [
-        &[][..],
-        &["--targets"],
-        &["--targets", ""],
-        &["--unexpected", "a"],
-        &["--targets", "a", "b"],
-    ] {
-        f.run(f.command().args(args), 64, "");
-    }
     f.run(
         f.command()
             .args(["--targets", "  "])
@@ -292,11 +284,47 @@ fn host(f: &Fixture) {
     );
 }
 
+fn usage(f: &Fixture) {
+    let reject = |cmd: &mut Command| {
+        let out = f.run(cmd, 64, "");
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, b"usage: trureturing-report-prepare --targets ROOTS | compile-scope-with-writer --targets ROOTS | produce-scoped-report ROOTS ABS_BATCH\n");
+    };
+    let writer = "compile-scope-with-writer";
+    let produce = "produce-scoped-report";
+    for args in [
+        &[][..],
+        &["--targets"],
+        &["--targets", ""],
+        &["--targetS", ROOTS],
+        &["--targets", ROOTS, ""],
+        &[writer, "--targets"],
+        &[writer, "--targetS", ROOTS],
+        &[writer, "--targets", ""],
+        &[writer, "--targets", ROOTS, "extra"],
+        &[produce, ROOTS],
+        &[produce, "", "batch"],
+        &[produce, ROOTS, ""],
+        &[produce, ROOTS, "batch", ""],
+    ] {
+        reject(f.command().args(args));
+    }
+    let opaque = std::ffi::OsStr::from_bytes(b"\xff");
+    reject(f.command().arg(opaque).arg(ROOTS));
+    reject(f.command().arg(writer).arg(opaque).arg(ROOTS));
+    // Non-UTF-8 roots pass dispatch and reach the normal producer check.
+    let out = f.run(f.command().arg("--targets").arg(opaque), 2, "");
+    assert!(out
+        .stderr
+        .starts_with(b"lean-report build: missing prebuilt Lean producer DLL:"));
+}
+
 fn main() {
     if env::var_os("PREPARE_SHIM").is_some() {
         return shim();
     }
     let f = Fixture::new();
+    usage(&f);
     frozen(&f);
     host(&f);
     println!(

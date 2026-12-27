@@ -1,5 +1,78 @@
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+pub enum Command<'a> {
+    Prepare(&'a [u8]),
+    Compile(&'a [u8]),
+    Produce(&'a [u8], &'a [u8]),
+    Usage(i32),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == (arg@ == spelling@)))]
+fn word(arg: &[u8], spelling: &[u8]) -> bool {
+    if arg.len() != spelling.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= arg.len(), spelling.len() == arg.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] arg@[j] == spelling@[j],
+        decreases arg.len() - i,
+    ))]
+    while i < arg.len() {
+        if arg[i] != spelling[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(arg@ =~= spelling@); }
+    true
+}
+
+// Only command words have a prescribed spelling. Roots and paths are opaque OS bytes.
+#[cfg_attr(verus_keep_ghost, verus_spec(command => ensures
+    (command is Prepare) == (args.len() == 2
+        && args@[0]@ == "--targets".spec_bytes() && args@[1].len() > 0),
+    (command is Compile) == (args.len() == 3
+        && args@[0]@ == "compile-scope-with-writer".spec_bytes()
+        && args@[1]@ == "--targets".spec_bytes() && args@[2].len() > 0),
+    (command is Produce) == (args.len() == 3
+        && args@[0]@ == "produce-scoped-report".spec_bytes()
+        && args@[1].len() > 0 && args@[2].len() > 0),
+    match command {
+        Command::Prepare(roots) => roots == args@[1],
+        Command::Compile(roots) => roots == args@[2],
+        Command::Produce(roots, batch) => roots == args@[1] && batch == args@[2],
+        Command::Usage(code) => code == 64,
+    },
+))]
+pub fn command<'a>(args: &[&'a [u8]]) -> Command<'a> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("compile-scope-with-writer");
+        reveal_strlit("produce-scoped-report");
+        assert("compile-scope-with-writer".is_ascii());
+        assert("produce-scoped-report".is_ascii());
+        vstd::string::is_ascii_spec_bytes("compile-scope-with-writer");
+        vstd::string::is_ascii_spec_bytes("produce-scoped-report");
+        assert("compile-scope-with-writer".spec_bytes().len() != "produce-scoped-report".spec_bytes().len());
+    }
+    if args.len() == 2 && word(args[0], "--targets".as_bytes()) && !args[1].is_empty() {
+        return Command::Prepare(args[1]);
+    }
+    if args.len() == 3 && !args[2].is_empty() {
+        if word(args[0], "compile-scope-with-writer".as_bytes())
+            && word(args[1], "--targets".as_bytes())
+        {
+            return Command::Compile(args[2]);
+        }
+        if word(args[0], "produce-scoped-report".as_bytes()) && !args[1].is_empty() {
+            return Command::Produce(args[1], args[2]);
+        }
+    }
+    Command::Usage(64)
+}
 
 pub enum Route {
     Host,

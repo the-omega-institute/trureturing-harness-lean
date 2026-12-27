@@ -1,4 +1,4 @@
-//! Compact JSON encoding for compiler publication and checkpoints.
+//! Compact JSON encoding for compiler publication.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 

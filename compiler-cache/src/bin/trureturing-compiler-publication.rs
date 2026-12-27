@@ -91,19 +91,6 @@ mod write_snapshot;
 #[path = "../observer_io.rs"]
 mod observer_io;
 
-#[path = "../checkpoint.rs"]
-mod checkpoint;
-#[path = "../checkpoint_archive.rs"]
-mod checkpoint_archive;
-#[path = "../checkpoint_binding.rs"]
-mod checkpoint_binding;
-#[path = "../checkpoint_index.rs"]
-mod checkpoint_index;
-#[path = "../checkpoint_layout.rs"]
-mod checkpoint_layout;
-#[path = "../checkpoint_pack.rs"]
-mod checkpoint_pack;
-
 #[path = "../catalog_rate.rs"]
 mod catalog_rate;
 
@@ -1178,12 +1165,6 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "check-staged-compiler")
     {
         return staged_compiler::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "checkpoint-pack" || arg == "checkpoint-restore")
-    {
-        return checkpoint::runtime::run(&args);
     }
     if args.first().is_some_and(|arg| arg == "probe-producer") {
         return probe_producer(&args[1..]).unwrap_or_else(|error| {

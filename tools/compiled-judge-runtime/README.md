@@ -30,9 +30,9 @@ The launcher returns the driver's exit code, using 128 plus the signal number fo
 
 For the [#787 locked build](https://github.com/the-omega-institute/trureturing-harness-lean/issues/787), the Rust packager upgrades YamlDotNet from 16.3.0 to 18.1.2 only in the private copy of `Directory.Packages.props` and the Engine and Lean locks. It verifies the original files and the three resulting SHA-256 digests against the pinned inputs and Tools `3015b12a`. Frozen workspace sources and locks stay unchanged.
 
-Issued builds use fresh NuGet package and HTTP caches. Offline Git builds use the configured local caches. Both keep NuGet audit and locked restore enabled and check the package archive, published DLL and dependency manifest before creating the archive.
+All builds use fresh NuGet package and HTTP caches. They keep NuGet audit and locked restore enabled and check the package archive, published DLL and dependency manifest before creating the archive.
 
-The workflow uses Rust 1.95.0, Python 3.12.10 and .NET SDK 10.0.103. For local replay, set `RUNNER_TEMP` to an absolute path to a private temporary directory. Set `PLATFORM` to `linux-x86_64`, `linux-aarch64` or `macos-aarch64` for the build host. Place these two files in a fresh `$RUNNER_TEMP/issued-runtime` directory with their original names.
+The workflow uses Rust 1.95.0, Python 3.12.10 and .NET SDK 10.0.103. For a local build, set `RUNNER_TEMP` to an absolute path to a private temporary directory. Set `PLATFORM` to `linux-x86_64`, `linux-aarch64` or `macos-aarch64` for the build host. Place these two files in a fresh `$RUNNER_TEMP/issued-runtime` directory with their original names.
 
 - [Lean #777](https://github.com/the-omega-institute/trureturing-harness-lean/releases/tag/compiled-judge-runtime-v0.1.0-alpha.63.pr.777) supplies `trureturing-compiled-judge-runtime-$PLATFORM.tar.gz` from `b17be3f00d40781736739d10bdb50577d9cbadce`.
 - [Scribe FILEMAP alpha.1](https://github.com/the-omega-institute/trureturing-harness-scribe/releases/tag/scribe-filemap-v0.1.0-alpha.1) supplies `trureturing-scribe.tar.gz` from `13537bd6ab4953111cfe6e60b38a14d3b277bbbb`.
@@ -41,7 +41,7 @@ The Rust packager must verify both archive SHA-256 digests. The 174 files in `ma
 
 For [#836](https://github.com/the-omega-institute/trureturing-harness-lean/issues/836), place the matching [#633 archive](https://github.com/the-omega-institute/trureturing-harness-lean/releases/tag/compiled-judge-runtime-v0.1.0-alpha.50.pr.633) and the same Scribe archive in a separate `$RUNNER_TEMP/restore-runtime` directory. Copy its executable into that directory with the original name and executable mode. The restore package needs the original `restore-compilers` command and all three private readers. Its managed build uses the frozen `46ede580` fetcher. Only the generic build applies the reader patch.
 
-Run from the repository root. The package tests also need the restore inputs described below. For a local test without release archives, omit `-- --include-ignored` and leave the fixture variables unset. The test report will mark the release replay as ignored.
+Run from the repository root. The package tests also need the restore inputs described above. For a local test without release archives, omit `-- --include-ignored` and leave the fixture variables unset. The test report will mark the release archive checks as ignored.
 
 ```sh
 export CARGO_TARGET_DIR="$RUNNER_TEMP/compiled-judge-runtime-target"
@@ -63,16 +63,11 @@ TRURETURING_RUNTIME_ISSUER="restore633/$PLATFORM" "$CARGO_TARGET_DIR/release/pac
   "$restore" "$restore/trureturing-compiled-judge-runtime" "$RUNNER_TEMP/restore-$PLATFORM.tar.gz"
 ```
 
-For explicit offline source replay, leave `TRURETURING_RUNTIME_ISSUER` unset and use the original three arguments. The local Tools Git repository must contain the shared snapshot `46ede580147cee8cf0cf0f717e274ee7b7e017a7`, Make launcher `beac0d256a8e748a1ec0ea8e37c4840190463162`, cache drivers `50ebb299a24d9f9b46ba2c280def6783ae619cb4`, archive reader `cce70baf8f653afdac1bd832a5c7ccbb2ea0999d` and PR facets reader `e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4`. Offline publication also requires the SDK and locked dependencies locally. Use a new output path for each invocation.
-
-```sh
-env -u TRURETURING_RUNTIME_ISSUER "$CARGO_TARGET_DIR/release/package-runtime" \
-  /absolute/tools-git "$binary" "$RUNNER_TEMP/replay-$PLATFORM.tar.gz"
-```
+Set `TRURETURING_RUNTIME_ISSUER` for each invocation. The packager accepts a supported platform alone or with the `restore633/` or `profiles/` prefix. A missing or invalid selector fails before staging. Use a new output path for each invocation. The build reads the pinned archives directly. The Tools URL and revision identifiers in `provenance.json` describe their source history.
 
 The archive has a flat root with `trureturing-compiled-judge-runtime`, `runtime-files.txt`, `provenance.json`, the public Make launcher, and the 181 pinned source files under `tools/` and `LICENSE`. The 39 framework-dependent .NET publish files are under `managed/`. Keep the root layout and install .NET 10 on the host. The host supplies Bash, Git, Make, Python, its pinned Reg and Elan tools, and normal Lake compiler dependencies or caches. The original capacity fixture also requires the packaged `tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs`.
 
-The workflow packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against an extracted archive, use the following command.
+Before publication the Rust packager reads each completed archive and checks that it contains exactly one regular launcher with mode `0755` and the expected bytes. The workflow treats the original restore and profile launchers as data. It packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against an extracted archive, use the following command.
 
 ```sh
 COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \

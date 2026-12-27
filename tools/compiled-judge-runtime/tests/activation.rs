@@ -20,11 +20,6 @@ fn activation_expectations() {
 }
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn packager() -> &'static str {
-    include_str!("../package.py")
-}
-
-#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn report_bootstrap() -> &'static str {
     include_str!("../restore_pr_reports.py")
 }
@@ -581,45 +576,6 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             }
             _ => panic!("unexpected invocation {name}"),
         }
-    }
-
-    // Run the actual Python archive writer with ordinary fixture files. External
-    // Git and dotnet are only used by the separately registered packaging workflow.
-    fn packed_layout() {
-        let temp = tempfile::tempdir().unwrap();
-        let src = temp.path().join("package.py");
-        fs::write(&src, super::packager()).unwrap();
-        let payload = temp.path().join("payload");
-        fs::create_dir_all(payload.join("managed")).unwrap();
-        fs::write(payload.join(RUNTIME), b"native").unwrap();
-        fs::set_permissions(payload.join(RUNTIME), fs::Permissions::from_mode(0o750)).unwrap();
-        fs::write(payload.join("managed/logic.dll"), b"fixture").unwrap();
-        let status = Command::new("python3")
-            .args([
-                "-I",
-                "-B",
-                "-c",
-                r#"
-from pathlib import Path
-import runpy, sys, tarfile
-root = Path(sys.argv[1])
-write = runpy.run_path(str(root / 'package.py'))['package']
-first, second = root / 'first.tgz', root / 'second.tgz'
-for dest in (first, second):
-    write(root / 'payload', dest)
-assert first.read_bytes() == second.read_bytes()
-with tarfile.open(first) as archive:
-    assert archive.getnames() == ['managed/logic.dll', 'trureturing-compiled-judge-runtime']
-    for entry, expected, mode in zip(archive, [b'fixture', b'native'], [0o644, 0o755]):
-        assert entry.isfile() and entry.mode == mode
-        assert entry.mtime == entry.uid == entry.gid == 0
-        assert archive.extractfile(entry).read() == expected
-"#,
-            ])
-            .arg(temp.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
     }
 
     fn cold_warm_clean() {
@@ -3354,7 +3310,6 @@ for line in sys.stdin:
             return;
         }
         for test in [
-            packed_layout,
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,

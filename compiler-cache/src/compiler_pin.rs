@@ -188,6 +188,17 @@ pub(crate) mod runtime {
         Ok(false)
     }
 
+    pub(crate) fn dev_tip(reads: &impl Reads) -> PinResult<String> {
+        let branch = reads.api("branches/dev")?;
+        let tip = branch["commit"]["sha"]
+            .as_str()
+            .ok_or("missing dev commit")?;
+        if !protected_tip(branch["protected"] == true, tip.as_bytes()) {
+            return Err("expected the protected dev tip".into());
+        }
+        Ok(tip.to_owned())
+    }
+
     fn plan(reads: &impl Reads, run: &Run<'_>, name: &str) -> PinResult<(Start, String)> {
         let mut any = false;
         let mut matching = 0;
@@ -204,13 +215,7 @@ pub(crate) mod runtime {
                 }
             }
         }
-        let branch = reads.api("branches/dev")?;
-        let tip = branch["commit"]["sha"]
-            .as_str()
-            .ok_or("missing dev commit")?;
-        if !protected_tip(branch["protected"] == true, tip.as_bytes()) {
-            return Err("expected the protected dev tip".into());
-        }
+        let tip = dev_tip(reads)?;
         let work = run.retry && (any || prior_work(reads, run.id)?);
         Ok((
             start(
@@ -220,7 +225,7 @@ pub(crate) mod runtime {
                 run.workflow.as_bytes(),
                 tip.as_bytes(),
             ),
-            tip.to_owned(),
+            tip,
         ))
     }
 
@@ -236,7 +241,7 @@ pub(crate) mod runtime {
 
     // The runner consumes the step's command file even after a failed step.
     // Keep any earlier outputs and retract an incomplete set of pin fields.
-    fn append(output: &mut fs::File, fields: &str) -> std::io::Result<()> {
+    pub(crate) fn append(output: &mut fs::File, fields: &str) -> std::io::Result<()> {
         let prior = output.metadata()?.len();
         if let Err(error) = output.write_all(fields.as_bytes()) {
             output.set_len(prior)?;

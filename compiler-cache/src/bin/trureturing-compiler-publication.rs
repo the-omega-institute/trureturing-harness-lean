@@ -55,6 +55,8 @@ mod compiler_receipts;
 mod pin_selection;
 #[path = "../pin_transport.rs"]
 mod pin_transport;
+#[path = "../report_publication.rs"]
+mod report_publication;
 
 #[path = "../compiler_archive.rs"]
 mod compiler_archive;
@@ -752,6 +754,14 @@ fn run(args: &[OsString]) -> Result<Value> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, source] = args.as_slice() {
+        if command == "require-compiler-release" {
+            return report_publication::runtime::run(report_publication::Check::Compiler, source);
+        }
+        if command == "confirm-report" {
+            return report_publication::runtime::run(report_publication::Check::Report, source);
+        }
+    }
     if matches!(args.as_slice(), [cmd] if cmd == "pin-compiler") {
         return compiler_pin::runtime::run();
     }

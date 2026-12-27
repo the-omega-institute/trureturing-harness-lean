@@ -70,6 +70,28 @@ mod installed {
                 .unwrap();
             assert!(status.success(), "{script}: {status}");
         }
+
+        fn pin_command(&self) -> Command {
+            let commands = env::var_os("REPLAY_COMMANDS").expect("set REPLAY_COMMANDS");
+            let bin = self.0.join("bin");
+            let temp = self.0.join("runner temp");
+            fs::create_dir(&bin).unwrap();
+            fs::create_dir(&temp).unwrap();
+            for name in ["git", "gh"] {
+                std::os::unix::fs::symlink(&commands, bin.join(name)).unwrap();
+            }
+            let mut cmd = Command::new(publication());
+            cmd.current_dir(&self.0)
+                .env_clear()
+                .env("PATH", bin)
+                .env("RUNNER_TEMP", temp)
+                .env("GITHUB_OUTPUT", self.0.join("output"))
+                .env("GITHUB_WORKSPACE", &self.0)
+                .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
+                .env("GITHUB_SERVER_URL", "https://github.com")
+                .env("GH_TOKEN", "local-fixture");
+            cmd
+        }
     }
 
     impl Drop for Drivers {
@@ -110,8 +132,6 @@ mod installed {
     fn compiler_pin() {
         use std::time::{Duration, Instant};
 
-        let commands = env::var_os("REPLAY_COMMANDS").expect("set REPLAY_COMMANDS");
-        let binary = publication();
         let [published, oldest, preferred, tip] = ["a", "b", "c", "d"].map(|s| s.repeat(40));
         let publish = "upload=true";
         let prior = "x=1\n";
@@ -142,28 +162,13 @@ mod installed {
             };
             let dir = Drivers::stage(case, &[("output", prior.as_bytes())]);
             let root = &dir.0;
-            let bin = root.join("bin");
             let temp = root.join("runner temp");
             let output = root.join("output");
-            fs::create_dir(&bin).unwrap();
-            fs::create_dir(&temp).unwrap();
-            for name in ["git", "gh"] {
-                std::os::unix::fs::symlink(&commands, bin.join(name)).unwrap();
-            }
-            let mut cmd = Command::new(&binary);
+            let mut cmd = dir.pin_command();
             cmd.arg("pin-compiler")
-                .current_dir(root)
-                .env_clear()
-                .env("PATH", bin)
-                .env("RUNNER_TEMP", &temp)
-                .env("GITHUB_OUTPUT", &output)
-                .env("GITHUB_WORKSPACE", root)
-                .env("GITHUB_REPOSITORY", "the-omega-institute/trureturing")
-                .env("GITHUB_SERVER_URL", "https://github.com")
                 .env("GITHUB_WORKFLOW_SHA", workflow)
                 .env("GITHUB_RUN_ID", "97123")
                 .env("GITHUB_RUN_ATTEMPT", attempt.to_string())
-                .env("GH_TOKEN", "local-fixture")
                 .env("COMPILER_RESUME_SOURCE", resume)
                 .env(
                     "PIN_CASE",
@@ -237,7 +242,7 @@ mod installed {
             );
             assert_eq!(root.join("download").exists(), downloaded, "{case}");
             if case == "short-output" {
-                let mut retry = Command::new(&binary);
+                let mut retry = Command::new(cmd.get_program());
                 retry
                     .args(cmd.get_args())
                     .current_dir(root)
@@ -258,5 +263,83 @@ mod installed {
                 assert!(fs::read_dir(&temp).unwrap().next().is_none());
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires the installed compiler and staged replay commands"]
+    fn report_publication() {
+        use std::time::{Duration, Instant};
+
+        let check = |command: &str, cases: &[(&str, bool, &str)]| {
+            // Retry in the same workspace with the original Actions output intact.
+            let dir = Drivers::stage(command, &[("output", b"x=1\n")]);
+            let mut cmd = dir.pin_command();
+            cmd.arg(command).arg("a".repeat(40));
+            let reads = dir.0.join("reads");
+            for &(case, success, expected) in cases {
+                fs::write(&reads, "").unwrap();
+                cmd.env("PIN_CASE", case);
+                let until = Instant::now() + Duration::from_secs(15);
+                let out = operation_budget::output_until(&mut cmd, until).unwrap();
+                if let Ok(error) = fs::read_to_string(dir.0.join("unexpected")) {
+                    panic!("{case}: {error}");
+                }
+                assert_eq!(
+                    fs::read_to_string(&reads).unwrap().trim(),
+                    expected,
+                    "{case}: {out:?}"
+                );
+                assert_eq!(
+                    out.status.code(),
+                    Some(if success { 0 } else { 1 }),
+                    "{case}: {out:?}"
+                );
+                assert!(out.stdout.is_empty(), "{case}: {out:?}");
+                assert_eq!(out.stderr.is_empty(), success, "{case}: {out:?}");
+                let output = if success && command == "require-compiler-release" {
+                    "x=1\nready=true\n"
+                } else {
+                    "x=1\n"
+                };
+                assert_eq!(
+                    fs::read_to_string(dir.0.join("output")).unwrap(),
+                    output,
+                    "{case}"
+                );
+                assert!(
+                    fs::read_dir(dir.0.join("runner temp"))
+                        .unwrap()
+                        .next()
+                        .is_none(),
+                    "{case}"
+                );
+            }
+        };
+        let history = "branch compare history";
+        let refs = format!("{history} refs");
+        let release = format!("{refs} release");
+        let marker = format!("{release} marker");
+        let index = format!("{marker} index");
+        check(
+            "require-compiler-release",
+            &[
+                ("compiler-off-chain", false, history),
+                ("compiler-legacy", false, &index),
+                ("compiler-ready", true, &index),
+            ],
+        );
+        check(
+            "confirm-report",
+            &[
+                ("report-unprotected", false, "branch"),
+                ("report-prefix", false, &refs),
+                ("report-staged", false, &release),
+                ("report-foreign-compiler", false, &index),
+                ("report-conflict", false, &marker),
+                ("report-receipt", true, &index),
+                ("report-marker", true, &index),
+                ("report-verified", true, &index),
+            ],
+        );
     }
 }

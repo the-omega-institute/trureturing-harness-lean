@@ -1,8 +1,8 @@
-//! A protected first-parent chain D -> C -> B -> A. A is published.
-//! B and C acquire unfinished plans between the two tag listings.
+//! Compiler pinning walks D -> C -> B -> A, with A published and new plans
+//! at B and C on the second listing. Exact release checks request A directly.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, fs, io, path::Path, process};
+use std::{env, fs, io, io::Write, path::Path, process};
 
 const REPO: &str = "the-omega-institute/trureturing";
 const PIN: &str = "generation-pin-97123";
@@ -11,18 +11,99 @@ fn commit(id: usize) -> String {
     ["a", "b", "c", "d"][id - 1].repeat(40)
 }
 
-fn asset(id: usize) -> String {
+fn asset(id: usize, case: &str) -> String {
     let source = commit(id);
-    json!({
+    let mut index = json!({
         "kind": "compiler", "schema": "lean-module-shards-v1",
         "version": format!("lean-modules-{source}"), "source": source,
+    });
+    if case == "compiler-legacy" {
+        index.as_object_mut().unwrap().remove("kind");
+    } else if case.starts_with("report-") {
+        index["kind"] = json!("report");
+        index["version"] = json!(format!("lean-modules-{source}-report"));
+        let compiler = if case == "report-foreign-compiler" {
+            commit(2)
+        } else {
+            source
+        };
+        index["compiler_version"] = json!(format!("lean-modules-{compiler}"));
+    }
+    index.to_string()
+}
+
+fn uploaded(id: usize, name: &str, label: &str, data: &str) -> Value {
+    json!({
+        "id": id, "name": name, "label": label, "state": "uploaded",
+        "size": data.len(), "digest": format!("sha256:{:x}", Sha256::digest(data.as_bytes())),
     })
-    .to_string()
+}
+
+fn record(step: &str) {
+    let mut log = fs::OpenOptions::new().append(true).open("reads").unwrap();
+    write!(log, "{step} ").unwrap();
+}
+
+fn publication(path: &str, case: &str) -> Value {
+    let source = commit(1);
+    let suffix = if case.starts_with("report-") {
+        "-report"
+    } else {
+        ""
+    };
+    let tag = format!("lean-modules-{source}{suffix}");
+    if path == "branches/dev" {
+        record("branch");
+        return api(path, case);
+    }
+    if path == format!("compare/{source}...{}?per_page=1", commit(4)) {
+        record("compare");
+        return api(path, case);
+    }
+    if path == format!("git/matching-refs/tags/{tag}") {
+        record("refs");
+        let extra = if case == "report-prefix" {
+            "-other"
+        } else {
+            ""
+        };
+        return json!([{"ref":format!("refs/tags/{tag}{extra}"),
+            "object":{"type":"commit","sha":source}}]);
+    }
+    if path == format!("git/matching-refs/heads/lean-modules-published{suffix}") {
+        record("marker");
+        if case == "report-marker" {
+            return json!([{"ref":"refs/heads/lean-modules-published-report",
+                "object":{"type":"commit","sha":source}}]);
+        }
+        return json!([]);
+    }
+    assert_eq!(path, format!("releases/tags/{tag}"));
+    record("release");
+    let (name, label) = match case {
+        "report-staged" => ("candidate-index.json", ""),
+        "report-receipt" | "report-marker" => ("index.json", ""),
+        _ if suffix.is_empty() => ("index.json", "verified-compiler-index"),
+        _ => ("index.json", "verified-report-index"),
+    };
+    let index = uploaded(1, name, label, &asset(1, case));
+    let mut assets = vec![index];
+    if matches!(case, "report-conflict" | "report-receipt") {
+        // A verified label must not mask an equally sized receipt for another index.
+        let mut receipt = json!({"index_digest":assets[0]["digest"], "version":tag});
+        if case == "report-conflict" {
+            receipt["index_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        }
+        assets.push(uploaded(2, "published.json", "", &receipt.to_string()));
+    }
+    json!({"tag_name":tag, "draft":false, "prerelease":false, "assets":assets})
 }
 
 fn api(path: &str, case: &str) -> Value {
     match path {
-        "branches/dev" => json!({"protected":true, "commit":{"sha":commit(4)}}),
+        "branches/dev" => {
+            json!({"protected":case != "report-unprotected", "commit":{"sha":commit(4)}})
+        }
         "actions/runs/97123/artifacts?per_page=100" => {
             if matches!(case, "lost" | "queued") {
                 return json!({"artifacts":[]});
@@ -72,13 +153,9 @@ fn api(path: &str, case: &str) -> Value {
             } else {
                 ("compiler-plan-v2.json", "")
             };
-            let data = asset(id);
             json!({
                 "tag_name": tag, "draft": false, "prerelease": false,
-                "assets": [{
-                    "id": id, "name": name, "label": label, "state": "uploaded",
-                    "size": data.len(), "digest": format!("sha256:{:x}", Sha256::digest(data.as_bytes())),
-                }],
+                "assets": [uploaded(id, name, label, &asset(id, case))],
             })
         }
         _ => {
@@ -97,6 +174,7 @@ pub fn run(name: &str, args: &[&str]) {
     }));
     assert_eq!(io::read_to_string(io::stdin()).unwrap(), "");
     let case = env::var("PIN_CASE").unwrap();
+    let exact = case.starts_with("compiler-") || case.starts_with("report-");
     let temp = env::var_os("RUNNER_TEMP").unwrap();
     let scratch = |dir: &str| {
         let path = Path::new(dir);
@@ -119,19 +197,26 @@ pub fn run(name: &str, args: &[&str]) {
                 process::exit(1);
             }
             print!("HTTP/2.0 200 OK\r\n");
-            let data = api(
-                endpoint.strip_prefix(&format!("repos/{REPO}/")).unwrap(),
-                &case,
-            );
+            let path = endpoint.strip_prefix(&format!("repos/{REPO}/")).unwrap();
+            let data = if exact {
+                publication(path, &case)
+            } else {
+                api(path, &case)
+            };
             print!("\r\n{data}");
         }
         ("gh", ["api", "-H", "Accept: application/octet-stream", path]) => {
             let id = path
                 .strip_prefix(&format!("repos/{REPO}/releases/assets/"))
                 .unwrap();
-            print!("{}", asset(id.parse().unwrap()));
+            if exact {
+                assert_eq!(id, "1");
+                record("index");
+            }
+            print!("{}", asset(id.parse().unwrap(), &case));
         }
         ("gh", ["run", "download", run, "-R", repo, "-n", pin, "--dir", dir]) => {
+            assert!(!exact);
             assert_eq!((*run, *repo, *pin), ("97123", REPO, PIN));
             scratch(dir);
             fs::File::create_new("download").unwrap();
@@ -153,7 +238,7 @@ pub fn run(name: &str, args: &[&str]) {
             assert_eq!(*url, format!("https://github.com/{REPO}.git"));
             assert_eq!(*tip, commit(4));
             let mut expected = vec!["--quiet", "--no-tags", "--filter=tree:0"];
-            if Path::new("first-walk").exists() {
+            if exact || Path::new("first-walk").exists() {
                 expected.push("--depth=4");
             }
             assert_eq!(*opts, expected);
@@ -164,8 +249,16 @@ pub fn run(name: &str, args: &[&str]) {
             assert_eq!(*tip, commit(4));
             assert!(Path::new(dir).join("fetched").is_file());
             let second = Path::new("first-walk").exists();
-            fs::File::create_new(if second { "second-walk" } else { "first-walk" }).unwrap();
-            let end = if case == "truncated" && second { 2 } else { 1 };
+            if exact {
+                record("history");
+            } else {
+                fs::File::create_new(if second { "second-walk" } else { "first-walk" }).unwrap();
+            }
+            let end = if case == "compiler-off-chain" || (case == "truncated" && second) {
+                2
+            } else {
+                1
+            };
             for id in (end..=4).rev() {
                 println!("{}", commit(id));
             }

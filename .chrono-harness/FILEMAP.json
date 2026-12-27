@@ -4736,64 +4736,6 @@
       }
     },
     {
-      "path": "compiler-cache/approved_seed.py",
-      "owner": "compiler-cache-publication",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiler-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
-            "operation": "verify.compiler-cache-route"
-          }
-        ]
-      }
-    },
-    {
-      "path": "compiler-cache/approved_seed_inputs.py",
-      "owner": "compiler-cache-publication",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiler-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
-            "operation": "verify.compiler-cache-route"
-          }
-        ]
-      }
-    },
-    {
       "path": "compiler-cache/cache.json",
       "owner": "compiler-cache",
       "surface": "product",
@@ -4910,50 +4852,6 @@
             "operation": "verify.compiler-cache-route"
           }
         ]
-      }
-    },
-    {
-      "path": "compiler-cache/lake-seed-inputs.patch",
-      "owner": "compiler-cache-publication",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiler-cache.yml"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/lake_seed.rs"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "compiler-cache/lake-seed-inputs.sha256",
-      "owner": "compiler-cache-publication",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiler-cache.yml"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/lake_seed.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/package_replays.rs"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
       }
     },
     {
@@ -5357,7 +5255,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/route.py"
+          "to": "file:compiler-cache/tests/fixtures/fetch_commands.rs"
         },
         {
           "kind": "runtime-input",
@@ -6662,31 +6560,6 @@
       }
     },
     {
-      "path": "compiler-cache/src/lake_seed.rs",
-      "owner": "compiler-cache-publication",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
-            "operation": "verify.compiler-cache-publication"
-          }
-        ]
-      }
-    },
-    {
       "path": "compiler-cache/src/leaf.rs",
       "owner": "compiler-cache-policy",
       "surface": "product",
@@ -7203,6 +7076,10 @@
         {
           "kind": "compile",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/fetch_commands.rs"
         }
       ],
       "verification": {
@@ -7563,56 +7440,6 @@
       }
     },
     {
-      "path": "compiler-cache/tests/approved_seed_inputs.py",
-      "owner": "compiler-cache-fixtures",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/package_replays.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
-            "operation": "verify.compiler-cache-publication"
-          }
-        ]
-      }
-    },
-    {
-      "path": "compiler-cache/tests/approved_seed_route.py",
-      "owner": "compiler-cache-fixtures",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/package_replays.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
-            "operation": "verify.compiler-cache-publication"
-          }
-        ]
-      }
-    },
-    {
       "path": "compiler-cache/tests/catalog/original.json",
       "owner": "compiler-cache-fixtures",
       "surface": "test",
@@ -7706,6 +7533,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/fetch_commands.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/tests/staged_compiler.rs"
         },
         {
@@ -7719,6 +7550,31 @@
           {
             "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
             "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/tests/fixtures/fetch_commands.rs",
+      "owner": "compiler-cache-fixtures",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "operation": "verify.compiler-cache-route"
           }
         ]
       }
@@ -7964,35 +7820,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-admission.rs",
             "operation": "verify.compiler-cache-report"
-          }
-        ]
-      }
-    },
-    {
-      "path": "compiler-cache/tests/route.py",
-      "owner": "compiler-cache-fixtures",
-      "surface": "test",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiler-cache.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiler-cache-tests"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/tests/admission.py"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
-            "operation": "verify.compiler-cache-route"
           }
         ]
       }

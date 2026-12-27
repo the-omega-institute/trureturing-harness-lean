@@ -29,30 +29,19 @@ pub mod runtime {
     use crate::compiler_archive::runtime::inspect;
     use crate::compiler_imports::runtime::{classify_graph, valid_record};
     use crate::module_promotion::runtime::{Catalogs, validate_base};
-    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
         env,
         error::Error,
-        ffi::OsStr,
         fs,
         os::unix::fs::DirBuilderExt,
         path::PathBuf,
-        process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Rows = BTreeMap<String, Value>;
     type Names = BTreeSet<String>;
     type Graph = BTreeMap<String, Names>;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        plan: Value,
-        base: Value,
-        modules: Rows,
-    }
 
     fn field<'a>(row: &'a Value, k: &str) -> Result<&'a str> {
         row[k].as_str().ok_or_else(|| format!("missing {k}").into())
@@ -205,20 +194,8 @@ pub mod runtime {
         Ok(records)
     }
 
-    pub(crate) fn selection(plan: Value, base: Value, modules: &Value) -> Result<Value> {
-        select(Request {
-            plan,
-            base,
-            modules: serde_json::from_value(modules.clone())?,
-        })
-    }
-
-    fn select(req: Request) -> Result<Value> {
-        let Request {
-            mut plan,
-            base,
-            modules,
-        } = req;
+    pub(crate) fn selection(mut plan: Value, base: Value, modules: &Value) -> Result<Value> {
+        let modules: Rows = serde_json::from_value(modules.clone())?;
         if plan["kind"] != "compiler" || plan["historical_index"] == true {
             return Err("expected current compiler plan".into());
         }
@@ -330,19 +307,5 @@ pub mod runtime {
             json!({"plan":plan,"seeds":{"owners":owners,"rows":rows},"cold":cold,
             "graph":graph,"basis":basis,"foundation":foundation}),
         )
-    }
-
-    pub fn run(path: &OsStr) -> ExitCode {
-        let request = || -> Result<Value> { select(serde_json::from_slice(&fs::read(path)?)?) };
-        match request() {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler selection: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

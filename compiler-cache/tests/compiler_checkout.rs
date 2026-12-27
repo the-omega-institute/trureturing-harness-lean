@@ -656,7 +656,7 @@ fn compiler_checkout_with_history(mode: &str) {
         fs::write(&root, "changed").unwrap();
         assert!(!command(op).output().unwrap().status.success());
         fs::write(root, "").unwrap();
-        let interrupted = command(op).env("INTERRUPT", "1").output().unwrap();
+        let interrupted = command(op).env("INTERRUPT", "catalog").output().unwrap();
         assert!(!interrupted.status.success() && interrupted.stdout.is_empty());
         assert!(!d.0.join("outputs").exists());
         assert!(!fs::read_dir(&d.0).unwrap().any(|e| {
@@ -715,7 +715,28 @@ fn compiler_checkout_with_history(mode: &str) {
         assert_eq!(plan["legacy"], expected);
         assert_eq!(layout["legacy"], expected);
     }
-    assert!(plan["compiler_dag"]["catalog"].is_null());
+    let dag = &plan["compiler_dag"];
+    assert!(dag.get("catalog").is_none());
+    assert_eq!(dag["coherent"], true);
+    assert_eq!(dag["files"], json!({}));
+    assert_eq!(
+        dag["modules"]["Trureturing"],
+        json!(["trureturing", "Trureturing.lean", ".", [], false, [], false])
+    );
+    let units = dag["units"].as_object().unwrap();
+    assert_eq!(units.len(), 1);
+    let (key, unit) = units.iter().next().unwrap();
+    assert_eq!(unit["members"], json!(["Trureturing"]));
+    assert_eq!(unit["roots"], unit["members"]);
+    assert_eq!(unit["deps"], json!([]));
+    assert_eq!(unit["rank"], 1);
+    let catalog: Value = serde_json::from_str(&read("catalog")).unwrap();
+    assert_eq!(
+        catalog,
+        json!({"format":"compiler-checkpoints-v3","mathlib":plan["mathlib"],
+        "units":{(key):{"inputs":{"Trureturing":plan["targets"]["Trureturing"]["key"]},
+            "context":unit["context"],"deps":[]}}})
+    );
     assert_eq!(
         read("writes"),
         "catalog\npublication-layout.json\ncompiler-plan-v2.json\n"
@@ -733,6 +754,88 @@ fn compiler_checkout_with_history(mode: &str) {
         fs::read_to_string(d.0.join("calls")).unwrap_or_default(),
         calls
     );
+    if mode == "hit" {
+        // A saved layout survives a failed plan upload and fixes the capacity on retry.
+        fs::remove_file(d.0.join(PLAN)).unwrap();
+        fs::remove_file(d.0.join(LAYOUT)).unwrap();
+        d.file("module-plan.json", "previous");
+        d.file("outputs", "");
+        for (asset, writes) in [
+            (LAYOUT, "catalog\n"),
+            (PLAN, "catalog\npublication-layout.json\n"),
+        ] {
+            d.file("writes", "");
+            let interrupted = command(op).env("INTERRUPT", asset).output().unwrap();
+            assert_eq!(interrupted.status.code(), Some(1), "{interrupted:?}");
+            assert!(interrupted.stdout.is_empty() && read("outputs").is_empty());
+            assert_eq!(read("writes"), writes);
+            assert!(!d.0.join(asset).exists());
+            assert_eq!(read("module-plan.json"), "previous");
+            assert!(!fs::read_dir(&d.0).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".partial")
+            }));
+        }
+        let miss = command("replay-compiler-plan").output().unwrap();
+        assert_eq!(miss.status.code(), Some(3), "{miss:?}");
+        d.file("writes", "");
+        let reject = |reason: &str| {
+            let failed = command(op).output().unwrap();
+            assert_eq!(failed.status.code(), Some(1));
+            assert!(
+                String::from_utf8_lossy(&failed.stderr).contains(reason),
+                "{failed:?}"
+            );
+            assert!(failed.stdout.is_empty() && read("writes").is_empty());
+            assert_eq!(read("module-plan.json"), "previous");
+        };
+        let saved = read(LAYOUT);
+        let mut conflict = layout.clone();
+        conflict["groups"] = json!({"A":["Trureturing", "Trureturing"]});
+        d.file(LAYOUT, conflict.to_string());
+        reject("incomplete or overlapping publication groups");
+        assert!(read("outputs").is_empty());
+        d.file(LAYOUT, &saved);
+
+        // A mixed index is checked before checkout rejects the historical planner.
+        let mut index = json!({"schema":plan["schema"],"source":SOURCE,"version":plan["version"],
+            "targets":plan["targets"],"shards":plan["shards"]});
+        let candidate = d.file("candidate-index.json", index.to_string());
+        reject("historical compiler index requires its original planner");
+        assert_eq!(
+            read("outputs"),
+            format!(
+                "candidate_sha256={}\n",
+                digest(index.to_string().as_bytes())
+            )
+        );
+        d.file("outputs", "");
+        index["targets"]["Trureturing"]["compiler_input"] = json!("changed");
+        d.file("candidate-index.json", index.to_string());
+        reject("historical module publication differs from current compiler inputs");
+        assert!(read("outputs").is_empty());
+        fs::remove_file(candidate).unwrap();
+
+        let resumed = command(op).env("SHARD_MIB", "32").output().unwrap();
+        assert!(resumed.status.success(), "{resumed:?}");
+        assert_eq!(read("writes"), "catalog\ncompiler-plan-v2.json\n");
+        assert_eq!(read(LAYOUT), saved);
+        assert_eq!(read("module-plan.json"), data);
+        assert_eq!(read("outputs"), "matrix={\"lane\": []}\nhas_work=true\n");
+        let restored = command("replay-compiler-plan").output().unwrap();
+        assert!(restored.status.success(), "{restored:?}");
+        assert_eq!(restored.stdout, replay.stdout);
+        let pending = command("compiler-pending-shards")
+            .args([PLAN, "--resume"])
+            .output()
+            .unwrap();
+        assert!(pending.status.success(), "{pending:?}");
+        let result: Value = serde_json::from_slice(&pending.stdout).unwrap();
+        assert_eq!(result["resume_plan"], plan);
+        assert_eq!(result["pending"]["lane_units"], json!({"0":[key]}));
+    }
 }
 
 fn replay_saved_compiler_plan() {
@@ -1123,9 +1226,10 @@ fn node(args: &[&str]) {
             assert_eq!(id, sha);
             assert_eq!(*sha, digest(&bytes));
             assert_eq!(*len, bytes.len().to_string());
-            if env::var_os("INTERRUPT").is_some() {
+            if env::var("INTERRUPT").as_deref() == Ok("catalog") {
                 process::exit(9)
             }
+            fs::write("catalog", bytes).unwrap();
             append("writes", "catalog");
         }
         _ => panic!("unexpected node {args:?}"),
@@ -1149,6 +1253,9 @@ fn gh(args: &[&str]) {
             } else {
                 assert_eq!(*target, tag);
                 assert!(matches!(name, LAYOUT | PLAN));
+                if env::var("INTERRUPT").as_deref() == Ok(name) {
+                    process::exit(9);
+                }
                 fs::copy(path, name).unwrap();
                 append("writes", name);
             }
@@ -1221,6 +1328,7 @@ fn gh(args: &[&str]) {
                 }
                 "releases/assets/1" => send(if report() { "index" } else { LAYOUT }),
                 "releases/assets/2" => send(if report() { "expected" } else { PLAN }),
+                "releases/assets/3" if !report() => send("candidate-index.json"),
                 _ if path
                     == format!(
                         "git/matching-refs/tags/{}-part-",
@@ -1241,7 +1349,7 @@ fn gh(args: &[&str]) {
                 _ if path == format!("releases/tags/{tag}") && report() => send("compiler"),
                 _ if path == format!("releases/tags/{tag}") => {
                     let mut assets = vec![];
-                    for (id, name) in [(1, LAYOUT), (2, PLAN)] {
+                    for (id, name) in [(1, LAYOUT), (2, PLAN), (3, "candidate-index.json")] {
                         if let Ok(bytes) = fs::read(name) {
                             assets.push(json!({"name":name,"id":id,"size":bytes.len(),"state":"uploaded","digest":format!("sha256:{}",digest(&bytes))}));
                         }

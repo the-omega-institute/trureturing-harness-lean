@@ -68,13 +68,15 @@ pub(crate) mod runtime {
         let modules = keys["modules"].take();
         drop(keys["graph"].take());
         drop(keys["external"].take());
-        let mut request = crate::compiler_layout::runtime::layout(json!({
-            "source":source,"mathlib":mathlib,"mathlib_version":version,"capacity":capacity,
-            "targets":keys["targets"].take(),"base":base,"legacy":legacy
-        }))?;
-        if request["plan"]["historical_index"] == true {
-            return Err("historical compiler index requires its original planner".into());
-        }
+        let mut request = crate::compiler_layout::runtime::layout(
+            &source,
+            &mathlib,
+            &version,
+            capacity,
+            keys["targets"].take(),
+            base,
+            legacy,
+        )?;
         // Selection can invalidate an inherited shard after reading its imports.
         // The writer must see that filtered plan, not the original allocation.
         let selection = crate::compiler_selection::runtime::selection(
@@ -84,8 +86,7 @@ pub(crate) mod runtime {
         )?;
         let plan = selection["plan"].clone();
         let schedule = crate::compiler_schedule::runtime::scheduled(selection, &modules, workers)?;
-        let recovered =
-            crate::compiler_recovery::runtime::recover(json!({"plan":plan,"schedule":schedule}))?;
+        let recovered = crate::compiler_recovery::runtime::recover(&plan, schedule)?;
         let snapshot = crate::compiler_workers::runtime::capture(
             json!({"plan":plan,"schedule":recovered,"modules":modules}),
         )?;
@@ -121,8 +122,7 @@ pub(crate) mod runtime {
             .write(true)
             .open(&partial)?;
         let store = (|| -> Result<()> {
-            let data = crate::compiler_writer::runtime::persist(&result, layout.as_deref(), true)?
-                .ok_or("missing compiler plan")?;
+            let data = crate::compiler_writer::runtime::persist(&result, layout.as_deref())?;
             file.write_all(&data)?;
             writeln!(file)?;
             file.sync_all()?;

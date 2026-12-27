@@ -113,44 +113,335 @@ fn matches_bytes(size: u64, actual: u64, expected: &[u8], digest: &[u8]) -> bool
     size == actual && equal_bytes(expected, digest)
 }
 
-struct Document<'a> {
-    kind: Option<&'a [u8]>,
-    version: &'a [u8],
-    source: &'a [u8],
-    schema: &'a [u8],
+// The I/O adapter authenticates the original bytes and decodes these fields.
+// A missing kind is distinct from an invalid or null kind.
+struct Document {
+    kind: Option<Vec<u8>>,
+    version: Vec<u8>,
+    source: Vec<u8>,
+    schema: Vec<u8>,
 }
 
 enum Role {
     Published,
+    Candidate,
     PendingIndex,
     Layout,
     Plan,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn wire(s: String) -> Seq<u8> {
+        vstd::utf8::encode_utf8(s@)
+    }
+
+    spec fn accepts(doc: Document, role: Role, source: String) -> bool {
+        let n = "lean-modules-".spec_bytes().len() as int;
+        &&& n <= doc.version@.len()
+        &&& doc.version@.subrange(0, n) == "lean-modules-".spec_bytes()
+        &&& doc.version@.subrange(n, doc.version@.len() as int) == wire(source)
+        &&& (if doc.kind is Some { doc.kind->Some_0@ == "compiler".spec_bytes() }
+             else { role is Published })
+        &&& (role is Layout || (doc.source@ == wire(source)
+            && doc.schema@ == "lean-module-shards-v1".spec_bytes()))
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
     (action is Skip) == (role is PendingIndex && doc.kind is None),
-    (action is Accept) == (
-        doc.version@ == tag@
-        && (if doc.kind is Some { doc.kind->Some_0@ == "compiler".spec_bytes() }
-            else { role is Published })
-        && (role is Layout || (doc.source@ == source@ && doc.schema@ == "lean-module-shards-v1".spec_bytes()))
-)))]
-fn bound_document(doc: &Document<'_>, role: &Role, tag: &[u8], source: &[u8]) -> Admission {
-    let compiler = match doc.kind {
-        Some(kind) => equal_bytes(kind, "compiler".as_bytes()),
+    (action is Accept) == accepts(*doc, *role, *source),
+))]
+fn bound_document(doc: &Document, role: &Role, source: &String) -> Admission {
+    let compiler = match &doc.kind {
+        Some(kind) => equal_bytes(kind.as_slice(), "compiler".as_bytes()),
         None if matches!(role, Role::PendingIndex) => return Admission::Skip,
         None => matches!(role, Role::Published),
     };
+    let tag = doc.version.as_slice();
+    let prefix = "lean-modules-".as_bytes();
+    let sha = source.as_str().as_bytes();
     if compiler
-        && equal_bytes(doc.version, tag)
+        && tag.len() >= prefix.len()
+        && equal_bytes(&tag[0..prefix.len()], prefix)
+        && equal_bytes(&tag[prefix.len()..tag.len()], sha)
         && (matches!(role, Role::Layout)
-            || equal_bytes(doc.source, source)
-                && equal_bytes(doc.schema, "lean-module-shards-v1".as_bytes()))
+            || equal_bytes(doc.source.as_slice(), sha)
+                && equal_bytes(doc.schema.as_slice(), "lean-module-shards-v1".as_bytes()))
     {
         Admission::Accept
     } else {
         Admission::Reject
     }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn located(rows: Seq<String>, requested: Option<&str>, first: Option<usize>) -> bool {
+        match first {
+            Some(i) => requested is Some && i < rows.len()
+                && wire(rows[i as int]) == requested->Some_0.spec_bytes()
+                && forall|j: int| 0 <= j < i ==>
+                    wire(#[trigger] rows[j]) != requested->Some_0.spec_bytes(),
+            None => requested is None || forall|j: int| 0 <= j < rows.len() ==>
+                wire(#[trigger] rows[j]) != requested->Some_0.spec_bytes(),
+        }
+    }
+
+    spec fn position(count: int, first: Option<usize>, step: int, publishing: bool) -> int {
+        if publishing { step }
+        else if first is None { count - step - 1 }
+        else if step == 0 { first->Some_0 as int }
+        else if count - step > first->Some_0 { count - step }
+        else { count - step - 1 }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(first => ensures located(rows@, requested, first)))]
+fn locate(rows: &[String], requested: Option<&str>) -> Option<usize> {
+    let Some(sha) = requested else { return None };
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows.len(), requested == Some(sha),
+            forall|j: int| 0 <= j < i ==> wire(#[trigger] rows@[j]) != sha.spec_bytes(),
+        decreases rows.len() - i,
+    ))]
+    while i < rows.len() {
+        if equal_bytes(rows[i].as_str().as_bytes(), sha.as_bytes()) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// Reading an index yields the authenticated bytes (if promoted) and an opaque
+// release handle. Only an unpublished recovery candidate may need a plan read.
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn observed<A, E, F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
+        P: Fn(&A) -> Result<Option<(Role, Document)>, E>>(
+        read: F, plan: P, source: String, publishing: bool, take: bool,
+    ) -> bool {
+        exists|r| #[trigger] read.ensures((&source, publishing), r) && r is Ok && {
+            let (index, assets) = r->Ok_0;
+            if index is Some {
+                accepts(index->Some_0, Role::Published, source) && take == publishing
+            } else if publishing { !take }
+            else {
+                exists|p| #[trigger] plan.ensures((&assets,), p) && p is Ok && match p->Ok_0 {
+                    None => !take,
+                    Some((kind, doc)) => !(kind is Published)
+                        && (if kind is PendingIndex && doc.kind is None { !take }
+                            else { accepts(doc, kind, source) && take }),
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires
+        read.requires((source, publishing)),
+        forall|a: &A| #[trigger] plan.requires((a,)),
+        forall|k: &Role| #[trigger] reject.requires((source, k)),
+    ensures result is Ok ==> observed(*read, *plan, *source, publishing, result->Ok_0),
+))]
+fn eligible<A, E, F, P, R>(
+    source: &String,
+    publishing: bool,
+    read: &F,
+    plan: &P,
+    reject: &R,
+) -> Result<bool, E>
+where
+    F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
+    P: Fn(&A) -> Result<Option<(Role, Document)>, E>,
+    R: Fn(&String, &Role) -> E,
+{
+    let (index, assets) = read(source, publishing)?;
+    let published = match index {
+        Some(doc) => match bound_document(&doc, &Role::Published, source) {
+            Admission::Accept => true,
+            _ => return Err(reject(source, &Role::Published)),
+        },
+        None => false,
+    };
+    if publishing {
+        return Ok(published);
+    }
+    if published {
+        return Ok(false);
+    }
+    let Some((role, doc)) = plan(&assets)? else {
+        return Ok(false);
+    };
+    if matches!(role, Role::Published) {
+        return Err(reject(source, &role));
+    }
+    match bound_document(&doc, &role, source) {
+        Admission::Accept => Ok(true),
+        Admission::Skip => Ok(false),
+        Admission::Reject => Err(reject(source, &role)),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn skipped<A, E, F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
+        P: Fn(&A) -> Result<Option<(Role, Document)>, E>>(
+        rows: Seq<String>, publishing: bool, first: Option<usize>, read: F, plan: P, n: int,
+    ) -> bool {
+        forall|j: int| 0 <= j < n ==> {
+            let i = #[trigger] position(rows.len() as int, first, j, publishing);
+            0 <= i < rows.len() && observed(read, plan, rows[i], publishing, false)
+        }
+    }
+
+    spec fn walked<A, E, F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
+        P: Fn(&A) -> Result<Option<(Role, Document)>, E>>(
+        rows: Seq<String>, publishing: bool, request: Option<&str>, read: F, plan: P, out: Option<String>,
+    ) -> bool {
+        exists|first| #[trigger] located(rows, request, first) && match out {
+            None => skipped(rows, publishing, first, read, plan, rows.len() as int),
+            Some(source) => exists|step: int| 0 <= step < rows.len()
+                && #[trigger] skipped(rows, publishing, first, read, plan, step)
+                && {
+                    let i = position(rows.len() as int, first, step, publishing);
+                    0 <= i < rows.len() && source == rows[i]
+                        && observed(read, plan, source, publishing, true)
+                },
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires
+        forall|s: &String| #[trigger] read.requires((s, publishing)),
+        forall|a: &A| #[trigger] plan.requires((a,)),
+        forall|s: &String, k: &Role| #[trigger] reject.requires((s, k)),
+    ensures result is Ok ==> walked(rows@, publishing, request, *read, *plan, result->Ok_0),
+))]
+fn walk<A, E, F, P, R>(
+    rows: &[String],
+    publishing: bool,
+    request: Option<&str>,
+    read: &F,
+    plan: &P,
+    reject: &R,
+) -> Result<Option<String>, E>
+where
+    F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
+    P: Fn(&A) -> Result<Option<(Role, Document)>, E>,
+    R: Fn(&String, &Role) -> E,
+{
+    let first = locate(rows, request);
+    let mut step = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            step <= rows.len(), located(rows@, request, first),
+            skipped(rows@, publishing, first, *read, *plan, step as int),
+            forall|s: &String| #[trigger] read.requires((s, publishing)),
+            forall|a: &A| #[trigger] plan.requires((a,)),
+            forall|s: &String, k: &Role| #[trigger] reject.requires((s, k)),
+        decreases rows.len() - step,
+    ))]
+    while step < rows.len() {
+        let index = if publishing {
+            step
+        } else {
+            resume_index(rows.len(), first, step)
+        };
+        let source = &rows[index];
+        if eligible(source, publishing, read, plan, reject)? {
+            return Ok(Some(source.clone()));
+        }
+        step += 1;
+    }
+    Ok(None)
+}
+
+// The adapter supplies first-parent history, tag membership, authenticated
+// bytes decoded into fields, and errors. No callback selects a winner.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires
+        older.requires(()),
+        bad_request.requires(()),
+        forall|m: &Option<String>| #[trigger] refresh.requires((m,)),
+        forall|s: &String, b: bool| #[trigger] read.requires((s, b)),
+        forall|a: &A| #[trigger] plan.requires((a,)),
+        forall|s: &String, k: &Role| #[trigger] reject.requires((s, k)),
+    ensures result is Ok ==> {
+        preferred is Some && preferred->Some_0.spec_bytes().len() > 0 ==> {
+            let sha = preferred->Some_0.spec_bytes();
+            sha.len() == 40 && forall|i: int| 0 <= i < 40 ==>
+                (('0' as u8) <= (#[trigger] sha[i]) <= ('9' as u8)
+                    || ('a' as u8) <= sha[i] <= ('f' as u8))
+        }
+    },
+    result is Ok ==> {
+        let marker = result->Ok_0.0;
+        (marker is Some && walked(recent@, true, None, read, plan, marker))
+            || (walked(recent@, true, None, read, plan, None)
+                && exists|prev| #[trigger] older.ensures((), prev) && prev is Ok
+                    && walked(prev->Ok_0@, true, None, read, plan, marker))
+    },
+    result is Ok ==> {
+        let (marker, selected) = result->Ok_0;
+        let hint = if preferred is Some && preferred->Some_0.spec_bytes().len() > 0 { preferred } else { None };
+        if marker is Some && wire(marker->Some_0) == tip.spec_bytes() {
+            selected@ == tip@
+        } else {
+            exists|next| #[trigger] refresh.ensures((&marker,), next) && next is Ok
+                && (walked(next->Ok_0@, false, hint, read, plan, Some(selected))
+                    || (walked(next->Ok_0@, false, hint, read, plan, None) && selected@ == tip@))
+        }
+    },
+))]
+fn choose<A, E, F, P, R, H, T, B>(
+    tip: &str,
+    preferred: Option<&str>,
+    recent: &[String],
+    older: H,
+    refresh: T,
+    read: F,
+    plan: P,
+    reject: R,
+    bad_request: B,
+) -> Result<(Option<String>, String), E>
+where
+    F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
+    P: Fn(&A) -> Result<Option<(Role, Document)>, E>,
+    R: Fn(&String, &Role) -> E,
+    H: FnOnce() -> Result<Vec<String>, E>,
+    T: FnOnce(&Option<String>) -> Result<Vec<String>, E>,
+    B: FnOnce() -> E,
+{
+    let mut marker = walk(recent, true, None, &read, &plan, &reject)?;
+    if marker.is_none() {
+        let before = older()?;
+        marker = walk(before.as_slice(), true, None, &read, &plan, &reject)?;
+    }
+    let request = match preferred {
+        Some(sha) if !sha.as_bytes().is_empty() => {
+            if !crate::publication_policy::commit_id(sha.as_bytes()) {
+                return Err(bad_request());
+            }
+            Some(sha)
+        }
+        _ => None,
+    };
+    if let Some(sha) = &marker {
+        if equal_bytes(sha.as_str().as_bytes(), tip.as_bytes()) {
+            return Ok((marker, tip.to_owned()));
+        }
+    }
+    let rows = refresh(&marker)?;
+    let selected = match walk(rows.as_slice(), false, request, &read, &plan, &reject)? {
+        Some(source) => source,
+        None => tip.to_owned(),
+    };
+    Ok((marker, selected))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -289,25 +580,31 @@ pub(crate) mod runtime {
         Ok(value)
     }
 
-    fn document(value: &Value) -> Document<'_> {
+    fn document(mut value: Value) -> Document {
+        fn take(field: &mut Value) -> Vec<u8> {
+            match field.take() {
+                Value::String(s) => s.into_bytes(),
+                _ => Vec::new(),
+            }
+        }
         Document {
-            kind: value.get("kind").map(bytes),
-            version: bytes(&value["version"]),
-            source: bytes(&value["source"]),
-            schema: bytes(&value["schema"]),
+            kind: value.get_mut("kind").map(take),
+            version: take(&mut value["version"]),
+            source: take(&mut value["source"]),
+            schema: take(&mut value["schema"]),
         }
     }
 
-    fn published(
+    fn promoted_index(
         reads: &impl Reads,
         tag: &str,
         source: &str,
         assets: &Rows,
         marker: Option<&str>,
-    ) -> PinResult<bool> {
+    ) -> PinResult<Option<Document>> {
         let Some(index) = uploaded(assets, INDEX_ASSET)? else {
             uploaded(assets, CANDIDATE)?;
-            return Ok(false);
+            return Ok(None);
         };
         if needs_receipt(
             marker.map(str::as_bytes),
@@ -315,113 +612,30 @@ pub(crate) mod runtime {
             bytes(&index["label"]),
         ) {
             let Some(receipt) = uploaded(assets, RECEIPT)? else {
-                return Ok(false);
+                return Ok(None);
             };
-            // Historical receipts commit to these exact compact bytes, not a
-            // second download or a reserialization of the index itself.
+            // Historical receipts commit to these exact compact bytes.
             let evidence =
                 serde_json::to_vec(&json!({"index_digest": index["digest"], "version": tag}))?;
             if !authentic(receipt, &evidence) {
                 return Err(format!("compiler promotion differs from its index for {tag}").into());
             }
         }
-        let index = read_asset(reads, index)?;
-        if !matches!(
-            bound_document(
-                &document(&index),
-                &Role::Published,
-                tag.as_bytes(),
-                source.as_bytes(),
-            ),
-            Admission::Accept
-        ) {
-            return Err(format!("compiler index differs from its source for {tag}").into());
-        }
-        Ok(true)
+        Ok(Some(document(read_asset(reads, index)?)))
     }
 
-    fn published_source(reads: &impl Reads, tip: &str) -> PinResult<Option<String>> {
-        let marker = marker_source(reads)?;
-        let mut refs = publication_refs(reads)?;
-        if refs.is_empty() {
-            return Ok(None);
-        }
-        let mut recent = reads.history(tip, marker.as_deref())?;
-        recent.extend(marker.iter().cloned());
-        let scan = |refs: &mut Rows, source: String| -> PinResult<Option<String>> {
-            let Some(object) = refs.remove(&source) else {
-                return Ok(None);
-            };
-            let tag = format!("lean-modules-{source}");
-            let assets = exact_release(reads, &tag, &source, &object)?;
-            Ok(published(reads, &tag, &source, &assets, marker.as_deref())?.then_some(source))
-        };
-        for source in recent {
-            if let Some(found) = scan(&mut refs, source)? {
-                return Ok(Some(found));
-            }
-        }
-        if let Some(marker) = marker.as_deref().filter(|_| !refs.is_empty()) {
-            for source in reads.history(marker, None)?.into_iter().skip(1) {
-                if let Some(found) = scan(&mut refs, source)? {
-                    return Ok(Some(found));
-                }
+    fn pending_plan(reads: &impl Reads, assets: &Rows) -> PinResult<Option<(Role, Document)>> {
+        for (name, role) in [
+            (CANDIDATE, Role::Candidate),
+            (LAYOUT, Role::Layout),
+            (PLAN_ASSET, Role::Plan),
+            (INDEX_ASSET, Role::PendingIndex),
+        ] {
+            if let Some(row) = uploaded(assets, name)? {
+                return Ok(Some((role, document(read_asset(reads, row)?))));
             }
         }
         Ok(None)
-    }
-
-    fn compiler_source(
-        reads: &impl Reads,
-        tip: &str,
-        marker: Option<&str>,
-        preferred: Option<&str>,
-    ) -> PinResult<String> {
-        let preferred = preferred.filter(|s| !s.is_empty());
-        if preferred.is_some_and(|s| !commit_id(s.as_bytes())) {
-            return Err("COMPILER_RESUME_SOURCE must be a lowercase full commit SHA".into());
-        }
-        if marker == Some(tip) {
-            return Ok(tip.to_owned());
-        }
-        // A release can be created or promoted between the two walks.
-        let refs = publication_refs(reads)?;
-        if refs.is_empty() {
-            return Ok(tip.to_owned());
-        }
-        let mut candidates = reads.history(tip, marker)?;
-        candidates.retain(|s| refs.contains_key(s));
-        let first = preferred.and_then(|sha| candidates.iter().position(|s| s == sha));
-        for step in 0..candidates.len() {
-            let source = &candidates[resume_index(candidates.len(), first, step)];
-            let tag = format!("lean-modules-{source}");
-            let assets = exact_release(reads, &tag, source, &refs[source])?;
-            if published(reads, &tag, source, &assets, None)? {
-                continue;
-            }
-            for (name, role) in [
-                (CANDIDATE, Role::Plan),
-                (LAYOUT, Role::Layout),
-                (PLAN_ASSET, Role::Plan),
-                (INDEX_ASSET, Role::PendingIndex),
-            ] {
-                let Some(row) = uploaded(&assets, name)? else {
-                    continue;
-                };
-                let plan = read_asset(reads, row)?;
-                let doc = document(&plan);
-                match bound_document(&doc, &role, tag.as_bytes(), source.as_bytes()) {
-                    Admission::Accept => return Ok(source.clone()),
-                    Admission::Skip => continue,
-                    Admission::Reject => {
-                        return Err(
-                            format!("compiler plan {tag}/{name} differs from its source").into(),
-                        );
-                    }
-                }
-            }
-        }
-        Ok(tip.to_owned())
     }
 
     pub(crate) fn select(
@@ -432,9 +646,62 @@ pub(crate) mod runtime {
         if !commit_id(tip.as_bytes()) {
             return Err("invalid protected dev tip".into());
         }
-        let published = published_source(reads, tip)?;
-        let selected = compiler_source(reads, tip, published.as_deref(), preferred)?;
-        Ok((published, selected))
+        let marker = marker_source(reads)?;
+        let refs = std::cell::RefCell::new(publication_refs(reads)?);
+        let mut recent = Vec::new();
+        if !refs.borrow().is_empty() {
+            recent = reads.history(tip, marker.as_deref())?;
+            recent.extend(marker.iter().cloned());
+        }
+        // Each release read consumes its tag. Only fetch older history if tags
+        // remain after the recent walk. Refresh both inputs for recovery.
+        choose(
+            tip,
+            preferred,
+            &recent,
+            || {
+                if let Some(boundary) = marker.as_deref().filter(|_| !refs.borrow().is_empty()) {
+                    Ok(reads.history(boundary, None)?.into_iter().skip(1).collect())
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            |published| {
+                let tags = publication_refs(reads)?;
+                if tags.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut rows = reads.history(tip, published.as_deref())?;
+                rows.retain(|source| tags.contains_key(source));
+                refs.replace(tags);
+                Ok(rows)
+            },
+            |source, publishing| {
+                let Some(object) = refs.borrow_mut().remove(source) else {
+                    return Ok((None, Rows::new()));
+                };
+                let tag = format!("lean-modules-{source}");
+                let assets = exact_release(reads, &tag, source, &object)?;
+                let mark = if publishing { marker.as_deref() } else { None };
+                let index = promoted_index(reads, &tag, source, &assets, mark)?;
+                Ok((index, assets))
+            },
+            |assets| pending_plan(reads, assets),
+            |source, role| {
+                let tag = format!("lean-modules-{source}");
+                let name = match role {
+                    Role::Published => {
+                        return format!("compiler index differs from its source for {tag}").into();
+                    }
+                    Role::Candidate => CANDIDATE,
+                    Role::Layout => LAYOUT,
+                    Role::Plan => PLAN_ASSET,
+                    Role::PendingIndex => INDEX_ASSET,
+                };
+                format!("compiler plan {tag}/{name} differs from its source").into()
+            },
+            || "COMPILER_RESUME_SOURCE must be a lowercase full commit SHA".into(),
+        )
     }
 
     #[cfg(test)]

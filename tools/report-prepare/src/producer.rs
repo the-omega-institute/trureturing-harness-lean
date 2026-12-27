@@ -3,50 +3,11 @@
 
 use crate::receipt::Result;
 use crate::{aggregate, discovery, lake, policy, publication, report, writer};
-use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
-
-// Project outputs establish target membership. Never follow directory
-// symlinks into an unrelated package or mistake an artifact for fresh work.
-fn output_names(build: &Path) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut pending = vec![build.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        // A disappearing or inaccessible unrelated cache subtree supplies
-        // no observed names, as in the original output inventory walk.
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ty) = entry.file_type() else { continue };
-            let path = entry.path();
-            if ty.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if ty.is_symlink() && path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-                continue;
-            };
-            if let Some(module) = name.strip_suffix(".olean") {
-                let parent = format!("{}/", dir.display());
-                if let Some((_, tail)) = parent.split_once("/lib/lean/") {
-                    names.insert(format!("{tail}{module}").replace('/', "."));
-                }
-            } else if dir.ends_with("bin") && !name.contains('.') {
-                names.insert(name.to_owned());
-            }
-        }
-    }
-    names
-}
 
 // Match Python's splitlines boundaries for the original UTF-8 process logs.
 // In particular, CRLF is one boundary and a final LF adds no record.
@@ -68,7 +29,7 @@ fn lines(path: &Path, mut visit: impl FnMut(&str) -> Result<()>) -> Result<()> {
     Ok(())
 }
 
-fn observation(host: &Path, logs: &Path, selected: usize) -> Result<Value> {
+fn observation(logs: &Path, selected: usize) -> Result<Value> {
     let mut extracted = BTreeSet::new();
     lines(&logs.join("module-work.jsonl"), |line| {
         let row = lake::parse(line.as_bytes())?;
@@ -81,26 +42,7 @@ fn observation(host: &Path, logs: &Path, selected: usize) -> Result<Value> {
         }
         Ok(())
     })?;
-    let names = output_names(&host.join(".lake/build"));
-    let mut compiled = BTreeSet::new();
-    let caption = Regex::new(
-        r"^[^\s\x1c-\x1f]+ \[[0-9]+/[0-9]+\](?: \(Optional\))? Built ([^\s()\x1c-\x1f]+)(?: \([^()]*\))?$",
-    )?;
-    for stream in ["stdout", "stderr"] {
-        lines(&logs.join(format!("report.{stream}.log")), |line| {
-            if let Some(hit) = caption.captures(line) {
-                let (target, facet) = hit[1].split_once(':').unwrap_or((&hit[1], ""));
-                let name = target.rsplit('/').next().unwrap();
-                if policy::count_compiled(names.contains(name), facet.is_empty(), facet == "lean") {
-                    compiled.insert(name.to_owned());
-                }
-            }
-            Ok(())
-        })?;
-    }
-    let summary = json!({"selected_modules":selected,"extracted_modules":extracted.len(),
-        "compiled_modules":compiled.len(),"extracted_module_names":extracted,"compiled_module_names":compiled});
-    Ok(summary)
+    Ok(json!({"selected_modules":selected,"extracted_modules":extracted.len()}))
 }
 
 const STARTUP: [&str; 6] = [
@@ -191,7 +133,7 @@ pub(super) fn run(raw: &OsStr, batch: &Path) -> Result<i32> {
         aggregate::assemble(&work, &work.join("scoped-report.zip"), activity.as_deref())?;
     let digest = publication::publish(raw, &scope, &work, batch)?;
     publication::check_logs(&host, &logs, &["work.json"])?;
-    let data = observation(&host, &logs, selected)?;
+    let data = observation(&logs, selected)?;
     let mut saved = tempfile::NamedTempFile::new_in(&logs)?;
     discovery::line(&mut saved, &data)?;
     // PersistError owns the temporary file. Drop it here before main

@@ -522,10 +522,23 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
             "malformed work" => activity.write_all(b"{}\n").unwrap(),
             "malformed UTF8" => activity.write_all(b"\xff").unwrap(),
             "missing name" => writeln!(activity, "{}", json!({"operation":"extract"})).unwrap(),
-            "warm" => (),
+            "warm" => writeln!(
+                activity,
+                "{}",
+                json!({"operation":"discover","module":"D5.A"})
+            )
+            .unwrap(),
             _ => {
                 for op in ["discover", "extract", "extract"] {
                     write!(activity, "{}\r\n", json!({"operation":op,"module":"D5.A"})).unwrap();
+                }
+                if multi(case) {
+                    writeln!(
+                        activity,
+                        "{}",
+                        json!({"operation":"extract","module":"D5.B"})
+                    )
+                    .unwrap();
                 }
             }
         }
@@ -537,16 +550,9 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
         if case == "build signal" {
             kill_process(getpid(), Signal::TERM).unwrap();
         }
-        if case == "bad output" {
+        if case == "opaque logs" {
             io::stdout().write_all(b"\xff").unwrap();
-        }
-        if case != "warm" {
-            println!("✔ [1/9] (Optional) Built pkg/D5.A:lean (12ms)\r\n✔ [2/9] Built D5.A");
-            println!(
-                "✔ [3/9] Built Unknown\n✔ [3/9] Built Other:exe\n✔ [3/9] Built Other and more"
-            );
-            println!("✔ [4/9] Replayed Other\n✔ [5/9] Built Linked\n✔ [6/9] Built Hidden");
-            eprintln!("✔ [7/9] Built app\r✔ [8/9] Built pkg/Helper:lean\n✔ [9/9] Built D5.A");
+            io::stderr().write_all(b"\xfe").unwrap();
         }
         if case == "module missing" {
             fs::remove_file(".lake/build/lean-inspector/modules/D5.A.zip").unwrap();
@@ -674,22 +680,6 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
         root.join("fixed/trureturing-compiler-publication"),
     )
     .unwrap();
-    let build = root.join(".lake/build");
-    for path in [
-        "lib/lean/D5/A.olean",
-        "lib/lean/Helper.olean",
-        "lib/lean/Other.olean",
-        "bin/app",
-        "lib/lean/Hidden.olean.trace",
-        "other/lib/lean/Skip.olean",
-    ] {
-        let path = build.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, "").unwrap();
-    }
-    fs::create_dir_all(root.join("external/lib/lean")).unwrap();
-    fs::write(root.join("external/lib/lean/Linked.olean"), "").unwrap();
-    symlink(root.join("external"), build.join("foreign")).unwrap();
     for dir in [
         "not executable",
         "lake bin",
@@ -901,11 +891,12 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
         if code == 0 {
             let modules = if multi(case) { 2 } else { 1 };
             let declarations = modules + 1;
-            let expected = if case == "warm" {
-                json!({"compiled_module_names":[],"compiled_modules":0,"extracted_module_names":[],"extracted_modules":0,"selected_modules":1})
-            } else {
-                json!({"compiled_module_names":["D5.A","Helper","app"],"compiled_modules":3,"extracted_module_names":["D5.A"],"extracted_modules":1,"selected_modules":modules})
-            };
+            if case == "opaque logs" {
+                assert_eq!(fs::read(logs.join("report.stdout.log")).unwrap(), b"\xff");
+                assert_eq!(fs::read(logs.join("report.stderr.log")).unwrap(), b"\xfe");
+            }
+            let extracted = if case == "warm" { 0 } else { modules };
+            let expected = json!({"extracted_modules":extracted,"selected_modules":modules});
             let summary = expected
                 .to_string()
                 .replace("\":", "\": ")
@@ -986,7 +977,6 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
                 "malformed work"
                     | "malformed UTF8"
                     | "missing name"
-                    | "bad output"
                     | "summary blocked"
                     | "registered summary"
                     | "glob root"
@@ -1041,6 +1031,7 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
     let all = "UDCBCASCV";
     run("cold", all, 0);
     run("warm", all, 0);
+    run("opaque logs", all, 0);
     run("bad root", "", 2);
     run("lake path", all, 0);
     run("empty lake", all, 0);
@@ -1150,7 +1141,6 @@ fn produce_cases(root: &Path, binary: &Path, guard: &File) {
         "malformed work",
         "malformed UTF8",
         "missing name",
-        "bad output",
         "summary blocked",
     ] {
         run(case, all, 2);

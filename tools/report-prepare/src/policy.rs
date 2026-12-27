@@ -342,14 +342,6 @@ pub fn advance_report(code: i32) -> bool {
     code == 0
 }
 
-/// A successful caption counts only when its target is a known project
-/// output with the default or Lean facet. Extraction uses a separate log.
-#[cfg_attr(verus_keep_ghost, verus_spec(count => ensures
-    count == (known && (default || lean))))]
-pub fn count_compiled(known: bool, default: bool, lean: bool) -> bool {
-    known && (default || lean)
-}
-
 /// An invalid explicit selection must fail even if another executable exists.
 #[cfg_attr(verus_keep_ghost, verus_spec(search => ensures
     search == (configured_len == 0)))]

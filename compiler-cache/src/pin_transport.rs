@@ -10,20 +10,30 @@ enum Reply {
     Refused,
 }
 
-// A raw asset or a run download has no HTTP envelope on success.
+// gh can print headers before a read fails. Only its final not-found
+// diagnostic with exit code 1 establishes the absence of an optional Release.
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    (out is Body) == (success && (status == 0 || 200 <= status < 300)),
-    (out is Missing) == (optional && status == 404),
-    (out is CheckLimit) == (attempt < 3 && (status == 403 || status == 429)),
-    (out is Refused) == (!(success && (status == 0 || 200 <= status < 300))
-        && !(optional && status == 404) && !(attempt < 3 && (status == 403 || status == 429))),
+    (out is Body) == (exit == 0 && (status == 0 || 200 <= status < 300)),
+    (out is Missing) == (optional && exit == 1 && status == 404
+        && message.len() >= 10
+        && message@.subrange(message.len() - 10, message.len() as int) == "(HTTP 404)".spec_bytes()),
+    (out is CheckLimit) == (exit == 1 && attempt < 3 && (status == 403 || status == 429)),
+    (out is Refused) == (!(out is Body) && !(out is Missing) && !(out is CheckLimit)),
 ))]
-fn reply(success: bool, status: u16, optional: bool, attempt: u8) -> Reply {
-    if success && (status == 0 || (status >= 200 && status < 300)) {
+fn reply(exit: i32, status: u16, optional: bool, attempt: u8, message: &[u8]) -> Reply {
+    if exit == 0 && (status == 0 || (status >= 200 && status < 300)) {
         Reply::Body
-    } else if optional && status == 404 {
+    } else if optional
+        && exit == 1
+        && status == 404
+        && message.len() >= 10
+        && equal_bytes(
+            &message[message.len() - 10..message.len()],
+            "(HTTP 404)".as_bytes(),
+        )
+    {
         Reply::Missing
-    } else if attempt < 3 && (status == 403 || status == 429) {
+    } else if exit == 1 && attempt < 3 && (status == 403 || status == 429) {
         Reply::CheckLimit
     } else {
         Reply::Refused
@@ -180,10 +190,7 @@ pub(crate) mod runtime {
             message
                 .split_once("HTTP ")
                 .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
-                // Only gh's terminal status can establish absence without headers.
-                .filter(|&code| {
-                    code.len() == 3 && (code != "404" || message.trim_end().ends_with("(HTTP 404)"))
-                })
+                .filter(|code| code.len() == 3)
                 .and_then(|code| code.parse().ok())
                 .unwrap_or_default()
         };
@@ -247,7 +254,13 @@ pub(crate) mod runtime {
                     success,
                 )?;
                 let status = result.status;
-                match reply(success, status, optional, attempt) {
+                match reply(
+                    output.status.code().unwrap_or(-1),
+                    status,
+                    optional,
+                    attempt,
+                    message.trim_end().as_bytes(),
+                ) {
                     Reply::Body => return Ok(Some(result)),
                     Reply::Missing => return Ok(None),
                     Reply::Refused => {
@@ -524,13 +537,21 @@ pub(crate) mod runtime {
         {
             let client = mock(Path::new("."), |_, args, _| {
                 Ok(match args[2] {
-                    "repos/owner/repo/release" => {
-                        output(1, "HTTP/1.1 404 Not Found\r\n\r\n{}", "not found")
-                    }
+                    "repos/owner/repo/release" => output(
+                        1,
+                        "HTTP/1.1 404 Not Found\r\n\r\n{}",
+                        "gh: Not Found (HTTP 404)\n",
+                    ),
                     "repos/owner/repo/denied" => output(1, "HTTP/2 403\n\n{}", "denied"),
                     "repos/owner/repo/status" => output(1, "", "gh: Not Found (HTTP 404)\n"),
                     "repos/owner/repo/interrupted" => {
                         output(1, "", "expected HTTP 404 but connection reset")
+                    }
+                    "repos/owner/repo/eof" => {
+                        output(1, "HTTP/2.0 404 Not Found\r\n\r\n", "unexpected EOF\n")
+                    }
+                    "repos/owner/repo/cancelled" => {
+                        output(2, "HTTP/2 404\n\n", "gh: Not Found (HTTP 404)\n")
                     }
                     "repos/owner/repo/mismatch" => {
                         output(1, "HTTP/2 500\n\n{}", "gh: Not Found (HTTP 404)")
@@ -548,6 +569,8 @@ pub(crate) mod runtime {
             assert_eq!(client.optional("release")?, None);
             assert_eq!(client.optional("status")?, None);
             assert!(client.optional("interrupted").is_err());
+            assert!(client.optional("eof").is_err());
+            assert!(client.optional("cancelled").is_err());
             assert!(client.optional("mismatch").is_err());
             assert!(client.api("release").is_err());
             assert!(client.optional("denied").is_err());

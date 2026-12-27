@@ -105,6 +105,19 @@ pub fn run(name: &str, args: &[&str]) {
     };
     match (name, args) {
         ("gh", ["api", "--include", endpoint]) => {
+            if matches!(case.as_str(), "absent-release" | "broken-release")
+                && *endpoint == format!("repos/{REPO}/releases/tags/lean-modules-{}", commit(2))
+            {
+                fs::File::create_new("observed-404").unwrap();
+                print!("HTTP/2.0 404 Not Found\r\n\r\n");
+                if case == "broken-release" {
+                    eprintln!("unexpected EOF");
+                } else {
+                    print!("{{\"message\":\"Not Found\"}}");
+                    eprintln!("gh: Not Found (HTTP 404)");
+                }
+                process::exit(1);
+            }
             print!("HTTP/2.0 200 OK\r\n");
             let data = api(
                 endpoint.strip_prefix(&format!("repos/{REPO}/")).unwrap(),

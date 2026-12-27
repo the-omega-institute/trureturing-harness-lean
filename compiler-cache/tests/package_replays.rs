@@ -120,6 +120,8 @@ mod installed {
         for (case, attempt, workflow, pin) in [
             ("tip", 1, &tip, Some((tip.as_str(), publish))),
             ("truncated", 1, &tip, None),
+            ("broken-release", 1, &tip, None),
+            ("absent-release", 1, &tip, Some((&preferred, publish))),
             ("oldest", 1, &tip, Some((&oldest, publish))),
             ("preferred", 1, &tip, Some((&preferred, publish))),
             // Both runs lack an artifact. Only the queued run skipped pinning.
@@ -177,6 +179,9 @@ mod installed {
             }
             if matches!(case, "queued" | "lost") {
                 assert!(root.join("prior-job").is_file(), "{case}");
+            }
+            if matches!(case, "absent-release" | "broken-release") {
+                assert!(root.join("observed-404").is_file());
             }
             if case == "truncated" {
                 assert!(root.join("second-walk").is_file());

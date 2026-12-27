@@ -929,33 +929,11 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-module-shards") {
         return shard_plan::runtime::run(&args[1], false);
     }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "schedule-compiler-units") {
-        return compiler_schedule::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "recover-compiler-candidates") {
-        return compiler_recovery::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "publish-compiler-catalog") {
-        return compiler_writer::runtime::run(&args[1], false);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "publish-compiler-plan") {
-        return compiler_writer::runtime::run(&args[1], true);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "snapshot-compiler-workers" || cmd=="read-compiler-workers")
-    {
-        return compiler_workers::runtime::run(&args[1], args[0] == "read-compiler-workers");
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "select-compiler-inputs") {
-        return compiler_selection::runtime::run(&args[1]);
-    }
     if matches!(args.as_slice(), [cmd, _] if cmd == "read-compiler-archive") {
         return compiler_archive::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "classify-compiler-imports") {
         return compiler_imports::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "recover-compiler-groups") {
-        return compiler_layout::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-report-shards") {
         return shard_plan::runtime::run(&args[1], true);
@@ -1001,9 +979,6 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(),[arg, _] if arg=="read-published-report-pair") {
         return module_promotion::runtime::read_report_pair(&args[1]);
-    }
-    if matches!(args.as_slice(),[arg, _] if arg == "recover-publication-layout") {
-        return module_promotion::runtime::recover_layout(&args[1]);
     }
     if matches!(args.as_slice(),[arg] if arg == "replay-compiler-plan") {
         return module_promotion::runtime::replay_compiler_plan();

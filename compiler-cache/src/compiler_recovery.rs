@@ -33,12 +33,7 @@ pub(crate) mod runtime {
     };
     use crate::staged_compiler::runtime::fingerprint;
     use serde_json::{Map, Value, json};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
-    };
+    use std::collections::{BTreeMap, BTreeSet};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Rows = Map<String, Value>;
@@ -197,9 +192,7 @@ pub(crate) mod runtime {
         Ok(result)
     }
 
-    pub(crate) fn recover(mut request: Value) -> Result<Value> {
-        let mut schedule = request["schedule"].take();
-        let plan = &request["plan"];
+    pub(crate) fn recover(plan: &Value, mut schedule: Value) -> Result<Value> {
         let mathlib = plan["mathlib"].as_str().ok_or("missing mathlib")?;
         let mut cold = BTreeMap::new();
         for unit in schedule["units"]
@@ -303,19 +296,5 @@ pub(crate) mod runtime {
             seeds["fallbacks"] = Value::Object(fallbacks);
         }
         Ok(schedule)
-    }
-
-    pub fn run(path: &OsStr) -> ExitCode {
-        let request = || -> Result<Value> { recover(serde_json::from_slice(&fs::read(path)?)?) };
-        match request() {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler recovery: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

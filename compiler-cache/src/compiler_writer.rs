@@ -40,9 +40,6 @@ pub(crate) mod runtime {
     use std::{
         collections::{BTreeMap, BTreeSet},
         env,
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -117,10 +114,10 @@ pub(crate) mod runtime {
         if plan["source_only"] != !fresh || req["base"]["version"] != plan["base_version"] {
             return Err("inconsistent compiler base or publication state".into());
         }
-        let mut dag = req["schedule"].take();
-        dag.as_object_mut()
-            .ok_or("missing compiler schedule")?
-            .remove("catalog");
+        let dag = req["schedule"].take();
+        if !dag.is_object() {
+            return Err("missing compiler schedule".into());
+        }
         let targets = plan["targets"]
             .as_object()
             .ok_or("missing compiler targets")?;
@@ -196,11 +193,7 @@ pub(crate) mod runtime {
         Ok((plan, fresh.then(|| encode(&layout)).transpose()?))
     }
 
-    pub(crate) fn persist(
-        plan: &Value,
-        layout: Option<&[u8]>,
-        full: bool,
-    ) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn persist(plan: &Value, layout: Option<&[u8]>) -> Result<Vec<u8>> {
         crate::module_publication::runtime::admit_compiler_plan()?;
         let source = plan["source"].as_str().ok_or("missing compiler source")?;
         let tag = plan["version"].as_str().ok_or("missing compiler version")?;
@@ -214,32 +207,12 @@ pub(crate) mod runtime {
             return Err("unexpected compiler publisher or plan".into());
         }
         verify_checkout(source)?;
-        let bytes = full.then(|| encode(plan)).transpose()?;
+        let bytes = encode(plan)?;
         if let Some(data) = catalog(plan)? {
             put_catalog(&data)?;
             verify_checkout(source)?;
         }
-        if let Some(data) = &bytes {
-            crate::module_promotion::runtime::store_compiler_metadata(plan, layout, data)?;
-        }
+        crate::module_promotion::runtime::store_compiler_metadata(plan, layout, &bytes)?;
         Ok(bytes)
-    }
-    pub fn run(path: &OsStr, full: bool) -> ExitCode {
-        let request = || -> Result<()> {
-            use std::io::Write;
-            let input = serde_json::from_slice(&fs::read(path)?)?;
-            let (plan, layout) = if full { compose(input)? } else { (input, None) };
-            if let Some(data) = persist(&plan, layout.as_deref(), full)? {
-                std::io::stdout().lock().write_all(&data)?;
-            }
-            Ok(())
-        };
-        match request() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("compiler catalog: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

@@ -41,11 +41,8 @@ pub(crate) mod runtime {
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        env,
-        ffi::OsStr,
-        fs,
+        env, fs,
         path::{Path, PathBuf},
-        process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -164,22 +161,11 @@ pub(crate) mod runtime {
         Ok(schedule)
     }
 
-    #[derive(Deserialize)]
-    struct Snapshot {
-        environment: crate::Environment,
-        files: BTreeMap<PathBuf, String>,
-        modules: BTreeMap<String, Value>,
-    }
     pub(crate) fn checked_modules(dag: &Value) -> Result<Value> {
-        read(Snapshot {
-            environment: serde_json::from_value(dag["environment"].clone())?,
-            files: serde_json::from_value(dag["files"].clone())?,
-            modules: serde_json::from_value(dag["modules"].clone())?,
-        })
-    }
-    fn read(snapshot: Snapshot) -> Result<Value> {
+        let expected: crate::Environment = serde_json::from_value(dag["environment"].clone())?;
+        let files: BTreeMap<PathBuf, String> = serde_json::from_value(dag["files"].clone())?;
+        let rows: BTreeMap<String, Value> = serde_json::from_value(dag["modules"].clone())?;
         let local = current_environment()?;
-        let expected = snapshot.environment;
         if !environment_matches(
             expected.0.as_bytes(),
             local.0.as_bytes(),
@@ -190,13 +176,13 @@ pub(crate) mod runtime {
             return Err("compiler environment differs from plan".into());
         }
         let root = env::current_dir()?.canonicalize()?;
-        for (path, expected) in snapshot.files {
+        for (path, expected) in files {
             if !file_matches(expected.as_bytes(), file(&root, &path)?.as_bytes()) {
                 return Err(format!("compiler input differs from plan: {}", path.display()).into());
             }
         }
         let mut modules = BTreeMap::new();
-        for (name, row) in snapshot.modules {
+        for (name, row) in rows {
             if !row.is_array() {
                 return Err("expected compiler module tuple".into());
             }
@@ -205,25 +191,5 @@ pub(crate) mod runtime {
             modules.insert(name, module);
         }
         Ok(json!(modules))
-    }
-    pub fn run(path: &OsStr, worker: bool) -> ExitCode {
-        let execute = || -> Result<Value> {
-            let bytes = fs::read(path)?;
-            if worker {
-                read(serde_json::from_slice(&bytes)?)
-            } else {
-                capture(serde_json::from_slice(&bytes)?)
-            }
-        };
-        match execute() {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler workers: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

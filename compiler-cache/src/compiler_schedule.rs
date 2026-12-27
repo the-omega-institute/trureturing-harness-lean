@@ -41,10 +41,7 @@ pub mod runtime {
     use std::{
         collections::{BTreeMap, BTreeSet},
         error::Error,
-        ffi::OsStr,
-        fs,
         io::Write,
-        process::ExitCode,
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -61,13 +58,6 @@ pub mod runtime {
         seeds: Value,
         foundation: Names,
         basis: Names,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        selection: Selection,
-        modules: Rows,
-        workers: usize,
     }
 
     fn fronts(graph: &Graph) -> Result<Vec<Names>> {
@@ -198,19 +188,8 @@ pub mod runtime {
     }
 
     pub(crate) fn scheduled(selection: Value, modules: &Value, workers: usize) -> Result<Value> {
-        schedule(Request {
-            selection: serde_json::from_value(selection)?,
-            modules: serde_json::from_value(modules.clone())?,
-            workers,
-        })
-    }
-
-    fn schedule(req: Request) -> Result<Value> {
-        let Request {
-            selection: sel,
-            modules,
-            workers,
-        } = req;
+        let sel: Selection = serde_json::from_value(selection)?;
+        let modules: Rows = serde_json::from_value(modules.clone())?;
         let targets = sel.plan["targets"]
             .as_object()
             .ok_or("missing compiler targets")?;
@@ -280,14 +259,13 @@ pub mod runtime {
         ))?;
         let groups = groups(&sel, &parents, workers)?;
         let mut units = Rows::new();
-        let mut catalog = Rows::new();
         let mut keys = Vec::<String>::new();
         let mut owners = BTreeMap::<&String, usize>::new();
         let mut ancestors = Vec::<Mask>::new();
         let mut successors = vec![Names::new(); groups.len()];
         for (i, members) in groups.iter().enumerate() {
             let include_basis = !sel.basis.is_disjoint(members);
-            let inputs: BTreeMap<_, _> = members.iter().map(|n| (n, &targets[n]["key"])).collect();
+            let inputs: Vec<_> = members.iter().map(|n| (n, &targets[n]["key"])).collect();
             let context = fingerprint(&json!([
                 members
                     .iter()
@@ -295,12 +273,7 @@ pub mod runtime {
                     .collect::<Vec<_>>(),
                 include_basis.then_some(&basis_context)
             ]))?;
-            let key = fingerprint(&json!([
-                "lean-compiler-unit-v3",
-                mathlib,
-                inputs.iter().collect::<Vec<_>>(),
-                context
-            ]))?;
+            let key = fingerprint(&json!(["lean-compiler-unit-v3", mathlib, inputs, context]))?;
             let asset = format!("compiler-unit-{key}.tar.gz");
             let mut restore = Mask::default();
             if include_basis {
@@ -354,10 +327,6 @@ pub mod runtime {
             ancestors.push(indirect);
             units.insert(key.clone(),json!({"key":asset,"asset":asset,"fingerprint":key,"members":members,
                 "artifact_kind":"compiler","context":context,"restore":restore.encode()?,"deps":deps,"roots":roots}));
-            catalog.insert(
-                key.clone(),
-                json!({"inputs":inputs,"context":context,"deps":deps}),
-            );
             keys.push(key);
         }
         for (key, next) in keys.into_iter().zip(successors).rev() {
@@ -370,23 +339,6 @@ pub mod runtime {
             unit["rank"] = json!(rank);
             unit["next"] = json!(next);
         }
-        let checkpoint = (!catalog.is_empty())
-            .then(|| json!({"format":"compiler-checkpoints-v3","mathlib":mathlib,"units":catalog}));
-        Ok(
-            json!({"coherent":true,"names":names,"units":units,"seeds":sel.seeds,"catalog":checkpoint}),
-        )
-    }
-    pub fn run(path: &OsStr) -> ExitCode {
-        let request = || -> Result<Value> { schedule(serde_json::from_slice(&fs::read(path)?)?) };
-        match request() {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler schedule: {e}");
-                ExitCode::FAILURE
-            }
-        }
+        Ok(json!({"coherent":true,"names":names,"units":units,"seeds":sel.seeds}))
     }
 }

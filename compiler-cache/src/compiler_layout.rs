@@ -29,32 +29,14 @@ pub mod runtime {
     };
     use crate::shard_plan::runtime::{cold_groups, compiler_groups};
     use crate::staged_compiler::runtime::matches_plan;
-    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
         error::Error,
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Rows = BTreeMap<String, Value>;
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        source: String,
-        mathlib: String,
-        mathlib_version: String,
-        capacity: u64,
-        targets: Rows,
-        #[serde(default)]
-        base: Value,
-        #[serde(default)]
-        legacy: Value,
-    }
 
     fn observe(plan: &Value, previous: &Value, existing: &mut Rows) -> Result<()> {
         let mut matching = Rows::new();
@@ -130,25 +112,23 @@ pub mod runtime {
         observe(plan, previous, existing)
     }
 
-    pub(crate) fn layout(req: Value) -> Result<Value> {
-        recover(serde_json::from_value(req)?)
-    }
-
-    fn recover(req: Request) -> Result<Value> {
-        let Request {
-            source,
-            mathlib,
-            mathlib_version,
-            capacity,
-            mut targets,
-            base,
-            legacy,
-        } = req;
+    pub(crate) fn layout(
+        source: &str,
+        mathlib: &str,
+        mathlib_version: &str,
+        capacity: u64,
+        mut targets: Value,
+        base: Value,
+        legacy: Value,
+    ) -> Result<Value> {
         let version = format!("lean-modules-{source}");
         let recovered = publication_inputs(
             json!({"kind":"compiler","source":source,"mathlib":mathlib,
             "mathlib_version":mathlib_version,"capacity":capacity,"targets":targets,"base":base,"legacy":legacy}),
         )?;
+        if recovered["historical_index"] == true {
+            return Err("historical compiler index requires its original planner".into());
+        }
         let base = &recovered["base"];
         let previous = if base.is_null() {
             json!({})
@@ -158,14 +138,6 @@ pub mod runtime {
         let finished = recovered["finished"] == true;
         let checkpoint = &recovered["layout"];
         let resumed = !checkpoint.is_null();
-        if recovered["historical_index"] == true {
-            let mut plan = base.clone();
-            plan["kind"] = json!("compiler");
-            plan["historical_index"] = json!(true);
-            plan["lanes"] = json!([]);
-            plan["inherited"] = previous;
-            return Ok(json!({"plan":plan,"finished":true,"resumed":false,"base":base}));
-        }
         let groups = if finished {
             let mut groups = Rows::new();
             for (name, row) in previous.as_object().ok_or("invalid prior groups")? {
@@ -227,21 +199,5 @@ pub mod runtime {
             json!({"plan":plan,"finished":finished,"resumed":resumed,"sizes":allocation["sizes"],
             "legacy":recovered["legacy"],"base":base}),
         )
-    }
-
-    pub fn run(path: &OsStr) -> ExitCode {
-        let outcome = fs::read(path)
-            .map_err(Into::into)
-            .and_then(|bytes| recover(serde_json::from_slice(&bytes)?));
-        match outcome {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler layout: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

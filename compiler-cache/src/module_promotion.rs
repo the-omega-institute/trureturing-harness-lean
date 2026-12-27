@@ -2043,22 +2043,6 @@ pub mod runtime {
         Ok(value)
     }
 
-    pub fn recover_layout(request: &std::ffi::OsStr) -> ExitCode {
-        match fs::read(request)
-            .map_err(Into::into)
-            .and_then(|data| publication_inputs(serde_json::from_slice(&data)?))
-        {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("publication layout: {e}");
-                ExitCode::FAILURE
-            }
-        }
-    }
-
     pub fn read_baseline(args: &[OsString]) -> ExitCode {
         use std::io::Write;
         match baseline(args) {

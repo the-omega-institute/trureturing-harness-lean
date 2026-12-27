@@ -7660,10 +7660,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/legacy_seed.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/staged_compiler.rs"
         }
       ],
       "verification": {
@@ -7672,10 +7668,6 @@
           {
             "path": "compiler-cache/src/main.rs",
             "operation": "verify.compiler-cache-policy"
-          },
-          {
-            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
-            "operation": "verify.compiler-cache-publication"
           }
         ]
       }
@@ -7697,10 +7689,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/legacy_seed.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/staged_compiler.rs"
         }
       ],
       "verification": {
@@ -7709,10 +7697,6 @@
           {
             "path": "compiler-cache/src/main.rs",
             "operation": "verify.compiler-cache-policy"
-          },
-          {
-            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
-            "operation": "verify.compiler-cache-publication"
           }
         ]
       }
@@ -8090,14 +8074,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/publication_policy.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/python_json_wire.py"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/python_json_writers.py"
         },
         {
           "kind": "runtime-input",

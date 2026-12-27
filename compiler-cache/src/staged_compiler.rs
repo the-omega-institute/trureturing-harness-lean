@@ -3,17 +3,6 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn report_wire_reader() -> &'static str {
-    concat!(
-        "import sys\nif sys.path[:1] == ['']:\n    del sys.path[0]\n",
-        include_str!("python_json_wire.py"),
-        "\n\n",
-        include_str!("python_json_writers.py"),
-        "\nwrite_report_wire(sys.argv[1])\n"
-    )
-}
-
 #[cfg(verus_keep_ghost)]
 macro_rules! verus_exec {
     ($($tokens:tt)*) => { verus! { $($tokens)* } };
@@ -24,18 +13,6 @@ macro_rules! verus_exec {
         ensures $spec:expr, $body:block )*) => {
         $( $(#[$attr])* fn $name($($arg: $ty),*) -> $ret $body )*
     };
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(canonical => ensures
-    canonical.is_some() == (success && stdout@.len() > 0),
-    canonical.is_some() ==> canonical.unwrap()@ == stdout@,
-))]
-fn report_wire_bytes(success: bool, stdout: &[u8]) -> Option<&[u8]> {
-    if success && !stdout.is_empty() {
-        Some(stdout)
-    } else {
-        None
-    }
 }
 
 verus_exec! {
@@ -571,42 +548,6 @@ pub mod runtime {
 
     pub(crate) fn fingerprint(value: &Value) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(wire_json(value)?)))
-    }
-
-    fn write_report_index_digest(args: &[OsString]) -> Result<()> {
-        let [path] = args else {
-            return Err("usage: trureturing-compiler-publication report-index-digest INDEX".into());
-        };
-        // Use the standard library codec with the caller's text and integer settings.
-        let decoded = Command::new("python3")
-            .args(["-S", "-B", "-c", report_wire_reader()])
-            .arg(path)
-            .env_remove("PYTHONPATH")
-            .output()?;
-        let canonical =
-            report_wire_bytes(decoded.status.success(), &decoded.stdout).ok_or_else(|| {
-                format!(
-                    "JSON codec returned no usable bytes ({}): {}",
-                    decoded.status,
-                    String::from_utf8_lossy(&decoded.stderr).trim_end()
-                )
-            })?;
-        writeln!(
-            io::stdout().lock(),
-            "sha256={:x}",
-            Sha256::digest(canonical)
-        )?;
-        Ok(())
-    }
-
-    pub fn report_index_digest(args: &[OsString]) -> ExitCode {
-        match write_report_index_digest(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("report index digest: {error}");
-                ExitCode::FAILURE
-            }
-        }
     }
 
     fn confirm_shards(observer: &mut Observer, shards: &Map<String, Value>) -> Result<bool> {

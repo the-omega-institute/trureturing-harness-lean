@@ -5204,6 +5204,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/worker.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/module_publication.rs"
         },
         {
@@ -7672,6 +7676,10 @@
           "to": "file:compiler-cache/tests/fixtures/checkout.rs"
         },
         {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/worker.rs"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         }
@@ -7782,6 +7790,31 @@
         {
           "kind": "runtime-input",
           "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/tests/fixtures/worker.rs",
+      "owner": "compiler-cache-fixtures",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/compiler_checkout.rs"
         },
         {
           "kind": "test-execution",

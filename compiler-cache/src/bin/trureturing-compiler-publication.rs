@@ -163,6 +163,10 @@ mod staged_compiler_fixtures;
 #[path = "../../tests/compiler_checkout.rs"]
 mod compiler_checkout_fixtures;
 
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/fixtures/worker.rs"]
+mod worker_fixtures;
+
 // The installed-package regressions execute these external inputs in Cargo.
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/package_replays.rs"]
@@ -813,43 +817,6 @@ fn main() -> ExitCode {
     if matches!(args.first(), Some(cmd) if cmd=="run-compiler-units") {
         return assigned_units::runtime::assignment_command(&args[1..]);
     }
-    if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-shard" || cmd=="measure-compiler-shards" || cmd=="publish-compiler-shards")
-    {
-        return module_promotion::runtime::pack_shard_command(&args);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-unit" || cmd=="publish-compiler-unit")
-    {
-        return module_promotion::runtime::pack_unit_command(
-            &args[1..],
-            args[0] == "publish-compiler-unit",
-        );
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="restore-compiler-members") {
-        return module_promotion::runtime::restore_command(&args[1..]);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="fetch-compiler-archive") {
-        return module_promotion::runtime::fetch_command(&args[1..]);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="compiler-archive-inventory") {
-        return module_promotion::runtime::inventory_command(&args[1..], None, None);
-    }
-    if matches!(args.as_slice(),[cmd,_,_,_,_,_] if cmd=="select-compiler-archive") {
-        return module_promotion::runtime::inventory_command(&args[1..5], Some(&args[5]), None);
-    }
-    if matches!(args.as_slice(),[cmd,_,_,_,_,_,_] if cmd=="stage-compiler-archive" || cmd=="restore-compiler-archive")
-    {
-        return module_promotion::runtime::inventory_command(
-            &args[1..5],
-            Some(&args[5]),
-            Some((&args[6], args[0] == "restore-compiler-archive")),
-        );
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="compiler-lane-layout") {
-        return compiler_pending::runtime::lane_command(&args[1..]);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-lane") {
-        return compiler_pending::runtime::worker_command(&args[1..]);
-    }
     if matches!(args.as_slice(),[cmd,_] if cmd=="compiler-receipt-scopes") {
         return compiler_pending::runtime::scope_command(&args[1]);
     }
@@ -883,18 +850,12 @@ fn main() -> ExitCode {
     if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-batch") {
         return compiler_pending::runtime::batch_command(&args[1..]);
     }
-    if matches!(args.as_slice(),[cmd,_,_,_] if cmd=="compiler-restore-inputs") {
-        return compiler_receipts::runtime::check_command(&args[1], &args[3], Some(&args[2]));
-    }
     if matches!(args.as_slice(),[cmd,_] if cmd=="check-compiler-results" || cmd=="check-compiler-batch")
     {
         return compiler_receipts::runtime::results_command(
             &args[1],
             args[0] == "check-compiler-batch",
         );
-    }
-    if matches!(args.as_slice(),[cmd,_,_] if cmd=="check-compiler-receipts") {
-        return compiler_receipts::runtime::check_command(&args[1], &args[2], None);
     }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-pending-shards") {
         return compiler_pending::runtime::run(&args[1..]);
@@ -928,12 +889,6 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-module-shards") {
         return shard_plan::runtime::run(&args[1], false);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "read-compiler-archive") {
-        return compiler_archive::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "classify-compiler-imports") {
-        return compiler_imports::runtime::run(&args[1]);
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "plan-report-shards") {
         return shard_plan::runtime::run(&args[1], true);

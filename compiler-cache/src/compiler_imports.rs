@@ -21,13 +21,7 @@ pub mod runtime {
     use super::*;
     use serde::Deserialize;
     use serde_json::{Value, json};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        error::Error,
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
-    };
+    use std::collections::{BTreeMap, BTreeSet};
 
     const NIL: u64 = 0x6bb;
 
@@ -139,13 +133,6 @@ pub mod runtime {
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        graph: BTreeMap<String, BTreeSet<String>>,
-        records: BTreeMap<String, Value>,
-    }
-
     pub(crate) fn valid_record(record: &Value) -> bool {
         Record::parse(record.clone()).is_some()
     }
@@ -154,21 +141,13 @@ pub mod runtime {
         graph: &BTreeMap<String, BTreeSet<String>>,
         records: BTreeMap<String, Value>,
     ) -> Value {
-        classify(Request {
-            graph: graph.clone(),
-            records,
-        })
-    }
-
-    fn classify(req: Request) -> Value {
-        let records: BTreeMap<_, _> = req
-            .records
+        let records: BTreeMap<_, _> = records
             .into_iter()
             .filter_map(|(name, v)| Record::parse(v).map(|r| (name, (r.exports(), r))))
             .collect();
         let mut mismatch = Vec::new();
         let mut unknown = Vec::new();
-        for (name, deps) in &req.graph {
+        for (name, deps) in graph {
             let Some((_, row)) = records.get(name) else {
                 unknown.push(name);
                 continue;
@@ -177,7 +156,7 @@ pub mod runtime {
             let mut bad = false;
             let mut incomplete = false;
             for (dep, mode, trace, artifact) in &row.imports {
-                if !req.graph.contains_key(dep) {
+                if !graph.contains_key(dep) {
                     continue;
                 }
                 project.insert(dep);
@@ -205,20 +184,5 @@ pub mod runtime {
             }
         }
         json!({"mismatch":mismatch,"unknown":unknown})
-    }
-
-    pub fn run(path: &OsStr) -> ExitCode {
-        let input =
-            || -> Result<Request, Box<dyn Error>> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
-        match input() {
-            Ok(req) => {
-                println!("{}", classify(req));
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("compiler imports: {err}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

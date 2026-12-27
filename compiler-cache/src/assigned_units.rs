@@ -263,13 +263,10 @@ pub mod runtime {
             candidates,
             fallbacks,
         };
-        let Some(mut data) = apply_restore(plan, modules, req)? else {
+        let Some(restored) = apply_restore(plan, modules, req)? else {
             return Ok(false);
         };
-        if data["rebuild"] != json!([]) {
-            return Err("unexpected rebuild during coherent restore".into());
-        }
-        *installed = serde_json::from_value(data["installed"].take())?;
+        *installed = restored;
         Ok(true)
     }
 
@@ -388,7 +385,6 @@ pub mod runtime {
                 &modules,
                 row,
                 key,
-                None,
                 |root, files, manifest| {
                     share_snapshot(root, files, &modules, manifest)?;
                     check()?;

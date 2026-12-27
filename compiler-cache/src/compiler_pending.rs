@@ -61,17 +61,16 @@ fn assigned_lane(lane: usize, count: usize, groups: usize, distinct: usize) -> b
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
-    ok == (count > 0 && count == distinct && last < lanes)
+    ok == (coherent && count > 0 && count == distinct && last < lanes)
 ))]
-fn assigned_batch(count: usize, distinct: usize, last: usize, lanes: usize) -> bool {
-    count > 0 && count == distinct && last < lanes
-}
-
-#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
-    ok == (!coherent && valid_digest && installed)
-))]
-fn historical_worker(coherent: bool, valid_digest: bool, installed: bool) -> bool {
-    !coherent && valid_digest && installed
+fn assigned_batch(
+    coherent: bool,
+    count: usize,
+    distinct: usize,
+    last: usize,
+    lanes: usize,
+) -> bool {
+    coherent && count > 0 && count == distinct && last < lanes
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
@@ -82,10 +81,10 @@ fn complete_batch(requested: usize, completed: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
-    yes == (!complete && (!coherent || assembled))
+    yes == (!complete && assembled)
 ))]
-fn needs_assembly(complete: bool, coherent: bool, assembled: bool) -> bool {
-    !complete && (!coherent || assembled)
+fn needs_assembly(complete: bool, assembled: bool) -> bool {
+    !complete && assembled
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
@@ -350,15 +349,8 @@ pub(crate) mod runtime {
         Ok(json!({"lanes":lanes,"units":units,"lane_units":lane_units}))
     }
 
-    fn lane_layout(args: &[OsString], run: bool) -> Result<Value> {
-        let [path, lane, receipts] = args else {
-            return Err("usage: compiler-lane-layout PLAN LANE RECEIPTS".into());
-        };
-        let (source, mut plan) = checked_compiler_plan(path)?;
-        let lane = lane
-            .to_str()
-            .ok_or("invalid compiler lane")?
-            .parse::<usize>()?;
+    fn run_lane(source: &str, mut plan: Value, lane: usize, checked: &Value) -> Result<()> {
+        verify_checkout(source)?;
         let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
         let groups = names(lanes.get(lane).ok_or("unknown compiler lane")?)?;
         let mut scoped = Rows::new();
@@ -370,23 +362,16 @@ pub(crate) mod runtime {
             return Err("invalid compiler lane".into());
         }
         let groups: Vec<String> = groups.into_iter().map(str::to_owned).collect();
-        let checked = crate::compiler_receipts::runtime::checked(
-            &plan,
-            &serde_json::from_slice(&std::fs::read(receipts)?)?,
-        )?;
-        let coherent = plan["compiler_dag"]["coherent"] == true;
         let mut selected = Selected::new();
-        if coherent {
-            for (key, row) in rows(&checked)? {
-                let id = row.get("cache_id").map(text).transpose()?.unwrap_or(key);
-                selected.insert(
-                    key.clone(),
-                    (id.to_owned(), text(&row["sha256"])?.to_owned()),
-                );
-            }
+        for (key, row) in rows(checked)? {
+            let id = row.get("cache_id").map(text).transpose()?.unwrap_or(key);
+            selected.insert(
+                key.clone(),
+                (id.to_owned(), text(&row["sha256"])?.to_owned()),
+            );
         }
         let all = std::mem::replace(&mut plan["shards"], Value::Object(scoped));
-        let (splits, complete) = recover(&mut plan, coherent.then_some(&selected))?;
+        let (splits, complete) = recover(&mut plan, Some(&selected))?;
         let mut assigned = Vec::new();
         for group in &groups {
             if let Some(split) = splits.get(group) {
@@ -398,88 +383,77 @@ pub(crate) mod runtime {
         let mut pending = Vec::new();
         for &name in &assigned {
             let done = complete.contains_key(name);
-            if needs_assembly(
-                done,
-                coherent,
-                plan["shards"][name].get("assembly").is_some(),
-            ) {
+            if needs_assembly(done, plan["shards"][name].get("assembly").is_some()) {
                 pending.push(name);
             } else if !done {
                 return Err(format!("missing receipts for compiler shard {name}").into());
             }
         }
-        verify_checkout(&source)?;
-        if run {
-            let mut seen = BTreeSet::new();
-            let mut unique = true;
-            for entry in plan["lanes"].as_array().ok_or("missing compiler lanes")? {
-                for group in names(entry)? {
-                    unique &= seen.insert(group);
-                }
+        verify_checkout(source)?;
+        let mut seen = BTreeSet::new();
+        let mut unique = true;
+        for entry in plan["lanes"].as_array().ok_or("missing compiler lanes")? {
+            for group in names(entry)? {
+                unique &= seen.insert(group);
             }
-            if !worker_layout(
-                coherent,
-                unique,
-                assigned.len(),
-                complete.len(),
-                pending.len(),
-            ) {
-                return Err("invalid coherent compiler lane".into());
-            }
-            let mut saved = 0;
-            if !pending.is_empty() {
-                crate::module_publication::runtime::check_compiler_worker()?;
-                let scoped = std::mem::replace(&mut plan["shards"], all);
-                // Recovery already expanded the selected targets. Keep other lanes reserved.
-                let remaining = plan["shards"].as_object_mut().ok_or("missing shards")?;
-                for group in &groups {
-                    remaining.remove(group);
-                }
-                for (group, row) in rows(&scoped)? {
-                    if remaining.insert(group.clone(), row.clone()).is_some() {
-                        return Err("recovered shard collides with another lane".into());
-                    }
-                }
-                plan["lanes"][lane] = json!(assigned);
-                let mut inputs = crate::compiler_receipts::runtime::restore_inputs(
-                    &plan,
-                    &json!([]),
-                    checked.clone(),
-                )?;
-                let dag = &plan["compiler_dag"];
-                let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
-                let archive = crate::module_promotion::runtime::ArchivePlan {
-                    source: source.clone(),
-                    dag: dag.clone(),
-                    rows: inputs["rows"].take(),
-                    owners: inputs["owners"].take(),
-                    fallbacks: inputs["fallbacks"].take(),
-                };
-                let mut installed = Vec::new();
-                for group in pending {
-                    let members: Vec<String> =
-                        serde_json::from_value(plan["shards"][group]["members"].clone())?;
-                    if !crate::assigned_units::runtime::install(
-                        &archive,
-                        &modules,
-                        &mut installed,
-                        &members,
-                        false,
-                        false,
-                    )? {
-                        return Err("missing compiler shard input".into());
-                    }
-                    let published = crate::module_promotion::runtime::publish_group(
-                        &plan, &checked, &modules, group, &args[1],
-                    )?;
-                    saved += rows(&published)?.len();
-                }
-            }
-            return Ok(json!({"compiled_modules":0,"saved_shards":saved}));
         }
-        Ok(
-            json!({"lane":lane,"assigned":assigned,"pending":pending,"shards":plan["shards"],"complete":complete,"splits":splits}),
-        )
+        if !worker_layout(
+            plan["compiler_dag"]["coherent"] == true,
+            unique,
+            assigned.len(),
+            complete.len(),
+            pending.len(),
+        ) {
+            return Err("invalid coherent compiler lane".into());
+        }
+        if !pending.is_empty() {
+            crate::module_publication::runtime::check_compiler_worker()?;
+            let scoped = std::mem::replace(&mut plan["shards"], all);
+            // Recovery already expanded the selected targets. Keep other lanes reserved.
+            let remaining = plan["shards"].as_object_mut().ok_or("missing shards")?;
+            for group in &groups {
+                remaining.remove(group);
+            }
+            for (group, row) in rows(&scoped)? {
+                if remaining.insert(group.clone(), row.clone()).is_some() {
+                    return Err("recovered shard collides with another lane".into());
+                }
+            }
+            plan["lanes"][lane] = json!(assigned);
+            let mut inputs = crate::compiler_receipts::runtime::restore_inputs(
+                &plan,
+                &json!([]),
+                checked.clone(),
+            )?;
+            let dag = &plan["compiler_dag"];
+            let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
+            let archive = crate::module_promotion::runtime::ArchivePlan {
+                source: source.to_owned(),
+                dag: dag.clone(),
+                rows: inputs["rows"].take(),
+                owners: inputs["owners"].take(),
+                fallbacks: inputs["fallbacks"].take(),
+            };
+            let mut installed = Vec::new();
+            for group in pending {
+                let members: Vec<String> =
+                    serde_json::from_value(plan["shards"][group]["members"].clone())?;
+                if !crate::assigned_units::runtime::install(
+                    &archive,
+                    &modules,
+                    &mut installed,
+                    &members,
+                    false,
+                    false,
+                )? {
+                    return Err("missing compiler shard input".into());
+                }
+                crate::module_promotion::runtime::publish_group(
+                    &plan, checked, &modules, group, lane,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn execute(args: &[OsString]) -> Result<Value> {
@@ -661,17 +635,9 @@ pub(crate) mod runtime {
         write_result(select())
     }
 
-    pub fn lane_command(args: &[OsString]) -> ExitCode {
-        write_result(lane_layout(args, false))
-    }
-
-    pub fn worker_command(args: &[OsString]) -> ExitCode {
-        write_result(lane_layout(args, true))
-    }
-
     fn batch(args: &[OsString]) -> Result<Value> {
         use crate::module_promotion::runtime::Scratch;
-        use std::{fs, path::Path, process::Command};
+        use std::fs;
         let [path, assignment, receipts, result] = args else {
             return Err("usage: run-compiler-shard-batch PLAN ASSIGNMENT RECEIPTS RESULT".into());
         };
@@ -680,6 +646,7 @@ pub(crate) mod runtime {
         let requested: Vec<usize> = serde_json::from_slice(&fs::read(assignment)?)?;
         let unique: BTreeSet<_> = requested.iter().copied().collect();
         if !assigned_batch(
+            plan["compiler_dag"]["coherent"] == true,
             requested.len(),
             unique.len(),
             unique.last().copied().unwrap_or(0),
@@ -687,65 +654,19 @@ pub(crate) mod runtime {
         ) {
             return Err("invalid assigned compiler batch".into());
         }
-        let coherent = match plan["compiler_dag"].get("coherent") {
-            Some(Value::Bool(value)) => *value,
-            None => false,
-            _ => return Err("invalid compiler assembly mode".into()),
-        };
-        let script = "tools/scripts/worktree/lean_module_cache.py";
-        if !coherent {
-            let pin = "Meta/tools-release.json";
-            let stamp = "tools/.release-sha256";
-            for folder in ["Meta", "tools", "tools/scripts", "tools/scripts/worktree"] {
-                if !fs::symlink_metadata(folder)?.is_dir() {
-                    return Err("invalid historical compiler directory".into());
-                }
-            }
-            for file in [pin, stamp, script] {
-                if !fs::symlink_metadata(file)?.is_file() {
-                    return Err("invalid historical compiler input".into());
-                }
-            }
-            let manifest: Value = serde_json::from_slice(&fs::read(pin)?)?;
-            let digest = text(&manifest["sha256"])?;
-            let valid = digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            if !historical_worker(coherent, valid, fs::read_to_string(stamp)?.trim() == digest) {
-                return Err("unmatched historical compiler worker".into());
-            }
-        }
         let result = std::path::absolute(result)?;
         if result.try_exists()? {
             return Err("compiler batch receipt already exists".into());
         }
         let scratch = Scratch::named(result.parent().ok_or("missing receipt parent")?, "batch")?;
+        // Every lane must use the source, assignments and receipts admitted for this batch.
+        let checked = crate::compiler_receipts::runtime::checked(
+            &plan,
+            &serde_json::from_slice(&fs::read(receipts)?)?,
+        )?;
         let mut completed = Vec::new();
         for lane in &requested {
-            if coherent {
-                lane_layout(
-                    &[path.clone(), lane.to_string().into(), receipts.clone()],
-                    true,
-                )?;
-            } else {
-                let directory = Path::new(path)
-                    .parent()
-                    .ok_or("missing compiler plan parent")?;
-                let status = Command::new("python3")
-                    .args(["-B", script, "worker", "--plan"])
-                    .arg(path)
-                    .arg("--lane")
-                    .arg(lane.to_string())
-                    .arg("--receipts")
-                    .arg(receipts)
-                    .arg("--output")
-                    .arg(directory.join(format!("compiler-shards-{lane}")))
-                    .status()?;
-                if !status.success() {
-                    return Err("historical compiler worker failed".into());
-                }
-            }
+            run_lane(&source, plan.clone(), *lane, &checked)?;
             completed.push(*lane);
         }
         verify_checkout(&source)?;

@@ -215,101 +215,88 @@ fn locate(rows: &[String], requested: Option<&str>) -> Option<usize> {
     None
 }
 
-// Reading an index yields the authenticated bytes (if promoted) and an opaque
-// release handle. Only an unpublished recovery candidate may need a plan read.
+// Each query consumes a single tag from the current listing. The snapshot
+// contains the first applicable authenticated document or the read error.
+struct Query<'a> {
+    source: &'a String,
+    publishing: bool,
+}
+
+type Snapshot = Option<(Role, Document)>;
+
+enum Decision {
+    Take,
+    Skip,
+    Invalid(Role),
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn observed<A, E, F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
-        P: Fn(&A) -> Result<Option<(Role, Document)>, E>>(
-        read: F, plan: P, source: String, publishing: bool, take: bool,
-    ) -> bool {
-        exists|r| #[trigger] read.ensures((&source, publishing), r) && r is Ok && {
-            let (index, assets) = r->Ok_0;
-            if index is Some {
-                accepts(index->Some_0, Role::Published, source) && take == publishing
-            } else if publishing { !take }
-            else {
-                exists|p| #[trigger] plan.ensures((&assets,), p) && p is Ok && match p->Ok_0 {
-                    None => !take,
-                    Some((kind, doc)) => !(kind is Published)
-                        && (if kind is PendingIndex && doc.kind is None { !take }
-                            else { accepts(doc, kind, source) && take }),
-                }
-            }
+    spec fn decides(snapshot: Snapshot, source: String, publishing: bool, take: bool) -> bool {
+        match snapshot {
+            None => !take,
+            Some((role, doc)) => if role is PendingIndex && doc.kind is None { !take }
+                else { accepts(doc, role, source) && take == (publishing == (role is Published)) },
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires
-        read.requires((source, publishing)),
-        forall|a: &A| #[trigger] plan.requires((a,)),
-        forall|k: &Role| #[trigger] reject.requires((source, k)),
-    ensures result is Ok ==> observed(*read, *plan, *source, publishing, result->Ok_0),
+// Consume the actual observation, including failures. There is no callback
+// here that could replace it with another observation of the same source.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    match snapshot {
+        Err(e) => result == Err::<Decision, E>(e),
+        Ok(fact) => result is Ok
+            && ((result->Ok_0 is Take) == decides(fact, *source, publishing, true))
+            && ((result->Ok_0 is Skip) == decides(fact, *source, publishing, false)),
+    }
 ))]
-fn eligible<A, E, F, P, R>(
+fn eligible<E>(
     source: &String,
     publishing: bool,
-    read: &F,
-    plan: &P,
-    reject: &R,
-) -> Result<bool, E>
-where
-    F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
-    P: Fn(&A) -> Result<Option<(Role, Document)>, E>,
-    R: Fn(&String, &Role) -> E,
-{
-    let (index, assets) = read(source, publishing)?;
-    let published = match index {
-        Some(doc) => match bound_document(&doc, &Role::Published, source) {
-            Admission::Accept => true,
-            _ => return Err(reject(source, &Role::Published)),
-        },
-        None => false,
+    snapshot: Result<Snapshot, E>,
+) -> Result<Decision, E> {
+    let Some((role, doc)) = snapshot? else {
+        return Ok(Decision::Skip);
     };
-    if publishing {
-        return Ok(published);
-    }
-    if published {
-        return Ok(false);
-    }
-    let Some((role, doc)) = plan(&assets)? else {
-        return Ok(false);
-    };
-    if matches!(role, Role::Published) {
-        return Err(reject(source, &role));
-    }
+    let published = matches!(role, Role::Published);
     match bound_document(&doc, &role, source) {
-        Admission::Accept => Ok(true),
-        Admission::Skip => Ok(false),
-        Admission::Reject => Err(reject(source, &role)),
+        Admission::Reject => Ok(Decision::Invalid(role)),
+        Admission::Skip => Ok(Decision::Skip),
+        Admission::Accept if published == publishing => Ok(Decision::Take),
+        Admission::Accept => Ok(Decision::Skip),
     }
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn skipped<A, E, F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
-        P: Fn(&A) -> Result<Option<(Role, Document)>, E>>(
-        rows: Seq<String>, publishing: bool, first: Option<usize>, read: F, plan: P, n: int,
+    spec fn observed<E, F: Fn(Query) -> Result<Snapshot, E>>(
+        read: F, source: String, publishing: bool, take: bool,
+    ) -> bool {
+        exists|r| #[trigger] read.ensures((Query { source: &source, publishing },), r)
+            && r is Ok && decides(r->Ok_0, source, publishing, take)
+    }
+
+    spec fn skipped<E, F: Fn(Query) -> Result<Snapshot, E>>(
+        rows: Seq<String>, publishing: bool, first: Option<usize>, read: F, n: int,
     ) -> bool {
         forall|j: int| 0 <= j < n ==> {
             let i = #[trigger] position(rows.len() as int, first, j, publishing);
-            0 <= i < rows.len() && observed(read, plan, rows[i], publishing, false)
+            0 <= i < rows.len() && observed(read, rows[i], publishing, false)
         }
     }
 
-    spec fn walked<A, E, F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
-        P: Fn(&A) -> Result<Option<(Role, Document)>, E>>(
-        rows: Seq<String>, publishing: bool, request: Option<&str>, read: F, plan: P, out: Option<String>,
+    spec fn walked<E, F: Fn(Query) -> Result<Snapshot, E>>(
+        rows: Seq<String>, publishing: bool, request: Option<&str>, read: F, out: Option<String>,
     ) -> bool {
         exists|first| #[trigger] located(rows, request, first) && match out {
-            None => skipped(rows, publishing, first, read, plan, rows.len() as int),
+            None => skipped(rows, publishing, first, read, rows.len() as int),
             Some(source) => exists|step: int| 0 <= step < rows.len()
-                && #[trigger] skipped(rows, publishing, first, read, plan, step)
+                && #[trigger] skipped(rows, publishing, first, read, step)
                 && {
                     let i = position(rows.len() as int, first, step, publishing);
                     0 <= i < rows.len() && source == rows[i]
-                        && observed(read, plan, source, publishing, true)
+                        && observed(read, source, publishing, true)
                 },
         }
     }
@@ -317,22 +304,19 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires
-        forall|s: &String| #[trigger] read.requires((s, publishing)),
-        forall|a: &A| #[trigger] plan.requires((a,)),
+        forall|q: Query| #[trigger] read.requires((q,)),
         forall|s: &String, k: &Role| #[trigger] reject.requires((s, k)),
-    ensures result is Ok ==> walked(rows@, publishing, request, *read, *plan, result->Ok_0),
+    ensures result is Ok ==> walked(rows@, publishing, request, *read, result->Ok_0),
 ))]
-fn walk<A, E, F, P, R>(
+fn walk<E, F, R>(
     rows: &[String],
     publishing: bool,
     request: Option<&str>,
     read: &F,
-    plan: &P,
     reject: &R,
 ) -> Result<Option<String>, E>
 where
-    F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
-    P: Fn(&A) -> Result<Option<(Role, Document)>, E>,
+    F: Fn(Query) -> Result<Snapshot, E>,
     R: Fn(&String, &Role) -> E,
 {
     let first = locate(rows, request);
@@ -340,9 +324,8 @@ where
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             step <= rows.len(), located(rows@, request, first),
-            skipped(rows@, publishing, first, *read, *plan, step as int),
-            forall|s: &String| #[trigger] read.requires((s, publishing)),
-            forall|a: &A| #[trigger] plan.requires((a,)),
+            skipped(rows@, publishing, first, *read, step as int),
+            forall|q: Query| #[trigger] read.requires((q,)),
             forall|s: &String, k: &Role| #[trigger] reject.requires((s, k)),
         decreases rows.len() - step,
     ))]
@@ -353,9 +336,22 @@ where
             resume_index(rows.len(), first, step)
         };
         let source = &rows[index];
-        if eligible(source, publishing, read, plan, reject)? {
-            return Ok(Some(source.clone()));
+        let query = Query { source, publishing };
+        let snapshot = read(query);
+        let decision = eligible(source, publishing, snapshot)?;
+        // Both exits must agree with this read, even if another read of the
+        // same source could return a different fact or an error.
+        match decision {
+            Decision::Take => {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(snapshot is Ok && decides(snapshot->Ok_0, *source, publishing, true)); }
+                return Ok(Some(source.clone()));
+            }
+            Decision::Skip => {}
+            Decision::Invalid(role) => return Err(reject(source, &role)),
         }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(snapshot is Ok && decides(snapshot->Ok_0, *source, publishing, false)); }
         step += 1;
     }
     Ok(None)
@@ -368,8 +364,7 @@ where
         older.requires(()),
         bad_request.requires(()),
         forall|m: &Option<String>| #[trigger] refresh.requires((m,)),
-        forall|s: &String, b: bool| #[trigger] read.requires((s, b)),
-        forall|a: &A| #[trigger] plan.requires((a,)),
+        forall|q: Query| #[trigger] read.requires((q,)),
         forall|s: &String, k: &Role| #[trigger] reject.requires((s, k)),
     ensures result is Ok ==> {
         preferred is Some && preferred->Some_0.spec_bytes().len() > 0 ==> {
@@ -381,10 +376,10 @@ where
     },
     result is Ok ==> {
         let marker = result->Ok_0.0;
-        (marker is Some && walked(recent@, true, None, read, plan, marker))
-            || (walked(recent@, true, None, read, plan, None)
+        (marker is Some && walked(recent@, true, None, read, marker))
+            || (walked(recent@, true, None, read, None)
                 && exists|prev| #[trigger] older.ensures((), prev) && prev is Ok
-                    && walked(prev->Ok_0@, true, None, read, plan, marker))
+                    && walked(prev->Ok_0@, true, None, read, marker))
     },
     result is Ok ==> {
         let (marker, selected) = result->Ok_0;
@@ -393,34 +388,32 @@ where
             selected@ == tip@
         } else {
             exists|next| #[trigger] refresh.ensures((&marker,), next) && next is Ok
-                && (walked(next->Ok_0@, false, hint, read, plan, Some(selected))
-                    || (walked(next->Ok_0@, false, hint, read, plan, None) && selected@ == tip@))
+                && (walked(next->Ok_0@, false, hint, read, Some(selected))
+                    || (walked(next->Ok_0@, false, hint, read, None) && selected@ == tip@))
         }
     },
 ))]
-fn choose<A, E, F, P, R, H, T, B>(
+fn choose<E, F, R, H, T, B>(
     tip: &str,
     preferred: Option<&str>,
     recent: &[String],
     older: H,
     refresh: T,
     read: F,
-    plan: P,
     reject: R,
     bad_request: B,
 ) -> Result<(Option<String>, String), E>
 where
-    F: Fn(&String, bool) -> Result<(Option<Document>, A), E>,
-    P: Fn(&A) -> Result<Option<(Role, Document)>, E>,
+    F: Fn(Query) -> Result<Snapshot, E>,
     R: Fn(&String, &Role) -> E,
     H: FnOnce() -> Result<Vec<String>, E>,
     T: FnOnce(&Option<String>) -> Result<Vec<String>, E>,
     B: FnOnce() -> E,
 {
-    let mut marker = walk(recent, true, None, &read, &plan, &reject)?;
+    let mut marker = walk(recent, true, None, &read, &reject)?;
     if marker.is_none() {
         let before = older()?;
-        marker = walk(before.as_slice(), true, None, &read, &plan, &reject)?;
+        marker = walk(before.as_slice(), true, None, &read, &reject)?;
     }
     let request = match preferred {
         Some(sha) if !sha.as_bytes().is_empty() => {
@@ -437,7 +430,7 @@ where
         }
     }
     let rows = refresh(&marker)?;
-    let selected = match walk(rows.as_slice(), false, request, &read, &plan, &reject)? {
+    let selected = match walk(rows.as_slice(), false, request, &read, &reject)? {
         Some(source) => source,
         None => tip.to_owned(),
     };
@@ -477,8 +470,8 @@ pub(crate) mod runtime {
         Ok(marker)
     }
 
-    fn publication_refs(reads: &impl Reads) -> PinResult<Rows> {
-        let mut refs = Rows::new();
+    fn publication_refs(reads: &impl Reads) -> PinResult<BTreeMap<String, Option<Value>>> {
+        let mut refs = BTreeMap::new();
         for page in reads.pages("git/matching-refs/tags/lean-modules-?per_page=100")? {
             for row in page.as_array().ok_or("invalid publication refs")? {
                 if let Some(source) = field(row, "ref")?
@@ -487,7 +480,7 @@ pub(crate) mod runtime {
                 {
                     refs.insert(
                         source.to_owned(),
-                        row.get("object").ok_or("missing tag object")?.clone(),
+                        Some(row.get("object").ok_or("missing tag object")?.clone()),
                     );
                 }
             }
@@ -648,19 +641,20 @@ pub(crate) mod runtime {
         }
         let marker = marker_source(reads)?;
         let refs = std::cell::RefCell::new(publication_refs(reads)?);
+        let remaining = std::cell::Cell::new(refs.borrow().len());
         let mut recent = Vec::new();
-        if !refs.borrow().is_empty() {
+        if remaining.get() != 0 {
             recent = reads.history(tip, marker.as_deref())?;
             recent.extend(marker.iter().cloned());
         }
-        // Each release read consumes its tag. Only fetch older history if tags
-        // remain after the recent walk. Refresh both inputs for recovery.
+        // A consumed tag remains distinct from an untagged commit, even on
+        // failure. Only a fresh listing permits another read of that tag.
         choose(
             tip,
             preferred,
             &recent,
             || {
-                if let Some(boundary) = marker.as_deref().filter(|_| !refs.borrow().is_empty()) {
+                if let Some(boundary) = marker.as_deref().filter(|_| remaining.get() != 0) {
                     Ok(reads.history(boundary, None)?.into_iter().skip(1).collect())
                 } else {
                     Ok(Vec::new())
@@ -673,20 +667,27 @@ pub(crate) mod runtime {
                 }
                 let mut rows = reads.history(tip, published.as_deref())?;
                 rows.retain(|source| tags.contains_key(source));
+                remaining.set(tags.len());
                 refs.replace(tags);
                 Ok(rows)
             },
-            |source, publishing| {
-                let Some(object) = refs.borrow_mut().remove(source) else {
-                    return Ok((None, Rows::new()));
+            |Query { source, publishing }| {
+                let Some(object) = refs.borrow_mut().get_mut(source).map(Option::take) else {
+                    return Ok(None);
                 };
+                let object = object.ok_or("compiler tag already read in this listing")?;
+                remaining.set(remaining.get() - 1);
                 let tag = format!("lean-modules-{source}");
                 let assets = exact_release(reads, &tag, source, &object)?;
                 let mark = if publishing { marker.as_deref() } else { None };
-                let index = promoted_index(reads, &tag, source, &assets, mark)?;
-                Ok((index, assets))
+                if let Some(doc) = promoted_index(reads, &tag, source, &assets, mark)? {
+                    Ok(Some((Role::Published, doc)))
+                } else if publishing {
+                    Ok(None)
+                } else {
+                    pending_plan(reads, &assets)
+                }
             },
-            |assets| pending_plan(reads, assets),
             |source, role| {
                 let tag = format!("lean-modules-{source}");
                 let name = match role {

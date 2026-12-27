@@ -157,7 +157,6 @@ mod sparse_manifest;
 #[path = "../sparse_select.rs"]
 mod sparse_select;
 
-#[cfg(not(verus_keep_ghost))]
 #[path = "../lake_seed.rs"]
 mod lake_seed;
 

@@ -251,7 +251,7 @@ pub(crate) mod runtime {
 
     // Exceeding RLIMIT_FSIZE can terminate the process before write_all
     // returns an error, leaving a partial Actions field or source pin.
-    fn check_size(prior: u64, data: &str) -> std::io::Result<()> {
+    pub(crate) fn check_size(prior: u64, data: &str) -> std::io::Result<()> {
         use rustix::process::{Resource, getrlimit};
         if !super::fits_file_limit(prior, data.len(), getrlimit(Resource::Fsize).current) {
             return Err(std::io::ErrorKind::FileTooLarge.into());

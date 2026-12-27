@@ -76,13 +76,10 @@ pub(crate) mod runtime {
         time::Duration,
     };
 
-    // Missing and staged versions may advance. An invalid publication is terminal.
-    fn observe(
+    pub(crate) fn exact_object(
         reads: &impl Reads,
-        source: &str,
         tag: &str,
-        report: bool,
-    ) -> PinResult<Option<bool>> {
+    ) -> PinResult<Option<serde_json::Value>> {
         let name = format!("refs/tags/{tag}");
         let refs = reads.api(&format!("git/matching-refs/tags/{tag}"))?;
         let mut object = None;
@@ -94,10 +91,37 @@ pub(crate) mod runtime {
                 object = Some(&row["object"]);
             }
         }
-        let Some(object) = object else {
+        Ok(object.cloned())
+    }
+
+    pub(crate) fn valid_index(
+        index: &serde_json::Value,
+        report: bool,
+        source: &str,
+        tag: &str,
+    ) -> bool {
+        let bytes = |name: &str| index[name].as_str().unwrap_or_default().as_bytes();
+        let header = Header {
+            schema: bytes("schema"),
+            source: bytes("source"),
+            version: bytes("version"),
+            kind: bytes("kind"),
+            compiler: bytes("compiler_version"),
+        };
+        matches_index(&header, report, source.as_bytes(), tag.as_bytes())
+    }
+
+    // Missing and staged versions may advance. An invalid publication is terminal.
+    fn observe(
+        reads: &impl Reads,
+        source: &str,
+        tag: &str,
+        report: bool,
+    ) -> PinResult<Option<bool>> {
+        let Some(object) = exact_object(reads, tag)? else {
             return Ok(None);
         };
-        let assets = exact_release(reads, tag, source, object)?;
+        let assets = exact_release(reads, tag, source, &object)?;
         let marker = if uploaded(&assets, INDEX_ASSET)?.is_some() {
             marker_source(reads, report)?
         } else {
@@ -107,20 +131,7 @@ pub(crate) mod runtime {
         else {
             return Ok(None);
         };
-        let bytes = |name: &str| index[name].as_str().unwrap_or_default().as_bytes();
-        let header = Header {
-            schema: bytes("schema"),
-            source: bytes("source"),
-            version: bytes("version"),
-            kind: bytes("kind"),
-            compiler: bytes("compiler_version"),
-        };
-        Ok(Some(matches_index(
-            &header,
-            report,
-            source.as_bytes(),
-            tag.as_bytes(),
-        )))
+        Ok(Some(valid_index(&index, report, source, tag)))
     }
 
     fn check_source(

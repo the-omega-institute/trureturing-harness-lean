@@ -40,6 +40,28 @@ Verus checks the production decisions for retry eligibility, publication
 identity, resume ordering and ancestry given the observed inputs. Git, GitHub,
 JSON decoding, digest computation and file operations are outside the proofs.
 
+## Report source selection
+
+Run `trureturing-compiler-publication pin-report-phase backlog` to drain an
+unfinished Report or `pin-report-phase current` to select a compiler writer
+or the latest published compiler on protected `dev`. The Actions environment
+supplies the run ID, attempt, repository, server URL, output file and temporary
+directory. Set `TRURETURING_REPORT_PHASE` and `TRURETURING_REPORT_SESSION`
+to the same absolute path to the installed compiled judge runtime. Its
+`report-archive-checks` process decides phase order, writer and session state.
+
+A new decision writes `$RUNNER_TEMP/pin/selection.json` and sets `upload=true`.
+Upload that directory as `report-pin-PHASE-RUN_ID`. A retry restores the
+selection from that run, including an empty selection. A successful pin with
+a missing, duplicate or expired artifact fails. `REPORT_BACKFILL_SOURCE` is
+only valid in backlog mode and requires both exact published indexes.
+
+The coordinator reads `source` and `parent_run`. `already_published=true`
+suppresses duplicate publication. `cache_source` selects the backfill job.
+Verus checks retry eligibility, source binding, ordering and output decisions
+over the observations. GitHub responses, archive decoding, subprocess I/O and
+the Actions file writes are checked separately.
+
 ## Report publication checks
 
 Both commands take a source commit on the first-parent chain of protected

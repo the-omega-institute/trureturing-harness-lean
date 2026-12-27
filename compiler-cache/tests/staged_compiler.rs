@@ -8185,6 +8185,7 @@ fn stage_candidate_before_final_publication() {
         ("bad-tag", "", false),
         ("unprotected", "", false),
         ("missing", "", false),
+        ("resume-missing", "", false),
         ("cache-unavailable", "upload\ncache\n", true),
     ] {
         let dir = Fixture::new(&format!("stage-{case}"));
@@ -8326,7 +8327,7 @@ fn stage_candidate_before_final_publication() {
         );
         let mut entries = if matches!(
             case,
-            "created" | "missing" | "cold-dag-stale" | "cold-dag-missing"
+            "created" | "missing" | "resume-missing" | "cold-dag-stale" | "cold-dag-missing"
         ) {
             vec![]
         } else {
@@ -8356,7 +8357,12 @@ fn stage_candidate_before_final_publication() {
         }
         if matches!(
             case,
-            "resume" | "final" | "conflict" | "cold-resume" | "cold-report-resume"
+            "resume"
+                | "resume-missing"
+                | "final"
+                | "conflict"
+                | "cold-resume"
+                | "cold-report-resume"
         ) {
             let mut stored = candidate.clone();
             if case == "conflict" {
@@ -8409,6 +8415,7 @@ case "$3" in
         cat before ;;
     */releases/assets/14) [ "$5" = DELETE ]; echo delete >> writes ;;
     */releases/assets/11)
+        : > read-index
         if [ "$CASE" = corrupt ]; then echo different; else cat data; fi ;;
     *) exit 31 ;;
 esac
@@ -8525,6 +8532,9 @@ echo cache >> writes
             writes,
             "{case} {result:?}"
         );
+        if case == "resume-missing" {
+            assert!(dir.0.join("read-index").is_file());
+        }
         assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
         let expected = match case {
             "cold-report-resume" => format!("candidate_sha256={hash}\nreport_sha256={hash}\n"),

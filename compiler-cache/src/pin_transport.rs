@@ -342,7 +342,14 @@ pub(crate) mod runtime {
                     60 << attempt,
                     deadline.saturating_duration_since(Instant::now()).as_secs(),
                 )
-                .ok_or("GitHub rate limit exceeds the pin retry budget")?;
+                // The Report coordinator uses the GitHub diagnostic to decide
+                // whether the failed observation can be retried later.
+                .ok_or_else(|| {
+                    format!(
+                        "GitHub rate limit exceeds the pin retry budget: {}",
+                        message.trim()
+                    )
+                })?;
                 eprintln!("GitHub rate limit on compiler pin read, retry in {delay}s");
                 (self.sleep)(Duration::from_secs(delay));
             }

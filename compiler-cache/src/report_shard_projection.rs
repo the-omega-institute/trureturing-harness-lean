@@ -278,7 +278,6 @@ pub(crate) mod runtime {
         build: &Path,
         name: &str,
         archive: &Path,
-        paired: bool,
     ) -> Option<Evidence> {
         let live = build
             .join("lean-inspector/judge-inputs")
@@ -298,7 +297,7 @@ pub(crate) mod runtime {
         }
         // Reopen only after checking the selected sidecar. The authenticated
         // report and materials are not read again at this publication boundary.
-        let record = provenance(archive, name, paired).ok()?;
+        let record = provenance(archive, name).ok()?;
         agrees(
             record["module"] == name,
             record["input_projection"] == checked["projection"],
@@ -349,17 +348,11 @@ pub(crate) mod runtime {
             }
 
             fn read(&self) -> Option<Value> {
-                serde_json::to_value(publication_evidence(
-                    &self.build,
-                    NAME,
-                    &self.archive,
-                    false,
-                )?)
-                .ok()
+                serde_json::to_value(publication_evidence(&self.build, NAME, &self.archive)?).ok()
             }
 
             fn wire(&self) -> Result<String> {
-                let proof = publication_evidence(&self.build, NAME, &self.archive, false)
+                let proof = publication_evidence(&self.build, NAME, &self.archive)
                     .ok_or("missing classification")?;
                 Ok(serde_json::to_string(&proof)?)
             }
@@ -389,8 +382,7 @@ pub(crate) mod runtime {
                 let at = archive.len() - 14;
                 archive[at..at + 4].copy_from_slice(&count.to_le_bytes().repeat(2));
                 fs::write(&f.archive, &archive)?;
-                assert!(f.read().is_none());
-                let record = publication_evidence(&f.build, NAME, &f.archive, true)
+                let record = publication_evidence(&f.build, NAME, &f.archive)
                     .ok_or("lost classification")?;
                 assert_eq!(serde_json::to_vec(&record)?, bytes);
                 assert_eq!(fs::read(&f.archive)?, archive);

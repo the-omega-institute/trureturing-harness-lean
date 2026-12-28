@@ -416,7 +416,7 @@ fn rejects(output: Output, code: i32, reason: &str) {
 }
 
 #[test]
-fn missing_zip_end_record_is_private_to_paired_workers() {
+fn report_packer_keeps_the_zip_cause_and_prior_output() {
     let root = std::env::temp_dir().join(format!("zip-cause-{}", uuid::Uuid::new_v4()));
     let modules = root.join(".lake/build/lean-inspector/modules");
     fs::create_dir_all(&modules).unwrap();
@@ -430,7 +430,7 @@ fn missing_zip_end_record_is_private_to_paired_workers() {
     .unwrap();
     let out = root.join(SHARD_ASSET);
     fs::write(&out, "prior").unwrap();
-    let mut req = json!({
+    let req = json!({
         "root":root, "output":out, "members":["A"], "fingerprint":INPUT,
         "modules":{"A":{"source":"A.lean","build":"build","report":true}}
     });
@@ -441,19 +441,19 @@ fn missing_zip_end_record_is_private_to_paired_workers() {
         assert_eq!(fs::read(&out).unwrap(), b"prior");
         result.stdout
     };
-    assert!(invoke(&req).is_empty());
-    for disabled in [json!(false), json!("true"), json!(1), Value::Null] {
-        req["worker_zip_errors"] = disabled;
-        assert!(invoke(&req).is_empty());
-    }
-    req["worker_zip_errors"] = json!(true);
     let detail = b"{\"bad_zip_file\":\"File is not a zip file\"}\n";
     assert_eq!(invoke(&req), detail);
-    req["worker_os_errors"] = json!(true);
-    req["worker_trace_errors"] = json!(true);
+    // The trace is checked first. Repairing it must expose the ZIP error again.
+    let trace = modules.join("A.zip.trace");
+    let saved = fs::read(&trace).unwrap();
+    fs::write(&trace, [0xff]).unwrap();
+    let invalid = run("pack-report-shard", &[], &req);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert_eq!(invalid.stdout, b"{\"trace_bytes\":[255]}\n");
+    assert_eq!(fs::read(&out).unwrap(), b"prior");
+    fs::write(&trace, saved).unwrap();
     assert_eq!(invoke(&req), detail);
-    // A damaged outer trailer with an intact, stored inner directory
-    // used to report an invalid member set even to the paired worker.
+    // An intact, stored inner directory cannot repair the outer trailer.
     let mut nested = Vec::from(*b"PK\x05\x06");
     nested.resize(22, 0);
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -465,21 +465,6 @@ fn missing_zip_end_record_is_private_to_paired_workers() {
     let data = zip.finish().unwrap().into_inner();
     fs::write(modules.join("A.zip"), &data[..data.len() - 4]).unwrap();
     assert_eq!(invoke(&req), detail);
-    for disabled in [json!(false), json!("true"), json!(1), Value::Null] {
-        req["worker_zip_errors"] = disabled;
-        rejects(
-            run("pack-report-shard", &[], &req),
-            1,
-            "invalid native artifact members",
-        );
-    }
-    req.as_object_mut().unwrap().remove("worker_zip_errors");
-    rejects(
-        run("pack-report-shard", &[], &req),
-        1,
-        "invalid native artifact members",
-    );
-    assert_eq!(fs::read(&out).unwrap(), b"prior");
     fs::remove_dir_all(root).unwrap();
 }
 

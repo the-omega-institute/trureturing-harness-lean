@@ -32,25 +32,22 @@ fn complete(archive: bool, hash: bool, trace: bool) -> bool {
     archive && hash && trace
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(send => ensures
-    send == (requested && has_errno),
+// A failed pack reports at most one structured cause. Preserve the actual
+// payload from the first applicable decoder, including a rename's two paths.
+#[cfg_attr(verus_keep_ghost, verus_spec(detail => ensures
+    detail.is_some() == (os.is_some() || trace.is_some() || zip.is_some()),
+    os.is_some() ==> detail == os,
+    os.is_none() && trace.is_some() ==> detail == trace,
+    os.is_none() && trace.is_none() ==> detail == zip,
 ))]
-fn send_os_error(requested: bool, has_errno: bool) -> bool {
-    requested && has_errno
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(send => ensures
-    send == (requested && decode_failed),
-))]
-fn send_trace_error(requested: bool, decode_failed: bool) -> bool {
-    requested && decode_failed
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(send => ensures
-    send == (requested && known_cause),
-))]
-fn send_zip_error(requested: bool, known_cause: bool) -> bool {
-    requested && known_cause
+fn worker_detail<T>(os: Option<T>, trace: Option<T>, zip: Option<T>) -> Option<T> {
+    match os {
+        Some(_) => os,
+        None => match trace {
+            Some(_) => trace,
+            None => zip,
+        },
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -83,54 +80,37 @@ pub(crate) mod runtime {
         fingerprint: String,
         #[serde(default)]
         report_facts: BTreeSet<String>,
-        assembly: Option<Value>,
-        worker_os_errors: Option<Value>,
-        worker_trace_errors: Option<Value>,
-        worker_zip_errors: Option<Value>,
     }
 
-    fn os_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
+    fn os_error(error: &(dyn std::error::Error + 'static)) -> Option<Value> {
         let (io, filename, filename2) = if let Some(f) = error.downcast_ref::<FileError>() {
             (&f.error, f.path.as_ref(), f.target.as_ref())
         } else {
             (error.downcast_ref::<io::Error>()?, None, None)
         };
-        let errno = io.raw_os_error();
-        super::send_os_error(requested, errno.is_some())
-            .then(|| json!({"errno":errno, "filename":filename, "filename2":filename2}))
+        let errno = io.raw_os_error()?;
+        Some(json!({"errno":errno, "filename":filename, "filename2":filename2}))
     }
 
-    fn trace_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
-        let failure = error.downcast_ref::<TraceDecode>();
-        if super::send_trace_error(requested, failure.is_some()) {
-            return Some(json!({"trace_bytes":failure?.bytes}));
-        }
-        None
-    }
-
-    fn zip_error(requested: bool, error: &(dyn std::error::Error + 'static)) -> Option<Value> {
-        let cause = error.downcast_ref::<ZipDecode>().map(ZipDecode::cause);
-        if super::send_zip_error(requested, cause.is_some()) {
-            return Some(json!({"bad_zip_file":cause?}));
-        }
-        None
+    fn failure_detail(error: &(dyn std::error::Error + 'static)) -> Option<Value> {
+        super::worker_detail(
+            os_error(error),
+            error
+                .downcast_ref::<TraceDecode>()
+                .map(|e| json!({"trace_bytes":e.bytes})),
+            error
+                .downcast_ref::<ZipDecode>()
+                .map(|e| json!({"bad_zip_file":e.cause()})),
+        )
     }
 
     pub(crate) fn command(req: Request) -> Result<Value> {
-        let requested = req.worker_os_errors == Some(Value::Bool(true));
-        let trace_requested = req.worker_trace_errors == Some(Value::Bool(true));
-        let zip_requested = req.worker_zip_errors == Some(Value::Bool(true));
-        if requested {
-            // subprocess resets SIGXFSZ. Let write return EFBIG as in the Python caller
-            // so the worker can drop its scratch directory and report the failure.
-            use std::sync::{Arc, atomic::AtomicBool};
-            signal_hook::flag::register(libc::SIGXFSZ, Arc::new(AtomicBool::new(false)))?;
-        }
+        // A subprocess resets SIGXFSZ. Return EFBIG so the worker can drop
+        // its scratch directory and report the original error.
+        use std::sync::{Arc, atomic::AtomicBool};
+        signal_hook::flag::register(libc::SIGXFSZ, Arc::new(AtomicBool::new(false)))?;
         pack(req).inspect_err(|error| {
-            if let Some(record) = os_error(requested, error.as_ref())
-                .or_else(|| trace_error(trace_requested, error.as_ref()))
-                .or_else(|| zip_error(zip_requested, error.as_ref()))
-            {
+            if let Some(record) = failure_detail(error.as_ref()) {
                 println!("{record}");
             }
         })
@@ -284,14 +264,8 @@ pub(crate) mod runtime {
                 return Err(format!("missing module report, hash or trace: {name}").into());
             }
             let m = &modules[name];
-            let (expected, _) = verify_report(
-                &req.root,
-                build,
-                name,
-                &m.source,
-                m.report_utility.as_ref(),
-                req.worker_zip_errors == Some(Value::Bool(true)),
-            )?;
+            let (expected, _) =
+                verify_report(&req.root, build, name, &m.source, m.report_utility.as_ref())?;
             hashes.push((std::path::absolute(build.join(archive))?, expected));
             traces.push(std::path::absolute(build.join(trace))?);
         }
@@ -316,8 +290,6 @@ pub(crate) mod runtime {
         #[serde(skip_serializing_if = "Option::is_none")]
         classification: Option<P>,
         report: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        compiler_assembly: Option<&'a Value>,
     }
 
     fn ascii_json(document: &impl Serialize) -> Result<Vec<u8>> {
@@ -498,12 +470,7 @@ pub(crate) mod runtime {
             if facts {
                 paths.push(fact_path(name)?);
             }
-            let classification = publication_evidence(
-                &build,
-                name,
-                &build.join(&paths[0]),
-                req.worker_zip_errors == Some(Value::Bool(true)),
-            );
+            let classification = publication_evidence(&build, name, &build.join(&paths[0]));
             paths.sort_unstable();
             index.insert(
                 name,
@@ -513,11 +480,6 @@ pub(crate) mod runtime {
                     report_facts: facts.then_some(true),
                     classification,
                     report: true,
-                    compiler_assembly: if index.is_empty() {
-                        req.assembly.as_ref()
-                    } else {
-                        None
-                    },
                 },
             );
         }
@@ -565,7 +527,7 @@ pub(crate) mod runtime {
         }
 
         #[test]
-        fn worker_zip_details_require_opt_in_and_the_original_decode_failure() -> Result<()> {
+        fn worker_zip_details_require_the_original_decode_failure() -> Result<()> {
             let dir = temp()?;
             let parent = dir.0.join(".lake/build/lean-inspector/modules");
             fs::create_dir_all(&parent)?;
@@ -580,22 +542,25 @@ pub(crate) mod runtime {
             fs::write(&path, "bad zip")?;
             let error = pack(request(&dir.0)).unwrap_err();
             fs::remove_file(&path)?;
-            assert_eq!(zip_error(false, error.as_ref()), None);
-            assert_eq!(trace_error(true, error.as_ref()), None);
-            assert_eq!(os_error(true, error.as_ref()), None);
             assert_eq!(
-                zip_error(true, error.as_ref()),
+                failure_detail(error.as_ref()),
                 Some(json!({"bad_zip_file":"File is not a zip file"}))
             );
-            assert_eq!(zip_error(true, &io::Error::other(error.to_string())), None);
-            for bytes in [
-                b"PK\x05\x06a00000000000000000".as_slice(),
-                b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
-            ] {
-                fs::write(&path, bytes)?;
-                let other = pack(request(&dir.0)).unwrap_err();
-                assert_eq!(zip_error(true, other.as_ref()), None);
-            }
+            assert_eq!(failure_detail(&io::Error::other(error.to_string())), None);
+            // An impossible directory offset is a decoder failure. A valid
+            // empty directory instead fails the Report member contract.
+            fs::write(&path, b"PK\x05\x06a00000000000000000")?;
+            let offset = pack(request(&dir.0)).unwrap_err();
+            assert_eq!(
+                failure_detail(offset.as_ref()),
+                Some(json!({"bad_zip_file":"Bad offset for central directory"}))
+            );
+            let mut empty = [0; 22];
+            empty[..4].copy_from_slice(b"PK\x05\x06");
+            fs::write(&path, empty)?;
+            let members = pack(request(&dir.0)).unwrap_err();
+            assert_eq!(members.to_string(), "invalid native artifact members");
+            assert_eq!(failure_detail(members.as_ref()), None);
             assert_eq!(fs::read(dir.0.join("out"))?, b"prior");
             Ok(())
         }
@@ -613,38 +578,35 @@ pub(crate) mod runtime {
                 fs::write(&path, bytes)?;
                 let error = pack(request(&dir.0)).unwrap_err();
                 fs::remove_file(&path)?;
-                assert_eq!(trace_error(false, error.as_ref()), None);
-                assert_eq!(os_error(true, error.as_ref()), None);
                 assert_eq!(
-                    trace_error(true, error.as_ref()),
+                    failure_detail(error.as_ref()),
                     Some(json!({"trace_bytes":bytes}))
                 );
             }
             for bytes in [b"{}".as_slice(), br#"{"a":1,"a":2}"#] {
                 fs::write(&path, bytes)?;
                 let error = pack(request(&dir.0)).unwrap_err();
-                assert_eq!(trace_error(true, error.as_ref()), None);
+                assert_eq!(failure_detail(error.as_ref()), None);
             }
             Ok(())
         }
 
         #[test]
-        fn os_details_require_worker_opt_in_and_a_real_errno() -> Result<()> {
+        fn os_details_require_a_real_errno() -> Result<()> {
             let error = FileError::at(io::Error::from_raw_os_error(13), Path::new("stage"));
             assert_eq!(error.to_string(), error.error.to_string());
-            assert_eq!(os_error(false, &error), None);
             assert_eq!(
-                os_error(true, &error),
+                failure_detail(&error),
                 Some(json!({
                     "errno":13,"filename":"stage","filename2":null
                 }))
             );
             assert_eq!(
-                os_error(true, &io::Error::other("invalid report ZIP")),
+                failure_detail(&io::Error::other("invalid report ZIP")),
                 None
             );
             let invalid = pack(request(&temp()?.0)).unwrap_err();
-            assert_eq!(os_error(true, invalid.as_ref()), None);
+            assert_eq!(failure_detail(invalid.as_ref()), None);
             Ok(())
         }
 
@@ -662,7 +624,7 @@ pub(crate) mod runtime {
             );
             assert_eq!(error.to_string(), expected);
             assert_eq!(
-                os_error(true, error.as_ref()),
+                failure_detail(error.as_ref()),
                 Some(json!({
                     "errno":2,"filename":path,"filename2":null
                 }))
@@ -680,7 +642,7 @@ pub(crate) mod runtime {
             let attempt = |req: &Request| {
                 let error =
                     archive::<Value>(req, &dir.0, &BTreeMap::new(), &BTreeMap::new()).unwrap_err();
-                os_error(true, error.as_ref()).unwrap()
+                failure_detail(error.as_ref()).unwrap()
             };
             assert_eq!(
                 attempt(&req),
@@ -788,7 +750,6 @@ pub(crate) mod runtime {
                         report_facts: None,
                         classification: None,
                         report: true,
-                        compiler_assembly: None,
                     },
                 );
             }

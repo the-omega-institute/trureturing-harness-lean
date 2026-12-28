@@ -747,7 +747,13 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             std::thread::sleep(std::time::Duration::from_secs(10));
             process::exit(91);
         }
-        println!("lake output");
+        if env::var_os("CLOSED_READER").is_some() {
+            // The worker must flush an unterminated fragment to a closed pipe.
+            io::stdout().write_all(b"fragment").unwrap();
+            io::stdout().flush().unwrap();
+        } else {
+            println!("lake output");
+        }
         eprintln!("lake diagnostic");
         process::exit(env::var("LAKE_EXIT").unwrap().parse().unwrap());
     }
@@ -931,6 +937,15 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         fs::write(products.join("A.olean"), "warm").unwrap();
         let old = products.join("A.zip");
         fs::write(&old, "original").unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let closed = launch(WORK)
+            .env("LAKE_EXIT", "39")
+            .env("CLOSED_READER", "1")
+            .stdout(writer)
+            .output()
+            .unwrap();
+        Fixture::assert_run(closed, 39, "lake diagnostic");
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let out = launch(FINAL)
                 .env("WAIT_FOR_SIGNAL", signal.to_string())
@@ -958,9 +973,52 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 .try_lock()
                 .unwrap();
         }
+
+        // A matching warm cache never consults the explicit donor. Start
+        // again without a target so the final lane must enumerate that donor.
+        let donor = root.join("donor with spaces");
+        for space in ["", "Reg", "tools/lean-inspector-reg"] {
+            fs::create_dir_all(donor.join(space)).unwrap();
+            for name in ["lakefile.toml", "lake-manifest.json"] {
+                let path = Path::new(space).join(name);
+                fs::copy(root.join(&path), donor.join(&path)).unwrap();
+            }
+        }
+        fs::copy(root.join("lean-toolchain"), donor.join("lean-toolchain")).unwrap();
+        fs::rename(&lake, donor.join(".lake")).unwrap();
+        symlink(env::current_exe().unwrap(), f.bin.join("lsof")).unwrap();
+        let seeded = launch(FINAL).env("TMPDIR", root).output().unwrap();
+        if cfg!(target_os = "macos") {
+            Fixture::assert_run(seeded.clone(), 0, "lake diagnostic");
+            assert!(String::from_utf8(seeded.stdout)
+                .unwrap()
+                .contains(r#""status":"seeded""#));
+            assert_eq!(fs::read(&old).unwrap(), b"original");
+        } else {
+            Fixture::assert_run(seeded, 2, "clonefile(2) requires macOS");
+            assert!(!lake.exists());
+        }
+        assert_eq!(
+            fs::read(donor.join(".lake/build/lib/lean/A.zip")).unwrap(),
+            b"original"
+        );
+        guard.try_lock().unwrap();
     }
 
     fn mock_report_child(name: &str, args: &[String]) {
+        if env::var_os("TEST_WRITER").is_some() {
+            if name == "git" {
+                let donor = host().join("donor with spaces");
+                assert_eq!(env::current_dir().unwrap(), donor);
+                assert_eq!(args, ["worktree", "list", "--porcelain", "-z"]);
+                print!("worktree {}\0\0", donor.display());
+                return;
+            }
+            if name == "lsof" {
+                assert_eq!(args, ["-Fpcn", "-a", "-d", "cwd"]);
+                return;
+            }
+        }
         if name == "dotnet" && env::var_os("FORWARDED").is_some() {
             println!("{}", serde_json::to_string(args).unwrap());
             process::exit(36);

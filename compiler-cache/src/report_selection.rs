@@ -16,6 +16,18 @@ fn unique_module(lean: bool, duplicate: bool) -> bool {
     lean && !duplicate
 }
 
+// The caller supplies sorted matches for one include at a time. A later
+// match cannot move a path already registered by an earlier include.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out@ == if first { ordered@.push(path) } else { ordered@ },
+))]
+fn append_first<T>(mut ordered: Vec<T>, path: T, first: bool) -> Vec<T> {
+    if first {
+        ordered.push(path);
+    }
+    ordered
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -165,8 +177,9 @@ pub mod runtime {
             }
             Ok(())
         }
-        fn expand(&self, root: &File) -> Result<BTreeSet<String>> {
-            let mut result = BTreeSet::new();
+        fn expand(&self, root: &File) -> Result<Vec<String>> {
+            let mut result = Vec::new();
+            let mut seen = BTreeSet::new();
             for item in &self.include {
                 let mut found = BTreeSet::new();
                 let pattern = &item.pattern;
@@ -186,7 +199,10 @@ pub mod runtime {
                 if !registration(item.optional, found.len()) {
                     return Err(format!("missing required registration {pattern}").into());
                 }
-                result.extend(found);
+                for path in found {
+                    let first = seen.insert(path.clone());
+                    result = append_first(result, path, first);
+                }
             }
             Ok(result)
         }
@@ -195,14 +211,28 @@ pub mod runtime {
     fn exact(values: &[String], expected: &[&str]) -> bool {
         values.len() == expected.len() && expected.iter().all(|x| values.iter().any(|v| v == x))
     }
+    pub(crate) struct Inputs {
+        pub modules: BTreeMap<String, String>,
+        pub configs: Vec<String>,
+    }
+
+    enum Selection {
+        Modules,
+        Inspector,
+        Execution,
+    }
+
     pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
-        registered(false)
+        Ok(registered(Selection::Modules)?.map(|inputs| inputs.modules))
+    }
+    pub(crate) fn inspector_inputs() -> Result<Inputs> {
+        registered(Selection::Inspector)?.ok_or_else(|| "missing report registration".into())
     }
     pub(crate) fn require_execution() -> Result<()> {
-        registered(true)?.ok_or("missing report registration")?;
+        registered(Selection::Execution)?.ok_or("missing report registration")?;
         Ok(())
     }
-    fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
+    fn registered(selection: Selection) -> Result<Option<Inputs>> {
         let root = File::open(".")?;
         match file_type(&root, MANIFEST)? {
             None => return Ok(None),
@@ -235,10 +265,16 @@ pub mod runtime {
         {
             paths.check()?;
         }
+        let full = !matches!(selection, Selection::Modules);
+        let configs = if full || data.report_execution.is_some() {
+            data.config_inputs.expand(&root)?
+        } else {
+            Vec::new()
+        };
         if let Some(execution) = data.report_execution {
             if execution.toolchain != "lean-toolchain"
                 || !data.config_inputs.required("lean-toolchain")
-                || !data.config_inputs.expand(&root)?.contains("lean-toolchain")
+                || !configs.iter().any(|path| path == "lean-toolchain")
                 || !exact(&execution.tools, &["lake", "lean"])
                 || !exact(&execution.platform, &["system", "machine"])
                 || !exact(
@@ -254,10 +290,10 @@ pub mod runtime {
             {
                 return Err("unsupported report execution contract".into());
             }
-        } else if require_execution {
+        } else if matches!(selection, Selection::Execution) {
             return Err("missing report execution contract".into());
         }
-        if require_execution {
+        if full {
             report.expand(&root)?;
             data.inspector_sources.expand(&root)?;
             if let Some(paths) = &data.dependency_sources {
@@ -279,6 +315,6 @@ pub mod runtime {
             }
             modules.insert(name, path);
         }
-        Ok(Some(modules))
+        Ok(Some(Inputs { modules, configs }))
     }
 }

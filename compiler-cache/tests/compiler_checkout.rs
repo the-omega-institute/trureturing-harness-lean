@@ -1948,6 +1948,168 @@ fn checkout_report_targets() {
     assert_eq!(run(&json!({"targets":targets}), true), all);
 }
 
+fn inspector_prepare() {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+
+    let d = fixture("prepare");
+    let state = d.0.join(".lake/build/lean-inspector");
+    let format = state.join("report-format");
+    let inputs = state.join("module-inputs.json");
+    let cmd = || {
+        let mut command = command(&d, "inspector-prepare");
+        command.current_dir(d.0.parent().unwrap()).arg(&d.0);
+        command
+    };
+    let run = |mut command: Command, code| {
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr.is_empty(), code == 0, "{out:?}");
+        if code != 0 {
+            assert!(
+                out.stderr.starts_with(b"lean-inspector-native: "),
+                "{out:?}"
+            );
+        }
+    };
+    let manifest = "lean-report-inputs.json";
+    let loader = "tools/scripts/report/lean-report-selection.py";
+    let root = "D5/S0/Foo/Root.lean";
+    let claim = "D5/S0/Foo/Claim.lean";
+    fs::create_dir_all(d.0.join("tools/scripts/report")).unwrap();
+    fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
+    let paths = |names: &[&str]| {
+        json!({
+            "include":names.iter().map(|name|json!({"pattern":name,"optional":false})).collect::<Vec<_>>(),
+            "exclude":[]
+        })
+    };
+    let declaration = json!({
+        "schema_version":1,
+        "config_inputs":paths(&["z.cfg","*.cfg","a.cfg"]),
+        "inspector_sources":paths(&["Inspector.lean"]),
+        "dependency_sources":paths(&[claim]),
+        "report_modules":paths(&[root,"D5/**/*.lean"]),
+        "producer_scopes":{"lean-report":paths(&[manifest,loader]),"scribe-content":paths(&[])}
+    });
+    d.file("workspace-index", format!("100644 {SOURCE} 0\t{root}\0"));
+    d.file("workspace-others", format!("{claim}\0"));
+    for name in [
+        loader,
+        "Inspector.lean",
+        "z.cfg",
+        "b.cfg",
+        "a.cfg",
+        root,
+        claim,
+    ] {
+        d.file(name, "");
+    }
+    run(cmd(), 1);
+    d.file(manifest, declaration.to_string());
+    let outside = d.0.join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, d.0.join(".lake")).unwrap();
+    run(cmd(), 1);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    fs::remove_file(d.0.join(".lake")).unwrap();
+    run(cmd(), 0);
+    let plain =
+        |path| format!("{{\"claims\": [], \"source_path\": \"{path}\", \"utilities\": []}}\n");
+    let expected = |row: String| {
+        format!(
+            "{{\"configs\": [\"z.cfg\", \"a.cfg\", \"b.cfg\"], \"modules\": [\"D5.S0.Foo.Claim\", \"D5.S0.Foo.Root\"], \"records\": {{\"D5.S0.Foo.Claim\": {}, \"D5.S0.Foo.Root\": {}}}}}\n",
+            json!(plain(claim)),
+            json!(row)
+        )
+    };
+    let original = expected(plain(root));
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
+    assert_eq!(
+        fs::read(&format).unwrap(),
+        b"stratalint-raw-lean-report-v4\n"
+    );
+    let previous = d.0.join("restored");
+    fs::hard_link(&inputs, &previous).unwrap();
+    let foreign = state.join("module-inputs.json.tmp");
+    fs::write(&foreign, b"foreign").unwrap();
+    let identity = |file: &Path| {
+        let meta = fs::metadata(file).unwrap();
+        (meta.ino(), meta.modified().unwrap())
+    };
+    let before = (identity(&format), identity(&inputs));
+    run(cmd(), 0);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+
+    let obligation = "/- GID: D5/S0/Foo/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=refutes=task:D5-T0001; result=D5/S0/Foo/Root.r; claim=D5/S0/Foo/Claim.c\n   digest: value -/\n";
+    d.file(root, obligation);
+    for bad in [manifest, loader, "Inspector.lean", "z.cfg", claim] {
+        let path = d.0.join(bad);
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        run(cmd(), 1);
+        symlink(&previous, &path).unwrap();
+        run(cmd(), 1);
+        fs::remove_file(&path).unwrap();
+        d.file(bad, bytes);
+    }
+    d.file(manifest, "{");
+    run(cmd(), 1);
+    d.file(manifest, declaration.to_string());
+    d.file("workspace-others", "");
+    run(cmd(), 1);
+    d.file("workspace-others", format!("{claim}\0"));
+    d.file(claim, [255]);
+    run(cmd(), 1);
+    d.file(claim, b"claim\r\n");
+    d.file(root, obligation.replace("Claim.c", "Claim.α"));
+    run(cmd(), 1);
+    d.file(root, obligation);
+    let mut limited = cmd();
+    // SAFETY: only set the file size limit in this child before exec.
+    unsafe {
+        limited.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+    run(limited, 1);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 3);
+    run(cmd(), 0);
+    let hash = Sha256::digest(b"claim\r\n");
+    let row = format!(
+        concat!(
+            "{{\"claims\": [\"D5.S0.Foo.Claim\"], \"source_path\": \"D5/S0/Foo/Root.lean\", \"utilities\": [",
+            "{{\"claimGid\": \"D5/S0/Foo/Claim.c\", \"claimModule\": \"D5.S0.Foo.Claim\", \"claimSelector\": \"c\", ",
+            "\"claimSourcePath\": \"D5/S0/Foo/Claim.lean\", \"claimSourceSha256\": \"sha256:{:x}\", ",
+            "\"modulePath\": \"D5/S0/Foo/Root.lean\", \"resultGid\": \"D5/S0/Foo/Root.r\", ",
+            "\"resultModule\": \"D5.S0.Foo.Root\", \"resultSelector\": \"r\"}}]}}\n"
+        ),
+        hash
+    );
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), expected(row));
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+    assert_eq!(identity(&format), before.0);
+    fs::remove_file(&inputs).unwrap();
+    symlink(&previous, &inputs).unwrap();
+    run(cmd(), 1);
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
+    fs::remove_file(&inputs).unwrap();
+    d.file(root, "");
+    run(cmd(), 0);
+    assert_eq!(fs::read_to_string(inputs).unwrap(), original);
+}
+
 fn capture_report_workspace() {
     let d = fixture("report-workspace");
     let run = |args: &[&str], ok: bool| {
@@ -2546,6 +2708,7 @@ fn main() {
             compiler_source_keys();
             module_inventory();
             report_registry_inputs();
+            inspector_prepare();
             capture_report_workspace();
             checkout_report_targets();
             plan_report_checkout();
@@ -2567,7 +2730,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, 21 published restores, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, shard batches, unit receipts and compiler workers passed",
+                "Module inventory, source keys, 21 published restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, shard batches, unit receipts and compiler workers passed",
                 cases.len()
             );
         }

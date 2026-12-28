@@ -111,7 +111,7 @@ mod native {
         member(&mut outer, &file, MATERIALS, true, |r| {
             Ok(io::copy(r, &mut spool)?)
         })?;
-        let (row, _) = crate::inspector_rows::source_row(&raw, &origin)?;
+        let (row, _) = crate::inspector_origin::source_row(&raw, &origin)?;
         let mut materials = crate::inspector_directory::open(&spool, false)?;
         let mut used = std::collections::BTreeSet::new();
         let source = row["source_path"].as_str().ok_or("missing source path")?;

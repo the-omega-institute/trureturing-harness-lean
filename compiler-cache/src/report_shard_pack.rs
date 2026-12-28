@@ -59,7 +59,7 @@ fn worker_detail<T>(os: Option<T>, trace: Option<T>, zip: Option<T>) -> Option<T
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{available, complete, unchanged};
-    use crate::module_promotion::runtime::Scratch;
+    use crate::observer_io::Scratch;
     use crate::observer_io::wire_json;
     use crate::report_shard_projection::runtime::{Evidence, publication_evidence};
     use crate::report_shard_verify::runtime::{FileError, TraceDecode, ZipDecode, verify_report};
@@ -425,7 +425,7 @@ pub(crate) mod runtime {
         drop(raw);
         let input = File::open(&candidate).map_err(|e| FileError::at(e, &candidate))?;
         let bytes = input.metadata()?.len();
-        let digest = crate::source_graph::runtime::digest(input)?;
+        let digest = crate::observer_io::digest(input)?;
         let descriptor = json!({
             "sha256":digest,"bytes":bytes,
             "members":index.keys().collect::<Vec<_>>(),"module_sizes":sizes,"artifact_kind":"report"
@@ -453,7 +453,7 @@ pub(crate) mod runtime {
             return Err("empty module shard".into());
         }
         for name in &names {
-            if !crate::shard_plan::runtime::valid_name(name) {
+            if !crate::publication_bytes::valid_name(name) {
                 return Err("invalid Report module path".into());
             }
             if !req.modules.contains_key(*name) {
@@ -799,7 +799,7 @@ pub(crate) mod runtime {
         #[test]
         fn shard_names_and_build_paths_match_the_reader() {
             for name in ["A_1.b-c", "0.-", "D5.Root"] {
-                assert!(crate::shard_plan::runtime::valid_name(name));
+                assert!(crate::publication_bytes::valid_name(name));
             }
             assert_eq!(posix("./lib//lean/./A/"), "lib/lean/A");
             assert_eq!(posix("."), ".");

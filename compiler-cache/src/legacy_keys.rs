@@ -29,7 +29,7 @@ pub(crate) mod runtime {
     type Configs = BTreeMap<String, Value>;
 
     fn packages(interface: &Path) -> Result<(String, Configs)> {
-        crate::report_selection::runtime::require_execution()?;
+        crate::compiler_keys::runtime::require_execution()?;
         let (toolchain, partitions, elan) = current_environment()?;
         let platforms = partitions
             .iter()

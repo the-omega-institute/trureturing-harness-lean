@@ -84,7 +84,7 @@ pub(crate) mod runtime {
         name: &str,
         verified: &Value,
     ) -> Option<Evidence> {
-        let bytes = crate::progress_scan::runtime::optional_file(
+        let bytes = crate::publication_files::optional_file(
             build,
             Path::new("lean-inspector/judge-inputs"),
             &format!("{name}.json.classification.json"),
@@ -108,7 +108,7 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::module_promotion::runtime::Scratch;
+        use crate::observer_io::Scratch;
         use serde_json::json;
         use std::fs;
 

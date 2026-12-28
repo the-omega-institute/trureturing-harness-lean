@@ -121,7 +121,7 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn read_json(bytes: &[u8]) -> Result<Value> {
-        crate::sparse_manifest::runtime::decode(bytes).map_err(|error| {
+        crate::unique_json::decode(bytes).map_err(|error| {
             let message = error.to_string();
             if let Some((field, _)) = message.rsplit_once(": duplicate JSON field at line ") {
                 return format!("duplicate JSON field: {field}").into();
@@ -139,7 +139,7 @@ pub(crate) mod runtime {
 
     pub(crate) fn digest(path: &Path) -> Result<String> {
         let file = File::open(path).map_err(|e| FileError::reading(e, path))?;
-        crate::source_graph::runtime::digest(file)
+        crate::observer_io::digest(file)
     }
 
     fn read(path: &Path) -> Result<Vec<u8>> {
@@ -677,7 +677,8 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::report_plan_archive::runtime::tests::archive;
+        use crate::inspector_origin;
+        use crate::inspector_zip::archive;
         use rawzip::CompressionMethod;
         use serde_json::json;
         use std::os::unix::fs::symlink;
@@ -1334,7 +1335,7 @@ pub(crate) mod runtime {
             fs::write(&raw, &input)?;
             f.pack()?;
             assert_eq!(
-                inspector_rows::source_row(input.as_bytes(), b"{}")
+                inspector_origin::source_row(input.as_bytes(), b"{}")
                     .unwrap_err()
                     .to_string(),
                 "expected one canonical report module"
@@ -1379,7 +1380,7 @@ pub(crate) mod runtime {
                 fs::write(&raw, &input)?;
                 f.pack()?;
                 assert_eq!(
-                    inspector_rows::source_row(input.as_bytes(), b"{}")
+                    inspector_origin::source_row(input.as_bytes(), b"{}")
                         .unwrap_err()
                         .to_string(),
                     reader

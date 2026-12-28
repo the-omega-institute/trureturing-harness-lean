@@ -86,7 +86,15 @@ fn fixture(case: &str) -> Fixture {
 }
 
 fn command(d: &Fixture, op: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+    program_command(
+        d,
+        op,
+        env!("CARGO_BIN_EXE_trureturing-compiler-publication"),
+    )
+}
+
+fn program_command(d: &Fixture, op: &str, program: &str) -> Command {
+    let mut cmd = Command::new(program);
     cmd.current_dir(&d.0)
         .arg(op)
         .env_clear()
@@ -1950,7 +1958,7 @@ fn checkout_report_targets() {
     assert_eq!(run(&json!({"targets":targets}), true), all);
 }
 
-fn inspector_prepare() {
+fn inspector_prepare(program: &str) {
     use std::os::unix::{fs::MetadataExt, process::CommandExt};
 
     let d = fixture("prepare");
@@ -1958,7 +1966,7 @@ fn inspector_prepare() {
     let format = state.join("report-format");
     let inputs = state.join("module-inputs.json");
     let cmd = || {
-        let mut command = command(&d, "inspector-prepare");
+        let mut command = program_command(&d, "inspector-prepare", program);
         command
             .current_dir(d.0.parent().unwrap())
             .arg(&d.0)
@@ -3002,6 +3010,18 @@ fn main() {
             }
         }
         name if name.starts_with("compiler_checkout-") => {
+            if let ["--report-companion", program] = args.as_slice() {
+                let binary = Path::new(program);
+                assert!(binary.is_absolute() && binary.is_file());
+                assert_eq!(
+                    binary.file_name().unwrap(),
+                    "trureturing-compiler-publication"
+                );
+                inspector_prepare(program);
+                inspector::exercise(program);
+                println!("Installed Report preparation and batch passed");
+                return;
+            }
             restore::exercise();
             pending_compiler_lanes();
             worker::exercise();
@@ -3011,8 +3031,9 @@ fn main() {
             compiler_source_keys();
             module_inventory();
             report_registry_inputs();
-            inspector_prepare();
-            inspector::exercise();
+            let publisher = env!("CARGO_BIN_EXE_trureturing-compiler-publication");
+            inspector_prepare(publisher);
+            inspector::exercise(publisher);
             capture_report_workspace();
             checkout_report_targets();
             plan_report_checkout();

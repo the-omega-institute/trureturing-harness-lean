@@ -898,22 +898,13 @@ pub mod runtime {
         Ok(())
     }
 
-    pub(crate) struct Scratch(pub(crate) PathBuf);
+    pub(crate) use crate::observer_io::Scratch;
     impl Scratch {
         fn new() -> Result<Self> {
             Self::in_directory(&env::temp_dir())
         }
         fn in_directory(parent: &std::path::Path) -> Result<Self> {
             Self::named(parent, "lean-module-promotion")
-        }
-        pub(crate) fn named(parent: &std::path::Path, prefix: &str) -> Result<Self> {
-            let path = parent.join(format!("{prefix}-{}", std::process::id()));
-            Ok(Self::create(&path)?)
-        }
-        pub(crate) fn create(path: &std::path::Path) -> std::io::Result<Self> {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(path)?;
-            Ok(Self(path.to_owned()))
         }
         fn git(&self, args: &[&str]) -> Result<String> {
             let output = Command::new("git")
@@ -925,12 +916,6 @@ pub mod runtime {
             Ok(String::from_utf8(checked(output)?)?)
         }
     }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn published_index_accepted(
         release: &Value,
         tag: &str,

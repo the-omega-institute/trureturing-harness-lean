@@ -99,7 +99,7 @@ pub(crate) fn confirmation(
 pub mod runtime {
     use super::*;
     use crate::module_promotion::runtime::Scratch;
-    pub(crate) use crate::observer_io::wire_json;
+    pub(crate) use crate::observer_io::{fingerprint, wire_json};
     use crate::publication_policy::addressed_tag;
     use crate::release_catalog::runtime::Catalog;
     use crate::sparse_manifest::runtime::decode;
@@ -493,10 +493,6 @@ pub mod runtime {
             );
         }
         Ok(())
-    }
-
-    pub(crate) fn fingerprint(value: &Value) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(wire_json(value)?)))
     }
 
     fn confirm_shards(observer: &mut Observer, shards: &Map<String, Value>) -> Result<bool> {

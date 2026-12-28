@@ -50,8 +50,8 @@ fn config_input(link: bool, regular: bool) -> ConfigInput {
 pub(crate) mod runtime {
     use super::{ConfigInput, Peer, compatible_peer, config_input};
     use crate::compiler_keys::runtime::file_sha;
+    use crate::compiler_keys::runtime::require_execution;
     use crate::publication_policy::{commit_id, resolved_mathlib, unoverridden};
-    use crate::report_selection::runtime::require_execution;
     use crate::source_graph::runtime::{INSPECTOR, REG, interface_config_with};
     use crate::staged_compiler::runtime::fingerprint;
     use serde_json::{Value, json};

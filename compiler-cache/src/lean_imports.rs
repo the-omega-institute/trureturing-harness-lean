@@ -10,7 +10,12 @@ pub fn resolved(present: bool, owned: bool, reference: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{imports, report_imports};
+pub use runtime::parse;
+
+#[cfg(not(verus_keep_ghost))]
+pub fn imports(src: &str) -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
+    parse(src, false)
+}
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -121,15 +126,7 @@ mod runtime {
         result
     }
 
-    pub fn imports(src: &str) -> Result<Vec<String>> {
-        parse(src, false)
-    }
-
-    pub fn report_imports(src: &str) -> Result<Vec<String>> {
-        parse(src, true)
-    }
-
-    fn parse(mut src: &str, implicit_init: bool) -> Result<Vec<String>> {
+    pub fn parse(mut src: &str, implicit_init: bool) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let mut seen = BTreeSet::new();
         let mut word = token(&mut src)?;

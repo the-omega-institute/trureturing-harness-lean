@@ -3,7 +3,7 @@
 
 use crate::aggregate::{self, MATERIALS, RAW};
 use crate::receipt::{Reader, Result};
-use crate::{inspector_directory, inspector_material, inspector_rows, policy, writer};
+use crate::{inspector_directory, inspector_material, inspector_origin, policy, writer};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{BufRead, Read, Write};
@@ -52,7 +52,7 @@ pub(super) fn check(dir: &Path, program: &Path, current: &Value, origins: &Value
         }
         let end = raw.len();
         raw.extend_from_slice(b"], \"schema\": \"stratalint-raw-lean-report-v4\"}\n");
-        let (row, _) = inspector_rows::source_row(&raw, &origin)?;
+        let (row, _) = inspector_origin::source_row(&raw, &origin)?;
         if ["module", "source_path", "source_sha256", "imports"]
             .iter()
             .any(|k| row[*k] != id[*k])

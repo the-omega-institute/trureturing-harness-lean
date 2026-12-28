@@ -10,6 +10,21 @@ mod git_inventory;
 #[path = "../publication_policy.rs"]
 mod publication_policy;
 
+#[path = "../publication_bytes.rs"]
+mod publication_bytes;
+
+#[path = "../receipt_selection.rs"]
+mod receipt_selection;
+
+#[path = "../publication_io.rs"]
+mod publication_io;
+
+#[path = "../publication_files.rs"]
+mod publication_files;
+
+#[path = "../unique_json.rs"]
+mod unique_json;
+
 #[path = "../module_publication.rs"]
 mod module_publication;
 
@@ -67,6 +82,9 @@ mod inspector_material;
 mod inspector_materials;
 #[path = "../inspector_module.rs"]
 mod inspector_module;
+#[cfg(test)]
+#[path = "../../../tools/compiled-judge-runtime/src/inspector_origin.rs"]
+mod inspector_origin;
 #[path = "../inspector_prepare.rs"]
 mod inspector_prepare;
 #[path = "../../../tools/compiled-judge-runtime/src/inspector_rows.rs"]
@@ -230,8 +248,6 @@ use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeMap;
 #[cfg(not(verus_keep_ghost))]
-use std::error::Error;
-#[cfg(not(verus_keep_ghost))]
 use std::ffi::{OsStr, OsString};
 #[cfg(not(verus_keep_ghost))]
 use std::fs::{self, File};
@@ -259,25 +275,7 @@ const INPUT_PATHS: &[&str] = &[
 ];
 
 #[cfg(not(verus_keep_ghost))]
-enum Failure {
-    Unsupported(String),
-    Refused(Box<dyn Error>),
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl<E: Into<Box<dyn Error>>> From<E> for Failure {
-    fn from(error: E) -> Self {
-        Self::Refused(error.into())
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-type Result<T> = std::result::Result<T, Failure>;
-
-#[cfg(not(verus_keep_ghost))]
-fn unsupported<T>(reason: impl Into<String>) -> Result<T> {
-    Err(Failure::Unsupported(reason.into()))
-}
+use publication_io::{Failure, Result, finish, request, unsupported};
 
 #[cfg(not(verus_keep_ghost))]
 type Environment = (String, Vec<String>, String);
@@ -763,11 +761,6 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn request<T: DeserializeOwned>() -> Result<T> {
-    Ok(serde_json::from_reader(io::stdin().lock())?)
-}
-
-#[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
         [command, source] if command == "follow-compiler-plan" => {
@@ -797,28 +790,7 @@ fn run(args: &[OsString]) -> Result<Value> {
         [command, index, plan] if command == "compiler" => {
             compiler(request()?, read(Path::new(index))?, read(Path::new(plan))?)
         }
-        _ => Err(
-            "usage: trureturing-compiler-publication checkout|environment|recheck|release|compiler"
-                .into(),
-        ),
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn finish(result: Result<Value>) -> ExitCode {
-    match result {
-        Ok(value) => {
-            println!("{value}");
-            ExitCode::SUCCESS
-        }
-        Err(Failure::Unsupported(reason)) => {
-            eprintln!("{reason}");
-            ExitCode::from(2)
-        }
-        Err(Failure::Refused(error)) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
+        _ => Err(publication_io::USAGE.into()),
     }
 }
 
@@ -904,7 +876,16 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|cmd| cmd == "report-utility-workspace")
     {
-        return utility_workspace::runtime::run(&args[1..]);
+        return match utility_workspace::runtime::scoped_workspace(&args[1..]) {
+            Ok(v) => {
+                println!("{v}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("utility workspace: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if matches!(args.as_slice(), [cmd, _] if cmd == "checkout-report-targets") {
         return compiler_keys::runtime::checkout(&args[1]);

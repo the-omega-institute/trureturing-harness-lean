@@ -7,6 +7,7 @@ mod frontier;
 mod inputs;
 mod inspector_directory;
 mod inspector_material;
+mod inspector_origin;
 mod inspector_rows;
 #[cfg(verus_keep_ghost)]
 mod issued_inputs;

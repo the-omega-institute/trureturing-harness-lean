@@ -274,7 +274,7 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::module_promotion::runtime::Scratch;
+        use crate::observer_io::Scratch;
 
         #[test]
         fn chunks_are_bounded_and_canonical() {

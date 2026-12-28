@@ -1,7 +1,7 @@
 #![cfg(not(verus_keep_ghost))]
 
 //! Lake sends a request file even for one miss. Only Lake promotes pending ZIPs.
-use super::{Digest, Path, PathBuf, Sha256, Value, command, fixture, fs, json};
+use super::{Digest, Path, PathBuf, Sha256, Value, fixture, fs, json, program_command};
 use std::{env, io::Write, os::unix::fs::symlink};
 
 const SPOOL: &str = "stratalint-lean-inspector-spool-v1";
@@ -259,7 +259,7 @@ fn verify(path: &Path, name: &str, exe: &Path) -> String {
         .to_owned()
 }
 
-pub(super) fn exercise() {
+pub(super) fn exercise(program: &str) {
     let d = fixture("batch");
     let root = &d.0;
     let exe = root.join("inspector");
@@ -324,7 +324,7 @@ pub(super) fn exercise() {
             .collect::<Vec<_>>();
         let request = d.file("batch.json", json!(requests).to_string());
         d.file("calls", "");
-        let out = command(&d, "inspector-batch")
+        let out = program_command(&d, "inspector-batch", program)
             .arg(request)
             .env("INSPECTION", mode)
             .env("STRATALINT_NATIVE_BATCH_MODULES", cap)
@@ -527,7 +527,7 @@ pub(super) fn exercise() {
         let phases = d.file("phases", "");
         let stdout = d.file("child.out", "old\n");
         let stderr = d.file("child.err", "old\n");
-        let output = command(&d, "inspector-batch")
+        let output = program_command(&d, "inspector-batch", program)
             .arg(request)
             .env("INSPECTION", mode)
             .env("STRATALINT_INSPECTOR_PHASES", &phases)
@@ -602,7 +602,7 @@ pub(super) fn exercise() {
     let activity = root.join("activity");
     fs::create_dir(&activity).unwrap();
     for success in [false, true] {
-        let out = command(&d, "inspector-batch")
+        let out = program_command(&d, "inspector-batch", program)
             .arg(&request)
             .env("INSPECTION", "ok")
             .env("STRATALINT_INSPECTOR_ACTIVITY", &activity)

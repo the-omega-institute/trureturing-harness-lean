@@ -563,7 +563,7 @@ pub(crate) mod runtime {
     use inspector_rows::{exact, sorted_strings};
 
     fn origin_projection(raw: &[u8], origin: &[u8], row: &Value) -> Result<Value> {
-        let mut record = inspector_rows::origin_json(origin)?;
+        let mut record = read_json(origin)?;
         if !exact(
             &record,
             &[
@@ -1388,6 +1388,13 @@ pub(crate) mod runtime {
                 "material or declaration identity mismatch"
             );
             Ok(())
+        }
+
+        #[test]
+        fn origin_rejects_duplicate_fields_with_the_worker_diagnostic() {
+            let duplicate = br#"{"module":"A","m\u006fdule":"B"}"#;
+            let error = origin_projection(b"", duplicate, &json!({})).unwrap_err();
+            assert_eq!(error.to_string(), "duplicate JSON field: module");
         }
 
         #[test]

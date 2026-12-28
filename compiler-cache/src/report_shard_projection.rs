@@ -14,7 +14,7 @@ pub(crate) mod runtime {
     use serde::de::{MapAccess, SeqAccess, Visitor};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::Value;
-    use std::{fs, path::Path};
+    use std::path::Path;
 
     const ALGORITHM: &str = "stratalint-judge-input-types-v2";
 
@@ -84,10 +84,12 @@ pub(crate) mod runtime {
         name: &str,
         verified: &Value,
     ) -> Option<Evidence> {
-        let path = build
-            .join("lean-inspector/judge-inputs")
-            .join(format!("{name}.json.classification.json"));
-        let Field::Object(proof) = serde_json::from_slice(&fs::read(path).ok()?).ok()? else {
+        let bytes = crate::progress_scan::runtime::optional_file(
+            build,
+            Path::new("lean-inspector/judge-inputs"),
+            &format!("{name}.json.classification.json"),
+        )?;
+        let Field::Object(proof) = serde_json::from_slice(&bytes).ok()? else {
             return None;
         };
         let fields = serde_json::to_value(&proof).ok()?;
@@ -108,6 +110,43 @@ pub(crate) mod runtime {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
         use serde_json::json;
+        use std::fs;
+
+        #[test]
+        fn links_and_special_files_cannot_supply_classification() {
+            use std::os::unix::fs::symlink;
+            let dir =
+                Scratch::named(&std::env::temp_dir(), &uuid::Uuid::new_v4().to_string()).unwrap();
+            let base = dir.0.join("lean-inspector/judge-inputs");
+            fs::create_dir_all(&base).unwrap();
+            let path = base.join("A.json.classification.json");
+            let proof = json!({"projection":{},"module":"A","compiler_inputs":"4e1046c2f34f107c",
+                "algorithm":ALGORITHM})
+            .to_string();
+            let read = || publication_evidence(&dir.0, "A", &json!({})).is_some();
+            let other = dir.0.join("proof");
+            fs::write(&other, &proof).unwrap();
+            symlink(&other, &path).unwrap();
+            assert!(!read());
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(!read());
+            fs::remove_dir(&path).unwrap();
+            let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: the NUL-terminated path stays live for the entire call.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            assert!(!read());
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, &proof).unwrap();
+            assert!(read());
+            let real = dir.0.join("original");
+            fs::rename(&base, &real).unwrap();
+            symlink(&real, &base).unwrap();
+            assert!(!read());
+            fs::remove_file(&base).unwrap();
+            fs::rename(real, base).unwrap();
+            assert!(read());
+        }
 
         #[test]
         fn classification_binds_only_the_verified_projection_and_preserves_wire_order() {

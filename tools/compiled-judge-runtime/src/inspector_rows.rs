@@ -183,7 +183,7 @@ mod runtime {
     }
 
     // json.loads(bytes) detects UTF-16/32 before parsing the provenance.
-    pub(crate) fn origin_json(bytes: &[u8]) -> Result<Value> {
+    fn origin_json(bytes: &[u8]) -> Result<Value> {
         let (width, little, skip) = match bytes {
             [0, 0, 0xfe, 0xff, ..] => (4, false, 4),
             [0xff, 0xfe, 0, 0, ..] => (4, true, 4),
@@ -391,16 +391,23 @@ mod runtime {
         raw: &'a [u8],
         origin: &[u8],
     ) -> Result<(Value, Option<&'a [u8]>)> {
-        let (row, evidence) = validated_row(raw)?;
-        validate_origin(raw, origin, &row)?;
-        Ok((row, evidence))
+        read_row(raw, |row| validate_origin(raw, origin, row))
     }
 
     // The Report writer must bind each material and the live source before
     // checking provenance. Source readers still require both checks together.
     pub(crate) fn validated_row(raw: &[u8]) -> Result<(Value, Option<&[u8]>)> {
+        read_row(raw, |_| Ok(()))
+    }
+
+    fn read_row(
+        raw: &[u8],
+        bind: impl FnOnce(&Value) -> Result<()>,
+    ) -> Result<(Value, Option<&[u8]>)> {
         let Some(start) = template_start(raw) else {
-            return Ok((checked(raw)?, None));
+            let row = checked(raw)?;
+            bind(&row)?;
+            return Ok((row, None));
         };
         let mut input = &raw[start..];
         take(&mut input, br#", "information_templates": "#)?;
@@ -415,6 +422,7 @@ mod runtime {
         let evidence = &evidence[..evidence.len() - input.len()];
         let projected = [&raw[..start], input].concat();
         let row = checked(&projected)?;
+        bind(&row)?;
         if row.get("information_templates").is_some() {
             return Err("duplicate template evidence".into());
         }
@@ -572,7 +580,7 @@ mod runtime {
         Ok(row)
     }
 
-    pub(crate) fn validate_origin(raw: &[u8], origin: &[u8], row: &Value) -> Result<()> {
+    fn validate_origin(raw: &[u8], origin: &[u8], row: &Value) -> Result<()> {
         if !check_origin(&origin_json(origin)?, &row["module"], raw) {
             return Err("invalid or incompatible module production origin".into());
         }

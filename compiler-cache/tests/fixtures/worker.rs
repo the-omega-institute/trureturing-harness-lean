@@ -429,9 +429,13 @@ fn report_shard() {
     assert!(String::from_utf8_lossy(&failure.stderr).contains("missing or unsafe Report facts"));
     assert_eq!(fs::read(&out).unwrap(), good);
     fs::write(&facts, "facts").unwrap();
+    let detached = d.0.join("detached");
+    fs::rename(&sidecar, &detached).unwrap();
+    let absent = publish(false);
+    symlink(&detached, &sidecar).unwrap();
+    assert_eq!(publish(false), absent);
     fs::remove_file(&sidecar).unwrap();
-    publish(false);
-    fs::write(sidecar, proof.to_string()).unwrap();
+    fs::rename(detached, sidecar).unwrap();
     assert_eq!(publish(true), good);
 }
 

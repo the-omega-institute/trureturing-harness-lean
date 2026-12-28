@@ -285,7 +285,7 @@ pub(crate) mod runtime {
                 }
             }
         }
-        let mut evidence = BTreeMap::new();
+        let mut projections = Vec::with_capacity(names.len());
         let mut hashes = Vec::new();
         let mut traces = Vec::new();
         for &name in names {
@@ -300,9 +300,7 @@ pub(crate) mod runtime {
             let m = &modules[name];
             let (expected, projection) =
                 verify_report(&req.root, build, name, &m.source, m.report_utility.as_ref())?;
-            if let Some(proof) = publication_evidence(build, name, &projection) {
-                evidence.insert(name.to_owned(), proof);
-            }
+            projections.push((name, projection));
             hashes.push((std::path::absolute(build.join(archive))?, expected));
             traces.push(std::path::absolute(build.join(trace))?);
         }
@@ -315,6 +313,13 @@ pub(crate) mod runtime {
             }
             files.insert(path, file.metadata().map_err(|e| FileError::at(e, &file))?);
         }
+        // Finish mandatory checks before looking up optional classifications.
+        let evidence = projections
+            .into_iter()
+            .filter_map(|(name, projection)| {
+                publication_evidence(build, name, &projection).map(|proof| (name.to_owned(), proof))
+            })
+            .collect();
         Ok(Checked { files, evidence })
     }
 

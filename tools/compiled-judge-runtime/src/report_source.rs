@@ -168,18 +168,11 @@ mod native {
         utility: &Value,
         row: &Value,
     ) -> Result<bool> {
-        if utility["resultModule"] != name || utility["modulePath"] != path {
+        if utility["resultModule"] != name
+            || utility["modulePath"] != path
+            || crate::inspector_rows::utility_matches(utility, row) != Ok(true)
+        {
             return Ok(false);
-        }
-        for (key, field) in [
-            ("claimGid", "claim_gid"),
-            ("claimSourcePath", "claim_source_path"),
-            ("claimSourceSha256", "claim_source_sha256"),
-            ("resultGid", "result_gid"),
-        ] {
-            if !row[field].is_string() || utility[key] != row[field] {
-                return Ok(false);
-            }
         }
         matches_file(
             root,

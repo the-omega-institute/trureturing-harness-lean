@@ -322,9 +322,12 @@ fn report_shard() {
     let source = b"example";
     d.file("A.lean", source);
     let hash = digest(source);
-    let raw = format!(
-        r#"{{"modules": [{{"declarations": [], "imports": [], "module": "A", "source_path": "A.lean", "source_sha256": "sha256:{hash}"}}], "schema": "stratalint-raw-lean-report-v4"}}"#
-    ) + "\n";
+    let claim = b"claim";
+    d.file("C.lean", claim);
+    let claim_hash = format!("sha256:{}", digest(claim));
+    let refutation = format!(
+        r#", "utility_refutation": {{"claim_gid": "c", "claim_source_path": "C.lean", "claim_source_sha256": "{claim_hash}", "is_closed_negation": false, "result_gid": "r"}}"#
+    );
     let entry = json!({"type":"LeanInformationAudit.Contract.Seal","owner":"A","name":"k"});
     let projection =
         json!({"schema":"stratalint-judge-input-projection-v1","module":"A","inputs":[entry]});
@@ -332,7 +335,10 @@ fn report_shard() {
     let sidecar = build.join("judge-inputs/A.json.classification.json");
     fs::write(&sidecar, proof.to_string()).unwrap();
     let zip = build.join("modules/A.zip");
-    let write_zip = |projection: &Value| {
+    let write_zip = |projection: &Value, evidence: &str| {
+        let raw = format!(
+            r#"{{"modules": [{{"declarations": [], "imports": [], "module": "A", "source_path": "A.lean", "source_sha256": "sha256:{hash}"{evidence}}}], "schema": "stratalint-raw-lean-report-v4"}}"#
+        ) + "\n";
         let origin = json!({"module":"A","report_sha256":digest(raw.as_bytes()),"input_projection":projection,
             "producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64)});
         let mut outer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
@@ -355,7 +361,7 @@ fn report_shard() {
         }
         outer.finish().unwrap();
     };
-    write_zip(&projection);
+    write_zip(&projection, &refutation);
     fs::write(zip.with_extension("zip.hash"), HASH).unwrap();
     fs::write(
         zip.with_extension("zip.trace"),
@@ -365,10 +371,15 @@ fn report_shard() {
     let facts = build.join("report-facts/A.json.gz");
     fs::write(&facts, "facts").unwrap();
     let out = d.file("saved.tar.gz", "prior");
-    let input = d.file("input",json!({
-        "root":d.0,"output":out,"members":["A"],"report_facts":["A"],"fingerprint":"d".repeat(64),
-        "modules":{"A":{"source":"A.lean","build":"lib/lean","report":true,"report_utility":null}}
-    }).to_string());
+    let obligation = json!({"resultModule":"A","modulePath":"A.lean","claimGid":"c",
+        "claimSourcePath":"C.lean","claimSourceSha256":claim_hash,"resultGid":"r"});
+    let input = d.0.join("input");
+    let supply = |utility: &Value| {
+        fs::write(&input, json!({
+            "root":d.0,"output":out,"members":["A"],"report_facts":["A"],"fingerprint":"d".repeat(64),
+            "modules":{"A":{"source":"A.lean","build":"lib/lean","report":true,"report_utility":utility}}
+        }).to_string()).unwrap();
+    };
     let invoke = |case: &str| {
         command(&d, "pack-report-shard")
             .env("REPORT_HASH_CASE", case)
@@ -376,6 +387,41 @@ fn report_shard() {
             .output()
             .unwrap()
     };
+    let reject = |utility: &Value, message: &str| {
+        supply(utility);
+        let result = invoke("valid");
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(String::from_utf8(result.stderr).unwrap().trim(), message);
+        assert_eq!(fs::read(&out).unwrap(), b"prior");
+    };
+    reject(&Value::Null, "unexpected report utility evidence: A");
+    let mismatch = "report utility differs from its current obligation: A";
+    for key in [
+        "claimGid",
+        "claimSourcePath",
+        "claimSourceSha256",
+        "resultGid",
+    ] {
+        let mut bad = obligation.clone();
+        bad.as_object_mut().unwrap().remove(key);
+        reject(&bad, &format!("'{key}'"));
+        for value in [Value::Null, json!(7), json!("different")] {
+            bad[key] = value;
+            reject(&bad, mismatch);
+        }
+    }
+    let mut suffix = obligation.clone();
+    suffix["claimSourcePath"] = json!("C.leam");
+    reject(&suffix, mismatch);
+    let mut both = obligation.clone();
+    both["claimGid"] = json!("x");
+    both.as_object_mut().unwrap().remove("resultGid");
+    reject(&both, mismatch);
+    both.as_object_mut().unwrap().remove("claimGid");
+    both["resultGid"] = json!("x");
+    reject(&both, "'claimGid'");
+    supply(&obligation);
     for (case, message) in [
         ("error", "invalid Lake trace"),
         ("missing", "shorter"),
@@ -417,7 +463,7 @@ fn report_shard() {
         (bad_schema, header),
         (json!({}), "judge input projection has unexpected fields"),
     ] {
-        write_zip(&bad);
+        write_zip(&bad, &refutation);
         let result = invoke("valid");
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty(), "{result:?}");
@@ -428,7 +474,7 @@ fn report_shard() {
         );
         assert_eq!(fs::read(&out).unwrap(), b"prior");
     }
-    write_zip(&projection);
+    write_zip(&projection, &refutation);
     let publish = |evidence: Option<&Value>| {
         let result = invoke("valid");
         assert!(
@@ -484,7 +530,8 @@ fn report_shard() {
     // A module without any judge inputs still carries a valid classification.
     let mut empty = proof;
     empty["projection"]["inputs"] = json!([]);
-    write_zip(&empty["projection"]);
+    write_zip(&empty["projection"], "");
+    supply(&Value::Null);
     fs::write(&sidecar, empty.to_string()).unwrap();
     publish(Some(&empty));
 }

@@ -623,7 +623,7 @@ pub(crate) mod runtime {
             }
             // A decodable but noncanonical record must report an invalid
             // declaration before the final byte comparison, as the writer does.
-            if error.is::<inspector_rows::InvalidTemplate>()
+            if error.is::<inspector_rows::Noncanonical>()
                 || message == "expected one canonical report module"
             {
                 if let Some([row]) = document["modules"].as_array().map(Vec::as_slice) {
@@ -1278,23 +1278,33 @@ pub(crate) mod runtime {
                 row["declarations"] = decls;
                 f.write(row.clone(), None, false)?;
                 let text = fs::read_to_string(&raw)?;
-                for replacement in [
-                    r#""inventory":  []"#,
-                    r#""inventory": [ ]"#,
-                    r#""inventory" : []"#,
-                    r#""inventory": [1,  2]"#,
-                    r#""inventory": [{"b": 1, "a": 2}]"#,
+                for (before, after) in [
+                    (r#""inventory": []"#, r#""inventory":  []"#),
+                    (r#""inventory": []"#, r#""inventory": [ ]"#),
+                    (r#""inventory": []"#, r#""inventory" : []"#),
+                    (r#""inventory": []"#, r#""inventory": [1,  2]"#),
+                    (r#""inventory": []"#, r#""inventory": [{"b": 1, "a": 2}]"#),
+                    (
+                        r#""information_templates":"#,
+                        r#""information_templates" :"#,
+                    ),
                 ] {
-                    let spaced = text.replacen(r#""inventory": []"#, replacement, 1);
+                    let spaced = text.replacen(before, after, 1);
                     assert_ne!(text, spaced);
                     fs::write(&raw, spaced)?;
                     f.pack()?;
-                    assert_eq!(
-                        f.check(None).unwrap_err().to_string(),
-                        reason,
-                        "{replacement}"
-                    );
+                    assert_eq!(f.check(None).unwrap_err().to_string(), reason, "{after}");
                 }
+                let mut plain = row.clone();
+                plain
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("information_templates");
+                f.write(plain, None, false)?;
+                let plain_text = fs::read_to_string(&raw)?;
+                fs::write(&raw, plain_text.trim_end())?;
+                f.pack()?;
+                assert_eq!(f.check(None).unwrap_err().to_string(), reason);
             }
             row["information_templates"]["schema_version"] = json!(0);
             f.write(row, None, false)?;

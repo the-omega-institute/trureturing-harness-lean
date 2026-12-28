@@ -674,7 +674,7 @@ mod runtime {
             bind(&row)?;
             return Ok((row, None));
         };
-        let (evidence, input) = template(&raw[start..]).map_err(InvalidTemplate)?;
+        let (evidence, input) = template(&raw[start..]).map_err(Noncanonical)?;
         let projected = [&raw[..start], input].concat();
         let row = checked(&projected)?;
         bind(&row)?;
@@ -684,18 +684,18 @@ mod runtime {
         Ok((row, Some(evidence)))
     }
 
-    // A failed projection happens before the row checks. Preserve the
+    // Template projection and canonical encoding precede row checks. Keep the
     // original reader diagnostic and let the packer identify this boundary.
     #[derive(Debug)]
-    pub(crate) struct InvalidTemplate(Box<dyn std::error::Error>);
+    pub(crate) struct Noncanonical(Box<dyn std::error::Error>);
 
-    impl std::fmt::Display for InvalidTemplate {
+    impl std::fmt::Display for Noncanonical {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             std::fmt::Display::fmt(&self.0, f)
         }
     }
 
-    impl std::error::Error for InvalidTemplate {}
+    impl std::error::Error for Noncanonical {}
 
     fn template(mut input: &[u8]) -> Result<(&[u8], &[u8])> {
         take(&mut input, br#", "information_templates": "#)?;
@@ -851,7 +851,7 @@ mod runtime {
         if !single_report(
             count,
             report["schema"] == SCHEMA,
-            canonical_bytes(&mut report, raw)? == raw,
+            canonical_bytes(&mut report, raw).map_err(Noncanonical)? == raw,
         ) {
             return Err("expected one canonical report module".into());
         }

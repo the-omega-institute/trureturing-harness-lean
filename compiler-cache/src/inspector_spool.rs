@@ -109,9 +109,8 @@ pub(crate) mod runtime {
     // Serde has already established token boundaries in this RawValue.
     // Mask just numbers for the duplicate-key pass. Preserve every container
     // and key, including escaped spellings, in their original input order.
-    fn project_numbers(bytes: &mut [u8]) -> Result<()> {
-        let mut i = 0;
-        while i < bytes.len() {
+    fn project_numbers(bytes: &mut [u8], mut i: usize, end: usize) -> Result<()> {
+        while i < end {
             match bytes[i] {
                 b'"' => {
                     let mut string =
@@ -121,18 +120,26 @@ pub(crate) mod runtime {
                 }
                 b'-' | b'0'..=b'9' => {
                     let start = i;
-                    while i < bytes.len()
+                    while i < end
                         && matches!(bytes[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
                     {
                         i += 1;
                     }
                     let token = std::str::from_utf8(&bytes[start..i])?;
                     let fraction = token.contains(['e', 'E', '.']);
-                    if !super::template_number(fraction, token.trim_start_matches('-').len()) {
-                        return Err("invalid template integer".into());
-                    }
-                    if fraction && !token.parse::<f64>()?.is_finite() {
-                        return Err("nonfinite report number".into());
+                    let valid =
+                        super::template_number(fraction, token.trim_start_matches('-').len());
+                    if !valid || (fraction && !token.parse::<f64>()?.is_finite()) {
+                        // A duplicate becomes an error at the closing brace.
+                        // Only objects closed before this token can win.
+                        let message = if valid {
+                            "nonfinite report number"
+                        } else {
+                            "invalid template integer"
+                        };
+                        return Err(
+                            closed_duplicate(&bytes[..start]).unwrap_or_else(|| message.into())
+                        );
                     }
                     bytes[start] = b'0';
                     bytes[start + 1..i].fill(b' ');
@@ -166,9 +173,15 @@ pub(crate) mod runtime {
             return plain();
         }
         let mut projected = bytes.to_owned();
-        for list in lists {
+        // Borrowed slices can be out of schema order. Walk them in wire
+        // order for errors, keeping the original list order for publication.
+        let mut spans = lists.map(|list| {
             let start = list.get().as_ptr().addr() - bytes.as_ptr().addr();
-            project_numbers(&mut projected[start..start + list.get().len()])?;
+            (start, start + list.get().len())
+        });
+        spans.sort_unstable();
+        for (start, end) in spans {
+            project_numbers(&mut projected, start, end)?;
         }
         let mut value = decode(&projected, true)?;
         if let Some(fields) = value

@@ -133,11 +133,28 @@ pub(super) fn inspector(args: &[&str]) {
     let mut bytes = serde_json::to_vec(&json!({"schema":SPOOL,"modules":rows})).unwrap();
     if matches!(
         mode.as_str(),
-        "wide" | "huge" | "overflow" | "duplicate" | "nested" | "combined" | "siblings"
+        "wide"
+            | "huge"
+            | "overflow"
+            | "duplicate"
+            | "nested"
+            | "combined"
+            | "siblings"
+            | "dup-digit"
+            | "digit-dup"
+            | "dup-exp"
+            | "exp-dup"
+            | "open-dup"
+            | "list-order"
     ) {
         let token = match mode.as_str() {
             "wide" => "18446744073709551617".to_owned(),
             "huge" => "9".repeat(4300),
+            "dup-digit" => format!(r#"[{{"x":1,"x":2}},{}]"#, "9".repeat(4301)),
+            "digit-dup" => format!(r#"[{},{{"x":1,"x":2}}]"#, "9".repeat(4301)),
+            "dup-exp" | "list-order" => r#"[{"x":1,"x":2},1e400]"#.to_owned(),
+            "open-dup" => r#"{"x":1,"x":1e400}"#.to_owned(),
+            "exp-dup" => r#"[1e400,{"x":1,"x":2}]"#.to_owned(),
             "nested" => r#"{"x":1,"x":{"a":1,"\u0061":2}}"#.to_owned(),
             "siblings" => format!(
                 r#"{{"z":[{},{{"x":1,"x":2}}],"a":{{"y":1,"y":2}}}}"#,
@@ -150,6 +167,14 @@ pub(super) fn inspector(args: &[&str]) {
         let field = format!(
             r#""information_templates":{{"records":[{{"z":{token},"a":["12",0.25,-0,1.00000000000000011102230246251565404236316680908203125]}}],"schema_version":1,"registered":[],"inventory":[]}},"module":"Z""#
         );
+        let field = if mode == "list-order" {
+            field.replace(
+                r#""inventory":[]"#,
+                &format!(r#""inventory":[{}]"#, "9".repeat(4301)),
+            )
+        } else {
+            field
+        };
         bytes = raw.replace(r#""module":"Z""#, &field).into_bytes();
     }
     if mode == "tail" {
@@ -390,6 +415,12 @@ pub(super) fn exercise() {
     }
     let old = fs::read(pending("Z")).unwrap();
     for (mode, why) in [
+        ("dup-digit", "duplicate JSON field: x"),
+        ("digit-dup", "invalid template integer"),
+        ("dup-exp", "duplicate JSON field: x"),
+        ("exp-dup", "nonfinite report number"),
+        ("open-dup", "nonfinite report number"),
+        ("list-order", "duplicate JSON field: x"),
         ("combined", "duplicate JSON field: x"),
         ("nested", "duplicate JSON field: a"),
         ("siblings", "duplicate JSON field: x"),

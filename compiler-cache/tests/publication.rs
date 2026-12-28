@@ -487,7 +487,10 @@ fn companion_rejects_publisher_operations_before_reading_inputs() {
 fn installed_report_companion() {
     let path = std::env::var("REPORT_COMPANION").unwrap();
     let binary = Path::new(&path);
-    assert!(binary.is_absolute() && binary.is_file());
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = binary.symlink_metadata().unwrap();
+    assert!(binary.is_absolute() && metadata.is_file());
+    assert_eq!(metadata.permissions().mode() & 0o7777, 0o755);
     assert_eq!(
         binary.file_name().unwrap(),
         "trureturing-compiler-publication"
@@ -503,11 +506,12 @@ fn installed_report_companion() {
 
 fn reject_compiler_operations(program: &str) {
     for args in [
-        &["checkout"][..],
+        &["checkout", ".", "version", "A", "admission"][..],
         &["release"],
         &["compiler", "index", "plan"],
         &["pin-compiler"],
         &["follow-compiler-plan", "unused"],
+        &["compiler-published", "unused"],
         &["require-compiler-release", "unused"],
         &["confirm-report", "unused"],
         &["report-utility-workspace", "--targets", "A"],

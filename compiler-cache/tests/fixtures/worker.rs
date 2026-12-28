@@ -313,7 +313,7 @@ fn check_unit(d: &Fixture, row: &Value, name: &str, key: &str, parents: Value) {
 
 // Exercise the same publisher CLI and archive bytes as the Report worker.
 // The only external process in this path is the private Rust Lean stand-in.
-fn report_shard() {
+pub(super) fn report_shard(program: &str) {
     let d = fixture("report-shard");
     let build = d.0.join(".lake/build/lean-inspector");
     for area in ["modules", "judge-inputs", "report-facts"] {
@@ -381,7 +381,7 @@ fn report_shard() {
         }).to_string()).unwrap();
     };
     let invoke = |case: &str| {
-        command(&d, "pack-report-shard")
+        program_command(&d, "pack-report-shard", program)
             .env("REPORT_HASH_CASE", case)
             .stdin(fs::File::open(&input).unwrap())
             .output()
@@ -537,7 +537,7 @@ fn report_shard() {
 }
 
 pub(super) fn exercise() {
-    report_shard();
+    report_shard(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
     let d = fixture("compiler-workers");
     for name in ["bash", "lake", "stager"] {
         symlink(env::current_exe().unwrap(), d.0.join(name)).unwrap();

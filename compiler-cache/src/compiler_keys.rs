@@ -447,9 +447,8 @@ pub mod runtime {
         use crate::report_selection::runtime::{Request, registered};
         registered(
             Path::new("."),
-            Request {
+            Request::Compiler {
                 require_execution: true,
-                ..Request::default()
             },
         )?
         .ok_or("missing report registration")?;

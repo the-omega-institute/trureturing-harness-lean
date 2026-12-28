@@ -72,6 +72,7 @@ jobs:
           printf '%s\n' "$PACKAGE_SOURCE" > "$stage/SOURCE_COMMIT"
           cd compiler-cache
           install -m 755 target/release/trureturing-report-companion "$REPORT_COMPANION"
+          cmp target/release/trureturing-report-companion "$REPORT_COMPANION"
           cp target/release/trureturing-report-companion.d "$stage/"
           shasum -a 256 "$REPORT_COMPANION"
           cargo test --locked --test publication -- --ignored --exact installed_report_companion

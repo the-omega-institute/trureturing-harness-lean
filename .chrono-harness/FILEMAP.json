@@ -2012,11 +2012,11 @@
           "to": "file:tools/report-prepare/src/main.rs"
         },
         {
-          "kind": "runtime-input",
+          "kind": "compile",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
-          "kind": "runtime-input",
+          "kind": "compile",
           "to": "file:compiler-cache/src/report_shard_verify.rs"
         },
         {
@@ -2024,7 +2024,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "runtime-input",
+          "kind": "compile",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
         },
         {
@@ -5509,7 +5509,7 @@
           "to": "file:compiler-cache/src/unique_json.rs"
         },
         {
-          "kind": "runtime-input",
+          "kind": "compile",
           "to": "file:tools/compiled-judge-runtime/src/inspector_origin.rs"
         }
       ],
@@ -5662,7 +5662,7 @@
           "to": "file:compiler-cache/tests/fixtures/inspector.rs"
         },
         {
-          "kind": "runtime-input",
+          "kind": "compile",
           "to": "file:tools/compiled-judge-runtime/src/inspector_origin.rs"
         }
       ],
@@ -7617,7 +7617,7 @@
           "to": "file:compiler-cache/src/inspector_zip.rs"
         },
         {
-          "kind": "runtime-input",
+          "kind": "compile",
           "to": "file:tools/compiled-judge-runtime/src/inspector_origin.rs"
         }
       ],

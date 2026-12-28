@@ -3019,9 +3019,14 @@ fn main() {
                 );
                 inspector_prepare(program);
                 inspector::exercise(program);
-                println!("Installed Report preparation and batch passed");
+                worker::report_shard(program);
+                println!("Installed Report preparation, batch and shard passed");
                 return;
             }
+            assert!(
+                args.is_empty(),
+                "unexpected checkout test arguments: {args:?}"
+            );
             restore::exercise();
             pending_compiler_lanes();
             worker::exercise();

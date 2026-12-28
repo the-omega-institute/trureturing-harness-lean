@@ -27,10 +27,9 @@ jobs:
           version: 2026.11.12
           cache: false
           install: false
-      - name: Build and exercise the native CLI
+      - name: Build the native CLI and test allocation with a simulated scheduler
         env:
           PLATFORM: ${{ matrix.platform }}
-          MISE_ACTIVATE_AGGRESSIVE: "1"
           MISE_CEILING_PATHS: ${{ github.workspace }}/tools
           CARGO_TARGET_DIR: ${{ runner.temp }}/audit-target
         run: |
@@ -40,8 +39,7 @@ jobs:
           cargo +1.95.0 fmt --manifest-path "$manifest" --check
           cargo +1.95.0 build --release --locked --manifest-path "$manifest"
           bin="$CARGO_TARGET_DIR/release/trureturing-omega-audit-profile"
-          (cd tools/omega-audit-profile && mise trust)
-          mise -C tools/omega-audit-profile exec http:chrono-ci -- python3 "$PWD/tests/omega_audit_profile.py" "$bin"
+          cargo +1.95.0 test --release --locked --manifest-path "$manifest"
           cp "$bin" "$RUNNER_TEMP/trureturing-omega-audit-profile-$PLATFORM"
       - name: Prove the production stage decision
         if: matrix.platform == 'linux-x86_64'

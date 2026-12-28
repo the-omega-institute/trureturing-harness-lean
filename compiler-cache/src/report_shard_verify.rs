@@ -730,9 +730,7 @@ pub(crate) mod runtime {
             }
             if matches!(
                 message.as_str(),
-                "invalid report module"
-                    | "invalid or duplicate declaration"
-                    | "invalid template evidence"
+                "invalid report module" | "invalid template evidence"
             ) {
                 return row_diagnostic(&document["modules"][0]).into();
             }

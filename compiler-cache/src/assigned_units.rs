@@ -33,6 +33,7 @@ pub mod runtime {
             plugin_paths, save_unit, share_snapshot, verify_checkout,
         },
     };
+    use crate::shard_plan::runtime::valid_name;
     use serde_json::{Value, json};
     use std::{
         collections::BTreeMap,
@@ -53,15 +54,6 @@ pub mod runtime {
             .as_array()
             .ok_or("invalid backend list")?;
         Ok(extra.is_empty())
-    }
-
-    fn valid_name(name: &str) -> bool {
-        name.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
     }
 
     fn trace_identities(modules: &Value, scope: &[String]) -> Result<BTreeMap<PathBuf, Value>> {

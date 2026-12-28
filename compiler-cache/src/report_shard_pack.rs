@@ -38,27 +38,6 @@ fn require_unit(all_reports: bool, facts_selected: bool) -> std::result::Result<
     }
 }
 
-// Never turn a module key into more than one filesystem component.
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (name.len() != 0 && forall|i: int| 0 <= i < name.len() ==>
-        #[trigger] name@[i] != 0 && name@[i] != 47),
-))]
-fn module_component(name: &[u8]) -> bool {
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= name.len(), forall|j: int| 0 <= j < i ==>
-            #[trigger] name@[j] != 0 && name@[j] != 47,
-        decreases name.len() - i,
-    ))]
-    while i < name.len() {
-        if name[i] == 0 || name[i] == 47 {
-            return false;
-        }
-        i += 1;
-    }
-    !name.is_empty()
-}
-
 // A failed pack reports at most one structured cause. Preserve the actual
 // payload from the first applicable decoder, including a rename's two paths.
 #[cfg_attr(verus_keep_ghost, verus_spec(detail => ensures
@@ -156,16 +135,8 @@ pub(crate) mod runtime {
         [".zip", ".zip.hash", ".zip.trace"].map(|s| format!("lean-inspector/modules/{name}{s}"))
     }
 
-    fn fact_path(name: &str) -> Result<String> {
-        if !name.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        }) {
-            return Err(format!("invalid Report facts module: {name}").into());
-        }
-        Ok(format!("lean-inspector/report-facts/{name}.json.gz"))
+    fn fact_path(name: &str) -> String {
+        format!("lean-inspector/report-facts/{name}.json.gz")
     }
 
     fn posix(path: &str) -> String {
@@ -306,7 +277,7 @@ pub(crate) mod runtime {
         }
         verify_lake(&req.root, &hashes, &traces)?;
         for name in &req.report_facts {
-            let path = fact_path(name)?;
+            let path = fact_path(name);
             let file = build.join(&path);
             if !available(unsafe_path(build, &path), file.is_file()) {
                 return Err(format!("missing or unsafe Report facts for {name}").into());
@@ -334,7 +305,7 @@ pub(crate) mod runtime {
         report: bool,
     }
 
-    // Match tarfile's PAX wire, including the ASCII fallback name, six
+    // Match tarfile's PAX wire, including the truncated name, six
     // checksum digits and final padding to a 20-block record.
     fn header(name: &str, mode: u32, size: u64, kind: u8) -> tar::Header {
         let mut h = tar::Header::new_ustar();
@@ -344,9 +315,8 @@ pub(crate) mod runtime {
         h.set_mtime(0);
         h.set_size(size);
         let raw = h.as_mut_bytes();
-        for (byte, ch) in raw[..100].iter_mut().zip(name.chars()) {
-            *byte = if ch.is_ascii() { ch as u8 } else { b'?' };
-        }
+        let len = name.len().min(100);
+        raw[..len].copy_from_slice(&name.as_bytes()[..len]);
         raw[156] = kind;
         raw[148..156].fill(b' ');
         let sum: u32 = raw.iter().map(|&x| u32::from(x)).sum();
@@ -374,7 +344,7 @@ pub(crate) mod runtime {
 
     fn write_header(out: &mut impl Write, name: &str, mode: u32, size: u64) -> Result<u64> {
         let mut extension = String::new();
-        if name.len() > 100 || !name.is_ascii() {
+        if name.len() > 100 {
             extension.push_str(&pax_record("path", name));
         }
         let mut stored = size;
@@ -489,7 +459,7 @@ pub(crate) mod runtime {
             return Err("empty module shard".into());
         }
         for name in &names {
-            if !super::module_component(name.as_bytes()) {
+            if !crate::shard_plan::runtime::valid_name(name) {
                 return Err("invalid Report module path".into());
             }
             if !req.modules.contains_key(*name) {
@@ -518,7 +488,7 @@ pub(crate) mod runtime {
             let mut paths = paths(name).to_vec();
             let facts = req.report_facts.contains(name);
             if facts {
-                paths.push(fact_path(name)?);
+                paths.push(fact_path(name));
             }
             let classification = evidence.remove(name);
             paths.sort_unstable();
@@ -707,7 +677,17 @@ pub(crate) mod runtime {
 
         #[test]
         fn request_checks_precede_filesystem_admission() {
-            for name in ["", "A/B", "X\0Y", "../../input"] {
+            for name in [
+                "",
+                "A/B",
+                "X\0Y",
+                "../../input",
+                "Bad.Name+",
+                ".A",
+                "A..B",
+                "A.",
+                "D5.北",
+            ] {
                 let mut bad = request(Path::new("."));
                 bad.members = vec![name.to_owned()];
                 assert_eq!(
@@ -767,8 +747,8 @@ pub(crate) mod runtime {
         }
 
         #[test]
-        fn pax_preserves_long_and_unicode_member_names() -> Result<()> {
-            for name in ["x".repeat(101), "D5.北.α".into()] {
+        fn pax_preserves_long_member_names() -> Result<()> {
+            for name in ["x".repeat(101), "D5.A_1.b-c".repeat(16)] {
                 let mut bytes = vec![];
                 assert_eq!(write_header(&mut bytes, &name, 0o644, 3)?, 1536);
                 bytes.extend_from_slice(b"abc");
@@ -823,14 +803,10 @@ pub(crate) mod runtime {
         }
 
         #[test]
-        fn facts_require_a_registered_name_and_build_paths_are_posix() {
-            for name in ["Bad.Name+", ".A", "A..B", "A.", "bad/name"] {
-                assert_eq!(
-                    fact_path(name).unwrap_err().to_string(),
-                    format!("invalid Report facts module: {name}")
-                );
+        fn shard_names_and_build_paths_match_the_reader() {
+            for name in ["A_1.b-c", "0.-", "D5.Root"] {
+                assert!(crate::shard_plan::runtime::valid_name(name));
             }
-            assert!(fact_path("A_1.b-c").is_ok());
             assert_eq!(posix("./lib//lean/./A/"), "lib/lean/A");
             assert_eq!(posix("."), ".");
             assert_eq!(posix("//server/../x/"), "//server/../x");

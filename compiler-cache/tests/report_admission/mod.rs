@@ -376,6 +376,20 @@ fn binds_inspected_bytes_source_trace_and_sidecar() {
 #[test]
 fn uses_the_producer_glob_grammar() {
     for (pattern, source, expected) in [
+        ("D5/**/*.lean", "", false),
+        ("D5/**/*.lean", "D5/Root.lean", true),
+        ("D5/**/*.lean", "d5/Root.lean", false),
+        ("**/X", "dX", false),
+        ("**/X", "X/", false),
+        ("**/.lake/**", ".lake/", true),
+        ("**/.lake/**", "tools/Inspector/.lake/build/X", true),
+        ("**/.lake/**", "other.lake/", false),
+        ("*", "", true),
+        ("**", "", true),
+        ("**", "a\nb/c", true),
+        ("***/X", "X", false),
+        ("****/X", "dX", true),
+        ("Root/a b/...", "Root/a b/...", true),
         ("**/Leaf.lean", "Leaf.lean", true),
         ("**/Leaf.lean", "Root/Sub/Leaf.lean", true),
         ("Root/*/Leaf.lean", "Root/Sub/Leaf.lean", true),
@@ -388,6 +402,19 @@ fn uses_the_producer_glob_grammar() {
             matches_glob(pattern, source).unwrap(),
             expected,
             "{pattern} {source}"
+        );
+    }
+}
+
+#[test]
+fn validates_patterns_even_without_a_source() {
+    for pattern in [
+        "", " D5", "D5 ", "/D5", "D5/", "D5//X", ".", "..", "./X", "../X", "D5/.", "D5/../X",
+        "D5/./X", "D5/..", "D5\\X", "D5/?", "D5/\0", "D5/\n", "D5/\x7f", "D5/λ",
+    ] {
+        assert_eq!(
+            matches_glob(pattern, "").unwrap_err().to_string(),
+            format!("unsafe report_modules pattern {pattern:?}"),
         );
     }
 }

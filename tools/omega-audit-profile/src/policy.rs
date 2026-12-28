@@ -66,6 +66,39 @@ pub fn large_group(size: usize) -> bool {
     size >= 60
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (compile && !basis_only && empty_basis && hosted),
+))]
+pub fn compiles_with_hosted(
+    compile: bool,
+    basis_only: bool,
+    empty_basis: bool,
+    hosted: bool,
+) -> bool {
+    compile && !basis_only && empty_basis && hosted
+}
+
+// The wave observations precede every move, so peer order cannot change eligibility.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result != stage <==> stage == 1 && !deferred && all_independent
+        && !occupied && waiting && !compiles_with_hosted,
+    result != stage ==> result == 0,
+))]
+pub fn peer_stage(
+    stage: u8,
+    deferred: bool,
+    all_independent: bool,
+    occupied: bool,
+    waiting: bool,
+    compiles_with_hosted: bool,
+) -> u8 {
+    if stage == 1 && !deferred && all_independent && !occupied && waiting && !compiles_with_hosted {
+        0
+    } else {
+        stage
+    }
+}
+
 // A wide hosted comparison can share its time with compilation or several
 // strict comparisons. Keep that work eligible for returned time.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures

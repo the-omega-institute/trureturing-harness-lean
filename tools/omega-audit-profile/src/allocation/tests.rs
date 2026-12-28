@@ -340,6 +340,20 @@ fn strict_only_batches_wait_for_independent_peers_at_sixty_units() {
         let groups = [keys("border p16"), strict[..count].to_vec()];
         assert_eq!(phases(&units, &groups, &[2, 0]), expected, "{count}");
     }
+    // Strict reordering first moves the opener to two and the hosted peer to one.
+    let groups = [
+        keys("hosted"),
+        strict[..60].to_vec(),
+        keys("compile single"),
+    ];
+    assert_eq!(phases(&units, &groups, &[2, 0, 1]), [0, 2, 1]);
+    // Compile staging can also remove the last opener.
+    units["other"] = compile(7);
+    let mut compiled = strict[..32].to_vec();
+    compiled.push("other".into());
+    let groups = [keys("single compile"), keys("hosted"), compiled];
+    assert_eq!(phases(&units, &groups, &[1, 1, 0]), [1, 0, 2]);
+
     let scheduled = [3, 2, 1, 0, 2, 0];
     peers.extend([strict[..59].to_vec(), strict[59..117].to_vec()]);
     assert_eq!(phases(&units, &peers, &scheduled), scheduled);
@@ -354,6 +368,56 @@ fn strict_only_batches_wait_for_independent_peers_at_sixty_units() {
     assert_eq!(phases(&units, &peers, &[3, 2, 1, 2, 0]), [3, 2, 1, 2, 0]);
     units["p16"].as_object_mut().unwrap().remove("deps");
     assert_eq!(phases(&units, &peers, &[3, 2, 1, 2, 0]), [3, 2, 1, 2, 0]);
+}
+
+#[test]
+fn only_compilation_with_direct_hosted_clients_on_an_empty_basis_stays_in_stage_one() {
+    let mut units = examples();
+    units["base"]["deps"] = json!([]);
+    units["p15"]["comparisons"] = json!(["strict"]);
+    units["p16"]["comparisons"] = json!(["hosted"]);
+    for i in 1..=4 {
+        units[format!("c{i}")] = compile(i);
+    }
+    let mut groups = [
+        keys("compile single"),
+        keys("p16 c1"),
+        keys("c2 base"),
+        keys("hosted c3"),
+        keys("c4 p15 border"),
+        keys("paired"),
+    ];
+    assert_eq!(phases(&units, &groups[..2], &[1; 2]), [1; 2]);
+    assert_eq!(phases(&units, &groups[2..], &[1; 4]), [1; 4]);
+    let split = [keys("compile"), keys("single"), keys("p16 c1")];
+    assert_eq!(phases(&units, &split, &[1, 1, 2]), [1, 1, 2]);
+    let mut expected = [1, 1, 0, 0, 0, 0];
+    for _ in 0..groups.len() {
+        assert_eq!(phases(&units, &groups, &[1; 6]), expected, "{groups:?}");
+        groups.rotate_left(1);
+        expected.rotate_left(1);
+    }
+}
+
+#[test]
+fn opening_peers_requires_an_independent_wave_without_an_opener() {
+    let mut units = examples();
+    let groups = [
+        keys("compile single"),
+        keys("hosted"),
+        keys("border p16"),
+        keys("reg d5"),
+    ];
+    let scheduled = [1, 1, 2, 3];
+    assert_eq!(phases(&units, &groups, &scheduled), [1, 0, 2, 3]);
+    let open = [1, 1, 0, 3];
+    assert_eq!(phases(&units, &groups, &open), open);
+
+    // A dependency outside the two stage-one batches blocks the whole wave.
+    units["reg"]["deps"] = json!(["p16"]);
+    assert_eq!(phases(&units, &groups, &scheduled), scheduled);
+    units["reg"].as_object_mut().unwrap().remove("deps");
+    assert_eq!(phases(&units, &groups, &scheduled), scheduled);
 }
 
 #[test]

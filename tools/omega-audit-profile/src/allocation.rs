@@ -219,6 +219,30 @@ fn compile_comparisons(
     Ok((compile, plain, foundation))
 }
 
+fn open_independent_peers(
+    wave: &mut [(String, Assignment)],
+    all_independent: bool,
+    hosted_compiles: &BTreeSet<usize>,
+) {
+    let occupied = wave
+        .iter()
+        .any(|(_, a)| !a.deferred && a.audit_stage.is_none());
+    let waiting = wave.iter().enumerate().any(|(slot, (_, a))| {
+        !a.deferred && a.audit_stage == Some(1) && hosted_compiles.contains(&slot)
+    });
+    for (slot, (_, a)) in wave.iter_mut().enumerate() {
+        let stage = policy::peer_stage(
+            a.audit_stage.unwrap_or(0),
+            a.deferred,
+            all_independent,
+            occupied,
+            waiting,
+            hosted_compiles.contains(&slot),
+        );
+        a.audit_stage = (stage != 0).then_some(stage);
+    }
+}
+
 pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
     let remaining = remaining.parse::<f64>()?;
     if !policy::admitted_allowance(remaining.to_bits()) {
@@ -245,6 +269,7 @@ fn allocate(
         displaced_stage: DISPLACED_STAGE,
         waves: Vec::new(),
     };
+    let mut hosted_compiles = BTreeSet::new();
     for (wave, groups) in waves.iter().enumerate() {
         let mut batches = Vec::with_capacity(groups.len());
         for (slot, keys) in groups.iter().enumerate() {
@@ -252,6 +277,7 @@ fn allocate(
                 load,
                 audit_stage,
                 tail_weight,
+                compiles_with_hosted,
             } = if wave == AUDIT_WAVE {
                 profile(keys, &dag.units)?
             } else {
@@ -259,8 +285,12 @@ fn allocate(
                     load: 0,
                     audit_stage: 0,
                     tail_weight: 0,
+                    compiles_with_hosted: false,
                 }
             };
+            if compiles_with_hosted {
+                hosted_compiles.insert(slot);
+            }
             batches.push(Batch {
                 id: format!("{wave}-{slot}"),
                 size: keys.len(),
@@ -273,6 +303,7 @@ fn allocate(
     }
     let mut shares = schedule(&request)?;
     let mut unassigned = request.seconds;
+    let wave_count = waves.len();
     for (wave, (groups, batches)) in waves.into_iter().zip(request.waves).enumerate() {
         let independent = if wave == AUDIT_WAVE {
             independent_batches(&groups, &dag.units)?
@@ -289,6 +320,7 @@ fn allocate(
                 strict.insert(slot);
             }
         }
+        let start = assignments.len();
         let mut has_deferred = false;
         for (slot, (keys, batch)) in groups.into_iter().zip(batches).enumerate() {
             let share = shares
@@ -339,6 +371,14 @@ fn allocate(
                     deferred: share.deferred,
                 },
             ));
+        }
+        if wave == AUDIT_WAVE && wave + 1 == wave_count {
+            let current = &mut assignments[start..];
+            open_independent_peers(
+                current,
+                independent.len() == current.len(),
+                &hosted_compiles,
+            );
         }
     }
     if !shares.is_empty() {

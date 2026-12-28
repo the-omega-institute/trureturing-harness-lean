@@ -45,6 +45,7 @@ struct Profile {
     load: usize,
     audit_stage: u8,
     tail_weight: usize,
+    compiles_with_hosted: bool,
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -108,13 +109,15 @@ fn audit_load<'a>(audits: impl IntoIterator<Item = &'a Audit>) -> Result<(usize,
 
 fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<Profile> {
     let mut audits = Vec::new();
+    let mut compile = false;
     for key in keys {
         let row = units
             .get(key)
             .ok_or_else(|| format!("unknown unit {key}"))?;
         match serde_json::from_str(row.get())? {
             Unit::Audit(audit) => audits.push(audit),
-            Unit::Compile | Unit::Other => (),
+            Unit::Compile => compile = true,
+            Unit::Other => (),
         }
     }
     let (load, audit_stage) = audit_load(&audits)?;
@@ -148,6 +151,14 @@ fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<P
         load,
         audit_stage,
         tail_weight,
+        compiles_with_hosted: audits.iter().any(|audit| {
+            policy::compiles_with_hosted(
+                compile,
+                audit.basis_only,
+                audit.basis.is_empty(),
+                audit.comparisons.iter().any(|backend| backend == "hosted"),
+            )
+        }),
     })
 }
 

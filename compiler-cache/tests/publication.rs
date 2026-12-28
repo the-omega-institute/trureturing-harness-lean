@@ -985,6 +985,11 @@ fn member_contract(program: &str) {
         json!([["\u{10000}", "\u{e000}", "\u{7f}"], []]),
         br#"{"reports": ["\u007f", "\ue000", "\ud800\udc00"], "inputs": ["\u007f", "\ue000", "\ud800\udc00"], "prebuilt": true}"#,
     );
+    // Distinct module spellings must survive sorting and repeated overlaps.
+    check(
+        json!([["M.é", "M.e\u{301}", "M.é"], ["M.é", "M", "M.e", "M.e\u{301}", "M"]]),
+        br#"{"reports": ["M.e\u0301", "M.\u00e9"], "inputs": ["M", "M.e", "M.e\u0301", "M.\u00e9"], "prebuilt": true}"#,
+    );
     for request in [json!([["A"], [1]]), json!([["A"]]), json!([[], ["input"]])] {
         let out = members(request);
         assert_eq!(out.status.code(), Some(1));

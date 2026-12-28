@@ -567,46 +567,30 @@ pub(crate) mod runtime {
         }
     }
 
-    use inspector_rows::{exact, sorted_strings};
+    use inspector_rows::{OriginError, exact, sorted_strings};
 
     fn origin_projection(raw: &[u8], origin: &[u8], row: &Value) -> Result<Value> {
         let mut record = read_json(origin)?;
-        if !exact(
-            &record,
-            &[
-                "module",
-                "report_sha256",
-                "input_projection",
-                "producer_sources_sha256",
-                "inspector_executable_sha256",
-            ],
-        ) {
-            return Err("module production origin has unexpected fields".into());
-        }
-        let projection = &record["input_projection"];
         let name = row["module"]
             .as_str()
             .ok_or("invalid or duplicate module/source binding")?;
-        if !inspector_rows::projection(projection, &row["module"]) {
-            if !exact(projection, &["schema", "module", "inputs"]) {
-                return Err("judge input projection has unexpected fields".into());
-            }
-            if projection["schema"] != "stratalint-judge-input-projection-v1"
-                || projection["module"] != name
-                || !projection["inputs"].is_array()
-            {
-                return Err(format!("contract.discovery:invalid_projection:{name}").into());
-            }
-            if projection["inputs"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|entry| !exact(entry, &["type", "owner", "name"]))
-            }) {
-                return Err("judge input projection entry has unexpected fields".into());
-            }
-            return Err(format!("contract.discovery:invalid_projection_entry:{name}").into());
-        }
-        if !inspector_rows::check_origin(&record, &row["module"], raw) {
-            return Err("invalid or incompatible module production origin".into());
+        if let Err(error) = inspector_rows::check_origin(&record, &row["module"], raw) {
+            return Err(match error {
+                OriginError::Fields => "module production origin has unexpected fields".into(),
+                OriginError::ProjectionFields => {
+                    "judge input projection has unexpected fields".into()
+                }
+                OriginError::Projection => {
+                    format!("contract.discovery:invalid_projection:{name}").into()
+                }
+                OriginError::EntryFields => {
+                    "judge input projection entry has unexpected fields".into()
+                }
+                OriginError::Entry => {
+                    format!("contract.discovery:invalid_projection_entry:{name}").into()
+                }
+                OriginError::Binding => "invalid or incompatible module production origin".into(),
+            });
         }
         Ok(record["input_projection"].take())
     }
@@ -1393,6 +1377,17 @@ pub(crate) mod runtime {
                 "material or declaration identity mismatch"
             );
             Ok(())
+        }
+
+        #[test]
+        fn origin_rejects_unexpected_fields_before_a_malformed_projection() {
+            let error =
+                origin_projection(b"", br#"{"input_projection":{}}"#, &json!({"module":"A"}))
+                    .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "module production origin has unexpected fields"
+            );
         }
 
         #[test]

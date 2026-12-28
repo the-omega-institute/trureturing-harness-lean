@@ -24,12 +24,133 @@ fn bound_origin(module: bool, report: bool, producer: &[u8], inspector: &[u8]) -
         && crate::policy::report_digest(inspector)
 }
 
+pub(crate) enum OriginError {
+    Fields,
+    ProjectionFields,
+    Projection,
+    EntryFields,
+    Entry,
+    Binding,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == if !origin { Err(OriginError::Fields) }
+        else if !fields { Err(OriginError::ProjectionFields) }
+        else if schema && module && inputs is Some { Ok(inputs->Some_0) }
+        else { Err(OriginError::Projection) },
+))]
+fn projection_header<T>(
+    origin: bool,
+    fields: bool,
+    schema: bool,
+    module: bool,
+    inputs: Option<T>,
+) -> Result<T, OriginError> {
+    if !origin {
+        Err(OriginError::Fields)
+    } else if !fields {
+        Err(OriginError::ProjectionFields)
+    } else {
+        match inputs {
+            Some(rows) if schema && module => Ok(rows),
+            _ => Err(OriginError::Projection),
+        }
+    }
+}
+
+struct Input {
+    fields: bool,
+    registration: bool,
+    enrollment: bool,
+    catalog: bool,
+    seal: bool,
+    owner: bool,
+    name_len: usize,
+    fresh: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn valid(item: Input) -> bool {
+        item.fields && (item.registration || item.enrollment || item.catalog || item.seal)
+            && item.owner && item.name_len > 0 && item.fresh
+    }
+
+    spec fn accepted<S, F: Fn(usize, S) -> (S, Input)>(
+        start: S, read: F, end: usize, seen: S,
+    ) -> bool
+        decreases end,
+    {
+        if end == 0 {
+            start == seen
+        } else {
+            let i = (end - 1) as usize;
+            exists|prev: S, item: Input|
+                accepted(start, read, i, prev)
+                && #[trigger] read.ensures((i, prev), (seen, item))
+                && valid(item)
+        }
+    }
+}
+
+// Decode one entry at a time. The reader carries the name set forward and
+// supplies JSON field comparisons and the outcome of inserting the name.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|i: usize, s: S| i < count ==> #[trigger] read.requires((i, s)),
+    ensures match result {
+        Ok(()) => exists|last: S| #[trigger] accepted(seen, read, count, last),
+        Err(error) => exists|i: usize, prev: S, next: S, item: Input|
+            i < count && accepted(seen, read, i, prev)
+            && #[trigger] read.ensures((i, prev), (next, item))
+            && !valid(item)
+            && error == if item.fields { OriginError::Entry } else { OriginError::EntryFields },
+    },
+))]
+fn projection_entries<S, F: Fn(usize, S) -> (S, Input)>(
+    count: usize,
+    seen: S,
+    read: F,
+) -> Result<(), OriginError> {
+    let mut state = seen;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= count, accepted(seen, read, i, state),
+            forall|j: usize, s: S| j < count ==> #[trigger] read.requires((j, s)),
+        decreases count - i,
+    ))]
+    while i < count {
+        let (next, item) = read(i, state);
+        if !item.fields {
+            return Err(OriginError::EntryFields);
+        }
+        if !(item.registration || item.enrollment || item.catalog || item.seal)
+            || !item.owner
+            || item.name_len == 0
+            || !item.fresh
+        {
+            return Err(OriginError::Entry);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let end = (i + 1) as usize;
+            assert((end - 1) as usize == i);
+            assert(exists|prev: S, row: Input|
+                accepted(seen, read, (end - 1) as usize, prev)
+                && #[trigger] read.ensures(((end - 1) as usize, prev), (next, row))
+                && valid(row));
+        }
+        state = next;
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use runtime::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{bound_origin, single_report};
+    use super::{bound_origin, projection_entries, projection_header, single_report};
     use serde::de::{Error, MapAccess, SeqAccess, Visitor};
     use serde::{Deserialize, Deserializer, Serialize};
     use serde_json::Value;
@@ -337,51 +458,59 @@ mod runtime {
             })
     }
 
-    pub(crate) fn projection(v: &Value, name: &Value) -> bool {
-        let mut seen = BTreeSet::new();
-        exact(v, &["schema", "module", "inputs"])
-            && v["schema"] == PROJECTION
-            && &v["module"] == name
-            && v["inputs"].as_array().is_some_and(|inputs| {
-                inputs.iter().all(|item| {
-                    exact(item, &["type", "owner", "name"])
-                        && &item["owner"] == name
-                        && matches!(
-                            item["type"]
-                                .as_str()
-                                .and_then(|t| t.strip_prefix("LeanInformationAudit.Contract.")),
-                            Some("Registration" | "TemplateEnrollment" | "RootCatalog" | "Seal")
-                        )
-                        && item["name"]
-                            .as_str()
-                            .is_some_and(|s| !s.is_empty() && seen.insert(s))
-                })
-            })
-    }
-
-    pub(crate) fn check_origin(origin: &Value, name: &Value, raw: &[u8]) -> bool {
-        exact(
-            origin,
-            &[
-                "module",
-                "report_sha256",
-                "input_projection",
-                "producer_sources_sha256",
-                "inspector_executable_sha256",
-            ],
-        ) && projection(&origin["input_projection"], name)
-            && bound_origin(
-                &origin["module"] == name,
-                origin["report_sha256"] == format!("{:x}", Sha256::digest(raw)),
-                origin["producer_sources_sha256"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .as_bytes(),
-                origin["inspector_executable_sha256"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .as_bytes(),
-            )
+    pub(crate) fn check_origin(
+        origin: &Value,
+        name: &Value,
+        raw: &[u8],
+    ) -> std::result::Result<(), super::OriginError> {
+        let projection = &origin["input_projection"];
+        let inputs = projection_header(
+            exact(
+                origin,
+                &[
+                    "module",
+                    "report_sha256",
+                    "input_projection",
+                    "producer_sources_sha256",
+                    "inspector_executable_sha256",
+                ],
+            ),
+            exact(projection, &["schema", "module", "inputs"]),
+            projection["schema"] == PROJECTION,
+            &projection["module"] == name,
+            projection["inputs"].as_array(),
+        )?;
+        projection_entries(inputs.len(), BTreeSet::new(), |i, mut seen| {
+            let item = &inputs[i];
+            let key = item["name"].as_str().unwrap_or_default();
+            let kind = &item["type"];
+            let facts = super::Input {
+                fields: exact(item, &["type", "owner", "name"]),
+                registration: kind == "LeanInformationAudit.Contract.Registration",
+                enrollment: kind == "LeanInformationAudit.Contract.TemplateEnrollment",
+                catalog: kind == "LeanInformationAudit.Contract.RootCatalog",
+                seal: kind == "LeanInformationAudit.Contract.Seal",
+                owner: &item["owner"] == name,
+                name_len: key.len(),
+                fresh: seen.insert(key),
+            };
+            (seen, facts)
+        })?;
+        if !bound_origin(
+            &origin["module"] == name,
+            origin["report_sha256"] == format!("{:x}", Sha256::digest(raw)),
+            origin["producer_sources_sha256"]
+                .as_str()
+                .unwrap_or_default()
+                .as_bytes(),
+            origin["inspector_executable_sha256"]
+                .as_str()
+                .unwrap_or_default()
+                .as_bytes(),
+        ) {
+            return Err(super::OriginError::Binding);
+        }
+        Ok(())
     }
 
     // Only source binding needs this projection. Keep template evidence in its
@@ -581,7 +710,7 @@ mod runtime {
     }
 
     fn validate_origin(raw: &[u8], origin: &[u8], row: &Value) -> Result<()> {
-        if !check_origin(&origin_json(origin)?, &row["module"], raw) {
+        if check_origin(&origin_json(origin)?, &row["module"], raw).is_err() {
             return Err("invalid or incompatible module production origin".into());
         }
         Ok(())
@@ -619,7 +748,9 @@ mod runtime {
                 "producer_sources_sha256":"0".repeat(64), "inspector_executable_sha256":"f".repeat(64),
                 "input_projection":{"schema":PROJECTION, "module":"A", "inputs":[
                     {"type":"LeanInformationAudit.Contract.Seal","owner":"A","name":"z"},
-                    {"type":"LeanInformationAudit.Contract.Registration","owner":"A","name":"a"}
+                    {"type":"LeanInformationAudit.Contract.Registration","owner":"A","name":"a"},
+                    {"type":"LeanInformationAudit.Contract.TemplateEnrollment","owner":"A","name":"t"},
+                    {"type":"LeanInformationAudit.Contract.RootCatalog","owner":"A","name":"r"}
                 ]}
             })
         }
@@ -853,6 +984,22 @@ mod runtime {
         }
 
         #[test]
+        fn source_reader_keeps_its_generic_error_for_combined_projection_defects() {
+            let raw = raw(&row());
+            let mut bad = origin(&raw);
+            bad["input_projection"]["inputs"] = json!([
+                {"type":"LeanInformationAudit.Contract.Seal","owner":"B","name":"k"},
+                {"name":"x"}
+            ]);
+            assert_eq!(
+                source_row(&raw, &serde_json::to_vec(&bad).unwrap())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid or incompatible module production origin"
+            );
+        }
+
+        #[test]
         fn origin_binds_report_and_projection_without_reordering_inputs() {
             let raw = raw(&row());
             for (pointer, value) in [
@@ -863,13 +1010,17 @@ mod runtime {
                 ("/input_projection/module", "B"),
                 ("/input_projection/schema", "other"),
                 ("/input_projection/inputs/0/name", "a"),
+                ("/input_projection/inputs/0/name", ""),
                 ("/input_projection/inputs/0/owner", "B"),
                 ("/input_projection/inputs/0/type", "Seal"),
             ] {
                 let mut bad = origin(&raw);
                 *bad.pointer_mut(pointer).unwrap() = json!(value);
-                assert!(
-                    validate(&raw, &serde_json::to_vec(&bad).unwrap()).is_err(),
+                assert_eq!(
+                    validate(&raw, &serde_json::to_vec(&bad).unwrap())
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid or incompatible module production origin",
                     "{pointer}"
                 );
             }

@@ -325,33 +325,37 @@ fn report_shard() {
     let raw = format!(
         r#"{{"modules": [{{"declarations": [], "imports": [], "module": "A", "source_path": "A.lean", "source_sha256": "sha256:{hash}"}}], "schema": "stratalint-raw-lean-report-v4"}}"#
     ) + "\n";
+    let entry = json!({"type":"LeanInformationAudit.Contract.Seal","owner":"A","name":"k"});
     let projection =
-        json!({"schema":"stratalint-judge-input-projection-v1","module":"A","inputs":[]});
-    let origin = json!({"module":"A","report_sha256":digest(raw.as_bytes()),"input_projection":projection,
-        "producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64)});
+        json!({"schema":"stratalint-judge-input-projection-v1","module":"A","inputs":[entry]});
     let proof = json!({"algorithm":"stratalint-judge-input-types-v2","compiler_inputs":HASH,"module":"A","projection":projection});
     let sidecar = build.join("judge-inputs/A.json.classification.json");
     fs::write(&sidecar, proof.to_string()).unwrap();
     let zip = build.join("modules/A.zip");
-    let mut outer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
-    let empty = zip::ZipWriter::new(io::Cursor::new(Vec::new()))
-        .finish()
-        .unwrap()
-        .into_inner();
-    for (suffix, body) in [
-        ("", raw.into_bytes()),
-        (".materials.zip", empty),
-        (".provenance.json", origin.to_string().into_bytes()),
-    ] {
-        outer
-            .start_file(
-                format!("raw-lean-report.json{suffix}"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-        outer.write_all(&body).unwrap();
-    }
-    outer.finish().unwrap();
+    let write_zip = |projection: &Value| {
+        let origin = json!({"module":"A","report_sha256":digest(raw.as_bytes()),"input_projection":projection,
+            "producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64)});
+        let mut outer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+        let empty = zip::ZipWriter::new(io::Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        for (suffix, body) in [
+            ("", raw.as_bytes().to_vec()),
+            (".materials.zip", empty),
+            (".provenance.json", origin.to_string().into_bytes()),
+        ] {
+            outer
+                .start_file(
+                    format!("raw-lean-report.json{suffix}"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            outer.write_all(&body).unwrap();
+        }
+        outer.finish().unwrap();
+    };
+    write_zip(&projection);
     fs::write(zip.with_extension("zip.hash"), HASH).unwrap();
     fs::write(
         zip.with_extension("zip.trace"),
@@ -386,7 +390,46 @@ fn report_shard() {
         );
         assert_eq!(fs::read(&out).unwrap(), b"prior");
     }
-    let publish = |evidence: bool| {
+    let mut wrong_owner = entry.clone();
+    wrong_owner["owner"] = json!("B");
+    let mut wrong_type = entry.clone();
+    wrong_type["type"] = json!("Seal");
+    let mut wrong_name = entry.clone();
+    wrong_name["name"] = json!([]);
+    let missing = json!({"name":"x"});
+    let invalid = "contract.discovery:invalid_projection_entry:A";
+    let fields = "judge input projection entry has unexpected fields";
+    let with_inputs = |inputs: Value| {
+        let mut bad = projection.clone();
+        bad["inputs"] = inputs;
+        bad
+    };
+    let mut bad_schema = with_inputs(json!([missing]));
+    bad_schema["schema"] = json!("unknown");
+    let header = "contract.discovery:invalid_projection:A";
+    for (bad, message) in [
+        (with_inputs(json!([wrong_owner, missing])), invalid),
+        (with_inputs(json!([missing, wrong_owner])), fields),
+        (with_inputs(json!([entry, entry, missing])), invalid),
+        (with_inputs(json!([wrong_type])), invalid),
+        (with_inputs(json!([wrong_name])), invalid),
+        (with_inputs(json!("not an array")), header),
+        (bad_schema, header),
+        (json!({}), "judge input projection has unexpected fields"),
+    ] {
+        write_zip(&bad);
+        let result = invoke("valid");
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+        assert_eq!(
+            String::from_utf8(result.stderr).unwrap().trim(),
+            message,
+            "{bad}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"prior");
+    }
+    write_zip(&projection);
+    let publish = |evidence: Option<&Value>| {
         let result = invoke("valid");
         assert!(
             result.status.success() && result.stderr.is_empty(),
@@ -408,7 +451,7 @@ fn report_shard() {
         );
         let index: Value = serde_json::from_reader(&mut manifest).unwrap();
         assert_eq!(index["A"]["report_facts"], true);
-        assert_eq!(index["A"].get("classification"), evidence.then_some(&proof));
+        assert_eq!(index["A"].get("classification"), evidence);
         let paths = index["A"]["paths"].as_array().unwrap();
         assert_eq!(paths.len(), 4);
         for path in paths {
@@ -422,7 +465,7 @@ fn report_shard() {
         assert!(entries.next().is_none());
         bytes
     };
-    let good = publish(true);
+    let good = publish(Some(&proof));
     fs::remove_file(&facts).unwrap();
     let failure = invoke("valid");
     assert_eq!(failure.status.code(), Some(1));
@@ -431,12 +474,19 @@ fn report_shard() {
     fs::write(&facts, "facts").unwrap();
     let detached = d.0.join("detached");
     fs::rename(&sidecar, &detached).unwrap();
-    let absent = publish(false);
+    let absent = publish(None);
     symlink(&detached, &sidecar).unwrap();
-    assert_eq!(publish(false), absent);
+    assert_eq!(publish(None), absent);
     fs::remove_file(&sidecar).unwrap();
-    fs::rename(detached, sidecar).unwrap();
-    assert_eq!(publish(true), good);
+    fs::rename(detached, &sidecar).unwrap();
+    assert_eq!(publish(Some(&proof)), good);
+
+    // A module without any judge inputs still carries a valid classification.
+    let mut empty = proof;
+    empty["projection"]["inputs"] = json!([]);
+    write_zip(&empty["projection"]);
+    fs::write(&sidecar, empty.to_string()).unwrap();
+    publish(Some(&empty));
 }
 
 pub(super) fn exercise() {

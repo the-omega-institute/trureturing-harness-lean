@@ -143,3 +143,132 @@ fn finite_allowance_is_positive_and_capped() {
         assert!(!policy::admitted_allowance(n.to_bits()));
     }
 }
+
+fn compiled_strict(empty: usize, based: usize) -> Vec<serde_json::Value> {
+    let mut rows = vec![json!({"kind":"compile","deps":[]})];
+    for i in 0..based + empty {
+        let mut row = audit(&format!("D5.C{i}"), &["strict"]);
+        if i < based {
+            row["basis"] = json!([format!("D5.Base{}", i % 2)]);
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+#[test]
+fn compiled_strict_groups_cross_the_threshold_separately_and_empty_basis_wins() {
+    for (empty, based, expected) in [
+        (31, 0, None),
+        (32, 0, Some(2)),
+        (33, 0, Some(2)),
+        (0, 31, None),
+        (0, 32, Some(1)),
+        (0, 60, Some(1)),
+        (31, 31, None),
+        (31, 32, Some(1)),
+        (32, 33, Some(2)),
+    ] {
+        assert_eq!(
+            stages(compiled_strict(empty, based), 0, false),
+            (expected, None),
+            "{empty} empty, {based} nonempty"
+        );
+    }
+}
+
+#[test]
+fn only_distinct_direct_strict_modules_on_one_backend_count() {
+    let mut rows = compiled_strict(31, 0);
+    rows[1]["owners"] = json!(["D5.C0", "D5.Imported"]);
+    rows.push(rows[1].clone());
+    let mut base = audit("D5.Base", &["strict"]);
+    base["basis_only"] = json!(true);
+    let mut other = audit("D5.Other", &["strict"]);
+    other["backend"] = json!("reference");
+    rows.extend([
+        base,
+        other,
+        audit("D5.Pair", &["strict", "hosted"]),
+        audit("D5.Hosted", &["hosted"]),
+        audit("D5.Repeated", &["strict", "strict"]),
+    ]);
+    assert_eq!(stages(rows.clone(), 0, false), (None, None));
+    rows.push(audit("D5.Last", &["strict"]));
+    assert_eq!(stages(rows, 0, false), (Some(2), None));
+}
+
+#[test]
+fn compile_promotion_requires_independence_and_a_zero_share_stage() {
+    let mut rows = compiled_strict(32, 0);
+    rows[1]["deps"] = json!(["batch0_0"]);
+    assert_eq!(stages(rows.clone(), 0, true), (Some(2), Some(2)));
+    assert_eq!(stages(rows.clone(), 1, true), (Some(1), Some(2)));
+    assert_eq!(stages(rows.clone(), 2, true), (Some(1), Some(2)));
+    assert_eq!(stages(compiled_strict(0, 32), 2, false), (Some(2), None));
+    rows[1]["deps"] = json!(["batch1_3"]);
+    assert_eq!(stages(rows.clone(), 0, true), (None, None));
+    rows[1].as_object_mut().unwrap().remove("deps");
+    assert_eq!(stages(rows.clone(), 0, true), (None, None));
+    rows[1]["deps"] = json!([]);
+    rows.remove(0);
+    assert_eq!(stages(rows, 0, true), (None, Some(2)));
+}
+
+#[test]
+fn compile_promotion_leaves_earlier_waves_deferred_work_and_large_peers_alone() {
+    let mut tail = compiled_strict(0, 32);
+    for root in ["Reg", "D5"] {
+        let mut row = audit(&format!("{root}.Tail"), &["strict", "hosted"]);
+        let owners: Vec<_> = (0..32).map(|i| format!("{root}.Owner{i}")).collect();
+        row["owners"] = json!(owners);
+        tail.push(row);
+    }
+    let mut units = serde_json::Map::new();
+    let mut group = |rows: Vec<serde_json::Value>| {
+        rows.into_iter()
+            .map(|row| {
+                let key = format!("unit{}", units.len());
+                units.insert(key.clone(), row);
+                key
+            })
+            .collect::<Vec<_>>()
+    };
+    let waves = vec![
+        vec![],
+        vec![group(compiled_strict(32, 0))],
+        vec![
+            group(compiled_strict(32, 0)),
+            group(hosted(64)),
+            group(tail),
+        ],
+    ];
+    let dag = serde_json::from_str(&json!({"units":units}).to_string()).unwrap();
+    let assigned = allocate(dag, 100.0, waves, |request| {
+        assert_eq!(request.waves[2][0].stage, 0);
+        assert_eq!(request.waves[2][1].stage, 2);
+        assert!(request.waves[2][2].tail_weight > 0);
+        decode_shares(
+            br#"{
+                "1-0":{"seconds":10,"stage":0,"deferred":false},
+                "2-0":{"seconds":20,"stage":0,"deferred":false},
+                "2-1":{"seconds":30,"stage":2,"deferred":false},
+                "2-2":{"seconds":40,"stage":0,"deferred":true}
+            }"#,
+        )
+    })
+    .unwrap();
+    let observed: Vec<_> = assigned
+        .iter()
+        .map(|(id, row)| (id.as_str(), row.seconds, row.audit_stage, row.deferred))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("1-0", 10, None, false),
+            ("2-0", 20, Some(2), false),
+            ("2-1", 30, Some(2), false),
+            ("2-2", 40, None, true),
+        ]
+    );
+}

@@ -188,6 +188,37 @@ fn mixed_work(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Resul
     Ok(policy::mixed_work(clients, compile, strict.len()))
 }
 
+// Use declared strict-only clients. The worker may subsequently exclude
+// Mathlib-only modules using compilation receipts unavailable at plan time.
+fn compile_comparisons(
+    keys: &[String],
+    units: &BTreeMap<String, Box<RawValue>>,
+) -> Result<(bool, usize, usize)> {
+    let mut compile = false;
+    let mut groups = BTreeMap::<(String, bool), BTreeSet<String>>::new();
+    let (mut plain, mut foundation) = (0, 0);
+    for key in keys {
+        let row = units
+            .get(key)
+            .ok_or_else(|| format!("unknown unit {key}"))?;
+        match serde_json::from_str::<Unit>(row.get())? {
+            Unit::Compile => compile = true,
+            Unit::Audit(audit) if !audit.basis_only && audit.comparisons == ["strict"] => {
+                let uses_basis = !audit.basis.is_empty();
+                let group = groups.entry((audit.backend, uses_basis)).or_default();
+                group.insert(audit.module);
+                if uses_basis {
+                    foundation = foundation.max(group.len());
+                } else {
+                    plain = plain.max(group.len());
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok((compile, plain, foundation))
+}
+
 pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
     let remaining = remaining.parse::<f64>()?;
     if !policy::admitted_allowance(remaining.to_bits()) {
@@ -284,6 +315,19 @@ fn allocate(
                 !strict.is_empty(),
                 independent,
                 mixed,
+            );
+            let (compile, plain, foundation) = if independent && stage == 0 && !share.deferred {
+                compile_comparisons(&keys, &dag.units)?
+            } else {
+                (false, 0, 0)
+            };
+            let stage = policy::compile_stage(
+                stage,
+                independent,
+                share.deferred,
+                compile,
+                plain,
+                foundation,
             );
             assignments.push((
                 batch.id,

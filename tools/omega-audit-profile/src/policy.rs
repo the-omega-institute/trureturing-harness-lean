@@ -75,6 +75,36 @@ pub fn mixed_work(clients: usize, compile: bool, strict_groups: usize) -> bool {
     large_group(clients) && (compile || strict_groups > 1)
 }
 
+// Direct strict comparisons without a foundation run after the other
+// comparisons. Only a compile worker in the opening group can move.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    stage != 0 || !independent || deferred || !compile ==> result == stage,
+    stage == 0 && independent && !deferred && compile ==> (
+        (result == 2) == (plain >= 32)
+        && (result == 1) == (plain < 32 && foundation >= 32)
+        && (result == 0) == (plain < 32 && foundation < 32)
+    ),
+    stage <= 2 ==> stage <= result <= 2,
+))]
+pub fn compile_stage(
+    stage: u8,
+    independent: bool,
+    deferred: bool,
+    compile: bool,
+    plain: usize,
+    foundation: usize,
+) -> u8 {
+    if stage != 0 || !independent || deferred || !compile {
+        stage
+    } else if plain >= 32 {
+        2
+    } else if foundation >= 32 {
+        1
+    } else {
+        0
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     !independent ==> result == stage,
     independent && strict_only ==> result == 2,

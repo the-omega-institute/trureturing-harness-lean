@@ -220,7 +220,11 @@ pub(crate) mod runtime {
             if let Err(error) = result {
                 if let Err(cleanup) = fs::remove_file(&tmp) {
                     if cleanup.kind() != io::ErrorKind::NotFound {
-                        return Err(io_message(&cleanup, &tmp).into());
+                        return Err(format!(
+                            "{error} (cleanup failed: {})",
+                            io_message(&cleanup, &tmp)
+                        )
+                        .into());
                     }
                 }
                 return Err(error);
@@ -371,6 +375,21 @@ pub(crate) mod runtime {
                 assert!(!tmp.exists());
                 assert_eq!(fs::read(&dest).unwrap(), b"prior");
             }
+            let error = stream(&mut &good[..], &mut out, &dir.0, |file| {
+                close_file(file)?;
+                fs::remove_file(&tmp)?;
+                fs::create_dir(&tmp)?;
+                Err(io::Error::other("close error"))
+            })
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("close error (cleanup failed: ")
+            );
+            assert!(out.is_empty());
+            assert_eq!(fs::read(&dest).unwrap(), b"prior");
+            fs::remove_dir(&tmp).unwrap();
             fs::write(&tmp, b"other writer").unwrap();
             assert!(stream(&mut &good[..], &mut out, &dir.0, close_file).is_err());
             assert_eq!(fs::read(&tmp).unwrap(), b"other writer");

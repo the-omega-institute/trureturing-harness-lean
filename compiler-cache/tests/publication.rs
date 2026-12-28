@@ -524,18 +524,36 @@ fn inspector_materials_acknowledge_only_committed_statements() {
     assert!(!spool.join("1.statement.gz.tmp").exists());
 
     let mut child = start();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"chunks\n5\nabcde0\nchunks\n1\nx0\ndone\n")
-        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    // The producer waits for process completion with stdin still open.
+    // Fail the test if EOF, rather than "done", releases the writer.
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let producer = std::thread::spawn(move || {
+        input
+            .write_all(b"chunks\n5\nabcde0\nchunks\n65536\n")
+            .unwrap();
+        input.write_all(&[0xff; 65536]).unwrap();
+        input.write_all(b"1\nx0\ndone\n").unwrap();
+        let held = hold.recv_timeout(std::time::Duration::from_secs(15));
+        drop(input);
+        held
+    });
     let result = child.wait_with_output().unwrap();
+    let _ = release.send(());
+    producer
+        .join()
+        .unwrap()
+        .expect("Inspector waited for EOF after done");
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, b"ok\nok\ndone\n");
     assert!(result.stderr.is_empty());
     assert_eq!(fs::read(&first).unwrap(), saved);
-    assert_ne!(fs::read(&second).unwrap(), b"prior");
+    data.clear();
+    flate2::read::GzDecoder::new(fs::File::open(&second).unwrap())
+        .read_to_end(&mut data)
+        .unwrap();
+    assert_eq!(&data[..65536], &[0xff; 65536]);
+    assert_eq!(&data[65536..], b"x");
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -1,5 +1,6 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+mod lake;
 mod workspace;
 
 #[cfg(verus_keep_ghost)]
@@ -435,6 +436,13 @@ mod native {
         let exe = env::current_exe()?.canonicalize()?;
         let name = Path::new(invoked).file_name().and_then(OsStr::to_str);
         if let Some(name @ ("git" | "dotnet")) = name {
+            if name == "dotnet" {
+                if let Some(code) =
+                    crate::lake::dispatch(args, READER_HOST, READER_DLL, PRODUCER_DLL)
+                {
+                    return Ok(code);
+                }
+            }
             let key = if name == "git" {
                 READER_GIT
             } else {

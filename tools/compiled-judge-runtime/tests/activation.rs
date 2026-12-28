@@ -711,7 +711,263 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         }
     }
 
+    const SHARD: [&str; 7] = [
+        "lake",
+        "-d",
+        "tools/lean-inspector-reg",
+        "script",
+        "run",
+        "leanInspector/shardModuleReports",
+        "input directory/members.json",
+    ];
+
+    fn writer_lock(root: &Path) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let key = Sha256::digest(root.join(".lake").as_os_str().as_encoded_bytes());
+        root.join(".cache/stratalint-lean-cache-guards")
+            .join(format!("{key:x}.lock"))
+    }
+
+    fn mock_lake(args: &[String]) {
+        let root = host();
+        assert_eq!(env::current_dir().unwrap(), root);
+        assert_eq!(args, &SHARD[1..]);
+        assert_eq!(
+            fs::read_to_string(&args[5]).unwrap(),
+            r#"{"reports":["A"],"inputs":["A"],"prebuilt":true}"#
+        );
+        for lock in [writer_lock(&root), root.join(CACHE).join("install.lock")] {
+            assert!(matches!(
+                File::open(lock).unwrap().try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+        }
+        if env::var_os("WAIT_FOR_SIGNAL").is_some() {
+            fs::write(root.join("ready"), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            process::exit(91);
+        }
+        println!("lake output");
+        eprintln!("lake diagnostic");
+        process::exit(env::var("LAKE_EXIT").unwrap().parse().unwrap());
+    }
+
+    fn invoke_writer(final_lane: bool) -> ! {
+        let mut cmd = Command::new("dotnet");
+        cmd.arg(env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap())
+            .arg("with-cache-reader");
+        if final_lane {
+            cmd.args(["--donor-repository", "donor with spaces"]);
+        }
+        cmd.arg("--").args(SHARD);
+        // Every non-shard invocation must reach the original process unchanged.
+        if env::var_os("CHECK_FORWARDING").is_some() {
+            for case in [
+                "scope", "root", "dll", "producer", "prebuilt", "arity", "verb", "donor", "target",
+            ] {
+                let mut original = Command::new("dotnet");
+                original.env("FORWARDED", case);
+                let mut args: Vec<_> = cmd.get_args().map(OsStr::to_os_string).collect();
+                match case {
+                    "scope" => {
+                        original.env("FULL_BUILD", "0");
+                    }
+                    "root" => {
+                        original.current_dir(host().join("Reg"));
+                    }
+                    "dll" => {
+                        original.env("TRURETURING_SHARD_READER_DLL", "unrelated");
+                    }
+                    "producer" => {
+                        args[0] = "unrelated".into();
+                    }
+                    "prebuilt" => args.insert(2, "--prebuilt".into()),
+                    "arity" => args.push("extra".into()),
+                    "verb" => args[1] = "another".into(),
+                    "donor" => {
+                        args.splice(2..2, ["--donor-repository".into(), "--path".into()]);
+                    }
+                    "target" => args[8] = "leanInspector/reportScope".into(),
+                    _ => unreachable!(),
+                }
+                let result = original.args(&args).output().unwrap();
+                assert_eq!(result.status.code(), Some(36), "{case}: {result:?}");
+                let echoed: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+                assert_eq!(echoed.iter().map(OsStr::new).collect::<Vec<_>>(), args);
+            }
+            process::exit(0);
+        }
+        if env::var_os("WAIT_FOR_SIGNAL").is_some() {
+            let mut child = cmd.spawn().unwrap();
+            let start = std::time::Instant::now();
+            while !host().join("ready").is_file() {
+                assert!(child.try_wait().unwrap().is_none());
+                assert!(start.elapsed() < std::time::Duration::from_secs(8));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let signal = env::var("WAIT_FOR_SIGNAL").unwrap().parse().unwrap();
+            // SAFETY: the test still owns this unreaped writer child.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+            process::exit(child.wait().unwrap().code().unwrap());
+        }
+        process::exit(cmd.status().unwrap().code().unwrap());
+    }
+
+    fn report_lake() {
+        use serde_json::json;
+        let f = Fixture::worker();
+        symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
+        let root = &f.host;
+        let lock = writer_lock(root);
+        let launch = |tail: &[&str]| {
+            let mut call = f.launch(tail);
+            call.env("FULL_BUILD", "1")
+                .env("HOME", root)
+                .env("LAKE_EXIT", "0")
+                .env("TEST_WRITER", "1")
+                .env_remove(CONFIG);
+            call
+        };
+        let invoke = || launch(WORK).output().unwrap();
+        Fixture::assert_run(
+            launch(WORK).env("CHECK_FORWARDING", "1").output().unwrap(),
+            0,
+            "",
+        );
+        let pin = root.join("lake-manifest.json");
+        fs::remove_file(&pin).unwrap();
+        Fixture::assert_run(invoke(), 2, "pin files are absent");
+        assert!(!lock.exists());
+
+        let revision = "a".repeat(40);
+        let git = json!({"name":"mathlib","type":"git","url":"https://example.invalid/git",
+            "rev":revision,"inputRev":"v1","subDir":null,"configFile":"lakefile.toml",
+            "manifestFile":null,"inherited":true});
+        let path = |name: &str, dir: &str, file: &str, inherited: bool| {
+            json!({"name": name, "type":"path",
+            "dir":dir, "configFile":file,"manifestFile":"lake-manifest.json","inherited":inherited})
+        };
+        for (space, prefix, paths) in [
+            ("", "", vec![]),
+            (
+                "Reg",
+                "../",
+                vec![
+                    path("trureturing", "..", "lakefile.toml", false),
+                    path(
+                        "leanInspectorInterface",
+                        "../tools/lean-inspector-interface",
+                        "lakefile.toml",
+                        false,
+                    ),
+                ],
+            ),
+            (
+                "tools/lean-inspector-reg",
+                "../../",
+                vec![
+                    path("reg", "../../Reg", "lakefile.toml", false),
+                    path("leanInspector", "../lean-inspector", "lakefile.lean", false),
+                    path("trureturing", "../..", "lakefile.toml", true),
+                    path(
+                        "leanInspectorInterface",
+                        "../lean-inspector-interface",
+                        "lakefile.toml",
+                        true,
+                    ),
+                ],
+            ),
+        ] {
+            let dir = root.join(space);
+            fs::create_dir_all(&dir).unwrap();
+            let mut packages = paths;
+            packages.push(git.clone());
+            let manifest =
+                json!({"packagesDir":format!("{prefix}.lake/packages"),"packages":packages});
+            fs::write(dir.join("lake-manifest.json"), manifest.to_string()).unwrap();
+            fs::write(dir.join("lakefile.toml"), "name='fixture'").unwrap();
+        }
+        fs::create_dir(root.join("input directory")).unwrap();
+        fs::write(
+            root.join(SHARD[6]),
+            r#"{"reports":["A"],"inputs":["A"],"prebuilt":true}"#,
+        )
+        .unwrap();
+        let lake = root.join(".lake");
+        fs::create_dir(&lake).unwrap();
+        let stamp = json!({"schema":"stratalint-lean-cache-v2","mathlib_revision":revision,
+            "os":if cfg!(target_os="macos") {"darwin"} else {"linux"},
+            "arch":if cfg!(target_arch="aarch64") {"arm64"} else {"x64"}});
+        fs::write(
+            lake.join(".stratalint-lean-cache-stamp.json"),
+            stamp.to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(&lock).unwrap();
+        Fixture::assert_run(
+            invoke(),
+            2,
+            &format!(
+                "LEAN_PRODUCER_FAILED Access to the path '{}' is denied.",
+                lock.display()
+            ),
+        );
+        fs::remove_dir(&lock).unwrap();
+        let guard = File::create(&lock).unwrap();
+        guard.try_lock().unwrap();
+        Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
+        guard.unlock().unwrap();
+        Fixture::assert_run(invoke(), 2, "COLD_BUILD_REFUSED");
+        let cold = launch(WORK)
+            .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
+            .output()
+            .unwrap();
+        Fixture::assert_run(cold.clone(), 0, "lake diagnostic");
+        assert!(String::from_utf8(cold.stdout)
+            .unwrap()
+            .contains("\"cold_build_consent\":true"));
+        let products = lake.join("build/lib/lean");
+        fs::create_dir_all(&products).unwrap();
+        fs::write(products.join("A.olean"), "warm").unwrap();
+        let old = products.join("A.zip");
+        fs::write(&old, "original").unwrap();
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let out = launch(FINAL)
+                .env("WAIT_FOR_SIGNAL", signal.to_string())
+                .output()
+                .unwrap();
+            fs::remove_file(root.join("ready")).unwrap();
+            let code = 128 + signal;
+            Fixture::assert_run(out, code, &format!("LEAN_CACHE_INTERRUPTED exit={code}"));
+            guard.try_lock().unwrap();
+            guard.unlock().unwrap();
+        }
+        for (lane, code) in [(FINAL, 39), (WORK, 0), (FINAL, 0)] {
+            let out = launch(lane)
+                .env("LAKE_EXIT", code.to_string())
+                .output()
+                .unwrap();
+            Fixture::assert_run(out.clone(), code, "lake diagnostic");
+            assert!(out.stdout.starts_with(b"LEAN_CACHE "));
+            assert!(out.stdout.ends_with(b"lake output\n"));
+            assert_eq!(fs::read(&old).unwrap(), b"original");
+            guard.try_lock().unwrap();
+            guard.unlock().unwrap();
+            File::open(root.join(CACHE).join("install.lock"))
+                .unwrap()
+                .try_lock()
+                .unwrap();
+        }
+    }
+
     fn mock_report_child(name: &str, args: &[String]) {
+        if name == "dotnet" && env::var_os("FORWARDED").is_some() {
+            println!("{}", serde_json::to_string(args).unwrap());
+            process::exit(36);
+        }
+        if name == "lake" {
+            return mock_lake(args);
+        }
         let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
         let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
         if name == REPORT_COMPANION {
@@ -772,6 +1028,9 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             fs::read_link(stage.join("python3")).unwrap(),
             package.join(RUNTIME)
         );
+        if env::var_os("TEST_WRITER").is_some() {
+            invoke_writer(&args[2..] == FINAL);
+        }
         if env::var_os("CHECK_PROXY").is_some() {
             check_transport(&root, &package, stage);
         }
@@ -3654,6 +3913,7 @@ for line in sys.stdin:
         for test in [
             report_prepare,
             report_run,
+            report_lake,
             report_run_snapshot,
             report_host_argument,
             report_refusals,

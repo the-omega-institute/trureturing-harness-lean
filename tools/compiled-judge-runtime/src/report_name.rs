@@ -45,7 +45,9 @@ pub(crate) fn shard_name(name: &[u8]) -> bool {
     true
 }
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == valid(vstd::utf8::encode_utf8(name@)),
+))]
 pub(crate) fn valid_name(name: &str) -> bool {
     shard_name(name.as_bytes())
 }

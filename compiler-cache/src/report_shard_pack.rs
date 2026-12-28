@@ -108,6 +108,108 @@ fn require_unit<K: Ord, S, U>(
     }
 }
 
+enum MemberError<'a> {
+    Fingerprint,
+    Empty,
+    Invalid,
+    Missing(&'a String),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn valid_member(name: String) -> bool {
+        crate::publication_bytes::valid(vstd::utf8::encode_utf8(name@))
+    }
+
+    spec fn admitted(input: Seq<String>, keys: Set<String>, end: int) -> bool {
+        forall|j: int| 0 <= j < end ==>
+            valid_member(#[trigger] input[j]) && keys.contains(input[j])
+    }
+
+    spec fn values(names: Seq<&String>) -> Seq<String> {
+        names.map_values(|s: &String| *s)
+    }
+}
+
+// Preserve first occurrence order for row decoding, artifact checks and Lake.
+// As for require_unit, use the standard equality and ordering of string keys.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<String>(), vstd::std_specs::hash::obeys_key_model::<&String>(),
+    ensures ({
+        let digest = crate::publication_bytes::digest(fingerprint@);
+        let keys = modules@.dom();
+        match result {
+            Err(MemberError::Fingerprint) => !digest,
+            Err(MemberError::Empty) => digest && members.len() == 0,
+            Err(MemberError::Invalid) => digest && exists|i: int| 0 <= i < members.len()
+                && #[trigger] admitted(members@, keys, i) && !valid_member(members@[i]),
+            Err(MemberError::Missing(n)) => digest && !keys.contains(*n) && valid_member(*n)
+                && exists|i: int| 0 <= i < members.len()
+                    && #[trigger] admitted(members@, keys, i) && *n == members@[i],
+            Ok(names) => digest && members.len() > 0 && admitted(members@, keys, members.len() as int)
+                && values(names@) == members@.remove_duplicates(Seq::empty()),
+        }
+    }),
+))]
+fn checked_members<'a, V>(
+    fingerprint: &[u8],
+    members: &'a [String],
+    modules: &BTreeMap<String, V>,
+) -> Result<Vec<&'a String>, MemberError<'a>> {
+    if !crate::policy::report_digest(fingerprint) {
+        return Err(MemberError::Fingerprint);
+    }
+    if members.is_empty() {
+        return Err(MemberError::Empty);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut names: Vec<&String> = Vec::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(members@.skip(0) =~= members@);
+        assert(values(names@) =~= Seq::empty());
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<String>(), vstd::std_specs::hash::obeys_key_model::<&String>(),
+            crate::publication_bytes::digest(fingerprint@), members.len() > 0,
+            i <= members.len(), admitted(members@, modules@.dom(), i as int),
+            members@.skip(i as int).remove_duplicates(values(names@)) == members@.remove_duplicates(Seq::empty()),
+            forall|key: &String| #[trigger] seen@.contains(key) == values(names@).contains(*key),
+            forall|key: &String| #[trigger] seen@.contains(key) ==>
+                valid_member(*key) && modules@.dom().contains(*key),
+        decreases members.len() - i,
+    ))]
+    while i < members.len() {
+        let name = &members[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest = members@.skip(i as int);
+            assert(rest.skip(1) =~= members@.skip(i + 1));
+        }
+        if seen.insert(name) {
+            if !crate::publication_bytes::valid_name(name.as_str()) {
+                return Err(MemberError::Invalid);
+            }
+            if !modules.contains_key(name) {
+                return Err(MemberError::Missing(name));
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(values(names@.push(name)) =~= values(names@) + seq![*name]);
+                assert forall|k: &String| #[trigger] seen@.contains(k) == values(names@.push(name)).contains(*k) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(values(names@), *name, *k);
+                    assert(values(names@.push(name)) =~= values(names@).push(*name));
+                }
+            }
+            names.push(name);
+        }
+        i += 1;
+    }
+    Ok(names)
+}
+
 // A manifest must never advertise facts without appending the matching path.
 #[cfg_attr(verus_keep_ghost, verus_spec(marker =>
     requires obeys_cmp::<K>(), path.requires((name,)),
@@ -205,7 +307,7 @@ fn check_readings<'a, P>(
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{LakeError, available, complete, unchanged};
+    use super::{LakeError, MemberError, available, complete, unchanged};
     use crate::observer_io::Scratch;
     use crate::observer_io::wire_json;
     use crate::report_shard_projection::runtime::{Evidence, publication_evidence};
@@ -213,7 +315,7 @@ pub(crate) mod runtime {
     use flate2::{Compression, GzBuilder};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
-    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File, Metadata};
     use std::io::{self, Read, Seek, Write};
     use std::os::unix::fs::MetadataExt;
@@ -372,7 +474,7 @@ pub(crate) mod runtime {
     fn checked_files(
         req: &Request,
         build: &Path,
-        names: &[&str],
+        names: &[&String],
         modules: &BTreeMap<String, Module>,
     ) -> Result<Checked> {
         if build.is_symlink() || req.root.join(".lake").is_symlink() {
@@ -579,27 +681,16 @@ pub(crate) mod runtime {
     }
 
     fn pack(mut req: Request) -> Result<Value> {
-        if !crate::policy::report_digest(req.fingerprint.as_bytes()) {
-            return Err("invalid module shard fingerprint".into());
-        }
-        let mut seen = HashSet::new();
-        let names: Vec<_> = req
-            .members
-            .iter()
-            .map(String::as_str)
-            .filter(|n| seen.insert(*n))
-            .collect();
-        if names.is_empty() {
-            return Err("empty module shard".into());
-        }
-        for name in &names {
-            if !crate::publication_bytes::valid_name(name) {
-                return Err("invalid Report module path".into());
-            }
-            if !req.modules.contains_key(*name) {
-                return Err(format!("'{name}'").into());
-            }
-        }
+        let names =
+            match super::checked_members(req.fingerprint.as_bytes(), &req.members, &req.modules) {
+                Ok(names) => names,
+                Err(MemberError::Fingerprint) => {
+                    return Err("invalid module shard fingerprint".into());
+                }
+                Err(MemberError::Empty) => return Err("empty module shard".into()),
+                Err(MemberError::Invalid) => return Err("invalid Report module path".into()),
+                Err(MemberError::Missing(name)) => return Err(format!("'{name}'").into()),
+            };
         let mut modules = BTreeMap::new();
         for &name in &names {
             let (key, row) = req

@@ -2102,6 +2102,36 @@ fn inspector_prepare() {
         );
         fs::write(path, image).unwrap();
     }
+    {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        let engine = &images[1];
+        fs::remove_file(engine).unwrap();
+        let fifo = std::ffi::CString::new(engine.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the NUL-terminated name remains live throughout mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut child = with_path(&dll)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("producer validation waited for a FIFO writer");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Bad IL format"));
+        assert_eq!((prior(&format), prior(&inputs)), saved);
+        fs::remove_file(engine).unwrap();
+        fs::write(engine, image).unwrap();
+    }
     for at in [0, 1, 60, 61, 62, 63, 260, 261, 262, 263] {
         let mut bad = image;
         bad[at] ^= 1;

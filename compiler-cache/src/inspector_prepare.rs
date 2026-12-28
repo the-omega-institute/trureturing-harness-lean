@@ -283,7 +283,13 @@ pub(crate) mod runtime {
 
     // This checks the two signatures only. Reads and seeks are OS observations.
     fn image(path: &Path) -> Result<()> {
-        let mut file = File::open(path).map_err(|e| io_message(&e, path))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // A damaged package may contain a FIFO with no writer.
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| io_message(&e, path))?;
         let mut header = [0u8; 64];
         let mut signature = [0u8; 4];
         if file.read_exact(&mut header).is_ok()

@@ -212,6 +212,21 @@ pub(super) fn run(name: &str, args: &[&str], case: &str) {
         }
         _ => return pin_commands::run(name, args),
     };
+    if matches!(case, "quota" | "secondary" | "denied") {
+        record("refused");
+        let (code, diagnostic) = match case {
+            "quota" => (429, "Too Many Requests"),
+            "secondary" => (403, "secondary rate limit"),
+            _ => (403, "Resource not accessible by integration"),
+        };
+        print!("HTTP/2.0 {code} Error\r\n");
+        if case != "denied" {
+            print!("Retry-After: 3901\r\n");
+        }
+        print!("\r\n{{}}");
+        eprintln!("gh: {diagnostic} (HTTP {code})");
+        process::exit(1);
+    }
     let mut row = json!({"id":10,"run_attempt":2,"run_started_at":START,"status":"in_progress",
         "conclusion":null,"path":".github/workflows/cache-release-publish.yml",
         "event":"push","head_branch":"dev","repository":{"full_name":REPO},

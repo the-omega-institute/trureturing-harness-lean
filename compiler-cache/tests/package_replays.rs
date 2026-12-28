@@ -538,6 +538,22 @@ mod installed {
                     out.stdout.is_empty() && !out.stderr.is_empty(),
                     "{case}: {out:?}"
                 );
+                // These diagnostics drive the coordinator's outer retry.
+                let error = String::from_utf8_lossy(&out.stderr);
+                match case {
+                    "quota" => assert!(error.contains("Too Many Requests (HTTP 429)"), "{error}"),
+                    "secondary" => {
+                        assert!(error.contains("secondary rate limit (HTTP 403)"), "{error}")
+                    }
+                    "denied" => {
+                        assert!(
+                            error.contains("Resource not accessible by integration"),
+                            "{error}"
+                        );
+                        assert!(!error.contains("rate limit"), "{error}");
+                    }
+                    _ => {}
+                }
             }
             assert_eq!(fs::read(&saved).unwrap(), b"original\n", "{case}");
             assert_eq!(fs::read(root.join("output")).unwrap(), b"x=1\n", "{case}");
@@ -550,7 +566,14 @@ mod installed {
                 );
             }
             let count = |event: &str| reads.split_whitespace().filter(|s| *s == event).count();
-            for event in ["job", "artifact", "download", "source", "latest-error"] {
+            for event in [
+                "job",
+                "artifact",
+                "download",
+                "source",
+                "latest-error",
+                "refused",
+            ] {
                 assert_eq!(
                     count(event),
                     events.iter().filter(|s| **s == event).count(),
@@ -588,6 +611,10 @@ mod installed {
             json!({"state":"replace","session":{"run":10,"attempt":2,"artifact_id":91,"digest":digest},"plan":doc})
         };
         let replacement = stage(plan(&source));
+        for case in ["denied", "quota", "secondary"] {
+            run(case, Some(&first), None, &["refused"]);
+            run(case, None, None, &["refused"]);
+        }
         let reuse = Some(json!({"state":"reuse"}));
         let wait = Some(json!({"state":"wait"}));
         run("active", Some(&prior), reuse.clone(), &["active"]);

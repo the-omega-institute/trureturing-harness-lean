@@ -150,9 +150,7 @@ pub(crate) use runtime::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{
-        Input, OriginError, bound_origin, projection_entries, projection_header, single_report,
-    };
+    use super::{bound_origin, projection_entries, projection_header, single_report};
     use serde::de::{Error, MapAccess, SeqAccess, Visitor};
     use serde::{Deserialize, Deserializer, Serialize};
     use serde_json::Value;
@@ -464,7 +462,7 @@ mod runtime {
         origin: &Value,
         name: &Value,
         raw: &[u8],
-    ) -> std::result::Result<(), OriginError> {
+    ) -> std::result::Result<(), super::OriginError> {
         let projection = &origin["input_projection"];
         let inputs = projection_header(
             exact(
@@ -486,7 +484,7 @@ mod runtime {
             let item = &inputs[i];
             let key = item["name"].as_str().unwrap_or_default();
             let kind = &item["type"];
-            let facts = Input {
+            let facts = super::Input {
                 fields: exact(item, &["type", "owner", "name"]),
                 registration: kind == "LeanInformationAudit.Contract.Registration",
                 enrollment: kind == "LeanInformationAudit.Contract.TemplateEnrollment",
@@ -510,7 +508,7 @@ mod runtime {
                 .unwrap_or_default()
                 .as_bytes(),
         ) {
-            return Err(OriginError::Binding);
+            return Err(super::OriginError::Binding);
         }
         Ok(())
     }

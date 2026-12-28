@@ -10,4 +10,6 @@ In the final audit wave, independent batches of at least 60 strict-only units us
 
 A wide hosted comparison has at least 60 distinct direct consumer modules in one backend. Basis-only rows and imported owners do not add consumers. Strict groups split by backend and by whether the basis is empty. The planner uses declared comparisons. The worker records actual completion and remaining time. Missing dependency information disables the reordering. Each end of a dependency across batches in the same wave keeps its assigned stage.
 
+An independent, nondeferred opening batch in the final wave that also compiles modules can use returned time. Count distinct planned strict-only clients separately per backend and per empty or nonempty basis. A group of at least 32 clients with an empty basis runs in stage two. Otherwise a group of at least 32 with a nonempty basis runs in stage one. Compilation can later identify Mathlib-only clients and exclude them from comparison. Staging preserves nominal seconds and key order. The worker still needs verified usage from all preceding stages.
+
 The command writes one object in scheduling order with unit keys, integer seconds, and any applicable stage or deferred flag. Invalid inputs, a failed scheduler, or an invalid reply cause exit 2 before any assignment is written.

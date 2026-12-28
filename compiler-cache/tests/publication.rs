@@ -558,6 +558,10 @@ fn inspector_materials_acknowledge_only_committed_statements() {
 
 #[test]
 fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin() {
+    use std::io::Read;
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     let root = std::env::temp_dir().join(format!("statement-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
@@ -586,11 +590,23 @@ fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin(
 
     fs::create_dir(&spool).unwrap();
     let dest = spool.join("0.statement.gz");
+    let statement = || {
+        let mut bytes = Vec::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(&dest).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    };
     fs::write(&dest, b"previous").unwrap();
-    // Drop the pipe reader before supplying a frame. The first file will be
-    // committed but its lost acknowledgement must prevent a second commit.
-    let mut child = writer().stdin(Stdio::piped()).spawn().unwrap();
-    drop(child.stdout.take());
+    // A concurrent fork can keep a pipe reader alive. Shut down the write
+    // side so the acknowledgement fails with EPIPE even with a live reader.
+    let (replies, _reader) = UnixStream::pair().unwrap();
+    replies.shutdown(Shutdown::Write).unwrap();
+    let mut child = writer()
+        .stdout(OwnedFd::from(replies))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
     child
         .stdin
         .take()
@@ -603,8 +619,10 @@ fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin(
         String::from_utf8_lossy(&result.stderr)
             .starts_with(&format!("lean-report-materials: [Errno {}] ", libc::EPIPE))
     );
-    assert_ne!(fs::read(&dest).unwrap(), b"previous");
+    assert_eq!(statement(), b"x");
+    assert!(!spool.join("0.statement.gz.tmp").exists());
     assert!(!spool.join("1.statement.gz").exists());
+    assert!(!spool.join("1.statement.gz.tmp").exists());
     fs::write(&dest, b"previous").unwrap();
     let mut limited = writer();
     // SAFETY: only change the child's file-size limit before exec.
@@ -635,7 +653,7 @@ fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin(
         if success {
             assert_eq!(result.stdout, b"ok\ndone\n");
             assert!(result.stderr.is_empty());
-            assert_ne!(fs::read(&dest).unwrap(), b"previous");
+            assert_eq!(statement(), b"abc");
         } else {
             assert_eq!(result.status.code(), Some(1));
             assert!(result.stdout.is_empty());

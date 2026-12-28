@@ -570,7 +570,28 @@ pub(super) fn report_shard(program: &str) {
     .unwrap();
     let mut request: Value = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
     request["members"] = json!(["Z", "A", "Z"]);
+    request["report_facts"] = json!(["A", "A"]);
     request["modules"]["Z"] = json!({"source":"Z.lean","build":"lib/lean","report":true});
+    // A module in the inventory is not necessarily a member of this shard.
+    request["modules"]["AA"] = request["modules"]["A"].clone();
+    for (report, message) in [
+        (
+            false,
+            "report-only archive includes a module without a report",
+        ),
+        (true, "Report facts must belong to this Report unit"),
+    ] {
+        let mut bad = request.clone();
+        bad["modules"]["Z"]["report"] = json!(report);
+        bad["report_facts"] = json!(["A", "AA"]);
+        fs::write(&input, bad.to_string()).unwrap();
+        let before = fs::read(&out).unwrap();
+        let failure = invoke("pair-failed");
+        assert_eq!(failure.status.code(), Some(1));
+        assert!(failure.stdout.is_empty());
+        assert_eq!(failure.stderr, format!("{message}\n").as_bytes());
+        assert_eq!(fs::read(&out).unwrap(), before);
+    }
     fs::write(&input, request.to_string()).unwrap();
     let saved = invoke("pair");
     assert!(
@@ -581,6 +602,27 @@ pub(super) fn report_shard(program: &str) {
     let descriptor: Value = serde_json::from_slice(&saved.stdout).unwrap();
     assert_eq!(descriptor["members"], json!(["A", "Z"]));
     assert_eq!(descriptor["sha256"], digest(&archive));
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()));
+    let mut entries = tar.entries().unwrap();
+    let index: Value = serde_json::from_reader(entries.next().unwrap().unwrap()).unwrap();
+    assert_eq!(index["A"]["report_facts"], true);
+    assert!(index["Z"].get("report_facts").is_none());
+    for name in ["A", "Z"] {
+        let mut paths = vec![
+            format!("lean-inspector/modules/{name}.zip"),
+            format!("lean-inspector/modules/{name}.zip.hash"),
+            format!("lean-inspector/modules/{name}.zip.trace"),
+        ];
+        if name == "A" {
+            paths.push("lean-inspector/report-facts/A.json.gz".to_owned());
+        }
+        assert_eq!(index[name]["paths"], json!(paths));
+        for path in paths {
+            let entry = entries.next().unwrap().unwrap();
+            assert_eq!(entry.path().unwrap().as_ref(), Path::new(&path));
+        }
+    }
+    assert!(entries.next().is_none());
     fs::remove_file(&facts).unwrap();
     let mismatch =
         |path: &Path| format!("artifact differs from its Lake trace: {}", path.display());

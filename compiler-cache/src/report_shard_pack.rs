@@ -1,6 +1,7 @@
 //! Validate all Report artifacts before atomically publishing a module shard.
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid == (!unsafe_path && regular),
@@ -23,19 +24,109 @@ fn complete(archive: bool, hash: bool, trace: bool) -> bool {
     archive && hash && trace
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result is Ok) == (all_reports && facts_selected),
-    !all_reports ==> result == Err::<(), &str>("report-only archive includes a module without a report"),
-    all_reports && !facts_selected ==> result == Err::<(), &str>("Report facts must belong to this Report unit"),
-))]
-fn require_unit(all_reports: bool, facts_selected: bool) -> std::result::Result<(), &'static str> {
-    if !all_reports {
-        Err("report-only archive includes a module without a report")
-    } else if !facts_selected {
-        Err("Report facts must belong to this Report unit")
-    } else {
-        Ok(())
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Module<S, U> {
+    source: S,
+    build: String,
+    report: bool,
+    report_utility: Option<U>,
+}
+
+// The caller decodes the selected rows. The proof relies on the standard
+// library ordering contract for the module names.
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn reports<K, S, U>(members: Map<K, Module<S, U>>) -> bool {
+        forall|k: K| members.dom().contains(k) ==> (#[trigger] members[k]).report
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<K>(),
+    ensures result == reports(members@),
+))]
+fn all_reports<K: Ord, S, U>(members: &BTreeMap<K, Module<S, U>>) -> bool {
+    let mut rows = members.iter();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0 <= rows@.0 <= rows@.1.len(), rows@.1.to_set() == members@.kv_pairs(),
+            forall|i: int| 0 <= i < rows@.0 ==> (#[trigger] rows@.1[i]).1.report,
+        decreases rows@.1.len() - rows@.0,
+    ))]
+    loop {
+        let Some((_, member)) = rows.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|k: K| members@.dom().contains(k) implies (#[trigger] members@[k]).report by {
+                    assert(rows@.1.to_set().contains((k, members@[k])));
+                }
+            }
+            return true;
+        };
+        if !member.report {
+            return false;
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<K>(),
+    ensures
+        (result is Ok) == (reports(members@) && facts@.subset_of(members@.dom())),
+        !reports(members@) ==> result == Err::<(), &str>("report-only archive includes a module without a report"),
+        reports(members@) && !facts@.subset_of(members@.dom()) ==>
+            result == Err::<(), &str>("Report facts must belong to this Report unit"),
+))]
+fn require_unit<K: Ord, S, U>(
+    members: &BTreeMap<K, Module<S, U>>,
+    facts: &BTreeSet<K>,
+) -> Result<(), &'static str> {
+    if !all_reports(members) {
+        return Err("report-only archive includes a module without a report");
+    }
+    let mut names = facts.iter();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<K>(), reports(members@),
+            0 <= names@.0 <= names@.1.len(), names@.1.to_set() == facts@,
+            forall|i: int| 0 <= i < names@.0 ==> members@.dom().contains(#[trigger] names@.1[i]),
+        decreases names@.1.len() - names@.0,
+    ))]
+    loop {
+        let Some(name) = names.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|k: K| #[trigger] facts@.contains(k) implies members@.dom().contains(k) by {
+                    assert(names@.1.to_set().contains(k));
+                }
+            }
+            return Ok(());
+        };
+        if !members.contains_key(name) {
+            return Err("Report facts must belong to this Report unit");
+        }
+    }
+}
+
+// A manifest must never advertise facts without appending the matching path.
+#[cfg_attr(verus_keep_ghost, verus_spec(marker =>
+    requires obeys_cmp::<K>(), path.requires((name,)),
+    ensures
+        facts@.contains(*name) ==> marker == Some(true)
+            && (exists|p: String| #[trigger] path.ensures((name,), p) && paths@ == old(paths)@.push(p)),
+        !facts@.contains(*name) ==> marker is None && paths@ == old(paths)@,
+))]
+fn include_fact<K: Ord, F: FnOnce(&K) -> String>(
+    facts: &BTreeSet<K>,
+    name: &K,
+    paths: &mut Vec<String>,
+    path: F,
+) -> Option<bool> {
+    if !facts.contains(name) {
+        return None;
+    }
+    paths.push(path(name));
+    Some(true)
 }
 
 // A failed pack reports at most one structured cause. Preserve the actual
@@ -173,13 +264,7 @@ pub(crate) mod runtime {
         })
     }
 
-    #[derive(Deserialize)]
-    struct Module {
-        source: PathBuf,
-        build: String,
-        report: bool,
-        report_utility: Option<Value>,
-    }
+    type Module = super::Module<PathBuf, Value>;
 
     fn paths(name: &str) -> [String; 3] {
         [".zip", ".zip.hash", ".zip.trace"].map(|s| format!("lean-inspector/modules/{name}{s}"))
@@ -288,7 +373,7 @@ pub(crate) mod runtime {
         req: &Request,
         build: &Path,
         names: &[&str],
-        modules: &BTreeMap<&str, Module>,
+        modules: &BTreeMap<String, Module>,
     ) -> Result<Checked> {
         if build.is_symlink() || req.root.join(".lake").is_symlink() {
             return Err("unsafe build directory".into());
@@ -493,7 +578,7 @@ pub(crate) mod runtime {
         Ok(descriptor)
     }
 
-    fn pack(req: Request) -> Result<Value> {
+    fn pack(mut req: Request) -> Result<Value> {
         if !crate::policy::report_digest(req.fingerprint.as_bytes()) {
             return Err("invalid module shard fingerprint".into());
         }
@@ -517,36 +602,33 @@ pub(crate) mod runtime {
         }
         let mut modules = BTreeMap::new();
         for &name in &names {
-            let mut module: Module = serde_json::from_value(req.modules[name].clone())?;
+            let (key, row) = req
+                .modules
+                .remove_entry(name)
+                .ok_or_else(|| format!("'{name}'"))?;
+            let mut module: Module = serde_json::from_value(row)?;
             module.build = posix(&module.build);
-            modules.insert(name, module);
+            modules.insert(key, module);
         }
-        super::require_unit(
-            modules.values().all(|module| module.report),
-            req.report_facts
-                .iter()
-                .all(|name| seen.contains(name.as_str())),
-        )?;
+        super::require_unit(&modules, &req.report_facts)?;
         let build = req.root.join(".lake/build");
         let Checked {
             files,
             mut evidence,
         } = checked_files(&req, &build, &names, &modules)?;
         let mut index = BTreeMap::new();
-        for name in names {
+        for (name, module) in &modules {
             let mut paths = paths(name).to_vec();
-            let facts = req.report_facts.contains(name);
-            if facts {
-                paths.push(fact_path(name));
-            }
+            let report_facts =
+                super::include_fact(&req.report_facts, name, &mut paths, |n| fact_path(n));
             let classification = evidence.remove(name);
             paths.sort_unstable();
             index.insert(
-                name,
+                name.as_str(),
                 Row {
-                    build: &modules[name].build,
+                    build: &module.build,
                     paths,
-                    report_facts: facts.then_some(true),
+                    report_facts,
                     classification,
                     report: true,
                 },

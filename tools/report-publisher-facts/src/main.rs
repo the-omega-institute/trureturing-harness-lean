@@ -55,13 +55,12 @@ fn main() -> std::process::ExitCode {
         Version,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 8] = [
+    let entries: [(&[u8], Entry); 7] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-fact-inputs", Entry::Run(inputs::run)),
         (b"report-assigned-facts", Entry::Run(inputs::assigned)),
         (b"report-frontiers", Entry::Run(frontier::run)),
-        (b"report-cache-inventory", Entry::Run(report_inventory::run)),
         (b"report-compose-facts", Entry::Run(composition::run)),
         (b"report-archive-checks", Entry::Run(archives::run)),
     ];

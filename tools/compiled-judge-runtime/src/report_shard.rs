@@ -1,5 +1,6 @@
+use std::collections::BTreeSet;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (regular && size > 0 && size <= 134217728),
@@ -15,11 +16,89 @@ pub fn restore_member(occupied: bool, invalid_trace: bool, different: bool) -> b
     !occupied && !invalid_trace && !different
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (complete && ((facts && paths == 4) || (!facts && paths == 3))),
-))]
-pub fn report_installable(complete: bool, facts: bool, paths: usize) -> bool {
-    complete && paths == if facts { 4 } else { 3 }
+// The path formatter supplies four distinct names. Manifest order is free,
+// but a repeated path must never replace one of the required files.
+struct MemberPaths<K> {
+    archive: K,
+    hash: K,
+    trace: K,
+    facts: K,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl<K> MemberPaths<K> {
+        spec fn expected(&self, facts: bool) -> Set<K> {
+            let base = set![self.archive, self.hash, self.trace];
+            if facts { base.insert(self.facts) } else { base }
+        }
+
+        spec fn distinct(&self) -> bool {
+            self.expected(false).len() == 3 && self.expected(true).len() == 4
+        }
+    }
+}
+
+impl<K: Ord> MemberPaths<K> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        requires obeys_cmp::<K>(), self.distinct(), files@.finite(),
+        ensures ok == (files@ == self.expected(files@.contains(self.facts))),
+    ))]
+    fn installable(&self, files: &BTreeSet<K>) -> bool {
+        let facts = files.contains(&self.facts);
+        let ok = files.len() == if facts { 4 } else { 3 }
+            && files.contains(&self.archive)
+            && files.contains(&self.hash)
+            && files.contains(&self.trace);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if ok {
+                let expected = self.expected(facts);
+                assert(expected.subset_of(files@));
+                vstd::set_lib::lemma_subset_equality(expected, files@);
+            }
+        }
+        ok
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires obeys_cmp::<K>(), self.distinct(),
+        ensures
+            result.is_some() == (listed@.len() == self.expected(facts).len()
+                && listed@.to_set() == self.expected(facts)),
+            result.is_some() ==> result.unwrap()@ == self.expected(facts),
+    ))]
+    fn checked(&self, listed: Vec<K>, facts: bool) -> Option<BTreeSet<K>> {
+        if listed.len() != if facts { 4 } else { 3 } {
+            return None;
+        }
+        let mut pending = listed;
+        let mut files = BTreeSet::new();
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                obeys_cmp::<K>(), self.distinct(), files@.finite(),
+                listed@.len() == self.expected(facts).len(),
+                pending@.to_set().union(files@) == listed@.to_set(),
+            decreases pending.len(),
+        ))]
+        while !pending.is_empty() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(pending@ =~= pending@.drop_last().push(pending@.last()));
+                assert(pending@.to_set() =~= pending@.drop_last().to_set().insert(pending@.last()));
+            }
+            files.insert(pending.pop().unwrap());
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(pending@.to_set().union(files@) =~= listed@.to_set()); }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(files@ =~= listed@.to_set()); }
+        if self.installable(&files) && files.contains(&self.facts) == facts {
+            Some(files)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -81,11 +160,14 @@ mod native {
         Ok(data)
     }
 
-    fn required_files(name: &str) -> Names {
-        [".zip", ".zip.hash", ".zip.trace"]
-            .iter()
-            .map(|s| format!("lean-inspector/modules/{name}{s}"))
-            .collect()
+    fn member_paths(name: &str) -> super::MemberPaths<String> {
+        let archive = format!("lean-inspector/modules/{name}.zip");
+        super::MemberPaths {
+            hash: format!("{archive}.hash"),
+            trace: format!("{archive}.trace"),
+            archive,
+            facts: format!("lean-inspector/report-facts/{name}.json.gz"),
+        }
     }
 
     fn paths(name: &str, row: &Value) -> Result<Names> {
@@ -97,18 +179,15 @@ mod native {
         {
             return Err("invalid report member".into());
         }
-        let mut paths = required_files(name);
-        if let Some(facts) = row.get("report_facts") {
-            if facts != true {
-                return Err("invalid report facts".into());
-            }
-            paths.insert(format!("lean-inspector/report-facts/{name}.json.gz"));
-        }
+        let facts = match row.get("report_facts") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return Err("invalid report facts".into()),
+        };
         let listed: Vec<String> = serde_json::from_value(row["paths"].clone())?;
-        if listed.len() != paths.len() || listed.into_iter().collect::<Names>() != paths {
-            return Err("report paths differ from manifest".into());
-        }
-        Ok(paths)
+        member_paths(name)
+            .checked(listed, facts)
+            .ok_or_else(|| "report paths differ from manifest".into())
     }
 
     fn manifest(
@@ -176,13 +255,7 @@ mod native {
             if !inputs::report_name(&name) {
                 return Err("invalid report module".into());
             }
-            if apply
-                && !super::report_installable(
-                    required_files(&name).is_subset(&files),
-                    files.contains(&format!("lean-inspector/report-facts/{name}.json.gz")),
-                    files.len(),
-                )
-            {
+            if apply && !member_paths(&name).installable(&files) {
                 return Err("unexpected installation path".into());
             }
             let mut missing = Names::new();

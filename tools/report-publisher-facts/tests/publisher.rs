@@ -338,19 +338,24 @@ mod cases {
         zip.finish().unwrap().into_inner()
     }
 
-    fn shard(root: &Path, paths: &[String; 3], zip: &[u8], key: &str) -> Value {
+    fn shard(root: &Path, paths: &[String; 3], zip: &[u8], key: &str, second: Value) -> Value {
         let fingerprint = "f".repeat(64);
         let encoder = flate2::GzBuilder::new()
             .filename(fingerprint.as_bytes())
             .write(Vec::new(), flate2::Compression::default());
         let mut tar = tar::Builder::new(encoder);
-        let manifest = json!({"A":{"build":".","report":true,"paths":paths}}).to_string();
+        let manifest =
+            json!({"A":{"build":".","report":true,"paths":paths},"B":second}).to_string();
         let trace = json!({"depHash":key,"outputs":format!("{key}.zip")}).to_string();
         for (path, data) in [
             ("shard-members.json", manifest.as_bytes()),
             (&paths[0], zip),
             (&paths[1], key.as_bytes()),
             (&paths[2], trace.as_bytes()),
+            ("lean-inspector/modules/B.zip", zip),
+            ("lean-inspector/modules/B.zip.hash", key.as_bytes()),
+            ("lean-inspector/modules/B.zip.trace", trace.as_bytes()),
+            ("lean-inspector/report-facts/B.json.gz", b"facts".as_slice()),
         ] {
             let mut header = tar::Header::new_ustar();
             header.set_mode(0o644);
@@ -366,7 +371,7 @@ mod cases {
             bytes.len(),
             digest,
             fingerprint,
-            ["A"],
+            ["A", "B"],
             ["A"],
             root.join("stage")
         ])
@@ -635,7 +640,36 @@ mod cases {
         fs::write(&source, text).unwrap();
         let zip = binding(text, None);
         let key = "0123456789abcdef";
-        let request = shard(root, &files, &zip, key);
+        // The reader validates B even when this request only extracts A.
+        let second = [
+            "lean-inspector/modules/B.zip",
+            "lean-inspector/modules/B.zip.hash",
+            "lean-inspector/modules/B.zip.trace",
+            "lean-inspector/report-facts/B.json.gz",
+        ];
+        let valid = json!({"build":".","report":true,"report_facts":true,
+            "paths":[second[3], second[1], second[0], second[2]]});
+        for change in 0..6 {
+            let mut bad = valid.clone();
+            match change {
+                0 => {
+                    bad.as_object_mut().unwrap().remove("report_facts");
+                }
+                1 => bad["report_facts"] = json!(false),
+                2 => bad["paths"] = json!(&second[..3]),
+                3 => bad["paths"][0] = json!("lean-inspector/report-facts/A.json.gz"),
+                4 => bad["paths"][1] = json!(second[0]),
+                _ => bad["paths"].as_array_mut().unwrap().push(json!(second[3])),
+            }
+            let request = shard(root, &files, &zip, key, bad);
+            ask(
+                "report-shard",
+                request,
+                json!({"error":"invalid report shard"}),
+            );
+            assert!(!stage.exists());
+        }
+        let request = shard(root, &files, &zip, key, valid);
         for index in [2, 3] {
             let mut bad = request.clone();
             bad[index] = json!("0".repeat(64));
@@ -644,9 +678,50 @@ mod cases {
         }
         ask(
             "report-shard",
-            request,
+            request.clone(),
             json!({"members":{"A":files},"proofs":{}}),
         );
+        assert!(second.iter().all(|p| !stage.join(p).exists()));
+        let other = root.join("stage-b");
+        let mut subset = request;
+        subset[5] = json!(["B"]);
+        subset[6] = json!(other);
+        ask(
+            "report-shard",
+            subset,
+            json!({"members":{"B":second},"proofs":{}}),
+        );
+        assert!(files.iter().all(|p| !other.join(p).exists()));
+        let mut wrong = second;
+        wrong[3] = "lean-inspector/report-facts/A.json.gz";
+        // All files exist. A bad install must fail on ownership alone.
+        fs::write(other.join(wrong[3]), b"other facts").unwrap();
+        ask(
+            "report-conflicts",
+            json!([live,other,{"B":wrong},[]]),
+            json!([["B"], wrong]),
+        );
+        ask(
+            "report-install",
+            json!([live,other,{"B":wrong},[]]),
+            Value::Null,
+        );
+        assert!(live.read_dir().unwrap().next().is_none());
+        ask(
+            "report-install",
+            json!([live,other,{"B":second},[]]),
+            json!(["B"]),
+        );
+        // Unlike manifest arrays, installation requests already denote sets.
+        let mut repeated = second.to_vec();
+        repeated.push(second[0]);
+        ask(
+            "report-install",
+            json!([live,other,{"B":repeated},[]]),
+            json!(["B"]),
+        );
+        assert!(!live.join(wrong[3]).exists());
+        assert_eq!(fs::read(live.join(second[3])).unwrap(), b"facts");
         assert_eq!(fs::read(&report).unwrap(), zip);
         let check = json!([root, report, "A", "A.lean", null]);
         ask("report-source", check.clone(), json!(true));

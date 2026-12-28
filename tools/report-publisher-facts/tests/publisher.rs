@@ -193,7 +193,6 @@ mod cases {
             "report-compose-facts",
             "report-phase",
             "report-frontiers",
-            "report-cache-inventory",
             "report-address-page",
             "report-prebuilt-misses",
         ] {
@@ -251,13 +250,10 @@ mod cases {
         assert_eq!(
             lines(
                 install,
-                "report-cache-inventory",
-                b"[false,null]\n{\"actions_caches\":[],\"total_count\":0}\n"
+                "report-archive-checks",
+                br#"["report-address-page",[true,null,[]]]"#
             ),
-            [
-                json!({"page":1}),
-                json!({"complete":true,"newest":"","addresses":{}})
-            ]
+            [json!(["replace", []])]
         );
         let failed = invoke(
             install,

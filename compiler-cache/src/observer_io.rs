@@ -15,7 +15,7 @@ fn needs_ascii_escape(codepoint: u32) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 // Python's compact JSON encodes non-ASCII scalars as UTF-16 escape sequences.
-pub(crate) fn wire_json(value: &Value) -> Result<String> {
+pub(crate) fn wire_json(value: &impl serde::Serialize) -> Result<String> {
     let serialized = serde_json::to_string(value)?;
     let mut encoded = String::with_capacity(serialized.len());
     for character in serialized.chars() {

@@ -212,7 +212,7 @@ pub(crate) mod runtime {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use crate::compiler_pin::runtime::Reads;
         use std::{cell::Cell, io::Write, path::Path};
@@ -262,7 +262,7 @@ pub(crate) mod runtime {
             }
         }
 
-        fn archive(files: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
+        pub(crate) fn archive(files: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
             let mut zip = rawzip::ZipArchiveWriter::new(Vec::new());
             for &(name, bytes) in files {
                 let (mut entry, config) = zip

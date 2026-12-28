@@ -136,12 +136,12 @@ mod runtime {
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::validate;
-    use serde_json::{json, Value};
+    use serde_json::Value;
     use std::io::{self, Read};
 
     // Values from Inspector's material_identities and declaration_statement_id.
     fn row(key: &str, address: &str, statement: &str) -> Value {
-        json!({
+        serde_json::json!({
             "kind": "def", "name_key": key, "name": "display", "include_in_statement": false,
             "type_sha256": format!("sha256:{address}"),
             "statement_id": format!("sha256:{statement}"),
@@ -163,7 +163,7 @@ mod tests {
         assert!(check("A.B", &nat()).is_err());
         for key in ["type_sha256", "statement_id", "kind", "name_key"] {
             let mut changed = nat();
-            changed[key] = json!(format!("sha256:{}", "0".repeat(64)));
+            changed[key] = serde_json::json!(format!("sha256:{}", "0".repeat(64)));
             assert_eq!(
                 check("A/B.lean", &changed).unwrap_err().to_string(),
                 "material or declaration identity mismatch"

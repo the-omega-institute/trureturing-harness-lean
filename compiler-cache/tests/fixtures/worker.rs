@@ -76,6 +76,46 @@ pub(super) fn plugin(args: &[&str]) {
 pub(super) fn hashes(reader: &str) {
     assert!(Path::new(reader).ends_with("ModuleArtifactHashes.lean"));
     let req: Value = serde_json::from_reader(io::stdin()).unwrap();
+    if let Ok(case) = env::var("REPORT_HASH_CASE") {
+        let module = env::current_dir()
+            .unwrap()
+            .join(".lake/build/lean-inspector/modules");
+        assert_eq!(
+            fs::canonicalize(Path::new(reader))
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "ModuleArtifactHashes.lean"
+        );
+        assert_eq!(
+            fs::read(reader).unwrap(),
+            include_bytes!("../../ModuleArtifactHashes.lean")
+        );
+        for (key, extension) in [("files", "zip"), ("traces", "zip.trace")] {
+            let files = req[key].as_array().unwrap();
+            assert_eq!(files.len(), 1);
+            let path = Path::new(files[0].as_str().unwrap());
+            assert!(path.is_absolute());
+            assert_eq!(
+                path.canonicalize().unwrap(),
+                module.join(format!("A.{extension}"))
+            );
+        }
+        assert_eq!(req["localTraces"], json!([]));
+        assert_eq!(req.as_object().unwrap().len(), 3);
+        match case.as_str() {
+            "error" => {
+                eprintln!("invalid Lake trace");
+                process::exit(1)
+            }
+            "missing" => {}
+            "extra" => println!("{HASH}\n{HASH}"),
+            "changed" => println!("0000000000000000"),
+            "valid" => println!("{HASH}"),
+            _ => panic!("unexpected report hash case"),
+        }
+        return;
+    }
     assert_eq!(req["traces"], json!([]));
     let hash = if fault("hash") {
         "0000000000000000"
@@ -271,7 +311,136 @@ fn check_unit(d: &Fixture, row: &Value, name: &str, key: &str, parents: Value) {
     );
 }
 
+// Exercise the same publisher CLI and archive bytes as the Report worker.
+// The only external process in this path is the private Rust Lean stand-in.
+fn report_shard() {
+    let d = fixture("report-shard");
+    let build = d.0.join(".lake/build/lean-inspector");
+    for area in ["modules", "judge-inputs", "report-facts"] {
+        fs::create_dir_all(build.join(area)).unwrap();
+    }
+    let source = b"example";
+    d.file("A.lean", source);
+    let hash = digest(source);
+    let raw = format!(
+        r#"{{"modules": [{{"declarations": [], "imports": [], "module": "A", "source_path": "A.lean", "source_sha256": "sha256:{hash}"}}], "schema": "stratalint-raw-lean-report-v4"}}"#
+    ) + "\n";
+    let projection =
+        json!({"schema":"stratalint-judge-input-projection-v1","module":"A","inputs":[]});
+    let origin = json!({"module":"A","report_sha256":digest(raw.as_bytes()),"input_projection":projection,
+        "producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64)});
+    let proof = json!({"algorithm":"stratalint-judge-input-types-v2","compiler_inputs":HASH,"module":"A","projection":projection});
+    let sidecar = build.join("judge-inputs/A.json.classification.json");
+    fs::write(&sidecar, proof.to_string()).unwrap();
+    let zip = build.join("modules/A.zip");
+    let mut outer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+    let empty = zip::ZipWriter::new(io::Cursor::new(Vec::new()))
+        .finish()
+        .unwrap()
+        .into_inner();
+    for (suffix, body) in [
+        ("", raw.into_bytes()),
+        (".materials.zip", empty),
+        (".provenance.json", origin.to_string().into_bytes()),
+    ] {
+        outer
+            .start_file(
+                format!("raw-lean-report.json{suffix}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        outer.write_all(&body).unwrap();
+    }
+    outer.finish().unwrap();
+    fs::write(zip.with_extension("zip.hash"), HASH).unwrap();
+    fs::write(
+        zip.with_extension("zip.trace"),
+        json!({"outputs":format!("{HASH}.zip"),"depHash":HASH}).to_string(),
+    )
+    .unwrap();
+    let facts = build.join("report-facts/A.json.gz");
+    fs::write(&facts, "facts").unwrap();
+    let out = d.file("saved.tar.gz", "prior");
+    let input = d.file("input",json!({
+        "root":d.0,"output":out,"members":["A"],"report_facts":["A"],"fingerprint":"d".repeat(64),
+        "modules":{"A":{"source":"A.lean","build":"lib/lean","report":true,"report_utility":null}}
+    }).to_string());
+    let invoke = |case: &str| {
+        command(&d, "pack-report-shard")
+            .env("REPORT_HASH_CASE", case)
+            .stdin(fs::File::open(&input).unwrap())
+            .output()
+            .unwrap()
+    };
+    for (case, message) in [
+        ("error", "invalid Lake trace"),
+        ("missing", "shorter"),
+        ("extra", "longer"),
+        ("changed", "differs from its Lake trace"),
+    ] {
+        let result = invoke(case);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            result.stdout.is_empty() && String::from_utf8_lossy(&result.stderr).contains(message),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"prior");
+    }
+    let publish = |evidence: bool| {
+        let result = invoke("valid");
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        let descriptor: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let bytes = fs::read(&out).unwrap();
+        assert_eq!(descriptor["sha256"], digest(&bytes));
+        assert_eq!(descriptor["bytes"], bytes.len());
+        assert_eq!(descriptor["artifact_kind"], "report");
+        assert_eq!(descriptor["members"], json!(["A"]));
+        assert!(descriptor["module_sizes"]["A"].as_u64().unwrap() > 0);
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        let mut entries = tar.entries().unwrap();
+        let mut manifest = entries.next().unwrap().unwrap();
+        assert_eq!(
+            manifest.path().unwrap().as_ref(),
+            Path::new("shard-members.json")
+        );
+        let index: Value = serde_json::from_reader(&mut manifest).unwrap();
+        assert_eq!(index["A"]["report_facts"], true);
+        assert_eq!(index["A"].get("classification"), evidence.then_some(&proof));
+        let paths = index["A"]["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 4);
+        for path in paths {
+            let name = Path::new(path.as_str().unwrap());
+            let mut member = entries.next().unwrap().unwrap();
+            assert_eq!(member.path().unwrap().as_ref(), name);
+            let mut data = vec![];
+            member.read_to_end(&mut data).unwrap();
+            assert_eq!(data, fs::read(d.0.join(".lake/build").join(name)).unwrap());
+        }
+        assert!(entries.next().is_none());
+        bytes
+    };
+    let good = publish(true);
+    fs::remove_file(&facts).unwrap();
+    let failure = invoke("valid");
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("missing or unsafe Report facts"));
+    assert_eq!(fs::read(&out).unwrap(), good);
+    fs::write(&facts, "facts").unwrap();
+    let detached = d.0.join("detached");
+    fs::rename(&sidecar, &detached).unwrap();
+    let absent = publish(false);
+    symlink(&detached, &sidecar).unwrap();
+    assert_eq!(publish(false), absent);
+    fs::remove_file(&sidecar).unwrap();
+    fs::rename(detached, sidecar).unwrap();
+    assert_eq!(publish(true), good);
+}
+
 pub(super) fn exercise() {
+    report_shard();
     let d = fixture("compiler-workers");
     for name in ["bash", "lake", "stager"] {
         symlink(env::current_exe().unwrap(), d.0.join(name)).unwrap();

@@ -1957,7 +1957,10 @@ fn inspector_prepare() {
     let inputs = state.join("module-inputs.json");
     let cmd = || {
         let mut command = command(&d, "inspector-prepare");
-        command.current_dir(d.0.parent().unwrap()).arg(&d.0);
+        command
+            .current_dir(d.0.parent().unwrap())
+            .arg(&d.0)
+            .env("EXPECT_FULL_INVENTORY", "1");
         command
     };
     let run = |mut command: Command, code| {
@@ -2098,6 +2101,25 @@ fn inspector_prepare() {
     run(cmd(), 0);
     assert_eq!(before, (identity(&format), identity(&inputs)));
 
+    let mut valid = declaration.clone();
+    valid["config_inputs"] = paths(&["z.cfg", "*.cfg", "a.cfg", "lean-toolchain"]);
+    valid["report_execution"] = json!({
+        "toolchain":"lean-toolchain","tools":["lake","lean"],"platform":["system","machine"],
+        "environment":["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"]
+    });
+    d.file(manifest, valid.to_string());
+    run(cmd(), 0);
+    assert_eq!(
+        fs::read_to_string(&inputs).unwrap(),
+        original.replacen("\"b.cfg\"", "\"b.cfg\", \"lean-toolchain\"", 1)
+    );
+    d.file(manifest, declaration.to_string());
+    run(cmd(), 0);
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
+    fs::remove_file(&previous).unwrap();
+    fs::hard_link(&inputs, &previous).unwrap();
+    let before = (identity(&format), identity(&inputs));
+
     let obligation = "/- GID: D5/S0/Foo/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=refutes=task:D5-T0001; result=D5/S0/Foo/Root.r; claim=D5/S0/Foo/Claim.c\n   digest: value -/\n";
     d.file(root, obligation);
     for bad in [manifest, loader, "Inspector.lean", "z.cfg", claim] {
@@ -2122,6 +2144,9 @@ fn inspector_prepare() {
     d.file(root, obligation.replace("Claim.c", "Claim.α"));
     run(cmd(), 1);
     d.file(root, obligation);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+    // Format is published first. A short second write retains the prior table.
+    fs::write(&format, "outdated").unwrap();
     let mut limited = cmd();
     // SAFETY: only set the file size limit in this child before exec.
     unsafe {
@@ -2143,7 +2168,12 @@ fn inspector_prepare() {
             && error.contains(&io::Error::from_raw_os_error(libc::EFBIG).to_string()),
         "{error}"
     );
-    assert_eq!(before, (identity(&format), identity(&inputs)));
+    assert_eq!(
+        fs::read(&format).unwrap(),
+        b"stratalint-raw-lean-report-v4\n"
+    );
+    assert_eq!(before.1, identity(&inputs));
+    let updated_format = identity(&format);
     assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
     assert_eq!(fs::read_dir(&state).unwrap().count(), 3);
     run(cmd(), 0);
@@ -2161,7 +2191,7 @@ fn inspector_prepare() {
     assert_eq!(fs::read_to_string(&inputs).unwrap(), expected(row));
     assert_eq!(fs::read_to_string(&previous).unwrap(), original);
     assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
-    assert_eq!(identity(&format), before.0);
+    assert_eq!(identity(&format), updated_format);
     fs::remove_file(&inputs).unwrap();
     symlink(&previous, &inputs).unwrap();
     run(cmd(), 1);
@@ -2288,6 +2318,9 @@ fn git(args: &[&str]) {
                 ["--", "D5", "Trureturing.lean", ":(glob)Meta/*"]
                     | ["--", "D5", "Trureturing.lean", ":(glob)Meta/*", "Reg"]
             ));
+            if env::var_os("EXPECT_FULL_INVENTORY").is_some() {
+                assert_eq!(paths, ["--", "D5", "Trureturing.lean", ":(glob)Meta/*"]);
+            }
             if Path::new("workspace-index").exists() {
                 return match options {
                     ["--stage"] => send("workspace-index"),

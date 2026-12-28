@@ -777,6 +777,15 @@ fn run(args: &[OsString]) -> Result<Value> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(), [cmd] if cmd == "report-facet-members") {
+        return match observer_io::lake_members(io::stdin().lock(), io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [command, source] = args.as_slice() {
         if command == "pin-report-phase" {
             return report_pin::runtime::run(source);

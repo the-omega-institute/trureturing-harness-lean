@@ -462,6 +462,39 @@ fn observed_report_receipts_keep_owners_and_distinguish_invalid_requests() {
     assert_eq!(admitted(read(&good)), selected);
 }
 
+#[test]
+fn lake_members_match_the_prebuilt_report_request() {
+    let members = |request: Value| run("report-facet-members", &[], &request);
+    let check = |request, expected: &[u8]| {
+        let out = members(request);
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty());
+        assert_eq!(out.stdout, expected);
+    };
+    check(
+        json!([["Z", "A", "A"], ["M", "A", "M"]]),
+        br#"{"reports": ["A", "Z"], "inputs": ["A", "M", "Z"], "prebuilt": true}"#,
+    );
+    check(
+        json!([["😀", "A.α"], ["中", "Q\"\\\n"]]),
+        br#"{"reports": ["A.\u03b1", "\ud83d\ude00"], "inputs": ["A.\u03b1", "Q\"\\\n", "\u4e2d", "\ud83d\ude00"], "prebuilt": true}"#,
+    );
+    check(
+        json!([["\u{10000}", "\u{e000}", "\u{7f}"], []]),
+        br#"{"reports": ["\u007f", "\ue000", "\ud800\udc00"], "inputs": ["\u007f", "\ue000", "\ud800\udc00"], "prebuilt": true}"#,
+    );
+    for request in [json!([["A"], [1]]), json!([["A"]]), json!([[], ["input"]])] {
+        let out = members(request);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+    }
+    check(
+        json!([["Z"], ["A", "Z"]]),
+        br#"{"reports": ["Z"], "inputs": ["A", "Z"], "prebuilt": true}"#,
+    );
+}
+
 fn release_request() -> Value {
     let version = format!("lean-modules-{COMMIT}");
     json!({

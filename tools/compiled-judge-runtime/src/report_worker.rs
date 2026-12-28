@@ -5,6 +5,14 @@ mod workspace;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// Reject empty roots and the ASCII "--" option prefix before resolving a path.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (host.len() > 0 && (host.len() < 2 || host@[0] != 45 || host@[1] != 45))
+))]
+fn host_argument(host: &[u8]) -> bool {
+    !host.is_empty() && (host.len() < 2 || host[0] != 45 || host[1] != 45)
+}
+
 enum Request {
     Invalid,
     Historical,
@@ -252,9 +260,14 @@ mod native {
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
+    use std::os::unix::ffi::OsStrExt;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
-        [flag, root, entry, args @ ..] if flag == "--host-root" && entry == "report-worker" => {
+        [flag, root, entry, args @ ..]
+            if flag == "--host-root"
+                && host_argument(root.as_bytes())
+                && entry == "report-worker" =>
+        {
             if let Err(error) = native::run(root, args) {
                 eprintln!("report-worker: {error}");
                 return std::process::ExitCode::FAILURE;

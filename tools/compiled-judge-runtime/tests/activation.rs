@@ -727,6 +727,28 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
     }
 
+    fn report_host_argument() {
+        let f = Fixture::report();
+        let cwd = f.host.parent().unwrap();
+        let receipt = cwd.join("output");
+        symlink(&f.host, cwd.join("--live")).unwrap();
+        for host in ["", "--live"] {
+            let result = Command::new(f.package.join(RUNTIME))
+                .current_dir(cwd)
+                .env_clear()
+                .env("PATH", &f.bin)
+                .env("GITHUB_OUTPUT", &receipt)
+                .args(["--host-root", host, "report-worker", "prepare"])
+                .output()
+                .unwrap();
+            assert!(result.stdout.is_empty());
+            Fixture::assert_run(result, 2, "Usage:");
+            assert!(!receipt.exists());
+            assert!(!f.host.join("build").exists());
+            assert!(!f.host.join("tools").exists());
+        }
+    }
+
     fn report_refusals() {
         let f = Fixture::report();
         let issuer = f.host.join("Meta/tools-release.json");
@@ -3326,6 +3348,7 @@ for line in sys.stdin:
         }
         for test in [
             report_prepare,
+            report_host_argument,
             report_refusals,
             report_output,
             cold_warm_clean,

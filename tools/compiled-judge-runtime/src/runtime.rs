@@ -10,12 +10,11 @@ mod native {
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io::{self, Write};
-    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitStatus};
+    use std::process::Command;
 
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const DRIVER: &str = "trureturing-compiled-judge";
@@ -98,21 +97,6 @@ mod native {
         Ok(paths)
     }
 
-    fn exit_status(status: ExitStatus) -> u8 {
-        status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8
-    }
-
-    fn exec_error(program: &str, error: io::Error) -> u8 {
-        eprintln!("trureturing-compiled-judge-runtime: {program}: {error}");
-        if error.kind() == io::ErrorKind::NotFound {
-            127
-        } else {
-            126
-        }
-    }
-
     fn make_proxy(args: &[OsString]) -> u8 {
         let nested_lean = matches!(args, [flag, host, target, targets]
         if flag == "-C" && Some(host.as_os_str()) == env::var_os(MAKE_ROOT).as_deref()
@@ -141,21 +125,6 @@ mod native {
             }
         }
         exec_error("make", error)
-    }
-
-    fn inherit_guard(driver: &mut Command, guard: &File) {
-        // Keep the shared flock alive if the launcher is killed while its driver
-        // is still reading the tools tree. Release by closing, never by unlocking
-        // this open file description after it has been inherited.
-        let fd = guard.as_raw_fd();
-        unsafe {
-            driver.pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
     }
 
     fn managed_reader(root: &Path, package: &Path, config: &Path) -> Result<Command> {
@@ -586,14 +555,6 @@ mod native {
             },
         )?;
         Ok(run_driver(&mut driver, name, &guard))
-    }
-
-    fn run_driver(driver: &mut Command, name: &str, guard: &File) -> u8 {
-        inherit_guard(driver, guard);
-        match driver.status() {
-            Ok(status) => exit_status(status),
-            Err(error) => exec_error(name, error),
-        }
     }
 
     pub fn main() -> u8 {

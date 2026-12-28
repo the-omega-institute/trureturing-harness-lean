@@ -380,6 +380,10 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         ] {
             assert!(Command::new("make").args(args).status().unwrap().success());
         }
+        driver_exit();
+    }
+
+    fn driver_exit() {
         if env::var_os("HOLD").is_some() {
             println!("driver-ready");
             let mut release = String::new();
@@ -399,6 +403,9 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let args: Vec<_> = env::args().skip(1).collect();
         if name != "make" {
             assert_eq!(env::var_os(MARKER), None, "{name}");
+        }
+        if env::var_os("REPORT_CHILD").is_some() {
+            return mock_report_child(name, &args);
         }
         match name {
             "git" => {
@@ -651,6 +658,301 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             Self::assert_run(result, 1, error);
             assert_eq!(fs::read(receipt).unwrap(), b"prior=value\n");
         }
+    }
+
+    const REPORT_COMPANION: &str = "trureturing-compiler-publication";
+    const WORK: &[&str] = &[
+        "work",
+        "--plan",
+        "lane a/report-plan.json",
+        "--compiler-plan",
+        "lane a/module-plan.json",
+        "--lane",
+        "2",
+        "--parent-run",
+        "1234",
+        "--parent-attempt",
+        "1",
+    ];
+    const FINAL: &[&str] = &[
+        "cache-final-lane",
+        "--plan",
+        "lane b/module-plan.json",
+        "--lane",
+        "4",
+    ];
+
+    impl Fixture {
+        fn worker() -> Self {
+            let f = Self::report();
+            for name in ["dotnet", "python3"] {
+                symlink(env::current_exe().unwrap(), f.bin.join(name)).unwrap();
+            }
+            fs::copy(
+                env::current_exe().unwrap(),
+                f.package.join(REPORT_COMPANION),
+            )
+            .unwrap();
+            fs::write(
+                f.host.parent().unwrap().join("report_progress.py"),
+                "control",
+            )
+            .unwrap();
+            f
+        }
+
+        fn launch(&self, tail: &[&str]) -> Command {
+            let mut call = self.runtime();
+            call.env("REPORT_CHILD", "1")
+                .env("TRURETURING_REPORT_TARGETS", self.bin.join("targets"))
+                .args(["report-worker", "run", "report_progress.py"])
+                .args(tail);
+            call
+        }
+    }
+
+    fn mock_report_child(name: &str, args: &[String]) {
+        let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+        let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+        if name == REPORT_COMPANION {
+            assert_eq!(args.len(), 2);
+            assert_eq!(args[1], "one argument");
+            println!("{}", args[0]);
+            process::exit(39);
+        }
+        if name != "python3" {
+            assert!(matches!(name, "git" | "dotnet"));
+            assert_eq!(args, ["--version"]);
+            println!("{name}");
+            return;
+        }
+        assert_eq!(env::args_os().next().unwrap(), bin.join("python3"));
+        if args.first().map(String::as_str) != Some("-B") {
+            println!("original {args:?}");
+            return;
+        }
+        let root = host();
+        assert_eq!(env::current_dir().unwrap(), root);
+        assert_eq!(
+            Path::new(&args[1]),
+            root.parent().unwrap().join("report_progress.py")
+        );
+        assert!(&args[2..] == WORK || &args[2..] == FINAL);
+        env_assert("TRURETURING_REPORT_TARGETS", bin.join("targets"));
+        env_assert("TRURETURING_SHARD_READER_HOST", &root);
+        for key in [
+            "STRATALINT_LEAN_PRODUCER_DLL",
+            "TRURETURING_SHARD_READER_DLL",
+        ] {
+            env_assert(key, package.join("managed/StrataLint.Lean.dll"));
+        }
+        let path: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap()).collect();
+        let stage = &path[0];
+        assert_eq!(stage.parent().unwrap(), root.join(CACHE));
+        assert_eq!(path[1..], [bin.clone()]);
+        for (tool, key) in [
+            ("git", "TRURETURING_SHARD_READER_GIT"),
+            ("dotnet", "TRURETURING_SHARD_READER_DOTNET"),
+        ] {
+            env_assert(key, bin.join(tool));
+            assert_eq!(
+                fs::read_link(stage.join(tool)).unwrap(),
+                package.join(RUNTIME)
+            );
+        }
+        if env::var_os("UNBOUND").is_some() {
+            assert!(!stage.join("python3").exists());
+            assert_eq!(env::var_os("TRURETURING_REPORT_WORKER_STAGE"), None);
+            assert_eq!(env::var_os("TRURETURING_REPORT_WORKER_PYTHON"), None);
+            return;
+        }
+        env_assert("TRURETURING_REPORT_WORKER_PYTHON", bin.join("python3"));
+        env_assert("TRURETURING_REPORT_WORKER_STAGE", stage);
+        assert_eq!(
+            fs::read_link(stage.join("python3")).unwrap(),
+            package.join(RUNTIME)
+        );
+        if env::var_os("CHECK_PROXY").is_some() {
+            check_transport(&root, &package, stage);
+        }
+        if env::var_os("NESTED").is_some() {
+            let status = Command::new(package.join(RUNTIME))
+                .arg("--host-root")
+                .arg(&root)
+                .args(["report-worker", "run"])
+                .arg(&args[1])
+                .args(FINAL)
+                .env_remove("NESTED")
+                .env_remove("TRURETURING_REPORT_WORKER_PYTHON")
+                .env_remove("TRURETURING_REPORT_WORKER_STAGE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        if env::var_os("HOLD").is_none() {
+            println!("{}", args[2]);
+        }
+        driver_exit();
+    }
+
+    fn check_transport(root: &Path, package: &Path, stage: &Path) {
+        for tool in ["git", "dotnet"] {
+            let out = Command::new(tool).arg("--version").output().unwrap();
+            assert_eq!(out.stdout, format!("{tool}\n").as_bytes());
+            Fixture::assert_run(out, 0, "");
+        }
+        let native = root.join("tools/lean-inspector/native.py");
+        let native = native.to_str().unwrap();
+        let stream = [
+            "-I",
+            "tools/lean-inspector/materials.py",
+            "stream",
+            "one argument",
+        ];
+        let batch = [native, "batch", "one argument"];
+        let call = |args: &[&str]| {
+            let mut cmd = Command::new("python3");
+            cmd.args(args);
+            cmd
+        };
+        // lean-cache-run.sh puts the Lake reader's Git adapter ahead of the worker.
+        let git = root.join(GIT_ADAPTER);
+        let reader = git.parent().unwrap();
+        fs::create_dir_all(reader).unwrap();
+        symlink(env::current_exe().unwrap(), git.as_path()).unwrap();
+        let path = env::var_os("PATH").unwrap();
+        let adapted =
+            env::join_paths(std::iter::once(reader.to_owned()).chain(env::split_paths(&path)))
+                .unwrap();
+        for (args, expected) in [
+            (
+                &[native, "prepare", "one argument"][..],
+                "inspector-prepare",
+            ),
+            (&batch[..], "inspector-batch"),
+            (&stream[..], "inspector-materials-stream"),
+        ] {
+            let out = call(args).env("PATH", &adapted).output().unwrap();
+            assert_eq!(out.stdout, format!("{expected}\n").as_bytes(), "{out:?}");
+            Fixture::assert_run(out, 39, "");
+        }
+        for cmd in [
+            call(&batch).env("STRATALINT_LEAN_PRODUCER_DLL", "override"),
+            call(&batch).env("TRURETURING_SHARD_READER_DLL", "other"),
+            call(&batch).current_dir(package),
+            call(&batch).env("TRURETURING_REPORT_WORKER_STAGE", package),
+            call(&batch).env_remove("TRURETURING_SHARD_READER_HOST"),
+        ] {
+            let out = cmd.output().unwrap();
+            assert_eq!(out.stdout, format!("original {batch:?}\n").as_bytes());
+            Fixture::assert_run(out, 0, "");
+        }
+        let alias = format!("{}/./tools/lean-inspector/native.py", root.display());
+        for args in [
+            &[native, "module", "one argument"][..],
+            &[alias.as_str(), "batch", "one argument"],
+            &stream[..3],
+        ] {
+            let out = call(args).output().unwrap();
+            assert_eq!(out.stdout, format!("original {args:?}\n").as_bytes());
+            Fixture::assert_run(out, 0, "");
+        }
+        let companion = package.join(REPORT_COMPANION);
+        fs::set_permissions(&companion, fs::Permissions::from_mode(0o644)).unwrap();
+        let out = call(&batch).output().unwrap();
+        assert!(out.stdout.is_empty());
+        Fixture::assert_run(out, 126, "python3");
+        fs::set_permissions(companion, fs::Permissions::from_mode(0o755)).unwrap();
+        Fixture::assert_run(call(&batch).output().unwrap(), 39, "");
+        fs::remove_file(stage.join("dotnet")).unwrap();
+        Fixture::assert_run(call(&batch).output().unwrap(), 0, "");
+    }
+
+    fn report_run() {
+        let f = Fixture::worker();
+        let receipt = f.host.join("receipt");
+        let output = f
+            .launch(WORK)
+            .env("GITHUB_OUTPUT", &receipt)
+            .env("CHECK_PROXY", "1")
+            .output()
+            .unwrap();
+        Fixture::assert_run(output.clone(), 0, "");
+        assert_eq!(output.stdout, b"work\n");
+        assert!(!receipt.exists());
+        let output = f.launch(FINAL).env("NESTED", "1").output().unwrap();
+        Fixture::assert_run(output.clone(), 0, "");
+        assert_eq!(output.stdout, b"cache-final-lane\ncache-final-lane\n");
+        Fixture::assert_run(
+            f.launch(WORK).env("DRIVER_STATUS", "41").output().unwrap(),
+            41,
+            "driver diagnostic",
+        );
+        Fixture::assert_run(
+            f.launch(FINAL).env("TERMINATE", "1").output().unwrap(),
+            143,
+            "",
+        );
+        let pin = f.host.join("Meta/tools-release.json");
+        fs::write(&pin, "{}").unwrap();
+        let unbound = || {
+            f.launch(FINAL)
+                .env("UNBOUND", "1")
+                .env("TRURETURING_REPORT_WORKER_STAGE", "outer")
+                .env("TRURETURING_REPORT_WORKER_PYTHON", "outer")
+                .output()
+                .unwrap()
+        };
+        Fixture::assert_run(unbound(), 0, "");
+        fs::remove_file(pin).unwrap();
+        fs::remove_file(f.package.join(REPORT_COMPANION)).unwrap();
+        Fixture::assert_run(unbound(), 0, "");
+        let python = f.bin.join("python3");
+        fs::remove_file(&python).unwrap();
+        Fixture::assert_run(f.launch(WORK).output().unwrap(), 127, "Report worker");
+        fs::write(&python, "not executable").unwrap();
+        Fixture::assert_run(f.launch(WORK).output().unwrap(), 126, "Report worker");
+        assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
+        fs::remove_file(&python).unwrap();
+        symlink(env::current_exe().unwrap(), python).unwrap();
+        Fixture::assert_run(unbound(), 0, "");
+    }
+
+    fn report_run_snapshot() {
+        let f = Fixture::worker();
+        let dir = f.host.join(CACHE);
+        fs::create_dir_all(&dir).unwrap();
+        let writer = File::create(dir.join("install.lock")).unwrap();
+        writer.lock().unwrap();
+        f.refuse(
+            f.runtime().args(["report-worker", "run"]),
+            "expected report-worker prepare",
+        );
+        for name in [
+            "StrataLint.Lean.dll",
+            "StrataLint.Lean.deps.json",
+            "StrataLint.Lean.runtimeconfig.json",
+        ] {
+            let file = f.package.join("managed").join(name);
+            let backup = file.with_extension("saved");
+            fs::rename(&file, &backup).unwrap();
+            f.refuse(
+                f.runtime().args(["report-worker", "run", "."]),
+                &format!(
+                    "expected a regular file at {}\n",
+                    f.host.parent().unwrap().display()
+                ),
+            );
+            f.refuse(&mut f.launch(WORK), name);
+            fs::rename(backup, file).unwrap();
+        }
+        f.refuse(&mut f.launch(WORK), "installation guard is busy");
+        writer.unlock().unwrap();
+        fs::remove_file(f.bin.join("dotnet")).unwrap();
+        f.refuse(&mut f.launch(WORK), "dotnet is required");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        symlink(env::current_exe().unwrap(), f.bin.join("dotnet")).unwrap();
+        shared_snapshot(&f, || f.launch(WORK));
     }
 
     fn report_prepare() {
@@ -1338,8 +1640,16 @@ exit 72
         );
         Fixture::assert_run(f.runtime().env("TERMINATE", "1").output().unwrap(), 143, "");
 
-        let mut runtime = f
-            .runtime()
+        shared_snapshot(&f, || f.runtime());
+
+        fs::remove_file(f.bin.join(DRIVER)).unwrap();
+        Fixture::assert_run(f.invoke(), 127, DRIVER);
+        fs::write(f.bin.join(DRIVER), "unexecutable").unwrap();
+        Fixture::assert_run(f.invoke(), 126, DRIVER);
+    }
+
+    fn shared_snapshot(f: &Fixture, launch: impl Fn() -> Command) {
+        let mut runtime = launch()
             .env("HOLD", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1358,7 +1668,7 @@ exit 72
             Err(fs::TryLockError::WouldBlock)
         ));
         // A second warm activation and both of its mock commands can take a reader lock.
-        Fixture::assert_run(f.invoke(), 0, "");
+        Fixture::assert_run(launch().output().unwrap(), 0, "");
         let mut release = runtime.stdin.take().unwrap();
         runtime.kill().unwrap();
         assert!(!runtime.wait().unwrap().success());
@@ -1371,12 +1681,7 @@ exit 72
         assert_eq!(output.read_line(&mut String::new()).unwrap(), 0);
         writer.lock().unwrap();
         writer.unlock().unwrap();
-        Fixture::assert_run(f.invoke(), 0, "");
-
-        fs::remove_file(f.bin.join(DRIVER)).unwrap();
-        Fixture::assert_run(f.invoke(), 127, DRIVER);
-        fs::write(f.bin.join(DRIVER), "unexecutable").unwrap();
-        Fixture::assert_run(f.invoke(), 126, DRIVER);
+        Fixture::assert_run(launch().output().unwrap(), 0, "");
     }
 
     fn isolated_report_reader() {
@@ -3348,6 +3653,8 @@ for line in sys.stdin:
         }
         for test in [
             report_prepare,
+            report_run,
+            report_run_snapshot,
             report_host_argument,
             report_refusals,
             report_output,

@@ -349,6 +349,50 @@ pub(super) fn exercise(program: &str) {
     let expect =
         |err: String, why: &str| assert_eq!(err, format!("lean-inspector-native: {why}\n"));
     let calls = || fs::read_to_string(root.join("calls")).unwrap();
+    // Lake owns promotion. No failed executable may replace a pending file.
+    fs::write(pending("Z"), "prior").unwrap();
+    let unchanged = || {
+        assert_eq!(calls(), "");
+        assert_eq!(fs::read(pending("Z")).unwrap(), b"prior");
+        assert!(!state.join("Z.zip").exists());
+    };
+    fs::remove_file(&exe).unwrap();
+    for errno in [libc::ENOENT, libc::EACCES] {
+        if errno == libc::EACCES {
+            fs::write(&exe, b"not executable").unwrap();
+        }
+        let err = run(&[&z], "100", "ok", 1);
+        assert!(
+            err.contains(&format!("[Errno {errno}]")) && err.contains(exe.to_str().unwrap()),
+            "{err}"
+        );
+        unchanged();
+    }
+    fs::remove_file(&exe).unwrap();
+    fs::create_dir(&exe).unwrap();
+    expect(
+        run(&[&z], "100", "ok", 1),
+        &std::io::Error::from_raw_os_error(libc::EISDIR).to_string(),
+    );
+    unchanged();
+    fs::remove_dir(&exe).unwrap();
+    let pipe = root.join("pipe");
+    symlink(&pipe, &exe).unwrap();
+    let request = d.file("batch.json", json!([["produce", z]]).to_string());
+    let mut command = program_command(&d, "inspector-batch", program);
+    command.arg(request).env("INSPECTION", "ok");
+    let output = super::without_writer(&pipe, command);
+    expect(
+        String::from_utf8(output.stderr).unwrap(),
+        &format!("expected regular Inspector executable: {}", exe.display()),
+    );
+    unchanged();
+    fs::remove_file(&exe).unwrap();
+    fs::remove_file(pipe).unwrap();
+    symlink(env::current_exe().unwrap(), &exe).unwrap();
+    run(&[&z], "100", "ok", 0);
+    assert_eq!(calls(), "false:Z\n");
+    assert_eq!(verify(&pending("Z"), "Z", &exe), fingerprint);
     for cap in ["0", "01", "101"] {
         expect(
             run(&[&z], cap, "ok", 1),

@@ -149,6 +149,12 @@ pub(super) fn inspector(args: &[&str]) {
             | "exp-utf8"
             | "exp-digit"
             | "exp"
+            | "exp-missing"
+            | "list-first"
+            | "list-last"
+            | "list-nested"
+            | "list-huge"
+            | "template-twice"
     ) {
         let token = match mode.as_str() {
             "wide" => "18446744073709551617".to_owned(),
@@ -156,7 +162,7 @@ pub(super) fn inspector(args: &[&str]) {
             "dup-digit" => format!(r#"[{{"x":1,"x":2}},{}]"#, "9".repeat(4301)),
             "digit-dup" => format!(r#"[{},{{"x":1,"x":2}}]"#, "9".repeat(4301)),
             "dup-exp" | "list-order" => r#"[{"x":1,"x":2},1e400]"#.to_owned(),
-            "exp" | "exp-utf8" | "exp-digit" => "1e400".to_owned(),
+            "exp" | "exp-utf8" | "exp-digit" | "exp-missing" => "1e400".to_owned(),
             "open-dup" => r#"{"x":1,"x":1e400}"#.to_owned(),
             "exp-dup" => r#"[1e400,{"x":1,"x":2}]"#.to_owned(),
             "nested" => r#"{"x":1,"x":{"a":1,"\u0061":2}}"#.to_owned(),
@@ -179,6 +185,24 @@ pub(super) fn inspector(args: &[&str]) {
         } else {
             field
         };
+        let duplicate = match mode.as_str() {
+            "list-first" => Some(r#""records":[1e400],"rec\u006frds":[]"#.to_owned()),
+            "list-last" => Some(r#""records":[],"records":[1e400]"#.to_owned()),
+            "list-nested" => Some(r#""records":[],"records":[1e400,{"a":1,"a":2}]"#.to_owned()),
+            "list-huge" => Some(format!(r#""records":[{}],"records":[]"#, "9".repeat(4300))),
+            "template-twice" => Some(r#""records":[1e400],"inventory":[],"registered":[],"schema_version":1},"information_templates":{"records":[]"#.to_owned()),
+            _=>None
+        };
+        let field = if let Some(dup) = duplicate {
+            format!(
+                r#""information_templates":{{{dup},"inventory":[],"registered":[],"schema_version":1}},"module":"Z""#
+            )
+        } else {
+            field
+        };
+        if mode == "exp-missing" {
+            fs::remove_file(spool.join("0.statement")).unwrap();
+        }
         bytes = raw.replace(r#""module":"Z""#, &field).into_bytes();
     }
     if mode == "tail" {
@@ -425,6 +449,18 @@ pub(super) fn exercise() {
         ("exp-dup", "duplicate JSON field: x"),
         ("open-dup", "duplicate JSON field: x"),
         ("exp-digit", "invalid template integer"),
+        ("list-first", "duplicate JSON field: records"),
+        ("list-last", "duplicate JSON field: records"),
+        ("list-nested", "duplicate JSON field: a"),
+        ("list-huge", "duplicate JSON field: records"),
+        (
+            "template-twice",
+            "duplicate JSON field: information_templates",
+        ),
+        (
+            "exp-missing",
+            "statement material spool is missing: 0.statement",
+        ),
         ("exp", "nonfinite report number"),
         ("exp-utf8", "nonfinite report number"),
         ("list-order", "duplicate JSON field: x"),

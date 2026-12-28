@@ -40,9 +40,32 @@ pub(crate) mod runtime {
     const SCHEMA: &str = "invalid raw report schema";
     const TRUNCATED: &str = "truncated or invalid report JSON value";
 
-    // read_json detects a duplicate at its second key. Python's object_pairs_hook
-    // runs at the closing brace, so a nested duplicate can win even if its
-    // parent is incomplete. Only replay a value that already failed this check.
+    // The decoder may reject a number before seeing another occurrence
+    // of a field. At each closed object examine just its own decoded keys.
+    // Consume every value first so an unfinished object never wins.
+    struct Duplicate;
+    impl<'de> serde::de::Visitor<'de> for Duplicate {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a spool object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut duplicate = None;
+            while let Some((key, _)) = map.next_entry::<String, IgnoredAny>()? {
+                if duplicate.is_none() && !seen.insert(key.clone()) {
+                    duplicate = Some(key);
+                }
+            }
+            Ok(duplicate)
+        }
+    }
+
+    // Only replay a rejected value. Nested objects close before their
+    // parents, even if a repeated parent key was encountered first.
     fn closed_duplicate(bytes: &[u8]) -> Option<Box<dyn std::error::Error>> {
         let mut tail = bytes;
         let _ = IgnoredAny::deserialize(&mut Deserializer::from_reader(&mut tail));
@@ -61,8 +84,11 @@ pub(crate) mod runtime {
                 b'{' => starts.push(pos),
                 b'}' => {
                     let object = &prefix[starts.pop()?..=pos];
-                    if let Err(error) = read_json(object) {
-                        return Some(error);
+                    let mut decoder = Deserializer::from_slice(object);
+                    if let Ok(Some(key)) =
+                        serde::Deserializer::deserialize_map(&mut decoder, Duplicate)
+                    {
+                        return Some(format!("duplicate JSON field: {key}").into());
                     }
                 }
                 _ => {}
@@ -74,11 +100,17 @@ pub(crate) mod runtime {
 
     fn decode(bytes: &[u8], complete: bool) -> Result<Value> {
         match read_json(bytes) {
-            Err(error) if error.to_string().starts_with("duplicate JSON field: ") => {
-                Err(closed_duplicate(bytes).unwrap_or_else(|| TRUNCATED.into()))
+            Ok(value) if complete => Ok(value),
+            Err(error) if complete => {
+                // Duplicate list names can prevent the typed template borrow.
+                // In that case even the first list may contain a number beyond
+                // Value's range. Recover the first error from the complete row,
+                // never returning the masked copy as a successful decode.
+                let mut projected = bytes.to_owned();
+                project_numbers(&mut projected, 0, bytes.len())?;
+                Err(closed_duplicate(&projected).unwrap_or(error))
             }
-            result if complete => result,
-            _ => Err(TRUNCATED.into()),
+            _ => Err(closed_duplicate(bytes).unwrap_or_else(|| TRUNCATED.into())),
         }
     }
 
@@ -428,6 +460,7 @@ pub(crate) mod runtime {
                 (",\"string\"", "invalid report module"),
                 (",{\"x\":[", TRUNCATED),
                 (",{\"x\":}", TRUNCATED),
+                (",{\"x\":1,\"x\":}", TRUNCATED),
                 ("]", "invalid report field separator"),
                 ("]}", SCHEMA),
                 ("],\"schema\":\"wrong\"}", SCHEMA),

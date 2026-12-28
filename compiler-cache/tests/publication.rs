@@ -463,6 +463,176 @@ fn observed_report_receipts_keep_owners_and_distinguish_invalid_requests() {
 }
 
 #[test]
+fn inspector_materials_acknowledge_only_committed_statements() {
+    use std::io::{BufRead, BufReader, Read};
+    let root = std::env::temp_dir().join(format!("statement-{}", uuid::Uuid::new_v4()));
+    let spool = root.join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    let first = spool.join("0.statement.gz");
+    let second = spool.join("1.statement.gz");
+    fs::write(&second, b"prior").unwrap();
+    let start = || {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .env("PATH", &root)
+            .arg("inspector-materials-stream")
+            .arg(&spool)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // Match the Inspector handshake. The pipe stays open while it waits
+    // for a reply and while the reader checks the committed bytes.
+    let mut child = start();
+    let mut input = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    input.write_all(b"chunks\n3\nabc2\nde0\n").unwrap();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        let status = out.read_line(&mut line);
+        let _ = send.send((status, line, out));
+    });
+    let response = receive.recv_timeout(std::time::Duration::from_secs(15));
+    if response.is_err() {
+        let _ = child.kill();
+        child.wait().unwrap();
+    }
+    reader.join().unwrap();
+    let (status, mut line, mut out) = response.expect("Inspector acknowledgement timed out");
+    status.unwrap();
+    assert_eq!(line, "ok\n");
+    let saved = fs::read(&first).unwrap();
+    let mut data = Vec::new();
+    flate2::read::GzDecoder::new(saved.as_slice())
+        .read_to_end(&mut data)
+        .unwrap();
+    assert_eq!(data, b"abcde");
+    input.write_all(b"chunks\n3\nab").unwrap();
+    drop(input);
+    let err = child.wait_with_output().unwrap();
+    out.read_to_string(&mut line).unwrap();
+    assert_eq!(line, "ok\n");
+    assert_eq!(err.status.code(), Some(1));
+    assert_eq!(
+        err.stderr,
+        b"lean-report-materials: truncated material frame\n"
+    );
+    assert_eq!(fs::read(&second).unwrap(), b"prior");
+    assert!(!spool.join("1.statement.gz.tmp").exists());
+
+    let mut child = start();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"chunks\n5\nabcde0\nchunks\n1\nx0\ndone\n")
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"ok\nok\ndone\n");
+    assert!(result.stderr.is_empty());
+    assert_eq!(fs::read(&first).unwrap(), saved);
+    assert_ne!(fs::read(&second).unwrap(), b"prior");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin() {
+    use std::os::unix::process::CommandExt;
+    let root = std::env::temp_dir().join(format!("statement-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let spool = root.join("spool");
+    let writer = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        cmd.env_clear()
+            .env("PATH", &root)
+            .arg("inspector-materials-stream")
+            .arg(&spool)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    let result = writer()
+        .stdin(fs::File::open(&root).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(
+        result.stderr,
+        b"lean-report-materials: <stdin> is a directory, cannot continue\n"
+    );
+    assert!(result.stdout.is_empty());
+    assert!(!spool.exists());
+
+    fs::create_dir(&spool).unwrap();
+    let dest = spool.join("0.statement.gz");
+    fs::write(&dest, b"previous").unwrap();
+    // Drop the pipe reader before supplying a frame. The first file will be
+    // committed but its lost acknowledgement must prevent a second commit.
+    let mut child = writer().stdin(Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"chunks\n1\nx0\nchunks\n1\ny0\ndone\n")
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .starts_with(&format!("lean-report-materials: [Errno {}] ", libc::EPIPE))
+    );
+    assert_ne!(fs::read(&dest).unwrap(), b"previous");
+    assert!(!spool.join("1.statement.gz").exists());
+    fs::write(&dest, b"previous").unwrap();
+    let mut limited = writer();
+    // SAFETY: only change the child's file-size limit before exec.
+    unsafe {
+        limited.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    for (mut cmd, success) in [(limited, false), (writer(), true)] {
+        let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"chunks\n3\nabc0\ndone\n")
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(!spool.join("0.statement.gz.tmp").exists());
+        assert_eq!(result.status.success(), success, "{result:?}");
+        if success {
+            assert_eq!(result.stdout, b"ok\ndone\n");
+            assert!(result.stderr.is_empty());
+            assert_ne!(fs::read(&dest).unwrap(), b"previous");
+        } else {
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .starts_with(&format!("lean-report-materials: [Errno {}] ", libc::EFBIG))
+            );
+            assert_eq!(fs::read(&dest).unwrap(), b"previous");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn report_packer_keeps_the_zip_cause_and_prior_output() {
     let root = std::env::temp_dir().join(format!("zip-cause-{}", uuid::Uuid::new_v4()));
     let modules = root.join(".lake/build/lean-inspector/modules");

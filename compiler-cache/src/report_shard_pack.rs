@@ -109,13 +109,7 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn command(req: Request) -> Result<Value> {
-        // A subprocess resets SIGXFSZ. Return EFBIG so the worker can drop
-        // its scratch directory and report the original error.
-        use std::sync::{Arc, atomic::AtomicBool};
-        signal_hook::flag::register(
-            signal_hook::consts::SIGXFSZ,
-            Arc::new(AtomicBool::new(false)),
-        )?;
+        crate::observer_io::catch_file_limit()?;
         pack(req).inspect_err(|error| {
             if let Some(record) = failure_detail(error.as_ref()) {
                 println!("{record}");

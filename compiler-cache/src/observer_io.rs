@@ -8,6 +8,18 @@ use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn catch_file_limit() -> Result<()> {
+    // Get EFBIG instead of a fatal SIGXFSZ so both Report writers can
+    // remove their temporary files without publishing partial output.
+    use std::sync::{Arc, atomic::AtomicBool};
+    signal_hook::flag::register(
+        signal_hook::consts::SIGXFSZ,
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    Ok(())
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(escape => ensures escape == (codepoint >= 0x7f)))]
 fn needs_ascii_escape(codepoint: u32) -> bool {
     codepoint >= 0x7f

@@ -55,6 +55,8 @@ mod compiler_receipts;
 mod inspector_directory;
 #[path = "../../../tools/compiled-judge-runtime/src/inspector_material.rs"]
 mod inspector_material;
+#[path = "../inspector_materials.rs"]
+mod inspector_materials;
 #[path = "../../../tools/compiled-judge-runtime/src/inspector_rows.rs"]
 mod inspector_rows;
 #[path = "../pin_selection.rs"]
@@ -801,6 +803,9 @@ fn main() -> ExitCode {
         };
     }
     if let [command, source] = args.as_slice() {
+        if command == "inspector-materials-stream" {
+            return inspector_materials::runtime::run(source);
+        }
         if command == "pin-report-phase" {
             return report_pin::runtime::run(source);
         }

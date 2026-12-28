@@ -415,6 +415,53 @@ fn rejects(output: Output, code: i32, reason: &str) {
     assert_eq!(String::from_utf8(output.stderr).unwrap().trim(), reason);
 }
 
+#[test]
+fn observed_report_receipts_keep_owners_and_distinguish_invalid_requests() {
+    let read = |request: &Value| run("report-observed-receipts", &[], request);
+    let units = json!({"U": {"deps": [], "members": ["A", "B"]}});
+    let cache = json!({"U": {"sha256": "cached", "bytes": 8}});
+    let part = |asset: &str, member: &str, size: u64| {
+        json!({"asset":asset, "version":"v", "members":[member],
+               "origins":{"U":["U", "physical", size]}})
+    };
+    let owners = [part("z", "A", 4), part("a", "B", 4)];
+    let good = json!([units, cache, owners]);
+    let selected = json!({"U":["U", [1, 0]]});
+    assert_eq!(admitted(read(&good)), selected);
+
+    // Equal digests still need physical owners. The cache alone has none.
+    let mut equal = good.clone();
+    equal[1]["U"]["sha256"] = json!("physical");
+    equal[1]["U"]["bytes"] = json!(4);
+    assert_eq!(admitted(read(&equal)), selected);
+    equal[2] = json!([]);
+    assert_eq!(admitted(read(&equal)), json!({"U":["U", []]}));
+
+    let mut split = good.clone();
+    split[2][1]["origins"]["U"][2] = json!(5);
+    assert_eq!(admitted(read(&split)), json!({"U":["U", []]}));
+    split[1] = json!({});
+    assert_eq!(admitted(read(&split)), json!({}));
+    let mut other = good.clone();
+    other[2][0]["origins"]["U"][0] = json!("another");
+    assert_eq!(admitted(read(&other)), json!({"U":["U", []]}));
+
+    let mut cycle = good.clone();
+    cycle[0]["U"]["deps"] = json!(["U"]);
+    let unsupported = read(&cycle);
+    assert_eq!(unsupported.status.code(), Some(2));
+    assert!(unsupported.stdout.is_empty());
+    assert_eq!(
+        unsupported.stderr,
+        b"report receipts require the rolling reader\n"
+    );
+    let malformed = read(&json!([units, cache]));
+    assert_eq!(malformed.status.code(), Some(1));
+    assert!(malformed.stdout.is_empty());
+    assert!(!malformed.stderr.is_empty());
+    assert_eq!(admitted(read(&good)), selected);
+}
+
 fn release_request() -> Value {
     let version = format!("lean-modules-{COMMIT}");
     json!({

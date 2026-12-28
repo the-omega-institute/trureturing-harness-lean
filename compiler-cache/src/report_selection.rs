@@ -300,7 +300,7 @@ pub mod runtime {
         {
             paths.check()?;
         }
-        let configs = if let Some(execution) = data.report_execution {
+        let mut configs = if let Some(execution) = data.report_execution {
             if execution.toolchain != "lean-toolchain"
                 || !data.config_inputs.required("lean-toolchain")
             {
@@ -323,17 +323,18 @@ pub mod runtime {
             {
                 return Err("unsupported report execution contract".into());
             }
-            configs
+            Some(configs)
+        } else if matches!(selection, Selection::Execution) {
+            return Err("missing report execution contract".into());
         } else {
-            match selection {
-                Selection::Execution => return Err("missing report execution contract".into()),
-                Selection::Inspector => data.config_inputs.expand(&root)?,
-                Selection::Modules => Vec::new(),
-            }
+            None
         };
-        if !matches!(selection, Selection::Modules) {
+        let validate_inputs = |configs: &mut Option<Vec<String>>| -> Result<()> {
             report.expand(&root)?;
             data.inspector_sources.expand(&root)?;
+            if configs.is_none() {
+                *configs = Some(data.config_inputs.expand(&root)?);
+            }
             if let Some(paths) = &data.dependency_sources {
                 if paths
                     .expand(&root)?
@@ -343,6 +344,12 @@ pub mod runtime {
                     return Err("non-Lean dependency source".into());
                 }
             }
+            Ok(())
+        };
+        // Existing execution readers check producer paths first. Lake
+        // constructs the registered module set before the producer walk.
+        if matches!(selection, Selection::Execution) {
+            validate_inputs(&mut configs)?;
         }
         let mut modules = BTreeMap::new();
         for path in data.report_modules.expand(&root)? {
@@ -353,6 +360,10 @@ pub mod runtime {
             }
             modules.insert(name, path);
         }
+        if matches!(selection, Selection::Inspector) {
+            validate_inputs(&mut configs)?;
+        }
+        let configs = configs.unwrap_or_default();
         Ok(Some(Inputs { modules, configs }))
     }
 }

@@ -2120,6 +2120,21 @@ fn inspector_prepare() {
     fs::hard_link(&inputs, &previous).unwrap();
     let before = (identity(&format), identity(&inputs));
 
+    // The module set is built before validating producer paths. With no
+    // execution contract, config paths are expanded after producer paths.
+    let mut missing = declaration.clone();
+    missing["report_modules"] = paths(&["Missing.lean"]);
+    missing["inspector_sources"] = paths(&["MissingInspector.lean"]);
+    missing["config_inputs"] = paths(&["missing.cfg"]);
+    d.file(manifest, missing.to_string());
+    assert!(run(cmd(), 1).contains("Missing.lean"));
+    missing["report_modules"] = declaration["report_modules"].clone();
+    d.file(manifest, missing.to_string());
+    assert!(run(cmd(), 1).contains("MissingInspector.lean"));
+    d.file(manifest, declaration.to_string());
+    run(cmd(), 0);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+
     let obligation = "/- GID: D5/S0/Foo/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=refutes=task:D5-T0001; result=D5/S0/Foo/Root.r; claim=D5/S0/Foo/Claim.c\n   digest: value -/\n";
     d.file(root, obligation);
     for bad in [manifest, loader, "Inspector.lean", "z.cfg", claim] {

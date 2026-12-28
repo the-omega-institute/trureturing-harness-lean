@@ -28,7 +28,6 @@ pub mod runtime {
         ffi::OsString,
         fs::File,
         io::Read,
-        process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Sources = BTreeMap<String, String>;
@@ -103,7 +102,7 @@ pub mod runtime {
         scoped_workspace(args)
     }
 
-    fn scoped_workspace(args: &[OsString]) -> Result<Value> {
+    pub(crate) fn scoped_workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [flag, names] if flag == "--targets" => names.to_str().ok_or("invalid targets")?,
             _ => return Err("usage: report-utility-workspace --targets MODULES".into()),
@@ -168,18 +167,5 @@ pub mod runtime {
         modules.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         result["modules"] = json!(modules);
         Ok(result)
-    }
-
-    pub fn run(args: &[OsString]) -> ExitCode {
-        match scoped_workspace(args) {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("utility workspace: {e}");
-                ExitCode::FAILURE
-            }
-        }
     }
 }

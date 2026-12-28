@@ -222,3 +222,32 @@ mod runtime {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) fn archive(files: &[(&str, &[u8])], method: rawzip::CompressionMethod) -> Vec<u8> {
+    use rawzip::CompressionMethod;
+    use std::io::Write;
+    let mut zip = rawzip::ZipArchiveWriter::new(Vec::new());
+    for &(name, bytes) in files {
+        let (mut entry, config) = zip
+            .new_file(name)
+            .compression_method(method)
+            .start()
+            .unwrap();
+        let descriptor = if method == CompressionMethod::DEFLATE {
+            let encoder =
+                flate2::write::DeflateEncoder::new(&mut entry, flate2::Compression::default());
+            let mut writer = config.wrap(encoder);
+            writer.write_all(bytes).unwrap();
+            let (encoder, descriptor) = writer.finish().unwrap();
+            encoder.finish().unwrap();
+            descriptor
+        } else {
+            let mut writer = config.wrap(&mut entry);
+            writer.write_all(bytes).unwrap();
+            writer.finish().unwrap().1
+        };
+        entry.finish(descriptor).unwrap();
+    }
+    zip.finish().unwrap()
+}

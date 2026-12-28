@@ -29,6 +29,10 @@ mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Sources = BTreeMap<String, String>;
 
+    fn report_imports(src: &str) -> Result<Vec<String>> {
+        lean_imports::parse(src, true)
+    }
+
     fn is_interface(path: &str) -> bool {
         path.starts_with("tools/lean-inspector-interface/") && path.ends_with(".lean")
     }
@@ -180,7 +184,7 @@ mod runtime {
                 .strip_suffix(".lean")
                 .ok_or("invalid scoped path")?
                 .replace('/', ".");
-            let mut imports = lean_imports::report_imports(text)?;
+            let mut imports = report_imports(text)?;
             imports.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             expected.push((name, path, hash(text), imports));
         }
@@ -318,18 +322,12 @@ mod runtime {
 
         #[test]
         fn report_imports_preserve_prelude_and_do_not_change_scope_imports() {
+            assert_eq!(report_imports("module\nprelude\nimport B").unwrap(), ["B"]);
             assert_eq!(
-                lean_imports::report_imports("module\nprelude\nimport B").unwrap(),
-                ["B"]
-            );
-            assert_eq!(
-                lean_imports::report_imports("import Init\nimport B").unwrap(),
+                report_imports("import Init\nimport B").unwrap(),
                 ["Init", "B"]
             );
-            assert_eq!(
-                lean_imports::report_imports("import B").unwrap(),
-                ["Init", "B"]
-            );
+            assert_eq!(report_imports("import B").unwrap(), ["Init", "B"]);
             assert_eq!(lean_imports::imports("import B").unwrap(), ["B"]);
         }
 

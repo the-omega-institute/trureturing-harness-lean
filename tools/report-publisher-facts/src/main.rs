@@ -13,6 +13,8 @@ mod inputs;
 mod inspector_directory;
 #[path = "../../compiled-judge-runtime/src/inspector_material.rs"]
 mod inspector_material;
+#[path = "../../compiled-judge-runtime/src/inspector_origin.rs"]
+mod inspector_origin;
 #[path = "../../compiled-judge-runtime/src/inspector_rows.rs"]
 mod inspector_rows;
 #[path = "../../compiled-judge-runtime/src/lane_distribution.rs"]

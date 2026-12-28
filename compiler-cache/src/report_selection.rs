@@ -300,23 +300,25 @@ pub mod runtime {
         pub configs: Vec<String>,
     }
 
-    enum Selection<'a> {
-        Batch(&'a mut Option<BatchInputs>),
-        Modules,
+    // A compiler execution checks producers before modules. Inspector does
+    // so afterwards and only a batch records a producer fingerprint.
+    pub(crate) enum Request<'a> {
+        Compiler { require_execution: bool },
         Inspector,
-        Execution,
+        Batch(&'a mut Option<BatchInputs>),
     }
 
-    pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
-        Ok(registered(Path::new("."), Selection::Modules)?.map(|inputs| inputs.modules))
+    impl Default for Request<'_> {
+        fn default() -> Self {
+            Self::Compiler {
+                require_execution: false,
+            }
+        }
     }
+
     pub(crate) fn inspector_inputs() -> Result<Inputs> {
-        registered(Path::new("."), Selection::Inspector)?
+        registered(Path::new("."), Request::Inspector)?
             .ok_or_else(|| "missing report registration".into())
-    }
-    pub(crate) fn require_execution() -> Result<()> {
-        registered(Path::new("."), Selection::Execution)?.ok_or("missing report registration")?;
-        Ok(())
     }
     pub(crate) struct BatchInputs {
         pub dependencies: BTreeSet<String>,
@@ -337,7 +339,7 @@ pub mod runtime {
                 value.sort_all_objects();
                 let mut bytes = serde_json::to_vec(&value)?;
                 bytes.push(b'\n');
-                crate::source_graph::runtime::digest(bytes.as_slice())?
+                crate::observer_io::digest(bytes.as_slice())?
             } else {
                 let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
                 let dir = directory(root, parent)?.ok_or("missing producer directory")?;
@@ -346,7 +348,7 @@ pub mod runtime {
                 if !file.metadata()?.is_file() {
                     return Err(format!("unsafe registered input {path}").into());
                 }
-                crate::source_graph::runtime::digest(file)?
+                crate::observer_io::digest(file)?
             };
             overall.update(path.as_bytes());
             overall.update(b"\0");
@@ -359,11 +361,11 @@ pub mod runtime {
     pub(crate) fn batch_inputs(path: &Path) -> Result<BatchInputs> {
         let owner = path.canonicalize()?;
         let mut snapshot = None;
-        registered(&owner, Selection::Batch(&mut snapshot))?;
+        registered(&owner, Request::Batch(&mut snapshot))?;
         snapshot.ok_or_else(|| "missing report registration".into())
     }
 
-    fn registered(path: &Path, selection: Selection<'_>) -> Result<Option<Inputs>> {
+    pub(crate) fn registered(path: &Path, request: Request<'_>) -> Result<Option<Inputs>> {
         let root = File::open(path)?;
         match file_type(&root, MANIFEST)? {
             None => return Ok(None),
@@ -380,7 +382,8 @@ pub mod runtime {
             return Err("invalid declaration file".into());
         }
         let mut document = Vec::new();
-        let data: Manifest = if matches!(selection, Selection::Batch(_)) {
+        let batch = matches!(request, Request::Batch(_));
+        let data: Manifest = if batch {
             let mut file = file;
             file.read_to_end(&mut document)?;
             serde_json::from_slice(&document)?
@@ -388,8 +391,13 @@ pub mod runtime {
             serde_json::from_reader(std::io::BufReader::new(file))?
         };
         let report = &data.producer_scopes.lean_report;
-        let batch = matches!(selection, Selection::Batch(_));
-        let inspector = matches!(selection, Selection::Inspector | Selection::Batch(_));
+        let inspector = matches!(request, Request::Inspector | Request::Batch(_));
+        let require_execution = matches!(
+            request,
+            Request::Compiler {
+                require_execution: true
+            }
+        );
         let anchored = report.required(MANIFEST) && report.required(LOADER);
         if data.schema_version != 1 || (!inspector && !anchored) {
             return Err("invalid report declaration or producer registrations".into());
@@ -430,7 +438,7 @@ pub mod runtime {
                 return Err("unsupported report execution contract".into());
             }
             Some(configs)
-        } else if matches!(selection, Selection::Execution) {
+        } else if require_execution {
             return Err("missing report execution contract".into());
         } else {
             None
@@ -464,7 +472,7 @@ pub mod runtime {
             };
         // Existing execution readers check producer paths first. Lake
         // constructs the registered module set before the producer walk.
-        if matches!(selection, Selection::Execution) {
+        if require_execution {
             validate_inputs(&mut configs)?;
         }
         let mut modules = BTreeMap::new();
@@ -487,7 +495,7 @@ pub mod runtime {
         }
         if inspector {
             let (producer, sources, deps) = validate_inputs(&mut configs)?;
-            if let Selection::Batch(result) = selection {
+            if let Request::Batch(result) = request {
                 *result = Some(BatchInputs {
                     dependencies: deps.into_iter().chain(modules.values().cloned()).collect(),
                     fingerprint: fingerprint(

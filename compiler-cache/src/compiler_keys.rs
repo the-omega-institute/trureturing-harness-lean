@@ -438,8 +438,25 @@ pub mod runtime {
         })
     }
 
+    fn report_modules() -> Result<Option<Selection>> {
+        use crate::report_selection::runtime::{Request, registered};
+        Ok(registered(Path::new("."), Request::default())?.map(|inputs| inputs.modules))
+    }
+
+    pub(crate) fn require_execution() -> Result<()> {
+        use crate::report_selection::runtime::{Request, registered};
+        registered(
+            Path::new("."),
+            Request::Compiler {
+                require_execution: true,
+            },
+        )?
+        .ok_or("missing report registration")?;
+        Ok(())
+    }
+
     pub(crate) fn checkout_reports(targets: Value) -> Result<Rows> {
-        let reported = crate::report_selection::runtime::modules()?.unwrap_or_default();
+        let reported = report_modules()?.unwrap_or_default();
         let mut req = Checkout {
             targets: serde_json::from_value(targets)?,
             requested: None,
@@ -452,7 +469,7 @@ pub mod runtime {
     pub fn checkout(file: &std::ffi::OsStr) -> ExitCode {
         let result = (|| -> Result<Value> {
             let mut req: Checkout = serde_json::from_slice(&fs::read(file)?)?;
-            let reported = crate::report_selection::runtime::modules()?.unwrap_or_default();
+            let reported = report_modules()?.unwrap_or_default();
             let mut scope = resolve_scope(&mut req, &reported)?;
             for name in reported.keys() {
                 let row = req.targets.get_mut(name).ok_or("missing report row")?;
@@ -507,7 +524,7 @@ pub mod runtime {
             None
         };
         let with_reports = || -> Result<Option<Value>> {
-            let Some(reported) = crate::report_selection::runtime::modules()? else {
+            let Some(reported) = report_modules()? else {
                 return Ok(None);
             };
             if reported.is_empty() {

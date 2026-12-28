@@ -40,6 +40,21 @@ Verus checks the production decisions for retry eligibility, publication
 identity, resume ordering and ancestry given the observed inputs. Git, GitHub,
 JSON decoding, digest computation and file operations are outside the proofs.
 
+## Report worker companion
+
+The locked compiler build produces `trureturing-report-companion` from the same
+Rust command selector as the publisher. Compiler CI stages it under the name
+`trureturing-compiler-publication` in a separate directory. The compiler archive
+keeps the full publisher. Use the staged companion when assembling the worker.
+
+The companion accepts `inspector-prepare ROOT`, `inspector-batch REQUEST`
+and `inspector-materials-stream SPOOL`. The remaining commands read JSON on stdin.
+`report-facet-members` writes the Lake membership document,
+`pack-report-shard` preserves structured errors, and `report-observed-receipts`
+returns the original owner indices. An unsupported receipt returns status 2
+with the rolling-reader diagnostic. An unknown command returns status 1 with
+the existing usage message. Callers must preserve other failures.
+
 ## Report source selection
 
 Run `trureturing-compiler-publication pin-report-phase backlog` to drain an

@@ -4,6 +4,8 @@ use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
+#[cfg(not(verus_keep_ghost))]
+use sha2::{Digest, Sha256};
 
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -65,6 +67,39 @@ pub(crate) fn wire_json(value: &impl serde::Serialize) -> Result<String> {
         }
     }
     Ok(encoded)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn fingerprint(value: &Value) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(wire_json(value)?)))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn digest(mut reader: impl std::io::Read) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut reader, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
+#[cfg(not(verus_keep_ghost))]
+impl Scratch {
+    pub(crate) fn named(parent: &std::path::Path, prefix: &str) -> Result<Self> {
+        let path = parent.join(format!("{prefix}-{}", std::process::id()));
+        Ok(Self::create(&path)?)
+    }
+    pub(crate) fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
+        Ok(Self(path.to_owned()))
+    }
+}
+#[cfg(not(verus_keep_ghost))]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 // Both Report paths send already-built inputs to Lake. Every requested

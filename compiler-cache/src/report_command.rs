@@ -78,8 +78,8 @@ pub(crate) fn single<T>(args: &[T]) -> Result<&T, usize> {
 pub(crate) mod runtime {
     use super::{Route, select};
     use crate::{
-        Result, compiler_receipts, finish, inspector_batch, inspector_materials, inspector_prepare,
-        observer_io, report_shard_pack, request, unsupported,
+        Result, finish, inspector_batch, inspector_materials, inspector_prepare, observer_io,
+        receipt_selection, report_shard_pack, request, unsupported,
     };
     use serde_json::Value;
     use std::{ffi::OsString, io, process::ExitCode};
@@ -100,8 +100,8 @@ pub(crate) mod runtime {
 
     fn observed() -> Result<Value> {
         let (units, entries, physical) = request()?;
-        let rows = compiler_receipts::runtime::observed(units, entries, physical)?;
-        compiler_receipts::observed_response(rows).or_else(unsupported)
+        let rows = receipt_selection::runtime::observed(units, entries, physical)?;
+        receipt_selection::observed_response(rows).or_else(unsupported)
     }
 
     pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {

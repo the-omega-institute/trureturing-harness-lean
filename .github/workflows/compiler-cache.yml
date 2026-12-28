@@ -61,6 +61,26 @@ jobs:
             cargo test --locked --all-targets
           )
           python3 -B compiler-cache/tests/admission.py "$CHRONO_CACHE" compiler-cache/target/release/trureturing-compiler-cache
+      - name: Exercise the release companion under its worker name
+        env:
+          PACKAGE_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          stage="$RUNNER_TEMP/report-companion"
+          mkdir "$stage"
+          export REPORT_COMPANION="$stage/trureturing-compiler-publication"
+          test "$(git rev-parse HEAD)" = "$PACKAGE_SOURCE"
+          printf '%s\n' "$PACKAGE_SOURCE" > "$stage/SOURCE_COMMIT"
+          cd compiler-cache
+          install -m 755 target/release/trureturing-report-companion "$REPORT_COMPANION"
+          cmp target/release/trureturing-report-companion "$REPORT_COMPANION"
+          cp target/release/trureturing-report-companion.d "$stage/"
+          shasum -a 256 "$REPORT_COMPANION"
+          set -o pipefail
+          cargo test --locked --test publication -- --ignored --exact installed_report_companion \
+            | tee "$RUNNER_TEMP/installed-report-test.log"
+          grep -Fqx 'test installed_report_companion ... ok' "$RUNNER_TEMP/installed-report-test.log"
+          cargo test --locked --test compiler_checkout -- --report-companion "$REPORT_COMPANION"
+          tar -czf "$RUNNER_TEMP/report-companion.tar.gz" -C "$stage" SOURCE_COMMIT trureturing-compiler-publication trureturing-report-companion.d
       - name: Verify the production compiler and report entry points
         if: matrix.runner != 'ubuntu-24.04-arm'
         run: |
@@ -157,5 +177,11 @@ jobs:
         with:
           name: trureturing-compiler-cache-${{ matrix.runner }}
           path: ${{ runner.temp }}/trureturing-compiler-cache-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trureturing-report-companion-${{ matrix.runner }}
+          path: ${{ runner.temp }}/report-companion.tar.gz
           if-no-files-found: error
           retention-days: 3

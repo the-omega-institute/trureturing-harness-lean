@@ -147,13 +147,13 @@ pub(crate) mod runtime {
     use crate::{
         inspector_child::{optional, phase_with},
         inspector_rows::canonical_bytes,
+        observer_io::digest,
         observer_io::{catch_file_limit, close_file, ready},
         publication_policy::equal_bytes,
         report_command::runtime::operand,
         report_glob::matches_glob,
         report_selection::runtime::{Inputs, directory, inspector_inputs},
         report_shard_verify::runtime::io_message,
-        source_graph::runtime::digest,
         utility_workspace::runtime::workspace,
     };
     use rustix::{

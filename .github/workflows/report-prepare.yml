@@ -6,6 +6,7 @@ on:
       - 'tools/report-prepare/**'
       - '.config/mise/conf.d/**'
       - 'tools/compiled-judge-runtime/src/inspector_rows.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_origin.rs'
       - 'tools/compiled-judge-runtime/src/inspector_material.rs'
       - 'tools/compiled-judge-runtime/src/inspector_directory.rs'
   push:
@@ -15,6 +16,7 @@ on:
       - 'tools/report-prepare/**'
       - '.config/mise/conf.d/**'
       - 'tools/compiled-judge-runtime/src/inspector_rows.rs'
+      - 'tools/compiled-judge-runtime/src/inspector_origin.rs'
       - 'tools/compiled-judge-runtime/src/inspector_material.rs'
       - 'tools/compiled-judge-runtime/src/inspector_directory.rs'
 permissions:

@@ -64,7 +64,6 @@ pub mod runtime {
     use flate2::read::GzDecoder;
     use serde::Deserialize;
     use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
     use std::{
         collections::{BTreeMap, BTreeSet},
         env,
@@ -174,11 +173,7 @@ pub mod runtime {
             && path.file_name().is_some_and(|v| v != "lakefile.lean")
     }
 
-    pub(crate) fn digest(mut reader: impl io::Read) -> Result<String> {
-        let mut hash = Sha256::new();
-        io::copy(&mut reader, &mut hash)?;
-        Ok(format!("{:x}", hash.finalize()))
-    }
+    pub(crate) use crate::observer_io::digest;
 
     pub(crate) fn installed(root: &Path, p: &Path) -> Result<()> {
         clean_path(p)?;

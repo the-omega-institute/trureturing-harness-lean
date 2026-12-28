@@ -62,45 +62,6 @@ fn report_member(input: &[u8], published: &[u8], group: &[u8], owner: &[u8]) -> 
     !input.is_empty() && equal_bytes(input, published) && equal_bytes(group, owner)
 }
 
-// Match the dot-separated ASCII names that the Report reader restores.
-// Shard names also allow digits and hyphens at the start of a component.
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (name.len() > 0 && name@[name.len() as int - 1] != 46 &&
-        forall|j: int| 0 <= j < name.len() ==> (
-            65 <= (#[trigger] name@[j]) <= 90 || 97 <= name@[j] <= 122 ||
-            48 <= name@[j] <= 57 || name@[j] == 45 || name@[j] == 95 ||
-            (name@[j] == 46 && j > 0 && name@[j - 1] != 46)
-        )),
-))]
-fn shard_name(name: &[u8]) -> bool {
-    if name.is_empty() || name[name.len() - 1] == ('.' as u8) {
-        return false;
-    }
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= name.len(), name.len() > 0, name@[name.len() as int - 1] != 46,
-            forall|j: int| 0 <= j < i ==> (
-                65 <= (#[trigger] name@[j]) <= 90 || 97 <= name@[j] <= 122 ||
-                48 <= name@[j] <= 57 || name@[j] == 45 || name@[j] == 95 ||
-                (name@[j] == 46 && j > 0 && name@[j - 1] != 46)
-            ),
-        decreases name.len() - i,
-    ))]
-    while i < name.len() {
-        let b = name[i];
-        let component = (('A' as u8) <= b && b <= ('Z' as u8))
-            || (('a' as u8) <= b && b <= ('z' as u8))
-            || (('0' as u8) <= b && b <= ('9' as u8))
-            || b == ('-' as u8)
-            || b == ('_' as u8);
-        if !(component || (b == ('.' as u8) && i > 0 && name[i - 1] != ('.' as u8))) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 #[path = "../../tools/compiled-judge-runtime/src/lane_distribution.rs"]
 mod lane_distribution;
 
@@ -193,9 +154,7 @@ pub mod runtime {
         confirmed: BTreeSet<String>,
     }
 
-    pub(crate) fn valid_name(name: &str) -> bool {
-        super::shard_name(name.as_bytes())
-    }
+    pub(crate) use crate::publication_bytes::valid_name;
 
     fn estimates(req: &Request) -> Result<Sizes> {
         let mut sizes = Sizes::new();

@@ -386,8 +386,17 @@ fn module_promotion_requires_a_matching_final_record_for_the_summary() {
     }
 }
 
+const COMPANION: &str = env!("CARGO_BIN_EXE_trureturing-report-companion");
+const PUBLISHER: &str = env!("CARGO_BIN_EXE_trureturing-compiler-publication");
+const USAGE: &str =
+    "usage: trureturing-compiler-publication checkout|environment|recheck|release|compiler";
+
 fn run(command: &str, paths: &[&Path], request: &Value) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+    run_json(PUBLISHER, command, paths, request)
+}
+
+fn run_json(program: &str, command: &str, paths: &[&Path], request: &Value) -> Output {
+    let mut child = Command::new(program)
         .arg(command)
         .args(paths)
         .stdin(Stdio::piped())
@@ -417,12 +426,18 @@ fn rejects(output: Output, code: i32, reason: &str) {
 
 #[test]
 fn observed_report_receipts_keep_owners_and_distinguish_invalid_requests() {
-    let read = |request: &Value| run("report-observed-receipts", &[], request);
+    for program in [PUBLISHER, COMPANION] {
+        receipt_contract(program);
+    }
+}
+
+fn receipt_contract(program: &str) {
+    let read = |request: &Value| run_json(program, "report-observed-receipts", &[], request);
     let units = json!({"U": {"deps": [], "members": ["A", "B"]}});
     let cache = json!({"U": {"sha256": "cached", "bytes": 8}});
     let part = |asset: &str, member: &str, size: u64| {
         json!({"asset":asset, "version":"v", "members":[member],
-               "origins":{"U":["U", "physical", size]}})
+           "origins":{"U":["U", "physical", size]}})
     };
     let owners = [part("z", "A", 4), part("a", "B", 4)];
     let good = json!([units, cache, owners]);
@@ -463,7 +478,79 @@ fn observed_report_receipts_keep_owners_and_distinguish_invalid_requests() {
 }
 
 #[test]
+fn companion_rejects_publisher_operations_before_reading_inputs() {
+    reject_compiler_operations(COMPANION);
+}
+
+#[test]
+#[ignore = "uses the release executable staged for the Report worker"]
+fn installed_report_companion() {
+    let path = std::env::var("REPORT_COMPANION").unwrap();
+    let binary = Path::new(&path);
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = binary.symlink_metadata().unwrap();
+    assert!(binary.is_absolute() && metadata.is_file());
+    assert_eq!(metadata.permissions().mode() & 0o7777, 0o755);
+    assert_eq!(
+        binary.file_name().unwrap(),
+        "trureturing-compiler-publication"
+    );
+    reject_compiler_operations(&path);
+    argument_contract(&path);
+    member_contract(&path);
+    receipt_contract(&path);
+    statement_contract(&path);
+    stream_errors(&path);
+    packer_errors(&path);
+}
+
+fn reject_compiler_operations(program: &str) {
+    for args in [
+        &["checkout", ".", "version", "A", "admission"][..],
+        &["release"],
+        &["compiler", "index", "plan"],
+        &["pin-compiler"],
+        &["follow-compiler-plan", "unused"],
+        &["compiler-published", "unused"],
+        &["require-compiler-release", "unused"],
+        &["confirm-report", "unused"],
+        &["report-utility-workspace", "--targets", "A"],
+    ] {
+        use std::time::{Duration, Instant};
+        let mut child = Command::new(program)
+            .env_clear()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Leave the pipe open without supplying a request or EOF.
+        let _writer = child.stdin.take().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("companion did not reject {args:?} with stdin open");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_eq!(out.stderr, format!("{USAGE}\n").as_bytes(), "{args:?}");
+    }
+}
+
+#[test]
 fn report_command_arguments_preserve_diagnostics_and_phase_order() {
+    for program in [PUBLISHER, COMPANION] {
+        argument_contract(program);
+    }
+}
+
+fn argument_contract(program: &str) {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
@@ -471,7 +558,7 @@ fn report_command_arguments_preserve_diagnostics_and_phase_order() {
     fs::create_dir(&root).unwrap();
     let log = root.join("phases");
     let check = |command: &OsStr, args: &[&str], code: i32, message: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        let out = Command::new(program)
             .env_clear()
             .current_dir(&root)
             .env("STRATALINT_INSPECTOR_PHASES", "phases")
@@ -483,16 +570,14 @@ fn report_command_arguments_preserve_diagnostics_and_phase_order() {
         assert!(out.stdout.is_empty(), "{out:?}");
         assert_eq!(out.stderr, format!("{message}\n").as_bytes());
     };
-    let usage =
-        "usage: trureturing-compiler-publication checkout|environment|recheck|release|compiler";
     for name in [
         "report-facet-members",
         "pack-report-shard",
         "report-observed-receipts",
     ] {
-        check(OsStr::new(name), &["extra"], 1, usage);
+        check(OsStr::new(name), &["extra"], 1, USAGE);
     }
-    check(OsStr::from_bytes(b"inspector-batch\xff"), &[], 1, usage);
+    check(OsStr::from_bytes(b"inspector-batch\xff"), &[], 1, USAGE);
     for args in [&[][..], &["one", "two"]] {
         check(
             OsStr::new("inspector-materials-stream"),
@@ -552,7 +637,7 @@ fn report_command_arguments_preserve_diagnostics_and_phase_order() {
     // Two simultaneous children append to the same caller-owned file.
     // An unavailable log must never replace the original refusal.
     let batch = |file: &Path| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("STRATALINT_INSPECTOR_PHASES", file)
             .arg("inspector-batch")
@@ -595,6 +680,12 @@ fn report_command_arguments_preserve_diagnostics_and_phase_order() {
 
 #[test]
 fn inspector_materials_acknowledge_only_committed_statements() {
+    for program in [PUBLISHER, COMPANION] {
+        statement_contract(program);
+    }
+}
+
+fn statement_contract(program: &str) {
     use std::io::{BufRead, BufReader, Read};
     let root = std::env::temp_dir().join(format!("statement-{}", uuid::Uuid::new_v4()));
     let spool = root.join("spool");
@@ -603,7 +694,7 @@ fn inspector_materials_acknowledge_only_committed_statements() {
     let second = spool.join("1.statement.gz");
     fs::write(&second, b"prior").unwrap();
     let start = || {
-        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+        Command::new(program)
             .env_clear()
             .env("PATH", &root)
             .arg("inspector-materials-stream")
@@ -689,6 +780,12 @@ fn inspector_materials_acknowledge_only_committed_statements() {
 
 #[test]
 fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin() {
+    for program in [PUBLISHER, COMPANION] {
+        stream_errors(program);
+    }
+}
+
+fn stream_errors(program: &str) {
     use std::io::Read;
     use std::net::Shutdown;
     use std::os::fd::OwnedFd;
@@ -698,7 +795,7 @@ fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin(
     fs::create_dir(&root).unwrap();
     let spool = root.join("spool");
     let writer = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+        let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("PATH", &root)
             .arg("inspector-materials-stream")
@@ -804,6 +901,12 @@ fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin(
 
 #[test]
 fn report_packer_keeps_the_zip_cause_and_prior_output() {
+    for program in [PUBLISHER, COMPANION] {
+        packer_errors(program);
+    }
+}
+
+fn packer_errors(program: &str) {
     let root = std::env::temp_dir().join(format!("zip-cause-{}", uuid::Uuid::new_v4()));
     let modules = root.join(".lake/build/lean-inspector/modules");
     fs::create_dir_all(&modules).unwrap();
@@ -822,7 +925,7 @@ fn report_packer_keeps_the_zip_cause_and_prior_output() {
         "modules":{"A":{"source":"A.lean","build":"build","report":true}}
     });
     let invoke = |req: &Value| {
-        let result = run("pack-report-shard", &[], req);
+        let result = run_json(program, "pack-report-shard", &[], req);
         assert_eq!(result.status.code(), Some(1));
         assert_eq!(result.stderr, b"invalid report ZIP for A\n");
         assert_eq!(fs::read(&out).unwrap(), b"prior");
@@ -834,7 +937,7 @@ fn report_packer_keeps_the_zip_cause_and_prior_output() {
     let trace = modules.join("A.zip.trace");
     let saved = fs::read(&trace).unwrap();
     fs::write(&trace, [0xff]).unwrap();
-    let invalid = run("pack-report-shard", &[], &req);
+    let invalid = run_json(program, "pack-report-shard", &[], &req);
     assert_eq!(invalid.status.code(), Some(1));
     assert_eq!(invalid.stdout, b"{\"trace_bytes\":[255]}\n");
     assert_eq!(fs::read(&out).unwrap(), b"prior");
@@ -857,7 +960,13 @@ fn report_packer_keeps_the_zip_cause_and_prior_output() {
 
 #[test]
 fn lake_members_match_the_prebuilt_report_request() {
-    let members = |request: Value| run("report-facet-members", &[], &request);
+    for program in [PUBLISHER, COMPANION] {
+        member_contract(program);
+    }
+}
+
+fn member_contract(program: &str) {
+    let members = |request: Value| run_json(program, "report-facet-members", &[], &request);
     let check = |request, expected: &[u8]| {
         let out = members(request);
         assert!(out.status.success(), "{out:?}");

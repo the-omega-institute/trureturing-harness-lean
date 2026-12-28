@@ -674,7 +674,30 @@ mod runtime {
             bind(&row)?;
             return Ok((row, None));
         };
-        let mut input = &raw[start..];
+        let (evidence, input) = template(&raw[start..]).map_err(InvalidTemplate)?;
+        let projected = [&raw[..start], input].concat();
+        let row = checked(&projected)?;
+        bind(&row)?;
+        if row.get("information_templates").is_some() {
+            return Err("duplicate template evidence".into());
+        }
+        Ok((row, Some(evidence)))
+    }
+
+    // A failed projection happens before the row checks. Preserve the
+    // original reader diagnostic and let the packer identify this boundary.
+    #[derive(Debug)]
+    pub(crate) struct InvalidTemplate(Box<dyn std::error::Error>);
+
+    impl std::fmt::Display for InvalidTemplate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.0, f)
+        }
+    }
+
+    impl std::error::Error for InvalidTemplate {}
+
+    fn template(mut input: &[u8]) -> Result<(&[u8], &[u8])> {
         take(&mut input, br#", "information_templates": "#)?;
         let evidence = input;
         take(&mut input, br#"{"inventory": "#)?;
@@ -685,13 +708,7 @@ mod runtime {
         template_list(&mut input)?;
         take(&mut input, br#", "schema_version": 1}"#)?;
         let evidence = &evidence[..evidence.len() - input.len()];
-        let projected = [&raw[..start], input].concat();
-        let row = checked(&projected)?;
-        bind(&row)?;
-        if row.get("information_templates").is_some() {
-            return Err("duplicate template evidence".into());
-        }
-        Ok((row, Some(evidence)))
+        Ok((evidence, input))
     }
 
     // Walk the exact canonical path. A matching field inside a string,

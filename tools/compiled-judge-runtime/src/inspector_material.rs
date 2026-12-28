@@ -34,7 +34,7 @@ fn pending_bytes(end: usize, valid: usize, incomplete: bool, eof: bool) -> Optio
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::validate;
+pub(crate) use runtime::{identities, validate};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -98,18 +98,19 @@ mod runtime {
     ) -> Result<()> {
         let address = field(declaration, "type_sha256")?;
         let statement = field(declaration, "statement_id")?;
-        let (raw, canonical) = identities(reader, module_path, declaration)?;
+        let (raw, canonical, _) = identities(reader, module_path, declaration)?;
         if !identities_match(raw == address, canonical == statement) {
             return Err("material or declaration identity mismatch".into());
         }
         Ok(())
     }
 
-    fn identities(
+    pub(crate) fn identities(
         reader: &mut impl Read,
         module_path: &str,
         declaration: &Value,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, u64)> {
+        let mut length = 0u64;
         let mut raw = Sha256::new_with_prefix(b"trureturing:statement:v1\0");
         let mut canonical = raw.clone();
         canonical.update(br#"{"declaration_name_key": ""#);
@@ -128,6 +129,9 @@ mod runtime {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 other => other?,
             };
+            length = length
+                .checked_add(count as u64)
+                .ok_or("statement size overflow")?;
             let end = carry + count;
             raw.update(&buffer[carry..end]);
             match std::str::from_utf8(&buffer[..end]) {
@@ -151,6 +155,7 @@ mod runtime {
         Ok((
             format!("sha256:{:x}", raw.finalize()),
             format!("sha256:{:x}", canonical.finalize()),
+            length,
         ))
     }
 }

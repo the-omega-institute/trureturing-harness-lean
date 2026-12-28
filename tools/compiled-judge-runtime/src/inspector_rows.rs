@@ -260,7 +260,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == (expected@ == actual@)))]
-fn equal_bytes(expected: &[u8], actual: &[u8]) -> bool {
+pub(crate) fn equal_bytes(expected: &[u8], actual: &[u8]) -> bool {
     if expected.len() != actual.len() {
         return false;
     }
@@ -403,7 +403,7 @@ mod runtime {
     // through serde_json's default float parser before comparing the report.
     // The offset can be wrong for a rejected input. Never write the token
     // back into the decoded row used for module diagnostics.
-    fn encode(value: &Value, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn encode(value: &Value, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         match value {
             Value::Array(items) => {
                 out.push(b'[');
@@ -713,23 +713,13 @@ mod runtime {
         })
     }
 
-    pub(crate) fn check_origin(
-        origin: &Value,
+    pub(crate) fn check_projection(
+        projection: &Value,
         name: &Value,
-        raw: &[u8],
+        origin_fields: bool,
     ) -> std::result::Result<(), super::OriginError> {
-        let projection = &origin["input_projection"];
         let inputs = projection_header(
-            exact(
-                origin,
-                &[
-                    "module",
-                    "report_sha256",
-                    "input_projection",
-                    "producer_sources_sha256",
-                    "inspector_executable_sha256",
-                ],
-            ),
+            origin_fields,
             exact(projection, &["schema", "module", "inputs"]),
             projection["schema"] == PROJECTION,
             &projection["module"] == name,
@@ -750,7 +740,28 @@ mod runtime {
                 fresh: seen.insert(key),
             };
             (seen, facts)
-        })?;
+        })
+    }
+
+    pub(crate) fn check_origin(
+        origin: &Value,
+        name: &Value,
+        raw: &[u8],
+    ) -> std::result::Result<(), super::OriginError> {
+        check_projection(
+            &origin["input_projection"],
+            name,
+            exact(
+                origin,
+                &[
+                    "module",
+                    "report_sha256",
+                    "input_projection",
+                    "producer_sources_sha256",
+                    "inspector_executable_sha256",
+                ],
+            ),
+        )?;
         if !bound_origin(
             &origin["module"] == name,
             origin["report_sha256"] == format!("{:x}", Sha256::digest(raw)),
@@ -832,7 +843,7 @@ mod runtime {
 
     // Walk the exact canonical path. A matching field inside a string,
     // declaration, or unrelated object must never be projected out.
-    fn template_start(raw: &[u8]) -> Option<usize> {
+    pub(crate) fn template_start(raw: &[u8]) -> Option<usize> {
         use serde::de::IgnoredAny;
         fn skip(input: &[u8]) -> Option<&[u8]> {
             let mut iter = serde_json::Deserializer::from_slice(input).into_iter::<IgnoredAny>();

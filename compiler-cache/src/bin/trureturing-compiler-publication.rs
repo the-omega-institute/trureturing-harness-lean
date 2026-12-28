@@ -51,16 +51,30 @@ mod compiler_pin;
 mod compiler_ready;
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
+#[path = "../inspector_batch.rs"]
+mod inspector_batch;
+#[path = "../inspector_child.rs"]
+mod inspector_child;
+#[path = "../inspector_chunk.rs"]
+mod inspector_chunk;
+#[path = "../inspector_compact.rs"]
+mod inspector_compact;
 #[path = "../../../tools/compiled-judge-runtime/src/inspector_directory.rs"]
 mod inspector_directory;
 #[path = "../../../tools/compiled-judge-runtime/src/inspector_material.rs"]
 mod inspector_material;
 #[path = "../inspector_materials.rs"]
 mod inspector_materials;
+#[path = "../inspector_module.rs"]
+mod inspector_module;
 #[path = "../inspector_prepare.rs"]
 mod inspector_prepare;
 #[path = "../../../tools/compiled-judge-runtime/src/inspector_rows.rs"]
 mod inspector_rows;
+#[path = "../inspector_spool.rs"]
+mod inspector_spool;
+#[path = "../inspector_zip.rs"]
+mod inspector_zip;
 #[path = "../pin_selection.rs"]
 mod pin_selection;
 #[path = "../pin_transport.rs"]
@@ -192,6 +206,10 @@ mod staged_compiler_fixtures;
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/compiler_checkout.rs"]
 mod compiler_checkout_fixtures;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../../tests/fixtures/inspector.rs"]
+mod inspector_fixtures;
 
 #[cfg(verus_keep_ghost)]
 #[path = "../../tests/fixtures/worker.rs"]
@@ -805,6 +823,9 @@ fn main() -> ExitCode {
         };
     }
     if let [command, source] = args.as_slice() {
+        if command == "inspector-batch" {
+            return inspector_batch::runtime::run(source);
+        }
         if command == "inspector-prepare" {
             return inspector_prepare::runtime::run(source);
         }

@@ -28,6 +28,15 @@ fn append_first<T>(mut ordered: Vec<T>, path: T, first: bool) -> Vec<T> {
     ordered
 }
 
+// The Inspector's glob lists files. A directory link is neither a file
+// nor a directory that the walker may enter. Literal links still fail.
+#[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
+    skip == (batch && glob && link && directory)
+))]
+fn skip_link(batch: bool, glob: bool, link: bool, directory: bool) -> bool {
+    batch && glob && link && directory
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -153,8 +162,14 @@ pub mod runtime {
         }
     }
 
-    fn add(found: &mut BTreeSet<String>, path: String, kind: FileType) -> Result<()> {
+    fn add(found: &mut BTreeSet<String>, path: String, kind: FileType, batch: bool) -> Result<()> {
         matches_glob(&path, "")?;
+        if batch && kind == FileType::Symlink {
+            return Err(format!(
+                "{MANIFEST}: {path}: registered input must not traverse a symlink"
+            )
+            .into());
+        }
         if kind != FileType::RegularFile {
             return Err(format!("unsafe registered input {path}").into());
         }
@@ -188,6 +203,7 @@ pub mod runtime {
             prefix: &str,
             pattern: &str,
             found: &mut BTreeSet<String>,
+            batch: bool,
         ) -> Result<()> {
             for entry in Dir::read_from(dir)? {
                 let entry = entry?;
@@ -206,15 +222,23 @@ pub mod runtime {
                 if kind == FileType::Directory {
                     if !self.excluded(&format!("{path}/"))? {
                         let next = File::from(fs::openat(dir, name, DIRECTORY, Mode::empty())?);
-                        self.walk(&next, &path, pattern, found)?;
+                        self.walk(&next, &path, pattern, found, batch)?;
                     }
                 } else if matches_glob(pattern, &path)? && !self.excluded(&path)? {
-                    add(found, path, kind)?;
+                    let link = kind == FileType::Symlink;
+                    let directory = batch
+                        && link
+                        && fs::statat(dir, name, AtFlags::empty()).is_ok_and(|s| {
+                            FileType::from_raw_mode(s.st_mode) == FileType::Directory
+                        });
+                    if !skip_link(batch, true, link, directory) {
+                        add(found, path, kind, batch)?;
+                    }
                 }
             }
             Ok(())
         }
-        fn expand(&self, root: &File) -> Result<Vec<String>> {
+        fn expand(&self, root: &File, batch: bool) -> Result<Vec<String>> {
             let mut result = Vec::new();
             let mut seen = BTreeSet::new();
             for item in &self.include {
@@ -223,13 +247,22 @@ pub mod runtime {
                 if let Some((literal, _)) = pattern.split_once('*') {
                     let prefix = literal.rsplit_once('/').map_or("", |(d, _)| d);
                     if let Some(dir) = directory(root, prefix)? {
-                        self.walk(&dir, prefix, pattern, &mut found)?;
+                        self.walk(&dir, prefix, pattern, &mut found, batch)?;
                     }
                 } else if !self.excluded(pattern)? {
+                    // A missing optional literal below a directory link was
+                    // never opened. Existing paths still go through NOFOLLOW.
+                    if batch
+                        && item.optional
+                        && fs::statat(root, pattern.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                            .is_err_and(|e| matches!(e, Errno::NOENT | Errno::LOOP | Errno::NOTDIR))
+                    {
+                        continue;
+                    }
                     let (prefix, name) = pattern.rsplit_once('/').unwrap_or(("", pattern));
                     if let Some(dir) = directory(root, prefix)? {
                         if let Some(kind) = file_type(&dir, name)? {
-                            add(&mut found, pattern.clone(), kind)?;
+                            add(&mut found, pattern.clone(), kind, batch)?;
                         }
                     }
                 }
@@ -341,6 +374,7 @@ pub mod runtime {
             serde_json::from_reader(std::io::BufReader::new(file))?
         };
         let report = &data.producer_scopes.lean_report;
+        let batch = matches!(selection, Selection::Batch(_));
         let inspector = matches!(selection, Selection::Inspector | Selection::Batch(_));
         let anchored = report.required(MANIFEST) && report.required(LOADER);
         if data.schema_version != 1 || (!inspector && !anchored) {
@@ -364,7 +398,7 @@ pub mod runtime {
             {
                 return Err("unsupported report execution contract".into());
             }
-            let configs = data.config_inputs.expand(&root)?;
+            let configs = data.config_inputs.expand(&root, batch)?;
             if !configs.iter().any(|path| path == "lean-toolchain")
                 || !exact(&execution.tools, &["lake", "lean"])
                 || !exact(&execution.platform, &["system", "machine"])
@@ -392,18 +426,24 @@ pub mod runtime {
         }
         let validate_inputs =
             |configs: &mut Option<Vec<String>>| -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-                let producer = report.expand(&root)?;
-                let sources = data.inspector_sources.expand(&root)?;
+                let producer = report.expand(&root, batch)?;
+                let sources = data.inspector_sources.expand(&root, batch)?;
                 if configs.is_none() {
-                    *configs = Some(data.config_inputs.expand(&root)?);
+                    *configs = Some(data.config_inputs.expand(&root, batch)?);
                 }
                 let deps = data
                     .dependency_sources
                     .as_ref()
-                    .map(|p| p.expand(&root))
+                    .map(|p| p.expand(&root, batch))
                     .transpose()?
                     .unwrap_or_default();
-                if deps.iter().any(|p| !p.ends_with(".lean")) {
+                if let Some(path) = deps.iter().filter(|p| !p.ends_with(".lean")).min() {
+                    if batch {
+                        return Err(format!(
+                            "{MANIFEST}: {path}: dependency_sources must select Lean source files"
+                        )
+                        .into());
+                    }
                     return Err("non-Lean dependency source".into());
                 }
                 Ok((producer, sources, deps))
@@ -414,7 +454,7 @@ pub mod runtime {
             validate_inputs(&mut configs)?;
         }
         let mut modules = BTreeMap::new();
-        let mut sources = data.report_modules.expand(&root)?;
+        let mut sources = data.report_modules.expand(&root, batch)?;
         if !inspector {
             sources.sort();
         }
@@ -422,6 +462,11 @@ pub mod runtime {
             let stem = path.strip_suffix(".lean");
             let name = stem.unwrap_or_default().replace('/', ".");
             if !unique_module(stem.is_some(), modules.contains_key(&name)) {
+                if batch && modules.contains_key(&name) {
+                    return Err(
+                        format!("{MANIFEST}: {path}: conflicting module name {name}").into(),
+                    );
+                }
                 return Err(format!("invalid or duplicate Lean module {path}").into());
             }
             modules.insert(name, path);

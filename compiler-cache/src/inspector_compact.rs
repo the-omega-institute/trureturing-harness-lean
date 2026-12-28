@@ -26,11 +26,11 @@ fn decimal_index(index: &[u8]) -> bool {
 pub(crate) mod runtime {
     use super::decimal_index;
     use crate::inspector_material::identities;
-    use crate::inspector_rows::{canonical_bytes, equal_bytes};
+    use crate::inspector_rows::{canonical_bytes, encode, equal_bytes, template_start};
     use crate::inspector_zip::Writer;
     use crate::report_shard_verify::runtime::{MATERIALS, RAW, io_message};
     use flate2::bufread::GzDecoder;
-    use serde_json::Value;
+    use serde_json::{Value, value::RawValue};
     use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
     use std::ffi::OsString;
     use std::fs::{self, File};
@@ -297,55 +297,53 @@ pub(crate) mod runtime {
             Ok(())
         }
 
-        fn modules(spool: &Path, modules: &mut [Value]) -> Result<Self> {
+        fn module(spool: &Path, module: &mut Value) -> Result<Self> {
             let mut materials = Self::default();
-            let mut previous = "";
-            for module in modules {
-                const OPTIONAL: &[&str] = &[
-                    "information_registration_errors",
-                    "information_templates",
-                    "utility_refutation",
-                ];
-                keys(
-                    module,
-                    &[
-                        "declarations",
-                        "imports",
-                        "module",
-                        "source_path",
-                        "source_sha256",
-                    ],
-                    OPTIONAL,
-                    "Inspector spool module",
-                )?;
-                if module["module"].as_str().is_none_or(|s| s <= previous)
-                    || !nonempty(&module["source_path"])
-                    || !module["source_sha256"].is_string()
-                {
-                    return Err("Inspector spool module binding is malformed or unordered".into());
-                }
-                if !sorted(&module["imports"]) {
-                    return Err("Inspector spool imports must be sorted and unique strings".into());
-                }
-                evidence(module)?;
-                let source = module["source_path"]
-                    .as_str()
-                    .expect("checked source")
-                    .to_owned();
-                let rows = module["declarations"]
-                    .as_array_mut()
-                    .ok_or("Inspector spool declarations must be an array")?;
-                let mut key = "";
-                for row in rows {
-                    materials.declaration(spool, &source, row, key)?;
-                    key = row["name_key"].as_str().expect("checked key");
-                }
-                module
-                    .as_object_mut()
-                    .expect("module object")
-                    .retain(|_, v| !v.is_null());
-                previous = module["module"].as_str().expect("checked module");
+
+            const OPTIONAL: &[&str] = &[
+                "information_registration_errors",
+                "information_templates",
+                "utility_refutation",
+            ];
+            keys(
+                module,
+                &[
+                    "declarations",
+                    "imports",
+                    "module",
+                    "source_path",
+                    "source_sha256",
+                ],
+                OPTIONAL,
+                "Inspector spool module",
+            )?;
+            if !nonempty(&module["module"])
+                || !nonempty(&module["source_path"])
+                || !module["source_sha256"].is_string()
+            {
+                return Err("Inspector spool module binding is malformed or unordered".into());
             }
+            if !sorted(&module["imports"]) {
+                return Err("Inspector spool imports must be sorted and unique strings".into());
+            }
+            evidence(module)?;
+            let source = module["source_path"]
+                .as_str()
+                .expect("checked source")
+                .to_owned();
+            let rows = module["declarations"]
+                .as_array_mut()
+                .ok_or("Inspector spool declarations must be an array")?;
+            let mut key = "";
+            for row in rows {
+                materials.declaration(spool, &source, row, key)?;
+                key = row["name_key"].as_str().expect("checked key");
+            }
+            module
+                .as_object_mut()
+                .expect("module object")
+                .retain(|_, v| !v.is_null());
+
             let mut actual = BTreeSet::new();
             for entry in fs::read_dir(spool).map_err(|e| io_message(&e, spool))? {
                 let entry = entry?;
@@ -395,21 +393,134 @@ pub(crate) mod runtime {
         })
     }
 
-    // The batch already owns a private per-row directory. Only the completed
-    // outer ZIP will be renamed into the caller's pending path.
-    pub(crate) fn compact(row: Value, spool: &Path, dir: &Path) -> Result<()> {
-        let started = Instant::now();
-        let mut modules = [row];
-        let materials = Materials::modules(spool, &mut modules)?;
-        let [row] = modules;
-        let bytes = canonical_bytes(
+    // Decode keys before sorting. The raw value retains the exact spelling
+    // of every number, even inside an unordered object.
+    struct Fields<'a>(BTreeMap<String, &'a RawValue>);
+    impl<'de> serde::Deserialize<'de> for Fields<'de> {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            decoder: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Fields<'de>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("template object")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> std::result::Result<Self::Value, M::Error> {
+                    let mut fields = BTreeMap::new();
+                    while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                        if fields.insert(key.clone(), value).is_some() {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON field: {key}"
+                            )));
+                        }
+                    }
+                    Ok(Fields(fields))
+                }
+            }
+            decoder.deserialize_map(Visitor)
+        }
+    }
+
+    fn item(raw: &RawValue, depth: usize, out: &mut Vec<u8>) -> Result<()> {
+        let text = raw.get();
+        match text.as_bytes()[0] {
+            b'{' | b'[' if depth >= 128 => return Err("recursion limit exceeded".into()),
+            b'{' => {
+                let fields = serde_json::from_str::<Fields>(text).map_err(|e| {
+                    let msg = e.to_string();
+                    msg.rsplit_once(" at line ")
+                        .map_or(msg.clone(), |(m, _)| m.to_owned())
+                })?;
+                out.push(b'{');
+                for (i, (key, value)) in fields.0.into_iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(b", ")
+                    }
+                    encode(&Value::String(key), &[], out)?;
+                    out.extend_from_slice(b": ");
+                    item(value, depth + 1, out)?;
+                }
+                out.push(b'}');
+            }
+            b'[' => {
+                let values: Vec<&RawValue> = serde_json::from_str(text)?;
+                out.push(b'[');
+                for (i, value) in values.into_iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(b", ")
+                    }
+                    item(value, depth + 1, out)?;
+                }
+                out.push(b']');
+            }
+            b'-' | b'0'..=b'9' => {
+                if text.contains(['e', 'E', '.']) {
+                    let n = serde_json::Number::from_f64(text.parse()?)
+                        .ok_or("nonfinite report number")?;
+                    encode(&Value::Number(n), &[], out)?;
+                } else {
+                    if text.trim_start_matches('-').len() > 4300 {
+                        return Err("invalid template integer".into());
+                    }
+                    out.extend_from_slice(if text == "-0" { b"0" } else { text.as_bytes() });
+                }
+            }
+            _ => encode(&serde_json::from_str(text)?, &[], out)?,
+        }
+        Ok(())
+    }
+
+    fn report(row: Value, lists: Option<[&RawValue; 3]>) -> Result<Vec<u8>> {
+        let present = row.get("information_templates").is_some();
+        let mut bytes = canonical_bytes(
             &mut serde_json::json!({"schema":REPORT,"modules":[row]}),
             &[],
         )?;
+        if !present {
+            return Ok(bytes);
+        }
+        let Some([inventory, records, registered]) = lists else {
+            return Err("missing template evidence".into());
+        };
+        // Reinsert only at the verified top-level path. No marker or value
+        // inside an arbitrary string or a declaration can match this slot.
+        let start = template_start(&bytes).ok_or("missing template evidence")?;
+        let slot = br#", "information_templates": {"inventory": [], "records": [], "registered": [], "schema_version": 1}"#;
+        if !bytes[start..].starts_with(slot) {
+            return Err("invalid template evidence".into());
+        }
+        let mut result = br#", "information_templates": {"inventory": "#.to_vec();
+        item(inventory, 3, &mut result)?;
+        result.extend_from_slice(br#", "records": "#);
+        item(records, 3, &mut result)?;
+        result.extend_from_slice(br#", "registered": "#);
+        item(registered, 3, &mut result)?;
+        result.extend_from_slice(br#", "schema_version": 1}"#);
+        bytes.splice(start..start + slot.len(), result);
+        Ok(bytes)
+    }
+
+    // The batch already owns a private per-row directory. Only the completed
+    // outer ZIP will be renamed into the caller's pending path.
+    pub(crate) fn compact(
+        mut row: Value,
+        lists: Option<[&RawValue; 3]>,
+        spool: &Path,
+        dir: &Path,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let materials = Materials::module(spool, &mut row)?;
+        let bytes = report(row, lists)?;
         let mut file = File::create(dir.join(RAW))?;
         file.write_all(&bytes)?;
         crate::observer_io::close_file(file)?;
         materials.archive(&dir.join(MATERIALS))?;
+        // This is the private row spool, never the shared Inspector input.
+        fs::remove_dir_all(spool)?;
         let mut out = io::stdout().lock();
         writeln!(
             out,
@@ -428,6 +539,34 @@ pub(crate) mod runtime {
                 max_rss_bytes()?
             )?;
         }
+        Ok(())
+    }
+    #[test]
+    fn second_pass_rejects_replacement_and_success_releases_only_this_spool() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("compact-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let spool = dir.join("spool");
+        fs::create_dir(&spool)?;
+        let source = spool.join("0.statement");
+        let sibling = dir.join("other.statement");
+        fs::write(&sibling, "prior")?;
+        let row = serde_json::json!({"module":"A","source_path":"A.lean","source_sha256":"source","imports":[],"declarations":[{
+            "axioms":[],"name":"a","name_key":"a","kind":"theorem","include_in_statement":true,"material_file":"0.statement"
+        }]});
+        fs::write(&source, "Nat")?;
+        let materials = Materials::module(&spool, &mut row.clone())?;
+        fs::write(&source, "Int")?;
+        let err = materials.archive(&dir.join("failed.zip")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "statement material changed during compaction"
+        );
+        assert_eq!(fs::read(&source)?, b"Int");
+        compact(row, None, &spool, &dir)?;
+        assert!(dir.join(MATERIALS).is_file());
+        assert!(!spool.try_exists()?);
+        assert_eq!(fs::read(&sibling)?, b"prior");
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

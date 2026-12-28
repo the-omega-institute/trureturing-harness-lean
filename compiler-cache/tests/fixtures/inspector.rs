@@ -1,3 +1,5 @@
+#![cfg(not(verus_keep_ghost))]
+
 //! Lake sends a request file even for one miss. Only Lake promotes pending ZIPs.
 use super::{Digest, Path, PathBuf, Sha256, Value, command, fixture, fs, json};
 use std::{env, io::Write, os::unix::fs::symlink};
@@ -43,6 +45,18 @@ pub(super) fn inspector(args: &[&str]) {
         expected.extend_from_slice(record["utilities"].as_array().unwrap());
         let mut row = json!({"module":module,"source_path":src,"source_sha256":digest,"imports":[],"declarations":[]});
         if module == "Z" {
+            if mode == "capture" || mode == "signal" {
+                println!("inspector out");
+                eprintln!("inspector err");
+                if mode == "signal" {
+                    rustix::process::kill_process(
+                        rustix::process::getpid(),
+                        rustix::process::Signal::KILL,
+                    )
+                    .unwrap();
+                    unreachable!();
+                }
+            }
             if mode == "exit" {
                 std::process::exit(7);
             }
@@ -113,6 +127,19 @@ pub(super) fn inspector(args: &[&str]) {
         }
     }
     let mut bytes = serde_json::to_vec(&json!({"schema":SPOOL,"modules":rows})).unwrap();
+    if matches!(mode.as_str(), "wide" | "huge" | "overflow" | "duplicate") {
+        let token = match mode.as_str() {
+            "wide" => "18446744073709551617".to_owned(),
+            "huge" => "9".repeat(4300),
+            "duplicate" => r#"{"x":1,"\u0078":2}"#.to_owned(),
+            _ => "9".repeat(4301),
+        };
+        let raw = String::from_utf8(bytes).unwrap();
+        let field = format!(
+            r#""information_templates":{{"records":[{{"z":{token},"a":["12",0.25,-0]}}],"schema_version":1,"registered":[],"inventory":[]}},"module":"Z""#
+        );
+        bytes = raw.replace(r#""module":"Z""#, &field).into_bytes();
+    }
     if mode == "tail" {
         bytes.push(b'!');
     }
@@ -333,6 +360,128 @@ pub(super) fn exercise() {
     run(&[&z, &a], "1", "ok", 0);
     assert_eq!(calls(), "true:A,Z\nfalse:A\nfalse:Z\n");
     assert_eq!(verify(&pending("Z"), "Z", &exe), fingerprint);
+    for (mode, token) in [
+        ("wide", "18446744073709551617".to_owned()),
+        ("huge", "9".repeat(4300)),
+    ] {
+        run(&[&z], "100", mode, 0);
+        let mut zip = zip::ZipArchive::new(fs::File::open(pending("Z")).unwrap()).unwrap();
+        let mut raw = String::new();
+        use std::io::Read;
+        zip.by_name(RAW).unwrap().read_to_string(&mut raw).unwrap();
+        let expected = format!(r#""records": [{{"a": ["12", 0.25, 0], "z": {token}}}]"#);
+        assert!(raw.contains(&expected), "{raw}");
+        let origin: Value =
+            serde_json::from_reader(zip.by_name("raw-lean-report.json.provenance.json").unwrap())
+                .unwrap();
+        assert_eq!(origin["report_sha256"], hash(raw));
+    }
+    let old = fs::read(pending("Z")).unwrap();
+    for (mode, why) in [
+        ("duplicate", "duplicate JSON field: x"),
+        ("overflow", "invalid template integer"),
+    ] {
+        expect(run(&[&z], "100", mode, 1), why);
+        assert_eq!(fs::read(pending("Z")).unwrap(), old);
+    }
+    run(&[&z], "100", "ok", 0);
+    assert_eq!(verify(&pending("Z"), "Z", &exe), fingerprint);
+    let saved = fs::read(root.join(source)).unwrap();
+    let mut config: Value = serde_json::from_slice(&saved).unwrap();
+    fs::create_dir_all(root.join("dir/sub")).unwrap();
+    symlink("sub", root.join("dir/alias.cfg")).unwrap();
+    symlink("missing", root.join("dir/link.cfg")).unwrap();
+    for pattern in ["dir/alias.*", "dir/alias.cfg/absent"] {
+        config["config_inputs"]["include"] = json!([{"pattern":pattern,"optional":true}]);
+        d.file(source, config.to_string());
+        run(&[&z], "100", "ok", 0);
+    }
+    for pattern in ["dir/link.cfg", "dir/link.*", "dir/alias.cfg"] {
+        config["config_inputs"]["include"] = json!([{"pattern":pattern,"optional":true}]);
+        d.file(source, config.to_string());
+        let link = if pattern.contains("alias") {
+            "alias"
+        } else {
+            "link"
+        };
+        expect(
+            run(&[&z], "100", "ok", 1),
+            &format!(
+                "lean-report-inputs.json: dir/{link}.cfg: registered input must not traverse a symlink"
+            ),
+        );
+        assert_eq!(calls(), "");
+    }
+    d.file("a.txt", "");
+    d.file("z.txt", "");
+    config["config_inputs"] = paths(&[]);
+    config["dependency_sources"] = paths(&["z.txt", "a.txt"]);
+    d.file(source, config.to_string());
+    expect(
+        run(&[&z], "100", "ok", 1),
+        "lean-report-inputs.json: a.txt: dependency_sources must select Lean source files",
+    );
+    assert_eq!(calls(), "");
+    d.file(source, saved);
+    fs::create_dir_all(root.join("tools/lean-inspector")).unwrap();
+    d.file("tools/lean-inspector/Inspector.lean", "inspector");
+    d.file("lean-toolchain", "test\n");
+    let prior = fs::read(pending("Z")).unwrap();
+    for mode in ["signal", "capture"] {
+        let request = d.file("batch.json", json!([["produce", z]]).to_string());
+        let phases = d.file("phases", "");
+        let stdout = d.file("child.out", "old\n");
+        let stderr = d.file("child.err", "old\n");
+        let output = command(&d, "inspector-batch")
+            .arg(request)
+            .env("INSPECTION", mode)
+            .env("STRATALINT_INSPECTOR_PHASES", &phases)
+            .env("STRATALINT_INSPECTOR_CHILD_STDOUT", &stdout)
+            .env("STRATALINT_INSPECTOR_CHILD_STDERR", &stderr)
+            .output()
+            .unwrap();
+        let success = mode == "capture";
+        assert_eq!(
+            output.status.code(),
+            Some(if success { 0 } else { 1 }),
+            "{output:?}"
+        );
+        assert_eq!(fs::read(stdout).unwrap(), b"old\ninspector out\n");
+        assert_eq!(fs::read(stderr).unwrap(), b"old\ninspector err\n");
+        assert!(output.stdout.starts_with(b"inspector out\n"));
+        assert_eq!(
+            output.stderr,
+            if success {
+                &b"inspector err\n"[..]
+            } else {
+                &b"inspector err\nlean-inspector-native: raw.reader_failed:exit=-9\n"[..]
+            }
+        );
+        let events = fs::read_to_string(phases)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let inspect = events
+            .iter()
+            .find(|v| v["phase"] == "native-inspect" && v["boundary"] == "finish")
+            .unwrap();
+        assert_eq!(inspect["success"], success);
+        assert_eq!(events.last().unwrap()["success"], success);
+        let request: Value = serde_json::from_slice(
+            &fs::read(inspect["request_capture"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request["arguments"][6], "Z");
+        assert_eq!(request["arguments"][7], "Z.lean");
+        assert_eq!(request["arguments"][8], format!("sha256:{}", hash("Z")));
+        assert_eq!(request["origin"]["producer_sources_sha256"], fingerprint);
+        if success {
+            assert_eq!(verify(&pending("Z"), "Z", &exe), fingerprint);
+        } else {
+            assert_eq!(fs::read(pending("Z")).unwrap(), prior);
+        }
+    }
     let obligation = json!({"claimGid":"g","claimSourcePath":"A.lean","claimSourceSha256":format!("sha256:{}",hash("A")),"resultGid":"r"});
     d.file(
         "Z.json",

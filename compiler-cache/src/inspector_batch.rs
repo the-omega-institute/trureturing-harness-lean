@@ -41,67 +41,117 @@ fn needs_constant_check(members: usize, limit: usize) -> bool {
     members > limit
 }
 
-// The callbacks perform filesystem I/O. This is the only loop that may
-// publish a split partition. An error retains exactly the successful prefix.
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn committed<E, F: Fn(usize) -> Result<(), E>>(rename:F, end:usize) -> bool
+    // Indices selected in input order, one per matching projection.
+    spec fn selected(flags: Seq<bool>, end: usize, judged: bool) -> Seq<usize>
         decreases end,
     {
-        if end == 0 { true } else {
+        if end == 0 { Seq::empty() }
+        else {
+            let i = (end - 1) as usize;
+            let prev = selected(flags, i, judged);
+            if flags[i as int] == judged { prev.push(i) } else { prev }
+        }
+    }
+
+    // Each successful rename returns the remaining work. A failed extraction
+    // does not consume it. On rename error, stop at the first failed item.
+    spec fn committed<S,E,F: Fn(usize,S) -> (S,Result<(),E>)>(
+        start:S, rename:F, end:usize, remaining:S,
+    ) -> bool
+        decreases end,
+    {
+        if end == 0 { start == remaining } else {
             let i=(end-1) as usize;
-            committed(rename,i) && exists|ok:Result<(),E>| #[trigger] rename.ensures((i,),ok) && ok is Ok
+            exists|prev:S,ok:Result<(),E>| ok is Ok && committed(start,rename,i,prev)
+                && #[trigger] rename.ensures((i,prev),(remaining,ok))
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires forall|i: usize| i < count ==> #[trigger] rename.requires((i,)),
-    ensures match ready {
-        Err(e) => result == Err::<(),E>(e),
-        Ok(()) => match result {
-            Ok(()) => committed(rename,count),
-            Err(e) => exists|i: usize| i < count && committed(rename,i)
-                && #[trigger] rename.ensures((i,), Err::<(),E>(e)),
-        }
-    },
+#[cfg_attr(verus_keep_ghost, verus_spec(groups => ensures
+    groups.0@ == selected(flags@,flags.len(),false),
+    groups.1@ == selected(flags@,flags.len(),true),
+    groups.0.len()+groups.1.len() == flags.len(),
 ))]
-fn publish<E, F: Fn(usize) -> Result<(), E>>(
+fn partition(flags: &[bool]) -> (Vec<usize>, Vec<usize>) {
+    let mut raw = Vec::new();
+    let mut judged = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=flags.len(),raw.len()+judged.len()==i,
+            raw@ == selected(flags@,i,false),judged@ == selected(flags@,i,true),
+        decreases flags.len()-i,
+    ))]
+    while i < flags.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {assert((((i+1) as usize)-1) as usize == i);}
+        if flags[i] {
+            judged.push(i);
+        } else {
+            raw.push(i);
+        }
+        i += 1;
+    }
+    (raw, judged)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|i:usize,s:S| i<count ==> #[trigger] rename.requires((i,s)),
+    ensures result.0<=count,
+        match ready {
+            Err(e) => result == (0usize,work,Err::<(),E>(e)),
+            Ok(()) => match result.2 {
+                Ok(()) => result.0==count && committed(work,rename,count,result.1),
+                Err(e) => result.0<count && exists|prev:S|
+                    committed(work,rename,result.0,prev)
+                    && #[trigger] rename.ensures((result.0,prev),(result.1,Err::<(),E>(e))),
+            }
+        },
+))]
+fn publish<S, E, F: Fn(usize, S) -> (S, Result<(), E>)>(
     ready: Result<(), E>,
     count: usize,
+    work: S,
     rename: F,
-) -> Result<(), E> {
-    ready?;
+) -> (usize, S, Result<(), E>) {
+    if let Err(e) = ready {
+        return (0, work, Err(e));
+    }
     let mut i = 0;
+    let mut remaining = work;
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant ready is Ok, i<=count,committed(rename,i),
-            forall|j:usize| j<count ==> #[trigger] rename.requires((j,)),
+        invariant ready is Ok,i<=count,committed(work,rename,i,remaining),
+            forall|j:usize,s:S| j<count ==> #[trigger] rename.requires((j,s)),
         decreases count-i,
     ))]
     while i < count {
-        let result = rename(i);
-        match result {
+        let (next, attempt) = rename(i, remaining);
+        match attempt {
             Err(e) => {
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    assert(result == Err::<(),E>(e));
-                    assert(exists|j: usize| j < count && committed(rename,j)
-                        && #[trigger] rename.ensures((j,), Err::<(),E>(e)));
+                    assert(attempt == Err::<(),E>(e));
+                    assert(exists|prev:S| committed(work,rename,i,prev)
+                        && #[trigger] rename.ensures((i,prev),(next,Err::<(),E>(e))));
                 }
-                return Err(e);
+                return (i, next, Err(e));
             }
             Ok(()) => {
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    assert((((i+1) as usize) - 1) as usize == i);
-                    assert(result is Ok);
-                    assert(exists|ok: Result<(),E>| #[trigger] rename.ensures((i,),ok) && ok is Ok);
+                    assert((((i+1) as usize)-1) as usize == i);
+                    assert(attempt is Ok);
+                    assert(exists|prev:S,ok:Result<(),E>| ok is Ok && committed(work,rename,i,prev)
+                        && #[trigger] rename.ensures((i,prev),(next,ok)));
                 }
             }
         }
+        remaining = next;
         i += 1;
     }
-    Ok(())
+    (i, remaining, Ok(()))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -174,15 +224,21 @@ pub(crate) mod runtime {
             let ready = staged
                 .chunks(limit)
                 .try_for_each(|chunk| inspect(chunk, false, Some(&index)));
-            super::publish(ready, rows.len(), |i| {
-                let output = Path::new(&rows[i][5]);
-                let parent = output.parent().unwrap_or(Path::new("."));
-                fs::create_dir_all(parent).map_err(|e| io_message(&e, parent))?;
-                let source = Path::new(&staged[i][5]);
-                fs::rename(source, output).map_err(|e| {
-                    format!("{} -> '{}'", io_message(&e, source), output.display()).into()
-                })
-            })
+            let (_, _, result) =
+                super::publish(ready, rows.len(), staged.into_iter(), |i, mut pending| {
+                    let attempt = (|| -> Result<()> {
+                        let row = pending.next().ok_or("missing staged row")?;
+                        let output = Path::new(&rows[i][5]);
+                        let parent = output.parent().unwrap_or(Path::new("."));
+                        fs::create_dir_all(parent).map_err(|e| io_message(&e, parent))?;
+                        let source = Path::new(&row[5]);
+                        fs::rename(source, output).map_err(|e| {
+                            format!("{} -> '{}'", io_message(&e, source), output.display()).into()
+                        })
+                    })();
+                    (pending, attempt)
+                });
+            result
         })();
         fs::remove_dir_all(&dir).map_err(|e| io_message(&e, &dir))?;
         result
@@ -222,20 +278,18 @@ pub(crate) mod runtime {
         }
         let root = Path::new(&first[0]);
         for window in rows.chunks(window_size()) {
-            let mut raw = Vec::new();
-            let mut judged = Vec::new();
+            let mut flags = Vec::with_capacity(window.len());
             for row in window {
                 let projection = project(root, &row[1])?;
-                if projection["inputs"]
-                    .as_array()
-                    .is_some_and(|v| !v.is_empty())
-                {
-                    judged.push(row.clone());
-                } else {
-                    raw.push(row.clone());
-                }
+                flags.push(
+                    projection["inputs"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty()),
+                );
             }
-            for group in [raw, judged] {
+            let (raw, judged) = super::partition(&flags);
+            for indices in [raw, judged] {
+                let group: Vec<_> = indices.into_iter().map(|i| window[i].clone()).collect();
                 if needs_constant_check(group.len(), limit) {
                     inspect(&group, true, None)?;
                     produce_split_batch(&group, limit, scratch, inspect)?;
@@ -378,6 +432,23 @@ pub(crate) mod runtime {
 
         fn raw(_: &Path, _: &str) -> Result<Value> {
             Ok(json!({"inputs":[]}))
+        }
+
+        #[test]
+        fn publishing_consumes_only_the_attempted_prefix() {
+            for fail in 0..=4 {
+                let run = |ready| {
+                    super::super::publish(ready, 4, Vec::new(), |i, mut attempted| {
+                        attempted.push(i);
+                        (attempted, if i == fail { Err("rename") } else { Ok(()) })
+                    })
+                };
+                assert_eq!(run(Err("inspect")), (0, vec![], Err("inspect")));
+                let (count, attempts, result) = run(Ok(()));
+                assert_eq!(count, fail);
+                assert_eq!(attempts, (0..(fail + 1).min(4)).collect::<Vec<_>>());
+                assert_eq!(result.is_ok(), fail == 4);
+            }
         }
 
         #[test]

@@ -403,7 +403,7 @@ mod runtime {
     // through serde_json's default float parser before comparing the report.
     // The offset can be wrong for a rejected input. Never write the token
     // back into the decoded row used for module diagnostics.
-    fn encode(value: &Value, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn encode(value: &Value, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         match value {
             Value::Array(items) => {
                 out.push(b'[');
@@ -843,7 +843,7 @@ mod runtime {
 
     // Walk the exact canonical path. A matching field inside a string,
     // declaration, or unrelated object must never be projected out.
-    fn template_start(raw: &[u8]) -> Option<usize> {
+    pub(crate) fn template_start(raw: &[u8]) -> Option<usize> {
         use serde::de::IgnoredAny;
         fn skip(input: &[u8]) -> Option<&[u8]> {
             let mut iter = serde_json::Deserializer::from_slice(input).into_iter::<IgnoredAny>();

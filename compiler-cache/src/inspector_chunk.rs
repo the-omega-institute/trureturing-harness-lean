@@ -28,6 +28,7 @@ pub(crate) mod runtime {
     use crate::inspector_compact::runtime::{compact, regular};
     use crate::inspector_module::runtime::{self as module, projection};
     use crate::inspector_rows::canonical_bytes;
+    use crate::inspector_spool::runtime::Row;
     use crate::report_selection::runtime::{BatchInputs, batch_inputs};
     use crate::report_shard_verify::runtime::{digest, io_message};
     use serde_json::{Value, json};
@@ -63,13 +64,15 @@ pub(crate) mod runtime {
         log: Option<PathBuf>,
     }
     impl Chunk<'_> {
-        fn publish(&self, row: Value, request: &[String; 6]) -> Result<usize> {
+        fn publish(&self, row: Row<'_>, request: &[String; 6]) -> Result<usize> {
             let name = &request[1];
             let dir = self.directory.join(name);
             fs::create_dir(&dir)?;
             let spool = dir.join("spool");
             fs::create_dir(&spool)?;
-            let declarations = row["declarations"].as_array().ok_or("'declarations'")?;
+            let declarations = row.value["declarations"]
+                .as_array()
+                .ok_or("'declarations'")?;
             let count = declarations.len();
             for decl in declarations {
                 let relative = decl["material_file"].as_str().ok_or("'material_file'")?;
@@ -79,7 +82,7 @@ pub(crate) mod runtime {
             let log = self.log.as_deref();
             let context = format!(", \"module\": {}", serde_json::to_string(name)?);
             phase_with(log, "native-materials", &context, || {
-                compact(row, &spool, &dir)?;
+                compact(row.value, row.lists, &spool, &dir)?;
                 module::write_origin(&dir, name, &self.origin, &projection(self.root, name)?)
             })?;
             phase_with(log, "native-validation", &context, || {
@@ -91,6 +94,7 @@ pub(crate) mod runtime {
                 fs::create_dir_all(parent).map_err(|e| io_message(&e, parent))?;
                 module::package(&dir, output)
             })?;
+            fs::remove_dir_all(&dir)?;
             Ok(count)
         }
 
@@ -163,7 +167,7 @@ pub(crate) mod runtime {
             crate::inspector_spool::runtime::rows(&report, |row| {
                 let matches = requests
                     .get(completed)
-                    .is_some_and(|req| row["module"] == req[1]);
+                    .is_some_and(|req| row.value["module"] == req[1]);
                 if !next_row(completed, requests.len(), matches) {
                     return Err(INCOMPLETE.into());
                 }

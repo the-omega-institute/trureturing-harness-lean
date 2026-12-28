@@ -23,7 +23,7 @@ pub(crate) mod runtime {
     use super::accept_field;
     use crate::report_shard_verify::runtime::{io_message, read_json};
     use serde::de::{Deserialize, IgnoredAny};
-    use serde_json::{Deserializer, Value};
+    use serde_json::{Deserializer, Value, value::RawValue};
     use std::{fs::File, io::Read, path::Path};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -72,6 +72,72 @@ pub(crate) mod runtime {
             result if complete => result,
             _ => Err(TRUNCATED.into()),
         }
+    }
+
+    // The Inspector emits compressed JSON. Only the three opaque template
+    // lists can carry arbitrary integers. Borrow those lists before Value
+    // decoding, leaving the ordinary field, shape and duplicate checks intact.
+    #[derive(serde::Deserialize, Default)]
+    struct Lists<'a> {
+        #[serde(borrow)]
+        inventory: Option<&'a RawValue>,
+        #[serde(borrow)]
+        records: Option<&'a RawValue>,
+        #[serde(borrow)]
+        registered: Option<&'a RawValue>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Module<'a> {
+        #[serde(borrow)]
+        information_templates: Option<Lists<'a>>,
+    }
+
+    pub(crate) struct Row<'a> {
+        pub value: Value,
+        pub lists: Option<[&'a RawValue; 3]>,
+    }
+
+    // The callback borrows this one row until its pending ZIP is written.
+    // Leave the list brackets in the projection so schema errors still fail.
+    fn decode_row(bytes: &[u8]) -> Result<Row<'_>> {
+        let lists = serde_json::from_slice::<Module>(bytes)
+            .ok()
+            .and_then(|module| module.information_templates)
+            .unwrap_or_default();
+        let plain = || {
+            Ok(Row {
+                value: decode(bytes, true)?,
+                lists: None,
+            })
+        };
+        let (Some(inventory), Some(records), Some(registered)) =
+            (lists.inventory, lists.records, lists.registered)
+        else {
+            return plain();
+        };
+        let lists = [inventory, records, registered];
+        if !lists.iter().all(|array| array.get().starts_with('[')) {
+            return plain();
+        }
+        // Each RawValue is a distinct, complete slice borrowed by serde_json
+        // from this buffer. The wire order may differ from canonical order.
+        let mut spans = lists.map(|raw| {
+            let start = raw.get().as_ptr().addr() - bytes.as_ptr().addr();
+            (start + 1, start + raw.get().len() - 1)
+        });
+        spans.sort_unstable();
+        let mut projected = Vec::new();
+        let mut pos = 0;
+        for (start, end) in spans {
+            projected.extend_from_slice(&bytes[pos..start]);
+            pos = end;
+        }
+        projected.extend_from_slice(&bytes[pos..]);
+        Ok(Row {
+            value: decode(&projected, true)?,
+            lists: Some(lists),
+        })
     }
 
     struct Input<'a, R> {
@@ -151,7 +217,7 @@ pub(crate) mod runtime {
             Ok(true)
         }
 
-        fn value(&mut self) -> Result<Value> {
+        fn value_bytes(&mut self) -> Result<&[u8]> {
             if !matches!(self.peek()?, Some('{' | '"')) {
                 return Err("invalid report JSON value".into());
             }
@@ -164,15 +230,19 @@ pub(crate) mod runtime {
                     Some(Ok(_)) => {
                         let end = stream.byte_offset();
                         self.pos += end;
-                        return decode(&rest.as_bytes()[..end], true);
+                        return Ok(&self.text.as_bytes()[self.pos - end..self.pos]);
                     }
                     Some(Err(error)) if error.is_eof() && self.refill()? => continue,
-                    _ => return decode(&self.text.as_bytes()[self.pos..], false),
+                    _ => return Err(decode(&self.text.as_bytes()[self.pos..], false).unwrap_err()),
                 }
             }
         }
 
-        fn modules(&mut self, emit: &mut impl FnMut(Value) -> Result<()>) -> Result<()> {
+        fn value(&mut self) -> Result<Value> {
+            decode(self.value_bytes()?, true)
+        }
+
+        fn modules(&mut self, emit: &mut impl FnMut(Row<'_>) -> Result<()>) -> Result<()> {
             if !self.take('[')? {
                 return Err(SCHEMA.into());
             }
@@ -180,8 +250,8 @@ pub(crate) mod runtime {
                 return Ok(());
             }
             loop {
-                let row = self.value()?;
-                if !row.is_object() {
+                let row = decode_row(self.value_bytes()?)?;
+                if !row.value.is_object() {
                     return Err("invalid report module".into());
                 }
                 // The caller may already have published this row when a later
@@ -196,7 +266,7 @@ pub(crate) mod runtime {
             }
         }
 
-        fn report(&mut self, mut emit: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        fn report(&mut self, mut emit: impl FnMut(Row<'_>) -> Result<()>) -> Result<()> {
             if !self.take('{')? {
                 return Err(SCHEMA.into());
             }
@@ -230,7 +300,7 @@ pub(crate) mod runtime {
         }
     }
 
-    pub(crate) fn rows(path: &Path, emit: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    pub(crate) fn rows(path: &Path, emit: impl FnMut(Row<'_>) -> Result<()>) -> Result<()> {
         let source = File::open(path).map_err(|e| io_message(&e, path))?;
         Input {
             path,
@@ -258,7 +328,7 @@ pub(crate) mod runtime {
         fn check(text: &str, expected: Value, error: Option<&str>) {
             let mut rows = Vec::new();
             let result = input(text.as_bytes()).report(|row| {
-                rows.push(row);
+                rows.push(row.value);
                 Ok(())
             });
             assert_eq!(Value::Array(rows), expected, "{text}");
@@ -377,7 +447,7 @@ pub(crate) mod runtime {
             let mut reader = input(&bytes);
             let error = reader
                 .report(|row| {
-                    assert_eq!(row, json!({}));
+                    assert_eq!(row.value, json!({}));
                     Err("publication failed".into())
                 })
                 .unwrap_err();

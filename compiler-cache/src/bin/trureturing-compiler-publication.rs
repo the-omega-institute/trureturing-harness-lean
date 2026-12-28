@@ -208,6 +208,10 @@ mod staged_compiler_fixtures;
 mod compiler_checkout_fixtures;
 
 #[cfg(verus_keep_ghost)]
+#[path = "../../tests/fixtures/inspector.rs"]
+mod inspector_fixtures;
+
+#[cfg(verus_keep_ghost)]
 #[path = "../../tests/fixtures/worker.rs"]
 mod worker_fixtures;
 

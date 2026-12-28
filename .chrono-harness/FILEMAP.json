@@ -5108,6 +5108,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/inspector.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/tests/fixtures/worker.rs"
         },
         {

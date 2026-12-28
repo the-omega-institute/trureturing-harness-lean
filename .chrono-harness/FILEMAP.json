@@ -5284,6 +5284,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_command.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/report_shard_verify.rs"
         },
         {
@@ -6767,6 +6771,59 @@
       }
     },
     {
+      "path": "compiler-cache/src/report_command.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_receipts.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/inspector_batch.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/inspector_materials.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/inspector_prepare.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/observer_io.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_policy.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_shard_pack.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/src/report_follow.rs",
       "owner": "compiler-cache-publication",
       "surface": "product",
@@ -7036,6 +7093,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/inspector_module.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_command.rs"
         },
         {
           "kind": "runtime-input",
@@ -7310,6 +7371,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_command.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/report_shard_verify.rs"
         },
         {
@@ -7352,6 +7417,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/inspector_child.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_command.rs"
         },
         {
           "kind": "runtime-input",
@@ -8617,6 +8686,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/inspector_batch.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_command.rs"
         }
       ],
       "verification": {
@@ -9010,6 +9083,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/inspector_materials.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_command.rs"
         }
       ],
       "verification": {

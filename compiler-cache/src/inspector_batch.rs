@@ -163,7 +163,7 @@ pub(crate) mod runtime {
     use crate::report_shard_verify::runtime::io_message;
     use serde_json::Value;
     use std::{
-        ffi::OsStr,
+        ffi::OsString,
         fs,
         io::{self, Write},
         os::unix::fs::DirBuilderExt,
@@ -365,7 +365,8 @@ pub(crate) mod runtime {
         Ok(serde_json::from_value(Value::Array(fields))?)
     }
 
-    fn batch(request: &OsStr, log: Option<&Path>) -> Result<()> {
+    fn batch(args: &[OsString], log: Option<&Path>) -> Result<()> {
+        let request = crate::report_command::runtime::operand(args, "batch", "request_file")?;
         crate::observer_io::catch_file_limit()?;
         let produce = operations(read(Path::new(request))?)?;
         if produce.is_empty() {
@@ -388,12 +389,12 @@ pub(crate) mod runtime {
         })
     }
 
-    pub(crate) fn run(request: &OsStr) -> ExitCode {
+    pub(crate) fn run(args: &[OsString]) -> ExitCode {
         let log = optional("STRATALINT_INSPECTOR_PHASES");
         let log = log.as_deref();
         // Both main's dispatch and the decorated batch function emit this phase.
         finish(phase_with(log, "native-batch", "", || {
-            phase_with(log, "native-batch", "", || batch(request, log))
+            phase_with(log, "native-batch", "", || batch(args, log))
         }))
     }
 

@@ -2011,15 +2011,55 @@ fn inspector_prepare() {
     ] {
         d.file(name, "");
     }
-    run(cmd(), 1);
-    d.file(manifest, declaration.to_string());
+    // Relative phase paths belong to the caller, including after chdir.
     let outside = d.0.join("elsewhere");
     fs::create_dir(&outside).unwrap();
+    let phased = |success: bool| {
+        let mut request = cmd();
+        request
+            .current_dir(&outside)
+            .env("STRATALINT_INSPECTOR_PHASES", "phases");
+        run(request, if success { 0 } else { 1 });
+        let log = outside.join("phases");
+        let events: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        fs::remove_file(log).unwrap();
+        assert!(!d.0.join("phases").exists());
+        let mut expected = vec![
+            ("native-prepare", None),
+            ("native-inputs", None),
+            ("native-input-selection", None),
+            ("native-input-selection", Some(success)),
+        ];
+        if success {
+            for phase in ["native-utility-input", "native-input-files"] {
+                expected.extend([(phase, None), (phase, Some(true))]);
+            }
+        }
+        expected.extend([
+            ("native-inputs", Some(success)),
+            ("native-prepare", Some(success)),
+        ]);
+        assert_eq!(events.len(), expected.len());
+        for (row, (phase, result)) in events.iter().zip(expected) {
+            assert_eq!(row["phase"], phase);
+            assert_eq!(
+                row["boundary"],
+                if result.is_some() { "finish" } else { "start" }
+            );
+            assert_eq!(row["success"].as_bool(), result);
+        }
+    };
+    phased(false);
+    d.file(manifest, declaration.to_string());
     symlink(&outside, d.0.join(".lake")).unwrap();
     run(cmd(), 1);
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     fs::remove_file(d.0.join(".lake")).unwrap();
-    run(cmd(), 0);
+    phased(true);
     let plain =
         |path| format!("{{\"claims\": [], \"source_path\": \"{path}\", \"utilities\": []}}\n");
     let expected = |row: String| {

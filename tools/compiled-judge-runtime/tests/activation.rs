@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use crate::policy::{select, Action, Observed};
+use crate::workspace::{select, Action, Observed};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -301,6 +301,45 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 process::exit(56);
             }
         }
+        if env::var_os("CHECK_REPORT_STAGE").is_some() {
+            let stage = staging.parent().unwrap();
+            assert!(stage
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".compile-layer-workspace-"));
+            let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+            env_assert(CONFIG, host().join("custom mise/config"));
+            env_assert(
+                "TRURETURING_INTERFACE_INVENTORY",
+                bin.join("trureturing-interface-inventory"),
+            );
+            env_assert(
+                "TRURETURING_REG_MANIFEST",
+                bin.join("trureturing-reg-manifest"),
+            );
+            for name in RECOVERY.lines() {
+                assert!(stage.join(name).is_file(), "{name}");
+            }
+            let interface = FILES.lines().filter(|s| {
+                s.starts_with("tools/lean-inspector-interface/") && s.ends_with(".lean")
+            });
+            for name in [PROBE, GIT_ADAPTER, ROOTS].into_iter().chain(interface) {
+                assert!(!stage.join(name).exists(), "{name}");
+            }
+            if env::var_os("ADD_ISSUER").is_some() {
+                fs::write(host().join("Meta/tools-release.json"), "{}").unwrap();
+            }
+            if env::var_os("CHANGE_STAGE").is_some() {
+                fs::write(
+                    staging.join("lean-inspector/lake-manifest.json"),
+                    "Reg replacement",
+                )
+                .unwrap();
+            }
+            println!("Reg output must not reach the caller");
+        }
     }
 
     fn mock_driver(args: &[String]) {
@@ -576,6 +615,231 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             }
             _ => panic!("unexpected invocation {name}"),
         }
+    }
+
+    const RECOVERY: &str = include_str!("../recovery-sources.txt");
+    const FACETS: &str = "tools/scripts/worktree/lean_generation_facets.py";
+    const ROOTS: &str = "tools/lean-inspector/cached_roots.py";
+
+    impl Fixture {
+        fn report() -> Self {
+            let f = Self::new();
+            let worker = env!("CARGO_BIN_EXE_trureturing-report-worker");
+            fs::remove_file(f.package.join(RUNTIME)).unwrap();
+            fs::copy(worker, f.package.join(RUNTIME)).unwrap();
+            fs::write(f.package.join("recovery-sources.txt"), RECOVERY).unwrap();
+            for name in RECOVERY.lines() {
+                let path = f.package.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, name).unwrap();
+            }
+            f
+        }
+
+        fn prepare(&self) -> Command {
+            let mut call = self.runtime();
+            call.args(["report-worker", "prepare"])
+                .env("CHECK_REPORT_STAGE", "1");
+            call
+        }
+
+        fn refuse(&self, call: &mut Command, error: &str) {
+            let receipt = self.host.join("receipt");
+            fs::write(&receipt, "prior=value\n").unwrap();
+            let result = call.env("GITHUB_OUTPUT", &receipt).output().unwrap();
+            assert!(result.stdout.is_empty());
+            Self::assert_run(result, 1, error);
+            assert_eq!(fs::read(receipt).unwrap(), b"prior=value\n");
+        }
+    }
+
+    fn report_prepare() {
+        let f = Fixture::report();
+        let readers = f.package.join("tools/scripts/worktree");
+        let receipt = f.host.join("output");
+        fs::write(&receipt, "x=1\n").unwrap();
+        let cold = f.prepare().env("GITHUB_OUTPUT", &receipt).output().unwrap();
+        assert!(cold.status.success(), "{cold:?}");
+        let line = format!("{}\n", readers.display());
+        assert_eq!(cold.stdout, line.as_bytes());
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            format!("x=1\ntest_tools={line}")
+        );
+        assert!(readers.join("lean_module_remote.py").is_file());
+        assert_eq!(
+            fs::read_to_string(f.package.join("runtime-files.txt")).unwrap(),
+            FILES
+        );
+        let mut installed = Vec::new();
+        for name in FILES
+            .lines()
+            .chain(RECOVERY.lines())
+            .filter(|s| s.starts_with("tools/"))
+        {
+            let file = f.host.join(name);
+            if file.exists() {
+                assert_eq!(
+                    fs::read(&file).unwrap(),
+                    fs::read(f.package.join(name)).unwrap(),
+                    "{name}"
+                );
+                installed.push((file.clone(), fs::metadata(file).unwrap().ino()));
+            }
+        }
+        let late = FILES
+            .lines()
+            .filter(|s| s.starts_with("tools/lean-inspector-interface/") && s.ends_with(".lean"));
+        for name in RECOVERY
+            .lines()
+            .chain([PROBE, GIT_ADAPTER, ROOTS])
+            .chain(late)
+        {
+            assert!(f.host.join(name).is_file(), "{name}");
+        }
+        assert_eq!(installed.len(), 140 + 3 + 8);
+        assert!(!f.host.join(FACETS).exists());
+        for space in SPACES {
+            assert_eq!(
+                fs::read(f.host.join(space).join(".lake/package-overrides.json")).unwrap(),
+                b"live Reg lock"
+            );
+        }
+        let guard = File::open(f.host.join(CACHE).join("install.lock")).unwrap();
+        guard.lock_shared().unwrap();
+        let warm = f.prepare().output().unwrap();
+        assert!(warm.status.success(), "{warm:?}");
+        assert_eq!(warm.stdout, cold.stdout);
+        for (file, inode) in installed {
+            assert_eq!(fs::metadata(file).unwrap().ino(), inode);
+        }
+        fs::remove_file(f.host.join(PROBE)).unwrap();
+        f.refuse(
+            &mut f.prepare(),
+            "tools installation guard is busy or unavailable",
+        );
+        guard.unlock().unwrap();
+        f.refuse(
+            f.prepare().env("INDEXED", PROBE),
+            "restore the indexed host path",
+        );
+        Fixture::assert_run(f.prepare().output().unwrap(), 0, "");
+        assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
+    }
+
+    fn report_host_argument() {
+        let f = Fixture::report();
+        let cwd = f.host.parent().unwrap();
+        let receipt = cwd.join("output");
+        symlink(&f.host, cwd.join("--live")).unwrap();
+        for host in ["", "--live"] {
+            let result = Command::new(f.package.join(RUNTIME))
+                .current_dir(cwd)
+                .env_clear()
+                .env("PATH", &f.bin)
+                .env("GITHUB_OUTPUT", &receipt)
+                .args(["--host-root", host, "report-worker", "prepare"])
+                .output()
+                .unwrap();
+            assert!(result.stdout.is_empty());
+            Fixture::assert_run(result, 2, "Usage:");
+            assert!(!receipt.exists());
+            assert!(!f.host.join("build").exists());
+            assert!(!f.host.join("tools").exists());
+        }
+    }
+
+    fn report_refusals() {
+        let f = Fixture::report();
+        let issuer = f.host.join("Meta/tools-release.json");
+        let facets = f.package.join(FACETS);
+        let saved = fs::read(&facets).unwrap();
+        fs::remove_file(&facets).unwrap();
+        fs::write(&issuer, "{}").unwrap();
+        f.refuse(f.prepare().arg("extra"), FACETS);
+        fs::write(facets, saved).unwrap();
+        f.refuse(f.prepare().arg("extra"), "expected report-worker prepare");
+        f.refuse(
+            &mut f.prepare(),
+            "historical Report sources use their pinned workspace",
+        );
+        assert!(!f.host.join(CACHE).exists());
+        fs::remove_file(&issuer).unwrap();
+        symlink("missing", &issuer).unwrap();
+        f.refuse(&mut f.prepare(), "expected a regular file");
+        fs::remove_file(&issuer).unwrap();
+
+        fs::create_dir_all(f.host.join(CACHE)).unwrap();
+        let lock = File::create(f.host.join(CACHE).join("install.lock")).unwrap();
+        lock.lock().unwrap();
+        let interface = f.host.join("custom mise/config/reg-interface.toml");
+        fs::remove_file(&interface).unwrap();
+        f.refuse(&mut f.prepare(), "reg-interface.toml");
+        fs::write(&interface, "pin").unwrap();
+        f.refuse(
+            &mut f.prepare(),
+            "tools installation guard is busy or unavailable",
+        );
+        lock.unlock().unwrap();
+
+        let recovery = f.package.join("recovery-sources.txt");
+        let files = f.package.join("runtime-files.txt");
+        fs::write(&files, "changed").unwrap();
+        fs::write(&recovery, "changed").unwrap();
+        f.refuse(&mut f.prepare(), "package recovery source manifest differs");
+        fs::write(&recovery, RECOVERY).unwrap();
+        f.refuse(&mut f.prepare(), "package source manifest differs");
+        fs::write(&files, FILES).unwrap();
+        let late = f.package.join(ROOTS);
+        let saved = fs::read(&late).unwrap();
+        fs::remove_file(&late).unwrap();
+        f.refuse(
+            f.prepare().env("PREPARE_FAIL", "1"),
+            "prepare Reg workspace",
+        );
+        f.refuse(&mut f.prepare(), ROOTS);
+        fs::write(&late, saved).unwrap();
+        f.refuse(
+            f.prepare().env("ADD_ISSUER", "1"),
+            "compiler recovery requires the installed tools archive",
+        );
+        fs::remove_file(issuer).unwrap();
+        assert!(!f.host.join("tools").exists());
+        let manifest = f.host.join("tools/lean-inspector/lake-manifest.json");
+        Fixture::assert_run(
+            f.prepare().env("CHANGE_STAGE", "1").output().unwrap(),
+            0,
+            "",
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), b"Reg replacement");
+        f.refuse(&mut f.prepare(), "runtime file collision");
+        assert_eq!(fs::read(&manifest).unwrap(), b"Reg replacement");
+        fs::remove_file(&manifest).unwrap();
+        Fixture::assert_run(f.prepare().output().unwrap(), 0, "");
+        assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
+    }
+
+    fn report_output() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut f = Fixture::report();
+        let original = f.package.clone();
+        for (bytes, reason) in [
+            (b"a\nb".as_slice(), "contains a newline"),
+            (b"a\rb", "contains a newline"),
+            // APFS rejects non-UTF-8 file names before the worker can start.
+            #[cfg(target_os = "linux")]
+            (b"a\xff", "must be UTF-8"),
+        ] {
+            f.package = original.with_file_name(OsStr::from_bytes(bytes));
+            fs::rename(&original, &f.package).unwrap();
+            f.refuse(&mut f.prepare(), &format!("tools path {reason}"));
+            let result = f.prepare().output().unwrap();
+            assert!(result.stdout.is_empty());
+            Fixture::assert_run(result, 1, &format!("Report reader path {reason}"));
+            fs::rename(&f.package, &original).unwrap();
+        }
+        f.package = original;
+        Fixture::assert_run(f.prepare().output().unwrap(), 0, "");
     }
 
     fn cold_warm_clean() {
@@ -3083,6 +3347,10 @@ for line in sys.stdin:
             return;
         }
         for test in [
+            report_prepare,
+            report_host_argument,
+            report_refusals,
+            report_output,
             cold_warm_clean,
             refusals_and_recovery,
             exits_and_shared_snapshot,

@@ -1,0 +1,3 @@
+tools/lean-inspector/DependencyReadoutMain.lean
+tools/lean-inspector/InformationSourceFixture.lean
+tools/lean-inspector/LeanInformationAuditRegAnalysis/OutputSyntax.lean

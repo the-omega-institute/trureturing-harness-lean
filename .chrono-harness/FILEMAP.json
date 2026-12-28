@@ -2368,7 +2368,31 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/runtime.rs"
+          "to": "file:tools/compiled-judge-runtime/src/workspace.rs"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/recovery-sources.txt",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/tests/activation.rs"
         }
       ],
       "verification": {
@@ -2637,6 +2661,68 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/src/report_worker.rs",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/report_worker.rs",
+            "operation": "verify.report-worker"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge-runtime/src/workspace.rs",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge-runtime.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/src/main.rs",
+            "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/compiled-judge-runtime/src/report_worker.rs",
+            "operation": "verify.report-worker"
           }
         ]
       }
@@ -10227,6 +10313,7 @@
     "test:compiled-judge-runtime-policy": {
       "operations": [
         "verify.compiled-judge-runtime-policy",
+        "verify.report-worker",
         "test.compiled-judge-runtime-activation"
       ],
       "timeout_seconds": 300,

@@ -29,6 +29,14 @@ mod runtime;
 mod scoped_install;
 #[cfg(verus_keep_ghost)]
 mod worker_package_archive;
+mod workspace;
+
+#[cfg(not(verus_keep_ghost))]
+const CLEAR_CACHE_ENV: [&str; 3] = [
+    "TRURETURING_CACHE_RUNTIME_HOST",
+    "TRURETURING_CACHE_RUNTIME_FILES",
+    "TRURETURING_CACHE_RUNTIME_PACKAGE",
+];
 
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/activation.rs"]

@@ -10,6 +10,10 @@ default-run = "trureturing-compiled-judge-runtime"
 name = "package-runtime"
 path = "src/package_runtime.rs"
 
+[[bin]]
+name = "trureturing-report-worker"
+path = "src/report_worker.rs"
+
 [dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }

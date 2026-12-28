@@ -28,6 +28,36 @@ fn source_bound(module: bool, path: bool, digest: bool) -> bool {
     module && path && digest
 }
 
+enum InvalidExecutable {
+    Directory,
+    Special,
+}
+
+// The two observations come from the open descriptor. Pass that same
+// descriptor to the digest reader and preserve its result, including errors.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires regular ==> hash.requires((file,)),
+    ensures match result {
+        Ok(d) => regular && hash.ensures((file,), d),
+        Err(InvalidExecutable::Directory) => !regular && directory,
+        Err(InvalidExecutable::Special) => !regular && !directory,
+    },
+))]
+fn hash_executable<T, D, F: FnOnce(T) -> D>(
+    file: T,
+    regular: bool,
+    directory: bool,
+    hash: F,
+) -> Result<D, InvalidExecutable> {
+    if regular {
+        Ok(hash(file))
+    } else if directory {
+        Err(InvalidExecutable::Directory)
+    } else {
+        Err(InvalidExecutable::Special)
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{member_type, obligation_present};
@@ -140,6 +170,33 @@ pub(crate) mod runtime {
     pub(crate) fn digest(path: &Path) -> Result<String> {
         let file = File::open(path).map_err(|e| FileError::reading(e, path))?;
         crate::observer_io::digest(file)
+    }
+
+    pub(crate) fn executable_digest(path: &Path) -> Result<String> {
+        // Follow the installed symlink, but never wait for a FIFO writer.
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| FileError::reading(e, path))?;
+        let kind = file
+            .metadata()
+            .map_err(|e| FileError::reading(e, path))?
+            .file_type();
+        match super::hash_executable(
+            file,
+            kind.is_file(),
+            kind.is_dir(),
+            crate::observer_io::digest,
+        ) {
+            Ok(result) => result,
+            Err(super::InvalidExecutable::Directory) => {
+                Err(io::Error::from_raw_os_error(libc::EISDIR).into())
+            }
+            Err(super::InvalidExecutable::Special) => {
+                Err(format!("expected regular Inspector executable: {}", path.display()).into())
+            }
+        }
     }
 
     fn read(path: &Path) -> Result<Vec<u8>> {

@@ -1958,6 +1958,32 @@ fn checkout_report_targets() {
     assert_eq!(run(&json!({"targets":targets}), true), all);
 }
 
+fn without_writer(path: &Path, mut command: Command) -> process::Output {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the NUL-terminated name remains live throughout mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut child = command
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Inspector waited for a FIFO writer");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    output
+}
+
 fn inspector_prepare(program: &str) {
     use std::os::unix::{fs::MetadataExt, process::CommandExt};
 
@@ -2151,30 +2177,9 @@ fn inspector_prepare(program: &str) {
         fs::write(path, image).unwrap();
     }
     {
-        use std::process::Stdio;
-        use std::time::{Duration, Instant};
         let engine = &images[1];
         fs::remove_file(engine).unwrap();
-        let fifo = std::ffi::CString::new(engine.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: the NUL-terminated name remains live throughout mkfifo.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let mut child = with_path(&dll)
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let start = Instant::now();
-        while child.try_wait().unwrap().is_none() {
-            if start.elapsed() > Duration::from_secs(10) {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("producer validation waited for a FIFO writer");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
+        let output = without_writer(engine, with_path(&dll));
         assert!(String::from_utf8_lossy(&output.stderr).contains("Bad IL format"));
         assert_eq!((prior(&format), prior(&inputs)), saved);
         fs::remove_file(engine).unwrap();

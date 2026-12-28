@@ -51,6 +51,12 @@ mod compiler_pin;
 mod compiler_ready;
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
+#[path = "../../../tools/compiled-judge-runtime/src/inspector_directory.rs"]
+mod inspector_directory;
+#[path = "../../../tools/compiled-judge-runtime/src/inspector_material.rs"]
+mod inspector_material;
+#[path = "../../../tools/compiled-judge-runtime/src/inspector_rows.rs"]
+mod inspector_rows;
 #[path = "../pin_selection.rs"]
 mod pin_selection;
 #[path = "../pin_transport.rs"]
@@ -69,6 +75,12 @@ mod report_plan_archive;
 mod report_plan_job;
 #[path = "../report_publication.rs"]
 mod report_publication;
+#[path = "../report_shard_pack.rs"]
+mod report_shard_pack;
+#[path = "../report_shard_projection.rs"]
+mod report_shard_projection;
+#[path = "../report_shard_verify.rs"]
+mod report_shard_verify;
 
 #[path = "../compiler_archive.rs"]
 mod compiler_archive;
@@ -186,7 +198,6 @@ mod worker_fixtures;
 #[path = "../../tests/package_replays.rs"]
 mod package_replays;
 
-#[cfg(not(verus_keep_ghost))]
 use publication_policy as policy;
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -735,6 +746,9 @@ fn request<T: DeserializeOwned>() -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
+        [command] if command == "pack-report-shard" => {
+            Ok(report_shard_pack::runtime::command(request()?)?)
+        }
         [command] if command == "report-observed-receipts" => {
             let (units, entries, physical) = request()?;
             let rows = compiler_receipts::runtime::observed(units, entries, physical)?;

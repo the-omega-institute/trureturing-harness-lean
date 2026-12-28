@@ -25,14 +25,14 @@ fn bound_origin(module: bool, report: bool, producer: &[u8], inspector: &[u8]) -
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::source_row;
+pub(crate) use runtime::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::{bound_origin, single_report};
     use serde::de::{Error, MapAccess, SeqAccess, Visitor};
     use serde::{Deserialize, Deserializer, Serialize};
-    use serde_json::{ser::Formatter, Value};
+    use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
     use std::io::{self, Write};
@@ -44,7 +44,7 @@ mod runtime {
     // Python's canonical_json escapes supplementary scalars as uppercase UTF-16 pairs.
     struct Canonical;
 
-    impl Formatter for Canonical {
+    impl serde_json::ser::Formatter for Canonical {
         fn write_string_fragment<W: ?Sized + Write>(
             &mut self,
             w: &mut W,
@@ -119,11 +119,15 @@ mod runtime {
                 } else {
                     let number = text.parse::<f64>()?;
                     *n = serde_json::Number::from_f64(number).ok_or("nonfinite report number")?;
-                    Canonical.write_f64(out, number)?;
+                    serde_json::ser::Formatter::write_f64(&mut Canonical, out, number)?;
                 }
             }
             Value::Number(n) if n.is_f64() => {
-                Canonical.write_f64(out, n.as_f64().ok_or("nonfinite report number")?)?;
+                serde_json::ser::Formatter::write_f64(
+                    &mut Canonical,
+                    out,
+                    n.as_f64().ok_or("nonfinite report number")?,
+                )?;
             }
             _ => value.serialize(&mut serde_json::Serializer::with_formatter(
                 &mut *out, Canonical,
@@ -132,7 +136,7 @@ mod runtime {
         Ok(())
     }
 
-    fn canonical_bytes(report: &mut Value, raw: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn canonical_bytes(report: &mut Value, raw: &[u8]) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         report.sort_all_objects();
         encode(report, raw, &mut output)?;
@@ -179,7 +183,7 @@ mod runtime {
     }
 
     // json.loads(bytes) detects UTF-16/32 before parsing the provenance.
-    fn origin_json(bytes: &[u8]) -> Result<Value> {
+    pub(crate) fn origin_json(bytes: &[u8]) -> Result<Value> {
         let (width, little, skip) = match bytes {
             [0, 0, 0xfe, 0xff, ..] => (4, false, 4),
             [0xff, 0xfe, 0, 0, ..] => (4, true, 4),
@@ -193,7 +197,7 @@ mod runtime {
                 return Ok(serde_json::from_slice::<Origin>(
                     bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes),
                 )?
-                .0)
+                .0);
             }
         };
         let bytes = &bytes[skip..];
@@ -227,7 +231,7 @@ mod runtime {
         Ok(serde_json::from_str::<Origin>(&text)?.0)
     }
 
-    fn exact(value: &Value, keys: &[&str]) -> bool {
+    pub(crate) fn exact(value: &Value, keys: &[&str]) -> bool {
         value
             .as_object()
             .is_some_and(|obj| obj.len() == keys.len() && keys.iter().all(|k| obj.contains_key(*k)))
@@ -243,7 +247,7 @@ mod runtime {
             .is_some_and(|s| crate::policy::report_digest(s.as_bytes()))
     }
 
-    fn sorted_strings(v: &Value) -> bool {
+    pub(crate) fn sorted_strings(v: &Value) -> bool {
         v.as_array().is_some_and(|items| {
             items.iter().all(Value::is_string)
                 && items.windows(2).all(|p| p[0].as_str() < p[1].as_str())
@@ -333,7 +337,7 @@ mod runtime {
             })
     }
 
-    fn projection(v: &Value, name: &Value) -> bool {
+    pub(crate) fn projection(v: &Value, name: &Value) -> bool {
         let mut seen = BTreeSet::new();
         exact(v, &["schema", "module", "inputs"])
             && v["schema"] == PROJECTION
@@ -355,7 +359,7 @@ mod runtime {
             })
     }
 
-    fn check_origin(origin: &Value, name: &Value, raw: &[u8]) -> bool {
+    pub(crate) fn check_origin(origin: &Value, name: &Value, raw: &[u8]) -> bool {
         exact(
             origin,
             &[
@@ -387,8 +391,16 @@ mod runtime {
         raw: &'a [u8],
         origin: &[u8],
     ) -> Result<(Value, Option<&'a [u8]>)> {
+        let (row, evidence) = validated_row(raw)?;
+        validate_origin(raw, origin, &row)?;
+        Ok((row, evidence))
+    }
+
+    // The Report writer must bind each material and the live source before
+    // checking provenance. Source readers still require both checks together.
+    pub(crate) fn validated_row(raw: &[u8]) -> Result<(Value, Option<&[u8]>)> {
         let Some(start) = template_start(raw) else {
-            return Ok((validate(raw, origin)?, None));
+            return Ok((checked(raw)?, None));
         };
         let mut input = &raw[start..];
         take(&mut input, br#", "information_templates": "#)?;
@@ -402,7 +414,7 @@ mod runtime {
         take(&mut input, br#", "schema_version": 1}"#)?;
         let evidence = &evidence[..evidence.len() - input.len()];
         let projected = [&raw[..start], input].concat();
-        let row = checked(&projected, origin, raw)?;
+        let row = checked(&projected)?;
         if row.get("information_templates").is_some() {
             return Err("duplicate template evidence".into());
         }
@@ -530,11 +542,14 @@ mod runtime {
         Ok(())
     }
 
-    pub(crate) fn validate(raw: &[u8], origin: &[u8]) -> Result<Value> {
-        checked(raw, origin, raw)
+    #[cfg(test)]
+    fn validate(raw: &[u8], origin: &[u8]) -> Result<Value> {
+        let row = checked(raw)?;
+        validate_origin(raw, origin, &row)?;
+        Ok(row)
     }
 
-    fn checked(raw: &[u8], origin: &[u8], wire: &[u8]) -> Result<Value> {
+    fn checked(raw: &[u8]) -> Result<Value> {
         let mut report: Value = serde_json::from_slice(raw)?;
         if !exact(&report, &["modules", "schema"]) {
             return Err("invalid raw report schema".into());
@@ -554,10 +569,14 @@ mod runtime {
         if !module(&row) {
             return Err("invalid report module".into());
         }
-        if !check_origin(&origin_json(origin)?, &row["module"], wire) {
+        Ok(row)
+    }
+
+    pub(crate) fn validate_origin(raw: &[u8], origin: &[u8], row: &Value) -> Result<()> {
+        if !check_origin(&origin_json(origin)?, &row["module"], raw) {
             return Err("invalid or incompatible module production origin".into());
         }
-        Ok(row)
+        Ok(())
     }
 
     #[cfg(test)]

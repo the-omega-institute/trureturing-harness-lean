@@ -64,13 +64,48 @@ fn same_directory(
 pub(crate) use native::open;
 
 #[cfg(not(verus_keep_ghost))]
-mod native {
+pub(crate) mod native {
+    use std::borrow::Borrow;
     use std::fs::File;
     use std::io::{self, Read, Seek, SeekFrom};
     use std::os::unix::fs::FileExt;
     use zip::ZipArchive;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    #[derive(Debug)]
+    pub(crate) enum DirectoryError {
+        MissingFooter,
+        Split,
+        Locator,
+        MissingRecord,
+        Record,
+        Offset,
+        Signature,
+        Truncated,
+        Count,
+        Duplicate,
+        Inconsistent,
+    }
+
+    impl std::fmt::Display for DirectoryError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(match self {
+                Self::MissingFooter => "missing end of ZIP directory",
+                Self::Split => "multi-disk ZIP64",
+                Self::Locator => "invalid ZIP64 locator",
+                Self::MissingRecord => "invalid ZIP64 record",
+                Self::Record => "invalid ZIP64 record",
+                Self::Offset => "invalid directory offset",
+                Self::Signature => "invalid central directory entry",
+                Self::Truncated => "truncated directory entry",
+                Self::Count => "invalid member count",
+                Self::Duplicate => "inconsistent Inspector directory",
+                Self::Inconsistent => "inconsistent Inspector directory",
+            })
+        }
+    }
+    impl std::error::Error for DirectoryError {}
 
     struct Directory {
         footer: u64,
@@ -94,7 +129,7 @@ mod native {
             .filter(|&i| tail[i..].starts_with(magic) && tail.ends_with(&[0, 0]))
             .or_else(|| tail.windows(4).rposition(|w| w == magic))
             .filter(|&i| tail.len() - i >= 22)
-            .ok_or("missing end of ZIP directory")?;
+            .ok_or(DirectoryError::MissingFooter)?;
         let record = &tail[index..index + 22];
         let footer = at + index as u64;
         let long = |b: &[u8], i| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
@@ -105,13 +140,13 @@ mod native {
         }
         let (wide, size, offset) = if locator.starts_with(b"PK\x06\x07") {
             if long(&locator, 4) != 0 || long(&locator, 16) > 1 {
-                return Err("multi-disk ZIP64".into());
+                return Err(DirectoryError::Split.into());
             }
             let relative = quad(&locator, 8);
             let last = footer
                 .checked_sub(76)
                 .filter(|&p| p >= relative)
-                .ok_or("invalid ZIP64 locator")?;
+                .ok_or(DirectoryError::Locator)?;
             let mut wide = [0; 56];
             let mut location = relative;
             file.read_exact_at(&mut wide, location)?;
@@ -121,16 +156,17 @@ mod native {
             }
             let size = quad(&wide, 40);
             let offset = quad(&wide, 48);
-            if !wide.starts_with(b"PK\x06\x06")
-                || !super::valid_record(
-                    offset,
-                    size,
-                    relative,
-                    quad(&wide, 4),
-                    footer - 20 - location,
-                )
-            {
-                return Err("invalid ZIP64 record".into());
+            if !wide.starts_with(b"PK\x06\x06") {
+                return Err(DirectoryError::MissingRecord.into());
+            }
+            if !super::valid_record(
+                offset,
+                size,
+                relative,
+                quad(&wide, 4),
+                footer - 20 - location,
+            ) {
+                return Err(DirectoryError::Record.into());
             }
             (Some(location), size, offset)
         } else {
@@ -141,22 +177,25 @@ mod native {
             )
         };
         let end = wide.unwrap_or(footer);
-        let start = super::directory_start(end, size, offset).ok_or("invalid directory offset")?;
+        let start = super::directory_start(end, size, offset).ok_or(DirectoryError::Offset)?;
         let mut cursor = start;
         let mut entries = 0;
         while cursor < end {
+            if end - cursor < 46 {
+                return Err(DirectoryError::Truncated.into());
+            }
             let mut header = [0; 46];
             file.read_exact_at(&mut header, cursor)?;
             if !header.starts_with(b"PK\x01\x02") {
-                return Err("invalid central directory entry".into());
+                return Err(DirectoryError::Signature.into());
             }
             let field = |i| u16::from_le_bytes([header[i], header[i + 1]]);
             cursor = super::advance_header(cursor, end, field(28), field(30), field(32))
-                .ok_or("truncated directory entry")?;
+                .ok_or(DirectoryError::Truncated)?;
             entries += 1;
         }
         if !super::complete_directory(cursor, end, entries, wide.is_some(), outer) {
-            return Err("invalid member count".into());
+            return Err(DirectoryError::Count.into());
         }
         // ZipFile slices the available comment bytes even for a short comment.
         let declared = u16::from_le_bytes([record[20], record[21]]);
@@ -172,20 +211,20 @@ mod native {
 
     // zip 9.9 stops at the footer count and expects an exact comment length.
     // Adjust only its view. Keep the source file and its digests intact.
-    pub(crate) struct Input<'a> {
-        file: &'a File,
+    pub(crate) struct Input<F> {
+        file: F,
         position: u64,
         directory: Directory,
     }
 
-    impl Seek for Input<'_> {
+    impl<F: Seek> Seek for Input<F> {
         fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
             self.position = self.file.seek(from)?;
             Ok(self.position)
         }
     }
 
-    impl Read for Input<'_> {
+    impl<F: Read> Read for Input<F> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let n = self.file.read(buf)?;
             let mut patch = |offset: u64, bytes: &[u8]| {
@@ -218,8 +257,11 @@ mod native {
         }
     }
 
-    pub(crate) fn open(mut file: &File, outer: bool) -> Result<ZipArchive<Input<'_>>> {
-        let directory = directory(file, outer)?;
+    pub(crate) fn open<F: Borrow<File> + Read + Seek>(
+        mut file: F,
+        outer: bool,
+    ) -> Result<ZipArchive<Input<F>>> {
+        let directory = directory(file.borrow(), outer)?;
         let (start, entries) = (directory.start, directory.entries);
         file.rewind()?;
         let zip = ZipArchive::new(Input {
@@ -234,7 +276,14 @@ mod native {
             zip.len() as u64,
             zip.has_duplicate_names(),
         ) {
-            return Err("inconsistent Inspector directory".into());
+            return Err(
+                if start == zip.central_directory_start() && zip.has_duplicate_names() {
+                    DirectoryError::Duplicate
+                } else {
+                    DirectoryError::Inconsistent
+                }
+                .into(),
+            );
         }
         Ok(zip)
     }

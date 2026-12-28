@@ -70,6 +70,14 @@ pub fn lowercase_hex(value: &[u8], width: usize) -> bool {
     true
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (key.len() == 64 && forall|i: int| 0 <= i < key.len() ==>
+        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub fn report_digest(key: &[u8]) -> bool {
+    lowercase_hex(key, 64)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
     value@.len() == 40 && forall|j: int| 0 <= j < value@.len() ==>
         (('0' as u8) <= (#[trigger] value@[j]) <= ('9' as u8) || ('a' as u8) <= value@[j] <= ('f' as u8))

@@ -189,49 +189,54 @@ fn repair_name(message: &[u8]) -> Option<&[u8]> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn repair_indices(members: Seq<(String, bool, bool)>, end: nat) -> Seq<usize>
+spec fn repair_names(members: Seq<(String, bool, bool)>, end: nat) -> Seq<String>
     decreases end
 {
     if end == 0 {
         Seq::empty()
     } else {
         let j = end - 1;
-        let prefix = repair_indices(members, j as nat);
-        if members[j].1 && members[j].2 { prefix.push(j as usize) } else { prefix }
+        let prefix = repair_names(members, j as nat);
+        if members[j].1 && members[j].2 { prefix.push(members[j].0) } else { prefix }
     }
 }
 }
 
+// The host supplies independent observations for required and same shard.
+// Keep the complete row order, including repeats after the missing name.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result.0@ == repair_indices(members@, members@.len()),
-    forall|k: int| 0 <= k < result.0@.len() ==> #[trigger] result.0@[k] < members@.len(),
-    forall|k: int, l: int| 0 <= k < l < result.0@.len() ==>
-        #[trigger] result.0@[k] < #[trigger] result.0@[l],
-    result.1 <==> (exists|j: int| 0 <= j < members@.len() &&
+    result.is_some() <==> (exists|j: int| 0 <= j < members@.len() &&
         (#[trigger] members@[j]).1 && members@[j].2 && members@[j].0@ == missing@),
+    result.is_some() ==> result.unwrap()@ == repair_names(members@, members@.len()),
+    result.is_some() ==> result.unwrap()@.map_values(|s: String| s@).to_set().contains(missing@),
 ))]
-fn repair_selection(missing: String, members: &[(String, bool, bool)]) -> (Vec<usize>, bool) {
-    let mut selected = Vec::<usize>::new();
+fn repair_selection(missing: String, members: Vec<(String, bool, bool)>) -> Option<Vec<String>> {
+    let mut selected = Vec::<String>::new();
     let mut found = false;
-    let mut i = 0;
+    let mut rows = members.into_iter();
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= members@.len(),
-            selected@ == repair_indices(members@, i as nat),
-            forall|k: int| 0 <= k < selected@.len() ==> #[trigger] selected@[k] < i,
-            forall|k: int, l: int| 0 <= k < l < selected@.len() ==>
-                #[trigger] selected@[k] < #[trigger] selected@[l],
-            found <==> (exists|j: int| 0 <= j < i &&
+        invariant rows@.1 == members@, 0 <= rows@.0 <= members@.len(),
+            selected@ == repair_names(members@, rows@.0 as nat),
+            found <==> selected@.map_values(|s: String| s@).to_set().contains(missing@),
+            found <==> (exists|j: int| 0 <= j < rows@.0 &&
                 (#[trigger] members@[j]).1 && members@[j].2 && members@[j].0@ == missing@),
-        decreases members@.len() - i
+        decreases members@.len() - rows@.0
     ))]
-    while i < members.len() {
-        if members[i].1 && members[i].2 {
-            selected.push(i);
-            found = found || members[i].0 == missing;
+    loop {
+        let Some((name, required, same_shard)) = rows.next() else {
+            return if found { Some(selected) } else { None };
+        };
+        if required && same_shard {
+            found = found || name == missing;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                selected@.map_values(|s: String| s@).lemma_push_to_set_commute(name@);
+                assert(selected@.push(name).map_values(|s: String| s@)
+                    =~= selected@.map_values(|s: String| s@).push(name@));
+            }
+            selected.push(name);
         }
-        i += 1;
     }
-    (selected, found)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
@@ -663,18 +668,11 @@ mod native {
     }
 
     fn repair_members(request: Value) -> Result<Value, Box<dyn Error>> {
-        let (missing, mut members): (String, Vec<(String, bool, bool)>) =
-            serde_json::from_value(request)?;
-        let (selected, found) = super::repair_selection(missing, &members);
-        if !found {
-            return Ok(Value::Bool(false));
-        }
-        Ok(Value::Array(
-            selected
-                .into_iter()
-                .map(|i| Value::String(std::mem::take(&mut members[i].0)))
-                .collect(),
-        ))
+        let (missing, members) = serde_json::from_value(request)?;
+        Ok(match super::repair_selection(missing, members) {
+            Some(names) => Value::Array(names.into_iter().map(Value::String).collect()),
+            None => Value::Bool(false),
+        })
     }
 
     fn owner_lanes(request: Value) -> Result<Value, Box<dyn Error>> {

@@ -559,6 +559,48 @@ mod cases {
         for name in ["0.-", "-A.2", "D5.A_B"] {
             ask(missing, json!(format!("{prefix}{name}")), json!(name));
         }
+        // The host can recover from a reader fault, so check the installed
+        // reader's own replies before any caller-side fallback or deduplication.
+        let members = "report-repair-members";
+        let observations = json!([
+            ["Z", true, true],
+            ["A", true, false],
+            ["A", false, true],
+            ["B", false, false],
+        ]);
+        ask(members, json!(["A", observations]), json!(false));
+        ask(members, json!(["Z", observations]), json!(["Z"]));
+        ask(members, json!(["A", []]), json!(false));
+        ask(
+            members,
+            json!(["A", [["A", true, true], ["B", true, 1]]]),
+            Value::Null,
+        );
+        ask(
+            members,
+            json!([
+                "A",
+                [
+                    ["Z", true, true],
+                    ["A", false, true],
+                    ["A", true, true],
+                    ["B", true, false],
+                    ["Z", true, true],
+                    ["C", true, true]
+                ]
+            ]),
+            json!(["Z", "A", "Z", "C"]),
+        );
+        ask(
+            members,
+            json!(["M.é", [["M.e\u{301}", true, true]]]),
+            json!(false),
+        );
+        ask(
+            members,
+            json!(["M.é", [["M.e\u{301}", true, true], ["M.é", true, true]]]),
+            json!(["M.e\u{301}", "M.é"]),
+        );
         ask(
             "report-phase",
             json!([

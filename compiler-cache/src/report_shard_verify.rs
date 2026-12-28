@@ -626,7 +626,7 @@ pub(crate) mod runtime {
                 // checks. Map that error using the same field order.
                 return inspector_rows::check_module(&document["modules"][0])
                     .err()
-                    .unwrap_or("invalid or duplicate declaration")
+                    .unwrap_or("noncanonical raw report bytes")
                     .into();
             }
         }
@@ -1261,6 +1261,35 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn noncanonical_template_spacing_is_not_a_declaration_error() -> Result<()> {
+            let f = Fixture::new()?;
+            let mut row = f.row()?;
+            row["information_templates"] =
+                json!({"schema_version":1,"inventory":[],"registered":[],"records":[]});
+            let raw = f.root.join(RAW);
+            for (decls, reason) in [
+                (json!([]), "noncanonical raw report bytes"),
+                (json!([{}]), "declaration has unexpected fields"),
+            ] {
+                row["declarations"] = decls;
+                f.write(row.clone(), None, false)?;
+                let text = fs::read_to_string(&raw)?;
+                let spaced = text.replacen(r#""inventory": []"#, r#""inventory":  []"#, 1);
+                assert_ne!(text, spaced);
+                fs::write(&raw, spaced)?;
+                f.pack()?;
+                assert_eq!(f.check(None).unwrap_err().to_string(), reason);
+            }
+            row["information_templates"]["schema_version"] = json!(0);
+            f.write(row, None, false)?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "Inspector declared-template evidence is malformed"
+            );
+            Ok(())
+        }
+
+        #[test]
         fn declaration_errors_stop_at_the_first_bad_field_or_key() -> Result<()> {
             let f = Fixture::new()?;
             let a = json!({"kind":"def","name":"a","name_key":"a","axioms":[],
@@ -1270,6 +1299,8 @@ pub(crate) mod runtime {
             kind["kind"] = json!("other");
             let mut axioms = a.clone();
             axioms["axioms"] = json!(["z", "a"]);
+            let mut later = a.clone();
+            later["name_key"] = json!("b");
             let invalid = "invalid or duplicate declaration";
             let fields = "declaration has unexpected fields";
             let order = "axioms must be sorted and unique strings";
@@ -1278,6 +1309,7 @@ pub(crate) mod runtime {
                 (json!([{}, kind]), fields),
                 (json!([a, a, {}]), invalid),
                 (json!([a, axioms]), invalid),
+                (json!([later, axioms]), invalid),
                 (json!([axioms, {}]), order),
             ] {
                 let mut row = f.row()?;

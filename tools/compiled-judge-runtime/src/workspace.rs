@@ -216,7 +216,7 @@ pub(crate) mod native {
         Ok(output.stdout)
     }
 
-    fn mise(config: &Path, file: &str) -> Command {
+    pub(crate) fn mise(config: &Path, file: &str) -> Command {
         let mut mise = command("mise");
         mise.env("MISE_OVERRIDE_CONFIG_FILENAMES", file)
             .env("MISE_CEILING_PATHS", config.parent().unwrap_or(config))

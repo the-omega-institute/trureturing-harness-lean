@@ -1315,6 +1315,38 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn misplaced_numeric_tokens_do_not_change_declaration_diagnostics() -> Result<()> {
+            let f = Fixture::new()?;
+            let raw = f.root.join(RAW);
+            let mut row = f.row()?;
+            row["declarations"] = json!([{}]);
+            row["information_templates"] =
+                json!({"schema_version":1,"inventory":[],"registered":["2.5"],"records":[]});
+            f.write(row, None, false)?;
+            let text = fs::read_to_string(&raw)?;
+            // Shift the string token to the canonical schema_version offset.
+            // The encoder may inspect it but must not mutate the decoded row.
+            let version =
+                text.find(r#""schema_version": 1"#).unwrap() + r#""schema_version": "#.len();
+            let padding = version - text.find("2.5").unwrap();
+            let input = format!("{}{text}", " ".repeat(padding));
+            assert_eq!(&input[version..version + 3], "2.5");
+            fs::write(&raw, &input)?;
+            f.pack()?;
+            assert_eq!(
+                inspector_rows::source_row(input.as_bytes(), b"{}")
+                    .unwrap_err()
+                    .to_string(),
+                "expected one canonical report module"
+            );
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "declaration has unexpected fields"
+            );
+            Ok(())
+        }
+
+        #[test]
         fn noncanonical_row_reuses_the_projected_declarations() -> Result<()> {
             // A second decode of the full document would exceed the JSON
             // recursion limit. The template was already validated iteratively.

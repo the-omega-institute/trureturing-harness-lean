@@ -289,11 +289,13 @@ mod runtime {
     // The original bytes are already valid JSON. For opaque template numbers,
     // recover the exact token at the canonical offset instead of rounding it
     // through serde_json's default float parser before comparing the report.
-    fn encode(value: &mut Value, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    // The offset can be wrong for a rejected input. Never write the token
+    // back into the decoded row used for module diagnostics.
+    fn encode(value: &Value, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         match value {
             Value::Array(items) => {
                 out.push(b'[');
-                for (i, item) in items.iter_mut().enumerate() {
+                for (i, item) in items.iter().enumerate() {
                     if i != 0 {
                         out.extend_from_slice(b", ");
                     }
@@ -303,7 +305,7 @@ mod runtime {
             }
             Value::Object(fields) => {
                 out.push(b'{');
-                for (i, (key, item)) in fields.iter_mut().enumerate() {
+                for (i, (key, item)) in fields.iter().enumerate() {
                     if i != 0 {
                         out.extend_from_slice(b", ");
                     }
@@ -315,7 +317,7 @@ mod runtime {
                 }
                 out.push(b'}');
             }
-            Value::Number(n) if !raw.is_empty() => {
+            Value::Number(_) if !raw.is_empty() => {
                 let tail = raw.get(out.len()..).ok_or("noncanonical report number")?;
                 let len = tail
                     .iter()
@@ -329,7 +331,9 @@ mod runtime {
                     out.extend_from_slice(text.as_bytes());
                 } else {
                     let number = text.parse::<f64>()?;
-                    *n = serde_json::Number::from_f64(number).ok_or("nonfinite report number")?;
+                    if !number.is_finite() {
+                        return Err("nonfinite report number".into());
+                    }
                     serde_json::ser::Formatter::write_f64(&mut Canonical, out, number)?;
                 }
             }
@@ -765,12 +769,12 @@ mod runtime {
                 return Err("invalid template integer".into());
             }
         } else {
-            let mut value: Value = serde_json::from_slice(token)?;
+            let value: Value = serde_json::from_slice(token)?;
             let mut encoded = Vec::new();
             if !value.is_number() {
                 return Err("invalid template number".into());
             }
-            encode(&mut value, token, &mut encoded)?;
+            encode(&value, token, &mut encoded)?;
             if encoded != token {
                 return Err("noncanonical template number".into());
             }

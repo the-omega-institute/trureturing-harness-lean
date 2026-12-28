@@ -145,6 +145,96 @@ fn projection_entries<S, F: Fn(usize, S) -> (S, Input)>(
     Ok(())
 }
 
+struct Declaration {
+    fields: bool,
+    name: bool,
+    key: bool,
+    increasing: bool,
+    kind: bool,
+    include: bool,
+    statement: bool,
+    material: bool,
+    axioms: bool,
+}
+
+enum DeclarationError {
+    Fields,
+    Invalid,
+    Axioms,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn fault(d: Declaration) -> Option<DeclarationError> {
+        if !d.fields {
+            Some(DeclarationError::Fields)
+        } else if !(d.name && d.key && d.increasing && d.kind && d.include
+                    && d.statement && d.material) {
+            Some(DeclarationError::Invalid)
+        } else if !d.axioms {
+            Some(DeclarationError::Axioms)
+        } else {
+            None
+        }
+    }
+
+    spec fn passed<F: Fn(usize) -> Declaration>(read: F, i: usize) -> bool {
+        exists|d: Declaration| #[trigger] read.ensures((i,), d) && fault(d) is None
+    }
+
+    spec fn prefix<F: Fn(usize) -> Declaration>(read: F, end: usize) -> bool {
+        forall|i: usize| i < end ==> #[trigger] passed(read, i)
+    }
+}
+
+// The reader compares the current key with the preceding key in the same row.
+// On failure the entire earlier prefix has passed, including its axiom lists.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|i: usize| i < count ==> #[trigger] read.requires((i,)),
+    ensures match result {
+        Ok(()) => prefix(read, count),
+        Err(error) => exists|i: usize, d: Declaration|
+            i < count && prefix(read, i) && #[trigger] read.ensures((i,), d)
+            && fault(d) == Some(error),
+    },
+))]
+fn declarations<F: Fn(usize) -> Declaration>(
+    count: usize,
+    read: F,
+) -> Result<(), DeclarationError> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= count, prefix(read, i),
+            forall|j: usize| j < count ==> #[trigger] read.requires((j,)),
+        decreases count - i,
+    ))]
+    while i < count {
+        let d = read(i);
+        if !d.fields {
+            return Err(DeclarationError::Fields);
+        }
+        if !d.name
+            || !d.key
+            || !d.increasing
+            || !d.kind
+            || !d.include
+            || !d.statement
+            || !d.material
+        {
+            return Err(DeclarationError::Invalid);
+        }
+        if !d.axioms {
+            return Err(DeclarationError::Axioms);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(passed(read, i));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use runtime::*;
 
@@ -352,7 +442,7 @@ mod runtime {
         Ok(serde_json::from_str::<Origin>(&text)?.0)
     }
 
-    pub(crate) fn exact(value: &Value, keys: &[&str]) -> bool {
+    fn exact(value: &Value, keys: &[&str]) -> bool {
         value
             .as_object()
             .is_some_and(|obj| obj.len() == keys.len() && keys.iter().all(|k| obj.contains_key(*k)))
@@ -368,94 +458,140 @@ mod runtime {
             .is_some_and(|s| crate::policy::report_digest(s.as_bytes()))
     }
 
-    pub(crate) fn sorted_strings(v: &Value) -> bool {
+    fn sorted_strings(v: &Value) -> bool {
         v.as_array().is_some_and(|items| {
             items.iter().all(Value::is_string)
                 && items.windows(2).all(|p| p[0].as_str() < p[1].as_str())
         })
     }
 
-    fn templates(v: &Value) -> bool {
-        exact(v, &["schema_version", "inventory", "registered", "records"])
-            && v["schema_version"].as_u64() == Some(1)
-            && ["inventory", "registered", "records"]
-                .iter()
-                .all(|k| v[*k].is_array())
+    // Source readers expose the generic refusal. The Report packer can
+    // recover the first failing field without reparsing the rejected row.
+    #[derive(Debug)]
+    pub(crate) struct InvalidModule(pub(crate) &'static str);
+
+    impl std::fmt::Display for InvalidModule {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("invalid report module")
+        }
     }
 
-    fn utility(v: &Value) -> bool {
-        exact(
-            v,
-            &[
-                "claim_gid",
-                "claim_source_path",
-                "claim_source_sha256",
-                "result_gid",
-                "is_closed_negation",
-            ],
-        ) && nonempty(&v["claim_gid"])
-            && nonempty(&v["claim_source_path"])
-            && digest(&v["claim_source_sha256"])
-            && nonempty(&v["result_gid"])
-            && v["is_closed_negation"].is_boolean()
-    }
+    impl std::error::Error for InvalidModule {}
 
-    fn declaration(v: &Value) -> bool {
-        exact(
-            v,
-            &[
-                "axioms",
-                "include_in_statement",
-                "kind",
-                "name",
-                "name_key",
-                "statement_id",
-                "type_sha256",
-            ],
-        ) && nonempty(&v["name"])
-            && nonempty(&v["name_key"])
-            && matches!(
-                v["kind"].as_str(),
-                Some(
-                    "axiom"
-                        | "def"
-                        | "theorem"
-                        | "opaque"
-                        | "quotient"
-                        | "constructor"
-                        | "recursor"
-                        | "inductive"
-                )
-            )
-            && v["include_in_statement"].is_boolean()
-            && sorted_strings(&v["axioms"])
-            && digest(&v["statement_id"])
-            && digest(&v["type_sha256"])
-    }
-
-    fn module(row: &Value) -> bool {
+    pub(crate) fn check_module(row: &Value) -> std::result::Result<(), &'static str> {
+        let required = [
+            "module",
+            "source_path",
+            "source_sha256",
+            "imports",
+            "declarations",
+        ];
         let optional = [
             "information_registration_errors",
             "information_templates",
             "utility_refutation",
         ];
         let extras = optional.iter().filter(|k| row.get(**k).is_some()).count();
-        row.as_object().is_some_and(|obj| obj.len() == 5 + extras)
-            && nonempty(&row["module"])
-            && nonempty(&row["source_path"])
-            && digest(&row["source_sha256"])
-            && sorted_strings(&row["imports"])
-            && row
-                .get("information_registration_errors")
-                .is_none_or(sorted_strings)
-            && row.get("information_templates").is_none_or(templates)
-            && row.get("utility_refutation").is_none_or(utility)
-            && row["declarations"].as_array().is_some_and(|items| {
-                items.iter().all(declaration)
-                    && items
-                        .windows(2)
-                        .all(|p| p[0]["name_key"].as_str() < p[1]["name_key"].as_str())
-            })
+        if !row.as_object().is_some_and(|obj| {
+            obj.len() == required.len() + extras && required.iter().all(|k| obj.contains_key(*k))
+        }) {
+            return Err("module has unexpected fields");
+        }
+        if !nonempty(&row["module"])
+            || !nonempty(&row["source_path"])
+            || !digest(&row["source_sha256"])
+        {
+            return Err("invalid or duplicate module/source binding");
+        }
+        if !sorted_strings(&row["imports"]) {
+            return Err("imports must be sorted and unique strings");
+        }
+        if row
+            .get("information_registration_errors")
+            .is_some_and(|v| !sorted_strings(v))
+        {
+            return Err("registration errors must be sorted and unique strings");
+        }
+        if let Some(t) = row.get("information_templates") {
+            if !exact(t, &["schema_version", "inventory", "registered", "records"]) {
+                return Err("Inspector declared-template evidence has unexpected fields");
+            }
+            if t["schema_version"].as_u64() != Some(1)
+                || !["inventory", "registered", "records"]
+                    .iter()
+                    .all(|k| t[*k].is_array())
+            {
+                return Err("Inspector declared-template evidence is malformed");
+            }
+        }
+        if let Some(v) = row.get("utility_refutation") {
+            if !exact(
+                v,
+                &[
+                    "claim_gid",
+                    "claim_source_path",
+                    "claim_source_sha256",
+                    "result_gid",
+                    "is_closed_negation",
+                ],
+            ) {
+                return Err("utility refutation has unexpected fields");
+            }
+            if !nonempty(&v["claim_gid"])
+                || !nonempty(&v["claim_source_path"])
+                || !digest(&v["claim_source_sha256"])
+                || !nonempty(&v["result_gid"])
+                || !v["is_closed_negation"].is_boolean()
+            {
+                return Err("invalid typed refutation");
+            }
+        }
+
+        let items = row["declarations"]
+            .as_array()
+            .ok_or("invalid declarations")?;
+        super::declarations(items.len(), |i| {
+            let v = &items[i];
+            super::Declaration {
+                fields: exact(
+                    v,
+                    &[
+                        "axioms",
+                        "include_in_statement",
+                        "kind",
+                        "name",
+                        "name_key",
+                        "statement_id",
+                        "type_sha256",
+                    ],
+                ),
+                name: nonempty(&v["name"]),
+                key: nonempty(&v["name_key"]),
+                increasing: i == 0 || items[i - 1]["name_key"].as_str() < v["name_key"].as_str(),
+                kind: matches!(
+                    v["kind"].as_str(),
+                    Some(
+                        "axiom"
+                            | "def"
+                            | "theorem"
+                            | "opaque"
+                            | "quotient"
+                            | "constructor"
+                            | "recursor"
+                            | "inductive"
+                    )
+                ),
+                include: v["include_in_statement"].is_boolean(),
+                statement: digest(&v["statement_id"]),
+                material: digest(&v["type_sha256"]),
+                axioms: sorted_strings(&v["axioms"]),
+            }
+        })
+        .map_err(|e| match e {
+            super::DeclarationError::Fields => "declaration has unexpected fields",
+            super::DeclarationError::Invalid => "invalid or duplicate declaration",
+            super::DeclarationError::Axioms => "axioms must be sorted and unique strings",
+        })
     }
 
     pub(crate) fn check_origin(
@@ -703,9 +839,7 @@ mod runtime {
             return Err("expected one canonical report module".into());
         }
         let row = report["modules"][0].take();
-        if !module(&row) {
-            return Err("invalid report module".into());
-        }
+        check_module(&row).map_err(InvalidModule)?;
         Ok(row)
     }
 
@@ -958,6 +1092,23 @@ mod runtime {
                 r["declarations"][1]["name_key"] = json!(key);
                 assert_eq!(check(&raw(&r)).is_ok(), valid);
             }
+        }
+
+        #[test]
+        fn source_reader_keeps_its_generic_error_for_combined_declaration_defects() {
+            let mut report = row();
+            report["declarations"][0]["kind"] = json!("other");
+            report["declarations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({}));
+            let bytes = raw(&report);
+            assert_eq!(
+                source_row(&bytes, &serde_json::to_vec(&origin(&bytes)).unwrap())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid report module"
+            );
         }
 
         #[test]

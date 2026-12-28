@@ -3,10 +3,10 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (module && path && evidence && fields),
+    ok == (module && path && evidence),
 ))]
-fn obligation_matches(module: bool, path: bool, evidence: bool, fields: bool) -> bool {
-    module && path && evidence && fields
+fn obligation_present(module: bool, path: bool, evidence: bool) -> bool {
+    module && path && evidence
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -30,7 +30,7 @@ fn source_bound(module: bool, path: bool, digest: bool) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{member_type, obligation_matches};
+    use super::{member_type, obligation_present};
     use crate::inspector_directory::{
         self,
         native::{DirectoryError, Input},
@@ -221,21 +221,10 @@ pub(crate) mod runtime {
         let field = |key: &str| utility.get(key).ok_or_else(|| format!("'{key}'"));
         let module = field("resultModule")? == name;
         let path = module && field("modulePath")?.as_str() == source.to_str();
-        let mut fields = true;
-        if path && !evidence.is_null() {
-            for (key, target) in [
-                ("claimGid", "claim_gid"),
-                ("claimSourcePath", "claim_source_path"),
-                ("claimSourceSha256", "claim_source_sha256"),
-                ("resultGid", "result_gid"),
-            ] {
-                if field(key)? != &evidence[target] {
-                    fields = false;
-                    break;
-                }
-            }
-        }
-        if !obligation_matches(module, path, !evidence.is_null(), fields) {
+        if !obligation_present(module, path, !evidence.is_null())
+            || !inspector_rows::utility_matches(utility, evidence)
+                .map_err(|key| format!("'{key}'"))?
+        {
             return Err(
                 format!("report utility differs from its current obligation: {name}").into(),
             );

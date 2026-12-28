@@ -311,9 +311,14 @@ mod cases {
         );
     }
 
-    fn binding(source: &[u8]) -> Vec<u8> {
+    fn binding(source: &[u8], claim: Option<&str>) -> Vec<u8> {
         let hash = format!("{:x}", Sha256::digest(source));
-        let raw=format!("{{\"modules\": [{{\"declarations\": [], \"imports\": [], \"module\": \"A\", \"source_path\": \"A.lean\", \"source_sha256\": \"sha256:{hash}\"}}], \"schema\": \"stratalint-raw-lean-report-v4\"}}\n");
+        let evidence = claim.map(|digest| format!(
+            r#", "utility_refutation": {{"claim_gid": "c", "claim_source_path": "C.lean", "claim_source_sha256": "{digest}", "is_closed_negation": true, "result_gid": "r"}}"#
+        )).unwrap_or_default();
+        let raw = format!(
+            r#"{{"modules": [{{"declarations": [], "imports": [], "module": "A", "source_path": "A.lean", "source_sha256": "sha256:{hash}"{evidence}}}], "schema": "stratalint-raw-lean-report-v4"}}"#
+        ) + "\n";
         let origin = json!({"module":"A","report_sha256":format!("{:x}",Sha256::digest(&raw)),
             "producer_sources_sha256":"a".repeat(64),"inspector_executable_sha256":"b".repeat(64),
             "input_projection":{"module":"A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
@@ -571,7 +576,7 @@ mod cases {
         let source = root.join("A.lean");
         let text = b"theorem sample : True := True.intro\n";
         fs::write(&source, text).unwrap();
-        let zip = binding(text);
+        let zip = binding(text, None);
         let key = "0123456789abcdef";
         let request = shard(root, &files, &zip, key);
         for index in [2, 3] {
@@ -593,6 +598,36 @@ mod cases {
         fs::write(&source, text).unwrap();
         fs::write(&report, &zip[..zip.len() - 8]).unwrap();
         ask("report-source", check.clone(), json!(false));
+        fs::write(&report, &zip).unwrap();
+        let claim = root.join("C.lean");
+        let digest = format!("sha256:{:x}", Sha256::digest(b"claim"));
+        let bound = json!([root, report, "A", "A.lean", {
+            "resultModule":"A","modulePath":"A.lean","claimGid":"c",
+            "claimSourcePath":"C.lean","claimSourceSha256":digest,"resultGid":"r"
+        }]);
+        fs::write(&claim, b"claim").unwrap();
+        ask("report-source", bound.clone(), json!(false));
+        fs::write(&report, binding(text, Some(&digest))).unwrap();
+        ask("report-source", check.clone(), json!(false));
+        ask("report-source", bound.clone(), json!(true));
+        for key in [
+            "claimGid",
+            "claimSourcePath",
+            "claimSourceSha256",
+            "resultGid",
+        ] {
+            let mut bad = bound.clone();
+            bad[4].as_object_mut().unwrap().remove(key);
+            ask("report-source", bad.clone(), json!(false));
+            for value in [Value::Null, json!(false), json!("x")] {
+                bad[4][key] = value;
+                ask("report-source", bad.clone(), json!(false));
+            }
+        }
+        fs::write(&claim, b"stale").unwrap();
+        ask("report-source", bound.clone(), json!(false));
+        fs::write(&claim, b"claim").unwrap();
+        ask("report-source", bound, json!(true));
         fs::write(&report, &zip).unwrap();
         ask("report-source", check, json!(true));
         ask(

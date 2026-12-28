@@ -235,6 +235,88 @@ fn declarations<F: Fn(usize) -> Declaration>(
     Ok(())
 }
 
+// The obligation distinguishes an absent key from a present non-string.
+// Keep the two byte slices until the first differing field has been found.
+#[derive(Clone, Copy)]
+enum UtilityField<'a> {
+    Missing,
+    Invalid,
+    Text(&'a [u8], &'a [u8]),
+}
+
+struct UtilityError {
+    index: usize,
+    missing: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn agrees(field: UtilityField) -> bool {
+        match field {
+            UtilityField::Text(expected, actual) => expected@ == actual@,
+            _ => false,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == (expected@ == actual@)))]
+fn equal_bytes(expected: &[u8], actual: &[u8]) -> bool {
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= expected.len(), expected.len() == actual.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] expected@[j] == actual@[j],
+        decreases expected.len() - i,
+    ))]
+    while i < expected.len() {
+        if expected[i] != actual[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(expected@ =~= actual@); }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    match result {
+        Ok(()) => forall|j: int| 0 <= j < 4 ==> agrees(#[trigger] fields@[j]),
+        Err(error) => error.index < 4
+            && error.missing == (fields@[error.index as int] is Missing)
+            && !agrees(fields@[error.index as int])
+            && forall|j: int| 0 <= j < error.index ==> agrees(#[trigger] fields@[j]),
+    },
+))]
+fn check_utility(fields: &[UtilityField<'_>; 4]) -> Result<(), UtilityError> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 4, forall|j: int| 0 <= j < i ==> agrees(#[trigger] fields@[j]),
+        decreases 4 - i,
+    ))]
+    while i < 4 {
+        match fields[i] {
+            UtilityField::Missing => {
+                return Err(UtilityError {
+                    index: i,
+                    missing: true,
+                });
+            }
+            UtilityField::Text(expected, actual) if equal_bytes(expected, actual) => {}
+            _ => {
+                return Err(UtilityError {
+                    index: i,
+                    missing: false,
+                });
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use runtime::*;
 
@@ -251,6 +333,36 @@ mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const SCHEMA: &str = "stratalint-raw-lean-report-v4";
     const PROJECTION: &str = "stratalint-judge-input-projection-v1";
+
+    pub(crate) fn utility_matches(
+        obligation: &Value,
+        evidence: &Value,
+    ) -> std::result::Result<bool, &'static str> {
+        use super::{UtilityError, UtilityField};
+        const KEYS: [(&str, &str); 4] = [
+            ("claimGid", "claim_gid"),
+            ("claimSourcePath", "claim_source_path"),
+            ("claimSourceSha256", "claim_source_sha256"),
+            ("resultGid", "result_gid"),
+        ];
+        let fields = KEYS.map(|(key, target)| match obligation.get(key) {
+            None => UtilityField::Missing,
+            Some(value) => match (value.as_str(), evidence[target].as_str()) {
+                (Some(expected), Some(actual)) => {
+                    UtilityField::Text(expected.as_bytes(), actual.as_bytes())
+                }
+                _ => UtilityField::Invalid,
+            },
+        });
+        match super::check_utility(&fields) {
+            Ok(()) => Ok(true),
+            Err(UtilityError {
+                index,
+                missing: true,
+            }) => Err(KEYS[index].0),
+            Err(_) => Ok(false),
+        }
+    }
 
     // Python's canonical_json escapes supplementary scalars as uppercase UTF-16 pairs.
     struct Canonical;

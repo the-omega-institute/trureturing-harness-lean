@@ -37,6 +37,31 @@ fn same_executable_mode(expected: u32, actual: u32) -> bool {
     (expected & 0o111) == (actual & 0o111)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (found && r == 126) || (!found && r == 127)
+))]
+fn launch_failure(found: bool) -> u8 {
+    if found {
+        126
+    } else {
+        127
+    }
+}
+
+// POSIX wait reports either a normal exit code or a terminating signal.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    code.is_some() ==> r == code.unwrap(),
+    code.is_none() && signal < 128 ==> r == 128 + signal as int,
+    code.is_none() && signal >= 128 ==> r == 128,
+))]
+fn child_status(code: Option<u8>, signal: u8) -> u8 {
+    match code {
+        Some(value) => value,
+        None if signal < 128 => 128 + signal,
+        None => 128,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod native {
     use super::{same_executable_mode, select, Action, Observed};
@@ -44,10 +69,12 @@ pub(crate) mod native {
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};
     use std::io;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::{Command, ExitStatus, Stdio};
 
     pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     pub(crate) const RUNTIME_FILES: &str = include_str!("../runtime-files.txt");
@@ -136,6 +163,41 @@ pub(crate) mod native {
             .env_remove(MAKE_ROOT)
             .env_remove(MAKE_PATH);
         command
+    }
+
+    pub(crate) fn exit_status(status: ExitStatus) -> u8 {
+        super::child_status(
+            status.code().map(|value| value as u8),
+            status.signal().unwrap_or(0) as u8,
+        )
+    }
+
+    pub(crate) fn exec_error(program: &str, error: io::Error) -> u8 {
+        eprintln!("{}: {program}: {error}", env!("CARGO_BIN_NAME"));
+        super::launch_failure(error.kind() != io::ErrorKind::NotFound)
+    }
+
+    pub(crate) fn inherit_guard(driver: &mut Command, guard: &File) {
+        // Keep the shared flock alive if the launcher is killed while its driver
+        // is still reading the tools tree. Release by closing, never by unlocking
+        // this open file description after it has been inherited.
+        let fd = guard.as_raw_fd();
+        unsafe {
+            driver.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    pub(crate) fn run_driver(driver: &mut Command, name: &str, guard: &File) -> u8 {
+        inherit_guard(driver, guard);
+        match driver.status() {
+            Ok(status) => exit_status(status),
+            Err(error) => exec_error(name, error),
+        }
     }
 
     fn checked_status(command: &mut Command, operation: &str) -> Result<()> {

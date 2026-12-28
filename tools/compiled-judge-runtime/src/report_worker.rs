@@ -17,20 +17,55 @@ enum Request {
     Invalid,
     Historical,
     Prepare,
+    Run,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    (r == Request::Invalid) <==> !prepare,
+    (r == Request::Invalid) <==> (!prepare && !run),
     (r == Request::Historical) <==> (prepare && pinned),
     (r == Request::Prepare) <==> (prepare && !pinned),
+    (r == Request::Run) <==> (!prepare && run),
 ))]
-fn request(prepare: bool, pinned: bool) -> Request {
-    if !prepare {
-        Request::Invalid
-    } else if pinned {
-        Request::Historical
+fn request(prepare: bool, run: bool, pinned: bool) -> Request {
+    if prepare {
+        if pinned {
+            Request::Historical
+        } else {
+            Request::Prepare
+        }
+    } else if run {
+        Request::Run
     } else {
-        Request::Prepare
+        Request::Invalid
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (checkout && stage && own_reader && unpinned && companion)
+))]
+fn bound(checkout: bool, stage: bool, own_reader: bool, unpinned: bool, companion: bool) -> bool {
+    checkout && stage && own_reader && unpinned && companion
+}
+
+enum Inspector {
+    Prepare,
+    Batch,
+    Stream,
+    Python,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (r == Inspector::Prepare) <==> (native && prepare),
+    (r == Inspector::Batch) <==> (native && !prepare && batch),
+    (r == Inspector::Stream) <==> (!native && stream),
+    (r == Inspector::Python) <==> ((native && !prepare && !batch) || (!native && !stream)),
+))]
+fn inspector(native: bool, prepare: bool, batch: bool, stream: bool) -> Inspector {
+    match (native, prepare, batch, stream) {
+        (true, true, _, _) => Inspector::Prepare,
+        (true, _, true, _) => Inspector::Batch,
+        (false, _, _, true) => Inspector::Stream,
+        _ => Inspector::Python,
     }
 }
 
@@ -87,9 +122,12 @@ mod native {
     use super::{after_reg, before_reg, output, request, Output, Request};
     use crate::workspace::native::*;
     use std::env;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
 
     const READERS: &str = "tools/scripts/worktree";
@@ -234,14 +272,220 @@ mod native {
         Ok(())
     }
 
-    pub(super) fn run(host: &OsString, args: &[OsString]) -> Result<()> {
+    // compiler-cache installs its six-command report companion under this name.
+    const COMPANION: &str = "trureturing-compiler-publication";
+    const STAGE: &str = ".report-worker-";
+    const READER_HOST: &str = "TRURETURING_SHARD_READER_HOST";
+    const READER_DLL: &str = "TRURETURING_SHARD_READER_DLL";
+    const READER_GIT: &str = "TRURETURING_SHARD_READER_GIT";
+    const READER_DOTNET: &str = "TRURETURING_SHARD_READER_DOTNET";
+    const PRODUCER_DLL: &str = "STRATALINT_LEAN_PRODUCER_DLL";
+    const WORKER_PYTHON: &str = "TRURETURING_REPORT_WORKER_PYTHON";
+    const WORKER_STAGE: &str = "TRURETURING_REPORT_WORKER_STAGE";
+
+    fn managed_reader(package: &Path) -> Result<PathBuf> {
+        directories(package, Path::new("managed"), false)?;
+        let managed = package.join("managed");
+        let dll = managed.join("StrataLint.Lean.dll");
+        require_file(&dll)?;
+        require_file(&managed.join("StrataLint.Lean.deps.json"))?;
+        require_file(&managed.join("StrataLint.Lean.runtimeconfig.json"))?;
+        Ok(dll)
+    }
+
+    fn private_stage(path: &Path) -> bool {
+        path.file_name()
+            .is_some_and(|name| name.as_bytes().starts_with(STAGE.as_bytes()))
+            && path
+                .parent()
+                .is_some_and(|p| p.ends_with("build/tools-releases"))
+    }
+
+    // A nested worker can inherit PATH alone, including another installation's
+    // stage. Retain the user's interpreter path (a venv may use a symlink).
+    fn search_path(root: &Path, exe: &Path) -> Vec<PathBuf> {
+        let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        env::split_paths(&path)
+            .filter(|dir| {
+                let dir = root.join(dir);
+                !private_stage(&dir)
+                    && dir.join("python3").canonicalize().as_deref().ok() != Some(exe)
+            })
+            .collect()
+    }
+
+    fn executable(root: &Path, path: &[PathBuf], name: &str) -> Option<PathBuf> {
+        path.iter()
+            .map(|dir| root.join(dir).join(name))
+            .find(|file| {
+                fs::metadata(file)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+    }
+
+    fn launch(
+        root: &Path,
+        exe: &Path,
+        package: &Path,
+        script: &OsStr,
+        tail: &[OsString],
+    ) -> Result<u8> {
+        let script = Path::new(script).canonicalize()?;
+        require_file(&script)?;
+        let dll = managed_reader(package)?;
+        let (cache, guard) = shared_guard(root)?;
+        read_guard(&guard, true)?;
+        let stage = tempfile::Builder::new().prefix(STAGE).tempdir_in(cache)?;
+        let path = search_path(root, exe);
+        let python = executable(root, &path, "python3");
+        let mut child = command(python.as_deref().unwrap_or(Path::new("python3")));
+        child
+            .current_dir(root)
+            .arg("-B")
+            .arg(script)
+            .args(tail)
+            .env(PRODUCER_DLL, &dll)
+            .env(READER_DLL, &dll)
+            .env(READER_HOST, root)
+            .env_remove(WORKER_STAGE)
+            .env_remove(WORKER_PYTHON);
+        // The private shims pin the original Git and .NET executables for
+        // the entire worker, even if a child later changes directory.
+        for (name, var) in [("git", READER_GIT), ("dotnet", READER_DOTNET)] {
+            let tool =
+                executable(root, &path, name).ok_or_else(|| format!("{name} is required"))?;
+            symlink(exe, stage.path().join(name))?;
+            child.env(var, tool);
+        }
+        if let Some(python) = python.filter(|_| {
+            matches!(source_pin(root), Ok(false)) && require_file(&package.join(COMPANION)).is_ok()
+        }) {
+            symlink(exe, stage.path().join("python3"))?;
+            child
+                .env(WORKER_PYTHON, python)
+                .env(WORKER_STAGE, stage.path());
+        }
+        child.env(
+            "PATH",
+            env::join_paths(
+                std::iter::once(stage.path()).chain(path.iter().map(PathBuf::as_path)),
+            )?,
+        );
+        Ok(run_driver(&mut child, "Report worker", &guard))
+    }
+
+    fn selected(
+        root: &Path,
+        exe: &Path,
+        invoked: &OsStr,
+        args: &[OsString],
+    ) -> Option<std::process::Command> {
+        const MATERIALS: &str = "tools/lean-inspector/materials.py";
+        // Compare argv bytes, not normalized paths. Only three Inspector
+        // operations originate in the worker's Python transport.
+        let native = args
+            .first()
+            .is_some_and(|arg| arg == root.join("tools/lean-inspector/native.py").as_os_str());
+        let stream = matches!(args, [flag, script, action, _] if flag == "-I" && action == "stream"
+            && (script == MATERIALS || script == root.join(MATERIALS).as_os_str()));
+        let action = args.get(1).map(OsString::as_os_str);
+        let (name, tail) = match super::inspector(
+            native,
+            action == Some(OsStr::new("prepare")),
+            action == Some(OsStr::new("batch")),
+            stream,
+        ) {
+            super::Inspector::Prepare => ("inspector-prepare", &args[2..]),
+            super::Inspector::Batch => ("inspector-batch", &args[2..]),
+            super::Inspector::Stream => ("inspector-materials-stream", &args[3..]),
+            super::Inspector::Python => return None,
+        };
+        let stage = PathBuf::from(env::var_os(WORKER_STAGE)?);
+        let shim = stage.join("python3");
+        let path: Vec<_> = env::split_paths(&env::var_os("PATH")?).collect();
+        let own_stage = private_stage(&stage)
+            && stage.parent()? == root.join("build/tools-releases")
+            && (invoked == "python3" || invoked == shim.as_os_str())
+            && executable(root, &path, "python3")? == shim
+            && fs::read_link(&shim).ok()? == exe
+            && ["dotnet", "git"].iter().all(|tool| {
+                let link = stage.join(tool);
+                executable(root, &path, tool).as_ref() == Some(&link)
+                    && fs::read_link(link).ok().as_deref() == Some(exe)
+            });
+        let package = exe.parent()?;
+        let companion = package.join(COMPANION);
+        let dll = env::var_os(PRODUCER_DLL)?;
+        let own_reader = Some(&dll) == env::var_os(READER_DLL).as_ref()
+            && managed_reader(package).ok()?.as_os_str() == dll;
+        if !super::bound(
+            env::current_dir().ok()? == root,
+            own_stage,
+            own_reader,
+            matches!(source_pin(root), Ok(false)),
+            require_file(&companion).is_ok(),
+        ) {
+            return None;
+        }
+        let mut child = command(companion);
+        child.arg(name).args(tail);
+        Some(child)
+    }
+
+    pub(super) fn proxy(invoked: &OsStr, args: &[OsString]) -> Result<u8> {
+        let exe = env::current_exe()?.canonicalize()?;
+        let name = Path::new(invoked).file_name().and_then(OsStr::to_str);
+        if let Some(name @ ("git" | "dotnet")) = name {
+            let key = if name == "git" {
+                READER_GIT
+            } else {
+                READER_DOTNET
+            };
+            let program = PathBuf::from(env::var_os(key).ok_or("missing shard reader command")?);
+            if !program.is_absolute() || program.canonicalize().as_deref().ok() == Some(&exe) {
+                return Err(format!("invalid shard reader {name}").into());
+            }
+            return Ok(exec_error(
+                name,
+                command(program).arg0(name).args(args).exec(),
+            ));
+        }
+        let root = env::var_os(READER_HOST).map(PathBuf::from);
+        let mut child = match root
+            .as_deref()
+            .and_then(|root| selected(root, &exe, invoked, args))
+        {
+            Some(child) => child,
+            None => {
+                let cwd = env::current_dir()?;
+                let python = env::var_os(WORKER_PYTHON)
+                    .map(PathBuf::from)
+                    .filter(|p| {
+                        !p.parent().is_some_and(private_stage)
+                            && p.canonicalize().as_deref().ok() != Some(&exe)
+                    })
+                    .or_else(|| executable(&cwd, &search_path(&cwd, &exe), "python3"));
+                let Some(python) = python else {
+                    return Ok(exec_error("python3", std::io::ErrorKind::NotFound.into()));
+                };
+                let mut child = command(python);
+                child.args(args);
+                child
+            }
+        };
+        Ok(exec_error("python3", child.exec()))
+    }
+
+    pub(super) fn run(host: &OsString, args: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().ok_or("missing release directory")?;
         let readers = package.join(READERS);
         require_file(&readers.join("lean_generation_facets.py"))?;
         let exact = matches!(args, [entry] if entry == "prepare");
-        match request(exact, exact && source_pin(&root)?) {
+        let run = matches!(args, [entry, _, ..] if entry == "run");
+        match request(exact, run, exact && source_pin(&root)?) {
+            Request::Run => return launch(&root, &exe, package, &args[1], &args[2..]),
             Request::Invalid => {
                 return Err(
                     "expected report-worker prepare or report-worker run SCRIPT [ARGS...]".into(),
@@ -254,29 +498,40 @@ mod native {
         }
         publish_paths(&root, &readers)?;
         println!("{}", reader_path(&readers, false)?);
-        Ok(())
+        Ok(0)
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
     use std::os::unix::ffi::OsStrExt;
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
-        [flag, root, entry, args @ ..]
-            if flag == "--host-root"
-                && host_argument(root.as_bytes())
-                && entry == "report-worker" =>
-        {
-            if let Err(error) = native::run(root, args) {
-                eprintln!("report-worker: {error}");
-                return std::process::ExitCode::FAILURE;
+    let mut cli = std::env::args_os();
+    let invoked = cli.next().unwrap_or_default();
+    let args: Vec<_> = cli.collect();
+    let result = if std::path::Path::new(&invoked)
+        .file_name()
+        .is_some_and(|name| name == "python3" || name == "git" || name == "dotnet")
+    {
+        native::proxy(&invoked, &args)
+    } else {
+        match args.as_slice() {
+            [flag, root, entry, args @ ..]
+                if flag == "--host-root"
+                    && host_argument(root.as_bytes())
+                    && entry == "report-worker" =>
+            {
+                native::run(root, args)
             }
-            std::process::ExitCode::SUCCESS
+            _ => {
+                eprintln!("Usage: trureturing-report-worker --host-root HOST report-worker prepare | run SCRIPT [ARGS...]");
+                return 2.into();
+            }
         }
-        _ => {
-            eprintln!("Usage: trureturing-report-worker --host-root HOST report-worker prepare");
-            2.into()
-        }
-    }
+    };
+    result
+        .unwrap_or_else(|error| {
+            eprintln!("report-worker: {error}");
+            1
+        })
+        .into()
 }

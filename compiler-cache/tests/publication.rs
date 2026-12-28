@@ -483,38 +483,57 @@ fn inspector_materials_acknowledge_only_committed_statements() {
             .spawn()
             .unwrap()
     };
-    // Match the Inspector handshake. The pipe stays open while it waits
-    // for a reply and while the reader checks the committed bytes.
-    let mut child = start();
-    let mut input = child.stdin.take().unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    input.write_all(b"chunks\n3\nabc2\nde0\n").unwrap();
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
-        let mut line = String::new();
-        let status = out.read_line(&mut line);
-        let _ = send.send((status, line, out));
-    });
-    let response = receive.recv_timeout(std::time::Duration::from_secs(15));
-    if response.is_err() {
-        let _ = child.kill();
-        child.wait().unwrap();
-    }
-    reader.join().unwrap();
-    let (status, mut line, mut out) = response.expect("Inspector acknowledgement timed out");
-    status.unwrap();
-    assert_eq!(line, "ok\n");
-    let saved = fs::read(&first).unwrap();
+    // Keep the producer's input open until the writer exits. Supervise the
+    // full exchange, including writes larger than the system pipe buffer.
+    let exchange = |recover: bool| {
+        let mut child = start();
+        let mut input = child.stdin.take().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let first = first.clone();
+        let producer = std::thread::spawn(move || {
+            let mut expect = |reply: &str| {
+                let mut line = String::new();
+                out.read_line(&mut line).unwrap();
+                assert_eq!(line, reply);
+            };
+            input.write_all(b"chunks\n3\nabc2\nde0\n").unwrap();
+            expect("ok\n");
+            let saved = fs::read(&first).unwrap();
+            if recover {
+                input.write_all(b"chunks\n65536\n").unwrap();
+                input.write_all(&[0xff; 65536]).unwrap();
+                input.write_all(b"1\nx0\n").unwrap();
+                expect("ok\n");
+                input.write_all(b"done\n").unwrap();
+                expect("done\n");
+                expect("");
+                let _ = send.send(Some(input));
+            } else {
+                input.write_all(b"chunks\n3\nab").unwrap();
+                drop(input);
+                expect("");
+                let _ = send.send(None);
+            }
+            saved
+        });
+        let response = receive.recv_timeout(std::time::Duration::from_secs(15));
+        if response.is_err() {
+            let _ = child.kill();
+        }
+        let result = child.wait_with_output().unwrap();
+        let saved = producer.join().unwrap();
+        let held = response.expect("Inspector stream timed out");
+        assert_eq!(held.is_some(), recover);
+        (result, saved)
+    };
+
+    let (err, saved) = exchange(false);
     let mut data = Vec::new();
     flate2::read::GzDecoder::new(saved.as_slice())
         .read_to_end(&mut data)
         .unwrap();
     assert_eq!(data, b"abcde");
-    input.write_all(b"chunks\n3\nab").unwrap();
-    drop(input);
-    let err = child.wait_with_output().unwrap();
-    out.read_to_string(&mut line).unwrap();
-    assert_eq!(line, "ok\n");
     assert_eq!(err.status.code(), Some(1));
     assert_eq!(
         err.stderr,
@@ -523,30 +542,10 @@ fn inspector_materials_acknowledge_only_committed_statements() {
     assert_eq!(fs::read(&second).unwrap(), b"prior");
     assert!(!spool.join("1.statement.gz.tmp").exists());
 
-    let mut child = start();
-    let mut input = child.stdin.take().unwrap();
-    // The producer waits for process completion with stdin still open.
-    // Fail the test if EOF, rather than "done", releases the writer.
-    let (release, hold) = std::sync::mpsc::channel::<()>();
-    let producer = std::thread::spawn(move || {
-        input
-            .write_all(b"chunks\n5\nabcde0\nchunks\n65536\n")
-            .unwrap();
-        input.write_all(&[0xff; 65536]).unwrap();
-        input.write_all(b"1\nx0\ndone\n").unwrap();
-        let held = hold.recv_timeout(std::time::Duration::from_secs(15));
-        drop(input);
-        held
-    });
-    let result = child.wait_with_output().unwrap();
-    let _ = release.send(());
-    producer
-        .join()
-        .unwrap()
-        .expect("Inspector waited for EOF after done");
+    let (result, recovered) = exchange(true);
     assert!(result.status.success(), "{result:?}");
-    assert_eq!(result.stdout, b"ok\nok\ndone\n");
     assert!(result.stderr.is_empty());
+    assert_eq!(recovered, saved);
     assert_eq!(fs::read(&first).unwrap(), saved);
     data.clear();
     flate2::read::GzDecoder::new(fs::File::open(&second).unwrap())

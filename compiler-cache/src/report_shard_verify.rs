@@ -567,7 +567,7 @@ pub(crate) mod runtime {
         }
     }
 
-    use inspector_rows::{OriginError, exact, sorted_strings};
+    use inspector_rows::OriginError;
 
     fn origin_projection(raw: &[u8], origin: &[u8], row: &Value) -> Result<Value> {
         let mut record = read_json(origin)?;
@@ -595,107 +595,6 @@ pub(crate) mod runtime {
         Ok(record["input_projection"].take())
     }
 
-    fn row_diagnostic(row: &Value) -> &'static str {
-        let mut fields = vec![
-            "module",
-            "source_path",
-            "source_sha256",
-            "imports",
-            "declarations",
-        ];
-        fields.extend(
-            [
-                "information_registration_errors",
-                "information_templates",
-                "utility_refutation",
-            ]
-            .into_iter()
-            .filter(|key| row.get(*key).is_some()),
-        );
-        if !exact(row, &fields) {
-            return "module has unexpected fields";
-        }
-        if !["module", "source_path"]
-            .iter()
-            .all(|k| row[*k].as_str().is_some_and(|s| !s.is_empty()))
-            || !row["source_sha256"]
-                .as_str()
-                .and_then(|s| s.strip_prefix("sha256:"))
-                .is_some_and(|s| crate::policy::report_digest(s.as_bytes()))
-        {
-            return "invalid or duplicate module/source binding";
-        }
-        if !sorted_strings(&row["imports"]) {
-            return "imports must be sorted and unique strings";
-        }
-        if row
-            .get("information_registration_errors")
-            .is_some_and(|v| !sorted_strings(v))
-        {
-            return "registration errors must be sorted and unique strings";
-        }
-        if let Some(t) = row.get("information_templates") {
-            if !exact(t, &["schema_version", "inventory", "registered", "records"]) {
-                return "Inspector declared-template evidence has unexpected fields";
-            }
-            if t["schema_version"].as_u64() != Some(1)
-                || !["inventory", "registered", "records"]
-                    .iter()
-                    .all(|k| t[*k].is_array())
-            {
-                return "Inspector declared-template evidence is malformed";
-            }
-        }
-        if let Some(v) = row.get("utility_refutation") {
-            if !exact(
-                v,
-                &[
-                    "claim_gid",
-                    "claim_source_path",
-                    "claim_source_sha256",
-                    "result_gid",
-                    "is_closed_negation",
-                ],
-            ) {
-                return "utility refutation has unexpected fields";
-            }
-            if !v["is_closed_negation"].is_boolean()
-                || !["claim_gid", "claim_source_path", "result_gid"]
-                    .iter()
-                    .all(|k| v[*k].as_str().is_some_and(|s| !s.is_empty()))
-                || !v["claim_source_sha256"]
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("sha256:"))
-                    .is_some_and(|s| crate::policy::report_digest(s.as_bytes()))
-            {
-                return "invalid typed refutation";
-            }
-        }
-        let Some(items) = row["declarations"].as_array() else {
-            return "invalid declarations";
-        };
-        for item in items {
-            if !exact(
-                item,
-                &[
-                    "axioms",
-                    "include_in_statement",
-                    "kind",
-                    "name",
-                    "name_key",
-                    "statement_id",
-                    "type_sha256",
-                ],
-            ) {
-                return "declaration has unexpected fields";
-            }
-            if !sorted_strings(&item["axioms"]) {
-                return "axioms must be sorted and unique strings";
-            }
-        }
-        "invalid or duplicate declaration"
-    }
-
     // Translate the shared single-row reader's coarse errors at this boundary.
     // The publication reader checks unused materials before the row count.
     fn report_error(
@@ -704,6 +603,9 @@ pub(crate) mod runtime {
         name: &str,
         error: Box<dyn std::error::Error>,
     ) -> Box<dyn std::error::Error> {
+        if let Some(reason) = error.downcast_ref::<inspector_rows::InvalidModule>() {
+            return reason.publisher.into();
+        }
         let message = error.to_string();
         if let Ok(document) = read_json(raw) {
             if document["schema"] != "stratalint-raw-lean-report-v4"
@@ -719,11 +621,15 @@ pub(crate) mod runtime {
                 }
                 return format!("report differs from the current module or source: {name}").into();
             }
-            if matches!(
-                message.as_str(),
-                "invalid report module" | "invalid template evidence"
-            ) {
-                return row_diagnostic(&document["modules"][0]).into();
+            // A decodable but noncanonical record must report an invalid
+            // declaration before the final byte comparison, as the writer does.
+            if error.is::<inspector_rows::Noncanonical>() {
+                if let Some([row]) = document["modules"].as_array().map(Vec::as_slice) {
+                    if let Err(reason) = inspector_rows::check_module(row) {
+                        return reason.into();
+                    }
+                    return "noncanonical raw report bytes".into();
+                }
             }
         }
         if message == "expected one canonical report module" {
@@ -1353,6 +1259,171 @@ pub(crate) mod runtime {
                 f.check(None).unwrap_err().to_string(),
                 "report differs from the current module or source: A"
             );
+            Ok(())
+        }
+
+        #[test]
+        fn noncanonical_template_bytes_do_not_mask_declaration_errors() -> Result<()> {
+            let f = Fixture::new()?;
+            let mut row = f.row()?;
+            row["information_templates"] =
+                json!({"schema_version":1,"inventory":[],"registered":[],"records":[]});
+            let raw = f.root.join(RAW);
+            for (decls, reason) in [
+                (json!([]), "noncanonical raw report bytes"),
+                (json!([{}]), "declaration has unexpected fields"),
+            ] {
+                row["declarations"] = decls;
+                f.write(row.clone(), None, false)?;
+                let text = fs::read_to_string(&raw)?;
+                for (before, after) in [
+                    (r#""inventory": []"#, r#""inventory":  []"#),
+                    (r#""inventory": []"#, r#""inventory": [ ]"#),
+                    (r#""inventory": []"#, r#""inventory" : []"#),
+                    (r#""inventory": []"#, r#""inventory": [1,  2]"#),
+                    (r#""inventory": []"#, r#""inventory": [{"b": 1, "a": 2}]"#),
+                    (
+                        r#""information_templates":"#,
+                        r#""information_templates" :"#,
+                    ),
+                ] {
+                    let spaced = text.replacen(before, after, 1);
+                    assert_ne!(text, spaced);
+                    fs::write(&raw, spaced)?;
+                    f.pack()?;
+                    assert_eq!(f.check(None).unwrap_err().to_string(), reason, "{after}");
+                }
+                let mut plain = row.clone();
+                plain
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("information_templates");
+                f.write(plain, None, false)?;
+                let plain_text = fs::read_to_string(&raw)?;
+                fs::write(&raw, plain_text.trim_end())?;
+                f.pack()?;
+                assert_eq!(f.check(None).unwrap_err().to_string(), reason);
+            }
+            row["declarations"] = json!([{}]);
+            row["information_templates"]["schema_version"] = json!(0);
+            f.write(row, None, false)?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "Inspector declared-template evidence is malformed"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn misplaced_numeric_tokens_do_not_change_declaration_diagnostics() -> Result<()> {
+            let f = Fixture::new()?;
+            let raw = f.root.join(RAW);
+            let mut row = f.row()?;
+            row["declarations"] = json!([{}]);
+            row["information_templates"] =
+                json!({"schema_version":1,"inventory":[],"registered":["2.5"],"records":[]});
+            f.write(row, None, false)?;
+            let text = fs::read_to_string(&raw)?;
+            // Shift the string token to the canonical schema_version offset.
+            // The encoder may inspect it but must not mutate the decoded row.
+            let version =
+                text.find(r#""schema_version": 1"#).unwrap() + r#""schema_version": "#.len();
+            let padding = version - text.find("2.5").unwrap();
+            let input = format!("{}{text}", " ".repeat(padding));
+            assert_eq!(&input[version..version + 3], "2.5");
+            fs::write(&raw, &input)?;
+            f.pack()?;
+            assert_eq!(
+                inspector_rows::source_row(input.as_bytes(), b"{}")
+                    .unwrap_err()
+                    .to_string(),
+                "expected one canonical report module"
+            );
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "declaration has unexpected fields"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn noncanonical_row_reuses_the_projected_declarations() -> Result<()> {
+            // A second decode of the full document would exceed the JSON
+            // recursion limit. The template was already validated iteratively.
+            let f = Fixture::new()?;
+            let raw = f.root.join(RAW);
+            let mut row = f.row()?;
+            row["declarations"] = json!([{}]);
+            row["information_templates"] =
+                json!({"schema_version":1,"inventory":[42],"registered":[],"records":[]});
+            f.write(row, None, false)?;
+            let text = fs::read_to_string(&raw)?;
+            let nested = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+            let deep = text.replacen("[42]", &nested, 1);
+            assert!(deep.contains(&nested));
+            assert!(deep.contains("[{}]"));
+            for (input, reader) in [
+                (
+                    deep.trim_end().to_owned(),
+                    "expected one canonical report module",
+                ),
+                (
+                    deep.replace("[{}]", "[{},  1]"),
+                    "noncanonical report number",
+                ),
+                (
+                    deep.replace("[{}]", r#"[{}, {"x": -0}]"#),
+                    "noncanonical report number",
+                ),
+            ] {
+                fs::write(&raw, &input)?;
+                f.pack()?;
+                assert_eq!(
+                    inspector_rows::source_row(input.as_bytes(), b"{}")
+                        .unwrap_err()
+                        .to_string(),
+                    reader
+                );
+                assert_eq!(
+                    f.check(None).unwrap_err().to_string(),
+                    "declaration has unexpected fields"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn declaration_errors_stop_at_the_first_bad_field_or_key() -> Result<()> {
+            let f = Fixture::new()?;
+            let a = json!({"kind":"def","name":"a","name_key":"a","axioms":[],
+                "include_in_statement":false, "type_sha256":format!("sha256:{NAT}"),
+                "statement_id":format!("sha256:{A}")});
+            let mut kind = a.clone();
+            kind["kind"] = json!("other");
+            let mut axioms = a.clone();
+            axioms["axioms"] = json!(["z", "a"]);
+            let mut later = a.clone();
+            later["name_key"] = json!("b");
+            let invalid = "invalid or duplicate declaration";
+            let fields = "declaration has unexpected fields";
+            let order = "axioms must be sorted and unique strings";
+            for (declarations, message) in [
+                (json!([kind, {}]), invalid),
+                (json!([{}, kind]), fields),
+                (json!([a, a, {}]), invalid),
+                (json!([a, axioms]), invalid),
+                (json!([later, axioms]), invalid),
+                (json!([axioms, {}]), order),
+            ] {
+                let mut row = f.row()?;
+                row["declarations"] = declarations;
+                f.write(row, Some(b"Nat"), false)?;
+                assert_eq!(f.check(None).unwrap_err().to_string(), message);
+            }
+            let mut row = f.row()?;
+            row["declarations"] = json!([a]);
+            f.write(row, Some(b"Nat"), false)?;
+            f.check(None)?;
             Ok(())
         }
 

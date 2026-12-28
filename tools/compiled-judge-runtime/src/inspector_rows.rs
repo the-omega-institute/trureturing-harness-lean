@@ -145,6 +145,96 @@ fn projection_entries<S, F: Fn(usize, S) -> (S, Input)>(
     Ok(())
 }
 
+struct Declaration {
+    fields: bool,
+    name: bool,
+    key: bool,
+    increasing: bool,
+    kind: bool,
+    include: bool,
+    statement: bool,
+    material: bool,
+    axioms: bool,
+}
+
+enum DeclarationError {
+    Fields,
+    Invalid,
+    Axioms,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn fault(d: Declaration) -> Option<DeclarationError> {
+        if !d.fields {
+            Some(DeclarationError::Fields)
+        } else if !(d.name && d.key && d.increasing && d.kind && d.include
+                    && d.statement && d.material) {
+            Some(DeclarationError::Invalid)
+        } else if !d.axioms {
+            Some(DeclarationError::Axioms)
+        } else {
+            None
+        }
+    }
+
+    spec fn passed<F: Fn(usize) -> Declaration>(read: F, i: usize) -> bool {
+        exists|d: Declaration| #[trigger] read.ensures((i,), d) && fault(d) is None
+    }
+
+    spec fn prefix<F: Fn(usize) -> Declaration>(read: F, end: usize) -> bool {
+        forall|i: usize| i < end ==> #[trigger] passed(read, i)
+    }
+}
+
+// The reader compares the current key with the preceding key in the same row.
+// On failure the entire earlier prefix has passed, including its axiom lists.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|i: usize| i < count ==> #[trigger] read.requires((i,)),
+    ensures match result {
+        Ok(()) => prefix(read, count),
+        Err(error) => exists|i: usize, d: Declaration|
+            i < count && prefix(read, i) && #[trigger] read.ensures((i,), d)
+            && fault(d) == Some(error),
+    },
+))]
+fn declarations<F: Fn(usize) -> Declaration>(
+    count: usize,
+    read: F,
+) -> Result<(), DeclarationError> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= count, prefix(read, i),
+            forall|j: usize| j < count ==> #[trigger] read.requires((j,)),
+        decreases count - i,
+    ))]
+    while i < count {
+        let d = read(i);
+        if !d.fields {
+            return Err(DeclarationError::Fields);
+        }
+        if !d.name
+            || !d.key
+            || !d.increasing
+            || !d.kind
+            || !d.include
+            || !d.statement
+            || !d.material
+        {
+            return Err(DeclarationError::Invalid);
+        }
+        if !d.axioms {
+            return Err(DeclarationError::Axioms);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(passed(read, i));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use runtime::*;
 
@@ -199,11 +289,13 @@ mod runtime {
     // The original bytes are already valid JSON. For opaque template numbers,
     // recover the exact token at the canonical offset instead of rounding it
     // through serde_json's default float parser before comparing the report.
-    fn encode(value: &mut Value, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    // The offset can be wrong for a rejected input. Never write the token
+    // back into the decoded row used for module diagnostics.
+    fn encode(value: &Value, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         match value {
             Value::Array(items) => {
                 out.push(b'[');
-                for (i, item) in items.iter_mut().enumerate() {
+                for (i, item) in items.iter().enumerate() {
                     if i != 0 {
                         out.extend_from_slice(b", ");
                     }
@@ -213,7 +305,7 @@ mod runtime {
             }
             Value::Object(fields) => {
                 out.push(b'{');
-                for (i, (key, item)) in fields.iter_mut().enumerate() {
+                for (i, (key, item)) in fields.iter().enumerate() {
                     if i != 0 {
                         out.extend_from_slice(b", ");
                     }
@@ -225,7 +317,7 @@ mod runtime {
                 }
                 out.push(b'}');
             }
-            Value::Number(n) if !raw.is_empty() => {
+            Value::Number(_) if !raw.is_empty() => {
                 let tail = raw.get(out.len()..).ok_or("noncanonical report number")?;
                 let len = tail
                     .iter()
@@ -239,7 +331,9 @@ mod runtime {
                     out.extend_from_slice(text.as_bytes());
                 } else {
                     let number = text.parse::<f64>()?;
-                    *n = serde_json::Number::from_f64(number).ok_or("nonfinite report number")?;
+                    if !number.is_finite() {
+                        return Err("nonfinite report number".into());
+                    }
                     serde_json::ser::Formatter::write_f64(&mut Canonical, out, number)?;
                 }
             }
@@ -352,7 +446,7 @@ mod runtime {
         Ok(serde_json::from_str::<Origin>(&text)?.0)
     }
 
-    pub(crate) fn exact(value: &Value, keys: &[&str]) -> bool {
+    fn exact(value: &Value, keys: &[&str]) -> bool {
         value
             .as_object()
             .is_some_and(|obj| obj.len() == keys.len() && keys.iter().all(|k| obj.contains_key(*k)))
@@ -368,94 +462,143 @@ mod runtime {
             .is_some_and(|s| crate::policy::report_digest(s.as_bytes()))
     }
 
-    pub(crate) fn sorted_strings(v: &Value) -> bool {
+    fn sorted_strings(v: &Value) -> bool {
         v.as_array().is_some_and(|items| {
             items.iter().all(Value::is_string)
                 && items.windows(2).all(|p| p[0].as_str() < p[1].as_str())
         })
     }
 
-    fn templates(v: &Value) -> bool {
-        exact(v, &["schema_version", "inventory", "registered", "records"])
-            && v["schema_version"].as_u64() == Some(1)
-            && ["inventory", "registered", "records"]
-                .iter()
-                .all(|k| v[*k].is_array())
+    // Source readers expose the generic refusal. The Report packer can
+    // recover the first failing field without reparsing the rejected row.
+    #[derive(Debug)]
+    pub(crate) struct InvalidModule {
+        reader: Box<dyn std::error::Error>,
+        pub(crate) publisher: &'static str,
     }
 
-    fn utility(v: &Value) -> bool {
-        exact(
-            v,
-            &[
-                "claim_gid",
-                "claim_source_path",
-                "claim_source_sha256",
-                "result_gid",
-                "is_closed_negation",
-            ],
-        ) && nonempty(&v["claim_gid"])
-            && nonempty(&v["claim_source_path"])
-            && digest(&v["claim_source_sha256"])
-            && nonempty(&v["result_gid"])
-            && v["is_closed_negation"].is_boolean()
+    impl std::fmt::Display for InvalidModule {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.reader, f)
+        }
     }
 
-    fn declaration(v: &Value) -> bool {
-        exact(
-            v,
-            &[
-                "axioms",
-                "include_in_statement",
-                "kind",
-                "name",
-                "name_key",
-                "statement_id",
-                "type_sha256",
-            ],
-        ) && nonempty(&v["name"])
-            && nonempty(&v["name_key"])
-            && matches!(
-                v["kind"].as_str(),
-                Some(
-                    "axiom"
-                        | "def"
-                        | "theorem"
-                        | "opaque"
-                        | "quotient"
-                        | "constructor"
-                        | "recursor"
-                        | "inductive"
-                )
-            )
-            && v["include_in_statement"].is_boolean()
-            && sorted_strings(&v["axioms"])
-            && digest(&v["statement_id"])
-            && digest(&v["type_sha256"])
-    }
+    impl std::error::Error for InvalidModule {}
 
-    fn module(row: &Value) -> bool {
+    pub(crate) fn check_module(row: &Value) -> std::result::Result<(), &'static str> {
+        let required = [
+            "module",
+            "source_path",
+            "source_sha256",
+            "imports",
+            "declarations",
+        ];
         let optional = [
             "information_registration_errors",
             "information_templates",
             "utility_refutation",
         ];
         let extras = optional.iter().filter(|k| row.get(**k).is_some()).count();
-        row.as_object().is_some_and(|obj| obj.len() == 5 + extras)
-            && nonempty(&row["module"])
-            && nonempty(&row["source_path"])
-            && digest(&row["source_sha256"])
-            && sorted_strings(&row["imports"])
-            && row
-                .get("information_registration_errors")
-                .is_none_or(sorted_strings)
-            && row.get("information_templates").is_none_or(templates)
-            && row.get("utility_refutation").is_none_or(utility)
-            && row["declarations"].as_array().is_some_and(|items| {
-                items.iter().all(declaration)
-                    && items
-                        .windows(2)
-                        .all(|p| p[0]["name_key"].as_str() < p[1]["name_key"].as_str())
-            })
+        if !row.as_object().is_some_and(|obj| {
+            obj.len() == required.len() + extras && required.iter().all(|k| obj.contains_key(*k))
+        }) {
+            return Err("module has unexpected fields");
+        }
+        if !nonempty(&row["module"])
+            || !nonempty(&row["source_path"])
+            || !digest(&row["source_sha256"])
+        {
+            return Err("invalid or duplicate module/source binding");
+        }
+        if !sorted_strings(&row["imports"]) {
+            return Err("imports must be sorted and unique strings");
+        }
+        if row
+            .get("information_registration_errors")
+            .is_some_and(|v| !sorted_strings(v))
+        {
+            return Err("registration errors must be sorted and unique strings");
+        }
+        if let Some(t) = row.get("information_templates") {
+            if !exact(t, &["schema_version", "inventory", "registered", "records"]) {
+                return Err("Inspector declared-template evidence has unexpected fields");
+            }
+            if t["schema_version"].as_u64() != Some(1)
+                || !["inventory", "registered", "records"]
+                    .iter()
+                    .all(|k| t[*k].is_array())
+            {
+                return Err("Inspector declared-template evidence is malformed");
+            }
+        }
+        if let Some(v) = row.get("utility_refutation") {
+            if !exact(
+                v,
+                &[
+                    "claim_gid",
+                    "claim_source_path",
+                    "claim_source_sha256",
+                    "result_gid",
+                    "is_closed_negation",
+                ],
+            ) {
+                return Err("utility refutation has unexpected fields");
+            }
+            if !nonempty(&v["claim_gid"])
+                || !nonempty(&v["claim_source_path"])
+                || !digest(&v["claim_source_sha256"])
+                || !nonempty(&v["result_gid"])
+                || !v["is_closed_negation"].is_boolean()
+            {
+                return Err("invalid typed refutation");
+            }
+        }
+
+        let items = row["declarations"]
+            .as_array()
+            .ok_or("invalid declarations")?;
+        super::declarations(items.len(), |i| {
+            let v = &items[i];
+            super::Declaration {
+                fields: exact(
+                    v,
+                    &[
+                        "axioms",
+                        "include_in_statement",
+                        "kind",
+                        "name",
+                        "name_key",
+                        "statement_id",
+                        "type_sha256",
+                    ],
+                ),
+                name: nonempty(&v["name"]),
+                key: nonempty(&v["name_key"]),
+                increasing: i == 0 || items[i - 1]["name_key"].as_str() < v["name_key"].as_str(),
+                kind: matches!(
+                    v["kind"].as_str(),
+                    Some(
+                        "axiom"
+                            | "def"
+                            | "theorem"
+                            | "opaque"
+                            | "quotient"
+                            | "constructor"
+                            | "recursor"
+                            | "inductive"
+                    )
+                ),
+                include: v["include_in_statement"].is_boolean(),
+                statement: digest(&v["statement_id"]),
+                material: digest(&v["type_sha256"]),
+                axioms: sorted_strings(&v["axioms"]),
+            }
+        })
+        .map_err(|e| match e {
+            super::DeclarationError::Fields => "declaration has unexpected fields",
+            super::DeclarationError::Invalid => "invalid or duplicate declaration",
+            super::DeclarationError::Axioms => "axioms must be sorted and unique strings",
+        })
     }
 
     pub(crate) fn check_origin(
@@ -538,7 +681,30 @@ mod runtime {
             bind(&row)?;
             return Ok((row, None));
         };
-        let mut input = &raw[start..];
+        let (evidence, input) = template(&raw[start..]).map_err(Noncanonical)?;
+        let projected = [&raw[..start], input].concat();
+        let row = checked(&projected)?;
+        bind(&row)?;
+        if row.get("information_templates").is_some() {
+            return Err("duplicate template evidence".into());
+        }
+        Ok((row, Some(evidence)))
+    }
+
+    // Projection failed before a row was available. Only this path needs
+    // the packer's fallback decode to recover a more specific row error.
+    #[derive(Debug)]
+    pub(crate) struct Noncanonical(Box<dyn std::error::Error>);
+
+    impl std::fmt::Display for Noncanonical {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.0, f)
+        }
+    }
+
+    impl std::error::Error for Noncanonical {}
+
+    fn template(mut input: &[u8]) -> Result<(&[u8], &[u8])> {
         take(&mut input, br#", "information_templates": "#)?;
         let evidence = input;
         take(&mut input, br#"{"inventory": "#)?;
@@ -549,13 +715,7 @@ mod runtime {
         template_list(&mut input)?;
         take(&mut input, br#", "schema_version": 1}"#)?;
         let evidence = &evidence[..evidence.len() - input.len()];
-        let projected = [&raw[..start], input].concat();
-        let row = checked(&projected)?;
-        bind(&row)?;
-        if row.get("information_templates").is_some() {
-            return Err("duplicate template evidence".into());
-        }
-        Ok((row, Some(evidence)))
+        Ok((evidence, input))
     }
 
     // Walk the exact canonical path. A matching field inside a string,
@@ -609,12 +769,12 @@ mod runtime {
                 return Err("invalid template integer".into());
             }
         } else {
-            let mut value: Value = serde_json::from_slice(token)?;
+            let value: Value = serde_json::from_slice(token)?;
             let mut encoded = Vec::new();
             if !value.is_number() {
                 return Err("invalid template number".into());
             }
-            encode(&mut value, token, &mut encoded)?;
+            encode(&value, token, &mut encoded)?;
             if encoded != token {
                 return Err("noncanonical template number".into());
             }
@@ -695,17 +855,28 @@ mod runtime {
             .as_array()
             .ok_or("invalid module list")?
             .len();
-        if !single_report(
-            count,
-            report["schema"] == SCHEMA,
-            canonical_bytes(&mut report, raw)? == raw,
-        ) {
-            return Err("expected one canonical report module".into());
+        let schema = report["schema"] == SCHEMA;
+        let encoded = canonical_bytes(&mut report, raw);
+        let canonical = encoded.as_deref().is_ok_and(|bytes| bytes == raw);
+        if !single_report(count, schema, canonical) {
+            let reader = encoded
+                .err()
+                .unwrap_or_else(|| "expected one canonical report module".into());
+            if count == 1 && schema {
+                // The publisher checks the row before comparing the final
+                // bytes. Keep the reader refusal even for a malformed row.
+                let publisher = check_module(&report["modules"][0])
+                    .err()
+                    .unwrap_or("noncanonical raw report bytes");
+                return Err(Box::new(InvalidModule { reader, publisher }));
+            }
+            return Err(reader);
         }
         let row = report["modules"][0].take();
-        if !module(&row) {
-            return Err("invalid report module".into());
-        }
+        check_module(&row).map_err(|publisher| InvalidModule {
+            reader: "invalid report module".into(),
+            publisher,
+        })?;
         Ok(row)
     }
 
@@ -958,6 +1129,23 @@ mod runtime {
                 r["declarations"][1]["name_key"] = json!(key);
                 assert_eq!(check(&raw(&r)).is_ok(), valid);
             }
+        }
+
+        #[test]
+        fn source_reader_keeps_its_generic_error_for_combined_declaration_defects() {
+            let mut report = row();
+            report["declarations"][0]["kind"] = json!("other");
+            report["declarations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({}));
+            let bytes = raw(&report);
+            assert_eq!(
+                source_row(&bytes, &serde_json::to_vec(&origin(&bytes)).unwrap())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid report module"
+            );
         }
 
         #[test]

@@ -593,6 +593,11 @@ mod cases {
         );
         ask(
             members,
+            json!(["M.é", [["M.e\u{301}", true, true]]]),
+            json!(false),
+        );
+        ask(
+            members,
             json!(["M.é", [["M.e\u{301}", true, true], ["M.é", true, true]]]),
             json!(["M.e\u{301}", "M.é"]),
         );

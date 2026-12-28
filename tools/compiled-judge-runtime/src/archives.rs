@@ -1,5 +1,7 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (source && clean && mathlib && (lane.is_none() || lane.unwrap() < lanes)),
@@ -154,6 +156,35 @@ fn paired_shard(members: &[(bool, bool)]) -> bool {
         i += 1;
     }
     owned
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const REPAIR_PREFIX: &'static str = "published compiler prerequisite unavailable: ";
+
+// The final lane queries the compiler index only for this exact diagnostic.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures ({
+    let prefix = REPAIR_PREFIX.spec_bytes();
+    let start = prefix.len() as int;
+    if start < message@.len() && message@.subrange(0, start) == prefix {
+        let suffix = message@.subrange(start, message@.len() as int);
+        (result.is_some() <==> crate::inputs::names::valid(suffix))
+            && (result.is_some() ==> result.unwrap()@ == suffix)
+    } else {
+        result.is_none()
+    }
+})))]
+fn repair_name(message: &[u8]) -> Option<&[u8]> {
+    let prefix = REPAIR_PREFIX.as_bytes();
+    let start = prefix.len();
+    if start >= message.len() || !crate::inspector_rows::equal_bytes(&message[0..start], prefix) {
+        return None;
+    }
+    let name = &message[start..message.len()];
+    if crate::inputs::names::shard_name(name) {
+        Some(name)
+    } else {
+        None
+    }
 }
 
 #[cfg(verus_keep_ghost)]
@@ -623,9 +654,11 @@ mod native {
         let Value::String(message) = request else {
             return Value::Null;
         };
-        match message.strip_prefix("published compiler prerequisite unavailable: ") {
-            Some(name) if crate::inputs::report_name(name) => Value::String(name.to_owned()),
-            _ => Value::Bool(false),
+        match super::repair_name(message.as_bytes()) {
+            Some(name) => {
+                Value::String(String::from_utf8(name.to_vec()).expect("ASCII report name"))
+            }
+            None => Value::Bool(false),
         }
     }
 

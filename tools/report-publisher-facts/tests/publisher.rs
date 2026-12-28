@@ -544,6 +544,25 @@ mod cases {
                 "{op} {request}"
             );
         };
+        // Each failed diagnostic must leave the publisher ready for the next line.
+        let missing = "report-repair-missing";
+        let prefix = "published compiler prerequisite unavailable: ";
+        ask(missing, json!(null), Value::Null);
+        ask(missing, json!(["D5.A"]), Value::Null);
+        for message in [
+            "published compiler prerequisite unavailable",
+            "published compiler prerequisite unavailable:D5.A",
+            "Published compiler prerequisite unavailable: D5.A",
+            "published compiler prerequisite unavailable:  D5.A",
+        ] {
+            ask(missing, json!(message), json!(false));
+        }
+        for invalid in ["", ".A", "A.", "A..B", "A:B", "A.β", "A\n", "A\0B"] {
+            ask(missing, json!(format!("{prefix}{invalid}")), json!(false));
+        }
+        for name in ["0.-", "-A.2", "D5.A_B"] {
+            ask(missing, json!(format!("{prefix}{name}")), json!(name));
+        }
         ask(
             "report-phase",
             json!([

@@ -1,3 +1,6 @@
+#[path = "report_name.rs"]
+pub(crate) mod names;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -74,14 +77,7 @@ mod native {
     type Graph = BTreeMap<String, Names>;
     type Keys = BTreeMap<String, String>;
 
-    pub fn report_name(name: &str) -> bool {
-        name.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-        })
-    }
+    pub(crate) use super::names::valid_name as report_name;
 
     // A reference to a compiler-only input outside the selected graph is a leaf.
     // Cyclic utility references leave only their downstream component unscheduled.

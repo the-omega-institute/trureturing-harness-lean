@@ -437,7 +437,18 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn report(row: Value, lists: Option<[&RawValue; 3]>) -> Result<Vec<u8>> {
+    fn encode_template([inventory, records, registered]: [&RawValue; 3]) -> Result<Vec<u8>> {
+        let mut result = br#", "information_templates": {"inventory": "#.to_vec();
+        item(inventory, 3, &mut result)?;
+        result.extend_from_slice(br#", "records": "#);
+        item(records, 3, &mut result)?;
+        result.extend_from_slice(br#", "registered": "#);
+        item(registered, 3, &mut result)?;
+        result.extend_from_slice(br#", "schema_version": 1}"#);
+        Ok(result)
+    }
+
+    fn report(row: Value, template: Option<Vec<u8>>) -> Result<Vec<u8>> {
         let present = row.get("information_templates").is_some();
         let mut bytes = canonical_bytes(
             &mut serde_json::json!({"schema":REPORT,"modules":[row]}),
@@ -446,7 +457,7 @@ pub(crate) mod runtime {
         if !present {
             return Ok(bytes);
         }
-        let Some([inventory, records, registered]) = lists else {
+        let Some(result) = template else {
             return Err("missing template evidence".into());
         };
         // Reinsert only at the verified top-level path. No marker or value
@@ -456,13 +467,6 @@ pub(crate) mod runtime {
         if !bytes[start..].starts_with(slot) {
             return Err("invalid template evidence".into());
         }
-        let mut result = br#", "information_templates": {"inventory": "#.to_vec();
-        item(inventory, 3, &mut result)?;
-        result.extend_from_slice(br#", "records": "#);
-        item(records, 3, &mut result)?;
-        result.extend_from_slice(br#", "registered": "#);
-        item(registered, 3, &mut result)?;
-        result.extend_from_slice(br#", "schema_version": 1}"#);
         bytes.splice(start..start + slot.len(), result);
         Ok(bytes)
     }
@@ -476,8 +480,11 @@ pub(crate) mod runtime {
         dir: &Path,
     ) -> Result<()> {
         let started = Instant::now();
+        // The original per-row writer canonicalized the private spool
+        // after moving its files and before reading the statement contents.
+        let template = lists.map(encode_template).transpose()?;
         let materials = Materials::module(spool, &mut row)?;
-        let bytes = report(row, lists)?;
+        let bytes = report(row, template)?;
         let mut file = File::create(dir.join(RAW))?;
         file.write_all(&bytes)?;
         crate::observer_io::close_file(file)?;

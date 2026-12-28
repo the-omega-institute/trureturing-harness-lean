@@ -79,7 +79,7 @@ pub(super) fn inspector(args: &[&str]) {
         for i in 0..2 {
             let id = 2 * rows.len() + i;
             let material = format!("{id}.statement{}", if i == 0 { "" } else { ".gz" });
-            let data: &[u8] = if matches!(mode.as_str(), "utf8" | "combined") {
+            let data: &[u8] = if matches!(mode.as_str(), "utf8" | "combined" | "exp-utf8") {
                 b"\xff"
             } else {
                 b"Nat"
@@ -146,6 +146,9 @@ pub(super) fn inspector(args: &[&str]) {
             | "exp-dup"
             | "open-dup"
             | "list-order"
+            | "exp-utf8"
+            | "exp-digit"
+            | "exp"
     ) {
         let token = match mode.as_str() {
             "wide" => "18446744073709551617".to_owned(),
@@ -153,6 +156,7 @@ pub(super) fn inspector(args: &[&str]) {
             "dup-digit" => format!(r#"[{{"x":1,"x":2}},{}]"#, "9".repeat(4301)),
             "digit-dup" => format!(r#"[{},{{"x":1,"x":2}}]"#, "9".repeat(4301)),
             "dup-exp" | "list-order" => r#"[{"x":1,"x":2},1e400]"#.to_owned(),
+            "exp" | "exp-utf8" | "exp-digit" => "1e400".to_owned(),
             "open-dup" => r#"{"x":1,"x":1e400}"#.to_owned(),
             "exp-dup" => r#"[1e400,{"x":1,"x":2}]"#.to_owned(),
             "nested" => r#"{"x":1,"x":{"a":1,"\u0061":2}}"#.to_owned(),
@@ -167,7 +171,7 @@ pub(super) fn inspector(args: &[&str]) {
         let field = format!(
             r#""information_templates":{{"records":[{{"z":{token},"a":["12",0.25,-0,1.00000000000000011102230246251565404236316680908203125]}}],"schema_version":1,"registered":[],"inventory":[]}},"module":"Z""#
         );
-        let field = if mode == "list-order" {
+        let field = if mode == "list-order" || mode == "exp-digit" {
             field.replace(
                 r#""inventory":[]"#,
                 &format!(r#""inventory":[{}]"#, "9".repeat(4301)),
@@ -418,8 +422,11 @@ pub(super) fn exercise() {
         ("dup-digit", "duplicate JSON field: x"),
         ("digit-dup", "invalid template integer"),
         ("dup-exp", "duplicate JSON field: x"),
-        ("exp-dup", "nonfinite report number"),
-        ("open-dup", "nonfinite report number"),
+        ("exp-dup", "duplicate JSON field: x"),
+        ("open-dup", "duplicate JSON field: x"),
+        ("exp-digit", "invalid template integer"),
+        ("exp", "nonfinite report number"),
+        ("exp-utf8", "nonfinite report number"),
         ("list-order", "duplicate JSON field: x"),
         ("combined", "duplicate JSON field: x"),
         ("nested", "duplicate JSON field: a"),

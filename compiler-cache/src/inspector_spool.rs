@@ -127,19 +127,11 @@ pub(crate) mod runtime {
                     }
                     let token = std::str::from_utf8(&bytes[start..i])?;
                     let fraction = token.contains(['e', 'E', '.']);
-                    let valid =
-                        super::template_number(fraction, token.trim_start_matches('-').len());
-                    if !valid || (fraction && !token.parse::<f64>()?.is_finite()) {
-                        // A duplicate becomes an error at the closing brace.
-                        // Only objects closed before this token can win.
-                        let message = if valid {
-                            "nonfinite report number"
-                        } else {
-                            "invalid template integer"
-                        };
-                        return Err(
-                            closed_duplicate(&bytes[..start]).unwrap_or_else(|| message.into())
-                        );
+                    if !super::template_number(fraction, token.trim_start_matches('-').len()) {
+                        // An integer can fail while decoding. Floats fail
+                        // later, when canonicalizing the already decoded row.
+                        return Err(closed_duplicate(&bytes[..start])
+                            .unwrap_or_else(|| "invalid template integer".into()));
                     }
                     bytes[start] = b'0';
                     bytes[start + 1..i].fill(b' ');

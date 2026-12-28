@@ -604,7 +604,7 @@ pub(crate) mod runtime {
         error: Box<dyn std::error::Error>,
     ) -> Box<dyn std::error::Error> {
         if let Some(reason) = error.downcast_ref::<inspector_rows::InvalidModule>() {
-            return reason.0.into();
+            return reason.publisher.into();
         }
         let message = error.to_string();
         if let Ok(document) = read_json(raw) {
@@ -623,9 +623,7 @@ pub(crate) mod runtime {
             }
             // A decodable but noncanonical record must report an invalid
             // declaration before the final byte comparison, as the writer does.
-            if error.is::<inspector_rows::Noncanonical>()
-                || message == "expected one canonical report module"
-            {
+            if error.is::<inspector_rows::Noncanonical>() {
                 if let Some([row]) = document["modules"].as_array().map(Vec::as_slice) {
                     if let Err(reason) = inspector_rows::check_module(row) {
                         return reason.into();
@@ -1306,11 +1304,42 @@ pub(crate) mod runtime {
                 f.pack()?;
                 assert_eq!(f.check(None).unwrap_err().to_string(), reason);
             }
+            row["declarations"] = json!([{}]);
             row["information_templates"]["schema_version"] = json!(0);
             f.write(row, None, false)?;
             assert_eq!(
                 f.check(None).unwrap_err().to_string(),
                 "Inspector declared-template evidence is malformed"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn noncanonical_row_reuses_the_projected_declarations() -> Result<()> {
+            // A second decode of the full document would exceed the JSON
+            // recursion limit. The template was already validated iteratively.
+            let f = Fixture::new()?;
+            let raw = f.root.join(RAW);
+            let mut row = f.row()?;
+            row["declarations"] = json!([{}]);
+            row["information_templates"] =
+                json!({"schema_version":1,"inventory":[42],"registered":[],"records":[]});
+            f.write(row, None, false)?;
+            let text = fs::read_to_string(&raw)?;
+            let nested = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+            let deep = text.trim_end().replacen("[42]", &nested, 1);
+            assert!(deep.contains(&nested));
+            fs::write(&raw, &deep)?;
+            f.pack()?;
+            assert_eq!(
+                f.check(None).unwrap_err().to_string(),
+                "declaration has unexpected fields"
+            );
+            assert_eq!(
+                inspector_rows::source_row(deep.as_bytes(), b"{}")
+                    .unwrap_err()
+                    .to_string(),
+                "expected one canonical report module"
             );
             Ok(())
         }

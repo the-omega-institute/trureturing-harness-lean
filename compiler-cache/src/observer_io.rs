@@ -1,6 +1,7 @@
 //! Shared publication I/O and prebuilt Report reader encoding.
+use std::collections::BTreeMap;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
@@ -102,39 +103,74 @@ impl Drop for Scratch {
     }
 }
 
-// Both Report paths send already-built inputs to Lake. Every requested
-// report is also an input, even if it is absent from the second list.
-#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
-    selected == (requested || prior == Some(true)),
+// The proof uses the standard library ordering contract. String comparison,
+// ordered iteration and JSON encoding are exercised by the package tests.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires obeys_cmp::<K>(),
+    ensures
+        members@.dom() == old(members)@.dom() + names@.to_set(),
+        forall|k: K| (members@.dom().contains(k) && #[trigger] members@[k]) <==>
+            old(members)@.contains_pair(k, true) || (requested && names@.to_set().contains(k)),
 ))]
-fn report_member(prior: Option<bool>, requested: bool) -> bool {
-    requested || matches!(prior, Some(true))
+fn add_members<K: Ord>(members: &mut BTreeMap<K, bool>, names: Vec<K>, requested: bool) {
+    let mut iter = names.into_iter();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<K>(), iter@.1 == names@, 0 <= iter@.0 <= names@.len(),
+            members@.dom() == old(members)@.dom() + names@.take(iter@.0).to_set(),
+            forall|k: K| (members@.dom().contains(k) && #[trigger] members@[k]) <==>
+                old(members)@.contains_pair(k, true)
+                    || (requested && names@.take(iter@.0).to_set().contains(k)),
+        decreases names@.len() - iter@.0,
+    ))]
+    loop {
+        let Some(name) = iter.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(names@.take(iter@.0) =~= names@); }
+            return;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let i = iter@.0 - 1;
+            names@.lemma_take_succ_push(i);
+            names@.take(i).lemma_push_to_set_commute(name);
+        }
+        let prior = members.get(&name);
+        let report = requested || matches!(prior, Some(true));
+        members.insert(name, report);
+    }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result is Ok) == (count > 0),
-    result is Err ==> result->Err_0@ == "missing prebuilt reports"@,
+// Both Report paths send already-built inputs to Lake. Every report is also
+// an input, and a repeated input must not clear a report flag.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<K>(),
+    ensures
+        result is Ok <==> reports@.len() > 0,
+        result is Err ==> result->Err_0@ == "missing prebuilt reports"@,
+        result is Ok ==> {
+            let index = result->Ok_0@;
+            &&& index.dom() == reports@.to_set() + inputs@.to_set()
+            &&& forall|k: K| #[trigger] index.contains_pair(k, true) <==> reports@.contains(k)
+        },
 ))]
-fn require_reports(count: usize) -> std::result::Result<(), &'static str> {
-    if count == 0 {
-        Err("missing prebuilt reports")
-    } else {
-        Ok(())
+fn prebuilt_members<K: Ord>(
+    reports: Vec<K>,
+    inputs: Vec<K>,
+) -> std::result::Result<BTreeMap<K, bool>, &'static str> {
+    if reports.is_empty() {
+        return Err("missing prebuilt reports");
     }
+    let mut members = BTreeMap::new();
+    add_members(&mut members, reports, true);
+    add_members(&mut members, inputs, false);
+    Ok(members)
 }
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn lake_members(input: impl std::io::Read, mut out: impl std::io::Write) -> Result<()> {
-    use std::collections::BTreeMap;
     let (reports, inputs): (Vec<String>, Vec<String>) = serde_json::from_reader(input)?;
-    require_reports(reports.len())?;
-    let mut members = BTreeMap::new();
-    for (names, requested) in [(reports, true), (inputs, false)] {
-        for name in names {
-            let report = report_member(members.get(&name).copied(), requested);
-            members.insert(name, report);
-        }
-    }
+    let members = prebuilt_members(reports, inputs)?;
 
     // The reader writes stdout verbatim to members.json. Only the names use
     // the compact encoder. The document has fixed separators and no newline.

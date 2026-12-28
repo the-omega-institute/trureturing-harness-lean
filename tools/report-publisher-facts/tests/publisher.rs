@@ -628,6 +628,32 @@ mod cases {
             json!([[[["A"], []], [["B"], []]], ["A"], []]),
             json!([[0]]),
         );
+        // Skip an unreadable facts column only when its reports are missing.
+        // A bad name after a missing name still invalidates the entire column.
+        let mut units = vec![json!([["absent"], null])];
+        for _ in 0..33 {
+            units.push(json!([["A", "A"], ["F"]]));
+            units.push(json!([[], ["other"]]));
+        }
+        let expected: Vec<_> = (1..67).step_by(2).collect();
+        let setup = json!([units, ["A"], ["F"]]);
+        let plan = json!(expected.chunks(16).collect::<Vec<_>>());
+        ask("report-unit-writes", setup.clone(), plan.clone());
+        ask(
+            "report-backfill-units",
+            setup.clone(),
+            json!({"plan": plan, "expected": expected}),
+        );
+        units.extend([json!([["absent", 0], []]), json!(null)]);
+        let broken = json!([units, ["A"], ["F"]]);
+        let partial = json!({"batches": [&expected[..16], &expected[16..32]], "error_at": 67});
+        ask("report-unit-writes", broken.clone(), partial.clone());
+        ask(
+            "report-backfill-units",
+            broken,
+            json!({"plan": partial, "expected": null}),
+        );
+        ask("report-unit-writes", setup, plan);
         publication(root, &mut ask);
         let stage = root.join("stage");
         let live = root.join("live");

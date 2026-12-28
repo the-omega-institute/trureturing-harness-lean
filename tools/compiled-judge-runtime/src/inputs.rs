@@ -1,8 +1,9 @@
 #[path = "report_name.rs"]
 pub(crate) mod names;
 
+use std::collections::BTreeSet;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (members > 0 && !duplicate && valid),
@@ -35,30 +36,233 @@ pub fn report_key_length(characters: usize) -> bool {
     characters <= 512
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(batch => ensures
-    batch.is_some() <==> reports && facts,
-    batch.is_some() ==> batch.unwrap() * 16 <= selected < (batch.unwrap() + 1) * 16,
-))]
-fn write_batch(reports: bool, facts: bool, selected: usize) -> Option<usize> {
-    if reports && facts {
-        Some(selected / 16)
-    } else {
-        None
+#[derive(Clone, Copy)]
+enum Field {
+    Reports,
+    Facts,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    // Decoding supplies the names in a single field, or a malformed field.
+    spec fn covered<K, F: Fn(usize, Field) -> Option<Vec<K>>>(
+        read: F, i: usize, field: Field, known: Set<K>, result: Option<bool>,
+    ) -> bool {
+        match result {
+            None => read.ensures((i, field), None::<Vec<K>>),
+            Some(ok) => exists|names: Vec<K>|
+                #[trigger] read.ensures((i, field), Some(names))
+                && ok == (forall|j: int| 0 <= j < names.len() ==> known.contains(#[trigger] names@[j])),
+        }
+    }
+
+    spec fn row<K, F: Fn(usize, Field) -> Option<Vec<K>>>(
+        read: F, reports: Set<K>, facts: Set<K>, i: usize, result: Option<bool>,
+    ) -> bool {
+        (covered(read, i, Field::Reports, reports, None) && result is None)
+        || (covered(read, i, Field::Reports, reports, Some(false)) && result == Some(false))
+        || (covered(read, i, Field::Reports, reports, Some(true))
+            && covered(read, i, Field::Facts, facts, result))
+    }
+
+    // Each row before end was decoded successfully. A selected row contributes
+    // its own index exactly once, after every earlier selected row.
+    spec fn prefix<K, F: Fn(usize, Field) -> Option<Vec<K>>>(
+        read: F, reports: Set<K>, facts: Set<K>, end: usize, selected: Seq<usize>,
+    ) -> bool
+        decreases end,
+    {
+        if end == 0 { selected.len() == 0 }
+        else {
+            let i = (end - 1) as usize;
+            (row(read, reports, facts, i, Some(false))
+                && prefix(read, reports, facts, i, selected))
+            || (row(read, reports, facts, i, Some(true)) && selected.len() > 0
+                && selected.last() == i && prefix(read, reports, facts, i, selected.drop_last()))
+        }
+    }
+
+    proof fn advance<K, F: Fn(usize, Field) -> Option<Vec<K>>>(
+        read: F, reports: Set<K>, facts: Set<K>, i: usize, selected: Seq<usize>, save: bool,
+    )
+        requires i < usize::MAX, prefix(read, reports, facts, i, selected),
+            row(read, reports, facts, i, Some(save)),
+        ensures prefix(read, reports, facts, (i + 1) as usize,
+            if save { selected.push(i) } else { selected }),
+    {
+        assert((((i + 1) as usize) - 1) as usize == i);
+        assert(selected.push(i).drop_last() =~= selected);
+    }
+
+    spec fn positions(batches: Seq<Vec<usize>>) -> Seq<usize>
+        decreases batches.len(),
+    {
+        if batches.len() == 0 { Seq::empty() }
+        else { positions(batches.drop_last()) + batches.last()@ }
+    }
+
+    proof fn seal(batches: Seq<Vec<usize>>, tail: Vec<usize>)
+        requires full(batches), 0 < tail.len() <= 16,
+        ensures
+            positions(batches.push(tail)) == positions(batches) + tail@,
+            tail.len() == 16 ==> full(batches.push(tail)),
+            full(batches.push(tail).drop_last()),
+            batches.push(tail).last() == tail,
+    {
+        assert(batches.push(tail).drop_last() =~= batches);
+    }
+
+    spec fn intact<K, F: Fn(usize, Field) -> Option<Vec<K>>>(
+        read: F, reports: Set<K>, facts: Set<K>, i: usize, batches: Seq<Vec<usize>>,
+    ) -> bool {
+        full(batches) && row(read, reports, facts, i, None)
+            && exists|tail: Seq<usize>| tail.len() < 16
+                && #[trigger] prefix(read, reports, facts, i, positions(batches) + tail)
+    }
+
+    spec fn full(batches: Seq<Vec<usize>>) -> bool {
+        forall|j: int| 0 <= j < batches.len() ==> (#[trigger] batches[j]).len() == 16
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(full => ensures
-    full * 16 <= selected < (full + 1) * 16,
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<K>(), read.requires((i, field)),
+    ensures covered(*read, i, field, known@, result),
 ))]
-fn completed_batches(selected: usize) -> usize {
-    selected / 16
+fn includes<K: Ord, F: Fn(usize, Field) -> Option<Vec<K>>>(
+    read: &F,
+    i: usize,
+    field: Field,
+    known: &BTreeSet<K>,
+) -> Option<bool> {
+    let Some(names) = read(i, field) else {
+        return None;
+    };
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<K>(), j <= names.len(), read.ensures((i, field), Some(names)),
+            forall|k: int| 0 <= k < j ==> known@.contains(#[trigger] names@[k]),
+        decreases names.len() - j,
+    ))]
+    while j < names.len() {
+        if !known.contains(&names[j]) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(!known@.contains(names@[j as int]));
+            }
+            return Some(false);
+        }
+        j += 1;
+    }
+    Some(true)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (!missing_report && !missing_fact),
+// Commit only complete batches while scanning. The writer handles an
+// uncommitted suffix itself when decoding fails.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<K>(),
+        forall|i: usize, f: Field| i < count ==> #[trigger] read.requires((i, f)),
+    ensures match result.1 {
+        Some(i) => i < count && intact(read, reports@, facts@, i, result.0@),
+        None => prefix(read, reports@, facts@, count, positions(result.0@))
+            && (full(result.0@) || (result.0.len() > 0 && full(result.0@.drop_last())
+                && 0 < result.0@.last().len() < 16)),
+    },
 ))]
-fn backfill_expected(missing_report: bool, missing_fact: bool) -> bool {
-    !missing_report && !missing_fact
+fn write_plan<K: Ord, F: Fn(usize, Field) -> Option<Vec<K>>>(
+    count: usize,
+    reports: &BTreeSet<K>,
+    facts: &BTreeSet<K>,
+    read: F,
+) -> (Vec<Vec<usize>>, Option<usize>) {
+    let mut batches = Vec::new();
+    let mut tail = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<K>(), i <= count, tail.len() < 16, full(batches@),
+            prefix(read, reports@, facts@, i, positions(batches@) + tail@),
+            forall|j: usize, f: Field| j < count ==> #[trigger] read.requires((j, f)),
+        decreases count - i,
+    ))]
+    while i < count {
+        let ready = match includes(&read, i, Field::Reports, reports) {
+            Some(true) => includes(&read, i, Field::Facts, facts),
+            other => other,
+        };
+        let Some(save) = ready else {
+            return (batches, Some(i));
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! { advance(read, reports@, facts@, i, positions(batches@) + tail@, save); }
+        if save {
+            tail.push(i);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let selected = positions(batches@) + tail@;
+                assert(selected =~= (positions(batches@) + tail@.drop_last()).push(i));
+            }
+            if tail.len() == 16 {
+                #[cfg(verus_keep_ghost)]
+                proof! { seal(batches@, tail); }
+                batches.push(tail);
+                tail = Vec::new();
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(positions(batches@) + tail@ =~= positions(batches@)); }
+            }
+        }
+        i += 1;
+    }
+    if !tail.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! { seal(batches@, tail); }
+        batches.push(tail);
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(positions(batches@) + tail@ =~= positions(batches@)); }
+    }
+    (batches, None)
+}
+
+// The confirmation set has its own traversal of the input. It has no access
+// to the write plan, its batch boundary or any upload acknowledgement.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<K>(),
+        forall|i: usize, f: Field| i < count ==> #[trigger] read.requires((i, f)),
+    ensures match result {
+        Some(indices) => prefix(read, reports@, facts@, count, indices@),
+        None => exists|i: usize, before: Seq<usize>| i < count
+            && #[trigger] prefix(read, reports@, facts@, i, before)
+            && row(read, reports@, facts@, i, None),
+    },
+))]
+fn expected_indices<K: Ord, F: Fn(usize, Field) -> Option<Vec<K>>>(
+    count: usize,
+    reports: &BTreeSet<K>,
+    facts: &BTreeSet<K>,
+    read: F,
+) -> Option<Vec<usize>> {
+    let mut expected = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<K>(), i <= count,
+            prefix(read, reports@, facts@, i, expected@),
+            forall|j: usize, f: Field| j < count ==> #[trigger] read.requires((j, f)),
+        decreases count - i,
+    ))]
+    while i < count {
+        let complete = includes(&read, i, Field::Reports, reports)?
+            && includes(&read, i, Field::Facts, facts)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { advance(read, reports@, facts@, i, expected@, complete); }
+        if complete {
+            expected.push(i);
+        }
+        i += 1;
+    }
+    Some(expected)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -199,64 +403,51 @@ mod native {
     // Rows are ordered by the caller. Return positions, leaving IDs, paths
     // and the distinction between absent and empty facts with the writer.
     pub fn unit_writes(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
+        use super::Field;
+        use serde::Deserialize;
         use serde_json::{json, Value};
         let (rows, available, prepared): (Vec<Value>, Names, Names) =
             serde_json::from_value(request)?;
-        let mut batches: Vec<Vec<usize>> = Vec::new();
-        let mut selected = 0;
-        for (index, row) in rows.into_iter().enumerate() {
-            // A lazy filter only examines facts after the reports are ready.
-            let ready =
-                serde_json::from_value::<(Names, Value)>(row).and_then(|(reports, facts)| {
-                    if !reports.is_subset(&available) {
-                        return Ok((false, false));
-                    }
-                    serde_json::from_value::<Names>(facts).map(|f| (true, f.is_subset(&prepared)))
-                });
-            let Ok((reports, facts)) = ready else {
-                // The writer has already seen every full batch. It must
-                // process those before surfacing the original row error.
-                batches.truncate(super::completed_batches(selected));
-                return Ok(json!({"batches": batches, "error_at": index}));
+        let (batches, error) = super::write_plan(rows.len(), &available, &prepared, |i, field| {
+            let [reports, facts] = rows[i].as_array()?.as_slice() else {
+                return None;
             };
-            if let Some(batch) = super::write_batch(reports, facts, selected) {
-                if batch == batches.len() {
-                    batches.push(Vec::new());
-                }
-                batches[batch].push(index);
-                selected += 1;
-            }
+            Vec::deserialize(match field {
+                Field::Reports => reports,
+                Field::Facts => facts,
+            })
+            .ok()
+        });
+        match error {
+            Some(index) => Ok(json!({"batches": batches, "error_at": index})),
+            None => Ok(serde_json::to_value(batches)?),
         }
-        Ok(serde_json::to_value(batches)?)
     }
 
-    // Recompute from the inputs, never from the upload batches or acknowledgements.
     fn expected_units(request: &serde_json::Value) -> Option<Vec<usize>> {
+        use super::Field;
+        use serde::Deserialize;
         let [rows, available, prepared] = request.as_array()?.as_slice() else {
             return None;
         };
-        let available: Names = serde_json::from_value(available.clone()).ok()?;
-        let prepared: Names = serde_json::from_value(prepared.clone()).ok()?;
-        let mut expected = Vec::new();
-        for (index, row) in rows.as_array()?.iter().enumerate() {
-            let [reports, facts] = row.as_array()?.as_slice() else {
+        let rows = rows.as_array()?;
+        let available = BTreeSet::<&str>::deserialize(available).ok()?;
+        let prepared = BTreeSet::<&str>::deserialize(prepared).ok()?;
+        super::expected_indices(rows.len(), &available, &prepared, |i, field| {
+            let pair = rows[i].as_array()?;
+            if pair.len() != 2 {
                 return None;
-            };
-            let missing_report = missing_name(reports, &available)?;
-            let missing_fact = !missing_report && missing_name(facts, &prepared)?;
-            if super::backfill_expected(missing_report, missing_fact) {
-                expected.push(index);
             }
-        }
-        Some(expected)
-    }
-
-    fn missing_name(values: &serde_json::Value, known: &Names) -> Option<bool> {
-        let mut missing = false;
-        for value in values.as_array()? {
-            missing |= !known.contains(value.as_str()?);
-        }
-        Some(missing)
+            let names = &pair[match field {
+                Field::Reports => 0,
+                Field::Facts => 1,
+            }];
+            names
+                .as_array()?
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect()
+        })
     }
 
     pub fn backfill_units(request: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {

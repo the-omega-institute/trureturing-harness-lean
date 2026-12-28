@@ -986,6 +986,22 @@ mod runtime {
         }
 
         #[test]
+        fn source_reader_keeps_its_generic_error_for_combined_projection_defects() {
+            let raw = raw(&row());
+            let mut bad = origin(&raw);
+            bad["input_projection"]["inputs"] = json!([
+                {"type":"LeanInformationAudit.Contract.Seal","owner":"B","name":"k"},
+                {"name":"x"}
+            ]);
+            assert_eq!(
+                source_row(&raw, &serde_json::to_vec(&bad).unwrap())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid or incompatible module production origin"
+            );
+        }
+
+        #[test]
         fn origin_binds_report_and_projection_without_reordering_inputs() {
             let raw = raw(&row());
             for (pointer, value) in [

@@ -429,7 +429,7 @@ fn report_shard() {
         assert_eq!(fs::read(&out).unwrap(), b"prior");
     }
     write_zip(&projection);
-    let publish = |evidence: bool| {
+    let publish = |evidence: Option<&Value>| {
         let result = invoke("valid");
         assert!(
             result.status.success() && result.stderr.is_empty(),
@@ -451,7 +451,7 @@ fn report_shard() {
         );
         let index: Value = serde_json::from_reader(&mut manifest).unwrap();
         assert_eq!(index["A"]["report_facts"], true);
-        assert_eq!(index["A"].get("classification"), evidence.then_some(&proof));
+        assert_eq!(index["A"].get("classification"), evidence);
         let paths = index["A"]["paths"].as_array().unwrap();
         assert_eq!(paths.len(), 4);
         for path in paths {
@@ -465,7 +465,7 @@ fn report_shard() {
         assert!(entries.next().is_none());
         bytes
     };
-    let good = publish(true);
+    let good = publish(Some(&proof));
     fs::remove_file(&facts).unwrap();
     let failure = invoke("valid");
     assert_eq!(failure.status.code(), Some(1));
@@ -474,12 +474,19 @@ fn report_shard() {
     fs::write(&facts, "facts").unwrap();
     let detached = d.0.join("detached");
     fs::rename(&sidecar, &detached).unwrap();
-    let absent = publish(false);
+    let absent = publish(None);
     symlink(&detached, &sidecar).unwrap();
-    assert_eq!(publish(false), absent);
+    assert_eq!(publish(None), absent);
     fs::remove_file(&sidecar).unwrap();
-    fs::rename(detached, sidecar).unwrap();
-    assert_eq!(publish(true), good);
+    fs::rename(detached, &sidecar).unwrap();
+    assert_eq!(publish(Some(&proof)), good);
+
+    // A module without any judge inputs still carries a valid classification.
+    let mut empty = proof;
+    empty["projection"]["inputs"] = json!([]);
+    write_zip(&empty["projection"]);
+    fs::write(&sidecar, empty.to_string()).unwrap();
+    publish(Some(&empty));
 }
 
 pub(super) fn exercise() {

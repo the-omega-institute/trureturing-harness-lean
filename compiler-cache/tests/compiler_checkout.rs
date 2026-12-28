@@ -1971,6 +1971,7 @@ fn inspector_prepare() {
                 "{out:?}"
             );
         }
+        String::from_utf8(out.stderr).unwrap()
     };
     let manifest = "lean-report-inputs.json";
     let loader = "tools/scripts/report/lean-report-selection.py";
@@ -2041,6 +2042,62 @@ fn inspector_prepare() {
     run(cmd(), 0);
     assert_eq!(before, (identity(&format), identity(&inputs)));
 
+    // Serde's default struct decoder also accepts positional arrays.
+    // These have valid field values but are not declaration objects.
+    let mut positional = declaration.clone();
+    positional["config_inputs"]["include"][0] = json!(["z.cfg", false]);
+    let mut group = declaration.clone();
+    group["config_inputs"] = json!([declaration["config_inputs"]["include"], []]);
+    let mut scopes = declaration.clone();
+    scopes["producer_scopes"] = json!([paths(&[manifest, loader]), paths(&[])]);
+    let mut dependency = declaration.clone();
+    dependency["dependency_sources"] = json!([declaration["dependency_sources"]["include"], []]);
+    let mut execution = declaration.clone();
+    d.file("lean-toolchain", "pinned");
+    execution["config_inputs"] = paths(&["lean-toolchain"]);
+    execution["report_execution"] = json!([
+        "lean-toolchain",
+        ["lake", "lean"],
+        ["system", "machine"],
+        [
+            "LEAN_PATH",
+            "LEAN_SRC_PATH",
+            "LEAN_SYSROOT",
+            "ELAN_TOOLCHAIN",
+            "LEAN_OPTS"
+        ]
+    ]);
+    let top = json!([
+        1,
+        declaration["report_modules"],
+        declaration["inspector_sources"],
+        declaration["config_inputs"],
+        declaration["producer_scopes"],
+        declaration["dependency_sources"]
+    ]);
+    let duplicate = declaration.to_string().replacen(
+        "\"pattern\":\"z.cfg\"",
+        "\"pattern\":\"z.cfg\",\"patt\\u0065rn\":\"z.cfg\"",
+        1,
+    );
+    for bad in [
+        positional.to_string(),
+        group.to_string(),
+        scopes.to_string(),
+        dependency.to_string(),
+        execution.to_string(),
+        top.to_string(),
+        duplicate,
+    ] {
+        d.file(manifest, bad);
+        run(cmd(), 1);
+        assert_eq!(before, (identity(&format), identity(&inputs)));
+        assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
+    }
+    d.file(manifest, declaration.to_string());
+    run(cmd(), 0);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+
     let obligation = "/- GID: D5/S0/Foo/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=refutes=task:D5-T0001; result=D5/S0/Foo/Root.r; claim=D5/S0/Foo/Claim.c\n   digest: value -/\n";
     d.file(root, obligation);
     for bad in [manifest, loader, "Inspector.lean", "z.cfg", claim] {
@@ -2080,7 +2137,12 @@ fn inspector_prepare() {
             }
         });
     }
-    run(limited, 1);
+    let error = run(limited, 1);
+    assert!(
+        error.contains("module-inputs.json")
+            && error.contains(&io::Error::from_raw_os_error(libc::EFBIG).to_string()),
+        "{error}"
+    );
     assert_eq!(before, (identity(&format), identity(&inputs)));
     assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
     assert_eq!(fs::read_dir(&state).unwrap().count(), 3);

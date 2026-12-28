@@ -50,26 +50,60 @@ pub mod runtime {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
 
+    // A derived struct accepts JSON arrays in field order. Require a map
+    // before delegating to the derived visitor so unknown and duplicate
+    // fields, including escaped spellings, remain errors at every depth.
+    macro_rules! object {
+        ($name:ident) => {
+            impl<'de> Deserialize<'de> for $name {
+                fn deserialize<D: Deserializer<'de>>(
+                    decoder: D,
+                ) -> std::result::Result<Self, D::Error> {
+                    struct Object;
+                    impl<'de> serde::de::Visitor<'de> for Object {
+                        type Value = $name;
+
+                        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                            f.write_str("a report registration object")
+                        }
+
+                        fn visit_map<M: serde::de::MapAccess<'de>>(
+                            self,
+                            map: M,
+                        ) -> std::result::Result<$name, M::Error> {
+                            $name::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                        }
+                    }
+                    decoder.deserialize_map(Object)
+                }
+            }
+        };
+    }
+
+    object!(Item);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     struct Item {
         pattern: String,
         optional: bool,
     }
+    object!(Paths);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     struct Paths {
         include: Vec<Item>,
         exclude: Vec<String>,
     }
+    object!(Scopes);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    #[serde(remote = "Self", deny_unknown_fields, rename_all = "kebab-case")]
     struct Scopes {
         lean_report: Paths,
         scribe_content: Paths,
     }
+    object!(Execution);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     struct Execution {
         toolchain: String,
         tools: Vec<String>,
@@ -82,8 +116,9 @@ pub mod runtime {
     ) -> std::result::Result<Option<T>, D::Error> {
         T::deserialize(d).map(Some)
     }
+    object!(Manifest);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     struct Manifest {
         schema_version: u64,
         report_modules: Paths,
@@ -265,16 +300,14 @@ pub mod runtime {
         {
             paths.check()?;
         }
-        let full = !matches!(selection, Selection::Modules);
-        let configs = if full || data.report_execution.is_some() {
-            data.config_inputs.expand(&root)?
-        } else {
-            Vec::new()
-        };
-        if let Some(execution) = data.report_execution {
+        let configs = if let Some(execution) = data.report_execution {
             if execution.toolchain != "lean-toolchain"
                 || !data.config_inputs.required("lean-toolchain")
-                || !configs.iter().any(|path| path == "lean-toolchain")
+            {
+                return Err("unsupported report execution contract".into());
+            }
+            let configs = data.config_inputs.expand(&root)?;
+            if !configs.iter().any(|path| path == "lean-toolchain")
                 || !exact(&execution.tools, &["lake", "lean"])
                 || !exact(&execution.platform, &["system", "machine"])
                 || !exact(
@@ -290,10 +323,15 @@ pub mod runtime {
             {
                 return Err("unsupported report execution contract".into());
             }
-        } else if matches!(selection, Selection::Execution) {
-            return Err("missing report execution contract".into());
-        }
-        if full {
+            configs
+        } else {
+            match selection {
+                Selection::Execution => return Err("missing report execution contract".into()),
+                Selection::Inspector => data.config_inputs.expand(&root)?,
+                Selection::Modules => Vec::new(),
+            }
+        };
+        if !matches!(selection, Selection::Modules) {
             report.expand(&root)?;
             data.inspector_sources.expand(&root)?;
             if let Some(paths) = &data.dependency_sources {

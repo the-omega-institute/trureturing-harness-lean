@@ -7351,6 +7351,14 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/inspector_child.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/report_shard_verify.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/report_glob.rs"
         },
         {

@@ -2035,6 +2035,131 @@ fn inspector_prepare() {
         fs::read(&format).unwrap(),
         b"stratalint-raw-lean-report-v4\n"
     );
+    // The worker supplies a producer path. Preparation only reads the image
+    // headers, so the fixture needs neither a managed build nor an executable.
+    let producer = "STRATALINT_LEAN_PRODUCER_DLL";
+    let managed = d.0.join("managed");
+    fs::create_dir(&managed).unwrap();
+    let dll = managed.join("StrataLint.Lean.dll");
+    let cfg = dll.with_extension("runtimeconfig.json");
+    let images = [
+        dll.clone(),
+        managed.join("StrataLint.Engine.dll"),
+        managed.join("StrataLint.Engineering.dll"),
+        managed.join("StrataLint.Runtime.dll"),
+        managed.join("Trureturing.Truth.dll"),
+    ];
+    let with_path = |path: &Path| {
+        let mut command = cmd();
+        command.env(producer, path);
+        command
+    };
+    let prior = |path: &Path| {
+        let m = path.metadata().unwrap();
+        (m.ino(), m.modified().unwrap(), fs::read(path).unwrap())
+    };
+    let saved = (prior(&format), prior(&inputs));
+    let paired = |code| {
+        let message = run(with_path(&dll), code);
+        assert_eq!((prior(&format), prior(&inputs)), saved);
+        message
+    };
+    run(with_path(Path::new("")), 0);
+    let invalid = "candidate Lean producer must be an existing absolute path";
+    assert!(paired(1).contains(invalid));
+    assert!(run(with_path(&managed), 1).contains(invalid));
+    let mut image = [0u8; 264];
+    image[..2].copy_from_slice(b"MZ");
+    image[60..64].copy_from_slice(&260u32.to_le_bytes());
+    image[260..].copy_from_slice(b"PE\0\0");
+    for path in &images {
+        fs::write(path, image).unwrap();
+    }
+    assert!(run(with_path(Path::new("managed/StrataLint.Lean.dll")), 1).contains(invalid));
+    let policy = managed.join(format!(
+        "{}hostpolicy.{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_EXTENSION
+    ));
+    assert!(paired(1).contains("is unavailable"));
+    fs::write(&policy, "").unwrap();
+    paired(0);
+    fs::write(&cfg, "broken").unwrap();
+    assert!(paired(1).contains("expected value at line 1 column 1"));
+    fs::remove_file(policy).unwrap();
+    fs::write(&cfg, r#"{"runtimeOptions":{"frameworks":[]}}"#).unwrap();
+    paired(0);
+    fs::write(&cfg, r#"{"runtimeOptions":{"framework":{}}}"#).unwrap();
+    let alias = d.0.join("producer");
+    symlink(&dll, &alias).unwrap();
+    run(with_path(&alias), 0);
+    for path in &images[1..] {
+        fs::remove_file(path).unwrap();
+        let msg = paired(1);
+        assert!(
+            msg.contains("[Errno 2]") && msg.contains(path.to_str().unwrap()),
+            "{msg}"
+        );
+        fs::write(path, image).unwrap();
+    }
+    {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        let engine = &images[1];
+        fs::remove_file(engine).unwrap();
+        let fifo = std::ffi::CString::new(engine.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the NUL-terminated name remains live throughout mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut child = with_path(&dll)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("producer validation waited for a FIFO writer");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Bad IL format"));
+        assert_eq!((prior(&format), prior(&inputs)), saved);
+        fs::remove_file(engine).unwrap();
+        fs::write(engine, image).unwrap();
+    }
+    for at in [0, 1, 60, 61, 62, 63, 260, 261, 262, 263] {
+        let mut bad = image;
+        bad[at] ^= 1;
+        fs::write(&dll, bad).unwrap();
+        assert!(paired(1).contains("Bad IL format"));
+    }
+    fs::write(&dll, &image[..63]).unwrap();
+    for path in &images[1..] {
+        fs::write(path, &image[..263]).unwrap();
+    }
+    // Registration precedes producer validation. All five images precede
+    // workspace capture. A later invalid image must not mask an earlier one.
+    d.file(manifest, "{");
+    assert_eq!(paired(1), run(cmd(), 1));
+    d.file(manifest, declaration.to_string());
+    d.file("workspace-index", "malformed");
+    for path in &images {
+        let msg = paired(1);
+        assert!(
+            msg.contains("Bad IL format") && msg.contains(path.to_str().unwrap()),
+            "{msg}"
+        );
+        fs::write(path, image).unwrap();
+    }
+    assert_eq!(paired(1), run(cmd(), 1));
+    d.file("workspace-index", format!("100644 {SOURCE} 0\t{root}\0"));
+    paired(0);
+
     let previous = d.0.join("restored");
     fs::hard_link(&inputs, &previous).unwrap();
     let foreign = state.join("module-inputs.json.tmp");

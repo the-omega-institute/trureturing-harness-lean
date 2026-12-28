@@ -1948,6 +1948,300 @@ fn checkout_report_targets() {
     assert_eq!(run(&json!({"targets":targets}), true), all);
 }
 
+fn inspector_prepare() {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+
+    let d = fixture("prepare");
+    let state = d.0.join(".lake/build/lean-inspector");
+    let format = state.join("report-format");
+    let inputs = state.join("module-inputs.json");
+    let cmd = || {
+        let mut command = command(&d, "inspector-prepare");
+        command
+            .current_dir(d.0.parent().unwrap())
+            .arg(&d.0)
+            .env("EXPECT_FULL_INVENTORY", "1");
+        command
+    };
+    let run = |mut command: Command, code| {
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr.is_empty(), code == 0, "{out:?}");
+        if code != 0 {
+            assert!(
+                out.stderr.starts_with(b"lean-inspector-native: "),
+                "{out:?}"
+            );
+        }
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let manifest = "lean-report-inputs.json";
+    let loader = "tools/scripts/report/lean-report-selection.py";
+    let root = "D5/S0/Foo/Root.lean";
+    let claim = "D5/S0/Foo/Claim.lean";
+    fs::create_dir_all(d.0.join("tools/scripts/report")).unwrap();
+    fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
+    let paths = |names: &[&str]| {
+        json!({
+            "include":names.iter().map(|name|json!({"pattern":name,"optional":false})).collect::<Vec<_>>(),
+            "exclude":[]
+        })
+    };
+    let declaration = json!({
+        "schema_version":1,
+        "config_inputs":paths(&["z.cfg","*.cfg","a.cfg"]),
+        "inspector_sources":paths(&["Inspector.lean"]),
+        "dependency_sources":paths(&[claim]),
+        "report_modules":paths(&[root,"D5/**/*.lean"]),
+        "producer_scopes":{"lean-report":paths(&[manifest,loader]),"scribe-content":paths(&[])}
+    });
+    d.file("workspace-index", format!("100644 {SOURCE} 0\t{root}\0"));
+    d.file("workspace-others", format!("{claim}\0"));
+    for name in [
+        loader,
+        "Inspector.lean",
+        "z.cfg",
+        "b.cfg",
+        "a.cfg",
+        root,
+        claim,
+    ] {
+        d.file(name, "");
+    }
+    run(cmd(), 1);
+    d.file(manifest, declaration.to_string());
+    let outside = d.0.join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, d.0.join(".lake")).unwrap();
+    run(cmd(), 1);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    fs::remove_file(d.0.join(".lake")).unwrap();
+    run(cmd(), 0);
+    let plain =
+        |path| format!("{{\"claims\": [], \"source_path\": \"{path}\", \"utilities\": []}}\n");
+    let expected = |row: String| {
+        format!(
+            "{{\"configs\": [\"z.cfg\", \"a.cfg\", \"b.cfg\"], \"modules\": [\"D5.S0.Foo.Claim\", \"D5.S0.Foo.Root\"], \"records\": {{\"D5.S0.Foo.Claim\": {}, \"D5.S0.Foo.Root\": {}}}}}\n",
+            json!(plain(claim)),
+            json!(row)
+        )
+    };
+    let original = expected(plain(root));
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
+    assert_eq!(
+        fs::read(&format).unwrap(),
+        b"stratalint-raw-lean-report-v4\n"
+    );
+    let previous = d.0.join("restored");
+    fs::hard_link(&inputs, &previous).unwrap();
+    let foreign = state.join("module-inputs.json.tmp");
+    fs::write(&foreign, b"foreign").unwrap();
+    let identity = |file: &Path| {
+        let meta = fs::metadata(file).unwrap();
+        (meta.ino(), meta.modified().unwrap())
+    };
+    let before = (identity(&format), identity(&inputs));
+    run(cmd(), 0);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+
+    // Serde's default struct decoder also accepts positional arrays.
+    // These have valid field values but are not declaration objects.
+    let mut positional = declaration.clone();
+    positional["config_inputs"]["include"][0] = json!(["z.cfg", false]);
+    let mut group = declaration.clone();
+    group["config_inputs"] = json!([declaration["config_inputs"]["include"], []]);
+    let mut scopes = declaration.clone();
+    scopes["producer_scopes"] = json!([paths(&[manifest, loader]), paths(&[])]);
+    let mut dependency = declaration.clone();
+    dependency["dependency_sources"] = json!([declaration["dependency_sources"]["include"], []]);
+    let mut execution = declaration.clone();
+    d.file("lean-toolchain", "pinned");
+    execution["config_inputs"] = paths(&["lean-toolchain"]);
+    execution["report_execution"] = json!([
+        "lean-toolchain",
+        ["lake", "lean"],
+        ["system", "machine"],
+        [
+            "LEAN_PATH",
+            "LEAN_SRC_PATH",
+            "LEAN_SYSROOT",
+            "ELAN_TOOLCHAIN",
+            "LEAN_OPTS"
+        ]
+    ]);
+    let top = json!([
+        1,
+        declaration["report_modules"],
+        declaration["inspector_sources"],
+        declaration["config_inputs"],
+        declaration["producer_scopes"],
+        declaration["dependency_sources"]
+    ]);
+    let duplicate = declaration.to_string().replacen(
+        "\"pattern\":\"z.cfg\"",
+        "\"pattern\":\"z.cfg\",\"patt\\u0065rn\":\"z.cfg\"",
+        1,
+    );
+    for bad in [
+        positional.to_string(),
+        group.to_string(),
+        scopes.to_string(),
+        dependency.to_string(),
+        execution.to_string(),
+        top.to_string(),
+        duplicate,
+    ] {
+        d.file(manifest, bad);
+        run(cmd(), 1);
+        assert_eq!(before, (identity(&format), identity(&inputs)));
+        assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
+    }
+    d.file(manifest, declaration.to_string());
+    run(cmd(), 0);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+
+    let mut valid = declaration.clone();
+    valid["config_inputs"] = paths(&["z.cfg", "*.cfg", "a.cfg", "lean-toolchain"]);
+    valid["report_execution"] = json!({
+        "toolchain":"lean-toolchain","tools":["lake","lean"],"platform":["system","machine"],
+        "environment":["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"]
+    });
+    d.file(manifest, valid.to_string());
+    run(cmd(), 0);
+    assert_eq!(
+        fs::read_to_string(&inputs).unwrap(),
+        original.replacen("\"b.cfg\"", "\"b.cfg\", \"lean-toolchain\"", 1)
+    );
+    d.file(manifest, declaration.to_string());
+    run(cmd(), 0);
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
+    fs::remove_file(&previous).unwrap();
+    fs::hard_link(&inputs, &previous).unwrap();
+    let before = (identity(&format), identity(&inputs));
+
+    // The module set is built before validating producer paths. With no
+    // execution contract, config paths are expanded after producer paths.
+    let mut missing = declaration.clone();
+    missing["report_modules"] = paths(&["Missing.lean"]);
+    missing["inspector_sources"] = paths(&["MissingInspector.lean"]);
+    missing["config_inputs"] = paths(&["missing.cfg"]);
+    d.file(manifest, missing.to_string());
+    assert!(run(cmd(), 1).contains("Missing.lean"));
+    missing["report_modules"] = declaration["report_modules"].clone();
+    d.file(manifest, missing.to_string());
+    assert!(run(cmd(), 1).contains("MissingInspector.lean"));
+    missing["config_inputs"] = paths(&["lean-toolchain", "missing.cfg"]);
+    missing["report_modules"] = paths(&["Missing.lean"]);
+    missing["report_execution"] = valid["report_execution"].clone();
+    d.file(manifest, missing.to_string());
+    assert!(run(cmd(), 1).contains("missing.cfg"));
+    missing["producer_scopes"]["lean-report"] = paths(&[manifest]);
+    d.file(manifest, missing.to_string());
+    assert!(run(cmd(), 1).contains("missing.cfg"));
+
+    // Inspector reports the first invalid module in declaration order.
+    // Existing checkout readers keep their original sorted failure order.
+    let mut invalid = declaration.clone();
+    invalid["report_modules"] = paths(&["z.cfg", "a.cfg"]);
+    d.file(manifest, invalid.to_string());
+    assert!(run(cmd(), 1).contains("z.cfg"));
+    let args = d.file("request", r#"{"targets":{"Root":{"key":"k","deps":[]}}}"#);
+    let out = command(&d, "checkout-report-targets")
+        .arg(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("a.cfg"),
+        "{out:?}"
+    );
+    d.file(manifest, declaration.to_string());
+    run(cmd(), 0);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+
+    let obligation = "/- GID: D5/S0/Foo/Root\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: kind=checker; basis=refutes=task:D5-T0001; result=D5/S0/Foo/Root.r; claim=D5/S0/Foo/Claim.c\n   digest: value -/\n";
+    d.file(root, obligation);
+    for bad in [manifest, loader, "Inspector.lean", "z.cfg", claim] {
+        let path = d.0.join(bad);
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        run(cmd(), 1);
+        symlink(&previous, &path).unwrap();
+        run(cmd(), 1);
+        fs::remove_file(&path).unwrap();
+        d.file(bad, bytes);
+    }
+    d.file(manifest, "{");
+    run(cmd(), 1);
+    d.file(manifest, declaration.to_string());
+    d.file("workspace-others", "");
+    run(cmd(), 1);
+    d.file("workspace-others", format!("{claim}\0"));
+    d.file(claim, [255]);
+    run(cmd(), 1);
+    d.file(claim, b"claim\r\n");
+    d.file(root, obligation.replace("Claim.c", "Claim.α"));
+    run(cmd(), 1);
+    d.file(root, obligation);
+    assert_eq!(before, (identity(&format), identity(&inputs)));
+    // Format is published first. A short second write retains the prior table.
+    fs::write(&format, "outdated").unwrap();
+    let mut limited = cmd();
+    // SAFETY: only set the file size limit in this child before exec.
+    unsafe {
+        limited.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+    let error = run(limited, 1);
+    assert!(
+        error.contains("module-inputs.json")
+            && error.contains(&io::Error::from_raw_os_error(libc::EFBIG).to_string()),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(&format).unwrap(),
+        b"stratalint-raw-lean-report-v4\n"
+    );
+    assert_eq!(before.1, identity(&inputs));
+    let updated_format = identity(&format);
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), original);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 3);
+    run(cmd(), 0);
+    let hash = Sha256::digest(b"claim\r\n");
+    let row = format!(
+        concat!(
+            "{{\"claims\": [\"D5.S0.Foo.Claim\"], \"source_path\": \"D5/S0/Foo/Root.lean\", \"utilities\": [",
+            "{{\"claimGid\": \"D5/S0/Foo/Claim.c\", \"claimModule\": \"D5.S0.Foo.Claim\", \"claimSelector\": \"c\", ",
+            "\"claimSourcePath\": \"D5/S0/Foo/Claim.lean\", \"claimSourceSha256\": \"sha256:{:x}\", ",
+            "\"modulePath\": \"D5/S0/Foo/Root.lean\", \"resultGid\": \"D5/S0/Foo/Root.r\", ",
+            "\"resultModule\": \"D5.S0.Foo.Root\", \"resultSelector\": \"r\"}}]}}\n"
+        ),
+        hash
+    );
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), expected(row));
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+    assert_eq!(identity(&format), updated_format);
+    fs::remove_file(&inputs).unwrap();
+    symlink(&previous, &inputs).unwrap();
+    run(cmd(), 1);
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
+    fs::remove_file(&inputs).unwrap();
+    d.file(root, "");
+    run(cmd(), 0);
+    assert_eq!(fs::read_to_string(inputs).unwrap(), original);
+}
+
 fn capture_report_workspace() {
     let d = fixture("report-workspace");
     let run = |args: &[&str], ok: bool| {
@@ -2064,6 +2358,9 @@ fn git(args: &[&str]) {
                 ["--", "D5", "Trureturing.lean", ":(glob)Meta/*"]
                     | ["--", "D5", "Trureturing.lean", ":(glob)Meta/*", "Reg"]
             ));
+            if env::var_os("EXPECT_FULL_INVENTORY").is_some() {
+                assert_eq!(paths, ["--", "D5", "Trureturing.lean", ":(glob)Meta/*"]);
+            }
             if Path::new("workspace-index").exists() {
                 return match options {
                     ["--stage"] => send("workspace-index"),
@@ -2546,6 +2843,7 @@ fn main() {
             compiler_source_keys();
             module_inventory();
             report_registry_inputs();
+            inspector_prepare();
             capture_report_workspace();
             checkout_report_targets();
             plan_report_checkout();
@@ -2567,7 +2865,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, 21 published restores, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, shard batches, unit receipts and compiler workers passed",
+                "Module inventory, source keys, 21 published restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, shard batches, unit receipts and compiler workers passed",
                 cases.len()
             );
         }

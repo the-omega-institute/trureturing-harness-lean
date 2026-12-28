@@ -98,19 +98,6 @@ fn length(line: &[u8], has_data: bool) -> Result<usize, &'static str> {
     }
 }
 
-// A finalization failure takes precedence even if the frame was truncated.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result is Ok) == (frame is Ok && closed is Ok),
-    closed is Err ==> result == closed,
-    closed is Ok ==> result == frame,
-))]
-fn ready<E>(frame: Result<(), E>, closed: Result<(), E>) -> Result<(), E> {
-    match closed {
-        Err(error) => Err(error),
-        Ok(()) => frame,
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures
     n == if leading == 2 { 2usize } else if leading > 0 { 1usize } else { 0usize }
 ))]
@@ -124,6 +111,7 @@ fn root_slashes(leading: usize) -> usize {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
+    use crate::observer_io::{close_file, ready};
     use flate2::{Compression, GzBuilder};
     use std::{
         ffi::OsStr,
@@ -159,13 +147,6 @@ pub(crate) mod runtime {
             out.write_all(&data[..n])?;
             any = true;
         }
-    }
-
-    fn close_file(file: File) -> io::Result<()> {
-        use std::os::fd::IntoRawFd;
-        // SAFETY: consume the sole owner and close exactly once. The descriptor
-        // may have been reused by the time a close error reaches this caller.
-        unsafe { rustix::io::try_close(file.into_raw_fd()) }.map_err(Into::into)
     }
 
     // StdoutLock can hide EBADF. A lost acknowledgement must stop the writer.

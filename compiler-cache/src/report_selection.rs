@@ -16,6 +16,18 @@ fn unique_module(lean: bool, duplicate: bool) -> bool {
     lean && !duplicate
 }
 
+// The caller supplies sorted matches for one include at a time. A later
+// match cannot move a path already registered by an earlier include.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out@ == if first { ordered@.push(path) } else { ordered@ },
+))]
+fn append_first<T>(mut ordered: Vec<T>, path: T, first: bool) -> Vec<T> {
+    if first {
+        ordered.push(path);
+    }
+    ordered
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -38,26 +50,60 @@ pub mod runtime {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
 
+    // A derived struct accepts JSON arrays in field order. Require a map
+    // before delegating to the derived visitor so unknown and duplicate
+    // fields, including escaped spellings, remain errors at every depth.
+    macro_rules! object {
+        ($name:ident) => {
+            impl<'de> Deserialize<'de> for $name {
+                fn deserialize<D: Deserializer<'de>>(
+                    decoder: D,
+                ) -> std::result::Result<Self, D::Error> {
+                    struct Object;
+                    impl<'de> serde::de::Visitor<'de> for Object {
+                        type Value = $name;
+
+                        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                            f.write_str("a report registration object")
+                        }
+
+                        fn visit_map<M: serde::de::MapAccess<'de>>(
+                            self,
+                            map: M,
+                        ) -> std::result::Result<$name, M::Error> {
+                            $name::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                        }
+                    }
+                    decoder.deserialize_map(Object)
+                }
+            }
+        };
+    }
+
+    object!(Item);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     struct Item {
         pattern: String,
         optional: bool,
     }
+    object!(Paths);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     struct Paths {
         include: Vec<Item>,
         exclude: Vec<String>,
     }
+    object!(Scopes);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+    #[serde(remote = "Self", deny_unknown_fields, rename_all = "kebab-case")]
     struct Scopes {
         lean_report: Paths,
         scribe_content: Paths,
     }
+    object!(Execution);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     struct Execution {
         toolchain: String,
         tools: Vec<String>,
@@ -70,8 +116,9 @@ pub mod runtime {
     ) -> std::result::Result<Option<T>, D::Error> {
         T::deserialize(d).map(Some)
     }
+    object!(Manifest);
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(remote = "Self", deny_unknown_fields)]
     struct Manifest {
         schema_version: u64,
         report_modules: Paths,
@@ -165,8 +212,9 @@ pub mod runtime {
             }
             Ok(())
         }
-        fn expand(&self, root: &File) -> Result<BTreeSet<String>> {
-            let mut result = BTreeSet::new();
+        fn expand(&self, root: &File) -> Result<Vec<String>> {
+            let mut result = Vec::new();
+            let mut seen = BTreeSet::new();
             for item in &self.include {
                 let mut found = BTreeSet::new();
                 let pattern = &item.pattern;
@@ -186,7 +234,10 @@ pub mod runtime {
                 if !registration(item.optional, found.len()) {
                     return Err(format!("missing required registration {pattern}").into());
                 }
-                result.extend(found);
+                for path in found {
+                    let first = seen.insert(path.clone());
+                    result = append_first(result, path, first);
+                }
             }
             Ok(result)
         }
@@ -195,14 +246,28 @@ pub mod runtime {
     fn exact(values: &[String], expected: &[&str]) -> bool {
         values.len() == expected.len() && expected.iter().all(|x| values.iter().any(|v| v == x))
     }
+    pub(crate) struct Inputs {
+        pub modules: BTreeMap<String, String>,
+        pub configs: Vec<String>,
+    }
+
+    enum Selection {
+        Modules,
+        Inspector,
+        Execution,
+    }
+
     pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
-        registered(false)
+        Ok(registered(Selection::Modules)?.map(|inputs| inputs.modules))
+    }
+    pub(crate) fn inspector_inputs() -> Result<Inputs> {
+        registered(Selection::Inspector)?.ok_or_else(|| "missing report registration".into())
     }
     pub(crate) fn require_execution() -> Result<()> {
-        registered(true)?.ok_or("missing report registration")?;
+        registered(Selection::Execution)?.ok_or("missing report registration")?;
         Ok(())
     }
-    fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
+    fn registered(selection: Selection) -> Result<Option<Inputs>> {
         let root = File::open(".")?;
         match file_type(&root, MANIFEST)? {
             None => return Ok(None),
@@ -220,7 +285,9 @@ pub mod runtime {
         }
         let data: Manifest = serde_json::from_reader(std::io::BufReader::new(file))?;
         let report = &data.producer_scopes.lean_report;
-        if data.schema_version != 1 || !report.required(MANIFEST) || !report.required(LOADER) {
+        let inspector = matches!(selection, Selection::Inspector);
+        let anchored = report.required(MANIFEST) && report.required(LOADER);
+        if data.schema_version != 1 || (!inspector && !anchored) {
             return Err("invalid report declaration or producer registrations".into());
         }
         for paths in [
@@ -235,10 +302,14 @@ pub mod runtime {
         {
             paths.check()?;
         }
-        if let Some(execution) = data.report_execution {
+        let mut configs = if let Some(execution) = data.report_execution {
             if execution.toolchain != "lean-toolchain"
                 || !data.config_inputs.required("lean-toolchain")
-                || !data.config_inputs.expand(&root)?.contains("lean-toolchain")
+            {
+                return Err("unsupported report execution contract".into());
+            }
+            let configs = data.config_inputs.expand(&root)?;
+            if !configs.iter().any(|path| path == "lean-toolchain")
                 || !exact(&execution.tools, &["lake", "lean"])
                 || !exact(&execution.platform, &["system", "machine"])
                 || !exact(
@@ -254,12 +325,21 @@ pub mod runtime {
             {
                 return Err("unsupported report execution contract".into());
             }
-        } else if require_execution {
+            Some(configs)
+        } else if matches!(selection, Selection::Execution) {
             return Err("missing report execution contract".into());
+        } else {
+            None
+        };
+        if inspector && !anchored {
+            return Err("invalid report declaration or producer registrations".into());
         }
-        if require_execution {
+        let validate_inputs = |configs: &mut Option<Vec<String>>| -> Result<()> {
             report.expand(&root)?;
             data.inspector_sources.expand(&root)?;
+            if configs.is_none() {
+                *configs = Some(data.config_inputs.expand(&root)?);
+            }
             if let Some(paths) = &data.dependency_sources {
                 if paths
                     .expand(&root)?
@@ -269,9 +349,19 @@ pub mod runtime {
                     return Err("non-Lean dependency source".into());
                 }
             }
+            Ok(())
+        };
+        // Existing execution readers check producer paths first. Lake
+        // constructs the registered module set before the producer walk.
+        if matches!(selection, Selection::Execution) {
+            validate_inputs(&mut configs)?;
         }
         let mut modules = BTreeMap::new();
-        for path in data.report_modules.expand(&root)? {
+        let mut sources = data.report_modules.expand(&root)?;
+        if !inspector {
+            sources.sort();
+        }
+        for path in sources {
             let stem = path.strip_suffix(".lean");
             let name = stem.unwrap_or_default().replace('/', ".");
             if !unique_module(stem.is_some(), modules.contains_key(&name)) {
@@ -279,6 +369,10 @@ pub mod runtime {
             }
             modules.insert(name, path);
         }
-        Ok(Some(modules))
+        if inspector {
+            validate_inputs(&mut configs)?;
+        }
+        let configs = configs.unwrap_or_default();
+        Ok(Some(Inputs { modules, configs }))
     }
 }

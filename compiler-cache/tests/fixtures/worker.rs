@@ -4,6 +4,7 @@
 use super::*;
 
 const HASH: &str = "2097dbbab075d7a5";
+const Z_HASH: &str = "ace0123456789def";
 const UNITS: &str = "run-compiler-units";
 const BATCH: &str = "run-compiler-shard-batch";
 
@@ -91,15 +92,22 @@ pub(super) fn hashes(reader: &str) {
             fs::read(reader).unwrap(),
             include_bytes!("../../ModuleArtifactHashes.lean")
         );
+        let order: &[&str] = if case.starts_with("pair") {
+            &["Z", "A"]
+        } else {
+            &["A"]
+        };
         for (key, extension) in [("files", "zip"), ("traces", "zip.trace")] {
             let files = req[key].as_array().unwrap();
-            assert_eq!(files.len(), 1);
-            let path = Path::new(files[0].as_str().unwrap());
-            assert!(path.is_absolute());
-            assert_eq!(
-                path.canonicalize().unwrap(),
-                module.join(format!("A.{extension}"))
-            );
+            assert_eq!(files.len(), order.len());
+            for (file, name) in files.iter().zip(order) {
+                let path = Path::new(file.as_str().unwrap());
+                assert!(path.is_absolute());
+                assert_eq!(
+                    path.canonicalize().unwrap(),
+                    module.join(format!("{name}.{extension}"))
+                );
+            }
         }
         assert_eq!(req["localTraces"], json!([]));
         assert_eq!(req.as_object().unwrap().len(), 3);
@@ -112,6 +120,18 @@ pub(super) fn hashes(reader: &str) {
             "extra" => println!("{HASH}\n{HASH}"),
             "changed" => println!("0000000000000000"),
             "valid" => println!("{HASH}"),
+            "pair" => print!("{Z_HASH}\r\n{HASH}"),
+            "pair-failed" => {
+                eprintln!("failed");
+                println!("wrong");
+                process::exit(1)
+            }
+            "pair-short-wrong" => println!("{HASH}"),
+            "pair-long-wrong" => println!("{HASH}\n{Z_HASH}\n{HASH}"),
+            "pair-empty-line" => println!("{Z_HASH}\n\n{HASH}"),
+            "pair-wrong-second" => println!("{Z_HASH}\n{Z_HASH}"),
+            "pair-short" => println!("{Z_HASH}"),
+            "pair-extra" => println!("{Z_HASH}\n{HASH}\n"),
             _ => panic!("unexpected report hash case"),
         }
         return;
@@ -335,11 +355,12 @@ pub(super) fn report_shard(program: &str) {
     let sidecar = build.join("judge-inputs/A.json.classification.json");
     fs::write(&sidecar, proof.to_string()).unwrap();
     let zip = build.join("modules/A.zip");
-    let write_zip = |projection: &Value, evidence: &str| {
+    let write_zip = |name: &str, projection: &Value, evidence: &str| {
+        let zip = build.join(format!("modules/{name}.zip"));
         let raw = format!(
-            r#"{{"modules": [{{"declarations": [], "imports": [], "module": "A", "source_path": "A.lean", "source_sha256": "sha256:{hash}"{evidence}}}], "schema": "stratalint-raw-lean-report-v4"}}"#
+            r#"{{"modules": [{{"declarations": [], "imports": [], "module": "{name}", "source_path": "{name}.lean", "source_sha256": "sha256:{hash}"{evidence}}}], "schema": "stratalint-raw-lean-report-v4"}}"#
         ) + "\n";
-        let origin = json!({"module":"A","report_sha256":digest(raw.as_bytes()),"input_projection":projection,
+        let origin = json!({"module":name,"report_sha256":digest(raw.as_bytes()),"input_projection":projection,
             "producer_sources_sha256":"b".repeat(64),"inspector_executable_sha256":"c".repeat(64)});
         let mut outer = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
         let empty = zip::ZipWriter::new(io::Cursor::new(Vec::new()))
@@ -361,7 +382,7 @@ pub(super) fn report_shard(program: &str) {
         }
         outer.finish().unwrap();
     };
-    write_zip(&projection, &refutation);
+    write_zip("A", &projection, &refutation);
     fs::write(zip.with_extension("zip.hash"), HASH).unwrap();
     fs::write(
         zip.with_extension("zip.trace"),
@@ -463,7 +484,7 @@ pub(super) fn report_shard(program: &str) {
         (bad_schema, header),
         (json!({}), "judge input projection has unexpected fields"),
     ] {
-        write_zip(&bad, &refutation);
+        write_zip("A", &bad, &refutation);
         let result = invoke("valid");
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty(), "{result:?}");
@@ -474,7 +495,7 @@ pub(super) fn report_shard(program: &str) {
         );
         assert_eq!(fs::read(&out).unwrap(), b"prior");
     }
-    write_zip(&projection, &refutation);
+    write_zip("A", &projection, &refutation);
     let publish = |evidence: Option<&Value>| {
         let result = invoke("valid");
         assert!(
@@ -530,10 +551,72 @@ pub(super) fn report_shard(program: &str) {
     // A module without any judge inputs still carries a valid classification.
     let mut empty = proof;
     empty["projection"]["inputs"] = json!([]);
-    write_zip(&empty["projection"], "");
+    write_zip("A", &empty["projection"], "");
     supply(&Value::Null);
     fs::write(&sidecar, empty.to_string()).unwrap();
     publish(Some(&empty));
+
+    // Lake sees the first occurrence of each module, before manifest sorting.
+    d.file("Z.lean", source);
+    let mut z = empty["projection"].clone();
+    z["module"] = json!("Z");
+    write_zip("Z", &z, "");
+    let first = build.join("modules/Z.zip");
+    fs::write(first.with_extension("zip.hash"), Z_HASH).unwrap();
+    fs::write(
+        first.with_extension("zip.trace"),
+        json!({"outputs":format!("{Z_HASH}.zip"),"depHash":HASH}).to_string(),
+    )
+    .unwrap();
+    let mut request: Value = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
+    request["members"] = json!(["Z", "A", "Z"]);
+    request["modules"]["Z"] = json!({"source":"Z.lean","build":"lib/lean","report":true});
+    fs::write(&input, request.to_string()).unwrap();
+    let saved = invoke("pair");
+    assert!(
+        saved.status.success() && saved.stderr.is_empty(),
+        "{saved:?}"
+    );
+    let archive = fs::read(&out).unwrap();
+    let descriptor: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(descriptor["members"], json!(["A", "Z"]));
+    assert_eq!(descriptor["sha256"], digest(&archive));
+    fs::remove_file(&facts).unwrap();
+    let mismatch =
+        |path: &Path| format!("artifact differs from its Lake trace: {}", path.display());
+    for (case, message) in [
+        (
+            "pair-failed",
+            "Lake artifact or report trace verification failed: failed\nwrong\n".into(),
+        ),
+        ("pair-short-wrong", mismatch(&first)),
+        ("pair-long-wrong", mismatch(&first)),
+        ("pair-empty-line", mismatch(&zip)),
+        ("pair-wrong-second", mismatch(&zip)),
+        (
+            "pair-short",
+            "zip() argument 2 is shorter than argument 1".into(),
+        ),
+        (
+            "pair-extra",
+            "zip() argument 2 is longer than argument 1".into(),
+        ),
+        ("pair", "missing or unsafe Report facts for A".into()),
+    ] {
+        let result = invoke(case);
+        assert_eq!(result.status.code(), Some(1), "{case}: {result:?}");
+        assert!(result.stdout.is_empty(), "{case}: {result:?}");
+        assert_eq!(result.stderr, format!("{message}\n").as_bytes(), "{case}");
+        assert_eq!(fs::read(&out).unwrap(), archive);
+    }
+    fs::write(&facts, "facts").unwrap();
+    let restored = invoke("pair");
+    assert!(
+        restored.status.success() && restored.stderr.is_empty(),
+        "{restored:?}"
+    );
+    assert_eq!(restored.stdout, saved.stdout);
+    assert_eq!(fs::read(&out).unwrap(), archive);
 }
 
 pub(super) fn exercise() {

@@ -56,9 +56,65 @@ fn worker_detail<T>(os: Option<T>, trace: Option<T>, zip: Option<T>) -> Option<T
     }
 }
 
+// Compare in request order. A later length error must never mask the
+// first mismatched archive. Both callers report the original path.
+enum LakeError<'a, P> {
+    Missing,
+    Mismatch(&'a P),
+    Extra,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn matched<P>(files: Seq<(P, String)>, lines: Seq<&[u8]>, count: int) -> bool {
+        &&& 0 <= count <= files.len()
+        &&& count <= lines.len()
+        &&& forall|j: int| 0 <= j < count ==>
+            vstd::utf8::encode_utf8(files[j].1@) == (#[trigger] lines[j])@
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    match result {
+        Ok(()) => files.len() == lines.len() && matched(files@, lines@, files.len() as int),
+        Err(LakeError::Missing) => lines.len() < files.len() && matched(files@, lines@, lines.len() as int),
+        Err(LakeError::Mismatch(path)) => exists|i: int|
+            0 <= i < files.len() && i < lines.len()
+            && #[trigger] matched(files@, lines@, i)
+            && vstd::utf8::encode_utf8(files@[i].1@) != lines@[i]@
+            && *path == files@[i].0,
+        Err(LakeError::Extra) => files.len() < lines.len() && matched(files@, lines@, files.len() as int),
+    },
+))]
+fn check_readings<'a, P>(
+    files: &'a [(P, String)],
+    lines: &[&[u8]],
+) -> Result<(), LakeError<'a, P>> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant matched(files@, lines@, i as int),
+        decreases files.len() - i,
+    ))]
+    while i < files.len() {
+        if i == lines.len() {
+            return Err(LakeError::Missing);
+        }
+        let (path, expected) = &files[i];
+        if !crate::publication_bytes::equal_bytes(expected.as_str().as_bytes(), lines[i]) {
+            return Err(LakeError::Mismatch(path));
+        }
+        i += 1;
+    }
+    if i < lines.len() {
+        Err(LakeError::Extra)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{available, complete, unchanged};
+    use super::{LakeError, available, complete, unchanged};
     use crate::observer_io::Scratch;
     use crate::observer_io::wire_json;
     use crate::report_shard_projection::runtime::{Evidence, publication_evidence};
@@ -207,21 +263,20 @@ pub(crate) mod runtime {
             )
             .into());
         }
-        let mut readings = stdout.lines();
-        for (path, expected) in hashes {
-            let actual = readings
-                .next()
-                .ok_or("zip() argument 2 is shorter than argument 1")?;
-            if actual != expected {
-                return Err(
-                    format!("artifact differs from its Lake trace: {}", path.display()).into(),
-                );
+        // Borrow the decoded lines. One extra line establishes overflow.
+        let readings: Vec<_> = stdout
+            .lines()
+            .take(hashes.len().saturating_add(1))
+            .map(str::as_bytes)
+            .collect();
+        match super::check_readings(hashes, &readings) {
+            Ok(()) => Ok(()),
+            Err(LakeError::Missing) => Err("zip() argument 2 is shorter than argument 1".into()),
+            Err(LakeError::Mismatch(path)) => {
+                Err(format!("artifact differs from its Lake trace: {}", path.display()).into())
             }
+            Err(LakeError::Extra) => Err("zip() argument 2 is longer than argument 1".into()),
         }
-        if readings.next().is_some() {
-            return Err("zip() argument 2 is longer than argument 1".into());
-        }
-        Ok(())
     }
 
     struct Checked {

@@ -1327,20 +1327,36 @@ pub(crate) mod runtime {
             f.write(row, None, false)?;
             let text = fs::read_to_string(&raw)?;
             let nested = format!("{}1{}", "[".repeat(130), "]".repeat(130));
-            let deep = text.trim_end().replacen("[42]", &nested, 1);
+            let deep = text.replacen("[42]", &nested, 1);
             assert!(deep.contains(&nested));
-            fs::write(&raw, &deep)?;
-            f.pack()?;
-            assert_eq!(
-                f.check(None).unwrap_err().to_string(),
-                "declaration has unexpected fields"
-            );
-            assert_eq!(
-                inspector_rows::source_row(deep.as_bytes(), b"{}")
-                    .unwrap_err()
-                    .to_string(),
-                "expected one canonical report module"
-            );
+            assert!(deep.contains("[{}]"));
+            for (input, reader) in [
+                (
+                    deep.trim_end().to_owned(),
+                    "expected one canonical report module",
+                ),
+                (
+                    deep.replace("[{}]", "[{},  1]"),
+                    "noncanonical report number",
+                ),
+                (
+                    deep.replace("[{}]", r#"[{}, {"x": -0}]"#),
+                    "noncanonical report number",
+                ),
+            ] {
+                fs::write(&raw, &input)?;
+                f.pack()?;
+                assert_eq!(
+                    inspector_rows::source_row(input.as_bytes(), b"{}")
+                        .unwrap_err()
+                        .to_string(),
+                    reader
+                );
+                assert_eq!(
+                    f.check(None).unwrap_err().to_string(),
+                    "declaration has unexpected fields"
+                );
+            }
             Ok(())
         }
 

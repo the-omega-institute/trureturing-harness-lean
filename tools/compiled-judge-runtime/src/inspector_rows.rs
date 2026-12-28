@@ -469,13 +469,13 @@ mod runtime {
     // recover the first failing field without reparsing the rejected row.
     #[derive(Debug)]
     pub(crate) struct InvalidModule {
-        reader: &'static str,
+        reader: Box<dyn std::error::Error>,
         pub(crate) publisher: &'static str,
     }
 
     impl std::fmt::Display for InvalidModule {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(self.reader)
+            std::fmt::Display::fmt(&self.reader, f)
         }
     }
 
@@ -687,8 +687,8 @@ mod runtime {
         Ok((row, Some(evidence)))
     }
 
-    // Template projection and canonical encoding precede row checks. Keep the
-    // original reader diagnostic and let the packer identify this boundary.
+    // Projection failed before a row was available. Only this path needs
+    // the packer's fallback decode to recover a more specific row error.
     #[derive(Debug)]
     pub(crate) struct Noncanonical(Box<dyn std::error::Error>);
 
@@ -852,9 +852,12 @@ mod runtime {
             .ok_or("invalid module list")?
             .len();
         let schema = report["schema"] == SCHEMA;
-        let canonical = canonical_bytes(&mut report, raw).map_err(Noncanonical)? == raw;
+        let encoded = canonical_bytes(&mut report, raw);
+        let canonical = encoded.as_deref().is_ok_and(|bytes| bytes == raw);
         if !single_report(count, schema, canonical) {
-            let reader = "expected one canonical report module";
+            let reader = encoded
+                .err()
+                .unwrap_or_else(|| "expected one canonical report module".into());
             if count == 1 && schema {
                 // The publisher checks the row before comparing the final
                 // bytes. Keep the reader refusal even for a malformed row.
@@ -863,11 +866,11 @@ mod runtime {
                     .unwrap_or("noncanonical raw report bytes");
                 return Err(Box::new(InvalidModule { reader, publisher }));
             }
-            return Err(reader.into());
+            return Err(reader);
         }
         let row = report["modules"][0].take();
         check_module(&row).map_err(|publisher| InvalidModule {
-            reader: "invalid report module",
+            reader: "invalid report module".into(),
             publisher,
         })?;
         Ok(row)

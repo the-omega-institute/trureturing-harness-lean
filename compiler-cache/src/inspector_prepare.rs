@@ -61,15 +61,97 @@ fn ascii_record(data: &[u8]) -> bool {
     true
 }
 
+// Only a paired worker selects a managed producer. Validate its declared
+// inputs as data, without loading the assemblies or searching the checkout.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (absolute && regular),
+))]
+fn producer_path(absolute: bool, regular: bool) -> bool {
+    absolute && regular
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (framework || frameworks || policy),
+))]
+fn producer_layout(framework: bool, frameworks: bool, policy: bool) -> bool {
+    framework || frameworks || policy
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(offset => ensures
+    offset.is_some() == (header.len() == 64 && header@[0] == 77 && header@[1] == 90),
+    offset.is_some() ==> offset.unwrap() as int ==
+        header@[60] as int + 256 * header@[61] as int +
+        65536 * header@[62] as int + 16777216 * header@[63] as int,
+))]
+fn pe_offset(header: &[u8]) -> Option<u64> {
+    // DOS header (MZ) with a little-endian offset at 0x3c.
+    if header.len() != 64 || header[0] != 0x4d || header[1] != 0x5a {
+        return None;
+    }
+    Some(
+        header[60] as u64
+            + 256 * header[61] as u64
+            + 65536 * header[62] as u64
+            + 16777216 * header[63] as u64,
+    )
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (sig.len() == 4 && sig@[0] == 80 && sig@[1] == 69 && sig@[2] == 0 && sig@[3] == 0),
+))]
+fn pe_signature(sig: &[u8]) -> bool {
+    sig.len() == 4 && sig[0] == 0x50 && sig[1] == 0x45 && sig[2] == 0 && sig[3] == 0
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn checked<E, F: Fn(usize) -> Result<(), E>>(check: F, i: usize) -> bool {
+        exists|status: Result<(), E>| status is Ok && #[trigger] check.ensures((i,), status)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|j:usize| j < 5 ==> #[trigger] check.requires((j,)),
+    ensures match result {
+        Ok(()) => forall|j:usize| j < 5 ==> #[trigger] checked(check, j),
+        Err(e) => exists|i:usize| i < 5 && #[trigger] check.ensures((i,),Err::<(),E>(e))
+            && forall|j:usize| j < i ==> #[trigger] checked(check, j),
+    },
+))]
+fn check_images<E, F: Fn(usize) -> Result<(), E>>(check: F) -> Result<(), E> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 5,
+            forall|j:usize| j < 5 ==> #[trigger] check.requires((j,)),
+            forall|j:usize| j < i ==> #[trigger] checked(check, j),
+        decreases 5 - i,
+    ))]
+    while i < 5 {
+        let result = check(i);
+        if let Err(e) = result {
+            return Err(e);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(result is Ok);
+            assert(checked(check, i));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::{
+        inspector_child::optional,
         inspector_rows::canonical_bytes,
         observer_io::{catch_file_limit, close_file, ready},
         publication_policy::equal_bytes,
         report_glob::matches_glob,
         report_selection::runtime::{Inputs, directory, inspector_inputs},
+        report_shard_verify::runtime::io_message,
         source_graph::runtime::digest,
         utility_workspace::runtime::workspace,
     };
@@ -81,7 +163,8 @@ pub(crate) mod runtime {
     use std::{
         ffi::OsStr,
         fs::File,
-        io::{Read, Write},
+        io::{Read, Seek, SeekFrom, Write},
+        path::Path,
         process::ExitCode,
     };
 
@@ -198,9 +281,74 @@ pub(crate) mod runtime {
         Ok(())
     }
 
+    // This checks the two signatures only. Reads and seeks are OS observations.
+    fn image(path: &Path) -> Result<()> {
+        let mut file = File::open(path).map_err(|e| io_message(&e, path))?;
+        let mut header = [0u8; 64];
+        let mut signature = [0u8; 4];
+        if file.read_exact(&mut header).is_ok()
+            && pe_offset(&header).is_some_and(|offset| {
+                file.seek(SeekFrom::Start(offset)).is_ok()
+                    && file.read_exact(&mut signature).is_ok()
+                    && pe_signature(&signature)
+            })
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Bad IL format. The format of the file '{}' is invalid.",
+            path.display()
+        )
+        .into())
+    }
+
+    fn check_producer() -> Result<()> {
+        let Some(path) = optional("STRATALINT_LEAN_PRODUCER_DLL") else {
+            return Ok(());
+        };
+        if !producer_path(path.is_absolute(), path.is_file()) {
+            return Err("candidate Lean producer must be an existing absolute path".into());
+        }
+        let dll = path.canonicalize().map_err(|e| io_message(&e, &path))?;
+        let config = dll.with_extension("runtimeconfig.json");
+        let policy = dll.with_file_name(format!(
+            "{}hostpolicy.{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_EXTENSION
+        ));
+        let runtime: Value = if config.is_file() {
+            let bytes = std::fs::read(&config).map_err(|e| io_message(&e, &config))?;
+            serde_json::from_slice(&bytes)?
+        } else {
+            Value::Null
+        };
+        let options = &runtime["runtimeOptions"];
+        if !producer_layout(
+            options["framework"].is_object(),
+            options["frameworks"].is_array(),
+            policy.is_file(),
+        ) {
+            return Err(format!(
+                "{} was not found and {} is unavailable",
+                config.display(),
+                policy.display()
+            )
+            .into());
+        }
+        let images = [
+            dll.clone(),
+            dll.with_file_name("StrataLint.Engine.dll"),
+            dll.with_file_name("StrataLint.Engineering.dll"),
+            dll.with_file_name("StrataLint.Runtime.dll"),
+            dll.with_file_name("Trureturing.Truth.dll"),
+        ];
+        check_images(|i| image(&images[i]))
+    }
+
     fn prepare(root: &OsStr) -> Result<()> {
         std::env::set_current_dir(root)?;
         let inputs = inspector_inputs()?;
+        check_producer()?;
         let snapshot = workspace(&[])?;
         let utilities = snapshot["utilities"]
             .as_object()

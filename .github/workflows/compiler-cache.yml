@@ -75,7 +75,10 @@ jobs:
           cmp target/release/trureturing-report-companion "$REPORT_COMPANION"
           cp target/release/trureturing-report-companion.d "$stage/"
           shasum -a 256 "$REPORT_COMPANION"
-          cargo test --locked --test publication -- --ignored --exact installed_report_companion
+          set -o pipefail
+          cargo test --locked --test publication -- --ignored --exact installed_report_companion \
+            | tee "$RUNNER_TEMP/installed-report-test.log"
+          grep -Fqx 'test installed_report_companion ... ok' "$RUNNER_TEMP/installed-report-test.log"
           cargo test --locked --test compiler_checkout -- --report-companion "$REPORT_COMPANION"
           tar -czf "$RUNNER_TEMP/report-companion.tar.gz" -C "$stage" SOURCE_COMMIT trureturing-compiler-publication trureturing-report-companion.d
       - name: Verify the production compiler and report entry points

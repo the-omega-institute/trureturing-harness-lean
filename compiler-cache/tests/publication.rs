@@ -516,11 +516,27 @@ fn reject_compiler_operations(program: &str) {
         &["confirm-report", "unused"],
         &["report-utility-workspace", "--targets", "A"],
     ] {
-        let out = Command::new(program)
+        use std::time::{Duration, Instant};
+        let mut child = Command::new(program)
             .env_clear()
             .args(args)
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        // Leave the pipe open without supplying a request or EOF.
+        let _writer = child.stdin.take().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("companion did not reject {args:?} with stdin open");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
         assert_eq!(out.stderr, format!("{USAGE}\n").as_bytes(), "{args:?}");

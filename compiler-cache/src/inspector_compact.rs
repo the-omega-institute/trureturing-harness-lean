@@ -393,50 +393,16 @@ pub(crate) mod runtime {
         })
     }
 
-    // Decode keys before sorting. The raw value retains the exact spelling
-    // of every number, even inside an unordered object.
-    struct Fields<'a>(BTreeMap<String, &'a RawValue>);
-    impl<'de> serde::Deserialize<'de> for Fields<'de> {
-        fn deserialize<D: serde::Deserializer<'de>>(
-            decoder: D,
-        ) -> std::result::Result<Self, D::Error> {
-            struct Visitor;
-            impl<'de> serde::de::Visitor<'de> for Visitor {
-                type Value = Fields<'de>;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("template object")
-                }
-                fn visit_map<M: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: M,
-                ) -> std::result::Result<Self::Value, M::Error> {
-                    let mut fields = BTreeMap::new();
-                    while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
-                        if fields.insert(key.clone(), value).is_some() {
-                            return Err(serde::de::Error::custom(format!(
-                                "duplicate JSON field: {key}"
-                            )));
-                        }
-                    }
-                    Ok(Fields(fields))
-                }
-            }
-            decoder.deserialize_map(Visitor)
-        }
-    }
-
+    // The spool decoder has rejected duplicates in wire order. Only now
+    // sort decoded keys and encode each original numeric token.
     fn item(raw: &RawValue, depth: usize, out: &mut Vec<u8>) -> Result<()> {
         let text = raw.get();
         match text.as_bytes()[0] {
             b'{' | b'[' if depth >= 128 => return Err("recursion limit exceeded".into()),
             b'{' => {
-                let fields = serde_json::from_str::<Fields>(text).map_err(|e| {
-                    let msg = e.to_string();
-                    msg.rsplit_once(" at line ")
-                        .map_or(msg.clone(), |(m, _)| m.to_owned())
-                })?;
+                let fields: BTreeMap<String, &RawValue> = serde_json::from_str(text)?;
                 out.push(b'{');
-                for (i, (key, value)) in fields.0.into_iter().enumerate() {
+                for (i, (key, value)) in fields.into_iter().enumerate() {
                     if i > 0 {
                         out.extend_from_slice(b", ")
                     }
@@ -463,9 +429,6 @@ pub(crate) mod runtime {
                         .ok_or("nonfinite report number")?;
                     encode(&Value::Number(n), &[], out)?;
                 } else {
-                    if text.trim_start_matches('-').len() > 4300 {
-                        return Err("invalid template integer".into());
-                    }
                     out.extend_from_slice(if text == "-0" { b"0" } else { text.as_bytes() });
                 }
             }

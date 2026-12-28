@@ -205,6 +205,9 @@ pub mod runtime {
             found: &mut BTreeSet<String>,
             batch: bool,
         ) -> Result<()> {
+            // Batch follows the issued directory walker: finish the current
+            // file list before considering any errors in child directories.
+            let mut children = Vec::new();
             for entry in Dir::read_from(dir)? {
                 let entry = entry?;
                 let name = entry.file_name().to_str()?;
@@ -221,8 +224,12 @@ pub mod runtime {
                 };
                 if kind == FileType::Directory {
                     if !self.excluded(&format!("{path}/"))? {
-                        let next = File::from(fs::openat(dir, name, DIRECTORY, Mode::empty())?);
-                        self.walk(&next, &path, pattern, found, batch)?;
+                        if batch {
+                            children.push((name.to_owned(), path));
+                        } else {
+                            let next = File::from(fs::openat(dir, name, DIRECTORY, Mode::empty())?);
+                            self.walk(&next, &path, pattern, found, batch)?;
+                        }
                     }
                 } else if matches_glob(pattern, &path)? && !self.excluded(&path)? {
                     let link = kind == FileType::Symlink;
@@ -234,6 +241,13 @@ pub mod runtime {
                     if !skip_link(batch, true, link, directory) {
                         add(found, path, kind, batch)?;
                     }
+                }
+            }
+            for (name, path) in children {
+                match fs::openat(dir, name, DIRECTORY, Mode::empty()) {
+                    Ok(next) => self.walk(&File::from(next), &path, pattern, found, batch)?,
+                    Err(Errno::NOENT) => continue,
+                    Err(e) => return Err(e.into()),
                 }
             }
             Ok(())

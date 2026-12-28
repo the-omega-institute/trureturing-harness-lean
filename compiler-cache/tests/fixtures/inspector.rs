@@ -79,7 +79,11 @@ pub(super) fn inspector(args: &[&str]) {
         for i in 0..2 {
             let id = 2 * rows.len() + i;
             let material = format!("{id}.statement{}", if i == 0 { "" } else { ".gz" });
-            let data: &[u8] = if mode == "utf8" { b"\xff" } else { b"Nat" };
+            let data: &[u8] = if matches!(mode.as_str(), "utf8" | "combined") {
+                b"\xff"
+            } else {
+                b"Nat"
+            };
             let path = spool.join(&material);
             if i == 0 {
                 fs::write(path, data).unwrap()
@@ -127,16 +131,24 @@ pub(super) fn inspector(args: &[&str]) {
         }
     }
     let mut bytes = serde_json::to_vec(&json!({"schema":SPOOL,"modules":rows})).unwrap();
-    if matches!(mode.as_str(), "wide" | "huge" | "overflow" | "duplicate") {
+    if matches!(
+        mode.as_str(),
+        "wide" | "huge" | "overflow" | "duplicate" | "nested" | "combined" | "siblings"
+    ) {
         let token = match mode.as_str() {
             "wide" => "18446744073709551617".to_owned(),
             "huge" => "9".repeat(4300),
-            "duplicate" => r#"{"x":1,"\u0078":2}"#.to_owned(),
+            "nested" => r#"{"x":1,"x":{"a":1,"\u0061":2}}"#.to_owned(),
+            "siblings" => format!(
+                r#"{{"z":[{},{{"x":1,"x":2}}],"a":{{"y":1,"y":2}}}}"#,
+                "9".repeat(4300)
+            ),
+            "combined" | "duplicate" => r#"{"x":1,"\u0078":2}"#.to_owned(),
             _ => "9".repeat(4301),
         };
         let raw = String::from_utf8(bytes).unwrap();
         let field = format!(
-            r#""information_templates":{{"records":[{{"z":{token},"a":["12",0.25,-0]}}],"schema_version":1,"registered":[],"inventory":[]}},"module":"Z""#
+            r#""information_templates":{{"records":[{{"z":{token},"a":["12",0.25,-0,1.00000000000000011102230246251565404236316680908203125]}}],"schema_version":1,"registered":[],"inventory":[]}},"module":"Z""#
         );
         bytes = raw.replace(r#""module":"Z""#, &field).into_bytes();
     }
@@ -369,7 +381,7 @@ pub(super) fn exercise() {
         let mut raw = String::new();
         use std::io::Read;
         zip.by_name(RAW).unwrap().read_to_string(&mut raw).unwrap();
-        let expected = format!(r#""records": [{{"a": ["12", 0.25, 0], "z": {token}}}]"#);
+        let expected = format!(r#""records": [{{"a": ["12", 0.25, 0, 1.0], "z": {token}}}]"#);
         assert!(raw.contains(&expected), "{raw}");
         let origin: Value =
             serde_json::from_reader(zip.by_name("raw-lean-report.json.provenance.json").unwrap())
@@ -378,6 +390,9 @@ pub(super) fn exercise() {
     }
     let old = fs::read(pending("Z")).unwrap();
     for (mode, why) in [
+        ("combined", "duplicate JSON field: x"),
+        ("nested", "duplicate JSON field: a"),
+        ("siblings", "duplicate JSON field: x"),
         ("duplicate", "duplicate JSON field: x"),
         ("overflow", "invalid template integer"),
     ] {
@@ -396,7 +411,13 @@ pub(super) fn exercise() {
         d.file(source, config.to_string());
         run(&[&z], "100", "ok", 0);
     }
-    for pattern in ["dir/link.cfg", "dir/link.*", "dir/alias.cfg"] {
+    symlink("missing", root.join("dir/sub/link.cfg")).unwrap();
+    for pattern in [
+        "dir/link.cfg",
+        "dir/link.*",
+        "dir/alias.cfg",
+        "dir/**/*.cfg",
+    ] {
         config["config_inputs"]["include"] = json!([{"pattern":pattern,"optional":true}]);
         d.file(source, config.to_string());
         let link = if pattern.contains("alias") {
@@ -482,6 +503,62 @@ pub(super) fn exercise() {
             assert_eq!(fs::read(pending("Z")).unwrap(), prior);
         }
     }
+    // An unsplit group publishes rows as they arrive. Lake still owns
+    // promotion, even when the final row is missing or activity logging fails.
+    run(&[], "0", "ok", 0);
+    assert_eq!(calls(), "");
+    fs::write(pending("A"), "first").unwrap();
+    fs::write(pending("Z"), "second").unwrap();
+    expect(
+        run(&[&z, &a], "100", "short", 1),
+        "incomplete native inspection batch",
+    );
+    assert_eq!(verify(&pending("A"), "A", &exe), fingerprint);
+    assert_eq!(fs::read(pending("Z")).unwrap(), b"second");
+    d.file("Z.json.sources.json", r#"["Z.lean","unknown.lean"]"#);
+    expect(
+        run(&[&z], "100", "ok", 1),
+        "unregistered native dependency sources: unknown.lean",
+    );
+    assert_eq!(calls(), "");
+    assert_eq!(fs::read(pending("Z")).unwrap(), b"second");
+    d.file("Z.json.sources.json", r#"["Z.lean","A.lean","Z.lean"]"#);
+    let request = d.file("batch.json", json!([["produce", z]]).to_string());
+    let work = d.file("module-work", "");
+    let activity = root.join("activity");
+    fs::create_dir(&activity).unwrap();
+    for success in [false, true] {
+        let out = command(&d, "inspector-batch")
+            .arg(&request)
+            .env("INSPECTION", "ok")
+            .env("STRATALINT_INSPECTOR_ACTIVITY", &activity)
+            .env("STRATALINT_INSPECTOR_MODULE_WORK", &work)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if success { 0 } else { 1 }),
+            "{out:?}"
+        );
+        assert_eq!(verify(&pending("Z"), "Z", &exe), fingerprint);
+        assert!(!state.join("Z.zip").exists());
+        if success {
+            assert_eq!(
+                fs::read_to_string(&activity).unwrap(),
+                "{\"kind\": \"extract\", \"count\": 1}\n"
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("/activity"),
+                "{out:?}"
+            );
+            fs::remove_dir(&activity).unwrap();
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(work).unwrap(),
+        "{\"operation\": \"extract\", \"module\": \"Z\"}\n".repeat(2)
+    );
     let obligation = json!({"claimGid":"g","claimSourcePath":"A.lean","claimSourceSha256":format!("sha256:{}",hash("A")),"resultGid":"r"});
     d.file(
         "Z.json",

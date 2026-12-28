@@ -18,6 +18,14 @@ fn accept_field(seen: (bool, bool), modules: bool) -> Option<(bool, bool)> {
     }
 }
 
+// CPython limits the decimal digit count, excluding a leading minus.
+#[cfg_attr(verus_keep_ghost,verus_spec(valid => ensures
+    valid == (fraction || digits <= 4300)
+))]
+fn template_number(fraction: bool, digits: usize) -> bool {
+    fraction || digits <= 4300
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::accept_field;
@@ -98,8 +106,45 @@ pub(crate) mod runtime {
         pub lists: Option<[&'a RawValue; 3]>,
     }
 
-    // The callback borrows this one row until its pending ZIP is written.
-    // Leave the list brackets in the projection so schema errors still fail.
+    // Serde has already established token boundaries in this RawValue.
+    // Mask just numbers for the duplicate-key pass. Preserve every container
+    // and key, including escaped spellings, in their original input order.
+    fn project_numbers(bytes: &mut [u8]) -> Result<()> {
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    let mut string =
+                        Deserializer::from_slice(&bytes[i..]).into_iter::<IgnoredAny>();
+                    string.next().ok_or(TRUNCATED)??;
+                    i += string.byte_offset();
+                }
+                b'-' | b'0'..=b'9' => {
+                    let start = i;
+                    while i < bytes.len()
+                        && matches!(bytes[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                    {
+                        i += 1;
+                    }
+                    let token = std::str::from_utf8(&bytes[start..i])?;
+                    let fraction = token.contains(['e', 'E', '.']);
+                    if !super::template_number(fraction, token.trim_start_matches('-').len()) {
+                        return Err("invalid template integer".into());
+                    }
+                    if fraction && !token.parse::<f64>()?.is_finite() {
+                        return Err("nonfinite report number".into());
+                    }
+                    bytes[start] = b'0';
+                    bytes[start + 1..i].fill(b' ');
+                }
+                _ => i += 1,
+            }
+        }
+        Ok(())
+    }
+
+    // Borrow the actual lists until publication. Check all object closures
+    // before handing a row to the material reader, then drop the masked data.
     fn decode_row(bytes: &[u8]) -> Result<Row<'_>> {
         let lists = serde_json::from_slice::<Module>(bytes)
             .ok()
@@ -120,22 +165,24 @@ pub(crate) mod runtime {
         if !lists.iter().all(|array| array.get().starts_with('[')) {
             return plain();
         }
-        // Each RawValue is a distinct, complete slice borrowed by serde_json
-        // from this buffer. The wire order may differ from canonical order.
-        let mut spans = lists.map(|raw| {
-            let start = raw.get().as_ptr().addr() - bytes.as_ptr().addr();
-            (start + 1, start + raw.get().len() - 1)
-        });
-        spans.sort_unstable();
-        let mut projected = Vec::new();
-        let mut pos = 0;
-        for (start, end) in spans {
-            projected.extend_from_slice(&bytes[pos..start]);
-            pos = end;
+        let mut projected = bytes.to_owned();
+        for list in lists {
+            let start = list.get().as_ptr().addr() - bytes.as_ptr().addr();
+            project_numbers(&mut projected[start..start + list.get().len()])?;
         }
-        projected.extend_from_slice(&bytes[pos..]);
+        let mut value = decode(&projected, true)?;
+        if let Some(fields) = value
+            .get_mut("information_templates")
+            .and_then(Value::as_object_mut)
+        {
+            for key in ["inventory", "records", "registered"] {
+                if let Some(array) = fields.get_mut(key).and_then(Value::as_array_mut) {
+                    *array = Vec::new();
+                }
+            }
+        }
         Ok(Row {
-            value: decode(&projected, true)?,
+            value,
             lists: Some(lists),
         })
     }

@@ -735,6 +735,11 @@ fn request<T: DeserializeOwned>() -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
+        [command] if command == "report-observed-receipts" => {
+            let (units, entries, physical) = request()?;
+            let rows = compiler_receipts::runtime::observed(units, entries, physical)?;
+            compiler_receipts::observed_response(rows).or_else(unsupported)
+        }
         [command, source] if command == "follow-compiler-plan" => {
             Ok(report_follow::runtime::follow(source, io::stdin().lock())?)
         }

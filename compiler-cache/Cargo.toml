@@ -24,7 +24,6 @@ tar = { version = "0.4", default-features = false }
 toml = "0.8"
 unicode-general-category = "1"
 
-[dev-dependencies]
 libc = "0.2"
 
 [[test]]

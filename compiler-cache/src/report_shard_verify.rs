@@ -36,9 +36,9 @@ pub(crate) mod runtime {
         native::{DirectoryError, Input},
     };
     use crate::policy::lowercase_hex;
-    const RAW: &str = "raw-lean-report.json";
-    const MATERIALS: &str = "raw-lean-report.json.materials.zip";
-    const ORIGIN: &str = "raw-lean-report.json.provenance.json";
+    pub(crate) const RAW: &str = "raw-lean-report.json";
+    pub(crate) const MATERIALS: &str = "raw-lean-report.json.materials.zip";
+    pub(crate) const ORIGIN: &str = "raw-lean-report.json.provenance.json";
     use crate::{inspector_material, inspector_rows};
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
@@ -120,7 +120,7 @@ pub(crate) mod runtime {
         }
     }
 
-    fn read_json(bytes: &[u8]) -> Result<Value> {
+    pub(crate) fn read_json(bytes: &[u8]) -> Result<Value> {
         crate::sparse_manifest::runtime::decode(bytes).map_err(|error| {
             let message = error.to_string();
             if let Some((field, _)) = message.rsplit_once(": duplicate JSON field at line ") {
@@ -137,7 +137,7 @@ pub(crate) mod runtime {
         })
     }
 
-    fn digest(path: &Path) -> Result<String> {
+    pub(crate) fn digest(path: &Path) -> Result<String> {
         let file = File::open(path).map_err(|e| FileError::reading(e, path))?;
         crate::source_graph::runtime::digest(file)
     }
@@ -558,28 +558,39 @@ pub(crate) mod runtime {
 
     use inspector_rows::OriginError;
 
-    fn origin_projection(raw: &[u8], origin: &[u8], row: &Value) -> Result<Value> {
+    pub(crate) fn check_materials(path: &Path, name: &str, row: &Value) -> Result<()> {
+        Bundle::open(File::open(path)?, name, false)?.materials(name, row)
+    }
+
+    pub(crate) fn projection(path: &Path, name: &str) -> Result<Value> {
+        let value = read_json(&read(path)?)?;
+        inspector_rows::check_projection(&value, &Value::String(name.to_owned()), true)
+            .map_err(|e| origin_error(name, e))?;
+        Ok(value)
+    }
+
+    fn origin_error(name: &str, error: OriginError) -> Box<dyn std::error::Error> {
+        match error {
+            OriginError::Fields => "module production origin has unexpected fields".into(),
+            OriginError::ProjectionFields => "judge input projection has unexpected fields".into(),
+            OriginError::Projection => {
+                format!("contract.discovery:invalid_projection:{name}").into()
+            }
+            OriginError::EntryFields => "judge input projection entry has unexpected fields".into(),
+            OriginError::Entry => {
+                format!("contract.discovery:invalid_projection_entry:{name}").into()
+            }
+            OriginError::Binding => "invalid or incompatible module production origin".into(),
+        }
+    }
+
+    pub(crate) fn origin_projection(raw: &[u8], origin: &[u8], row: &Value) -> Result<Value> {
         let mut record = read_json(origin)?;
         let name = row["module"]
             .as_str()
             .ok_or("invalid or duplicate module/source binding")?;
         if let Err(error) = inspector_rows::check_origin(&record, &row["module"], raw) {
-            return Err(match error {
-                OriginError::Fields => "module production origin has unexpected fields".into(),
-                OriginError::ProjectionFields => {
-                    "judge input projection has unexpected fields".into()
-                }
-                OriginError::Projection => {
-                    format!("contract.discovery:invalid_projection:{name}").into()
-                }
-                OriginError::EntryFields => {
-                    "judge input projection entry has unexpected fields".into()
-                }
-                OriginError::Entry => {
-                    format!("contract.discovery:invalid_projection_entry:{name}").into()
-                }
-                OriginError::Binding => "invalid or incompatible module production origin".into(),
-            });
+            return Err(origin_error(name, error));
         }
         Ok(record["input_projection"].take())
     }

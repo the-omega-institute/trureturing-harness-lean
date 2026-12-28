@@ -3,6 +3,8 @@
 //! Exercise the publication binary with a private PATH containing only Rust mocks.
 #[path = "fixtures/checkout.rs"]
 mod fixture_dir;
+#[path = "fixtures/inspector.rs"]
+mod inspector;
 #[path = "fixtures/worker.rs"]
 mod worker;
 
@@ -2811,6 +2813,7 @@ fn main() {
     let argv: Vec<_> = env::args().collect();
     let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
     match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
+        "inspector" => inspector::inspector(&args),
         "git" => git(&args),
         "lean" => lean(&args),
         "node" => node(&args),
@@ -2844,6 +2847,7 @@ fn main() {
             module_inventory();
             report_registry_inputs();
             inspector_prepare();
+            inspector::exercise();
             capture_report_workspace();
             checkout_report_targets();
             plan_report_checkout();

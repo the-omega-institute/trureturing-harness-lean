@@ -260,7 +260,7 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == (expected@ == actual@)))]
-fn equal_bytes(expected: &[u8], actual: &[u8]) -> bool {
+pub(crate) fn equal_bytes(expected: &[u8], actual: &[u8]) -> bool {
     if expected.len() != actual.len() {
         return false;
     }
@@ -713,23 +713,13 @@ mod runtime {
         })
     }
 
-    pub(crate) fn check_origin(
-        origin: &Value,
+    pub(crate) fn check_projection(
+        projection: &Value,
         name: &Value,
-        raw: &[u8],
+        origin_fields: bool,
     ) -> std::result::Result<(), super::OriginError> {
-        let projection = &origin["input_projection"];
         let inputs = projection_header(
-            exact(
-                origin,
-                &[
-                    "module",
-                    "report_sha256",
-                    "input_projection",
-                    "producer_sources_sha256",
-                    "inspector_executable_sha256",
-                ],
-            ),
+            origin_fields,
             exact(projection, &["schema", "module", "inputs"]),
             projection["schema"] == PROJECTION,
             &projection["module"] == name,
@@ -750,7 +740,28 @@ mod runtime {
                 fresh: seen.insert(key),
             };
             (seen, facts)
-        })?;
+        })
+    }
+
+    pub(crate) fn check_origin(
+        origin: &Value,
+        name: &Value,
+        raw: &[u8],
+    ) -> std::result::Result<(), super::OriginError> {
+        check_projection(
+            &origin["input_projection"],
+            name,
+            exact(
+                origin,
+                &[
+                    "module",
+                    "report_sha256",
+                    "input_projection",
+                    "producer_sources_sha256",
+                    "inspector_executable_sha256",
+                ],
+            ),
+        )?;
         if !bound_origin(
             &origin["module"] == name,
             origin["report_sha256"] == format!("{:x}", Sha256::digest(raw)),

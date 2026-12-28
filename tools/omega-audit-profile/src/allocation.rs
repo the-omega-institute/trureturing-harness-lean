@@ -11,7 +11,6 @@ use std::{fmt, io};
 const MINIMUM_BATCH_SIZE: usize = 8;
 const AUDIT_WAVE: usize = 2;
 const DISPLACED_STAGE: u8 = 2;
-const STRICT_AUDIT_STAGE_MINIMUM: usize = 60;
 
 #[derive(Serialize)]
 struct Request {
@@ -95,7 +94,11 @@ fn schedule(request: &Request) -> Result<BTreeMap<String, Share>> {
         return Err(format!("compute allowance allocation failed ({})", result.status).into());
     }
     sent?;
-    let mut decoder = serde_json::Deserializer::from_slice(&result.stdout);
+    decode_shares(&result.stdout)
+}
+
+fn decode_shares(bytes: &[u8]) -> Result<BTreeMap<String, Share>> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let shares = serde::Deserializer::deserialize_map(&mut decoder, ShareMap)?;
     decoder.end()?;
     Ok(shares)
@@ -139,7 +142,7 @@ fn independent_batches(
 }
 
 fn is_strict_audit_batch(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<bool> {
-    if keys.len() < STRICT_AUDIT_STAGE_MINIMUM {
+    if !policy::large_group(keys.len()) {
         return Ok(false);
     }
     for key in keys {
@@ -154,15 +157,56 @@ fn is_strict_audit_batch(keys: &[String], units: &BTreeMap<String, Box<RawValue>
     Ok(true)
 }
 
+// The worker compares direct consumers together by backend. Strict comparisons
+// split again when a nonempty foundation is required. Basis-only rows carry
+// no client, and an owner imported by a client is not itself another client.
+fn mixed_work(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<bool> {
+    let mut hosted = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut strict = BTreeSet::new();
+    let mut compile = false;
+    for key in keys {
+        let row = units
+            .get(key)
+            .ok_or_else(|| format!("unknown unit {key}"))?;
+        match serde_json::from_str::<Unit>(row.get())? {
+            Unit::Compile => compile = true,
+            Unit::Audit(audit) if !audit.basis_only => {
+                if audit.comparisons.iter().any(|side| side == "strict") {
+                    strict.insert((audit.backend.clone(), !audit.basis.is_empty()));
+                }
+                if audit.comparisons.iter().any(|side| side == "hosted") {
+                    hosted
+                        .entry(audit.backend)
+                        .or_default()
+                        .insert(audit.module);
+                }
+            }
+            _ => (),
+        }
+    }
+    let clients = hosted.values().map(BTreeSet::len).max().unwrap_or(0);
+    Ok(policy::mixed_work(clients, compile, strict.len()))
+}
+
 pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
     let remaining = remaining.parse::<f64>()?;
     if !policy::admitted_allowance(remaining.to_bits()) {
         return Err("no valid Omega compute allowance remaining".into());
     }
     let waves: Vec<Vec<Vec<String>>> = serde_json::from_reader(io::stdin().lock())?;
+    let assignments = allocate(dag, remaining, waves, schedule)?;
+    write_assignments(&assignments)
+}
+
+fn allocate(
+    dag: Dag,
+    remaining: f64,
+    waves: Vec<Vec<Vec<String>>>,
+    schedule: impl FnOnce(&Request) -> Result<BTreeMap<String, Share>>,
+) -> Result<Vec<(String, Assignment)>> {
     let mut assignments = Vec::new();
     if waves.iter().all(Vec::is_empty) {
-        return write_assignments(&assignments);
+        return Ok(assignments);
     }
     let mut request = Request {
         seconds: remaining.floor() as u32,
@@ -229,11 +273,17 @@ pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
             )
             .ok_or_else(|| format!("invalid allowance or stage for {}", batch.id))?;
             has_deferred |= share.deferred;
+            let independent = independent.contains(&slot);
+            let mixed = share.stage == 2
+                && independent
+                && !strict.is_empty()
+                && mixed_work(&keys, &dag.units)?;
             let stage = policy::return_order(
                 share.stage,
                 strict.contains(&slot),
                 !strict.is_empty(),
-                independent.contains(&slot),
+                independent,
+                mixed,
             );
             assignments.push((
                 batch.id,
@@ -253,7 +303,7 @@ pub(super) fn run(dag: Dag, remaining: &str) -> Result<()> {
     if unassigned != 0 {
         return Err(format!("allocator left {unassigned} seconds unassigned").into());
     }
-    write_assignments(&assignments)
+    Ok(assignments)
 }
 
 fn write_assignments(assignments: &[(String, Assignment)]) -> Result<()> {
@@ -265,3 +315,9 @@ fn write_assignments(assignments: &[(String, Assignment)]) -> Result<()> {
     object.end()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod mixed;
+
+#[cfg(test)]
+mod tests;

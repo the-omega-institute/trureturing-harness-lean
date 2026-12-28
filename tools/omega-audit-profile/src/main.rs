@@ -1,11 +1,11 @@
 mod allocation;
 mod policy;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs, io,
+    env, fs,
     process::ExitCode,
 };
 
@@ -23,6 +23,7 @@ struct Dag {
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Unit {
     Audit(Audit),
+    Compile,
     #[serde(other)]
     Other,
 }
@@ -40,7 +41,6 @@ struct Audit {
     comparisons: Vec<String>,
 }
 
-#[derive(Serialize)]
 struct Profile {
     load: usize,
     audit_stage: u8,
@@ -114,7 +114,7 @@ fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<P
             .ok_or_else(|| format!("unknown unit {key}"))?;
         match serde_json::from_str(row.get())? {
             Unit::Audit(audit) => audits.push(audit),
-            Unit::Other => (),
+            Unit::Compile | Unit::Other => (),
         }
     }
     let (load, audit_stage) = audit_load(&audits)?;
@@ -153,30 +153,19 @@ fn profile(keys: &[String], units: &BTreeMap<String, Box<RawValue>>) -> Result<P
 
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let first = args.next().ok_or("expected a plan path")?;
-    if first == "allocate" {
-        let path = args.next().ok_or("expected a plan path")?;
-        let seconds = args.next().ok_or("expected the remaining allowance")?;
-        if args.next().is_some() {
-            return Err("expected allocate PLAN REMAINING".into());
-        }
-        let plan: Plan = serde_json::from_slice(&fs::read(path)?)?;
-        return allocation::run(
-            plan.compiler_dag,
-            seconds.to_str().ok_or("invalid allowance")?,
-        );
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("allocate")) {
+        return Err("expected allocate PLAN REMAINING".into());
     }
+    let path = args.next().ok_or("expected a plan path")?;
+    let seconds = args.next().ok_or("expected the remaining allowance")?;
     if args.next().is_some() {
-        return Err("expected one plan path and an array of batches on stdin".into());
+        return Err("expected allocate PLAN REMAINING".into());
     }
-    let plan: Plan = serde_json::from_slice(&fs::read(first)?)?;
-    let batches: Vec<Vec<String>> = serde_json::from_reader(io::stdin().lock())?;
-    let profiles = batches
-        .iter()
-        .map(|keys| profile(keys, &plan.compiler_dag.units))
-        .collect::<Result<Vec<_>>>()?;
-    serde_json::to_writer(io::stdout().lock(), &profiles)?;
-    Ok(())
+    let plan: Plan = serde_json::from_slice(&fs::read(path)?)?;
+    allocation::run(
+        plan.compiler_dag,
+        seconds.to_str().ok_or("invalid allowance")?,
+    )
 }
 
 fn main() -> ExitCode {

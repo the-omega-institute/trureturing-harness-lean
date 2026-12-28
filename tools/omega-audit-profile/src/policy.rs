@@ -61,17 +61,39 @@ pub fn accept_share(
     }
 }
 
-// A strict-only batch reports no hosted cost, so its share can be far below its need.
-// It runs last and an independent large peer moves up, which returns that peer's unused time first.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (size >= 60),))]
+pub fn large_group(size: usize) -> bool {
+    size >= 60
+}
+
+// A wide hosted comparison can share its time with compilation or several
+// strict comparisons. Keep that work eligible for returned time.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    strict_only ==> result == 2,
-    !strict_only && stage == 2 && wave_has_strict && independent ==> result == 1,
-    !strict_only && !(stage == 2 && wave_has_strict && independent) ==> result == stage,
+    result == (clients >= 60 && (compile || strict_groups >= 2)),
 ))]
-pub fn return_order(stage: u8, strict_only: bool, wave_has_strict: bool, independent: bool) -> u8 {
-    if strict_only {
+pub fn mixed_work(clients: usize, compile: bool, strict_groups: usize) -> bool {
+    large_group(clients) && (compile || strict_groups > 1)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    !independent ==> result == stage,
+    independent && strict_only ==> result == 2,
+    !strict_only && (mixed || !wave_has_strict || stage != 2) ==> result == stage,
+    independent && !strict_only && stage == 2 && wave_has_strict && !mixed ==> result == 1,
+    stage <= 2 ==> result <= 2,
+))]
+pub fn return_order(
+    stage: u8,
+    strict_only: bool,
+    wave_has_strict: bool,
+    independent: bool,
+    mixed: bool,
+) -> u8 {
+    if !independent {
+        stage
+    } else if strict_only {
         2
-    } else if stage == 2 && wave_has_strict && independent {
+    } else if stage == 2 && wave_has_strict && !mixed {
         1
     } else {
         stage

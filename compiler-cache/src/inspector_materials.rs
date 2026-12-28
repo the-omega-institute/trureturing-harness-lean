@@ -114,7 +114,7 @@ pub(crate) mod runtime {
     use crate::observer_io::{close_file, ready};
     use flate2::{Compression, GzBuilder};
     use std::{
-        ffi::OsStr,
+        ffi::{OsStr, OsString},
         fs::{self, File},
         io::{self, BufRead, Read, Write},
         os::{
@@ -234,12 +234,18 @@ pub(crate) mod runtime {
         fstat(input).is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)
     }
 
-    pub(crate) fn run(spool: &OsStr) -> ExitCode {
+    pub(crate) fn run(args: &[OsString]) -> ExitCode {
         let stdin = io::stdin();
         if directory_input(&stdin) {
             eprintln!("lean-report-materials: <stdin> is a directory, cannot continue");
             return ExitCode::FAILURE;
         }
+        let Ok(spool) = crate::report_command::single(args) else {
+            eprintln!(
+                "usage: materials.py compact SPOOL_REPORT SPOOL_DIR OUTPUT | stream SPOOL_DIR"
+            );
+            return ExitCode::from(2);
+        };
         let stdout = io::stdout().lock();
         let result = crate::observer_io::catch_file_limit().and_then(|()| {
             stream(

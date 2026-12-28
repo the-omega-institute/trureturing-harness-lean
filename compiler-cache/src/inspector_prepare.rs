@@ -145,10 +145,11 @@ fn check_images<E, F: Fn(usize) -> Result<(), E>>(check: F) -> Result<(), E> {
 pub(crate) mod runtime {
     use super::*;
     use crate::{
-        inspector_child::optional,
+        inspector_child::{optional, phase_with},
         inspector_rows::canonical_bytes,
         observer_io::{catch_file_limit, close_file, ready},
         publication_policy::equal_bytes,
+        report_command::runtime::operand,
         report_glob::matches_glob,
         report_selection::runtime::{Inputs, directory, inspector_inputs},
         report_shard_verify::runtime::io_message,
@@ -161,7 +162,7 @@ pub(crate) mod runtime {
     };
     use serde_json::{Map, Value, json};
     use std::{
-        ffi::OsStr,
+        ffi::OsString,
         fs::File,
         io::{Read, Seek, SeekFrom, Write},
         path::Path,
@@ -308,14 +309,8 @@ pub(crate) mod runtime {
         .into())
     }
 
-    fn check_producer() -> Result<()> {
-        let Some(path) = optional("STRATALINT_LEAN_PRODUCER_DLL") else {
-            return Ok(());
-        };
-        if !producer_path(path.is_absolute(), path.is_file()) {
-            return Err("candidate Lean producer must be an existing absolute path".into());
-        }
-        let dll = path.canonicalize().map_err(|e| io_message(&e, &path))?;
+    fn check_producer(path: &Path) -> Result<()> {
+        let dll = path.canonicalize().map_err(|e| io_message(&e, path))?;
         let config = dll.with_extension("runtimeconfig.json");
         let policy = dll.with_file_name(format!(
             "{}hostpolicy.{}",
@@ -351,24 +346,43 @@ pub(crate) mod runtime {
         check_images(|i| image(&images[i]))
     }
 
-    fn prepare(root: &OsStr) -> Result<()> {
-        std::env::set_current_dir(root)?;
-        let inputs = inspector_inputs()?;
-        check_producer()?;
-        let snapshot = workspace(&[])?;
-        let utilities = snapshot["utilities"]
-            .as_object()
-            .ok_or("invalid utility inventory")?;
-        let root = File::open(".")?;
-        validate(&root, utilities)?;
-        catch_file_limit()?;
-        let dir = state(root)?;
-        write_changed(&dir, "report-format", b"stratalint-raw-lean-report-v4\n")?;
-        write_changed(&dir, "module-inputs.json", &table(inputs, utilities)?)
+    fn prepare(args: &[OsString], log: Option<&Path>) -> Result<()> {
+        let root = Path::new(operand(args, "prepare", "root")?);
+        std::env::set_current_dir(root).map_err(|e| io_message(&e, root))?;
+        let inputs = phase_with(log, "native-input-selection", "", inspector_inputs)?;
+        let producer = optional("STRATALINT_LEAN_PRODUCER_DLL");
+        if let Some(path) = &producer {
+            if !producer_path(path.is_absolute(), path.is_file()) {
+                return Err("candidate Lean producer must be an existing absolute path".into());
+            }
+        }
+        let snapshot = phase_with(log, "native-utility-input", "", || {
+            if let Some(path) = producer {
+                check_producer(&path)?;
+            }
+            workspace(&[])
+        })?;
+        phase_with(log, "native-input-files", "", || {
+            let utilities = snapshot["utilities"]
+                .as_object()
+                .ok_or("invalid utility inventory")?;
+            let root = File::open(".")?;
+            validate(&root, utilities)?;
+            catch_file_limit()?;
+            let dir = state(root)?;
+            write_changed(&dir, "report-format", b"stratalint-raw-lean-report-v4\n")?;
+            write_changed(&dir, "module-inputs.json", &table(inputs, utilities)?)
+        })
     }
 
-    pub(crate) fn run(root: &OsStr) -> ExitCode {
-        match prepare(root) {
+    pub(crate) fn run(args: &[OsString]) -> ExitCode {
+        // Keep the caller's log location even after entering the workspace.
+        let path =
+            optional("STRATALINT_INSPECTOR_PHASES").map(|p| std::path::absolute(&p).unwrap_or(p));
+        let log = path.as_deref();
+        match phase_with(log, "native-prepare", "", || {
+            phase_with(log, "native-inputs", "", || prepare(args, log))
+        }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("lean-inspector-native: {e}");

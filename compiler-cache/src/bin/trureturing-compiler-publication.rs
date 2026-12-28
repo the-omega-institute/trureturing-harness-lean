@@ -81,6 +81,8 @@ mod pin_selection;
 mod pin_transport;
 #[path = "../report_backlog.rs"]
 mod report_backlog;
+#[path = "../report_command.rs"]
+mod report_command;
 #[path = "../report_follow.rs"]
 mod report_follow;
 #[path = "../report_parents.rs"]
@@ -768,14 +770,6 @@ fn request<T: DeserializeOwned>() -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
-        [command] if command == "pack-report-shard" => {
-            Ok(report_shard_pack::runtime::command(request()?)?)
-        }
-        [command] if command == "report-observed-receipts" => {
-            let (units, entries, physical) = request()?;
-            let rows = compiler_receipts::runtime::observed(units, entries, physical)?;
-            compiler_receipts::observed_response(rows).or_else(unsupported)
-        }
         [command, source] if command == "follow-compiler-plan" => {
             Ok(report_follow::runtime::follow(source, io::stdin().lock())?)
         }
@@ -811,27 +805,30 @@ fn run(args: &[OsString]) -> Result<Value> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn finish(result: Result<Value>) -> ExitCode {
+    match result {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(Failure::Unsupported(reason)) => {
+            eprintln!("{reason}");
+            ExitCode::from(2)
+        }
+        Err(Failure::Refused(error)) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if matches!(args.as_slice(), [cmd] if cmd == "report-facet-members") {
-        return match observer_io::lake_members(io::stdin().lock(), io::stdout().lock()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        };
+    if let Some(code) = report_command::runtime::dispatch(&args) {
+        return code;
     }
     if let [command, source] = args.as_slice() {
-        if command == "inspector-batch" {
-            return inspector_batch::runtime::run(source);
-        }
-        if command == "inspector-prepare" {
-            return inspector_prepare::runtime::run(source);
-        }
-        if command == "inspector-materials-stream" {
-            return inspector_materials::runtime::run(source);
-        }
         if command == "pin-report-phase" {
             return report_pin::runtime::run(source);
         }
@@ -1044,20 +1041,7 @@ fn main() -> ExitCode {
     {
         return staged_compiler::runtime::run(&args[1..]);
     }
-    match run(&args) {
-        Ok(value) => {
-            println!("{value}");
-            ExitCode::SUCCESS
-        }
-        Err(Failure::Unsupported(reason)) => {
-            eprintln!("{reason}");
-            ExitCode::from(2)
-        }
-        Err(Failure::Refused(error)) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    finish(run(&args))
 }
 
 #[cfg(test)]

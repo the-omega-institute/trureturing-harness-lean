@@ -463,6 +463,94 @@ fn observed_report_receipts_keep_owners_and_distinguish_invalid_requests() {
 }
 
 #[test]
+fn report_command_arguments_preserve_diagnostics_and_phase_order() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = std::env::temp_dir().join(format!("arguments-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let log = root.join("phases");
+    let check = |command: &OsStr, args: &[&str], code: i32, message: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&root)
+            .env("STRATALINT_INSPECTOR_PHASES", "phases")
+            .arg(command)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(out.stderr, format!("{message}\n").as_bytes());
+    };
+    let usage =
+        "usage: trureturing-compiler-publication checkout|environment|recheck|release|compiler";
+    for name in [
+        "report-facet-members",
+        "pack-report-shard",
+        "report-observed-receipts",
+    ] {
+        check(OsStr::new(name), &["extra"], 1, usage);
+    }
+    check(OsStr::from_bytes(b"inspector-batch\xff"), &[], 1, usage);
+    for args in [&[][..], &["one", "two"]] {
+        check(
+            OsStr::new("inspector-materials-stream"),
+            args,
+            2,
+            "usage: materials.py compact SPOOL_REPORT SPOOL_DIR OUTPUT | stream SPOOL_DIR",
+        );
+    }
+    assert!(!log.exists());
+    for (op, field, inner) in [
+        ("prepare", "root", "native-inputs"),
+        ("batch", "request_file", "native-batch"),
+    ] {
+        let name = format!("inspector-{op}");
+        let outer = format!("native-{op}");
+        for (args, error) in [
+            (
+                &[][..],
+                format!("missing 1 required positional argument: '{field}'"),
+            ),
+            (
+                &["one", "two", "three"],
+                "takes 1 positional argument but 3 were given".into(),
+            ),
+        ] {
+            check(
+                OsStr::new(&name),
+                args,
+                1,
+                &format!("lean-inspector-native: {op}() {error}"),
+            );
+            let rows: Vec<Value> = fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 4);
+            for (i, phase) in [outer.as_str(), inner, inner, outer.as_str()]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(rows[i]["phase"], *phase);
+                assert_eq!(rows[i]["boundary"], if i < 2 { "start" } else { "finish" });
+                assert_eq!(rows[i]["success"].as_bool(), (i >= 2).then_some(false));
+            }
+            fs::remove_file(&log).unwrap();
+        }
+    }
+    check(
+        OsStr::new("inspector-prepare"),
+        &["absent"],
+        1,
+        "lean-inspector-native: [Errno 2] No such file or directory: 'absent'",
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn inspector_materials_acknowledge_only_committed_statements() {
     use std::io::{BufRead, BufReader, Read};
     let root = std::env::temp_dir().join(format!("statement-{}", uuid::Uuid::new_v4()));
@@ -576,16 +664,20 @@ fn inspector_materials_preserve_output_on_file_limit_and_reject_directory_stdin(
             .stderr(Stdio::piped());
         cmd
     };
-    let result = writer()
-        .stdin(fs::File::open(&root).unwrap())
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(1));
-    assert_eq!(
-        result.stderr,
-        b"lean-report-materials: <stdin> is a directory, cannot continue\n"
-    );
-    assert!(result.stdout.is_empty());
+    // The input descriptor is checked before the argument count.
+    for mut cmd in [writer(), {
+        let mut extra = writer();
+        extra.arg("extra");
+        extra
+    }] {
+        let result = cmd.stdin(fs::File::open(&root).unwrap()).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(
+            result.stderr,
+            b"lean-report-materials: <stdin> is a directory, cannot continue\n"
+        );
+        assert!(result.stdout.is_empty());
+    }
     assert!(!spool.exists());
 
     fs::create_dir(&spool).unwrap();

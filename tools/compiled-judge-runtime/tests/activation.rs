@@ -815,6 +815,15 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             cmd.args(args);
             cmd
         };
+        // lean-cache-run.sh puts the Lake reader's Git adapter ahead of the worker.
+        let git = root.join(GIT_ADAPTER);
+        let reader = git.parent().unwrap();
+        fs::create_dir_all(reader).unwrap();
+        symlink(env::current_exe().unwrap(), git.as_path()).unwrap();
+        let path = env::var_os("PATH").unwrap();
+        let adapted =
+            env::join_paths(std::iter::once(reader.to_owned()).chain(env::split_paths(&path)))
+                .unwrap();
         for (args, expected) in [
             (
                 &[native, "prepare", "one argument"][..],
@@ -823,7 +832,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             (&batch[..], "inspector-batch"),
             (&stream[..], "inspector-materials-stream"),
         ] {
-            let out = call(args).output().unwrap();
+            let out = call(args).env("PATH", &adapted).output().unwrap();
             assert_eq!(out.stdout, format!("{expected}\n").as_bytes(), "{out:?}");
             Fixture::assert_run(out, 39, "");
         }
@@ -929,7 +938,10 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             fs::rename(&file, &backup).unwrap();
             f.refuse(
                 f.runtime().args(["report-worker", "run", "."]),
-                "regular file at",
+                &format!(
+                    "expected a regular file at {}\n",
+                    f.host.parent().unwrap().display()
+                ),
             );
             f.refuse(&mut f.launch(WORK), name);
             fs::rename(backup, file).unwrap();

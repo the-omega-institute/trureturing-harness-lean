@@ -408,11 +408,10 @@ mod native {
             && (invoked == "python3" || invoked == shim.as_os_str())
             && executable(root, &path, "python3")? == shim
             && fs::read_link(&shim).ok()? == exe
-            && ["dotnet", "git"].iter().all(|tool| {
-                let link = stage.join(tool);
-                executable(root, &path, tool).as_ref() == Some(&link)
-                    && fs::read_link(link).ok().as_deref() == Some(exe)
-            });
+            && executable(root, &path, "dotnet")? == stage.join("dotnet")
+            && fs::read_link(stage.join("dotnet")).ok()? == exe
+            // Lake prepends lean-git to PATH while retaining the worker shim.
+            && fs::read_link(stage.join("git")).ok()? == exe;
         let package = exe.parent()?;
         let companion = package.join(COMPANION);
         let dll = env::var_os(PRODUCER_DLL)?;

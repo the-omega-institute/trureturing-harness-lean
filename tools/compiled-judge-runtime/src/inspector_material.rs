@@ -299,13 +299,19 @@ mod tests {
     }
 
     #[test]
-    fn eof_read_errors_propagate_even_after_matching_content() {
+    fn the_first_stream_failure_precedes_digest_comparison() {
         struct Broken;
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
                 Err(io::Error::other("bad member CRC"))
             }
         }
+        let mut split = b"\xf0\x9f".as_slice().chain(b"!".as_slice()).chain(Broken);
+        let error = validate(&mut split, "A/B.lean", &nat()).unwrap_err();
+        let utf8 = error.downcast_ref::<std::str::Utf8Error>().unwrap();
+        assert_eq!(utf8.valid_up_to(), 0);
+        assert_eq!(utf8.error_len(), Some(2));
+
         let mut reader = b"Nat".as_slice().chain(Broken);
         let error = validate(&mut reader, "A/B.lean", &nat()).unwrap_err();
         assert_eq!(error.to_string(), "bad member CRC");

@@ -924,6 +924,30 @@ fn packer_errors(program: &str) {
         "root":root, "output":out, "members":["A"], "fingerprint":INPUT,
         "modules":{"A":{"source":"A.lean","build":"build","report":true}}
     });
+    // Validate all requested names before decoding even the first selected row.
+    // Once they are valid, check artifacts in first-occurrence order.
+    let mut ordered = req.clone();
+    ordered["modules"]["Z"] = Value::Null;
+    for (members, error) in [
+        (json!([]), "empty module shard"),
+        (json!(["Z", "Z", "Missing", "A/B"]), "'Missing'"),
+        (json!(["Z", "A/B", "Missing"]), "invalid Report module path"),
+    ] {
+        ordered["members"] = members;
+        rejects(
+            run_json(program, "pack-report-shard", &[], &ordered),
+            1,
+            error,
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"prior");
+    }
+    ordered["modules"]["Z"] = req["modules"]["A"].clone();
+    ordered["members"] = json!(["Z", "A", "Z"]);
+    rejects(
+        run_json(program, "pack-report-shard", &[], &ordered),
+        1,
+        "missing module report, hash or trace: Z",
+    );
     let invoke = |req: &Value| {
         let result = run_json(program, "pack-report-shard", &[], req);
         assert_eq!(result.status.code(), Some(1));
@@ -932,6 +956,8 @@ fn packer_errors(program: &str) {
         result.stdout
     };
     let detail = b"{\"bad_zip_file\":\"File is not a zip file\"}\n";
+    ordered["members"] = json!(["A", "Z", "A"]);
+    assert_eq!(invoke(&ordered), detail);
     assert_eq!(invoke(&req), detail);
     // The trace is checked first. Repairing it must expose the ZIP error again.
     let trace = modules.join("A.zip.trace");

@@ -2131,6 +2131,31 @@ fn inspector_prepare() {
     missing["report_modules"] = declaration["report_modules"].clone();
     d.file(manifest, missing.to_string());
     assert!(run(cmd(), 1).contains("MissingInspector.lean"));
+    missing["config_inputs"] = paths(&["lean-toolchain", "missing.cfg"]);
+    missing["report_modules"] = paths(&["Missing.lean"]);
+    missing["report_execution"] = valid["report_execution"].clone();
+    d.file(manifest, missing.to_string());
+    assert!(run(cmd(), 1).contains("missing.cfg"));
+    missing["producer_scopes"]["lean-report"] = paths(&[manifest]);
+    d.file(manifest, missing.to_string());
+    assert!(run(cmd(), 1).contains("missing.cfg"));
+
+    // Inspector reports the first invalid module in declaration order.
+    // Existing checkout readers keep their original sorted failure order.
+    let mut invalid = declaration.clone();
+    invalid["report_modules"] = paths(&["z.cfg", "a.cfg"]);
+    d.file(manifest, invalid.to_string());
+    assert!(run(cmd(), 1).contains("z.cfg"));
+    let args = d.file("request", r#"{"targets":{"Root":{"key":"k","deps":[]}}}"#);
+    let out = command(&d, "checkout-report-targets")
+        .arg(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("a.cfg"),
+        "{out:?}"
+    );
     d.file(manifest, declaration.to_string());
     run(cmd(), 0);
     assert_eq!(before, (identity(&format), identity(&inputs)));

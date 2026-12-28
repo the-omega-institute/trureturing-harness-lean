@@ -285,7 +285,9 @@ pub mod runtime {
         }
         let data: Manifest = serde_json::from_reader(std::io::BufReader::new(file))?;
         let report = &data.producer_scopes.lean_report;
-        if data.schema_version != 1 || !report.required(MANIFEST) || !report.required(LOADER) {
+        let inspector = matches!(selection, Selection::Inspector);
+        let anchored = report.required(MANIFEST) && report.required(LOADER);
+        if data.schema_version != 1 || (!inspector && !anchored) {
             return Err("invalid report declaration or producer registrations".into());
         }
         for paths in [
@@ -329,6 +331,9 @@ pub mod runtime {
         } else {
             None
         };
+        if inspector && !anchored {
+            return Err("invalid report declaration or producer registrations".into());
+        }
         let validate_inputs = |configs: &mut Option<Vec<String>>| -> Result<()> {
             report.expand(&root)?;
             data.inspector_sources.expand(&root)?;
@@ -352,7 +357,11 @@ pub mod runtime {
             validate_inputs(&mut configs)?;
         }
         let mut modules = BTreeMap::new();
-        for path in data.report_modules.expand(&root)? {
+        let mut sources = data.report_modules.expand(&root)?;
+        if !inspector {
+            sources.sort();
+        }
+        for path in sources {
             let stem = path.strip_suffix(".lean");
             let name = stem.unwrap_or_default().replace('/', ".");
             if !unique_module(stem.is_some(), modules.contains_key(&name)) {
@@ -360,7 +369,7 @@ pub mod runtime {
             }
             modules.insert(name, path);
         }
-        if matches!(selection, Selection::Inspector) {
+        if inspector {
             validate_inputs(&mut configs)?;
         }
         let configs = configs.unwrap_or_default();

@@ -19,12 +19,26 @@ fn literal_scalar(scalar: u32) -> bool {
     scalar >= 0x20 && scalar != 0x22 && scalar != 0x5c
 }
 
+// The decoder supplies the longest valid prefix and distinguishes an
+// incomplete scalar from a malformed one. Only the former can cross reads.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result is Some <==> incomplete && !eof && valid < end && end - valid <= 3,
+    result is Some ==> valid + result->Some_0 == end && 1 <= result->Some_0 <= 3,
+))]
+fn pending_bytes(end: usize, valid: usize, incomplete: bool, eof: bool) -> Option<usize> {
+    if incomplete && !eof && valid < end && end - valid <= 3 {
+        Some(end - valid)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use runtime::validate;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{identities_match, literal_scalar};
+    use super::{identities_match, literal_scalar, pending_bytes};
     use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::io::{ErrorKind, Read};
@@ -84,6 +98,18 @@ mod runtime {
     ) -> Result<()> {
         let address = field(declaration, "type_sha256")?;
         let statement = field(declaration, "statement_id")?;
+        let (raw, canonical) = identities(reader, module_path, declaration)?;
+        if !identities_match(raw == address, canonical == statement) {
+            return Err("material or declaration identity mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn identities(
+        reader: &mut impl Read,
+        module_path: &str,
+        declaration: &Value,
+    ) -> Result<(String, String)> {
         let mut raw = Sha256::new_with_prefix(b"trureturing:statement:v1\0");
         let mut canonical = raw.clone();
         canonical.update(br#"{"declaration_name_key": ""#);
@@ -102,10 +128,6 @@ mod runtime {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 other => other?,
             };
-            if count == 0 {
-                std::str::from_utf8(&buffer[..carry])?;
-                break;
-            }
             let end = carry + count;
             raw.update(&buffer[carry..end]);
             match std::str::from_utf8(&buffer[..end]) {
@@ -113,23 +135,23 @@ mod runtime {
                     append(&mut canonical, text);
                     carry = 0;
                 }
-                Err(e) if e.error_len().is_none() => {
+                Err(e) => {
                     let valid = e.valid_up_to();
+                    carry =
+                        pending_bytes(end, valid, e.error_len().is_none(), count == 0).ok_or(e)?;
                     append(&mut canonical, std::str::from_utf8(&buffer[..valid])?);
                     buffer.copy_within(valid..end, 0);
-                    carry = end - valid;
                 }
-                Err(e) => return Err(e.into()),
+            }
+            if count == 0 {
+                break;
             }
         }
         canonical.update(b"\"}\n");
-        if !identities_match(
-            format!("sha256:{:x}", raw.finalize()) == address,
-            format!("sha256:{:x}", canonical.finalize()) == statement,
-        ) {
-            return Err("material or declaration identity mismatch".into());
-        }
-        Ok(())
+        Ok((
+            format!("sha256:{:x}", raw.finalize()),
+            format!("sha256:{:x}", canonical.finalize()),
+        ))
     }
 }
 
@@ -174,6 +196,49 @@ mod tests {
     }
 
     #[test]
+    fn declaration_fields_are_checked_before_reading_material() {
+        struct Unread;
+        impl Read for Unread {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("read material before validating declaration fields")
+            }
+        }
+        for key in ["type_sha256", "statement_id", "name_key", "kind"] {
+            let mut missing = nat();
+            missing.as_object_mut().unwrap().remove(key);
+            let error = validate(&mut Unread, "A/B.lean", &missing).unwrap_err();
+            assert_eq!(error.to_string(), "invalid or duplicate declaration");
+        }
+    }
+
+    #[test]
+    fn shared_material_binds_each_declaration_and_checks_the_gzip_trailer() {
+        use flate2::read::{GzDecoder, GzEncoder};
+        let mut bytes = Vec::new();
+        GzEncoder::new(b"Nat".as_slice(), flate2::Compression::fast())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let check = |buf: &[u8], declaration: &Value| {
+            validate(&mut GzDecoder::new(buf), "A/B.lean", declaration)
+        };
+        check(&bytes, &nat()).unwrap();
+        let mut other = nat();
+        other["name_key"] = serde_json::json!("second");
+        assert_eq!(
+            check(&bytes, &other).unwrap_err().to_string(),
+            "material or declaration identity mismatch"
+        );
+        let mut corrupt = bytes.clone();
+        let crc = corrupt.len() - 8;
+        corrupt[crc] ^= 1;
+        assert!(check(&corrupt, &other).unwrap_err().is::<io::Error>());
+        other["statement_id"] = serde_json::json!(
+            "sha256:9b5a061bc5b3160914b63fb29f1665ad79e1c48881328d881b2c3698fd8664ed"
+        );
+        check(&bytes, &other).unwrap();
+    }
+
+    #[test]
     fn empty_material_is_hashed() {
         let declaration = row(
             "k",
@@ -194,14 +259,18 @@ mod tests {
             "9a2e69d9e544e87ad45043a414e707a4a71963122f9eca104a5975a9b6bc546d",
             "7fc5b980d3deea95d4c35d116a7e29409a0a42f9ad439e61cd29c6c6f74d9cdc",
         );
-        struct Bytes<'a>(&'a [u8]);
+        struct Bytes<'a>(&'a [u8], bool);
         impl Read for Bytes<'_> {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 self.0.read(&mut buf[..1])
             }
         }
         let source = format!("P{text}.lean");
-        validate(&mut Bytes(text.as_bytes()), &source, &declaration).unwrap();
+        validate(&mut Bytes(text.as_bytes(), false), &source, &declaration).unwrap();
         validate(&mut text.as_bytes(), &source, &declaration).unwrap();
     }
 
@@ -230,13 +299,19 @@ mod tests {
     }
 
     #[test]
-    fn eof_read_errors_propagate_even_after_matching_content() {
+    fn the_first_stream_failure_precedes_digest_comparison() {
         struct Broken;
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
                 Err(io::Error::other("bad member CRC"))
             }
         }
+        let mut split = b"\xf0\x9f".as_slice().chain(b"!".as_slice()).chain(Broken);
+        let error = validate(&mut split, "A/B.lean", &nat()).unwrap_err();
+        let utf8 = error.downcast_ref::<std::str::Utf8Error>().unwrap();
+        assert_eq!(utf8.valid_up_to(), 0);
+        assert_eq!(utf8.error_len(), Some(2));
+
         let mut reader = b"Nat".as_slice().chain(Broken);
         let error = validate(&mut reader, "A/B.lean", &nat()).unwrap_err();
         assert_eq!(error.to_string(), "bad member CRC");

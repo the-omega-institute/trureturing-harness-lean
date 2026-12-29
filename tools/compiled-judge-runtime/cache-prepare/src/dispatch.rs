@@ -134,14 +134,14 @@ enum Phase {
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     r.0 == (!skip && (phase is Programs || phase is Modules || phase is Scope)),
     r.1 == (phase == Phase::Programs(true) || phase is Modules || phase is Prebuilt),
-    r.2 == !(phase is Prebuilt),
+    r.2 == (phase == Phase::Programs(true) || phase is Modules),
 ))]
 fn policy(phase: Phase, skip: bool) -> (bool, bool, bool) {
     match phase {
-        Phase::Programs(full) => (!skip, full, true),
+        Phase::Programs(full) => (!skip, full, full),
         Phase::Modules => (!skip, true, true),
-        Phase::Scope => (!skip, false, true),
-        Phase::Inputs => (false, false, true),
+        Phase::Scope => (!skip, false, false),
+        Phase::Inputs => (false, false, false),
         Phase::Prebuilt => (false, true, false),
     }
 }
@@ -382,7 +382,7 @@ mod native {
                 Task::Prebuilt => Phase::Prebuilt,
             };
             let skip = env::var_os("LEAN_SKIP_LOCK").as_deref() == Some(OsStr::new("1"));
-            let (locked, full, donor) = policy(phase, skip);
+            let (locked, full, managed) = policy(phase, skip);
             let guard = if locked {
                 // Forward cancellation during Git lookup too. A private file
                 // avoids blocking on a full pipe while waiting for the child.
@@ -415,7 +415,7 @@ mod native {
                 self.driver,
                 root,
                 self.install,
-                if donor {
+                if managed {
                     OsStr::new("dotnet")
                 } else {
                     self.driver.get_program()
@@ -426,7 +426,7 @@ mod native {
                 return Err("candidate producer DLL is absent".into());
             }
             cmd.env("FULL_BUILD", if full { "1" } else { "0" });
-            if !donor {
+            if !managed && full {
                 // Run admission with the exact Git adapter and installed Reg tools
                 // selected above. The callback can only build fixed Report targets.
                 cmd.env("GIT_NO_LAZY_FETCH", "1")
@@ -436,13 +436,17 @@ mod native {
                     .stderr(err.try_clone()?);
                 return wait(&mut cmd, err);
             }
-            cmd.arg(self.producer).arg("with-cache-reader");
-            if let Some(path) =
-                env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
-            {
-                cmd.arg("--donor-repository").arg(path);
+            if managed {
+                cmd.arg(self.producer).arg("with-cache-reader");
+                if let Some(path) =
+                    env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
+                {
+                    cmd.arg("--donor-repository").arg(path);
+                }
+                cmd.arg("--");
+            } else {
+                cmd.arg("scoped-reader").arg(root);
             }
-            cmd.arg("--");
             match task {
                 Task::Programs(names, lake) => {
                     if let Some(bin) = lake {
@@ -454,7 +458,7 @@ mod native {
                         if names.is_empty() {
                             return Ok((0, ()));
                         }
-                        let mut call = child(&cmd, root, self.install, "dotnet");
+                        let mut call = child(&cmd, root, self.install, cmd.get_program());
                         if let Some(build) = &guard {
                             inherit_guard(&mut call, build);
                         }
@@ -510,7 +514,7 @@ mod native {
                         .arg(root.join("tools/lean-inspector/build_inputs.py"))
                         .args(["compile-scope-with-writer", "--targets", roots]);
                 }
-                Task::Prebuilt => unreachable!("dispatched before managed readers"),
+                Task::Prebuilt => unreachable!("dispatched before writers"),
             }
             if let Some(build) = &guard {
                 inherit_guard(&mut cmd, build);
@@ -597,16 +601,16 @@ mod tests {
 
     #[test]
     fn skip_changes_only_the_shared_build_lock() {
-        for (phase, lock, full, donor) in [
+        for (phase, lock, full, managed) in [
             (Phase::Programs(true), true, true, true),
-            (Phase::Programs(false), true, false, true),
+            (Phase::Programs(false), true, false, false),
             (Phase::Modules, true, true, true),
-            (Phase::Scope, true, false, true),
-            (Phase::Inputs, false, false, true),
+            (Phase::Scope, true, false, false),
+            (Phase::Inputs, false, false, false),
             (Phase::Prebuilt, false, true, false),
         ] {
-            assert_eq!(policy(phase, false), (lock, full, donor));
-            assert_eq!(policy(phase, true), (false, full, donor));
+            assert_eq!(policy(phase, false), (lock, full, managed));
+            assert_eq!(policy(phase, true), (false, full, managed));
         }
     }
 }

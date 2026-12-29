@@ -1,5 +1,5 @@
 //! The two dedicated cache preparation profiles enter here for their last
-//! Report build. FULL_BUILD enables the callback, never cache provisioning.
+//! Report build. The scoped writer also uses the same local-only runner.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -130,7 +130,13 @@ fn validate(admission: &Admission) -> Result<()> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn invocation(root: &Path, exe: &Path, view: &Path, args: &[OsString], wrap: bool) -> Command {
+fn invocation(
+    root: &Path,
+    exe: &Path,
+    view: Option<&Path>,
+    args: &[OsString],
+    wrap: bool,
+) -> Command {
     let mut cmd = if wrap {
         let mut budget = command("python3");
         budget
@@ -141,11 +147,13 @@ fn invocation(root: &Path, exe: &Path, view: &Path, args: &[OsString], wrap: boo
     } else {
         command(exe)
     };
-    local(&mut cmd)
-        .current_dir(root)
-        .arg("prebuilt-workspace")
-        .arg(view)
-        .args(args);
+    local(&mut cmd).current_dir(root);
+    if let Some(dir) = view {
+        cmd.arg("prebuilt-workspace").arg(dir);
+    } else {
+        cmd.arg("scoped-command");
+    }
+    cmd.args(args);
     cmd
 }
 
@@ -192,23 +200,58 @@ pub(crate) fn run(
         eprintln!("{error}");
         return Ok(2);
     }
+    in_view(root, |view| invoke(root, exe, Some(view), args, forward))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn scoped(
+    root: &Path,
+    exe: &Path,
+    args: &[OsString],
+    forward: fn(u32, Option<&File>) -> io::Result<()>,
+) -> Result<u8> {
+    let admission = match admission::enter(root) {
+        Ok(owner) => owner,
+        Err(failure) => {
+            io::stderr().write_all(&failure.render(root)?)?;
+            return Ok(2);
+        }
+    };
+    let state = cache::State::inspect(admission.owned_lake()?);
+    let mut receipt = receipt::Receipt::new("ready", root, Some(&admission.pins.identity));
+    receipt.method = "lake-local";
+    receipt.archive_status = "skipped";
+    receipt.archive_skip_reason = Some("scoped build");
+    writer::admitted(&admission, state, receipt, false, |bytes| {
+        io::stdout().write_all(bytes)?;
+        io::stdout().flush()?;
+        invoke(root, exe, None, args, forward)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn invoke(
+    root: &Path,
+    exe: &Path,
+    view: Option<&Path>,
+    args: &[OsString],
+    forward: fn(u32, Option<&File>) -> io::Result<()>,
+) -> Result<u8> {
     let wrap = compute(
         env::var_os("STRATALINT_CI_COMPUTE_BUDGET").is_some_and(|s| !s.is_empty()),
         env::var_os("STRATALINT_CI_COMPUTE_ACTIVE").as_deref() == Some(OsStr::new("1")),
     );
-    in_view(root, |view| {
-        let mut cmd = invocation(root, exe, view, args, wrap);
-        // ci_compute owns the allowance and timeout owns its process group.
-        // Interrupting Python here would orphan the callback and lose accounting.
-        // A private file survives the wrapper closing all non-stdio descriptors.
-        cmd.env_remove(CANCEL);
-        let relay = wrap.then(tempfile::NamedTempFile::new).transpose()?;
-        if let Some(file) = &relay {
-            cmd.env(CANCEL, file.path());
-        }
-        command::guarded(&mut cmd, dependencies::fetch_budget(), &|pid| {
-            forward(pid, relay.as_ref().map(|file| file.as_file()))
-        })
+    let mut cmd = invocation(root, exe, view, args, wrap);
+    // ci_compute owns the allowance and timeout owns its process group.
+    // Interrupting Python here would orphan the callback and lose accounting.
+    // A private file survives the wrapper closing all non-stdio descriptors.
+    cmd.env_remove(CANCEL);
+    let relay = wrap.then(tempfile::NamedTempFile::new).transpose()?;
+    if let Some(file) = &relay {
+        cmd.env(CANCEL, file.path());
+    }
+    command::guarded(&mut cmd, dependencies::fetch_budget(), &|pid| {
+        forward(pid, relay.as_ref().map(|file| file.as_file()))
     })
 }
 
@@ -267,7 +310,7 @@ mod tests {
             let cmd = invocation(
                 root,
                 &exe,
-                Path::new("/private view"),
+                Some(Path::new("/private view")),
                 &["one target".into()],
                 compute(budget, active),
             );

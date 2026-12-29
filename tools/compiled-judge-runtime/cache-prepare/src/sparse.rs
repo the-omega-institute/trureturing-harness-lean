@@ -227,7 +227,7 @@ fn scan<K: Ord, E, F: Fn(usize) -> Result<Prior, E>, G: Fn(Vec<u8>) -> Result<Ve
     (r == Some(true)) <==> !empty && bytes <= 65536,
     r.is_none() <==> bytes > 65536,
 ))]
-fn scope(empty: bool, bytes: usize) -> Option<bool> {
+pub(crate) fn scope(empty: bool, bytes: usize) -> Option<bool> {
     if bytes > 65536 {
         None
     } else {

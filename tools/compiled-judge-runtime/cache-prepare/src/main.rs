@@ -58,17 +58,24 @@ fn prepare_request(host: bool, count: usize, regenerate: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (full && selected && workspace && reading && writing),
+    ok == (mode && selected && workspace && reading && writing),
 ))]
-fn admitted(full: bool, selected: bool, workspace: bool, reading: bool, writing: bool) -> bool {
-    reader_request(full, selected, workspace, reading) && writing
+fn admitted(mode: bool, selected: bool, workspace: bool, reading: bool, writing: bool) -> bool {
+    reader_request(mode, selected, workspace, reading) && writing
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (full && selected && workspace && reading),
+    ok == (mode && selected && workspace && reading),
 ))]
-fn reader_request(full: bool, selected: bool, workspace: bool, reading: bool) -> bool {
-    full && selected && workspace && reading
+fn reader_request(mode: bool, selected: bool, workspace: bool, reading: bool) -> bool {
+    mode && selected && workspace && reading
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (local && plan && shape && selected),
+))]
+fn scoped_request(local: bool, plan: bool, shape: bool, selected: bool) -> bool {
+    local && plan && shape && selected
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -221,13 +228,116 @@ mod native {
         Ok(fs::read(installed)? == fs::read(exe.parent().unwrap().join(inputs))?)
     }
 
-    fn locked(root: &Path, exe: &Path, workspace: bool) -> Result<()> {
+    fn full_build() -> bool {
+        env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"))
+    }
+
+    fn locked(root: &Path, exe: &Path, workspace: bool, mode: bool) -> Result<()> {
         let bound = installed(root, exe)?;
         let home = env::home_dir().ok_or("missing writer guard directory")?;
         let (reading, writing) = guards(root, &home)?;
-        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
-        if !super::admitted(full, bound, workspace, reading, writing) {
-            return Err("expected a locked prebuilt report workspace".into());
+        if !super::admitted(mode, bound, workspace, reading, writing) {
+            return Err("expected a locked Report workspace".into());
+        }
+        Ok(())
+    }
+
+    // There is no generic writer CLI. Recheck the three shapes after crossing
+    // each process boundary, before any retirement or child invocation.
+    fn scoped_command(root: &Path, argv: &[OsString]) -> bool {
+        match argv {
+            [lake, level, rest @ ..] if lake == "lake" && level == "--log-level=error" => {
+                let names = match rest {
+                    [build, names @ ..] if build == "build" => names,
+                    [flag, dir, build, names @ ..]
+                        if flag == "-d"
+                            && build == "build"
+                            && ["Reg", "tools/lean-inspector", "tools/lean-inspector-reg"]
+                                .iter()
+                                .any(|d| root.join(d) == Path::new(dir)) =>
+                    {
+                        names
+                    }
+                    _ => return false,
+                };
+                !names.is_empty()
+                    && names
+                        .iter()
+                        .all(|name| crate::ordinary::target(name.as_bytes()))
+            }
+            [python, flag, script, action, host] => {
+                flag == "-B"
+                    && script == "tools/lean-inspector/native.py"
+                    && action == "prepare"
+                    && Path::new(host) == root
+                    && crate::sparse::which(root, "python3")
+                        .is_some_and(|p| root.join(p) == Path::new(python))
+            }
+            [python, flag, script, action, targets, roots] => {
+                python == "python3"
+                    && flag == "-B"
+                    && Path::new(script) == root.join("tools/lean-inspector/build_inputs.py")
+                    && action == "compile-scope-with-writer"
+                    && targets == "--targets"
+                    && crate::sparse::scope(roots.is_empty(), roots.len()) == Some(true)
+            }
+            _ => false,
+        }
+    }
+
+    fn scoped(args: &[OsString], callback: bool) -> Result<u8> {
+        let [host, command @ ..] = args else {
+            return Err("expected a scoped Report request".into());
+        };
+        let root = env::current_dir()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let mode = super::scoped_request(
+            env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("0")),
+            env::var_os("LEAN_CACHE_SPARSE_PLAN").is_some_and(|s| !s.is_empty()),
+            scoped_command(&root, command),
+            Path::new(host) == root && env::var_os(VIEW).as_deref() == Some(exe.as_os_str()),
+        );
+        if !mode {
+            return Err("expected a scoped cache preparation command".into());
+        }
+        let workspace = kind(&root.join("tools/lean-inspector-reg"))?.is_some_and(|k| k.is_dir());
+        if !callback {
+            check_reader(&root, &exe, workspace, mode)?;
+            return crate::lake::prebuilt::scoped(&root, &exe, args, crate::dispatch::forward);
+        }
+        locked(&root, &exe, workspace, mode)?;
+        let mut channel = cancellation()?;
+        if let Some(code) = crate::interrupt::signal_exit() {
+            return Ok(code);
+        }
+        Ok(exit_status(crate::regenerate::launch(
+            &root,
+            command,
+            false,
+            channel.as_mut(),
+        )?))
+    }
+
+    fn cancellation() -> Result<Option<crate::dispatch::Relay>> {
+        let mut relay = env::var_os(crate::lake::prebuilt::CANCEL)
+            .as_deref()
+            .map(crate::dispatch::Relay::open)
+            .transpose()?;
+        if let Some(channel) = &mut relay {
+            channel.poll()?;
+        }
+        Ok(relay)
+    }
+
+    fn check_reader(root: &Path, exe: &Path, workspace: bool, mode: bool) -> Result<()> {
+        let install = root.join("build/tools-releases/install.lock");
+        require_file(&install)?;
+        let reading = matches!(
+            File::open(install)?.try_lock(),
+            Err(TryLockError::WouldBlock)
+        );
+        if !super::reader_request(mode, installed(root, exe)?, workspace, reading) {
+            return Err("expected installed Report inputs under the installation lock".into());
         }
         Ok(())
     }
@@ -253,26 +363,11 @@ mod native {
         let host_dir = root.join("tools/lean-inspector-reg");
         let workspace = kind(&host_dir)?.is_some_and(|k| k.is_dir());
         let Some(view) = view else {
-            let install = root.join("build/tools-releases/install.lock");
-            require_file(&install)?;
-            let reading = matches!(
-                File::open(install)?.try_lock(),
-                Err(TryLockError::WouldBlock)
-            );
-            let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
-            if !super::reader_request(full, installed(&root, &exe)?, workspace, reading) {
-                return Err("expected installed Report inputs under the installation lock".into());
-            }
+            check_reader(&root, &exe, workspace, full_build())?;
             return crate::lake::prebuilt::run(&root, &exe, args, crate::dispatch::forward);
         };
-        locked(&root, &exe, workspace)?;
-        let mut relay = env::var_os(crate::lake::prebuilt::CANCEL)
-            .as_deref()
-            .map(crate::dispatch::Relay::open)
-            .transpose()?;
-        if let Some(channel) = &mut relay {
-            channel.poll()?;
-        }
+        locked(&root, &exe, workspace, full_build())?;
+        let mut relay = cancellation()?;
         crate::view::run(&root, view, |view| {
             if let Some(channel) = &mut relay {
                 channel.poll()?;
@@ -322,19 +417,26 @@ mod native {
             return Err("expected the cache preparation callback".into());
         }
         let workspace = crate::view::private(&root, view)?;
-        locked(&root, &exe, workspace)
+        locked(&root, &exe, workspace, full_build())
     }
 
     pub(super) fn main(args: &[OsString]) -> u8 {
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
-            [op, rest @ ..] if op == "prebuilt-reader" => {
-                return crate::dispatch::foreground(|| prebuilt(rest, None)).unwrap_or_else(
-                    |error| {
-                        eprintln!("LEAN_PRODUCER_FAILED {error}");
-                        2
-                    },
-                );
+            [op, rest @ ..]
+                if op == "prebuilt-reader" || op == "scoped-reader" || op == "scoped-command" =>
+            {
+                return crate::dispatch::foreground(|| {
+                    if op == "prebuilt-reader" {
+                        prebuilt(rest, None)
+                    } else {
+                        scoped(rest, op == "scoped-command")
+                    }
+                })
+                .unwrap_or_else(|error| {
+                    eprintln!("LEAN_PRODUCER_FAILED {error}");
+                    2
+                });
             }
             [op, directory, rest @ ..] if op == "prebuilt-workspace" => {
                 return crate::dispatch::foreground(|| prebuilt(rest, Some(Path::new(directory))))
@@ -369,6 +471,53 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn scoped_writer_rejects_default_builds_and_unrelated_commands() {
+            let root = Path::new("/project");
+            let accepts = |args: &[&str]| {
+                let argv = args.iter().map(OsString::from).collect::<Vec<_>>();
+                scoped_command(root, &argv)
+            };
+            let mut lake = vec!["lake", "--log-level=error", "build"];
+            assert!(!accepts(&lake));
+            for target in ["", "-K", ":moduleReports", "+Foo", "reg/../foo"] {
+                lake.push(target);
+                assert!(!accepts(&lake));
+                lake.pop();
+            }
+            lake.push("reg/Reg");
+            assert!(accepts(&lake));
+            assert!(!accepts(&[
+                "lake",
+                "--log-level=error",
+                "-d",
+                "/elsewhere",
+                "build",
+                "Foo"
+            ]));
+            assert!(!accepts(&["sh", "-c", "exit 0"]));
+            assert!(!accepts(&[
+                "python3",
+                "-B",
+                "tools/lean-inspector/native.py",
+                "prepare",
+                "/other"
+            ]));
+            let scope = |roots: &str| {
+                accepts(&[
+                    "python3",
+                    "-B",
+                    "/project/tools/lean-inspector/build_inputs.py",
+                    "compile-scope-with-writer",
+                    "--targets",
+                    roots,
+                ])
+            };
+            assert!(!scope(""));
+            assert!(scope(&"A".repeat(65536)));
+            assert!(!scope(&"A".repeat(65537)));
+        }
 
         #[test]
         fn recording_failures_keep_the_selected_callers_diagnostic() {

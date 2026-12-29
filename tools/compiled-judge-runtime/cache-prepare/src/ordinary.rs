@@ -5,11 +5,11 @@ use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn letter(b: u8) -> bool {
+    pub(crate) open spec fn letter(b: u8) -> bool {
         65 <= b <= 90 || 97 <= b <= 122
     }
 
-    spec fn valid_byte(name: Seq<u8>, j: int) -> bool {
+    pub(crate) open spec fn valid_byte(name: Seq<u8>, j: int) -> bool {
         let b = name[j];
         if j == 0 || name[j-1] == 47 {
             letter(b)
@@ -29,7 +29,7 @@ verus! {
     clippy::manual_range_contains,
     reason = "Verus checks the inclusive byte comparisons directly"
 )]
-fn target(name: &[u8]) -> bool {
+pub(crate) fn target(name: &[u8]) -> bool {
     if name.is_empty() {
         return false;
     }

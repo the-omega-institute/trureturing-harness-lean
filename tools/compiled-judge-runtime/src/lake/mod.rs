@@ -1,5 +1,5 @@
 //! Shared Lake admission. The worker has its own shard writer. Cache preparation
-//! uses a distinct read-only path for the prebuilt Report build.
+//! uses a scoped writer followed by the read-only prebuilt Report build.
 mod admission;
 mod archive;
 mod cache;

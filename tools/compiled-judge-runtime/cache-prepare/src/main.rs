@@ -20,16 +20,8 @@ const CLEAR_CACHE_ENV: [&str; 0] = [];
 
 #[path = "../../src/cache_profile.rs"]
 mod cache_profile;
-use cache_profile::Profile;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-
-#[cfg_attr(verus_keep_ghost, verus_spec(own => ensures
-    own == (profile == Profile::Work || regenerate),
-))]
-fn profile_inputs(profile: Profile, regenerate: bool) -> bool {
-    matches!(profile, Profile::Work) || regenerate
-}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (host && (count == 0 || count == 1 && regenerate)),
@@ -49,7 +41,6 @@ fn admitted(full: bool, selected: bool, workspace: bool, reading: bool, writing:
 mod native {
     use crate::{
         cache_profile::{identify, Profile},
-        profile_inputs,
         workspace::native::*,
     };
     use std::env;
@@ -64,7 +55,6 @@ mod native {
     const INSTALLED: &str = "TRURETURING_CACHE_PREPARE_INSTALLED_ROOT";
     const REGENERATOR: &str = "STRATALINT_LEAN_REGENERATION_DRIVER";
     const PRODUCER: &str = "STRATALINT_LEAN_PRODUCER_DLL";
-    const ORDINARY: &str = "tools/lean-inspector/build_inputs.py";
 
     fn profile(package: &Path) -> Result<Profile> {
         let inputs = |p: Profile| -> Result<bool> {
@@ -109,16 +99,12 @@ mod native {
 
     fn prepare(root: &Path, exe: &Path, profile: Profile, regenerate: bool) -> Command {
         let mut driver = command("python3");
-        let inputs = if profile_inputs(profile, regenerate) {
-            profile.inputs()
-        } else {
-            ORDINARY
-        };
         driver
             .current_dir(root)
-            .args(["-B", inputs, "prepare-cache"]);
+            .args(["-B", profile.inputs(), "prepare-cache"])
+            .env(RECORDER, exe);
         if profile == Profile::Work {
-            driver.env_remove(INSTALLED).env(RECORDER, exe);
+            driver.env_remove(INSTALLED);
         }
         if regenerate {
             driver.arg("--regenerate").env(REGENERATOR, exe);
@@ -226,7 +212,10 @@ mod native {
             }
             [op, rest @ ..] if op == "record-build-work" => {
                 if let Err(error) = crate::build_work::record(rest) {
-                    eprintln!("LEAN_BUILD_WORK_UNKNOWN {error}");
+                    let selected = env::current_exe()
+                        .ok()
+                        .and_then(|exe| profile(exe.parent()?).ok());
+                    eprintln!("{} {error}", crate::work_policy::diagnostic(selected));
                     return 2;
                 }
                 return 0;
@@ -250,6 +239,14 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn recording_failures_keep_the_selected_callers_diagnostic() {
+            use crate::work_policy::diagnostic;
+            assert_eq!(diagnostic(Some(Profile::Prepare)), "lean-report build:");
+            assert_eq!(diagnostic(Some(Profile::Work)), "LEAN_BUILD_WORK_UNKNOWN");
+            assert_eq!(diagnostic(None), "LEAN_BUILD_WORK_UNKNOWN");
+        }
 
         #[test]
         fn callback_needs_the_install_reader_and_an_exclusive_cache_writer() -> Result<()> {
@@ -311,15 +308,7 @@ mod native {
                 assert_eq!(selected, p);
                 for regen in [false, true] {
                     let cmd = prepare(host.path(), &exe, selected, regen);
-                    let mut args = vec![
-                        "-B",
-                        if p == Profile::Prepare && !regen {
-                            ORDINARY
-                        } else {
-                            p.inputs()
-                        },
-                        "prepare-cache",
-                    ];
+                    let mut args = vec!["-B", p.inputs(), "prepare-cache"];
                     if regen {
                         args.push("--regenerate");
                     }
@@ -331,10 +320,7 @@ mod native {
                             .map(|(_, v)| v)
                     };
                     assert_eq!(var(REGENERATOR), regen.then_some(Some(exe.as_os_str())));
-                    assert_eq!(
-                        var(RECORDER),
-                        (p == Profile::Work).then_some(Some(exe.as_os_str()))
-                    );
+                    assert_eq!(var(RECORDER), Some(Some(exe.as_os_str())));
                     assert_eq!(var(INSTALLED), (p == Profile::Work).then_some(None));
                 }
                 fs::remove_file(input)?;

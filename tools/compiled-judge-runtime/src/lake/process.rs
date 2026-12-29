@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 pub(super) enum Check<'a> {
     Manifest(&'a [u8]),
     Workspace(&'a str),
+    PrivateWorkspace(&'a str),
     Producer,
     Archive,
 }
@@ -41,7 +42,9 @@ impl Check<'_> {
         match self {
             Self::Manifest(_) => (64 * 1024, "process output exceeded 65536 bytes"),
             Self::Producer => (64 * 1024 * 1024, "process output exceeded 67108864 bytes"),
-            Self::Workspace(_) => (64 * 1024 * 1024, "Reg workspace output exceeds 64 MiB"),
+            Self::Workspace(_) | Self::PrivateWorkspace(_) => {
+                (64 * 1024 * 1024, "Reg workspace output exceeds 64 MiB")
+            }
             Self::Archive => (64 * 1024 * 1024, "process output exceeded 67108864 bytes"),
         }
     }
@@ -160,11 +163,11 @@ pub(super) struct Validator {
 
 #[cfg(not(verus_keep_ghost))]
 impl Validator {
-    pub(super) fn new(child: Child) -> Self {
+    pub(super) fn new(child: Child, grouped: bool) -> Self {
         Self {
             child,
             reaped: false,
-            grouped: false,
+            grouped,
         }
     }
 
@@ -280,21 +283,20 @@ pub(super) fn run_for(
     }
     let (program, mut input, stdin) = match check {
         Check::Manifest(bytes) => ("Reg manifest verifier", bytes, Stdio::piped()),
-        Check::Workspace(name) => (name, &[][..], Stdio::null()),
+        Check::Workspace(name) | Check::PrivateWorkspace(name) => (name, &[][..], Stdio::null()),
         Check::Producer => ("lake", &[][..], Stdio::null()),
         Check::Archive => ("/bin/bash", &[][..], Stdio::inherit()),
     };
     cmd.stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let grouped = matches!(check, Check::Producer);
+    let grouped = matches!(check, Check::Producer | Check::PrivateWorkspace(_));
     let child = if grouped {
         spawn_group(cmd)?
     } else {
         cmd.spawn()?
     };
-    let mut validator = Validator::new(child);
-    validator.grouped = grouped;
+    let mut validator = Validator::new(child, grouped);
     let mut deadline = budget.map(|duration| Instant::now() + duration);
     let mut settling = false;
     let mut stdin = validator.child.stdin.take().filter(|_| !input.is_empty());

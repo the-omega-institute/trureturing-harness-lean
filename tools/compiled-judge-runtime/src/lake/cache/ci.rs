@@ -117,13 +117,12 @@ fn preflight(pins: bool, full: bool) -> AdmissionStep {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
     signal.is_some() ==> code == signal.unwrap(),
-    signal.is_none() ==> code == (if success {0u8} else {2u8}),
+    signal.is_none() ==> code == result,
 ))]
-fn exit_code(success: bool, signal: Option<u8>) -> u8 {
+fn exit_code(result: u8, signal: Option<u8>) -> u8 {
     match signal {
         Some(code) => code,
-        None if success => 0,
-        None => 2,
+        None => result,
     }
 }
 
@@ -143,7 +142,6 @@ mod native {
     use archive::Attempt;
     use observation::Journal;
     use receipt::Receipt;
-    use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::time::SystemTime;
 
@@ -226,7 +224,13 @@ mod native {
 
     // Only the three inspector manifests and Lake files come from the package.
     // Root and Reg inputs always come from the actual checkout.
-    fn private_pins(root: &Path) -> Result<pins::Snapshot> {
+    struct Private {
+        pins: pins::Snapshot,
+        owner: Vec<u8>,
+        interfaces: Vec<(&'static str, PathBuf)>,
+    }
+
+    fn private_pins(root: &Path) -> Result<Private> {
         let exe = env::current_exe()?;
         let package = exe.parent().ok_or("missing runtime directory")?;
         let stage = tempfile::Builder::new()
@@ -252,8 +256,13 @@ mod native {
         install_tool(&config, pin, tool)?;
         let owner = which(&config, pin, tool, "trureturing-reg-workspace")?;
         let mut prepare = reg_command(&owner, root, stage.path(), &config, &interfaces);
-        reg::output(root, "trureturing-reg-workspace", &mut prepare)?;
-        pins::read_private(root, stage.path(), &interfaces)
+        let owner = reg::output(root, "trureturing-reg-workspace", &mut prepare, true)?;
+        let pins = pins::read_private(root, stage.path(), &interfaces)?;
+        Ok(Private {
+            pins,
+            owner,
+            interfaces,
+        })
     }
 
     fn resolve(root: &Path) -> std::result::Result<PathBuf, String> {
@@ -329,11 +338,17 @@ mod native {
         })
     }
 
+    enum Outcome {
+        Failed(Vec<u8>),
+        Refused(Vec<u8>, String),
+        Ready(Vec<u8>),
+    }
+
     fn prepare(
         admission: &Admission,
         program: &Path,
-        journal: &Journal,
-    ) -> Result<(bool, Vec<u8>)> {
+        journal: Option<&Journal>,
+    ) -> Result<Outcome> {
         let root = admission.root();
         let lake = admission.owned_lake()?;
         let mut receipt = Receipt::new("failed", root, Some(&admission.pins.identity));
@@ -405,7 +420,10 @@ mod native {
                 let produced = fetch::produce(lake, Some(&partition), revision, || {
                     let mut cmd = command(program);
                     admission.protect(&mut cmd);
-                    journal.child(&mut cmd, root);
+                    if let Some(journal) = journal {
+                        journal.child(&mut cmd, root);
+                        cmd.env("FULL_BUILD", "1");
+                    }
                     cmd.current_dir(root)
                         .args(["exe", "cache", "get"])
                         .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY");
@@ -480,32 +498,126 @@ mod native {
                 receipt.mathlib_missing_olean_samples = &samples;
                 receipt.state = Some(&state);
                 attempt.record(&mut receipt);
-                Ok((true, receipt.render()?))
+                if journal.is_none() {
+                    match state.consent(root, || {
+                        env::var_os("STRATALINT_ACCEPT_COLD_BUILD").as_deref()
+                            == Some(OsStr::new("1"))
+                    }) {
+                        Ok(consent) => receipt.cold_build_consent = consent,
+                        Err(e) => return Ok(Outcome::Refused(receipt.render()?, e.to_string())),
+                    }
+                }
+                Ok(Outcome::Ready(receipt.render()?))
             }
-            Ok(Err(failure)) => Ok((false, failure.render(root)?)),
+            Ok(Err(failure)) => Ok(Outcome::Failed(failure.render(root)?)),
             Err(error) => {
                 receipt.status = "failed";
                 let reason = error.to_string();
                 receipt.reason = Some(&reason);
-                Ok((false, receipt.render()?))
+                Ok(Outcome::Failed(receipt.render()?))
             }
         }
     }
 
-    fn run(root: &Path, journal: &mut Journal) -> Result<u8> {
+    fn scoped(admission: &Admission) -> Result<Outcome> {
+        let mut state = State::inspect(admission.owned_lake()?);
+        admission.retire(&mut state)?;
+        let mut receipt = Receipt::new("ready", admission.root(), Some(&admission.pins.identity));
+        receipt.method = "lake-local";
+        let archive = Attempt::skipped("scoped build");
+        archive.record(&mut receipt);
+        receipt.state = Some(&state);
+        let bytes = receipt.render()?;
+        // A failed probe is unsafe even for a scoped command. Only a full
+        // writer needs consent when the project itself is cold.
+        if matches!(state.route(), CacheProbe::Refuse) {
+            let reason = state.consent(admission.root(), || false).unwrap_err();
+            return Ok(Outcome::Refused(bytes, reason.to_string()));
+        }
+        Ok(Outcome::Ready(bytes))
+    }
+
+    fn fetch(
+        guard: &mut Admission,
+        tmp: &Path,
+        owner: &[u8],
+        interfaces: Vec<(&'static str, PathBuf)>,
+    ) -> Result<u8> {
+        if let Some(code) = process::signal_exit() {
+            return Ok(code);
+        }
+        // The owner's private prepare response selects exactly the revisions
+        // that check would read from a mutable shared tools installation.
+        guard.workspace = Some(reg::parse(owner)?);
+        guard.reader = Some(git::Reader::new(guard.root(), tmp, interfaces)?);
+        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+        let outcome = if full {
+            prepare(guard, Path::new("lake"), None)?
+        } else {
+            scoped(guard)?
+        };
+        let bytes = match outcome {
+            Outcome::Failed(line) => {
+                command::emit(io::stderr(), &line)?;
+                return Ok(2);
+            }
+            Outcome::Refused(line, why) => {
+                command::emit(io::stdout(), &line)?;
+                command::emit(io::stderr(), why.as_bytes())?;
+                return Ok(2);
+            }
+            Outcome::Ready(line) => line,
+        };
+        let inputs = guard.materialize();
+        command::emit(io::stdout(), &bytes)?;
+        if let Err(error) = inputs {
+            command::diagnostic(format_args!("{error}"));
+            return Ok(2);
+        }
+        let mut cmd = command("lake");
+        cmd.current_dir(guard.root()).args(["exe", "cache", "get"]);
+        guard.protect(&mut cmd);
+        if !full {
+            cmd.env_remove("LAKE_ARTIFACT_CACHE")
+                .env("LAKE_NO_CACHE", "true")
+                .env("MATHLIB_NO_CACHE_ON_UPDATE", "1")
+                .env("CURL", "false");
+        }
+        match command::fetch(&mut cmd, dependencies::fetch_budget()) {
+            Ok(code) => Ok(code),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(2),
+            Err(e) => {
+                command::diagnostic(format_args!("{e}"));
+                Ok(2)
+            }
+        }
+    }
+
+    struct Prepared {
+        guard: Option<Admission>,
+        line: Vec<u8>,
+        owner: Vec<u8>,
+        interfaces: Vec<(&'static str, PathBuf)>,
+    }
+
+    fn first(root: &Path, journal: &mut Journal, authorized: bool) -> Result<Option<Prepared>> {
         let pins = private_pins(root);
         let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
-        let pins = match preflight(pins.is_ok(), full) {
+        let Private {
+            pins,
+            owner,
+            interfaces,
+        } = match preflight(pins.is_ok(), full || authorized) {
             AdmissionStep::PinError => {
                 let error = pins.err().expect("pin error");
                 let line = Failure::Pin(error.to_string()).render(root)?;
                 journal.receipt(&line, false);
-                io::stderr().write_all(&line)?;
-                return Ok(2);
+                command::emit(io::stderr(), &line)?;
+                return Ok(None);
             }
             AdmissionStep::NeedFull => {
-                eprintln!("ensure-cache requires explicit FULL_BUILD=1; use make lean LEAN_TARGETS for scoped builds");
-                return Ok(2);
+                command::diagnostic(format_args!("ensure-cache requires explicit FULL_BUILD=1; use make lean LEAN_TARGETS for scoped builds"));
+                return Ok(None);
             }
             AdmissionStep::Resolve => pins?,
         };
@@ -516,46 +628,82 @@ mod native {
                 line.reason = Some(&reason);
                 let line = line.render()?;
                 journal.receipt(&line, false);
-                io::stderr().write_all(&line)?;
-                return Ok(2);
+                command::emit(io::stderr(), &line)?;
+                return Ok(None);
             }
         };
-        let admitted = admission::actions(root, pins);
-        let (success, line) = match &admitted {
-            Ok(guard) => prepare(guard, &program, journal)?,
-            Err(failure) => (false, failure.render(root)?),
+        let guard = match admission::actions(root, pins) {
+            Ok(guard) => guard,
+            Err(failure) => {
+                let line = failure.render(root)?;
+                journal.receipt(&line, false);
+                command::emit(io::stderr(), &line)?;
+                return Ok(None);
+            }
         };
-        drop(admitted);
-        journal.receipt(&line, success);
-        if success {
-            io::stdout().write_all(&line)?;
-            Ok(0)
-        } else {
-            io::stderr().write_all(&line)?;
-            Ok(2)
+        match prepare(&guard, &program, Some(journal))? {
+            Outcome::Ready(line) => {
+                // Only prepare-dependencies continues under this admission.
+                let guard = authorized.then_some(guard);
+                journal.receipt(&line, true);
+                command::emit(io::stdout(), &line)?;
+                Ok(Some(Prepared {
+                    guard,
+                    line,
+                    owner,
+                    interfaces,
+                }))
+            }
+            Outcome::Failed(line) => {
+                drop(guard);
+                journal.receipt(&line, false);
+                command::emit(io::stderr(), &line)?;
+                Ok(None)
+            }
+            Outcome::Refused(..) => unreachable!("only the full writer asks for consent"),
         }
     }
 
-    pub(crate) fn ensure(host: &Path) -> u8 {
+    fn run(root: &Path, dependencies: bool) -> Result<u8> {
+        let log = dependencies
+            .then(|| fallback::Log::open(root))
+            .transpose()?;
+        let mut journal = Journal::start(root);
+        let first = first(root, &mut journal, dependencies);
+        let signal = process::signal_exit();
+        let code = exit_code(if matches!(first, Ok(Some(_))) { 0 } else { 2 }, signal);
+        // The maintenance event and runner log belong to preparation alone.
+        journal.finish(code, signal.is_some());
+        let mut first = first?;
+        let Some(mut log) = log else { return Ok(code) };
+        let line = first
+            .as_mut()
+            .map_or_else(Vec::new, |ready| std::mem::take(&mut ready.line));
+        fallback::finish(&mut log, code, &line, |tmp| {
+            let ready = first.ok_or("missing prepared checkout")?;
+            let mut guard = ready.guard.ok_or("missing preparation guard")?;
+            fetch(&mut guard, tmp, &ready.owner, ready.interfaces)
+        })
+    }
+
+    pub(crate) fn ensure(host: &Path, dependencies: bool) -> u8 {
         let result = (|| -> Result<u8> {
             if env::var_os("GITHUB_ACTIONS").as_deref() != Some(OsStr::new("true")) {
                 return Err("ensure-cache is an Actions command".into());
             }
             let root = host.canonicalize()?;
             let scope = crate::interrupt::start(crate::interrupt::record)?;
-            let mut journal = Journal::start(&root);
-            let result = run(&root, &mut journal);
+            let result = run(&root, dependencies);
             let signal = scope.finish();
-            let code = exit_code(matches!(&result, Ok(0)), signal);
-            journal.finish(code, signal.is_some());
+            let code = exit_code(result.as_ref().copied().unwrap_or(2), signal);
             if signal.is_some() {
-                eprintln!("LEAN_CACHE_INTERRUPTED exit={code}");
+                command::diagnostic(format_args!("LEAN_CACHE_INTERRUPTED exit={code}"));
                 return Ok(code);
             }
             result.map(|_| code)
         })();
         result.unwrap_or_else(|e| {
-            eprintln!("LEAN_PRODUCER_FAILED {e}");
+            command::diagnostic(format_args!("LEAN_PRODUCER_FAILED {e}"));
             2
         })
     }

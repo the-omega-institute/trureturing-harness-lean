@@ -37,7 +37,8 @@ fn extend(index: u32) -> Option<u32> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::reader_git;
+#[allow(unused_imports)]
+pub(crate) use native::{configure, reader_git};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::workspace::native::{require_file, Result, GIT_ADAPTER};
@@ -60,8 +61,8 @@ mod native {
     }
 
     // Resolve Git before adding the reader's private-index adapter.
+    #[allow(dead_code)]
     pub(crate) fn reader_git(reader: &mut Command, root: &Path, directory: &Path) -> Result<()> {
-        const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
         let adapter = directory.join(GIT_ADAPTER);
         require_file(&adapter)?;
         if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
@@ -71,6 +72,11 @@ mod native {
             )
             .into());
         }
+        configure(reader, root, adapter.parent().unwrap())
+    }
+
+    pub(crate) fn configure(reader: &mut Command, root: &Path, directory: &Path) -> Result<()> {
+        const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
         let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         let native_git = match env::var_os(READER_GIT).filter(|path| !path.is_empty()) {
             Some(path) => PathBuf::from(path),
@@ -82,9 +88,8 @@ mod native {
                 })
                 .ok_or("git is required")?,
         };
-        let reader_path = env::join_paths(
-            std::iter::once(adapter.parent().unwrap().to_owned()).chain(env::split_paths(&path)),
-        )?;
+        let reader_path =
+            env::join_paths(std::iter::once(directory.to_owned()).chain(env::split_paths(&path)))?;
         let count = env::var_os("GIT_CONFIG_COUNT").unwrap_or_else(|| "0".into());
         let (index, next) = config_index(count.as_bytes())?;
         reader

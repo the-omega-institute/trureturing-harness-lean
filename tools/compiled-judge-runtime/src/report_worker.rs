@@ -4,6 +4,7 @@ mod interrupt;
 mod lake;
 #[path = "../../shared/maintenance.rs"]
 mod maintenance;
+mod reader_git;
 mod workspace;
 
 #[cfg(verus_keep_ghost)]
@@ -440,6 +441,11 @@ mod native {
         let exe = env::current_exe()?.canonicalize()?;
         let name = Path::new(invoked).file_name().and_then(OsStr::to_str);
         if let Some(name @ ("git" | "dotnet")) = name {
+            if name == "git" {
+                if let Some(code) = crate::lake::git::proxy(&exe, args) {
+                    return Ok(code);
+                }
+            }
             if name == "dotnet" {
                 if let Some(code) =
                     crate::lake::dispatch(args, READER_HOST, READER_DLL, PRODUCER_DLL)
@@ -531,7 +537,15 @@ fn main() -> std::process::ExitCode {
                     && host_argument(root.as_bytes())
                     && entry == "ensure-cache" =>
             {
-                return lake::ensure(std::path::Path::new(root)).into();
+                return lake::ensure(std::path::Path::new(root), false).into();
+            }
+            [flag, root, entry, authorization]
+                if flag == "--host-root"
+                    && host_argument(root.as_bytes())
+                    && entry == "prepare-dependencies"
+                    && authorization == "FULL_BUILD=1" =>
+            {
+                return lake::ensure(std::path::Path::new(root), true).into();
             }
             [flag, root, entry, args @ ..]
                 if flag == "--host-root"
@@ -541,7 +555,7 @@ fn main() -> std::process::ExitCode {
                 native::run(root, args)
             }
             _ => {
-                eprintln!("Usage: trureturing-report-worker --host-root HOST (ensure-cache | report-worker prepare | report-worker run SCRIPT [ARGS...])");
+                eprintln!("Usage: trureturing-report-worker --host-root HOST (ensure-cache | prepare-dependencies FULL_BUILD=1 | report-worker prepare | report-worker run SCRIPT [ARGS...])");
                 return 2.into();
             }
         }

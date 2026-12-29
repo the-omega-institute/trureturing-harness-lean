@@ -12,6 +12,7 @@ use vstd::prelude::*;
 
 pub(super) mod ci;
 mod ensure;
+mod fallback;
 mod fetch;
 mod observation;
 mod prepared;
@@ -90,7 +91,6 @@ pub(super) struct State {
 
 #[cfg(not(verus_keep_ghost))]
 impl State {
-    #[cfg(test)]
     pub(super) fn inspect(lake: &Path) -> Self {
         Self {
             mathlib: Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean")),

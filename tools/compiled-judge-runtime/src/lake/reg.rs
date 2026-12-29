@@ -82,7 +82,7 @@ impl<'de> Visitor<'de> for WorkspacePins {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn parse(bytes: &[u8]) -> Result<Pins> {
+pub(super) fn parse(bytes: &[u8]) -> Result<Pins> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let pins = match serde::Deserializer::deserialize_map(&mut json, WorkspacePins) {
         Err(error) if error.is_data() => return Err(INVALID.into()),
@@ -93,8 +93,18 @@ fn parse(bytes: &[u8]) -> Result<Pins> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn output(root: &Path, program: &str, cmd: &mut Command) -> Result<Vec<u8>> {
-    let output = super::process::run(cmd.current_dir(root), process::Check::Workspace(program))?;
+pub(super) fn output(
+    root: &Path,
+    program: &str,
+    cmd: &mut Command,
+    private: bool,
+) -> Result<Vec<u8>> {
+    let check = if private {
+        process::Check::PrivateWorkspace(program)
+    } else {
+        process::Check::Workspace(program)
+    };
+    let output = process::run(cmd.current_dir(root), check)?;
     if !output.status.success() {
         return Err(format!(
             "{program} exited {}: {}",
@@ -112,10 +122,11 @@ fn workspace(root: &Path, config: &Path) -> Result<Pins> {
         root,
         "env",
         mise(config, PIN).args(["which", PROGRAM, "--tool", TOOL]),
+        false,
     )?;
     let path = String::from_utf8_lossy(&path);
     let path = path.trim();
-    let bytes = output(root, path, command(path).arg("check").arg(root))?;
+    let bytes = output(root, path, command(path).arg("check").arg(root), false)?;
     parse(&bytes)
 }
 

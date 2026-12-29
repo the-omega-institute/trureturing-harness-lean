@@ -6,6 +6,7 @@ mod command;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use cache::ci::ensure;
 mod dependencies;
+pub(crate) mod git;
 mod guard;
 mod pins;
 mod policy;

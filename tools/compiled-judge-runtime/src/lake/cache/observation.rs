@@ -21,7 +21,7 @@ fn fallback(archive_failed: bool, warm: bool, cold: bool) -> &'static str {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use native::Journal;
+pub(super) use native::{outside_lake, Journal};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -39,7 +39,7 @@ mod native {
 
     // Creating a configured log directory must never create a Lake tree,
     // change its probe, or write through an alias while another producer owns it.
-    fn outside_lake(root: &Path, directory: &Path) -> bool {
+    pub(in crate::lake::cache) fn outside_lake(root: &Path, directory: &Path) -> bool {
         let Ok(path) = std::path::absolute(directory) else {
             return false;
         };
@@ -68,9 +68,12 @@ mod native {
             // another tree, even when that target has an unrelated name.
             let lake = root.join(".lake");
             return !lake.is_symlink()
-                || lake
-                    .canonicalize()
-                    .is_ok_and(|other| !target.starts_with(other));
+                || match lake.canonicalize() {
+                    Ok(other) => !target.starts_with(other),
+                    // An existing runner directory cannot be inside a missing
+                    // tree. Never create directories through a dangling alias.
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound && target.is_dir(),
+                };
         }
         false
     }

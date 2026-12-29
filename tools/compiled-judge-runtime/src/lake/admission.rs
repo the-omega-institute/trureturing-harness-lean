@@ -44,6 +44,7 @@ impl Drop for Guard {
 #[derive(Debug)]
 pub(super) struct Admission {
     checkout: File,
+    pub(super) reader: Option<git::Reader>,
     writer: Option<File>,
     installation: Option<Guard>,
     lake: PathBuf,
@@ -56,6 +57,9 @@ impl Admission {
     // A killed proxy cannot reap a surviving writer. Inherit the same open
     // file descriptions and let the last writer's close release them.
     pub(super) fn protect(&self, cmd: &mut Command) {
+        if let Some(reader) = &self.reader {
+            reader.apply(cmd);
+        }
         inherit_guard(cmd, &self.checkout);
         if let Some(writer) = &self.writer {
             inherit_guard(cmd, writer);
@@ -215,6 +219,7 @@ pub(super) fn acquire(
     let workspace = reg::check(root, config).map_err(|e| Failure::Workspace(e.to_string()))?;
     Ok(Admission {
         checkout,
+        reader: None,
         writer: Some(writer),
         installation,
         lake,
@@ -245,6 +250,7 @@ pub(super) fn actions(
     }
     Ok(Admission {
         checkout,
+        reader: None,
         writer: None,
         installation: None,
         lake,

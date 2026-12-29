@@ -37,7 +37,7 @@ pub(super) fn run(
         out.flush()?;
         let mut cmd = invocation(admission.root(), argv)?;
         admission.protect(&mut cmd);
-        execute(&mut cmd, budget, &mut out, &mut err)
+        execute(&mut cmd, budget, &mut out, &mut err, false)
     })();
     match result {
         Ok(code) => code,
@@ -67,26 +67,41 @@ fn invocation(root: &Path, argv: &[OsString]) -> io::Result<Command> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(super) fn fetch(cmd: &mut Command, budget: Duration) -> io::Result<u8> {
+    execute(
+        cmd,
+        budget,
+        &mut Console(io::stdout()),
+        &mut Console(io::stderr()),
+        true,
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn execute(
     cmd: &mut Command,
     budget: Duration,
     out: &mut (impl Write + Send),
     err: &mut (impl Write + Send),
+    grouped: bool,
 ) -> io::Result<u8> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "Report writer interrupted");
     if process::signal_exit().is_some() {
         return Err(interrupted());
     }
-    let mut child = cmd
-        .stdin(Stdio::inherit())
+    cmd.stdin(Stdio::inherit())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), launch_message(cmd, &e)))?;
+        .stderr(Stdio::piped());
+    let mut child = if grouped {
+        spawn_group(cmd)
+    } else {
+        cmd.spawn()
+    }
+    .map_err(|e| io::Error::new(e.kind(), launch_message(cmd, &e)))?;
     let deadline = Instant::now() + budget;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let mut process = process::Validator::new(child);
+    let mut process = process::Validator::new(child, grouped);
     let stop = AtomicBool::new(false);
     let counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
     let (tx, rx) = mpsc::channel();
@@ -103,9 +118,13 @@ fn execute(
             })?;
             let mut pending = 2;
             let mut complete = [false; 2];
+            let mut finished = None;
             let failure = loop {
+                if finished.is_none() && (grouped || pending == 0) {
+                    finished = process.status()?;
+                }
                 if pending == 0 {
-                    if let Some(status) = process.status()? {
+                    if let Some(status) = finished {
                         return Ok(exit_status(status));
                     }
                 }
@@ -240,4 +259,27 @@ impl<W: Write> Write for Console<W> {
             result => result,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_writer_settles_on_timeout() {
+    const CHILD: &str = "TEST_GROUPED_WRITER_TIMEOUT";
+    if let Some(path) = env::var_os(CHILD) {
+        std::thread::sleep(Duration::from_secs(2));
+        fs::write(path, "late").unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let late = dir.path().join("late");
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "lake::command::grouped_writer_settles_on_timeout",
+    ])
+    .env(CHILD, &late);
+    let deadline = Duration::from_millis(250);
+    let e = execute(&mut cmd, deadline, &mut Vec::new(), &mut Vec::new(), true).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    assert!(!late.exists());
 }

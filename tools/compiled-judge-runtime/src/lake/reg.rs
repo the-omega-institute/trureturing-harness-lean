@@ -82,7 +82,7 @@ impl<'de> Visitor<'de> for WorkspacePins {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn parse(bytes: &[u8]) -> Result<Pins> {
+pub(super) fn parse(bytes: &[u8]) -> Result<Pins> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let pins = match serde::Deserializer::deserialize_map(&mut json, WorkspacePins) {
         Err(error) if error.is_data() => return Err(INVALID.into()),

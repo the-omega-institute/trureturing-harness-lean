@@ -160,11 +160,11 @@ pub(super) struct Validator {
 
 #[cfg(not(verus_keep_ghost))]
 impl Validator {
-    pub(super) fn new(child: Child) -> Self {
+    pub(super) fn new(child: Child, grouped: bool) -> Self {
         Self {
             child,
             reaped: false,
-            grouped: false,
+            grouped,
         }
     }
 
@@ -293,8 +293,7 @@ pub(super) fn run_for(
     } else {
         cmd.spawn()?
     };
-    let mut validator = Validator::new(child);
-    validator.grouped = grouped;
+    let mut validator = Validator::new(child, grouped);
     let mut deadline = budget.map(|duration| Instant::now() + duration);
     let mut settling = false;
     let mut stdin = validator.child.stdin.take().filter(|_| !input.is_empty());

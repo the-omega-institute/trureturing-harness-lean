@@ -53,7 +53,11 @@ impl admission::Admission {
             }
             Ok(process::run_for(
                 cmd.current_dir(root).args(args),
-                process::Check::Workspace(program),
+                if self.reader.is_some() && program == "lake" {
+                    process::Check::Producer
+                } else {
+                    process::Check::Workspace(program)
+                },
                 budget,
             )?)
         }
@@ -193,8 +197,11 @@ impl admission::Admission {
     pub(super) fn interface(&self, revision: &str) -> Result<()> {
         let root = self.root();
         prepare_interface(root, revision, self.run_dependency())?;
-        let program = env::var("TRURETURING_INTERFACE_INVENTORY")
-            .ok()
+        let program = self
+            .reader
+            .as_ref()
+            .and_then(|reader| reader.inventory())
+            .or_else(|| env::var("TRURETURING_INTERFACE_INVENTORY").ok())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "trureturing-interface-inventory".into());
         // The interface inventory itself runs a Lake script in Reg.

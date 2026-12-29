@@ -13,7 +13,7 @@ pub(crate) fn script_byte(byte: u8) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use serde_json::{json, Value};
+    use serde_json::Value;
     use std::env;
     use std::fs::{DirBuilder, OpenOptions, Permissions};
     use std::io::{self, Write};
@@ -49,7 +49,11 @@ pub(crate) mod runtime {
             .filter(|s| !s.is_empty())
     }
 
-    fn log_path(root: &Path, script: &str) -> io::Result<PathBuf> {
+    fn log_path(
+        root: &Path,
+        script: &str,
+        allowed: impl FnOnce(&Path) -> bool,
+    ) -> io::Result<Option<PathBuf>> {
         if !script.bytes().all(super::script_byte) {
             return Err(io::Error::other("invalid maintenance script name"));
         }
@@ -71,11 +75,14 @@ pub(crate) mod runtime {
             }
             path.join("maintenance-logs")
         };
+        if !allowed(&directory) {
+            return Ok(None);
+        }
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&directory)?;
-        Ok(directory.join(format!("{script}.jsonl")))
+        Ok(Some(directory.join(format!("{script}.jsonl"))))
     }
 
     pub(crate) struct Sink {
@@ -84,10 +91,17 @@ pub(crate) mod runtime {
         start: Instant,
     }
     impl Sink {
-        pub(crate) fn new(root: &Path, script: &str, context: Value, start: Instant) -> Self {
-            let path = log_path(root, script)
+        pub(crate) fn new(
+            root: &Path,
+            script: &str,
+            context: Value,
+            start: Instant,
+            allowed: impl FnOnce(&Path) -> bool,
+        ) -> Self {
+            let path = log_path(root, script, allowed)
                 .map_err(|e| diagnostic("initialize", error_kind(&e)))
-                .ok();
+                .ok()
+                .flatten();
             Self {
                 path,
                 context,
@@ -102,7 +116,7 @@ pub(crate) mod runtime {
         pub(crate) fn emit(&self, event: &str, mut fields: Value) {
             let Some(path) = &self.path else { return };
             let now = OffsetDateTime::now_utc();
-            fields["time"] = json!(format!(
+            fields["time"] = serde_json::json!(format!(
                 "{}T{:02}:{:02}:{:02}.{:03}+00:00",
                 now.date(),
                 now.hour(),
@@ -110,7 +124,7 @@ pub(crate) mod runtime {
                 now.second(),
                 now.millisecond()
             ));
-            fields["event"] = json!(event);
+            fields["event"] = serde_json::json!(event);
             fields
                 .as_object_mut()
                 .unwrap()

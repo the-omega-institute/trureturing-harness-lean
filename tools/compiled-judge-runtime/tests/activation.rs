@@ -1049,6 +1049,10 @@ mod controls {
                 )
                 .unwrap();
             }
+            if env::var_os("INVALID_DIAGNOSTIC").is_some() {
+                io::stderr().write_all(&[0xff]).unwrap();
+                process::exit(42);
+            }
             if env::var_os("FETCH_FAIL").is_some() {
                 eprintln!("dependency unavailable");
                 process::exit(42);
@@ -1386,11 +1390,35 @@ mod controls {
             fs::remove_dir_all(&lake).unwrap();
             fs::remove_dir_all(f.host.join("original")).unwrap();
         }
+        let alias = f.host.join("log alias");
+        symlink(&f.host, &alias).unwrap();
+        for directory in [lake.join("logs"), alias.join(".lake/logs")] {
+            let empty = receipt(
+                invoke()
+                    .env("NO_FETCH", "1")
+                    .env("TRURETURING_MAINTENANCE_LOG_DIR", directory)
+                    .output()
+                    .unwrap(),
+                2,
+            );
+            assert!(empty["reason"]
+                .as_str()
+                .unwrap()
+                .contains("without creating .lake"));
+            assert!(!lake.exists());
+        }
         let empty = receipt(invoke().env("NO_FETCH", "1").output().unwrap(), 2);
         assert!(empty["reason"]
             .as_str()
             .unwrap()
             .contains("without creating .lake"));
+        assert!(!lake.exists());
+        let invalid = receipt(invoke().env("INVALID_DIAGNOSTIC", "1").output().unwrap(), 0);
+        assert_eq!(invalid["status"], "degraded");
+        assert!(invalid["reason"]
+            .as_str()
+            .unwrap()
+            .contains(char::REPLACEMENT_CHARACTER));
         assert!(!lake.exists());
         let malformed = f.bin.join("malformed");
         fs::write(&malformed, "").unwrap();

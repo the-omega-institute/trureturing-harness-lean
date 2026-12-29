@@ -94,7 +94,7 @@ pub(super) mod runtime {
                 "parent_run_id":parent
             });
             let log = Self {
-                sink: Sink::new(root, script, context, start),
+                sink: Sink::new(root, script, context, start, |_| true),
                 operation,
                 mode: mode.to_owned(),
             };

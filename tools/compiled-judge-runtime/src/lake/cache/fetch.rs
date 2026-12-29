@@ -94,9 +94,16 @@ pub(super) fn produce(
     let error = |message: String| (Command, format!("lake exe cache get failed: {message}"));
     let result = invoke().map_err(|e| error(e.to_string()))?;
     if !result.status.success() {
-        let message = std::str::from_utf8(&result.stderr)
-            .map_err(|e| (Directory, e.to_string()))?
-            .trim();
+        // Actions reports a failed command even when its diagnostic is not UTF-8.
+        // Preserve the Report reader's strict decoding.
+        let diagnostic = if expected.is_some() {
+            String::from_utf8_lossy(&result.stderr)
+        } else {
+            std::borrow::Cow::Borrowed(
+                std::str::from_utf8(&result.stderr).map_err(|e| (Directory, e.to_string()))?,
+            )
+        };
+        let message = diagnostic.trim();
         return Err(error(
             if message.is_empty() {
                 "unknown error"

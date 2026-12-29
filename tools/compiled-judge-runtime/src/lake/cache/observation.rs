@@ -37,6 +37,35 @@ mod native {
         parent: Option<String>,
     }
 
+    // Creating a configured log directory must never create a Lake tree,
+    // change its probe, or write through an alias while another producer owns it.
+    fn outside_lake(root: &Path, directory: &Path) -> bool {
+        let Ok(path) = std::path::absolute(directory) else {
+            return false;
+        };
+        for base in path.ancestors() {
+            let resolved = match base.canonicalize() {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            };
+            let tail = path.strip_prefix(base).expect("path ancestor");
+            if tail
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return false;
+            }
+            let target = resolved.join(tail);
+            return !target
+                .strip_prefix(root)
+                .ok()
+                .and_then(|rest| rest.iter().next())
+                .is_some_and(|name| name.eq_ignore_ascii_case(".lake"));
+        }
+        false
+    }
+
     impl Journal {
         pub(in crate::lake::cache) fn start(root: &Path) -> Self {
             let start = Instant::now();
@@ -44,7 +73,9 @@ mod native {
             let parent = setting("RUN_ID").or_else(|| setting("PARENT_RUN_ID"));
             let context = json!({"schema":1,"script":SCRIPT,"repository":root.to_string_lossy(),
                 "pid":std::process::id(),"parent_pid":null,"run_id":id,"parent_run_id":parent});
-            let sink = Sink::new(root, SCRIPT, context, start);
+            let sink = Sink::new(root, SCRIPT, context, start, |directory| {
+                outside_lake(root, directory)
+            });
             sink.emit("run_started", json!({}));
             Self {
                 sink,

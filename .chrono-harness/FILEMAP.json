@@ -2883,6 +2883,14 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/profile_package.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/lake/cache/ci.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
         }
       ],
       "verification": {
@@ -2891,6 +2899,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/compiled-judge-runtime/src/report_worker.rs",
+            "operation": "verify.report-worker"
           }
         ]
       }

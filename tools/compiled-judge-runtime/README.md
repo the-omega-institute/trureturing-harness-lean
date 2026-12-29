@@ -131,6 +131,17 @@ directory intact. Only an unlinked checkout can restore the Release archive.
 The receipt retains empty source and copy fields. Cold compilation still
 requires consent.
 
+## Actions dependency distribution
+
+Use the same authenticated #451 input as for the public Lake archive. Select the worker built from the current source.
+
+```sh
+worker="$CARGO_TARGET_DIR/release/trureturing-report-worker"
+TRURETURING_RUNTIME_ISSUER="dependencies/$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$originals" "$worker" "$RUNNER_TEMP/dependencies-$PLATFORM.tar.gz"
+```
+
+The archive contains the worker, LICENSE and three Inspector pairs of Lake manifests and configurations. The worker selects the pairs from its compiled manifest. Keep all eight files together. The host supplies mise, the pinned Reg tools, Lake and Git. This distribution serves the two Actions commands below. Report publishing and public builds use their own archives.
+
 ## Ensure the compiler cache
 
 The four Actions callers still use the issued managed preparation and guarded Mathlib fallback until the independent package and host switch are verified. Keep their pins available for rollback.

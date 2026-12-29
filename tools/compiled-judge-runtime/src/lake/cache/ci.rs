@@ -236,12 +236,10 @@ mod native {
         let stage = tempfile::Builder::new()
             .prefix(".lean-build-")
             .tempdir_in(root)?;
-        for name in RUNTIME_FILES.lines().filter(|name| {
-            name.starts_with("tools/lean-inspector")
-                && (name.ends_with("/lake-manifest.json")
-                    || name.ends_with("/lakefile.toml")
-                    || name.ends_with("/lakefile.lean"))
-        }) {
+        for name in crate::lake_inputs::manifest(true)
+            .lines()
+            .filter(|name| *name != "LICENSE")
+        {
             let path = Path::new(name);
             let relative = path.strip_prefix("tools")?;
             directories(package, path.parent().unwrap(), false)?;

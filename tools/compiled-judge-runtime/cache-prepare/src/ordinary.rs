@@ -300,7 +300,12 @@ mod native {
         Ok(format!("[{}]", names.join(", ")))
     }
 
-    pub(crate) fn child(driver: &Command, root: &Path, guard: &File, program: &str) -> Command {
+    pub(crate) fn child(
+        driver: &Command,
+        root: &Path,
+        guard: &File,
+        program: impl AsRef<std::ffi::OsStr>,
+    ) -> Command {
         let mut cmd = command(program);
         cmd.current_dir(root);
         for (key, value) in driver.get_envs() {

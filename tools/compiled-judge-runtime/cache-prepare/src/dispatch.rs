@@ -147,7 +147,7 @@ fn policy(phase: Phase, skip: bool) -> (bool, bool, bool) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{foreground, logged, supervise, Reader, Task};
+pub(crate) use native::{foreground, forward, logged, supervise, Reader, Task};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -280,17 +280,21 @@ mod native {
         Ok(exit_status(supervise(child)?))
     }
 
-    pub(crate) fn supervise(mut child: Child) -> io::Result<ExitStatus> {
-        loop {
-            let pending = PENDING.swap(0, Ordering::Relaxed);
-            for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
-                if pending & flag != 0 {
-                    // SAFETY: this is our own, still unreaped direct child.
-                    unsafe {
-                        libc::kill(child.id() as libc::pid_t, signal);
-                    }
+    pub(crate) fn forward(pid: u32) {
+        let pending = PENDING.swap(0, Ordering::Relaxed);
+        for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
+            if pending & flag != 0 {
+                // SAFETY: this is our own, still unreaped direct child.
+                unsafe {
+                    libc::kill(pid as libc::pid_t, signal);
                 }
             }
+        }
+    }
+
+    pub(crate) fn supervise(mut child: Child) -> io::Result<ExitStatus> {
+        loop {
+            forward(child.id());
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
@@ -355,22 +359,36 @@ mod native {
                 None
             };
 
-            let mut cmd = child(self.driver, root, self.install, "dotnet");
+            let mut cmd = child(
+                self.driver,
+                root,
+                self.install,
+                if donor {
+                    OsStr::new("dotnet")
+                } else {
+                    self.driver.get_program()
+                },
+            );
             crate::reader_git::reader_git(&mut cmd, root, root, true)?;
             if !crate::ordinary::reader(self.producer.is_absolute(), self.producer.is_file()) {
                 return Err("candidate producer DLL is absent".into());
             }
-            cmd.env("FULL_BUILD", if full { "1" } else { "0" })
-                .arg(self.producer)
-                .arg("with-cache-reader");
-            if donor {
-                if let Some(path) =
-                    env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
-                {
-                    cmd.arg("--donor-repository").arg(path);
-                }
-            } else {
-                cmd.arg("--prebuilt");
+            cmd.env("FULL_BUILD", if full { "1" } else { "0" });
+            if !donor {
+                // Run admission with the exact Git adapter and installed Reg tools
+                // selected above. The callback can only build fixed Report targets.
+                cmd.env("GIT_NO_LAZY_FETCH", "1")
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .args(self.driver.get_args())
+                    .stdout(out.try_clone()?)
+                    .stderr(err.try_clone()?);
+                return wait(&mut cmd, err);
+            }
+            cmd.arg(self.producer).arg("with-cache-reader");
+            if let Some(path) =
+                env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
+            {
+                cmd.arg("--donor-repository").arg(path);
             }
             cmd.arg("--");
             match task {
@@ -440,9 +458,7 @@ mod native {
                         .arg(root.join("tools/lean-inspector/build_inputs.py"))
                         .args(["compile-scope-with-writer", "--targets", roots]);
                 }
-                Task::Prebuilt => {
-                    cmd.args(self.driver.get_args());
-                }
+                Task::Prebuilt => unreachable!("dispatched before managed readers"),
             }
             if let Some(build) = &guard {
                 inherit_guard(&mut cmd, build);

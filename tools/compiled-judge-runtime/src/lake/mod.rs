@@ -1,14 +1,22 @@
-//! The Report worker's full-build writer. Admission owns both locks until
-//! the command and its pipes have settled. Scoped builds have a separate owner.
+//! Shared Lake admission. The worker has its own shard writer. Cache preparation
+//! uses a distinct read-only path for the prebuilt Report build.
 mod admission;
 mod archive;
 mod cache;
 mod command;
 mod dependencies;
 mod donor;
-mod guard;
+pub(crate) mod guard;
 mod pins;
 mod policy;
+#[cfg_attr(
+    not(verus_keep_ghost),
+    allow(
+        dead_code,
+        reason = "only the preparation launcher runs the prebuilt reader"
+    )
+)]
+pub(crate) mod prebuilt;
 mod process;
 mod receipt;
 mod reg;

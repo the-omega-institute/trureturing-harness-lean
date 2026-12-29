@@ -3,8 +3,15 @@ mod build_work;
 #[path = "../../src/byte_match.rs"]
 mod byte_match;
 mod dispatch;
-#[path = "../../src/lake/guard.rs"]
-mod guard;
+// The full shard writer is only dispatched by the Report worker.
+#[cfg_attr(
+    not(verus_keep_ghost),
+    expect(dead_code, reason = "worker-only shard command and cache provisioning")
+)]
+#[path = "../../src/lake/mod.rs"]
+mod lake;
+#[cfg(not(verus_keep_ghost))]
+use lake::guard;
 #[path = "../../src/interrupt.rs"]
 mod interrupt;
 // Use the same registered paths as scoped Report preparation. Output checks
@@ -54,7 +61,14 @@ fn prepare_request(host: bool, count: usize, regenerate: bool) -> bool {
     ok == (full && selected && workspace && reading && writing),
 ))]
 fn admitted(full: bool, selected: bool, workspace: bool, reading: bool, writing: bool) -> bool {
-    full && selected && workspace && reading && writing
+    reader_request(full, selected, workspace, reading) && writing
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (full && selected && workspace && reading),
+))]
+fn reader_request(full: bool, selected: bool, workspace: bool, reading: bool) -> bool {
+    full && selected && workspace && reading
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -119,15 +133,14 @@ mod native {
     }
 
     fn prepare(root: &Path, exe: &Path, profile: Profile, regenerate: bool) -> Command {
-        // Only the prebuilt callback tail is carried across preparation.
-        let mut driver = command("dotnet");
+        // Only the fixed Report reader runs after the selected preparation phases.
+        let mut driver = command(exe);
         driver.current_dir(root);
         if profile == Profile::Work {
             driver.env_remove(INSTALLED);
         }
         driver
-            .arg(exe)
-            .arg("prebuilt-workspace")
+            .arg("prebuilt-reader")
             .arg(root)
             .arg(if regenerate { "regenerate" } else { "build" })
             .env(VIEW, exe);
@@ -201,11 +214,15 @@ mod native {
         Ok((reading, writing))
     }
 
-    fn locked(root: &Path, exe: &Path, workspace: bool) -> Result<()> {
+    fn installed(root: &Path, exe: &Path) -> Result<bool> {
         let inputs = profile(exe.parent().unwrap())?.inputs();
         let installed = root.join(inputs);
         require_file(&installed)?;
-        let bound = fs::read(installed)? == fs::read(exe.parent().unwrap().join(inputs))?;
+        Ok(fs::read(installed)? == fs::read(exe.parent().unwrap().join(inputs))?)
+    }
+
+    fn locked(root: &Path, exe: &Path, workspace: bool) -> Result<()> {
+        let bound = installed(root, exe)?;
         let home = env::home_dir().ok_or("missing writer guard directory")?;
         let (reading, writing) = guards(root, &home)?;
         let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
@@ -215,7 +232,7 @@ mod native {
         Ok(())
     }
 
-    fn prebuilt(args: &[OsString]) -> Result<u8> {
+    fn prebuilt(args: &[OsString], reader: bool) -> Result<u8> {
         let [host, mode, lake, targets @ ..] = args else {
             return Err("expected the prebuilt report request".into());
         };
@@ -234,7 +251,21 @@ mod native {
             return Err("expected the cache preparation report request".into());
         }
         let host_dir = root.join("tools/lean-inspector-reg");
-        locked(&root, &exe, kind(&host_dir)?.is_some_and(|k| k.is_dir()))?;
+        let workspace = kind(&host_dir)?.is_some_and(|k| k.is_dir());
+        if reader {
+            let install = root.join("build/tools-releases/install.lock");
+            require_file(&install)?;
+            let reading = matches!(
+                File::open(install)?.try_lock(),
+                Err(TryLockError::WouldBlock)
+            );
+            let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+            if !super::reader_request(full, installed(&root, &exe)?, workspace, reading) {
+                return Err("expected installed Report inputs under the installation lock".into());
+            }
+            return crate::lake::prebuilt::run(&root, &exe, args, crate::dispatch::forward);
+        }
+        locked(&root, &exe, workspace)?;
         crate::view::run(&root, |view| {
             let mut args = vec![
                 host.clone(),
@@ -287,11 +318,21 @@ mod native {
     pub(super) fn main(args: &[OsString]) -> u8 {
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
+            [op, rest @ ..] if op == "prebuilt-reader" => {
+                return crate::dispatch::foreground(|| prebuilt(rest, true)).unwrap_or_else(
+                    |error| {
+                        eprintln!("LEAN_PRODUCER_FAILED {error}");
+                        2
+                    },
+                );
+            }
             [op, rest @ ..] if op == "prebuilt-workspace" => {
-                return crate::dispatch::foreground(|| prebuilt(rest)).unwrap_or_else(|error| {
-                    eprintln!("lean-inspector-native: {error}");
-                    1
-                });
+                return crate::dispatch::foreground(|| prebuilt(rest, false)).unwrap_or_else(
+                    |error| {
+                        eprintln!("lean-inspector-native: {error}");
+                        1
+                    },
+                );
             }
             [op, rest @ ..] if op == "regenerate" => {
                 if let Err(error) = callback(rest) {
@@ -387,10 +428,9 @@ mod native {
                 assert_eq!(selected, p);
                 for regen in [false, true] {
                     let cmd = prepare(host.path(), &exe, selected, regen);
-                    assert_eq!(cmd.get_program(), "dotnet");
+                    assert_eq!(cmd.get_program(), exe);
                     let args = vec![
-                        exe.as_os_str(),
-                        OsStr::new("prebuilt-workspace"),
+                        OsStr::new("prebuilt-reader"),
                         host.path().as_os_str(),
                         OsStr::new(if regen { "regenerate" } else { "build" }),
                     ];

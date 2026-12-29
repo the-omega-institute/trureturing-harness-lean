@@ -1514,7 +1514,14 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let f = Fixture::new();
         let profile = f.host.join("Meta/frozen-refresh");
         let call = || f.runtime().arg("frozen-refresh").output().unwrap();
-        Fixture::assert_run(f.runtime().arg("other").output().unwrap(), 2, "--host-root");
+        for args in [
+            &["other"][..],
+            &["prepare-cache"],
+            &["prepare-cache", "--regenerate"],
+        ] {
+            Fixture::assert_run(f.runtime().args(args).output().unwrap(), 2, "--host-root");
+            assert!(!f.host.join("tools").exists());
+        }
         Fixture::assert_run(
             f.runtime()
                 .args(["frozen-refresh", "extra"])

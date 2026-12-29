@@ -162,9 +162,13 @@ trureturing-compiled-judge-runtime --host-root "$lane" bindonly-probe "$statemen
 ```
 
 The flight ID and timeout are optional. The command runs `make lean LEAN_TARGETS=Mathlib`
-in the selected lane and checks the generated file through the managed cache reader.
+in the selected lane. Once that build exits, the probe holds the checkout directory
+while running `lake env` and the timed Lean search. It does not install tools,
+borrow a donor or run a second cache preparation. Use this reader only after
+other writers in that lane coordinate on the checkout directory (see #1110).
 The timeout applies to Lean after preparation. The `.lean`, `.ensure.log` and `.out`
-files are under `.lake/bindonly-probe/`. The `BINDONLY_PROBE` line reports
+files are under `.lake/bindonly-probe/`. Both directories must be real directories
+in this checkout. An interrupted runner reports an error. The `BINDONLY_PROBE` line reports
 `closed` (exit 3), `open` (exit 0), or `error` (exit 2). An open search, including
 a timeout, leaves the research question undecided. Check the saved output for details.
 

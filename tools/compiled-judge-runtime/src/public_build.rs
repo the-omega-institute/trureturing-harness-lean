@@ -58,7 +58,7 @@ fn named_target(target: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{read_dependencies, run};
+pub(crate) use native::{build_command, probe, read_dependencies, run};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (prefix && single_name && suffix_len > 0),
@@ -155,7 +155,7 @@ mod native {
         .then_some(groups)
     }
 
-    fn build_command(program: impl AsRef<OsStr>, root: &Path, full: bool) -> Command {
+    pub(crate) fn build_command(program: impl AsRef<OsStr>, root: &Path, full: bool) -> Command {
         let mut cmd = command(program);
         cmd.current_dir(root)
             .env("FULL_BUILD", if full { "1" } else { "0" });
@@ -290,6 +290,51 @@ mod native {
             return Ok(2);
         };
         run_lake(root, package, Task::Build(groups, full))
+    }
+
+    fn checkout_guard(root: &Path) -> Result<File> {
+        crate::guard::checkout(root).map_err(|failure| match failure {
+            crate::guard::Failure::Busy(e) => {
+                format!("Lake output is busy or unavailable: {e}").into()
+            }
+            crate::guard::Failure::Failed(message) => message.into(),
+        })
+    }
+
+    // Mathlib was prepared by the host's named build. Take ownership again
+    // after make exits, since lake env can update this checkout's metadata.
+    pub(crate) fn probe(
+        root: &Path,
+        budget: &OsStr,
+        path: &Path,
+        log: &File,
+        flight: &File,
+    ) -> Result<i32> {
+        let checkout = checkout_guard(root)?;
+        let timer = if cfg!(target_os = "macos") {
+            "gtimeout"
+        } else {
+            "timeout"
+        };
+        let mut lake = build_command("lake", root, false);
+        lake.args(["env", timer])
+            .arg(budget)
+            .arg("lean")
+            .arg(path)
+            .env("LC_ALL", "C")
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?);
+        inherit_guard(&mut lake, &checkout);
+        inherit_guard(&mut lake, flight);
+        let signals = interrupt::start(interrupt::record)?;
+        let status = wait(spawn(&mut lake)?)?;
+        // Only a completed search can establish that the goal is still open.
+        if let Some(exit) = signals.finish() {
+            return Err(format!("probe interrupted (exit {exit})").into());
+        }
+        status
+            .code()
+            .ok_or_else(|| format!("probe terminated: {status}").into())
     }
 
     enum Task<'a> {
@@ -470,10 +515,7 @@ mod native {
             return Err(format!("prepare Reg workspace: {status}").into());
         }
         let writer = writer(root)?;
-        let checkout = crate::guard::checkout(root).map_err(|failure| match failure {
-            crate::guard::Failure::Busy(e) => format!("Lake output is busy or unavailable: {e}"),
-            crate::guard::Failure::Failed(message) => message,
-        })?;
+        let checkout = checkout_guard(root)?;
         let launch = |mut lake: Command| -> Result<u8> {
             if let Some(exit) = interrupt::signal_exit() {
                 return Ok(exit);

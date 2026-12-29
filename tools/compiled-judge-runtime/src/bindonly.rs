@@ -27,15 +27,29 @@ pub fn classify(code: i32, missing: bool, invalid: bool) -> Outcome {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(exit => ensures
+    (exit == 3) <==> (*outcome == Outcome::Closed),
+    (exit == 0) <==> (*outcome == Outcome::Open || *outcome == Outcome::Timeout),
+    (exit == 2) <==> (*outcome == Outcome::MissingMathlib || *outcome == Outcome::InvalidStatement),
+))]
+fn probe_exit(outcome: &Outcome) -> u8 {
+    match outcome {
+        Outcome::Closed => 3,
+        Outcome::Open | Outcome::Timeout => 0,
+        Outcome::MissingMathlib | Outcome::InvalidStatement => 2,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod native {
-    use super::{classify, Outcome};
+    use super::{classify, probe_exit, Outcome};
+    use crate::public_build;
+    use crate::workspace::native::{directories, inherit_guard};
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, BufRead, BufReader, Write};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
-    use std::process::Command;
     use std::time::Instant;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -126,11 +140,7 @@ pub mod native {
         }
     }
 
-    pub fn run(
-        lane: &Path,
-        args: &[OsString],
-        reader: impl FnOnce(&Path, &OsStr, &Path, &File) -> Result<i32>,
-    ) -> u8 {
+    pub fn run(lane: &Path, args: &[OsString]) -> u8 {
         let mut reported_probe = None;
         let mut seconds = 0;
         let result = (|| -> Result<(u8, &'static str, String)> {
@@ -160,7 +170,8 @@ pub mod native {
             }
             let root = lane.canonicalize()?;
             let dir = root.join(".lake/bindonly-probe");
-            fs::create_dir_all(&dir).map_err(|_| "cannot-create-probe-dir")?;
+            directories(&root, Path::new(".lake/bindonly-probe"), true)
+                .map_err(|_| "cannot-create-probe-dir")?;
             let name = format!("BindOnlyProbe_{flight}.lean");
             let probe = dir.join(&name);
             let mut source = output_file(&probe)?;
@@ -175,10 +186,11 @@ pub mod native {
             let path = dir.join(format!("{name}.out"));
             let output = output_file(&path)?;
             output.set_len(0)?;
-            let ensure = Command::new("make")
+            let mut make = public_build::build_command("make", &root, false);
+            inherit_guard(&mut make, &source);
+            let ensure = make
                 .args(["lean", "LEAN_TARGETS=Mathlib"])
                 .env("LC_ALL", "C")
-                .current_dir(&root)
                 .stderr(ensure_log.try_clone()?)
                 .stdout(ensure_log)
                 .status();
@@ -186,30 +198,28 @@ pub mod native {
                 return Err("ensure-failed".into());
             }
             let started = Instant::now();
-            let read = reader(&root, budget, &probe, &output);
+            let read = public_build::probe(&root, budget, &probe, &output, &source);
             seconds = started.elapsed().as_secs();
             let code = read.map_err(|err| {
                 let _ = writeln!(&output, "{err}");
                 "probe-runner-failed"
             })?;
             let (outcome, other) = diagnose(code, &path)?;
-            Ok(match outcome {
-                Outcome::Closed => (3, "closed", String::new()),
+            let exit = probe_exit(&outcome);
+            let (status, detail) = match outcome {
+                Outcome::Closed => ("closed", String::new()),
                 Outcome::Timeout => (
-                    0,
                     "open",
                     format!(" reason=timeout budget={}", budget.display()),
                 ),
-                Outcome::Open => (0, "open", format!(" exit={code}")),
-                Outcome::MissingMathlib => {
-                    (2, "error", " reason=mathlib-unavailable-in-lane".into())
-                }
+                Outcome::Open => ("open", format!(" exit={code}")),
+                Outcome::MissingMathlib => ("error", " reason=mathlib-unavailable-in-lane".into()),
                 Outcome::InvalidStatement => (
-                    2,
                     "error",
                     format!(" reason=statement-did-not-elaborate errors={other}"),
                 ),
-            })
+            };
+            Ok((exit, status, detail))
         })();
         let (code, status, detail) =
             result.unwrap_or_else(|err| (2, "error", format!(" reason={err}")));

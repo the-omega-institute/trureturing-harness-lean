@@ -94,7 +94,7 @@ impl Admission {
 
     pub(super) fn materialize(&self) -> Result<()> {
         use crate::lake::policy::{report_omega, OmegaSelection};
-        use dependencies::{interface, omega};
+        use dependencies::omega;
         let run = self.run_dependency();
         let workspace = self.workspace.as_ref();
         let selected = workspace.and_then(|pins| pins.omega.as_deref());
@@ -109,7 +109,7 @@ impl Admission {
             OmegaSelection::Absent => (),
         }
         if let Some(revision) = workspace.and_then(|pins| pins.interface.as_deref()) {
-            interface(root, revision, run)?;
+            self.interface(revision)?;
         }
         Ok(())
     }

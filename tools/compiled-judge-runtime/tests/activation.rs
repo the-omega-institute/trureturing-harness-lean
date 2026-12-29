@@ -772,6 +772,16 @@ mod controls {
             .join(format!("{key:x}.lock"))
     }
 
+    fn wait_for_release(root: &Path) -> ! {
+        fs::write(root.join("ready"), "").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !root.join("release-lake").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fs::write(root.join("lake-finished"), "").unwrap();
+        process::exit(91);
+    }
+
     fn mock_lake(args: &[String]) {
         let root = host();
         assert_eq!(env::current_dir().unwrap(), root);
@@ -812,13 +822,7 @@ mod controls {
             ));
         }
         if env::var_os("WAIT_FOR_SIGNAL").is_some() {
-            fs::write(root.join("ready"), "").unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-            while !root.join("release-lake").exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            fs::write(root.join("lake-finished"), "").unwrap();
-            process::exit(91);
+            wait_for_release(&root);
         }
         if env::var_os("CLOSED_READER").is_some() {
             // The worker must flush an unterminated fragment to a closed pipe.
@@ -1059,33 +1063,47 @@ mod controls {
         }
         // Kill only the Report proxy. Its live Lake process must still
         // exclude a build with a different HOME until the last write.
-        let killed = launch(WORK)
-            .env("WAIT_FOR_SIGNAL", libc::SIGKILL.to_string())
-            .output()
-            .unwrap();
-        Fixture::assert_run(killed, 137, "");
-        let other_build = build
-            .runtime()
-            .current_dir(root.parent().unwrap())
-            .env("FAKE_HOST", root)
-            .env("HOME", &build.host)
-            .arg("build")
-            .args(TEST_TARGETS)
-            .output()
-            .unwrap();
-        let protected = matches!(guard.try_lock(), Err(fs::TryLockError::WouldBlock));
-        assert!(!root.join("lake-finished").exists());
-        fs::write(root.join("release-lake"), "").unwrap();
-        Fixture::assert_run(other_build, 1, "Lake output is busy");
-        assert!(protected);
-        let start = std::time::Instant::now();
-        while guard.try_lock().is_err() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(5));
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        for inventory in [false, true] {
+            let mut writer = launch(WORK);
+            if inventory {
+                writer
+                    .env("NESTED_INVENTORY", "1")
+                    .env(CONFIG, root.join("custom mise/config"))
+                    .env(
+                        "TRURETURING_INTERFACE_INVENTORY",
+                        f.bin.join("trureturing-interface-inventory"),
+                    );
+            }
+            let killed = writer
+                .env("WAIT_FOR_SIGNAL", libc::SIGKILL.to_string())
+                .output()
+                .unwrap();
+            Fixture::assert_run(killed, 137, "");
+            let other_build = build
+                .runtime()
+                .current_dir(root.parent().unwrap())
+                .env("FAKE_HOST", root)
+                .env("HOME", &build.host)
+                .arg("build")
+                .args(TEST_TARGETS)
+                .output()
+                .unwrap();
+            let protected = matches!(guard.try_lock(), Err(fs::TryLockError::WouldBlock));
+            assert!(!root.join("lake-finished").exists());
+            fs::write(root.join("release-lake"), "").unwrap();
+            Fixture::assert_run(other_build, 1, "Lake output is busy");
+            assert!(protected);
+            let start = std::time::Instant::now();
+            while guard.try_lock().is_err() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            guard.unlock().unwrap();
+            assert!(root.join("lake-finished").is_file());
+            fs::remove_file(root.join("ready")).unwrap();
+            fs::remove_file(root.join("lake-finished")).unwrap();
+            fs::remove_file(root.join("release-lake")).unwrap();
         }
-        guard.unlock().unwrap();
-        assert!(root.join("lake-finished").is_file());
-        fs::remove_file(root.join("ready")).unwrap();
         for (lane, code) in [(FINAL, 39), (WORK, 0), (FINAL, 0)] {
             let out = launch(lane)
                 .env("LAKE_EXIT", code.to_string())
@@ -1255,6 +1273,38 @@ mod controls {
     }
 
     fn mock_report_child(name: &str, args: &[String]) {
+        if env::var_os("NESTED_INVENTORY").is_some() {
+            match name {
+                "mise" => return mock_mise(args),
+                "trureturing-reg-workspace" => {
+                    assert_eq!(args[0], "check");
+                    println!(
+                        "{}",
+                        serde_json::json!({"leanInspectorInterface": "a".repeat(40)})
+                    );
+                    return;
+                }
+                "trureturing-interface-inventory" => {
+                    assert_eq!(Path::new(&args[0]), host());
+                    let _ = Command::new("lake")
+                        .current_dir(host().join("Reg"))
+                        .args(["script", "run", "leanInspectorInterface/interfacePaths"])
+                        .output()
+                        .unwrap();
+                    return;
+                }
+                "lake" if args == ["-d", "Reg", "env", "true"] => return,
+                "lake" => {
+                    assert_eq!(
+                        args,
+                        ["script", "run", "leanInspectorInterface/interfacePaths"]
+                    );
+                    assert_eq!(env::current_dir().unwrap(), host().join("Reg"));
+                    wait_for_release(&host());
+                }
+                _ => (),
+            }
+        }
         if env::var_os("TEST_WRITER").is_some() && name == "git" {
             let root = host();
             assert_eq!(env::current_dir().unwrap(), root);

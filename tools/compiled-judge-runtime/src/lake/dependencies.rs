@@ -158,7 +158,7 @@ pub(super) fn omega(
 // The Report launcher passes no --prebuilt. The inventory checks the resolved
 // workspace even when the initial Git checkout already had the requested HEAD.
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn interface(
+fn prepare_interface(
     root: &Path,
     revision: &str,
     invoke: impl Fn(&Path, &str, &[&str], Duration) -> Result<Output> + Copy,
@@ -185,21 +185,33 @@ pub(super) fn interface(
             .into());
         }
     }
-    let program = env::var("TRURETURING_INTERFACE_INVENTORY")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "trureturing-interface-inventory".into());
-    let bytes = reg::output(root, &program, command(&program).arg(root))
-        .map_err(|e| format!("Reg interface inventory failed: {e}"))?;
-    let manifest: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("Reg interface inventory failed: {e}"))?;
-    let actual = manifest.get("revision").ok_or(
-        "Reg interface inventory failed: The given key was not present in the dictionary.",
-    )?;
-    if actual != revision {
-        return Err(format!("Reg interface inventory selected a different revision than the workspace owner ({revision})").into());
-    }
     Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl admission::Admission {
+    pub(super) fn interface(&self, revision: &str) -> Result<()> {
+        let root = self.root();
+        prepare_interface(root, revision, self.run_dependency())?;
+        let program = env::var("TRURETURING_INTERFACE_INVENTORY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "trureturing-interface-inventory".into());
+        // The interface inventory itself runs a Lake script in Reg.
+        let mut inventory = command(&program);
+        self.protect(&mut inventory);
+        let bytes = reg::output(root, &program, inventory.arg(root))
+            .map_err(|e| format!("Reg interface inventory failed: {e}"))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Reg interface inventory failed: {e}"))?;
+        let actual = manifest.get("revision").ok_or(
+            "Reg interface inventory failed: The given key was not present in the dictionary.",
+        )?;
+        if actual != revision {
+            return Err(format!("Reg interface inventory selected a different revision than the workspace owner ({revision})").into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -242,7 +254,7 @@ mod tests {
             err.to_string(),
             format!("Lake could not prepare omegamath at {revision}: offline")
         );
-        let err = interface(temp.path(), &revision, |_, program, args, _| {
+        let err = prepare_interface(temp.path(), &revision, |_, program, args, _| {
             assert_eq!(program, "lake");
             assert_eq!(args, ["-d", "Reg", "env", "true"]);
             output(1, "", "offline\n")

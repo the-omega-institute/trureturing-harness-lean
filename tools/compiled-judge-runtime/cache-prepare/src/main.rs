@@ -266,7 +266,20 @@ mod native {
             return crate::lake::prebuilt::run(&root, &exe, args, crate::dispatch::forward);
         }
         locked(&root, &exe, workspace)?;
+        let mut relay = env::var_os(crate::lake::prebuilt::CANCEL)
+            .as_deref()
+            .map(crate::dispatch::Relay::open)
+            .transpose()?;
+        if let Some(channel) = &mut relay {
+            channel.poll()?;
+        }
         crate::view::run(&root, |view| {
+            if let Some(channel) = &mut relay {
+                channel.poll()?;
+                if let Some(code) = crate::interrupt::signal_exit() {
+                    return Ok(code);
+                }
+            }
             let mut args = vec![
                 host.clone(),
                 lake.clone(),
@@ -278,12 +291,13 @@ mod native {
             args.extend_from_slice(targets);
             if regenerate {
                 callback(&args)?;
-                Ok(crate::regenerate::run(&args))
+                Ok(crate::regenerate::run(&args, relay.as_mut()))
             } else {
                 Ok(exit_status(crate::regenerate::launch(
                     &root,
                     &args[1..],
                     false,
+                    relay.as_mut(),
                 )?))
             }
         })
@@ -339,7 +353,7 @@ mod native {
                     eprintln!("{NAME}: {error}");
                     return 2;
                 }
-                return crate::regenerate::run(rest);
+                return crate::regenerate::run(rest, None);
             }
             [flag, root, op, tail @ ..] if flag == "--host-root" && op == "prepare-cache" => {
                 let regen = tail.first().is_some_and(|arg| arg == "--regenerate");

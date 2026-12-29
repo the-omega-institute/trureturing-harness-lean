@@ -56,7 +56,9 @@ fn package(root: &Path, name: &str, revision: &str) -> Result<()> {
     ) {
         return Err("Invalid pinned Git package in lake-manifest.json".into());
     }
-    let dir = dependencies::checkout(root, name)?;
+    // Ordinary manifest entries can share a checkout. Only Omega and the
+    // Reg interface have an independent no-symlink ownership requirement.
+    let dir = root.join(".lake/packages").join(name);
     if !dir.join(".git").exists() {
         return Err(format!("Missing prebuilt Git dependency {name} at {revision}").into());
     }
@@ -100,6 +102,7 @@ fn packages(admission: &Admission) -> Result<()> {
         .as_ref()
         .and_then(|pins| pins.interface.as_deref())
     {
+        dependencies::checkout(root, "leanInspectorInterface")?;
         package(root, "leanInspectorInterface", revision)?;
         let mut cmd = command("python3");
         local(&mut cmd)
@@ -146,7 +149,15 @@ fn invocation(root: &Path, exe: &Path, args: &[OsString], wrap: bool) -> Command
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn run(root: &Path, exe: &Path, args: &[OsString], forward: fn(u32)) -> Result<u8> {
+pub(crate) const CANCEL: &str = "TRURETURING_PREBUILT_CANCEL";
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn run(
+    root: &Path,
+    exe: &Path,
+    args: &[OsString],
+    forward: fn(u32, Option<&File>) -> io::Result<()>,
+) -> Result<u8> {
     let admission = match admission::enter(root) {
         Ok(owner) => owner,
         Err(failure) => {
@@ -163,7 +174,17 @@ pub(crate) fn run(root: &Path, exe: &Path, args: &[OsString], forward: fn(u32)) 
         env::var_os("STRATALINT_CI_COMPUTE_ACTIVE").as_deref() == Some(OsStr::new("1")),
     );
     let mut cmd = invocation(root, exe, args, wrap);
-    command::guarded(&mut cmd, dependencies::fetch_budget(), forward)
+    // ci_compute owns the allowance and timeout owns its process group.
+    // Interrupting Python here would orphan the callback and lose accounting.
+    // A private file survives the wrapper closing all non-stdio descriptors.
+    cmd.env_remove(CANCEL);
+    let relay = wrap.then(tempfile::NamedTempFile::new).transpose()?;
+    if let Some(file) = &relay {
+        cmd.env(CANCEL, file.path());
+    }
+    command::guarded(&mut cmd, dependencies::fetch_budget(), &|pid| {
+        forward(pid, relay.as_ref().map(|file| file.as_file()))
+    })
 }
 
 #[cfg(all(test, not(verus_keep_ghost)))]
@@ -197,6 +218,11 @@ mod tests {
         fs::create_dir_all(&dir)?;
         symlink("missing", dir.join("pkg"))?;
         assert!(package(root, "pkg", &revision)
+            .unwrap_err()
+            .to_string()
+            .contains("Missing prebuilt Git dependency pkg"));
+        symlink("missing", dir.join("leanInspectorInterface"))?;
+        assert!(dependencies::checkout(root, "leanInspectorInterface")
             .unwrap_err()
             .to_string()
             .contains("symlink"));

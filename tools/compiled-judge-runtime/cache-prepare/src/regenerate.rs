@@ -73,6 +73,7 @@ pub(crate) use native::{launch, observed, phase, run};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{remove_tree, retain};
+    use crate::dispatch::Relay;
     use std::ffi::{CString, OsStr, OsString};
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
@@ -292,7 +293,12 @@ mod native {
         }
     }
 
-    pub(crate) fn launch(root: &Path, argv: &[OsString], regenerate: bool) -> Result<ExitStatus> {
+    pub(crate) fn launch(
+        root: &Path,
+        argv: &[OsString],
+        regenerate: bool,
+        mut relay: Option<&mut Relay>,
+    ) -> Result<ExitStatus> {
         let program = &argv[0];
         let candidates = if program.as_bytes().contains(&b'/') {
             vec![CString::new(program.as_bytes())?]
@@ -305,6 +311,7 @@ mod native {
         let arguments = Strings::new(argv.iter().cloned())?;
         let environment = Strings::new(
             std::env::vars_os()
+                .filter(|(key, _)| key != crate::lake::prebuilt::CANCEL)
                 .filter(|(key, _)| !regenerate || key != REGENERATE)
                 .map(|(mut key, value)| {
                     key.push("=");
@@ -353,6 +360,9 @@ mod native {
                     .unwrap_or(last))
             });
         }
+        if let Some(channel) = &mut relay {
+            channel.poll()?;
+        }
         if crate::interrupt::signal_exit().is_some() {
             return Err("interrupted before report build".into());
         }
@@ -364,11 +374,7 @@ mod native {
             };
             io_message(&e, subject)
         })?;
-        Ok(crate::dispatch::supervise(child)?)
-    }
-
-    fn build(root: &Path, argv: &[OsString]) -> Result<()> {
-        checked(argv, launch(root, argv, true)?)
+        Ok(crate::dispatch::supervise(child, relay)?)
     }
 
     fn regenerate(
@@ -394,10 +400,12 @@ mod native {
         invoke(root, argv)
     }
 
-    pub(crate) fn run(args: &[OsString]) -> u8 {
+    pub(crate) fn run(args: &[OsString], relay: Option<&mut Relay>) -> u8 {
         let log = std::env::var_os("STRATALINT_INSPECTOR_PHASES");
         phase("native-regenerate", log.as_deref(), None);
-        let result = regenerate(args, build);
+        let result = regenerate(args, |root, argv| {
+            checked(argv, launch(root, argv, true, relay)?)
+        });
         phase("native-regenerate", log.as_deref(), Some(result.is_ok()));
         if let Err(error) = &result {
             let _ = writeln!(io::stderr(), "lean-inspector-native: {error}");

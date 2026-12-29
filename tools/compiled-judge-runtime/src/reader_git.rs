@@ -70,15 +70,15 @@ mod native {
     }
 
     // Resolve Git before adding the reader's private-index adapter. The probe
-    // uses its package copy. Preparation runs under the installed host snapshot.
+    // uses its package copy. Preparation owns a private link to its launcher.
     pub(crate) fn reader_git(
         reader: &mut Command,
         root: &Path,
-        package: &Path,
+        directory: &Path,
         preparation: bool,
     ) -> Result<()> {
         const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
-        let adapter = package.join(GIT_ADAPTER);
+        let adapter = directory.join(if preparation { "git" } else { GIT_ADAPTER });
         if preparation {
             if !adapter.is_file()
                 || rustix::fs::access(&adapter, rustix::fs::Access::EXEC_OK).is_err()

@@ -92,20 +92,13 @@ fn inventory(root: &Path, revision: &str, exe: &Path) -> Result<()> {
     let git = env::var_os("STRATALINT_LEAN_READER_GIT")
         .filter(|git| !git.is_empty())
         .ok_or("missing reader Git")?;
-    let adapter = root.join(GIT_ADAPTER);
-    require_file(&adapter)?;
-    if adapter.canonicalize()? != adapter
-        || fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0
-    {
-        return Err("reader Git adapter is unavailable".into());
-    }
     let bin = tempfile::Builder::new()
         .prefix("lean-interface-bin-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let shim = bin.path().canonicalize()?;
     symlink(exe, shim.join("lake"))?;
-    symlink(adapter, shim.join("git"))?;
+    symlink(exe, shim.join("git"))?;
     let path = env::var_os("PATH").ok_or("missing reader PATH")?;
     let path = env::join_paths(std::iter::once(shim).chain(env::split_paths(&path)))?;
     let view = tempfile::Builder::new()

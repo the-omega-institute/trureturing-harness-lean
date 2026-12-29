@@ -3,6 +3,7 @@ mod build_work;
 #[path = "../../src/byte_match.rs"]
 mod byte_match;
 mod dispatch;
+mod git;
 #[path = "../../../../compiler-cache/src/git_inventory.rs"]
 mod git_inventory;
 mod interface;
@@ -524,10 +525,15 @@ mod native {
     }
 
     pub(super) fn main(args: &[OsString]) -> u8 {
-        if env::args_os()
-            .next()
-            .is_some_and(|name| Path::new(&name).file_name() == Some(OsStr::new("lake")))
-        {
+        let name = env::args_os().next();
+        let invoked = name.as_deref().and_then(|arg| Path::new(arg).file_name());
+        if invoked == Some(OsStr::new("git")) {
+            return crate::git::run(args).unwrap_or_else(|error| {
+                eprintln!("lean-git: {error}");
+                2
+            });
+        }
+        if invoked == Some(OsStr::new("lake")) {
             return crate::interface::run(args).unwrap_or_else(|error| {
                 eprintln!("lean-inspector-native: {error}");
                 1

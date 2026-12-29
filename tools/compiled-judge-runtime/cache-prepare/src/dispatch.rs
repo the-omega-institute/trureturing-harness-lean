@@ -483,7 +483,14 @@ mod native {
             };
 
             let mut cmd = child(self.driver, root, self.install, self.driver.get_program());
-            crate::reader_git::reader_git(&mut cmd, root, root, true)?;
+            // The child and its descendants use this exact package. Do not
+            // install a replacement at the worker's shared Git path.
+            let adapter = tempfile::Builder::new()
+                .prefix("lean-reader-bin-")
+                .tempdir()?;
+            let directory = adapter.path().canonicalize()?;
+            std::os::unix::fs::symlink(self.driver.get_program(), directory.join("git"))?;
+            crate::reader_git::reader_git(&mut cmd, root, &directory, true)?;
             let _lake = selected_lake(&mut cmd, root)?;
             if !crate::ordinary::reader(self.producer.is_absolute(), self.producer.is_file()) {
                 return Err("candidate producer DLL is absent".into());

@@ -934,6 +934,20 @@ mod controls {
         process::exit(cmd.status().unwrap().code().unwrap());
     }
 
+    // Remove read access only. Pin lookup and private staging still need
+    // search and write permissions on the checkout.
+    fn without_read(path: &Path, run: impl FnOnce() -> Output) -> Option<Output> {
+        let original = path.metadata().unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(original.mode() & !0o444)).unwrap();
+        let result = match File::open(path) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Some(run()),
+            Ok(_) => None, // Privileged test users can read the directory.
+            Err(error) => panic!("{error}"),
+        };
+        fs::set_permissions(path, original).unwrap();
+        result
+    }
+
     fn report_lake() {
         use serde_json::json;
         let f = Fixture::worker();
@@ -1038,7 +1052,35 @@ mod controls {
         let guard = File::create(&lock).unwrap();
         guard.try_lock().unwrap();
         Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
+        // An unreadable pin must still take precedence over contention.
+        if let Some(denied) = without_read(&pin, invoke) {
+            let stderr = std::str::from_utf8(&denied.stderr).unwrap();
+            let json = stderr.strip_prefix("LEAN_CACHE ").unwrap();
+            let receipt: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(receipt["status"], "failed");
+            assert_eq!(
+                receipt["reason"],
+                format!(
+                    "pin files are unreadable: Access to the path '{}' is denied.",
+                    pin.display()
+                )
+            );
+            assert_eq!(denied.status.code(), Some(2));
+        }
         guard.unlock().unwrap();
+        if let Some(denied) = without_read(root, invoke) {
+            assert!(!lake.join("build").exists());
+            Fixture::assert_run(
+                denied,
+                2,
+                &format!(
+                    "LEAN_PRODUCER_FAILED Access to the path '{}' is denied.",
+                    root.display()
+                ),
+            );
+            guard.try_lock().unwrap();
+            guard.unlock().unwrap();
+        }
         // A public build and an actual Report worker sharing the same output.
         let build = Fixture::new();
         let profile = root.join("Meta/lean-build-workspace");
@@ -2357,6 +2399,14 @@ exit 72
             1,
             "prepare Reg workspace",
         );
+        if let Some(denied) = without_read(&f.host, || named().output().unwrap()) {
+            assert!(denied.stdout.is_empty());
+            Fixture::assert_run(
+                denied,
+                1,
+                &format!("Access to the path '{}' is denied.", f.host.display()),
+            );
+        }
         Fixture::assert_run(named().output().unwrap(), 127, "lake");
         let lake = f.bin.join("lake");
         fs::write(&lake, "blocked").unwrap();

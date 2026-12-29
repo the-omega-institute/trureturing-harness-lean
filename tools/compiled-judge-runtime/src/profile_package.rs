@@ -109,7 +109,12 @@ mod release {
 
     // Reuse the authenticated #451 input already fetched for the host
     // profiles. No old binary or managed build participates in this package.
-    pub(crate) fn lake_inputs(originals: &Path, platform: &str, payload: &Path) -> Result<()> {
+    pub(crate) fn lake_inputs(
+        originals: &Path,
+        platform: &str,
+        payload: &Path,
+        dependencies: bool,
+    ) -> Result<()> {
         let pin = select(PINS, platform)?
             .into_iter()
             .find(|p| p.version == "0.1.0-beta.5.pr.451")
@@ -118,7 +123,7 @@ mod release {
             &originals.join(format!("{}.tar.gz", pin.version)),
             pin.digest,
         )?;
-        let names = crate::lake_inputs::manifest();
+        let names = crate::lake_inputs::manifest(dependencies);
         for name in names.lines() {
             let (data, mode) = files
                 .get(name)
@@ -128,7 +133,11 @@ mod release {
             }
             write_blob(&payload.join(name), data, *mode)?;
         }
-        write_blob(&payload.join("runtime-files.txt"), names.as_bytes(), 0o644)?;
+        // The Actions worker has its selection compiled in. The public
+        // launcher also validates a manifest on disk.
+        if !dependencies {
+            write_blob(&payload.join("runtime-files.txt"), names.as_bytes(), 0o644)?;
+        }
         Ok(())
     }
 
@@ -203,7 +212,7 @@ mod release {
                     return Err(format!("unexpected profile layout: {name}").into());
                 }
                 write_blob(&payload.path().join(RUNTIME), &launcher, mode)?;
-                package_runtime(payload.path(), &ready.join(name), &launcher)?;
+                package_runtime(payload.path(), &ready.join(name), RUNTIME, &launcher)?;
             }
         }
         fs::rename(ready, output)?;
@@ -215,7 +224,13 @@ mod release {
         use super::*;
         #[test]
         fn lake_manifest_matches_issued_lean_sources() {
-            let manifest = crate::lake_inputs::manifest();
+            let inputs = crate::lake_inputs::manifest(true);
+            assert_eq!(inputs.lines().count(), 7);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(inputs.as_bytes())),
+                "d2ded7b781ac43f2d66a0c65583578a7036664cb1b854cf20e59b3fb3031d07d"
+            );
+            let manifest = crate::lake_inputs::manifest(false);
             assert_eq!(manifest.lines().count(), 147);
             assert_eq!(
                 format!("{:x}", Sha256::digest(manifest.as_bytes())),
@@ -262,11 +277,13 @@ mod release {
                 &original,
             )?;
             fs::copy(&original, tmp.path().join("0.1.0-beta.5.pr.451.tar.gz"))?;
-            assert!(lake_inputs(tmp.path(), &platform, &output)
-                .unwrap_err()
-                .to_string()
-                .contains("archive digest mismatch"));
-            assert!(!output.exists());
+            for dependencies in [false, true] {
+                assert!(lake_inputs(tmp.path(), &platform, &output, dependencies)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("archive digest mismatch"));
+                assert!(!output.exists());
+            }
             let error = assemble(&issued, tmp.path(), &output, &platform).unwrap_err();
             assert!(error.to_string().contains("archive digest mismatch"));
             assert!(!output.exists());

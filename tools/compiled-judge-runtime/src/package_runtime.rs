@@ -8,6 +8,7 @@ enum Issuer {
     Restore,
     Profiles,
     Lake,
+    Dependencies,
     Reject,
 }
 
@@ -30,12 +31,14 @@ fn launcher_matches(regular: bool, seen: bool, mode: u32, actual: &[u8], expecte
             || platform.spec_bytes() == "macos-aarch64".spec_bytes();
         let restore = prefix matches Some(s) && s.spec_bytes() == "restore633".spec_bytes();
         let lake = prefix matches Some(s) && s.spec_bytes() == "lake".spec_bytes();
+        let dependencies = prefix matches Some(s) && s.spec_bytes() == "dependencies".spec_bytes();
         let profiles = prefix matches Some(s) && s.spec_bytes() == "profiles".spec_bytes();
         (selected is Runtime) == (supported && (prefix is None))
         && (selected is Restore) == (supported && restore)
         && (selected is Profiles) == (supported && profiles)
         && (selected is Lake) == (supported && lake)
-        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles && !lake))
+        && (selected is Dependencies) == (supported && dependencies)
+        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles && !lake && !dependencies))
     }),
 ))]
 fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
@@ -44,12 +47,18 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
         reveal_strlit("restore633");
         reveal_strlit("profiles");
         reveal_strlit("lake");
+        reveal_strlit("dependencies");
+        assert("dependencies".is_ascii());
+        vstd::string::is_ascii_spec_bytes("dependencies");
         assert("lake".is_ascii());
         vstd::string::is_ascii_spec_bytes("lake");
         assert("restore633".is_ascii());
         assert("profiles".is_ascii());
         vstd::string::is_ascii_spec_bytes("restore633");
         vstd::string::is_ascii_spec_bytes("profiles");
+        assert("dependencies".spec_bytes().len() != "lake".spec_bytes().len());
+        assert("dependencies".spec_bytes().len() != "profiles".spec_bytes().len());
+        assert("dependencies".spec_bytes().len() != "restore633".spec_bytes().len());
         assert("lake".spec_bytes().len() != "profiles".spec_bytes().len());
         assert("lake".spec_bytes().len() != "restore633".spec_bytes().len());
         assert("restore633".spec_bytes().len() != "profiles".spec_bytes().len());
@@ -65,6 +74,9 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
         Some(kind) if same_bytes(kind.as_bytes(), "restore633".as_bytes()) => Issuer::Restore,
         Some(kind) if same_bytes(kind.as_bytes(), "profiles".as_bytes()) => Issuer::Profiles,
         Some(kind) if same_bytes(kind.as_bytes(), "lake".as_bytes()) => Issuer::Lake,
+        Some(kind) if same_bytes(kind.as_bytes(), "dependencies".as_bytes()) => {
+            Issuer::Dependencies
+        }
         _ => Issuer::Reject,
     }
 }
@@ -146,6 +158,7 @@ mod native {
     pub(super) const FETCH: &str = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs";
     pub(super) const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     pub(super) const RUNTIME: &str = "trureturing-compiled-judge-runtime";
+    const WORKER: &str = "trureturing-report-worker";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const YAML_DOTNET_OLD: &str = "16.3.0";
     const YAML_DOTNET_NEW: &str = "18.1.2";
@@ -511,14 +524,39 @@ mod native {
     }
 
     // Read the staged archive before publishing it. A pinned launcher is data only.
-    pub(super) fn package_runtime(payload: &Path, output: &Path, expected: &[u8]) -> Result<()> {
+    pub(super) fn package_runtime(
+        payload: &Path,
+        output: &Path,
+        launcher: &str,
+        expected: &[u8],
+    ) -> Result<()> {
         package(payload, output)?;
         let reader = flate2::read::GzDecoder::new(fs::File::open(output)?);
         let mut archive = tar::Archive::new(reader);
         let mut seen = false;
+        let mut inputs = (launcher == WORKER).then(|| {
+            crate::lake_inputs::manifest(true)
+                .lines()
+                .map(str::to_owned)
+                .collect::<HashSet<_>>()
+        });
         for item in archive.entries()? {
             let mut item = item?;
-            if item.path_bytes().as_ref() != RUNTIME.as_bytes() {
+            if item.path_bytes().as_ref() != launcher.as_bytes() {
+                if let Some(expected) = &mut inputs {
+                    let name = String::from_utf8(item.path_bytes().into_owned())?;
+                    if !expected.remove(&name)
+                        || !item.header().entry_type().is_file()
+                        || item.header().mode()? != 0o644
+                    {
+                        return Err("unexpected dependency input, type, count or mode".into());
+                    }
+                    let mut actual = Vec::new();
+                    item.read_to_end(&mut actual)?;
+                    if actual != fs::read(payload.join(name))? {
+                        return Err("changed dependency input".into());
+                    }
+                }
                 continue;
             }
             let mut actual = Vec::new();
@@ -536,6 +574,9 @@ mod native {
         }
         if !seen {
             return Err("missing runtime launcher".into());
+        }
+        if inputs.is_some_and(|names| !names.is_empty()) {
+            return Err("missing dependency input".into());
         }
         Ok(())
     }
@@ -567,7 +608,7 @@ mod native {
                 );
             }
             Issuer::Restore => true,
-            Issuer::Runtime | Issuer::Lake => false,
+            Issuer::Runtime | Issuer::Lake | Issuer::Dependencies => false,
         };
         let output = std::path::absolute(output)?;
         let executable = runtime.canonicalize().map_err(|e| file_error(e, runtime))?;
@@ -588,6 +629,9 @@ mod native {
         let payload = stage.join("payload");
         let archive = stage.join("runtime.tar.gz");
         let source = stage.join("source");
+        let dependencies = matches!(mode, Issuer::Dependencies);
+        let native_only = dependencies || matches!(mode, Issuer::Lake);
+        let program = if dependencies { WORKER } else { RUNTIME };
         let launcher = if restore {
             crate::issued_inputs::Issued::restore633(
                 issued_dir,
@@ -597,8 +641,8 @@ mod native {
                 &payload,
             )?
         } else {
-            if matches!(mode, Issuer::Lake) {
-                crate::profile_package::lake_inputs(issued_dir, platform, &payload)?;
+            if native_only {
+                crate::profile_package::lake_inputs(issued_dir, platform, &payload, dependencies)?;
             } else {
                 let paths = manifest(FILES, FROZEN, ARCHIVE)?;
                 let issued = crate::issued_inputs::Issued::open(issued_dir, platform)?;
@@ -607,10 +651,10 @@ mod native {
                 })?;
             }
             let bytes = fs::read(&executable).map_err(|e| file_error(e, &executable))?;
-            write_blob(&payload.join(RUNTIME), &bytes, 0o755)?;
+            write_blob(&payload.join(program), &bytes, 0o755)?;
             bytes
         };
-        if !matches!(mode, Issuer::Lake) {
+        if !native_only {
             let sdk = publish(&source, &payload, &stage.join("nuget"), None)?;
             // The restore archive already contains its authenticated launcher and metadata.
             if !restore {
@@ -618,14 +662,14 @@ mod native {
                 fs::write(payload.join("provenance.json"), provenance(&sdk)?)?;
             }
         }
-        package_runtime(&payload, &archive, &launcher)?;
+        package_runtime(&payload, &archive, program, &launcher)?;
         fs::hard_link(archive, output)?;
         Ok(())
     }
 
     const USAGE: &str = "usage: package-runtime [-h] issued_dir runtime_or_profiles output";
     const HELP: &str =
-        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, lake/PLATFORM, restore633/PLATFORM or profiles/PLATFORM.
+        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, lake/PLATFORM, dependencies/PLATFORM, restore633/PLATFORM or profiles/PLATFORM.
 PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
 
   issued_dir           directory containing pinned inputs for the selected issuer
@@ -772,6 +816,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                     ("restore633/", Issuer::Restore),
                     ("profiles/", Issuer::Profiles),
                     ("lake/", Issuer::Lake),
+                    ("dependencies/", Issuer::Dependencies),
                 ] {
                     let value = format!("{prefix}{platform}");
                     assert_eq!(select(Some(value.as_ref())), (mode, platform));
@@ -796,6 +841,8 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 Some(OsStr::new("restore633/")),
                 Some(OsStr::new("restore633/windows")),
                 Some(OsStr::new("lake/../linux-x86_64")),
+                Some(OsStr::new("dependencies/../linux-x86_64")),
+                Some(OsStr::new("dependencies/windows")),
                 Some(OsStr::new("profiles/../macos-aarch64")),
                 Some(OsStr::new("profiles/restore633/macos-aarch64")),
                 Some(OsStr::new("preparation/linux-x86_64")),
@@ -849,13 +896,30 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
         }
 
         #[test]
+        fn dependency_archive_requires_only_the_worker_and_selected_inputs() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let payload = dir.path().join("payload");
+            let output = dir.path().join("dependencies.tar.gz");
+            let check = || package_runtime(&payload, &output, WORKER, b"worker");
+            write_blob(&payload.join(WORKER), b"worker", 0o755)?;
+            assert_eq!(check().unwrap_err().to_string(), "missing dependency input");
+            for name in crate::lake_inputs::manifest(true).lines() {
+                write_blob(&payload.join(name), name.as_bytes(), 0o644)?;
+            }
+            check()?;
+            write_blob(&payload.join(RUNTIME), b"wrong launcher", 0o755)?;
+            assert!(check().is_err());
+            Ok(())
+        }
+
+        #[test]
         fn archived_launcher_must_match_bytes_and_mode_before_publication() -> Result<()> {
             let dir = tempfile::tempdir()?;
             let payload = dir.path().join("payload");
             let launcher = payload.join(RUNTIME);
             let output = dir.path().join("staged.tar.gz");
             fs::create_dir(&payload)?;
-            let check = || package_runtime(&payload, &output, b"original");
+            let check = || package_runtime(&payload, &output, RUNTIME, b"original");
             assert_eq!(check().unwrap_err().to_string(), "missing runtime launcher");
             write_blob(&launcher, b"modified", 0o755)?;
             assert!(check().is_err());

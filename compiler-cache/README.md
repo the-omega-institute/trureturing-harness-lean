@@ -104,6 +104,21 @@ Verus checks session reuse, job and artifact selection, archive acceptance
 and completion decisions over the supplied observations. GitHub transport,
 digest computation, decoding and the external reader are tested separately.
 
+## First-parent range for Report restoration
+
+Run `trureturing-compiler-publication report-history TIP REMAINING_MS [MARKER]`
+with the protected tip and the remaining positive read budget in milliseconds.
+For a distinct marker, supply the JSON observation from
+`compare/MARKER...TIP?per_page=1` on stdin. With no marker or equal endpoints
+supply JSON `null`. The command uses the runner temporary directory, server
+and repository from the publication environment. It issues no GitHub API calls.
+
+Success prints a JSON array of commit IDs in first-parent order starting
+at the tip and excluding the marker. Equal endpoints produce an empty array
+without fetching. An omitted marker requests all first parents. A merge base
+outside the first-parent chain, unreadable history or expired budget fails
+without emitting a range. The caller retains its existing recovery policy.
+
 ## Compiler source for Report backfill
 
 Run `trureturing-compiler-publication verify-report-parent SOURCE RUN ATTEMPT`

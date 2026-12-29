@@ -765,6 +765,33 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
+        [command, tip, budget, lower @ ..] if command == "report-history" && lower.len() <= 1 => {
+            let tip = tip.to_str().ok_or("invalid Report tip")?;
+            let marker = lower
+                .first()
+                .map(|s| s.to_str().ok_or("invalid Report marker"))
+                .transpose()?;
+            let millis = budget
+                .to_str()
+                .ok_or("invalid history budget")?
+                .parse::<u32>()?;
+            if millis == 0 {
+                return Err("Report history deadline exhausted".into());
+            }
+            let comparison =
+                unique_json::decode(io::read_to_string(io::stdin().lock())?.as_bytes())?;
+            let range = pin_transport::runtime::report_history(
+                tip,
+                marker,
+                &comparison,
+                std::time::Duration::from_millis(millis.into()),
+            )?;
+            Ok(serde_json::to_value(range)?)
+        }
+        [command, ..] if command == "report-history" => Err(
+            "usage: trureturing-compiler-publication report-history TIP REMAINING_MS [MARKER]"
+                .into(),
+        ),
         [command, source, run, attempt] if command == "verify-report-parent" => {
             let source = source.to_str().ok_or("invalid report source")?;
             let run = run.to_str().ok_or("invalid compiler run")?.parse()?;

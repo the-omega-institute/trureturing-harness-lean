@@ -2700,6 +2700,79 @@ fn capture_report_workspace() {
     assert_eq!(run(&args, true), scoped);
 }
 
+// Exercise the real catalog command with only Git and curl on PATH.
+// The child processes are links to this test binary, never freshly written scripts.
+fn catalog_requires_no_python_and_never_creates_on_interruption() {
+    for (case, code, requests, reason) in [
+        ("interrupted", 1, "GET\n", "GitHub connection interrupted"),
+        ("denied", 1, "GET\n", "HTTP 403"),
+        ("new", 0, "GET\nPOST\n", ""),
+    ] {
+        let d = Fixture::new(case);
+        for name in ["git", "curl"] {
+            symlink(env::current_exe().unwrap(), d.0.join(name)).unwrap();
+        }
+        let output = command(&d, "open-release-catalog")
+            .args(["--repository", "."])
+            .env("CATALOG_CASE", case)
+            .env("GH_TOKEN", "fixture-secret")
+            .env("GITHUB_TOKEN", "lower-precedence")
+            .output()
+            .unwrap();
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(
+                !text.contains("fixture-secret") && !text.contains("lower-precedence"),
+                "{case} exposed a fixture credential"
+            );
+        }
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let stages = fs::read_to_string(d.0.join("stages")).unwrap_or_default();
+        let trace = fs::read_to_string(d.0.join("requests")).unwrap_or_else(|e| {
+            panic!("{case} missing requests ({e}), stages {stages:?}, stderr {stderr}")
+        });
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{case} {stages:?} {stderr}"
+        );
+        assert_eq!(trace, requests, "{case} {stages:?} {stderr}");
+        let expected = format!(
+            "git\n{}",
+            "curl\nauthorized\n".repeat(requests.lines().count())
+        );
+        assert_eq!(stages, expected, "{case} {stderr}");
+        assert!(stderr.contains(reason), "{case} {stderr}");
+        assert_eq!(output.stdout.is_empty(), code != 0, "{case}");
+    }
+}
+
+fn catalog_curl(args: &[&str]) {
+    append("stages", "curl");
+    assert!(env::var_os("GH_TOKEN").is_none() && env::var_os("GITHUB_TOKEN").is_none());
+    assert!(
+        !args
+            .iter()
+            .any(|s| s.contains("fixture-secret") || s.contains("lower-precedence"))
+    );
+    let mut auth = String::new();
+    io::stdin().read_to_string(&mut auth).unwrap();
+    assert!(auth == "Authorization: Bearer fixture-secret\n");
+    append("stages", "authorized");
+    let method = args.windows(2).find(|a| a[0] == "--request").unwrap()[1];
+    append("requests", method);
+    match (env::var("CATALOG_CASE").unwrap().as_str(), method) {
+        ("interrupted", "GET") => process::exit(18),
+        ("denied", "GET") => print!("HTTP/2 403\r\n\r\n{{\"message\":\"denied\"}}"),
+        ("new", "GET") => print!("HTTP/2 404\r\n\r\n{{\"status\":\"404\"}}"),
+        ("new", "POST") => {
+            let release = json!({"id":7,"tag_name":format!("lean-modules-{SOURCE}"),"draft":false,"assets":[]});
+            print!("HTTP/2 201\r\n\r\n{release}");
+        }
+        _ => panic!("unexpected catalog request"),
+    }
+}
+
 fn git(args: &[&str]) {
     let replay = fs::read_to_string("replay-case").ok();
     let head = if env::var_os("MOVE_AFTER_MISS").is_some() && !Path::new("first-lookup").exists() {
@@ -3194,6 +3267,12 @@ fn main() {
     let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
     match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
         "inspector" => inspector::inspector(&args),
+        "git" if env::var_os("CATALOG_CASE").is_some() => {
+            append("stages", "git");
+            assert_eq!(args, ["rev-parse", "HEAD"]);
+            git(&args);
+        }
+        "curl" => catalog_curl(&args),
         "git" => git(&args),
         "lean" => lean(&args),
         "node" => node(&args),
@@ -3236,6 +3315,8 @@ fn main() {
                 args.is_empty(),
                 "unexpected checkout test arguments: {args:?}"
             );
+            catalog_requires_no_python_and_never_creates_on_interruption();
+            println!("Catalog interruption, refusal and creation passed");
             restore::exercise();
             pending_compiler_lanes();
             worker::exercise();

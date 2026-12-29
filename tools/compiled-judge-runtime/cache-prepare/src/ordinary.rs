@@ -277,15 +277,13 @@ mod native {
             .ok_or(ManifestError::Field("utility rows"))?;
         let paths: BTreeSet<&str> = modules.values().map(String::as_str).collect();
         let registered = modules.keys().map(String::as_str).collect();
-        let decoded = rows
+        // Stop decoding at the first missing path. An earlier selected
+        // row may already be missing its claim and must be reported first.
+        let decoded: Vec<_> = rows
             .iter()
-            .map(|row| {
-                let path = row["modulePath"]
-                    .as_str()
-                    .ok_or(ManifestError::Field("modulePath"))?;
-                Ok((path, row["claimModule"].as_str()))
-            })
-            .collect::<std::result::Result<Vec<_>, ManifestError>>()?;
+            .map_while(|row| Some((row["modulePath"].as_str()?, row["claimModule"].as_str())))
+            .collect();
+        let missing_path = decoded.len() != rows.len();
         let required = obligations(
             &paths,
             registered,
@@ -293,6 +291,9 @@ mod native {
             decoded,
         )
         .ok_or(ManifestError::Field("claimModule"))?;
+        if missing_path {
+            return Err(ManifestError::Field("modulePath"));
+        }
         let names: Vec<_> = required
             .into_iter()
             .map(|s| crate::build_work::quoted(s.as_ref()))
@@ -568,6 +569,14 @@ mod tests {
                 br#"[{"modulePath":"Other.lean"},{"modulePath":"Demo.lean"}]"#
             ),
             Err(native::ManifestError::Field("claimModule"))
+        ));
+        assert!(matches!(
+            manifest(&input, br#"[{"modulePath":"Demo.lean"},{}]"#),
+            Err(native::ManifestError::Field("claimModule"))
+        ));
+        assert!(matches!(
+            manifest(&input, br#"[{},{"modulePath":"Demo.lean"}]"#),
+            Err(native::ManifestError::Field("modulePath"))
         ));
         for bad in [
             "{}",

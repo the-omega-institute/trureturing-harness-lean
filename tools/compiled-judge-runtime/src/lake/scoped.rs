@@ -108,29 +108,35 @@ pub(crate) fn notice(message: std::fmt::Arguments<'_>) {
 
 #[cfg(not(verus_keep_ghost))]
 fn charge(path: &Path, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
-    let mut stream = OpenOptions::new().read(true).write(true).open(path)?;
+    let stream = OpenOptions::new().read(true).write(true).open(path)?;
+    charge_file(stream, run)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn charge_file(stream: File, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
     stream.try_lock()?;
+    let mut owner = admission::Guard(stream);
     let mut value = String::new();
-    stream.read_to_string(&mut value)?;
+    owner.0.read_to_string(&mut value)?;
     let invalid = "invalid remaining compute allowance";
     let seconds: f64 = value.trim().parse().map_err(|_| invalid)?;
     if !(0.0..=21600.0).contains(&seconds) {
         return Err(invalid.into());
     }
     if seconds == 0.0 {
-        drop(stream);
+        drop(owner);
         notice(format_args!("CI_COMPUTE_BUDGET_EXHAUSTED"));
         return Ok(124);
     }
     // A crash, spawn failure or interrupted owner cannot leave free time.
-    save(&mut stream, 0.0)?;
+    save(&mut owner.0, 0.0)?;
     let start = Instant::now();
     let result = run(seconds)?;
     let elapsed = start.elapsed().as_secs_f64();
     let (empty, code) = finish(result, elapsed >= seconds);
     let left = if empty { 0.0 } else { seconds - elapsed };
-    save(&mut stream, left)?;
-    drop(stream);
+    save(&mut owner.0, left)?;
+    drop(owner);
     notice(format_args!(
         "CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={result}"
     ));
@@ -293,6 +299,46 @@ mod tests {
         file.as_file().try_lock()?;
         assert!(charge(path, |_| panic!()).is_err());
         assert_eq!(fs::read_to_string(path)?, "60");
+        Ok(())
+    }
+
+    #[test]
+    fn allowance_ends_even_if_another_descriptor_survives() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        // Keep the same open file description alive, as a concurrent fork can.
+        // A separate open must still be excluded until the owner returns.
+        let next = file.reopen()?;
+        let attempt = |initial: &str, launch: fn() -> Result<u8>| -> Result<u8> {
+            fs::write(file.path(), initial)?;
+            let retained = file.reopen()?;
+            let result = charge_file(retained.try_clone()?, |_| {
+                assert!(matches!(
+                    next.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                assert_eq!(fs::read_to_string(file.path())?, "0");
+                launch()
+            });
+            next.try_lock()?;
+            drop(retained);
+            next.unlock()?;
+            result
+        };
+        assert_eq!(attempt("60", || Ok(0))?, 0);
+        assert!(fs::read_to_string(file.path())?.parse::<f64>()? > 0.0);
+        assert_eq!(attempt("0", || panic!())?, 124);
+        assert_eq!(
+            attempt("invalid", || panic!()).unwrap_err().to_string(),
+            "invalid remaining compute allowance"
+        );
+        assert_eq!(fs::read_to_string(file.path())?, "invalid");
+        assert_eq!(
+            attempt("60", || Err("spawn failed".into()))
+                .unwrap_err()
+                .to_string(),
+            "spawn failed"
+        );
+        assert_eq!(fs::read_to_string(file.path())?, "0");
         Ok(())
     }
 

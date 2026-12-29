@@ -64,48 +64,125 @@ fn target(name: &[u8]) -> bool {
     true
 }
 
-// Ignore an unselected row even if it has no claim. For a selected row,
-// require the claim and prove the exact union with all previous obligations.
+// The standard library supplies string order and ordered iteration. The
+// production set contains every supplied name and each fixed tool exactly once.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires obeys_cmp::<K>(),
-    ensures match result {
-        None => paths@.contains(path) && claim.is_none(),
-        Some(names) => if paths@.contains(path) {
-            claim.is_some() && names@ == required@.insert(claim.unwrap())
-        } else {
-            names@ == required@
-        },
-    },
+    ensures result@ == names@.to_set().insert(tools.0).insert(tools.1).insert(tools.2),
 ))]
-fn add_claim<K: Ord>(
-    paths: &BTreeSet<K>,
-    mut required: BTreeSet<K>,
-    path: K,
-    claim: Option<K>,
-) -> Option<BTreeSet<K>> {
-    if paths.contains(&path) {
-        required.insert(claim?);
+fn targets<K: Ord>(names: Vec<K>, tools: (K, K, K)) -> BTreeSet<K> {
+    let mut set = BTreeSet::new();
+    let mut iter = names.into_iter();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant obeys_cmp::<K>(), iter@.1 == names@, 0 <= iter@.0 <= names.len(),
+            set@ == names@.take(iter@.0).to_set(),
+        decreases names.len() - iter@.0,
+    ))]
+    loop {
+        let Some(name) = iter.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(names@.take(iter@.0) =~= names@); }
+            set.insert(tools.0);
+            set.insert(tools.1);
+            set.insert(tools.2);
+            return set;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let i=iter@.0-1;
+            names@.lemma_take_succ_push(i);
+            names@.take(i).lemma_push_to_set_commute(name);
+        }
+        set.insert(name);
     }
-    Some(required)
 }
 
-// A launch error or a nonzero first status stops the two-command phase.
-// Preserve the selected child's original wait status for its exit log.
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires launch.requires((false,)), launch.requires((true,)),
-    ensures launch.ensures((false,),result) && (result.is_err() || result->Ok_0.0 != 0)
-        || (exists|first:T| #[trigger] launch.ensures((false,),Ok::<(u8,T),E>((0u8,first)))
-            && launch.ensures((true,),result)),
-))]
-fn build_pair<T, E, F: Fn(bool) -> Result<(u8, T), E>>(launch: F) -> Result<(u8, T), E> {
-    let programs = launch(false)?;
-    if programs.0 == 0 {
-        #[cfg(verus_keep_ghost)]
-        proof! { assert(launch.ensures((false,),Ok::<(u8,T),E>((0u8,programs.1)))); }
-        launch(true)
-    } else {
-        Ok(programs)
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn claims<K>(rows:Seq<(K,Option<K>)>, paths:Set<K>, end:int) -> Set<K> {
+        Set::new(|key:K| exists|j:int| 0<=j<end &&
+            paths.contains(#[trigger] rows[j].0) && rows[j].1 == Some(key))
     }
+    spec fn complete<K>(rows:Seq<(K,Option<K>)>, paths:Set<K>, end:int) -> bool {
+        forall|j:int| 0<=j<end && paths.contains(#[trigger] rows[j].0) ==> rows[j].1.is_some()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<K>(),
+    ensures result.is_some() <==> complete(rows@, paths@, rows.len() as int),
+        result.is_some() ==> result.unwrap()@ == registered@.insert(template) + claims(rows@,paths@,rows.len() as int),
+))]
+fn obligations<K: Ord>(
+    paths: &BTreeSet<K>,
+    registered: BTreeSet<K>,
+    template: K,
+    rows: Vec<(K, Option<K>)>,
+) -> Option<BTreeSet<K>> {
+    let mut required = registered;
+    required.insert(template);
+    let mut it = rows.into_iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(claims(rows@,paths@,0) =~= Set::empty());}
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant obeys_cmp::<K>(),it@.1 == rows@,0<=it@.0<=rows.len(),
+            complete(rows@,paths@,it@.0),
+            required@ == registered@.insert(template) + claims(rows@,paths@,it@.0),
+        decreases rows.len()-it@.0,
+    ))]
+    loop {
+        let Some((path, claim)) = it.next() else {
+            return Some(required);
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let i=it@.0-1;
+            let before=claims(rows@,paths@,i);
+            let after=claims(rows@,paths@,i+1);
+            assert forall|key:K| #[trigger] after.contains(key) <==>
+                before.contains(key) || (paths@.contains(path) && claim == Some(key)) by {
+                if paths@.contains(path) && claim == Some(key) {
+                    assert(paths@.contains(rows@[i].0) && rows@[i].1 == Some(key));
+                }
+            }
+        }
+        if paths.contains(&path) {
+            let Some(name) = claim else {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(rows@[it@.0-1].1.is_none()); }
+                return None;
+            };
+            required.insert(name);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(required@ =~= registered@.insert(template) + claims(rows@,paths@,it@.0));
+        }
+    }
+}
+
+// The second closure accepts the actual program result. Its precondition
+// is available only for successful results of the first closure. Both
+// closures and the opaque status are consumed exactly once on that path.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires first.requires(()),
+        forall|status:(u8,T)| status.0 == 0 &&
+            first.ensures((),Ok::<(u8,T),E>(status)) ==> #[trigger] second.requires((status,)),
+    ensures first.ensures((),result) && (result.is_err() || result->Ok_0.0 != 0)
+        || (exists|status:T| #[trigger] first.ensures((),Ok::<(u8,T),E>((0u8,status)))
+            && second.ensures(((0u8,status),),result)),
+))]
+fn build_pair<T, E, F: FnOnce() -> Result<(u8, T), E>, G: FnOnce((u8, T)) -> Result<(u8, T), E>>(
+    first: F,
+    second: G,
+) -> Result<(u8, T), E> {
+    let programs = first()?;
+    if programs.0 != 0 {
+        return Ok(programs);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(first.ensures((),Ok::<(u8,T),E>((0u8,programs.1))));}
+    second(programs)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -168,7 +245,7 @@ mod native {
     ];
 
     pub(super) fn programs(request: Option<&str>) -> Result<Vec<String>> {
-        let mut names = match request {
+        let names = match request {
             None => DEFAULTS.map(String::from).to_vec(),
             Some(raw) => serde_json::from_str::<Vec<String>>(raw)
                 .map_err(|_| "invalid preparation targets")?,
@@ -176,25 +253,46 @@ mod native {
         if !names.iter().all(|s| target(s.as_bytes())) {
             return Err("invalid preparation targets".into());
         }
-        names.extend(TOOLS.map(String::from));
-        names.sort_unstable();
-        names.dedup();
-        Ok(names)
+        let [discover, inspect, workspace] = TOOLS.map(String::from);
+        Ok(targets(names, (discover, inspect, workspace))
+            .into_iter()
+            .collect())
     }
 
-    pub(super) fn manifest(modules: &BTreeMap<String, String>, data: &[u8]) -> Result<String> {
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(data)?;
+    // The issued driver handled JSON decoding errors (2), but missing
+    // dictionary fields escaped as a KeyError (1).
+    #[derive(Debug)]
+    pub(super) enum ManifestError {
+        Json(serde_json::Error),
+        Field(&'static str),
+    }
+
+    pub(super) fn manifest(
+        modules: &BTreeMap<String, String>,
+        data: &[u8],
+    ) -> std::result::Result<String, ManifestError> {
+        let json: serde_json::Value = serde_json::from_slice(data).map_err(ManifestError::Json)?;
+        let rows = json
+            .as_array()
+            .ok_or(ManifestError::Field("utility rows"))?;
         let paths: BTreeSet<&str> = modules.values().map(String::as_str).collect();
-        let mut required: BTreeSet<&str> = modules.keys().map(String::as_str).collect();
-        required.insert("LeanInformationAudit.TemplateEnrollment");
-        for row in &rows {
-            let path = row["modulePath"]
-                .as_str()
-                .ok_or("missing utility modulePath")?;
-            let claim = row["claimModule"].as_str();
-            required =
-                add_claim(&paths, required, path, claim).ok_or("missing utility claimModule")?;
-        }
+        let registered = modules.keys().map(String::as_str).collect();
+        let decoded = rows
+            .iter()
+            .map(|row| {
+                let path = row["modulePath"]
+                    .as_str()
+                    .ok_or(ManifestError::Field("modulePath"))?;
+                Ok((path, row["claimModule"].as_str()))
+            })
+            .collect::<std::result::Result<Vec<_>, ManifestError>>()?;
+        let required = obligations(
+            &paths,
+            registered,
+            "LeanInformationAudit.TemplateEnrollment",
+            decoded,
+        )
+        .ok_or(ManifestError::Field("claimModule"))?;
         let names: Vec<_> = required
             .into_iter()
             .map(|s| crate::build_work::quoted(s.as_ref()))
@@ -249,12 +347,20 @@ mod native {
             return Ok(exit_status(output.status));
         }
         let path = logs.join("compile-modules.json");
-        fs::write(&path, manifest(modules, &output.stdout)?)?;
+        let contents = match manifest(modules, &output.stdout) {
+            Ok(text) => text,
+            Err(ManifestError::Json(error)) => return Err(error.into()),
+            Err(ManifestError::Field(key)) => {
+                eprintln!("lean-report build: missing or invalid utility field '{key}'");
+                return Ok(1);
+            }
+        };
+        fs::write(&path, contents)?;
         let stdout = logs.join("programs.stdout.log");
         let stderr = logs.join("programs.stderr.log");
         let out = File::create(&stdout)?;
         let err = File::create(&stderr)?;
-        let (result, status) = build_pair(|modules| -> io::Result<_> {
+        let build = |modules| -> io::Result<_> {
             let mut cmd = child(driver, root, guard, "bash");
             cmd.arg(CACHE_LAUNCHER);
             if modules {
@@ -267,7 +373,8 @@ mod native {
                 .stderr(err.try_clone()?)
                 .status()?;
             Ok((exit_status(status), status))
-        })?;
+        };
+        let (result, status) = build_pair(|| build(false), |_| build(true))?;
         let code = status
             .code()
             .unwrap_or_else(|| -status.signal().unwrap_or(1));
@@ -303,7 +410,7 @@ mod native {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
-        let selection = crate::inventory::load(root)?;
+        let selection = crate::inventory::load_inputs(root, true)?;
         if normal {
             let code = compile(
                 root,
@@ -327,21 +434,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_checks_modules_before_config_and_propagates_optional_lookup_errors() {
+        use crate::inventory::{load, load_inputs};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path();
+        let loader = "tools/scripts/report/lean-report-selection.py";
+        let required = |path: &str| serde_json::json!({"pattern":path,"optional":false});
+        let declaration = "lean-report-inputs.json";
+        let spec = serde_json::json!({
+            "schema_version":1,
+            "report_modules":{"include":[required("Demo.lean"),
+                {"pattern":"Blocked/optional.lean","optional":true}],"exclude":[]},
+            "inspector_sources":{"include":[],"exclude":[]},
+            "config_inputs":{"include":[required("lean-toolchain")],"exclude":[]},
+            "producer_scopes":{
+                "lean-report":{"include":[required(declaration),required(loader)],"exclude":[]},
+                "scribe-content":{"include":[],"exclude":[]}
+            }
+        });
+        fs::write(host.join(declaration), spec.to_string()).unwrap();
+        let cache = || load_inputs(host, true);
+        assert!(cache().err().unwrap().to_string().contains("Demo.lean"));
+        assert!(load(host)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("lean-toolchain"));
+
+        fs::create_dir_all(host.join("tools/scripts/report")).unwrap();
+        for path in [loader, "Demo.lean", "lean-toolchain"] {
+            fs::write(host.join(path), "").unwrap();
+        }
+        let blocked = host.join("Blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let probe = blocked
+            .join("optional.lean")
+            .symlink_metadata()
+            .unwrap_err()
+            .kind();
+        let outcome = cache();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        if probe == std::io::ErrorKind::PermissionDenied {
+            assert_eq!(outcome.err().unwrap().kind(), probe);
+        } else {
+            // Privileged test users can traverse the directory.
+            assert_eq!(probe, std::io::ErrorKind::NotFound);
+            assert!(outcome.is_ok());
+        }
+        assert_eq!(cache().unwrap().modules.len(), 1);
+    }
+
+    #[test]
     fn program_failure_prevents_the_module_command() {
         let call = |modules: bool| -> Result<(u8, bool), ()> {
             assert!(!modules);
             Ok((17, false))
         };
-        assert_eq!(build_pair(call), Ok((17, false)));
+        assert_eq!(build_pair(|| call(false), |_| call(true)), Ok((17, false)));
         let error = |modules: bool| -> Result<(u8, bool), &str> {
             assert!(!modules);
             Err("launch")
         };
-        assert_eq!(build_pair(error), Err("launch"));
+        assert_eq!(build_pair(|| error(false), |_| error(true)), Err("launch"));
         let run = |modules: bool| -> Result<(u8, bool), ()> {
             Ok((if modules { 18 } else { 0 }, modules))
         };
-        assert_eq!(build_pair(run), Ok((18, true)));
+        assert_eq!(
+            build_pair(
+                || run(false),
+                |status| {
+                    assert_eq!(status, (0, false));
+                    run(true)
+                }
+            ),
+            Ok((18, true))
+        );
     }
 
     #[test]
@@ -387,6 +558,17 @@ mod tests {
             manifest(&input, bytes).unwrap(),
             r#"["A", "Demo", "LeanInformationAudit.TemplateEnrollment"]"#
         );
+        assert!(matches!(
+            manifest(&input, b"{"),
+            Err(native::ManifestError::Json(_))
+        ));
+        assert!(matches!(
+            manifest(
+                &input,
+                br#"[{"modulePath":"Other.lean"},{"modulePath":"Demo.lean"}]"#
+            ),
+            Err(native::ManifestError::Field("claimModule"))
+        ));
         for bad in [
             "{}",
             "[{}]",

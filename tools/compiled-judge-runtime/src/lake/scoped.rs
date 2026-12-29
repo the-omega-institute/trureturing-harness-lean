@@ -1,0 +1,181 @@
+//! Only selected local builds charge the existing shared allowance here.
+//! Directly own timeout's group so that a fast child cannot escape cleanup.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.0 == (code == 124 || code == 137 || expired),
+    (code == 0 && expired) ==> result.1 == 124,
+    (code != 0 || !expired) ==> result.1 == code,
+))]
+fn finish(code: u8, expired: bool) -> (bool, u8) {
+    (
+        code == 124 || code == 137 || expired,
+        if code == 0 && expired { 124 } else { code },
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+use super::*;
+#[cfg(not(verus_keep_ghost))]
+use std::{
+    io::{Read, Seek, Write},
+    os::unix::process::CommandExt,
+    time::Instant,
+};
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn run(
+    root: &Path,
+    args: &[OsString],
+    forward: fn(i32) -> io::Result<()>,
+    check_plan: impl FnOnce() -> Result<bool>,
+) -> Result<u8> {
+    let admission = match admission::enter(root) {
+        Ok(owner) => owner,
+        Err(failure) => {
+            io::stderr().write_all(&failure.render(root)?)?;
+            return Ok(2);
+        }
+    };
+    // Recheck the selected group and input table while the physical writer
+    // is held, before retiring anything or materializing dependencies.
+    if !check_plan()? {
+        return Err("scoped command differs from the selected preparation plan".into());
+    }
+    let state = cache::State::inspect(admission.owned_lake()?);
+    let mut receipt = receipt::Receipt::new("ready", root, Some(&admission.pins.identity));
+    receipt.method = "lake-local";
+    receipt.archive_status = "skipped";
+    receipt.archive_skip_reason = Some("scoped build");
+    writer::admitted(&admission, state, receipt, false, |bytes| {
+        io::stdout().write_all(bytes)?;
+        io::stdout().flush()?;
+        execute(root, args, forward)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn save(stream: &mut File, seconds: f64) -> io::Result<()> {
+    stream.rewind()?;
+    stream.set_len(0)?;
+    write!(stream, "{seconds}")?;
+    stream.flush()
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn charge(path: &Path, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
+    let mut stream = OpenOptions::new().read(true).write(true).open(path)?;
+    stream.try_lock()?;
+    let mut value = String::new();
+    stream.read_to_string(&mut value)?;
+    let invalid = "invalid remaining compute allowance";
+    let seconds: f64 = value.trim().parse().map_err(|_| invalid)?;
+    if !(0.0..=21600.0).contains(&seconds) {
+        return Err(invalid.into());
+    }
+    if seconds == 0.0 {
+        eprintln!("CI_COMPUTE_BUDGET_EXHAUSTED");
+        return Ok(124);
+    }
+    // A crash, spawn failure or interrupted owner cannot leave free time.
+    save(&mut stream, 0.0)?;
+    let start = Instant::now();
+    let result = run(seconds)?;
+    let elapsed = start.elapsed().as_secs_f64();
+    let (empty, code) = finish(result, elapsed >= seconds);
+    let left = if empty { 0.0 } else { seconds - elapsed };
+    save(&mut stream, left)?;
+    eprintln!("CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={result}");
+    Ok(code)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn execute(root: &Path, args: &[OsString], send: fn(i32) -> io::Result<()>) -> Result<u8> {
+    let (program, tail) = args.split_first().ok_or("missing scoped command")?;
+    let launch = |seconds: Option<f64>| {
+        let mut cmd = match seconds {
+            Some(time) => {
+                let mut timer = command("timeout");
+                timer
+                    .arg("--kill-after=5s")
+                    .arg(format!("{time}s"))
+                    .arg(program)
+                    .env("STRATALINT_CI_COMPUTE_ACTIVE", "1");
+                timer
+            }
+            None => command(program),
+        };
+        prebuilt::local(&mut cmd)
+            .current_dir(root)
+            .args(tail)
+            .env_remove(prebuilt::CANCEL)
+            .process_group(0);
+        command::guarded(
+            &mut cmd,
+            dependencies::fetch_budget(),
+            command::Control::Scoped {
+                timed: seconds.is_some(),
+                send,
+            },
+        )
+    };
+    if !prebuilt::budgeted() {
+        return launch(None);
+    }
+    let file = env::var_os("STRATALINT_CI_COMPUTE_BUDGET").ok_or("missing compute allowance")?;
+    charge(Path::new(&file), |time| launch(Some(time))).or_else(|e| {
+        eprintln!("CI_COMPUTE_ERROR {e}");
+        Ok(2)
+    })
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_exhausted_or_busy_allowances_never_start_work() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = file.path();
+        for input in ["", "not a time", "-1", "NaN", "inf", "21601"] {
+            fs::write(path, input)?;
+            assert!(charge(path, |_| panic!()).is_err());
+            assert_eq!(fs::read_to_string(path)?, input);
+        }
+        fs::write(path, "0")?;
+        assert_eq!(charge(path, |_| panic!())?, 124);
+        fs::write(path, "60")?;
+        file.as_file().try_lock()?;
+        assert!(charge(path, |_| panic!()).is_err());
+        assert_eq!(fs::read_to_string(path)?, "60");
+        Ok(())
+    }
+
+    #[test]
+    fn allowance_is_exclusive_and_zero_until_a_result_is_charged() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = file.path();
+        for code in [0, 18, 124, 137] {
+            fs::write(path, "60.0\n")?;
+            assert_eq!(
+                charge(path, |time| {
+                    assert_eq!(time, 60.0);
+                    assert_eq!(fs::read_to_string(path)?, "0");
+                    assert!(file.as_file().try_lock().is_err());
+                    Ok(code)
+                })?,
+                code
+            );
+            let balance: f64 = fs::read_to_string(path)?.parse()?;
+            assert_eq!(balance == 0.0, matches!(code, 124 | 137));
+            assert!(balance < 60.0);
+        }
+        fs::write(path, "60")?;
+        assert!(charge(path, |_| Err("spawn failed".into())).is_err());
+        assert_eq!(fs::read_to_string(path)?, "0");
+        assert_eq!(finish(0, true), (true, 124));
+        assert_eq!(finish(18, true), (true, 18));
+        Ok(())
+    }
+}

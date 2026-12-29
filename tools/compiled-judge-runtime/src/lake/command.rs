@@ -31,7 +31,7 @@ pub(super) fn run(root: &Path, argv: &[OsString], receipt: &[u8], budget: Durati
         out.write_all(receipt)?;
         out.flush()?;
         let mut cmd = invocation(root, argv)?;
-        execute(&mut cmd, budget, &mut out, &mut err, None)
+        execute(&mut cmd, budget, &mut out, &mut err, Control::Writer)
     })();
     match result {
         Ok(code) => code,
@@ -61,17 +61,23 @@ fn invocation(root: &Path, argv: &[OsString]) -> io::Result<Command> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn guarded(
-    cmd: &mut Command,
-    budget: Duration,
-    forward: &dyn Fn(u32) -> io::Result<()>,
-) -> Result<u8> {
+pub(super) enum Control<'a> {
+    Writer,
+    Prebuilt(&'a dyn Fn(u32) -> io::Result<()>),
+    Scoped {
+        timed: bool,
+        send: fn(i32) -> io::Result<()>,
+    },
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn guarded(cmd: &mut Command, budget: Duration, control: Control<'_>) -> Result<u8> {
     Ok(execute(
         cmd,
         budget,
         &mut Console(io::stdout()),
         &mut Console(io::stderr()),
-        Some(forward),
+        control,
     )?)
 }
 
@@ -81,7 +87,7 @@ fn execute(
     budget: Duration,
     out: &mut (impl Write + Send),
     err: &mut (impl Write + Send),
-    forward: Option<&dyn Fn(u32) -> io::Result<()>>,
+    control: Control<'_>,
 ) -> io::Result<u8> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "Report writer interrupted");
     if process::signal_exit().is_some() {
@@ -97,7 +103,8 @@ fn execute(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let pid = child.id();
-    let mut process = process::Validator::new(child);
+    let scoped = matches!(control, Control::Scoped { .. });
+    let mut process = process::Validator::for_command(child, scoped);
     let stop = AtomicBool::new(false);
     let counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
     let (tx, rx) = mpsc::channel();
@@ -114,20 +121,33 @@ fn execute(
             })?;
             let mut pending = 2;
             let mut complete = [false; 2];
+            let mut exited = None;
             let failure = loop {
-                if pending == 0 {
-                    if let Some(status) = process.status()? {
+                if exited.is_none() && (pending == 0 || scoped) {
+                    exited = process.status()?;
+                }
+                if let Some(status) = exited {
+                    if pending == 0 {
+                        if let Control::Scoped { timed: true, .. } = control {
+                            use std::os::unix::process::ExitStatusExt;
+                            if let Some(signal) = status.signal() {
+                                // The previous budget owner returned subprocess's
+                                // negative signal as an unsigned process status.
+                                return Ok((-signal) as u8);
+                            }
+                        }
                         return Ok(exit_status(status));
                     }
-                }
-                // Forward cancellation until the prebuilt callback exits.
-                // Its reader then removes the private view under the writer lock.
-                if let Some(send) = forward {
-                    if let Err(error) = send(pid) {
+                } else {
+                    let forwarded = match control {
+                        Control::Writer if process::signal_exit().is_some() => break interrupted(),
+                        Control::Prebuilt(send) => send(pid),
+                        Control::Scoped { send, .. } => send(pid as i32),
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = forwarded {
                         break error;
                     }
-                } else if process::signal_exit().is_some() {
-                    break interrupted();
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {

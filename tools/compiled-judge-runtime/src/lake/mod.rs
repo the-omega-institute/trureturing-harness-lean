@@ -1,5 +1,5 @@
 //! Shared Lake admission. The worker has its own shard writer. Cache preparation
-//! uses a distinct read-only path for the prebuilt Report build.
+//! uses a scoped writer followed by the read-only prebuilt Report build.
 mod admission;
 mod archive;
 mod cache;
@@ -20,6 +20,11 @@ pub(crate) mod prebuilt;
 mod process;
 mod receipt;
 mod reg;
+#[cfg_attr(
+    not(verus_keep_ghost),
+    allow(dead_code, reason = "only the cache launcher runs scoped commands")
+)]
+pub(crate) mod scoped;
 mod worktrees;
 mod writer;
 #[cfg(all(test, not(verus_keep_ghost)))]

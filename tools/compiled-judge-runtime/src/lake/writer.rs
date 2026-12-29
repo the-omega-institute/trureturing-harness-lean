@@ -1,5 +1,5 @@
-//! Start the shard writer under the physical cache lock. A prebuilt member
-//! list still goes through full admission.
+//! Share retirement, probe failure handling and materialization under the
+//! physical writer. Only full builds use provisioning and cold consent.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -32,8 +32,26 @@ fn refused(receipt: &[u8], reason: &str) -> Result<u8> {
 pub(super) fn execute(
     admission: &Admission,
     argv: &[OsString],
+    state: State,
+    receipt: Receipt<'_>,
+) -> Result<u8> {
+    admitted(admission, state, receipt, true, |bytes| {
+        Ok(command::run(
+            admission.root(),
+            argv,
+            bytes,
+            dependencies::fetch_budget(),
+        ))
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn admitted(
+    admission: &Admission,
     mut state: State,
     receipt: Receipt<'_>,
+    full: bool,
+    run: impl FnOnce(&[u8]) -> Result<u8>,
 ) -> Result<u8> {
     let root = admission.root();
     if let Err(error) = admission.retire(&mut state) {
@@ -47,7 +65,7 @@ pub(super) fn execute(
         state: Some(&state),
         ..receipt
     };
-    current.cold_build_consent = match state.consent(root, || {
+    current.cold_build_consent = match state.consent(root, full, || {
         env::var_os("STRATALINT_ACCEPT_COLD_BUILD").as_deref() == Some(OsStr::new("1"))
     }) {
         Ok(value) => value,
@@ -57,12 +75,7 @@ pub(super) fn execute(
     if let Err(error) = admission.materialize() {
         return refused(&bytes, &format!("{error}\n"));
     }
-    Ok(command::run(
-        root,
-        argv,
-        &bytes,
-        dependencies::fetch_budget(),
-    ))
+    run(&bytes)
 }
 
 // The worker writes prebuilt into members.json. The launcher still sends

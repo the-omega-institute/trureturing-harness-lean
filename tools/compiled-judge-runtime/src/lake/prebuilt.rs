@@ -1,5 +1,5 @@
 //! The two dedicated cache preparation profiles enter here for their last
-//! Report build. FULL_BUILD enables the callback, never cache provisioning.
+//! Report build. The scoped writer also uses the same local-only runner.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -39,7 +39,7 @@ use admission::Admission;
 use std::io::Write;
 
 #[cfg(not(verus_keep_ghost))]
-fn local(cmd: &mut Command) -> &mut Command {
+pub(super) fn local(cmd: &mut Command) -> &mut Command {
     cmd.env_remove("LAKE_ARTIFACT_CACHE")
         .env("LAKE_NO_CACHE", "true")
         .env("MATHLIB_NO_CACHE_ON_UPDATE", "1")
@@ -141,11 +141,9 @@ fn invocation(root: &Path, exe: &Path, view: &Path, args: &[OsString], wrap: boo
     } else {
         command(exe)
     };
-    local(&mut cmd)
-        .current_dir(root)
-        .arg("prebuilt-workspace")
-        .arg(view)
-        .args(args);
+    local(&mut cmd).current_dir(root);
+    cmd.arg("prebuilt-workspace").arg(view);
+    cmd.args(args);
     cmd
 }
 
@@ -192,24 +190,40 @@ pub(crate) fn run(
         eprintln!("{error}");
         return Ok(2);
     }
-    let wrap = compute(
+    in_view(root, |view| invoke(root, exe, view, args, forward))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn budgeted() -> bool {
+    compute(
         env::var_os("STRATALINT_CI_COMPUTE_BUDGET").is_some_and(|s| !s.is_empty()),
         env::var_os("STRATALINT_CI_COMPUTE_ACTIVE").as_deref() == Some(OsStr::new("1")),
-    );
-    in_view(root, |view| {
-        let mut cmd = invocation(root, exe, view, args, wrap);
-        // ci_compute owns the allowance and timeout owns its process group.
-        // Interrupting Python here would orphan the callback and lose accounting.
-        // A private file survives the wrapper closing all non-stdio descriptors.
-        cmd.env_remove(CANCEL);
-        let relay = wrap.then(tempfile::NamedTempFile::new).transpose()?;
-        if let Some(file) = &relay {
-            cmd.env(CANCEL, file.path());
-        }
-        command::guarded(&mut cmd, dependencies::fetch_budget(), &|pid| {
-            forward(pid, relay.as_ref().map(|file| file.as_file()))
-        })
-    })
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn invoke(
+    root: &Path,
+    exe: &Path,
+    view: &Path,
+    args: &[OsString],
+    forward: fn(u32, Option<&File>) -> io::Result<()>,
+) -> Result<u8> {
+    let wrap = budgeted();
+    let mut cmd = invocation(root, exe, view, args, wrap);
+    // ci_compute owns the allowance and timeout owns its process group.
+    // Interrupting Python here would orphan the callback and lose accounting.
+    // A private file survives the wrapper closing all non-stdio descriptors.
+    cmd.env_remove(CANCEL);
+    let relay = wrap.then(tempfile::NamedTempFile::new).transpose()?;
+    if let Some(file) = &relay {
+        cmd.env(CANCEL, file.path());
+    }
+    command::guarded(
+        &mut cmd,
+        dependencies::fetch_budget(),
+        command::Control::Prebuilt(&|pid| forward(pid, relay.as_ref().map(|file| file.as_file()))),
+    )
 }
 
 #[cfg(all(test, not(verus_keep_ghost)))]

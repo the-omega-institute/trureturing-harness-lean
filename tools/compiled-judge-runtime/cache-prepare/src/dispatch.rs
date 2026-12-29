@@ -134,20 +134,22 @@ enum Phase {
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     r.0 == (!skip && (phase is Programs || phase is Modules || phase is Scope)),
     r.1 == (phase == Phase::Programs(true) || phase is Modules || phase is Prebuilt),
-    r.2 == !(phase is Prebuilt),
+    r.2 == (phase == Phase::Programs(true) || phase is Modules),
 ))]
 fn policy(phase: Phase, skip: bool) -> (bool, bool, bool) {
     match phase {
-        Phase::Programs(full) => (!skip, full, true),
+        Phase::Programs(full) => (!skip, full, full),
         Phase::Modules => (!skip, true, true),
-        Phase::Scope => (!skip, false, true),
-        Phase::Inputs => (false, false, true),
+        Phase::Scope => (!skip, false, false),
+        Phase::Inputs => (false, false, false),
         Phase::Prebuilt => (false, true, false),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{foreground, forward, logged, supervise, Reader, Relay, Task};
+pub(crate) use native::{
+    foreground, forward, forward_group, logged, selected, supervise, Reader, Relay, Task,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -280,6 +282,25 @@ mod native {
         Ok(exit_status(supervise(child, None)?))
     }
 
+    pub(crate) fn forward_group(group: i32) -> io::Result<()> {
+        if group <= 1 {
+            return Err(io::Error::other("missing scoped command process group"));
+        }
+        let pending = PENDING.swap(0, Ordering::Relaxed);
+        for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
+            if pending & flag != 0 {
+                // SAFETY: the reader selected its own command group, never the host group.
+                if unsafe { libc::killpg(group, signal) } < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn forward(pid: u32, relay: Option<&File>) -> io::Result<()> {
         let pending = PENDING.swap(0, Ordering::Relaxed);
         for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
@@ -361,6 +382,56 @@ mod native {
         interrupts.finish().map_or(result, Ok)
     }
 
+    pub(crate) fn selected(root: &Path, argv: &[OsString], names: &[String]) -> bool {
+        let references = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let groups = partition(&references);
+        [
+            (None, groups.root),
+            (Some("tools/lean-inspector"), groups.inspector),
+            (Some("Reg"), groups.reg),
+            (Some("tools/lean-inspector-reg"), groups.downstream),
+        ]
+        .into_iter()
+        .any(|(directory, group)| {
+            if group.is_empty() {
+                return false;
+            }
+            let mut expected = vec![OsString::from("lake"), "--log-level=error".into()];
+            if let Some(dir) = directory {
+                expected.push("-d".into());
+                expected.push(root.join(dir).into());
+            }
+            expected.push("build".into());
+            expected.extend(group.into_iter().map(OsString::from));
+            argv == expected
+        })
+    }
+
+    // Some installed helpers use PATH even when the caller selects LAKE_BIN.
+    // Expose only this executable, keeping the Git adapter and all other PATH
+    // lookups unchanged. The launcher owns the directory until the reader exits.
+    fn selected_lake(cmd: &mut Command, root: &Path) -> Result<Option<tempfile::TempDir>> {
+        let Some(lake) = env::var_os("LAKE_BIN").map(PathBuf::from) else {
+            return Ok(None);
+        };
+        if !lake.is_absolute() || crate::sparse::which(root, "lake").as_ref() == Some(&lake) {
+            return Ok(None);
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("lean-selected-")
+            .tempdir()?;
+        let bin = dir.path().canonicalize()?;
+        std::os::unix::fs::symlink(lake, bin.join("lake"))?;
+        let path = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value)
+            .ok_or("missing reader PATH")?;
+        let updated = env::join_paths(std::iter::once(bin).chain(env::split_paths(path)))?;
+        cmd.env("PATH", updated);
+        Ok(Some(dir))
+    }
+
     impl Reader<'_> {
         pub(crate) fn run(&self, task: Task<'_>, out: &File, mut err: &File) -> Result<u8> {
             match foreground(|| self.dispatch(task, out, err)) {
@@ -382,7 +453,7 @@ mod native {
                 Task::Prebuilt => Phase::Prebuilt,
             };
             let skip = env::var_os("LEAN_SKIP_LOCK").as_deref() == Some(OsStr::new("1"));
-            let (locked, full, donor) = policy(phase, skip);
+            let (locked, full, managed) = policy(phase, skip);
             let guard = if locked {
                 // Forward cancellation during Git lookup too. A private file
                 // avoids blocking on a full pipe while waiting for the child.
@@ -415,18 +486,23 @@ mod native {
                 self.driver,
                 root,
                 self.install,
-                if donor {
+                if managed {
                     OsStr::new("dotnet")
                 } else {
                     self.driver.get_program()
                 },
             );
             crate::reader_git::reader_git(&mut cmd, root, root, true)?;
+            let _lake = if managed {
+                None
+            } else {
+                selected_lake(&mut cmd, root)?
+            };
             if !crate::ordinary::reader(self.producer.is_absolute(), self.producer.is_file()) {
                 return Err("candidate producer DLL is absent".into());
             }
             cmd.env("FULL_BUILD", if full { "1" } else { "0" });
-            if !donor {
+            if !managed && full {
                 // Run admission with the exact Git adapter and installed Reg tools
                 // selected above. The callback can only build fixed Report targets.
                 cmd.env("GIT_NO_LAZY_FETCH", "1")
@@ -436,13 +512,17 @@ mod native {
                     .stderr(err.try_clone()?);
                 return wait(&mut cmd, err);
             }
-            cmd.arg(self.producer).arg("with-cache-reader");
-            if let Some(path) =
-                env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
-            {
-                cmd.arg("--donor-repository").arg(path);
+            if managed {
+                cmd.arg(self.producer).arg("with-cache-reader");
+                if let Some(path) =
+                    env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
+                {
+                    cmd.arg("--donor-repository").arg(path);
+                }
+                cmd.arg("--");
+            } else {
+                cmd.arg("scoped-reader").arg(root);
             }
-            cmd.arg("--");
             match task {
                 Task::Programs(names, lake) => {
                     if let Some(bin) = lake {
@@ -454,7 +534,7 @@ mod native {
                         if names.is_empty() {
                             return Ok((0, ()));
                         }
-                        let mut call = child(&cmd, root, self.install, "dotnet");
+                        let mut call = child(&cmd, root, self.install, cmd.get_program());
                         if let Some(build) = &guard {
                             inherit_guard(&mut call, build);
                         }
@@ -510,7 +590,7 @@ mod native {
                         .arg(root.join("tools/lean-inspector/build_inputs.py"))
                         .args(["compile-scope-with-writer", "--targets", roots]);
                 }
-                Task::Prebuilt => unreachable!("dispatched before managed readers"),
+                Task::Prebuilt => unreachable!("dispatched before writers"),
             }
             if let Some(build) = &guard {
                 inherit_guard(&mut cmd, build);
@@ -518,6 +598,30 @@ mod native {
             cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
             wait(&mut cmd, err)
         }
+    }
+
+    #[test]
+    fn selected_programs_must_match_the_nonempty_group_and_directory() {
+        let root = Path::new("/project");
+        let check = |args: &[&str], names: &[&str]| {
+            let argv = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let selected_names = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            selected(root, &argv, &selected_names)
+        };
+        let wrong = ["lake", "--log-level=error", "build", "reg/Reg"];
+        let right = [
+            "lake",
+            "--log-level=error",
+            "-d",
+            "/project/Reg",
+            "build",
+            "reg/Reg",
+        ];
+        assert!(!check(&wrong, &["reg/Reg"]));
+        assert!(!check(&right, &[]));
+        assert!(!check(&right, &["reg/Other"]));
+        assert!(check(&right, &["reg/Reg"]));
+        assert!(!check(&right, &["reg/Other", "reg/Reg"]));
     }
 
     #[test]
@@ -597,16 +701,16 @@ mod tests {
 
     #[test]
     fn skip_changes_only_the_shared_build_lock() {
-        for (phase, lock, full, donor) in [
+        for (phase, lock, full, managed) in [
             (Phase::Programs(true), true, true, true),
-            (Phase::Programs(false), true, false, true),
+            (Phase::Programs(false), true, false, false),
             (Phase::Modules, true, true, true),
-            (Phase::Scope, true, false, true),
-            (Phase::Inputs, false, false, true),
+            (Phase::Scope, true, false, false),
+            (Phase::Inputs, false, false, false),
             (Phase::Prebuilt, false, true, false),
         ] {
-            assert_eq!(policy(phase, false), (lock, full, donor));
-            assert_eq!(policy(phase, true), (false, full, donor));
+            assert_eq!(policy(phase, false), (lock, full, managed));
+            assert_eq!(policy(phase, true), (false, full, managed));
         }
     }
 }

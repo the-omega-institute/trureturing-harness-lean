@@ -227,7 +227,7 @@ fn scan<K: Ord, E, F: Fn(usize) -> Result<Prior, E>, G: Fn(Vec<u8>) -> Result<Ve
     (r == Some(true)) <==> !empty && bytes <= 65536,
     r.is_none() <==> bytes > 65536,
 ))]
-fn scope(empty: bool, bytes: usize) -> Option<bool> {
+pub(crate) fn scope(empty: bool, bytes: usize) -> Option<bool> {
     if bytes > 65536 {
         None
     } else {
@@ -330,7 +330,7 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{prepare, which, FieldError, Outcome, PROGRAMS};
+pub(crate) use native::{matches_plan, prepare, which, FieldError, Outcome, PROGRAMS};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -615,6 +615,38 @@ mod native {
             .find(|p| root.join(p).is_file() && access(root.join(p), Access::EXEC_OK).is_ok())
     }
 
+    pub(crate) fn matches_plan(
+        root: &Path,
+        plan: &OsStr,
+        argv: &[std::ffi::OsString],
+    ) -> Result<bool> {
+        let plan = unique_json::decode(&fs::read(root.join(plan))?)?;
+        let changed = changed_modules(&plan)?;
+        if intersects(&changed, &shared_inputs()) {
+            return Ok(false);
+        }
+        let Ok(names) = programs(root, &changed)? else {
+            return Ok(false);
+        };
+        match argv {
+            [bin, ..] if bin == "lake" => Ok(crate::dispatch::selected(root, argv, &names)),
+            [_, _, _, action, _, roots] if action == "compile-scope-with-writer" => {
+                Ok(*roots == modules(root, &changed)?.join(" ").as_str())
+            }
+            [_, _, _, action, _] => Ok(action == "prepare"),
+            _ => Ok(false),
+        }
+    }
+
+    fn shared_inputs() -> [Member; 3] {
+        [
+            "Inspector",
+            "LeanInformationAudit.Contract.InputDiscovery",
+            "LeanInformationAudit.TemplateEnrollment",
+        ]
+        .map(|name| Member::Module(name.into()))
+    }
+
     pub(crate) fn prepare(
         root: &Path,
         logs: &Path,
@@ -625,12 +657,7 @@ mod native {
         regenerate: bool,
     ) -> Result<Outcome> {
         let plan = unique_json::decode(&fs::read(root.join(configured))?)?;
-        let shared = [
-            "Inspector",
-            "LeanInformationAudit.Contract.InputDiscovery",
-            "LeanInformationAudit.TemplateEnrollment",
-        ]
-        .map(|name| Member::Module(name.into()));
+        let shared = shared_inputs();
         let resolve = |changed| -> Result<_> {
             if !reader(
                 producer.is_absolute(),

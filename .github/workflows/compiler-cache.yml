@@ -165,6 +165,8 @@ jobs:
           install_root="$RUNNER_TEMP/catalog-install"
           mkdir -p "$install_root"
           tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
+          cargo test --locked --manifest-path compiler-cache/Cargo.toml --test compiler_checkout -- \
+            --installed-plan "$install_root/trureturing-compiler-cache/bin/trureturing-compiler-publication"
           inputs="$RUNNER_TEMP/catalog-commands"
           mkdir -p "$inputs"
           cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_commands -- --stage "$inputs/commands"

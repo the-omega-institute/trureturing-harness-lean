@@ -279,6 +279,15 @@ pub mod runtime {
             .ok_or_else(|| "shard_mib must be between 1 and 2047".into())
     }
 
+    pub(crate) fn checkout_supported(kind: &str, op: &str) -> bool {
+        checkout_capable(
+            kind == "compiler",
+            op == "module-plan",
+            std::path::Path::new("src/D5Checks/host_lake.py").is_file(),
+            std::path::Path::new("src/OmegaChecks/strict_lake.py").is_file(),
+        )
+    }
+
     pub(crate) fn admit_compiler_plan() -> Result<()> {
         if !matches!(input("INPUT_KIND")?.as_str(), "" | "compiler") {
             return Err("expected compiler plan".into());
@@ -421,12 +430,7 @@ pub mod runtime {
                 let mut response = json!({"args":args});
                 // Omit the field on older layouts so the controller can use
                 // the same request protocol after rolling back this pin.
-                if checkout_capable(
-                    kind == "compiler",
-                    op == "module-plan",
-                    std::path::Path::new("src/D5Checks/host_lake.py").is_file(),
-                    std::path::Path::new("src/OmegaChecks/strict_lake.py").is_file(),
-                ) {
+                if checkout_supported(&kind, op) {
                     response["checkout"] = json!(true);
                 }
                 println!("{response}");

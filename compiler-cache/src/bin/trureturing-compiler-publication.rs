@@ -945,6 +945,9 @@ fn main() -> ExitCode {
     if matches!(args.as_slice(), [cmd, _] if cmd == "checkout-report-targets") {
         return compiler_keys::runtime::checkout(&args[1]);
     }
+    if matches!(args.as_slice(), [cmd] if cmd == "module-plan-action") {
+        return compiler_checkout::runtime::plan_action();
+    }
     if matches!(args.as_slice(), [cmd] if cmd == "plan-report-checkout") {
         return report_matrix::runtime::job();
     }

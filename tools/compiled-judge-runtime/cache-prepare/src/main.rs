@@ -232,7 +232,7 @@ mod native {
         Ok(())
     }
 
-    fn prebuilt(args: &[OsString], reader: bool) -> Result<u8> {
+    fn prebuilt(args: &[OsString], view: Option<&Path>) -> Result<u8> {
         let [host, mode, lake, targets @ ..] = args else {
             return Err("expected the prebuilt report request".into());
         };
@@ -252,7 +252,7 @@ mod native {
         }
         let host_dir = root.join("tools/lean-inspector-reg");
         let workspace = kind(&host_dir)?.is_some_and(|k| k.is_dir());
-        if reader {
+        let Some(view) = view else {
             let install = root.join("build/tools-releases/install.lock");
             require_file(&install)?;
             let reading = matches!(
@@ -264,7 +264,7 @@ mod native {
                 return Err("expected installed Report inputs under the installation lock".into());
             }
             return crate::lake::prebuilt::run(&root, &exe, args, crate::dispatch::forward);
-        }
+        };
         locked(&root, &exe, workspace)?;
         let mut relay = env::var_os(crate::lake::prebuilt::CANCEL)
             .as_deref()
@@ -273,7 +273,7 @@ mod native {
         if let Some(channel) = &mut relay {
             channel.poll()?;
         }
-        crate::view::run(&root, |view| {
+        crate::view::run(&root, view, |view| {
             if let Some(channel) = &mut relay {
                 channel.poll()?;
                 if let Some(code) = crate::interrupt::signal_exit() {
@@ -321,11 +321,7 @@ mod native {
         {
             return Err("expected the cache preparation callback".into());
         }
-        let workspace = view.parent() == Some(root.join("tools").as_path())
-            && view
-                .file_name()
-                .is_some_and(|name| name.as_bytes().starts_with(b".report-workspace-"))
-            && kind(view)?.is_some_and(|k| k.is_dir());
+        let workspace = crate::view::private(&root, view)?;
         locked(&root, &exe, workspace)
     }
 
@@ -333,20 +329,19 @@ mod native {
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
             [op, rest @ ..] if op == "prebuilt-reader" => {
-                return crate::dispatch::foreground(|| prebuilt(rest, true)).unwrap_or_else(
+                return crate::dispatch::foreground(|| prebuilt(rest, None)).unwrap_or_else(
                     |error| {
                         eprintln!("LEAN_PRODUCER_FAILED {error}");
                         2
                     },
                 );
             }
-            [op, rest @ ..] if op == "prebuilt-workspace" => {
-                return crate::dispatch::foreground(|| prebuilt(rest, false)).unwrap_or_else(
-                    |error| {
+            [op, directory, rest @ ..] if op == "prebuilt-workspace" => {
+                return crate::dispatch::foreground(|| prebuilt(rest, Some(Path::new(directory))))
+                    .unwrap_or_else(|error| {
                         eprintln!("lean-inspector-native: {error}");
                         1
-                    },
-                );
+                    });
             }
             [op, rest @ ..] if op == "regenerate" => {
                 if let Err(error) = callback(rest) {

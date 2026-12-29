@@ -130,7 +130,7 @@ fn validate(admission: &Admission) -> Result<()> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn invocation(root: &Path, exe: &Path, args: &[OsString], wrap: bool) -> Command {
+fn invocation(root: &Path, exe: &Path, view: &Path, args: &[OsString], wrap: bool) -> Command {
     let mut cmd = if wrap {
         let mut budget = command("python3");
         budget
@@ -144,8 +144,31 @@ fn invocation(root: &Path, exe: &Path, args: &[OsString], wrap: bool) -> Command
     local(&mut cmd)
         .current_dir(root)
         .arg("prebuilt-workspace")
+        .arg(view)
         .args(args);
     cmd
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn in_view(root: &Path, execute: impl FnOnce(&Path) -> Result<u8>) -> Result<u8> {
+    // The budget wrapper can kill its entire group, including the callback.
+    // Keep the sole directory owner with the writer, outside that group.
+    let tools = root.join("tools");
+    if tools.canonicalize()? != tools {
+        return Err("expected the report tools directory".into());
+    }
+    let view = tempfile::Builder::new()
+        .prefix(".report-workspace-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(tools)?;
+    let result = execute(view.path());
+    if let Err(error) = view.close() {
+        if matches!(result, Ok(0)) {
+            return Err(error.into());
+        }
+        eprintln!("cannot remove private Report workspace: {error}");
+    }
+    result
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -173,17 +196,19 @@ pub(crate) fn run(
         env::var_os("STRATALINT_CI_COMPUTE_BUDGET").is_some_and(|s| !s.is_empty()),
         env::var_os("STRATALINT_CI_COMPUTE_ACTIVE").as_deref() == Some(OsStr::new("1")),
     );
-    let mut cmd = invocation(root, exe, args, wrap);
-    // ci_compute owns the allowance and timeout owns its process group.
-    // Interrupting Python here would orphan the callback and lose accounting.
-    // A private file survives the wrapper closing all non-stdio descriptors.
-    cmd.env_remove(CANCEL);
-    let relay = wrap.then(tempfile::NamedTempFile::new).transpose()?;
-    if let Some(file) = &relay {
-        cmd.env(CANCEL, file.path());
-    }
-    command::guarded(&mut cmd, dependencies::fetch_budget(), &|pid| {
-        forward(pid, relay.as_ref().map(|file| file.as_file()))
+    in_view(root, |view| {
+        let mut cmd = invocation(root, exe, view, args, wrap);
+        // ci_compute owns the allowance and timeout owns its process group.
+        // Interrupting Python here would orphan the callback and lose accounting.
+        // A private file survives the wrapper closing all non-stdio descriptors.
+        cmd.env_remove(CANCEL);
+        let relay = wrap.then(tempfile::NamedTempFile::new).transpose()?;
+        if let Some(file) = &relay {
+            cmd.env(CANCEL, file.path());
+        }
+        command::guarded(&mut cmd, dependencies::fetch_budget(), &|pid| {
+            forward(pid, relay.as_ref().map(|file| file.as_file()))
+        })
     })
 }
 
@@ -239,7 +264,13 @@ mod tests {
             (true, false, true),
             (true, true, false),
         ] {
-            let cmd = invocation(root, &exe, &["one target".into()], compute(budget, active));
+            let cmd = invocation(
+                root,
+                &exe,
+                Path::new("/private view"),
+                &["one target".into()],
+                compute(budget, active),
+            );
             let mut expected = vec![];
             if wrapper {
                 assert_eq!(cmd.get_program(), "python3");
@@ -252,7 +283,7 @@ mod tests {
             } else {
                 assert_eq!(cmd.get_program(), exe);
             }
-            expected.extend(["prebuilt-workspace", "one target"]);
+            expected.extend(["prebuilt-workspace", "/private view", "one target"]);
             assert_eq!(cmd.get_args().collect::<Vec<_>>(), expected);
             let get = |key: &str| cmd.get_envs().find(|(k, _)| *k == key).map(|(_, v)| v);
             assert_eq!(get("LAKE_ARTIFACT_CACHE"), Some(None));

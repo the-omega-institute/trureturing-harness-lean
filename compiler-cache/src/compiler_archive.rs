@@ -249,7 +249,7 @@ pub mod runtime {
         traces: &[&PathBuf],
     ) -> Result<Vec<String>> {
         let reader = dir.join("ModuleArtifactHashes.lean");
-        fs::write(&reader, include_bytes!("../ModuleArtifactHashes.lean"))?;
+        fs::write(&reader, crate::report_shard_pack::artifact_hash_reader())?;
         let request = serde_json::to_vec(&json!({"files":files,"localTraces":traces,"traces":[]}))?;
         let mut child = Command::new("lean")
             .arg("--run")

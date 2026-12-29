@@ -1,7 +1,7 @@
 name: Compiler cache
 on:
   pull_request:
-    branches: [dev, feature/124-addressed-compiler-fetch, feature/126-indexed-writer-runtime, feature/staged-compiler-publication-check, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/282-approved-release-seed, feature/284-candidate-release-restore, feature/protected-production-v4-fetch]
+    branches: [dev, feature/126-indexed-writer-runtime, feature/staged-compiler-publication-check, feature/compiler-cache-release-catalog-open, feature/cold-compile-source-support, feature/compiler-sparse-handoff, feature/282-approved-release-seed, feature/284-candidate-release-restore, feature/protected-production-v4-fetch]
   push:
     branches: [dev]
 permissions:
@@ -14,22 +14,21 @@ jobs:
           - runner: ubuntu-24.04
             elan: elan-x86_64-unknown-linux-gnu.tar.gz
             elan_sha256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
-            asset: chrono-cache-linux-x86_64
+            platform: linux-x86_64
             inputs_sha256: 071697d1a71a0413eba643a0f8b605e1e399bebd97f4ed260b3bb00db28d1aa6
-            sha256: 31ee20c6477fa07ae4661ba7137b90f640718ec6d321459f6c41ef67c00a38d8
           - runner: ubuntu-24.04-arm
             elan: elan-aarch64-unknown-linux-gnu.tar.gz
             elan_sha256: bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
-            asset: chrono-cache-linux-aarch64
+            platform: linux-aarch64
             inputs_sha256: 17807ec5b5d01d3b7981b0c9a1bf7f6768f17b65b48cbbfcc19dc889b28ae9af
-            sha256: cb195f3fe4a0624eaf0f03c5979becdc27bc7195f8559a134e116d6393786568
           - runner: macos-15
             elan: elan-aarch64-apple-darwin.tar.gz
             elan_sha256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
-            asset: chrono-cache-macos-aarch64
+            platform: macos-aarch64
             inputs_sha256: aef11099cabe2dcd8a728ca39ddca3df978026370d118e88f49d3c4f9b73ed49
-            sha256: be2d6967deba24f47b3a56f9be2709b88664007b91cadfdf8f581653f6918b8b
     runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -44,23 +43,15 @@ jobs:
           version: 2026.11.12
           install: false
           cache: false
-      - name: Build and exercise the adapter with the released planner
-        env:
-          ASSET: ${{ matrix.asset }}
-          SHA256: ${{ matrix.sha256 }}
+      - name: Build and test the publisher and Report companion
         run: |
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
-          export CHRONO_CACHE="$RUNNER_TEMP/chrono-cache"
-          curl --fail --silent --show-error --location "https://github.com/chrono-harness/chrono-harness-cache/releases/download/v0.1.11-alpha.10/$ASSET" -o "$CHRONO_CACHE"
-          echo "$SHA256  $CHRONO_CACHE" | shasum -a 256 --check
-          chmod +x "$CHRONO_CACHE"
           (
             cd compiler-cache
             cargo fmt --check
             cargo build --locked --release
             cargo test --locked --all-targets
           )
-          python3 -B compiler-cache/tests/admission.py "$CHRONO_CACHE" compiler-cache/target/release/trureturing-compiler-cache
       - name: Exercise the release companion under its worker name
         env:
           PACKAGE_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -87,18 +78,17 @@ jobs:
           mise trust
           mise install http:verus
           verifier=$(mise which verus)
-          for source in compiler-cache/src/main.rs compiler-cache/src/bin/*.rs; do
+          for source in compiler-cache/src/bin/*.rs; do
             root=$(basename "$source" .rs)
             "$verifier" --crate-type=lib --no-cheating --no-external-by-default --num-threads 2 "$source" -o "$RUNNER_TEMP/$root.rlib"
           done
       - name: Recover the pinned compiler inputs from Lean release 660
         env:
-          PLANNER_ASSET: ${{ matrix.asset }}
           INPUTS_SHA256: ${{ matrix.inputs_sha256 }}
         run: |
           stage="$RUNNER_TEMP/issued-compiler-inputs"
           mkdir "$stage"
-          asset="trureturing-compiler-cache-${PLANNER_ASSET#chrono-cache-}.tar.gz"
+          asset="trureturing-compiler-cache-$PLATFORM.tar.gz"
           curl --fail --silent --show-error --location \
             "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/compiler-cache-v0.1.0-alpha.138.pr.660/$asset" \
             --output "$stage/$asset"
@@ -107,12 +97,10 @@ jobs:
           issued="$stage/trureturing-compiler-cache"
           test "$(cat "$issued/SOURCE_COMMIT")" = a0254e68a576c02faebd7299344d2fe224f1cb0f
           mv "$issued/lib/publication" publication-observations
-      - name: Package the compiler, publication and restore inputs
+      - name: Package the publisher with its pinned inputs
         env:
-          PLANNER_ASSET: ${{ matrix.asset }}
           PACKAGE_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          platform=${PLANNER_ASSET#chrono-cache-}
           package="$RUNNER_TEMP/trureturing-compiler-cache"
           [[ "$PACKAGE_SOURCE" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$PACKAGE_SOURCE" ]]
           mkdir -p "$package/bin"
@@ -123,20 +111,18 @@ jobs:
             mkdir -p "$package/lib/publication/$(dirname "$path")"
             cp "publication-observations/$path" "$package/lib/publication/$path"
           done < "$inputs"
-          install -m 755 compiler-cache/target/release/{trureturing-compiler-cache,trureturing-compiler-publication,trureturing-report-admission} "$package/bin/"
-          install -m 644 compiler-cache/{cache.json,registry.json,exact.py,restore.py,report.py,ModuleArtifactHashes.lean} "$package/bin/"
+          install -m 755 compiler-cache/target/release/trureturing-compiler-publication "$package/bin/"
           install -m 644 .chrono-harness/licenses/trureturing-Apache-2.0.txt "$package/LICENSE"
           (
             cd compiler-cache
             STAGED_PUBLICATION_BINARY="$package/bin/trureturing-compiler-publication" \
               cargo test --locked --test staged_compiler -- --ignored
           )
-          tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
+          tar -czf "$RUNNER_TEMP/trureturing-compiler-cache-$PLATFORM.tar.gz" -C "$RUNNER_TEMP" trureturing-compiler-cache
       - name: Produce and consume a sparse plan from the packaged compiler
         env:
           ELAN_ASSET: ${{ matrix.elan }}
           ELAN_SHA256: ${{ matrix.elan_sha256 }}
-          PLANNER_ASSET: ${{ matrix.asset }}
           PACKAGE_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           archive="$RUNNER_TEMP/elan-sparse.tar.gz"
@@ -148,21 +134,17 @@ jobs:
           "$RUNNER_TEMP/sparse-elan/elan-init" -y --default-toolchain none --no-modify-path
           export PATH="$ELAN_HOME/bin:$PATH"
           elan toolchain install leanprover/lean4:v4.35.0
-          platform=${PLANNER_ASSET#chrono-cache-}
           install_root="$RUNNER_TEMP/sparse-install"
           mkdir -p "$install_root"
-          tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
+          tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$PLATFORM.tar.gz" -C "$install_root"
           COMPILER_CACHE_PACKAGE="$install_root/trureturing-compiler-cache" COMPILER_CACHE_SOURCE="$PACKAGE_SOURCE" \
             cargo test --locked --manifest-path compiler-cache/Cargo.toml --test package_replays -- \
               --ignored --exact installed::sparse --nocapture
       - name: Check installed catalog, compiler pin, layer action and Report publication with Rust fixtures
-        env:
-          PLANNER_ASSET: ${{ matrix.asset }}
         run: |
-          platform=${PLANNER_ASSET#chrono-cache-}
           install_root="$RUNNER_TEMP/catalog-install"
           mkdir -p "$install_root"
-          tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$platform.tar.gz" -C "$install_root"
+          tar -xzf "$RUNNER_TEMP/trureturing-compiler-cache-$PLATFORM.tar.gz" -C "$install_root"
           cargo test --locked --manifest-path compiler-cache/Cargo.toml --test compiler_checkout -- \
             --installed-plan "$install_root/trureturing-compiler-cache/bin/trureturing-compiler-publication"
           inputs="$RUNNER_TEMP/catalog-commands"

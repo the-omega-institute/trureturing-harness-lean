@@ -79,36 +79,6 @@
             ".chrono-harness/state/compiler-cache/cargo"
           ]
         },
-        "admission": {
-          "operation": "test.compiler-cache-fixtures",
-          "tool": "sh",
-          "argv": [
-            "-c",
-            "export MISE_ACTIVATE_AGGRESSIVE=1 MISE_TRUSTED_CONFIG_PATHS=\"$PWD/.chrono-harness/compiler-cache/mise.toml\"\nexec mise -C .chrono-harness/compiler-cache exec http:chrono-cache python@3.12 -c 'planner=$(mise which chrono-cache) && exec python3 -B ../../compiler-cache/tests/admission.py \"$planner\" ../state/compiler-cache/cargo/release/trureturing-compiler-cache'"
-          ]
-        },
-        "prove-policy": {
-          "operation": "verify.compiler-cache-policy",
-          "tool": "verus",
-          "argv": [
-            "--crate-type=lib",
-            "--no-cheating",
-            "--no-external-by-default",
-            "--num-threads",
-            "2",
-            "--output-json",
-            "--compile",
-            "--emit=link={operation_state}/verify.compiler-cache-policy.rlib,dep-info={operation_state}/verify.compiler-cache-policy.rlib.d",
-            "compiler-cache/src/main.rs",
-            "-o",
-            "{operation_state}/verify.compiler-cache-policy.rlib",
-            "-Zchecksum-hash-algorithm=sha256"
-          ],
-          "output_contract": {
-            "version": "0.2026.04.24.f8e1704",
-            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
-          }
-        },
         "prove-publication": {
           "operation": "verify.compiler-cache-publication",
           "tool": "verus",
@@ -146,28 +116,6 @@
             "compiler-cache/src/bin/trureturing-report-companion.rs",
             "-o",
             "{operation_state}/verify.compiler-cache-companion.rlib",
-            "-Zchecksum-hash-algorithm=sha256"
-          ],
-          "output_contract": {
-            "version": "0.2026.04.24.f8e1704",
-            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
-          }
-        },
-        "prove-report": {
-          "operation": "verify.compiler-cache-report",
-          "tool": "verus",
-          "argv": [
-            "--crate-type=lib",
-            "--no-cheating",
-            "--no-external-by-default",
-            "--num-threads",
-            "2",
-            "--output-json",
-            "--compile",
-            "--emit=link={operation_state}/verify.compiler-cache-report.rlib,dep-info={operation_state}/verify.compiler-cache-report.rlib.d",
-            "compiler-cache/src/bin/trureturing-report-admission.rs",
-            "-o",
-            "{operation_state}/verify.compiler-cache-report.rlib",
             "-Zchecksum-hash-algorithm=sha256"
           ],
           "output_contract": {

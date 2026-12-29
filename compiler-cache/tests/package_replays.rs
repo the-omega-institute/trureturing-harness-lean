@@ -28,6 +28,15 @@ mod catalog;
 mod layer_replay;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
+fn snapshot_drivers() -> [(&'static str, &'static [u8]); 3] {
+    [
+        ("tests/admission.py", include_bytes!("admission.py")),
+        ("write_snapshot.py", include_bytes!("../write_snapshot.py")),
+        ("custom_v4.py", include_bytes!("../custom_v4.py")),
+    ]
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 fn sparse_drivers() -> [(&'static str, &'static [u8]); 2] {
     [
         ("sparse_package.py", include_bytes!("sparse_package.py")),
@@ -124,6 +133,11 @@ mod installed {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn snapshot_publication_keeps_truth_latest() {
+        Drivers::stage("publication", &snapshot_drivers()).run("tests/admission.py", &[]);
     }
 
     fn package() -> PathBuf {

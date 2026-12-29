@@ -103,7 +103,8 @@ fn execute(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let pid = child.id();
-    let mut process = process::Validator::new(child);
+    let scoped = matches!(control, Control::Scoped { .. });
+    let mut process = process::Validator::for_command(child, scoped);
     let stop = AtomicBool::new(false);
     let counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
     let (tx, rx) = mpsc::channel();
@@ -121,17 +122,9 @@ fn execute(
             let mut pending = 2;
             let mut complete = [false; 2];
             let mut exited = None;
-            // A scoped command or its timeout is the group leader from
-            // spawn. The reader never needs to discover a transient child.
-            let mut group = matches!(control, Control::Scoped { .. }).then_some(pid as i32);
             let failure = loop {
-                if exited.is_none() && (pending == 0 || matches!(control, Control::Scoped { .. })) {
+                if exited.is_none() && (pending == 0 || scoped) {
                     exited = process.status()?;
-                    if exited.is_some() {
-                        if let Some(id) = group.take() {
-                            process::stop_remaining(id)?;
-                        }
-                    }
                 }
                 if let Some(status) = exited {
                     if pending == 0 {
@@ -149,7 +142,7 @@ fn execute(
                     let forwarded = match control {
                         Control::Writer if process::signal_exit().is_some() => break interrupted(),
                         Control::Prebuilt(send) => send(pid),
-                        Control::Scoped { send, .. } => group.map_or(Ok(()), send),
+                        Control::Scoped { send, .. } => send(pid as i32),
                         _ => Ok(()),
                     };
                     if let Err(error) = forwarded {
@@ -170,9 +163,6 @@ fn execute(
                 }
             };
             process.settle()?;
-            if let Some(id) = group {
-                process::stop_remaining(id)?;
-            }
             // A descendant that outlived its parent can still hold a pipe.
             let cutoff = Instant::now() + Duration::from_secs(5);
             for _ in 0..pending {

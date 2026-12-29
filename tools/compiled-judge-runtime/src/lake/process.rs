@@ -150,7 +150,7 @@ fn stop_tree(root: i32) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn stop_remaining(group: i32) -> io::Result<()> {
+fn stop_remaining(group: i32) -> io::Result<()> {
     // The direct command may exit before a descendant that closed its pipes.
     // This group was created for the scoped invocation, never for the caller.
     if group <= 1 || group == unsafe { libc::getpgrp() } {
@@ -188,15 +188,30 @@ pub(super) fn stop_remaining(group: i32) -> io::Result<()> {
 pub(super) struct Validator {
     child: Child,
     reaped: bool,
+    scoped_group: bool,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Validator {
-    pub(super) fn new(child: Child) -> Self {
+    fn new(child: Child) -> Self {
+        Self::for_command(child, false)
+    }
+
+    pub(super) fn for_command(child: Child, scoped_group: bool) -> Self {
         Self {
             child,
             reaped: false,
+            scoped_group,
         }
+    }
+
+    // Keep group ownership in the same guard that reaps the leader. Even an
+    // early return before either pipe reader starts must settle both.
+    fn finish_group(&mut self) -> io::Result<()> {
+        if self.reaped && std::mem::take(&mut self.scoped_group) {
+            stop_remaining(self.child.id() as i32)?;
+        }
+        Ok(())
     }
 
     pub(super) fn status(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -205,6 +220,7 @@ impl Validator {
             Ok(exit) => exit.is_some(),
             Err(e) => e.raw_os_error() == Some(libc::ECHILD),
         };
+        self.finish_group()?;
         status
     }
 
@@ -216,7 +232,7 @@ impl Validator {
             self.child.wait()?;
             self.reaped = true;
         }
-        Ok(())
+        self.finish_group()
     }
 }
 
@@ -413,5 +429,46 @@ pub(super) fn run_for(
                 pipes[0].fd = -1;
             }
         }
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn early_reader_error_still_stops_the_scoped_group() -> io::Result<()> {
+        const STEP: &str = "MOCK_WRITER_DESCENDANT";
+        let mut mock = Command::new(env::current_exe()?);
+        mock.args([
+            "--exact",
+            "lake::process::tests::early_reader_error_still_stops_the_scoped_group",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        match env::var(STEP).as_deref() {
+            Ok("leader") => {
+                // The mock group leader exits before the readers can start.
+                drop(mock.env(STEP, "child").spawn()?);
+                return Ok(());
+            }
+            Ok("child") => {
+                std::thread::sleep(Duration::from_secs(3));
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mut owner =
+            Validator::for_command(mock.env(STEP, "leader").process_group(0).spawn()?, true);
+        let group = owner.child.id() as i32;
+        assert!(owner.child.wait()?.success());
+        // SAFETY: signal zero checks existence without delivering a signal.
+        assert_eq!(unsafe { libc::killpg(group, 0) }, 0);
+        drop(owner);
+        // SAFETY: only probe the group created by this test.
+        assert_eq!(unsafe { libc::killpg(group, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        Ok(())
     }
 }

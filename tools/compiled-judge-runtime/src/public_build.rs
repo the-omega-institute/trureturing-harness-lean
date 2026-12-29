@@ -1,0 +1,340 @@
+//! Run the installed Lake plan without activating the host's shared tools tree.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+// The rank is also the bit for the selected workspace. Later bits exceed
+// the sum of all preceding bits, so a group cannot recur or move backwards.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (seen < next && (next == 1 || next == 2 || next == 4 || next == 8)
+        && (full == (names == 0)) &&
+        (full || next != 8 || (seen & 2u8) == 0)),
+))]
+fn admit_group(seen: u8, next: u8, names: usize, full: bool) -> bool {
+    matches!(next, 1 | 2 | 4 | 8)
+        && next > seen
+        && full == (names == 0)
+        && (full || next != 8 || seen & 2 == 0)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (pending == 0 && remaining == 0 &&
+        (if full { seen == (if reg { 15u8 } else { 11u8 }) } else { seen > 0 })),
+))]
+fn complete(pending: usize, remaining: usize, seen: u8, full: bool, reg: bool) -> bool {
+    pending == 0
+        && remaining == 0
+        && if full {
+            seen == if reg { 15 } else { 11 }
+        } else {
+            seen != 0
+        }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (target.len() > 0 && target@[0] != 45 &&
+        exists|i: int| 0 <= i < target.len() && #[trigger] target@[i] != 32 &&
+            (target@[i] < 9 || target@[i] > 13)),
+))]
+fn named_target(target: &[u8]) -> bool {
+    if target.is_empty() || target[0] == 45 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= target.len(),
+            target.len() > 0, target@[0] != 45,
+            forall|j: int| 0 <= j < i ==> (#[trigger] target@[j] == 32 || 9 <= target@[j] <= 13),
+        decreases target.len() - i,
+    ))]
+    while i < target.len() {
+        let b = target[i];
+        if b != 32 && (b < 9 || b > 13) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::run;
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use super::*;
+    use crate::interrupt;
+    use crate::workspace::native::*;
+    use std::collections::BTreeMap;
+    use std::env;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{self, File};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    const ROOT: u8 = 1;
+    const IMPL: u8 = 2;
+    const REG: u8 = 4;
+    const DOWNSTREAM: u8 = 8;
+
+    const PLANNER: &str = "trureturing-lake-build-plan";
+    const INSPECTOR: &str = "lean-inspector";
+    const TESTS: &str = "lean-inspector-reg";
+
+    struct Group<'a> {
+        workspace: u8,
+        names: Vec<&'a OsStr>,
+    }
+
+    // The pinned planner owns name routing. Check the entire frame, exact
+    // directory allowlist and target multiset before launching even group one.
+    fn parse<'a>(root: &Path, bytes: &'a [u8], targets: &[OsString]) -> Option<Vec<Group<'a>>> {
+        let mut required = BTreeMap::new();
+        for name in targets {
+            *required.entry(name.as_os_str()).or_insert(0usize) += 1;
+        }
+        let full = targets.is_empty();
+        let mut groups = Vec::new();
+        let mut fields = Vec::new();
+        let mut seen = 0;
+        for field in bytes.strip_suffix(&[0])?.split(|b| *b == 0) {
+            if !field.is_empty() {
+                fields.push(OsStr::from_bytes(field));
+                continue;
+            }
+            let (workspace, names) = match fields.as_slice() {
+                [verb, names @ ..] if *verb == "build" => (ROOT, names),
+                [flag, dir, verb, names @ ..] if *flag == "-d" && *verb == "build" => {
+                    let ws = if *dir == root.join("Reg").as_os_str() {
+                        REG
+                    } else if *dir == root.join("tools").join(INSPECTOR).as_os_str() {
+                        IMPL
+                    } else if *dir == root.join("tools").join(TESTS).as_os_str() {
+                        DOWNSTREAM
+                    } else {
+                        return None;
+                    };
+                    (ws, names)
+                }
+                _ => return None,
+            };
+            if !admit_group(seen, workspace, names.len(), full) {
+                return None;
+            }
+            for name in names {
+                let count = required.get_mut(*name)?;
+                *count -= 1;
+                if *count == 0 {
+                    required.remove(*name);
+                }
+            }
+            seen |= workspace;
+            groups.push(Group {
+                workspace,
+                names: names.to_vec(),
+            });
+            fields.clear();
+        }
+        complete(
+            fields.len(),
+            required.len(),
+            seen,
+            full,
+            full && root.join("Reg/lakefile.toml").is_file(),
+        )
+        .then_some(groups)
+    }
+
+    fn build_command(program: impl AsRef<OsStr>, root: &Path, full: bool) -> Command {
+        let mut cmd = command(program);
+        cmd.current_dir(root)
+            .env("FULL_BUILD", if full { "1" } else { "0" });
+        for key in [
+            "STRATALINT_LEAN_PRODUCER_DLL",
+            "STRATALINT_NATIVE_DOTNET_CLI",
+            "STRATALINT_LEAN_CACHE_DONOR_REPOSITORY",
+            "STRATALINT_WARM_DONOR",
+            "LEAN_SKIP_LOCK",
+            "TRURETURING_LAKE_BUILD_PLAN",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd
+    }
+
+    // The three packages resolve both the root and the shared Lake output
+    // two levels up. Keep that depth without ever installing into host/tools.
+    fn stage_inputs(package: &Path, tools: &Path, inspector: bool) -> Result<()> {
+        require_file(&package.join("runtime-files.txt"))?;
+        if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
+            return Err("package source manifest differs from the runtime executable".into());
+        }
+        for name in RUNTIME_FILES.lines().filter(|name| {
+            name.starts_with("tools/lean-inspector")
+                && (name.ends_with("/lake-manifest.json")
+                    || inspector && (name.ends_with(".lean") || name.ends_with("/lakefile.toml")))
+        }) {
+            let path = Path::new(name);
+            let relative = path.strip_prefix("tools")?;
+            directories(package, path.parent().unwrap(), false)?;
+            require_file(&package.join(path))?;
+            directories(tools, relative.parent().unwrap(), true)?;
+            fs::copy(package.join(path), tools.join(relative))?;
+        }
+        Ok(())
+    }
+
+    // Use the same private output exclusion as the Report writer. Never
+    // open the Git common directory or the shared tools installation.
+    fn writer(root: &Path) -> Result<File> {
+        let lake = root.join(".lake");
+        directories(root, Path::new(".lake"), false)?;
+        let home = env::home_dir().ok_or("missing home for Lake output guard")?;
+        let guards = home.join(".cache/stratalint-lean-cache-guards");
+        fs::create_dir_all(&guards)?;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(crate::guard::path(&lake, &guards))?;
+        if !file.metadata()?.is_file() {
+            return Err("expected a regular Lake output guard".into());
+        }
+        file.try_lock()
+            .map_err(|e| format!("Lake output is busy or unavailable: {e}"))?;
+        for path in [".lake/build", ".lake/packages", "Reg/.lake"] {
+            directories(root, Path::new(path), false)?;
+        }
+        Ok(file)
+    }
+
+    #[test]
+    fn invalid_groups_never_form_a_plan() {
+        let root = Path::new("/host");
+        let names = ["A".into(), "B".into()];
+        for input in [
+            &b""[..],
+            b"build\0A\0B\0",
+            b"build\0A\0B\0\0\0",
+            b"build\0A\0A\0\0",
+            b"build\0A\0\0",
+            b"build\0A\0\0build\0B\0\0",
+            b"build\0\0-d\0/host/Reg\0build\0A\0B\0\0",
+            b"-d\0/host/Reg\0build\0A\0\0build\0B\0\0",
+            b"-d\0/host/../other\0build\0A\0B\0\0",
+            b"-d\0/host/Reg\0env\0A\0B\0\0",
+            b"-d\0/host/tools/lean-inspector\0build\0A\0\0-d\0/host/tools/lean-inspector-reg\0build\0B\0\0",
+        ] {
+            assert!(parse(root,input,&names).is_none(),"{input:?}");
+        }
+        assert!(parse(root, b"build\0\0", &[]).is_none());
+        assert!(parse(root,b"build\0\0-d\0/host/tools/lean-inspector\0build\0\0-d\0/host/tools/lean-inspector-reg\0build\0\0",&[]).is_some());
+    }
+
+    pub(crate) fn run(root: &Path, package: &Path, targets: &[OsString]) -> Result<u8> {
+        let full = targets.is_empty();
+        if full && env::var_os("FULL_BUILD").as_deref() != Some(OsStr::new("1")) {
+            eprintln!("full build requires explicit FULL_BUILD=1");
+            return Ok(2);
+        }
+        if targets.iter().any(|name| !named_target(name.as_bytes())) {
+            eprintln!("empty module target or option is forbidden");
+            return Ok(2);
+        }
+        let profile = root.join("Meta/lean-build-workspace");
+        let tool = "http:trureturing-lake-build-plan";
+        install_tool(&profile, "mise.toml", tool)?;
+        let planner = which(&profile, "mise.toml", tool, PLANNER)?;
+        let plan = build_command(planner, root, full)
+            .arg(root)
+            .arg("--")
+            .args(targets)
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !plan.status.success() {
+            return Ok(exit_status(plan.status));
+        }
+        let Some(groups) = parse(root, &plan.stdout, targets) else {
+            eprintln!("invalid or incomplete Lake invocation plan");
+            return Ok(2);
+        };
+        let config = reg_config(root)?;
+        let interfaces = interface_tools(&config)?;
+        let pin = "reg-workspace.toml";
+        let tool = "http:trureturing-reg-workspace";
+        install_tool(&config, pin, tool)?;
+        let owner = which(&config, pin, tool, "trureturing-reg-workspace")?;
+        let signals = interrupt::start(interrupt::record)?;
+        let result = execute(root, package, groups, full, &owner, &config, &interfaces);
+        signals.finish().map_or(result, Ok)
+    }
+
+    fn execute(
+        root: &Path,
+        package: &Path,
+        groups: Vec<Group<'_>>,
+        full: bool,
+        owner: &Path,
+        config: &Path,
+        interfaces: &[(&'static str, std::path::PathBuf)],
+    ) -> Result<u8> {
+        let writer = writer(root)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".lean-build-")
+            .tempdir_in(root)?;
+        stage_inputs(
+            package,
+            stage.path(),
+            groups
+                .iter()
+                .any(|g| matches!(g.workspace, IMPL | DOWNSTREAM)),
+        )?;
+        prepare_reg_at(owner, root, stage.path(), config, interfaces)?;
+        for group in groups {
+            if let Some(exit) = interrupt::signal_exit() {
+                return Ok(exit);
+            }
+            let mut lake = build_command("lake", root, full);
+            lake.env(REG_CONFIG, &config)
+                .envs(interfaces.iter().cloned())
+                .arg("--log-level=error");
+            match group.workspace {
+                ROOT => (),
+                REG => {
+                    lake.arg("-d").arg(root.join("Reg"));
+                }
+                IMPL | DOWNSTREAM => {
+                    let package = if group.workspace == IMPL {
+                        INSPECTOR
+                    } else {
+                        TESTS
+                    };
+                    lake.arg("-d").arg(stage.path().join(package));
+                }
+                _ => unreachable!(),
+            }
+            lake.arg("build").args(group.names);
+            inherit_guard(&mut lake, &writer);
+            let mut child = match lake.spawn() {
+                Ok(child) => interrupt::Validator::new(child),
+                Err(error) => return Ok(exec_error("lake", error)),
+            };
+            let code = loop {
+                if let Some(exit) = interrupt::signal_exit() {
+                    child.settle()?;
+                    return Ok(exit);
+                }
+                if let Some(status) = child.status()? {
+                    break exit_status(status);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            if code != 0 {
+                return Ok(code);
+            }
+        }
+        Ok(0)
+    }
+}

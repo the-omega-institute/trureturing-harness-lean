@@ -451,10 +451,10 @@ pub(crate) mod native {
         Ok(())
     }
 
-    pub(crate) fn prepare_reg(
+    pub(crate) fn prepare_reg_at(
         workspace: &Path,
         root: &Path,
-        stage: &Path,
+        tools: &Path,
         config: &Path,
         interfaces: &[(&'static str, PathBuf)],
     ) -> Result<()> {
@@ -463,7 +463,7 @@ pub(crate) mod native {
             command(workspace)
                 .arg("prepare")
                 .arg(root)
-                .arg(stage.join("tools"))
+                .arg(tools)
                 .env(REG_CONFIG, config)
                 .envs(interfaces.iter().cloned())
                 .stdout(Stdio::null()),

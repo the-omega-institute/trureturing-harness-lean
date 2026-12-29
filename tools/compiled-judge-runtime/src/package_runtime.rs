@@ -126,7 +126,6 @@ mod native {
 
     const TOOLS: &str = "https://github.com/the-omega-institute/trureturing-tools.git";
     pub(super) const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
-    pub(super) const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
     pub(super) const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
     pub(super) const REPORT: &str = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d";
     const FACETS: &str = "tools/scripts/worktree/lean_generation_facets.py";
@@ -134,8 +133,6 @@ mod native {
     pub(super) const REPORT_SOURCES: [&str; 2] = [INVENTORY, FACETS];
     pub(super) const FETCH: &str = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs";
     pub(super) const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
-    const LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
-    pub(super) const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     pub(super) const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const YAML_DOTNET_OLD: &str = "16.3.0";
@@ -257,9 +254,6 @@ mod native {
         extract(payload, &REPORT_SOURCES, REPORT)?;
         fs::remove_file(source.join(FETCH))?;
         extract(&source, &[FETCH], REPORT)?;
-        let launcher = stage.join("launcher");
-        extract(&launcher, &[LAUNCHER], BUILD)?;
-        fs::rename(launcher.join(LAUNCHER), payload.join(BUILD_LAUNCHER))?;
         let report = stage.join("report");
         extract(&report, &[FACETS], READER)?;
         let readers = payload.join("pr-report-readers");
@@ -478,11 +472,6 @@ mod native {
       "{FACETS}"
     ],
     "shared_workspace_revision": "{REVISION}"
-  }},
-  "build_launcher": {{
-    "revision": "{BUILD}",
-    "source_path": "{LAUNCHER}",
-    "installed_path": "{BUILD_LAUNCHER}"
   }},
   "pr_report_reader": {{
     "revision": "{READER}",
@@ -721,10 +710,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 }
                 Ok(())
             })?;
-            assert_eq!(
-                revisions,
-                [REVISION, REVISION, REPORT, REPORT, BUILD, READER]
-            );
+            assert_eq!(revisions, [REVISION, REVISION, REPORT, REPORT, READER]);
             for file in REPORT_SOURCES {
                 assert_eq!(
                     fs::read_to_string(payload.join("workspace").join(file))?,
@@ -737,7 +723,6 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 REPORT
             );
             assert_eq!(fs::read_to_string(payload.join(PR_FACETS))?, READER);
-            assert_eq!(fs::read_to_string(payload.join(BUILD_LAUNCHER))?, BUILD);
             assert_eq!(
                 fs::read(payload.join("pr-report-readers/restore_pr_reports.py"))?,
                 RESTORE

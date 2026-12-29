@@ -13,7 +13,10 @@ mod reg;
 mod worktrees;
 mod writer;
 #[cfg(all(test, not(verus_keep_ghost)))]
-use std::os::unix::{fs::symlink, process::ExitStatusExt};
+use std::{
+    os::unix::{fs::symlink, process::ExitStatusExt},
+    process::ExitStatus,
+};
 
 #[cfg(not(verus_keep_ghost))]
 use crate::workspace::native::*;
@@ -28,7 +31,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::PermissionsExt},
     },
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Command, Stdio},
 };
 
 #[cfg(not(verus_keep_ghost))]

@@ -54,7 +54,6 @@ mod controls {
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
-    const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
@@ -140,19 +139,6 @@ mod controls {
                 } else {
                     fs::write(path, format!("shared {name}")).unwrap();
                 }
-            }
-            if let Some(measured) = &measured {
-                fs::copy(measured.join(BUILD), package.join(BUILD)).unwrap();
-            } else {
-                fs::write(
-                    package.join(BUILD),
-                    r#"
-[[ "$1" == "--build" ]] || exit 84
-shift
-exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
-"#,
-                )
-                .unwrap();
             }
             let archive_binary = measured
                 .as_ref()
@@ -240,7 +226,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let tool = args.last().unwrap();
         let config = match tool.as_str() {
             "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
-            "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
+            "http:trureturing-lake-build-plan" => host.join("Meta/lean-build-workspace"),
             _ => host.join("custom mise/config"),
         };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
@@ -281,7 +267,15 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
     fn mock_workspace(args: &[String]) {
         assert_eq!(&args[..2], ["prepare", host().to_str().unwrap()]);
         let staging = Path::new(&args[2]);
-        assert!(staging.starts_with(host().join(CACHE)));
+        if staging.parent() == Some(host().as_path()) {
+            assert!(staging
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".lean-build-"));
+        } else {
+            assert!(staging.starts_with(host().join(CACHE)));
+        }
         for workspace in SPACES {
             let stage = staging.join(workspace.strip_prefix("tools/").unwrap());
             let packaged = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(workspace);
@@ -524,28 +518,108 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 };
                 assert_eq!(Path::new(root), host());
                 assert_eq!(separator, "--");
+                assert_eq!(env::var_os("STRATALINT_LEAN_PRODUCER_DLL"), None);
+                if env::var_os("PLAN_FAIL").is_some() {
+                    process::exit(73);
+                }
                 if targets.is_empty() {
                     env_assert("FULL_BUILD", "1");
+                    print!("build\0\0-d\0{root}/tools/lean-inspector\0build\0\0-d\0{root}/Reg\0build\0\0-d\0{root}/tools/lean-inspector-reg\0build\0\0");
                 } else {
-                    assert_eq!(targets, ["Reg.Example", "argument with space"]);
                     env_assert("FULL_BUILD", "0");
+                    assert_eq!(targets, TEST_TARGETS);
+                    print!("build\0argument with space\0argument with space\0\0-d\0{root}/Reg\0build\0Reg.Example\0\0-d\0{root}/tools/lean-inspector-reg\0build\0regInspector/Y\0LeanInformationAudit.A\0");
+                    if env::var_os("TRUNCATE_PLAN").is_none() {
+                        print!("\0");
+                    }
                 }
-                let expected = env::var_os("EXPECTED_DLL").unwrap_or_else(|| {
-                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
-                        .join("managed/StrataLint.Lean.dll")
-                        .into()
-                });
-                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
-                let writer = File::options()
-                    .append(true)
-                    .open(host().join(CACHE).join("install.lock"))
-                    .unwrap();
-                assert!(matches!(
-                    writer.try_lock(),
-                    Err(fs::TryLockError::WouldBlock)
-                ));
-                process::exit(73);
             }
+            "lake" => {
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(args[0], "--log-level=error");
+                for key in [
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    "STRATALINT_NATIVE_DOTNET_CLI",
+                    "STRATALINT_LEAN_CACHE_DONOR_REPOSITORY",
+                    "STRATALINT_WARM_DONOR",
+                    "LEAN_SKIP_LOCK",
+                ] {
+                    assert_eq!(env::var_os(key), None, "{key}");
+                }
+                let (group, rest) = if args[1] == "-d" {
+                    let path = Path::new(&args[2]);
+                    let group = path.file_name().unwrap().to_str().unwrap();
+                    if group == "Reg" {
+                        assert_eq!(path, host().join("Reg"));
+                    } else {
+                        let private = path.parent().unwrap();
+                        assert_eq!(private.parent().unwrap(), host());
+                        assert!(private
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with(".lean-build-"));
+                        assert!(
+                            path.join("lakefile.toml").exists()
+                                || path.join("lakefile.lean").exists()
+                        );
+                        for dir in SPACES {
+                            let space = private.join(dir.strip_prefix("tools/").unwrap());
+                            assert_eq!(
+                                fs::read(space.join(".lake/package-overrides.json")).unwrap(),
+                                b"live Reg lock"
+                            );
+                        }
+                        assert!(private.join("lean-inspector/Inspector.lean").is_file());
+                    }
+                    (group, &args[3..])
+                } else {
+                    ("root", &args[1..])
+                };
+                assert_eq!(rest[0], "build");
+                if env::var_os("FULL_BUILD").unwrap() == "1" {
+                    assert_eq!(rest.len(), 1);
+                } else {
+                    match group {
+                        "root" => {
+                            assert_eq!(rest[1..], ["argument with space", "argument with space"])
+                        }
+                        "Reg" => assert_eq!(rest[1..], ["Reg.Example"]),
+                        "lean-inspector-reg" => {
+                            assert_eq!(rest[1..], ["regInspector/Y", "LeanInformationAudit.A"])
+                        }
+                        _ => panic!("unexpected {group}"),
+                    }
+                }
+                println!("{group}");
+                if group == "Reg" && env::var_os("FAIL_REG").is_some() {
+                    process::exit(47);
+                }
+                if group == "root" && env::var_os("WAIT_FOR_STOP").is_some() {
+                    io::stdout().flush().unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    fs::write(host().join("late output"), "unexpected").unwrap();
+                }
+                if group == "root" && env::var_os("INTERRUPT_LAKE").is_some() {
+                    unsafe {
+                        libc::raise(libc::SIGTERM);
+                    }
+                }
+                if group == "root" && env::var_os("CHECK_WRITER").is_some() {
+                    let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                    let output = Command::new(package.join(RUNTIME))
+                        .arg("--host-root")
+                        .arg(host())
+                        .arg("build")
+                        .args(TEST_TARGETS)
+                        .env_remove("CHECK_WRITER")
+                        .output()
+                        .unwrap();
+                    Fixture::assert_run(output, 1, "Lake output is busy");
+                }
+            }
+
             DRIVER => mock_driver(&args),
             "make" => {
                 let reader = File::options()
@@ -1948,67 +2022,107 @@ exit 72
         assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
     }
 
+    const TEST_TARGETS: [&str; 5] = [
+        "Reg.Example",
+        "argument with space",
+        "LeanInformationAudit.A",
+        "regInspector/Y",
+        "argument with space",
+    ];
+
     fn public_build_entry() {
         let f = Fixture::new();
-        let profile = f.host.join("Meta/lake-build-plan");
+        let profile = f.host.join("Meta/lean-build-workspace");
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "planner pin").unwrap();
-        let path = env::join_paths(
-            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
+        fs::write(f.host.join("Reg/lakefile.toml"), "reg").unwrap();
+        fs::remove_file(f.package.join("managed/StrataLint.Lean.dll")).unwrap();
+        fs::remove_file(f.package.join(PROBE)).unwrap();
         let build = || {
             let mut cmd = f.runtime();
             cmd.arg("build")
-                .env("PATH", &path)
+                .env("HOME", f.host.parent().unwrap())
                 .env("LEAN_SKIP_LOCK", "1")
                 .env("FULL_BUILD", "0")
-                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+                .env("STRATALINT_WARM_DONOR", "1")
+                .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "absent");
             cmd
         };
-        let args = ["Reg.Example", "argument with space"];
-        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
-        let launcher = f.host.join(BUILD);
-        let original = fs::metadata(&launcher).unwrap().ino();
-        let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();
-        Fixture::assert_run(f.invoke(), 0, "");
-        let dll = f.host.join("override.dll");
-        fs::write(&dll, "custom").unwrap();
         Fixture::assert_run(
-            build()
-                .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
-                .env("EXPECTED_DLL", &dll)
-                .env("FULL_BUILD", "1")
-                .output()
-                .unwrap(),
-            73,
+            build().output().unwrap(),
+            2,
+            "full build requires explicit FULL_BUILD=1",
+        );
+        for arg in ["", " \t", "\u{b}", "--help"] {
+            Fixture::assert_run(build().arg(arg).output().unwrap(), 2, "empty module target");
+        }
+        let named = || {
+            let mut c = build();
+            c.args(TEST_TARGETS);
+            c
+        };
+        Fixture::assert_run(named().env("PLAN_FAIL", "1").output().unwrap(), 73, "");
+        Fixture::assert_run(
+            named().env("PREPARE_FAIL", "1").output().unwrap(),
+            1,
+            "prepare Reg workspace",
+        );
+        Fixture::assert_run(named().output().unwrap(), 127, "lake");
+        let lake = f.bin.join("lake");
+        fs::write(&lake, "blocked").unwrap();
+        Fixture::assert_run(named().output().unwrap(), 126, "lake");
+        fs::remove_file(&lake).unwrap();
+        symlink(env::current_exe().unwrap(), &lake).unwrap();
+        let truncated = named().env("TRUNCATE_PLAN", "1").output().unwrap();
+        assert!(truncated.stdout.is_empty());
+        Fixture::assert_run(truncated, 2, "incomplete Lake invocation");
+        let failure = named().env("FAIL_REG", "1").output().unwrap();
+        assert_eq!(failure.stdout, b"root\nReg\n");
+        Fixture::assert_run(failure, 47, "");
+        Fixture::assert_run(
+            named().env("INTERRUPT_LAKE", "1").output().unwrap(),
+            143,
             "",
         );
-        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
-            Fixture::assert_run(
-                build().output().unwrap(),
-                2,
-                "full build requires explicit FULL_BUILD=1",
-            );
-            Fixture::assert_run(
-                build()
-                    .args(args)
-                    .env("STRATALINT_LEAN_PRODUCER_DLL", f.host.join("absent.dll"))
-                    .output()
-                    .unwrap(),
-                2,
-                "candidate producer DLL is absent",
-            );
-        }
-        assert_eq!(fs::metadata(&launcher).unwrap().ino(), original);
-        assert_eq!(fs::metadata(f.host.join(PROBE)).unwrap().ino(), probe);
-        fs::write(&launcher, "different contents").unwrap();
-        Fixture::assert_run(
-            build().args(args).output().unwrap(),
-            1,
-            "runtime file collision",
+        let mut interrupted = named()
+            .env("WAIT_FOR_STOP", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut first = String::new();
+        BufReader::new(interrupted.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        assert_eq!(first, "root\n");
+        // SAFETY: this process owns the unreaped launcher child.
+        assert_eq!(
+            unsafe { libc::kill(interrupted.id() as i32, libc::SIGTERM) },
+            0
         );
-        assert_eq!(fs::read(&launcher).unwrap(), b"different contents");
+        assert_eq!(interrupted.wait().unwrap().code(), Some(143));
+        assert!(!f.host.join("late output").exists());
+        let measured = named()
+            .env("CHECK_WRITER", "1")
+            .env("FULL_BUILD", "1")
+            .output()
+            .unwrap();
+        Fixture::assert_run(measured.clone(), 0, "");
+        assert_eq!(measured.stdout, b"root\nReg\nlean-inspector-reg\n");
+        let full = build().env("FULL_BUILD", "1").output().unwrap();
+        Fixture::assert_run(full.clone(), 0, "");
+        assert_eq!(
+            full.stdout,
+            b"root\nlean-inspector\nReg\nlean-inspector-reg\n"
+        );
+        assert!(!f.host.join("tools").exists());
+        assert!(!f.host.join(CACHE).exists());
+        assert!(fs::read_dir(&f.host).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".lean-build-")));
+        symlink(f.host.join("D5"), f.host.join(".lake")).unwrap();
+        Fixture::assert_run(named().output().unwrap(), 1, "expected a directory");
     }
 
     fn exits_and_shared_snapshot() {

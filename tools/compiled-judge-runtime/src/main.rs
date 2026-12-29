@@ -4,11 +4,14 @@ mod archives;
 mod bindonly;
 mod composition;
 mod frontier;
+#[path = "lake/guard.rs"]
+mod guard;
 mod inputs;
 mod inspector_directory;
 mod inspector_material;
 mod inspector_origin;
 mod inspector_rows;
+mod interrupt;
 #[cfg(verus_keep_ghost)]
 mod issued_inputs;
 mod lane_distribution;
@@ -19,6 +22,7 @@ mod policy;
 mod prebuilt;
 #[cfg(verus_keep_ghost)]
 mod profile_package;
+mod public_build;
 mod reader_git;
 mod report_inventory;
 mod report_ready;

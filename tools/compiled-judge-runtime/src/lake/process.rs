@@ -13,11 +13,11 @@ fn can_finish(drained: bool, failed: bool) -> bool {
 #[cfg(not(verus_keep_ghost))]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-pub(super) use crate::interrupt::signal_exit;
+pub(super) use crate::interrupt::{signal_exit, Validator};
 #[cfg(not(verus_keep_ghost))]
 use std::io::{Read, Write};
 #[cfg(not(verus_keep_ghost))]
-use std::process::{Child, Output};
+use std::process::Output;
 #[cfg(not(verus_keep_ghost))]
 use std::time::{Duration, Instant};
 
@@ -42,153 +42,6 @@ impl Check<'_> {
             Self::Workspace(_) => (64 * 1024 * 1024, "Reg workspace output exceeds 64 MiB"),
             Self::Archive => (64 * 1024 * 1024, "process output exceeded 67108864 bytes"),
         }
-    }
-}
-
-// The validators share the foreground process group with the reader. Kill
-// only the validator's tree on cancellation, timeout or a failed pipe.
-#[cfg(target_os = "macos")]
-#[cfg(not(verus_keep_ghost))]
-fn children(parent: i32) -> Vec<i32> {
-    const PROC_PPID_ONLY: u32 = 6; // Darwin libproc.h
-    let mut pids = vec![0i32; 32];
-    loop {
-        let capacity = std::mem::size_of_val(pids.as_slice()) as i32;
-        // SAFETY: PROC_PPID_ONLY writes at most capacity bytes of PIDs.
-        let bytes = unsafe {
-            libc::proc_listpids(
-                PROC_PPID_ONLY,
-                parent as u32,
-                pids.as_mut_ptr().cast(),
-                capacity,
-            )
-        };
-        if bytes < capacity {
-            pids.truncate(bytes.max(0) as usize / std::mem::size_of::<i32>());
-            return pids;
-        }
-        pids.resize(pids.len() * 2, 0);
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[cfg(not(verus_keep_ghost))]
-fn parent_of(pid: i32) -> Option<i32> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let size = std::mem::size_of_val(&info) as i32;
-    // SAFETY: PROC_PIDTBSDINFO fills one proc_bsdinfo on a full return.
-    unsafe {
-        let n = libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        );
-        (n == size).then(|| info.assume_init().pbi_ppid as i32)
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[cfg(not(verus_keep_ghost))]
-fn children(parent: i32) -> Vec<i32> {
-    let mut pids = Vec::new();
-    // Each thread has a separate list of children.
-    if let Ok(tasks) = fs::read_dir(format!("/proc/{parent}/task")) {
-        for task in tasks.flatten() {
-            if let Ok(list) = fs::read_to_string(task.path().join("children")) {
-                pids.extend(
-                    list.split_ascii_whitespace()
-                        .filter_map(|s| s.parse::<i32>().ok()),
-                );
-            }
-        }
-    }
-    pids
-}
-
-#[cfg(target_os = "linux")]
-#[cfg(not(verus_keep_ghost))]
-fn parent_of(pid: i32) -> Option<i32> {
-    let status = fs::read(format!("/proc/{pid}/status")).ok()?;
-    let value = status
-        .split(|b| *b == b'\n')
-        .find_map(|line| line.strip_prefix(b"PPid:"))?;
-    std::str::from_utf8(value).ok()?.trim().parse().ok()
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[cfg(not(verus_keep_ghost))]
-fn stop_tree(root: i32) {
-    // Suspend parents before enumerating their children. Recheck each edge
-    // before signalling a descendant, and keep parents alive until last.
-    let mut tree = vec![(root, None)];
-    let mut index = 0;
-    while index < tree.len() {
-        let (pid, parent) = tree[index];
-        index += 1;
-        if parent.is_some() && parent_of(pid) != parent {
-            continue;
-        }
-        // SAFETY: the root is an unreaped direct child. Other PIDs are
-        // positive, verified children of a process already in this tree.
-        if unsafe { libc::kill(pid, libc::SIGSTOP) } != 0 {
-            continue;
-        }
-        for child in children(pid) {
-            if child > 1 && parent_of(child) == Some(pid) {
-                tree.push((child, Some(pid)));
-            }
-        }
-    }
-    for (pid, parent) in tree.into_iter().rev() {
-        if parent.is_some() && parent_of(pid) == parent {
-            // SAFETY: this is still a child of the suspended parent.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(super) struct Validator {
-    child: Child,
-    reaped: bool,
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl Validator {
-    pub(super) fn new(child: Child) -> Self {
-        Self {
-            child,
-            reaped: false,
-        }
-    }
-
-    pub(super) fn status(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait();
-        self.reaped = match &status {
-            Ok(exit) => exit.is_some(),
-            Err(e) => e.raw_os_error() == Some(libc::ECHILD),
-        };
-        status
-    }
-
-    pub(super) fn settle(&mut self) -> io::Result<()> {
-        if !self.reaped && self.status()?.is_none() {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            stop_tree(self.child.id() as i32);
-            self.child.kill()?;
-            self.child.wait()?;
-            self.reaped = true;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl Drop for Validator {
-    fn drop(&mut self) {
-        let _ = self.settle();
     }
 }
 

@@ -170,6 +170,7 @@ mod cases {
             "report-conflicts",
             "report-traces",
             "report-fingerprint",
+            "report-early-groups",
             "report-source",
             "report-install",
             "report-row",
@@ -595,6 +596,108 @@ mod cases {
         );
     }
 
+    fn early_groups(mut ask: impl FnMut(&str, Value, Value)) {
+        let source = "1".repeat(40);
+        let mathlib = "2".repeat(40);
+        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|s| s.repeat(64));
+        // Fixed Report fingerprints cover the archived keys, including unrequested C.
+        let abc = "b4a948b1d11ec343b958bab34026c84e5f8a10d8de8965a96534632b5d6cb486";
+        let cd = "e92f5d690f6fbaa9bba8317bc24a01ae944a8769594169552f11cfba2ccf5447";
+        let abc_asset = format!("early-report-{abc}.tar.gz");
+        let cd_asset = format!("early-report-{cd}.tar.gz");
+        ask(
+            "report-fingerprint",
+            json!([mathlib, [["C", c], ["A", a], ["B", b]]]),
+            json!(abc),
+        );
+
+        let layout = json!({
+            "schema": "report-progress-v1", "source": source, "mathlib": mathlib,
+            "groups": [
+                ["Z", {"members": {"C": c, "A": a, "B": b},
+                       "fingerprint": abc, "asset": abc_asset}],
+                ["A", {"members": {"D": d, "C": c}, "fingerprint": cd, "asset": cd_asset}]
+            ]
+        });
+        let wanted = json!({"D": d, "B": b, "A": a});
+        let expected = json!([
+            ["Z", {"asset": abc_asset, "key": abc_asset, "artifact_kind": "report",
+                   "fingerprint": abc, "members": ["A", "B", "C"]}, ["A", "B"]],
+            ["A", {"asset": cd_asset, "key": cd_asset, "artifact_kind": "report",
+                   "fingerprint": cd, "members": ["C", "D"]}, ["D"]]
+        ]);
+        let mut check = |layout: &Value, wanted: &Value, expected: Value| {
+            let request = json!([layout, source, mathlib, wanted]);
+            ask("report-early-groups", request, expected);
+        };
+        check(&layout, &wanted, expected.clone());
+        check(&layout, &json!({}), json!([]));
+        let mut changed = expected.clone();
+        changed[0][2] = json!(["A"]);
+        check(&layout, &json!({"A": a, "B": e, "D": d}), changed);
+
+        // A Mathlib mismatch skips the rows only after the header passes.
+        let mut other = layout.clone();
+        other["mathlib"] = json!(source);
+        other["groups"][0][1]["members"] = json!({});
+        check(&other, &wanted, json!([]));
+        let error = |message: &str| json!({"error": message});
+        let invalid = error("invalid early report layout");
+        check(&Value::Null, &wanted, invalid.clone());
+        for (field, value) in [
+            ("schema", json!("report-progress-v2")),
+            ("source", json!(mathlib)),
+            ("groups", json!({})),
+        ] {
+            let mut bad = other.clone();
+            bad[field] = value;
+            check(&bad, &wanted, invalid.clone());
+        }
+
+        let mut bad = layout.clone();
+        for members in [json!({}), json!([["D", d]])] {
+            bad["groups"][1][1]["members"] = members;
+            check(&bad, &json!({}), error("invalid early report members"));
+        }
+        // Stale D does not select the row. A hit on D validates every sibling.
+        bad["groups"][1][1]["asset"] = json!("wrong.tar.gz");
+        let stale = json!({"A": a, "B": b, "D": e});
+        for members in [json!({"D": d, "C..X": c}), json!({"D": d, "C": "BAD"})] {
+            bad["groups"][1][1]["members"] = members;
+            check(&bad, &stale, json!([expected[0]]));
+            check(&bad, &wanted, error("invalid early report input map"));
+        }
+
+        // A bad second group must never publish the first, even when both match C.
+        let overlap = json!({"A": a, "B": b, "C": c, "D": d});
+        let mismatch = error("early report fingerprint or asset differs from its input map");
+        for (field, value) in [("fingerprint", json!(abc)), ("asset", json!(abc_asset))] {
+            let mut bad = layout.clone();
+            bad["groups"][1][1][field] = value;
+            check(&bad, &overlap, mismatch.clone());
+        }
+        let mut revised = layout.clone();
+        revised["groups"][1][1]["members"]["C"] = json!(e);
+        check(&revised, &wanted, mismatch);
+        check(
+            &layout,
+            &overlap,
+            error("a requested report belongs to multiple early shards"),
+        );
+
+        // Only the second group matches C after its archive and current key change.
+        let updated = "2c431924914b63c526c2683709c164805b34da900564840ec8e23225c781de52";
+        let asset = format!("early-report-{updated}.tar.gz");
+        revised["groups"][1][1]["fingerprint"] = json!(updated);
+        revised["groups"][1][1]["asset"] = json!(asset);
+        let mut selected = expected.clone();
+        selected[1] = json!(["A", {"asset": asset, "key": asset, "artifact_kind": "report",
+                                  "fingerprint": updated, "members": ["C", "D"]}, ["C", "D"]]);
+        let current = json!({"A": a, "B": b, "C": e, "D": d});
+        check(&revised, &current, selected);
+        check(&layout, &wanted, expected);
+    }
+
     fn replay(root: &Path, install: &Path) {
         let mut child = reader(root, install);
         let mut input = child.stdin.take().unwrap();
@@ -610,6 +713,7 @@ mod cases {
             );
         };
         mirrors(&mut ask);
+        early_groups(&mut ask);
         // Each failed diagnostic must leave the publisher ready for the next line.
         let missing = "report-repair-missing";
         let prefix = "published compiler prerequisite unavailable: ";

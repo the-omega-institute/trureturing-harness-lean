@@ -36,6 +36,100 @@ pub fn report_key_length(characters: usize) -> bool {
     characters <= 512
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == if schema && source { Some(mathlib) } else { None },
+))]
+fn early_layout(schema: bool, source: bool, mathlib: bool) -> Option<bool> {
+    if schema && source {
+        Some(mathlib)
+    } else {
+        None
+    }
+}
+
+enum EarlyGroup {
+    Empty,
+    Skip,
+    Invalid,
+    Unbound,
+    Duplicate,
+    Select,
+}
+
+// A member already selected from a previous group matters only on an exact hit.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    forall|i: usize| (#[trigger] result.0@.contains(i)) <==>
+        (i < members.len() && members@[i as int].0),
+    forall|i: int| 0 <= i < result.0.len() ==> (#[trigger] result.0@[i]) < members.len(),
+    forall|i: int, j: int| 0 <= i < j < result.0.len() ==>
+        #[trigger] result.0@[i] < #[trigger] result.0@[j],
+    result.1 <==> exists|i: int| 0 <= i < members.len()
+        && (#[trigger] members@[i]).0 && members@[i].1,
+))]
+fn early_matches(members: &[(bool, bool)]) -> (Vec<usize>, bool) {
+    let mut hits = Vec::new();
+    let mut overlap = false;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= members.len(),
+            forall|k: usize| (#[trigger] hits@.contains(k)) <==>
+                (k < i && members@[k as int].0),
+            forall|k: int| 0 <= k < hits.len() ==> (#[trigger] hits@[k]) < i,
+            forall|k: int, j: int| 0 <= k < j < hits.len() ==>
+                #[trigger] hits@[k] < #[trigger] hits@[j],
+            overlap <==> exists|k: int| 0 <= k < i
+                && (#[trigger] members@[k]).0 && members@[k].1,
+        decreases members.len() - i,
+    ))]
+    while i < members.len() {
+        if members[i].0 {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|k: usize| (#[trigger] hits@.push(i).contains(k)) <==>
+                    (k <= i && members@[k as int].0) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(hits@, i, k);
+                }
+            }
+            hits.push(i);
+            overlap = overlap || members[i].1;
+        }
+        i += 1;
+    }
+    (hits, overlap)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == EarlyGroup::Empty) <==> count == 0,
+    (result == EarlyGroup::Skip) <==> count > 0 && hits == 0,
+    (result == EarlyGroup::Invalid) <==> count > 0 && hits > 0 && !valid,
+    (result == EarlyGroup::Unbound) <==> count > 0 && hits > 0 && valid && (!digest || !asset),
+    (result == EarlyGroup::Duplicate) <==> count > 0 && hits > 0 && valid && digest && asset && overlap,
+    (result == EarlyGroup::Select) <==> count > 0 && hits > 0 && valid && digest && asset && !overlap,
+))]
+fn early_group(
+    count: usize,
+    hits: usize,
+    valid: bool,
+    digest: bool,
+    asset: bool,
+    overlap: bool,
+) -> EarlyGroup {
+    if count == 0 {
+        EarlyGroup::Empty
+    } else if hits == 0 {
+        EarlyGroup::Skip
+    } else if !valid {
+        EarlyGroup::Invalid
+    } else if !digest || !asset {
+        EarlyGroup::Unbound
+    } else if overlap {
+        EarlyGroup::Duplicate
+    } else {
+        EarlyGroup::Select
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Field {
     Reports,
@@ -374,6 +468,89 @@ mod native {
         }
         let raw = serde_json::to_string(&(["lean-module-shards-v1", "report"], mathlib, members))?;
         Ok(ascii_digest(&raw))
+    }
+
+    // Groups arrive as pairs in publication order. Only a selected group needs its
+    // full physical fingerprint, which also covers unrequested siblings.
+    pub fn early_groups(request: serde_json::Value) -> Result<serde_json::Value, &'static str> {
+        use super::EarlyGroup;
+        use serde_json::{json, Value};
+
+        let bad_layout = "invalid early report layout";
+        let (layout, source, mathlib, wanted): (Value, String, String, Keys) =
+            serde_json::from_value(request).map_err(|_| bad_layout)?;
+        let groups = layout["groups"].as_array().ok_or(bad_layout)?;
+        let compatible = super::early_layout(
+            layout["schema"] == "report-progress-v1",
+            layout["source"] == source,
+            layout["mathlib"] == mathlib,
+        )
+        .ok_or(bad_layout)?;
+        let mut selected = Vec::new();
+        if !compatible {
+            return Ok(Value::Array(selected));
+        }
+        let mut seen = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for entry in groups {
+            let [group, row] = entry.as_array().ok_or(bad_layout)?.as_slice() else {
+                return Err(bad_layout);
+            };
+            if !ids.insert(group.as_str().ok_or(bad_layout)?) {
+                return Err(bad_layout);
+            }
+            let members = row["members"]
+                .as_object()
+                .ok_or("invalid early report members")?;
+            let mut pairs = Vec::with_capacity(members.len());
+            let mut flags = Vec::with_capacity(members.len());
+            for (name, key) in members {
+                let hit = match (wanted.get(name), key.as_str()) {
+                    (Some(current), Some(key)) => {
+                        crate::inspector_rows::equal_bytes(current.as_bytes(), key.as_bytes())
+                    }
+                    _ => false,
+                };
+                flags.push((hit, seen.contains(name)));
+                pairs.push((name.clone(), key.as_str().unwrap_or_default().to_owned()));
+            }
+            let (hits, overlap) = super::early_matches(&flags);
+            let mut chosen: Vec<_> = hits.iter().map(|&i| pairs[i].0.clone()).collect();
+            chosen.sort_unstable();
+            let fp = if !hits.is_empty() && pairs.iter().all(|(name, _)| report_name(name)) {
+                fingerprint(&mathlib, &mut pairs).ok()
+            } else {
+                None
+            };
+            let asset = fp.as_ref().map(|s| format!("early-report-{s}.tar.gz"));
+            match super::early_group(
+                members.len(),
+                hits.len(),
+                fp.is_some(),
+                row["fingerprint"].as_str() == fp.as_deref(),
+                row["asset"].as_str() == asset.as_deref(),
+                overlap,
+            ) {
+                EarlyGroup::Empty => return Err("invalid early report members"),
+                EarlyGroup::Skip => continue,
+                EarlyGroup::Invalid => return Err("invalid early report input map"),
+                EarlyGroup::Unbound => {
+                    return Err("early report fingerprint or asset differs from its input map")
+                }
+                EarlyGroup::Duplicate => {
+                    return Err("a requested report belongs to multiple early shards")
+                }
+                EarlyGroup::Select => {
+                    seen.extend(chosen.iter().cloned());
+                    let names: Vec<_> = pairs.into_iter().map(|(name, _)| name).collect();
+                    selected.push(json!([group, {
+                        "asset":asset, "key":asset, "artifact_kind":"report",
+                        "fingerprint":fp, "members":names,
+                    }, chosen]));
+                }
+            }
+        }
+        Ok(Value::Array(selected))
     }
 
     pub fn shard_fingerprint(

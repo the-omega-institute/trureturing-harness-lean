@@ -195,13 +195,19 @@ impl Prepared {
     pub(in crate::lake) fn finish(
         mut self,
         admission: &Admission,
-        argv: &[OsString],
+        launch: impl FnOnce(&[u8]) -> Result<u8>,
     ) -> Result<u8> {
         use std::io::Write;
         if !matches!(self.status, "failed" | "refused") {
             match self.observe(admission) {
                 Ok(state) => {
-                    return writer::execute(admission, argv, state, self.receipt(admission))
+                    return writer::admitted(
+                        admission,
+                        state,
+                        self.receipt(admission),
+                        true,
+                        launch,
+                    )
                 }
                 Err(e) => self.observation_failure(admission, e.to_string()),
             }

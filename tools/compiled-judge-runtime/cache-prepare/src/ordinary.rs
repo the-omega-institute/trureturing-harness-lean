@@ -218,7 +218,7 @@ fn advance(code: u8) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{child, requested, run};
+pub(crate) use native::{binding, child, requested, run, verify_modules};
 #[cfg(all(test, not(verus_keep_ghost)))]
 use native::{manifest, programs};
 
@@ -329,6 +329,46 @@ mod native {
         )
     }
 
+    // Use the one utility response held by the parent. The staged file can
+    // change during program compilation, so bind its path and exact bytes.
+    pub(crate) fn binding(path: &Path, contents: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(contents);
+        format!("{:x}", hash.finalize())
+    }
+
+    pub(crate) fn verify_modules(path: &Path, expected: &OsStr) -> Result<()> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = path.parent().ok_or("missing preparation log directory")?;
+        let temp = env::temp_dir().canonicalize()?;
+        if dir.parent() != Some(temp.as_path())
+            || !dir
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"lean-programs."))
+            || path.file_name() != Some(OsStr::new("compile-modules.json"))
+            || dir.canonicalize()? != dir
+        {
+            return Err("expected the private preparation module list".into());
+        }
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err("expected a regular preparation module list".into());
+        }
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        if expected != OsStr::new(&binding(path, &contents)) {
+            return Err("changed preparation module list".into());
+        }
+        Ok(())
+    }
+
     fn compile(
         root: &Path,
         logs: &Path,
@@ -364,7 +404,7 @@ mod native {
                 return Ok(1);
             }
         };
-        fs::write(&path, contents)?;
+        fs::write(&path, &contents)?;
         let reader = Reader {
             root,
             driver,
@@ -375,7 +415,7 @@ mod native {
             let build = |task| reader.run(task, out, err).map(|code| (code, ()));
             build_pair(
                 || build(Task::Programs(&names, None)),
-                |_| build(Task::Modules(&path)),
+                |_| build(Task::Modules(&path, &contents)),
             )
             .map(|r| r.0)
         })
@@ -517,6 +557,38 @@ mod tests {
             assert!(outcome.is_ok());
         }
         assert_eq!(cache().unwrap().modules.len(), 1);
+    }
+
+    #[test]
+    fn private_module_list_is_bound_to_the_generated_path_and_bytes() -> std::io::Result<()> {
+        use std::{ffi::OsStr, fs, os::unix::fs::symlink};
+        let temp = tempfile::Builder::new()
+            .prefix("lean-programs.")
+            .tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join("compile-modules.json");
+        let bytes = br#"["Claim", "Demo"]"#;
+        let expected = binding(&path, bytes);
+        let verify = || verify_modules(&path, OsStr::new(&expected));
+        assert!(verify().is_err());
+        fs::write(&path, bytes)?;
+        assert!(verify().is_ok());
+        let other = root.join("unexpected.json");
+        fs::write(&other, bytes)?;
+        assert!(verify_modules(&other, OsStr::new(&binding(&other, bytes))).is_err());
+        assert!(verify_modules(&path, OsStr::new(&binding(&other, bytes))).is_err());
+        fs::write(&path, b"[]")?;
+        assert!(verify().is_err());
+        fs::remove_file(&path)?;
+        symlink(&other, &path)?;
+        assert!(verify().is_err());
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(verify().is_err());
+        fs::remove_dir(&path)?;
+        fs::write(&path, bytes)?;
+        assert!(verify().is_ok());
+        Ok(())
     }
 
     #[test]

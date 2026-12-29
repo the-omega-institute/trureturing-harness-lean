@@ -1,4 +1,4 @@
-//! Only selected local builds charge the existing shared allowance here.
+//! Both preparation writers charge only the selected command.
 //! Directly own timeout's group so that a fast child cannot escape cleanup.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -51,7 +51,34 @@ pub(crate) fn run(
     writer::admitted(&admission, state, receipt, false, |bytes| {
         io::stdout().write_all(bytes)?;
         io::stdout().flush()?;
-        execute(root, args, forward)
+        execute(root, args, forward, true)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn full(
+    root: &Path,
+    args: &[OsString],
+    forward: fn(i32) -> io::Result<()>,
+    validate: impl Fn() -> Result<()>,
+) -> Result<u8> {
+    let donor = env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|d| !d.is_empty());
+    if let Some(path) = &donor {
+        let text = path.to_str().ok_or("invalid donor repository")?;
+        if !writer::valid_donor(
+            !text.trim().is_empty(),
+            matches!(text, "--path" | "--donor-repository" | "--"),
+        ) {
+            return Err("invalid donor repository".into());
+        }
+    }
+    writer::full(root, donor.as_deref().map(Path::new), &validate, |bytes| {
+        io::stdout().write_all(bytes)?;
+        io::stdout().flush()?;
+        // Provisioning may have taken time. Check the private module list
+        // again immediately before the timed invocation.
+        validate()?;
+        execute(root, args, forward, false)
     })
 }
 
@@ -91,7 +118,12 @@ fn charge(path: &Path, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn execute(root: &Path, args: &[OsString], send: fn(i32) -> io::Result<()>) -> Result<u8> {
+fn execute(
+    root: &Path,
+    args: &[OsString],
+    send: fn(i32) -> io::Result<()>,
+    local: bool,
+) -> Result<u8> {
     let (program, tail) = args.split_first().ok_or("missing scoped command")?;
     let launch = |seconds: Option<f64>| {
         let mut cmd = match seconds {
@@ -106,8 +138,10 @@ fn execute(root: &Path, args: &[OsString], send: fn(i32) -> io::Result<()>) -> R
             }
             None => command(program),
         };
-        prebuilt::local(&mut cmd)
-            .current_dir(root)
+        if local {
+            prebuilt::local(&mut cmd);
+        }
+        cmd.current_dir(root)
             .args(tail)
             .env_remove(prebuilt::CANCEL)
             .process_group(0);

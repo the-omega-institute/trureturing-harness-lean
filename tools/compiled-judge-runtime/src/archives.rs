@@ -526,6 +526,93 @@ fn writer_action(
     }
 }
 
+enum Mirror<'a> {
+    Missing,
+    Selected(&'a str, u64, &'a str),
+    Conflict,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn eligible_mirror(state: Option<&str>, size: Option<u64>, digest: Option<&str>) -> bool {
+    state.is_some() && state.unwrap().spec_bytes() == "uploaded".spec_bytes()
+        && size.is_some() && size.unwrap() >= 75
+        && digest.is_some() && {
+            let bytes = digest.unwrap().spec_bytes();
+            let prefix = "sha256:".spec_bytes();
+            let start = prefix.len() as int;
+            bytes.len() == start + 64 && bytes.subrange(0, start) == prefix && {
+                let key = bytes.subrange(start, bytes.len() as int);
+                forall|i: int| 0 <= i < 64 ==>
+                    (48 <= #[trigger] key[i] <= 57 || 97 <= key[i] <= 102)
+            }
+        }
+}
+}
+
+// The first admissible tag keeps priority. A disagreement retires the group for this request.
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures ({
+    let prior = *old(choice);
+    let next = *choice;
+    if !eligible_mirror(state, size, digest) {
+        next == prior
+    } else {
+        let bytes = digest.unwrap().spec_bytes();
+        let key = bytes.subrange("sha256:".spec_bytes().len() as int, bytes.len() as int);
+        match prior {
+            Mirror::Missing => next matches Mirror::Selected(first, n, k)
+                && first == tag && n == size.unwrap() && k.spec_bytes() == key,
+            Mirror::Selected(_, n, k) =>
+                if n == size.unwrap() && k.spec_bytes() == key { next == prior }
+                else { next == Mirror::Conflict },
+            Mirror::Conflict => next == Mirror::Conflict,
+        }
+    }
+})))]
+fn observe_mirror<'a>(
+    choice: &mut Mirror<'a>,
+    tag: &'a str,
+    state: Option<&str>,
+    size: Option<u64>,
+    digest: Option<&'a str>,
+) {
+    use crate::inspector_rows::equal_bytes;
+
+    let (Some(state), Some(size), Some(digest)) = (state, size, digest) else {
+        return;
+    };
+    if size < 75 || !equal_bytes(state.as_bytes(), "uploaded".as_bytes()) {
+        return;
+    }
+    let bytes = digest.as_bytes();
+    let prefix = "sha256:".as_bytes();
+    let start = prefix.len();
+    if bytes.len() < start || !equal_bytes(&bytes[0..start], prefix) {
+        return;
+    }
+    let key = &bytes[start..bytes.len()];
+    if !crate::policy::report_digest(key) {
+        return;
+    }
+    match *choice {
+        Mirror::Missing => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(key@[0] < 128);
+                vstd::utf8::encode_utf8_valid_utf8(digest@);
+                vstd::utf8::is_char_boundary_iff_not_is_continuation_byte(bytes@, start as int);
+            }
+            *choice = Mirror::Selected(tag, size, digest.split_at(start).1);
+        }
+        Mirror::Selected(_, n, previous) => {
+            if n != size || !equal_bytes(previous.as_bytes(), key) {
+                *choice = Mirror::Conflict;
+            }
+        }
+        Mirror::Conflict => {}
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
@@ -1229,31 +1316,31 @@ mod native {
         Ok(json!([keys, requested, expected]))
     }
 
-    fn candidates(rows: Vec<Candidate>) -> Value {
-        // Preserve Release priority for matching mirrors. Never select a group
-        // whose verified sources disagree on the archive address.
-        let mut selected = BTreeMap::new();
-        let mut conflicts = BTreeSet::new();
+    fn candidates(rows: &[Candidate]) -> (BTreeMap<&str, (&str, u64, &str)>, Vec<&str>) {
+        use super::Mirror;
+
+        let mut groups = BTreeMap::new();
         for (group, tag, state, size, digest) in rows {
-            let Some(size) = size.as_u64().filter(|n| *n >= 75) else {
-                continue;
-            };
-            let Some(key) = digest.as_str().and_then(|d| d.strip_prefix("sha256:")) else {
-                continue;
-            };
-            if state != "uploaded" || !policy::report_digest(key.as_bytes()) {
-                continue;
-            }
-            let (_, previous_size, previous_key) =
-                selected
-                    .entry(group.clone())
-                    .or_insert((tag, size, key.to_owned()));
-            if *previous_size != size || previous_key != key {
-                conflicts.insert(group);
+            super::observe_mirror(
+                groups.entry(group.as_str()).or_insert(Mirror::Missing),
+                tag,
+                state.as_str(),
+                size.as_u64(),
+                digest.as_str(),
+            );
+        }
+        let mut selected = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        for (group, choice) in groups {
+            match choice {
+                Mirror::Missing => {}
+                Mirror::Selected(tag, size, key) => {
+                    selected.insert(group, (tag, size, key));
+                }
+                Mirror::Conflict => conflicts.push(group),
             }
         }
-        selected.retain(|group, _| !conflicts.contains(group));
-        json!(selected)
+        (selected, conflicts)
     }
 
     fn fingerprint(path: &str, key: &str) -> bool {
@@ -1270,7 +1357,15 @@ mod native {
         for line in io::stdin().lock().lines() {
             let (op, request): (String, Value) = serde_json::from_str(&line?)?;
             let result = match op.as_str() {
-                "candidates" => candidates(serde_json::from_value(request)?),
+                "candidates" | "report-mirrors" => {
+                    let rows: Vec<Candidate> = serde_json::from_value(request)?;
+                    let (selected, conflicts) = candidates(&rows);
+                    if op == "candidates" {
+                        json!(selected)
+                    } else {
+                        json!([selected, conflicts])
+                    }
+                }
                 "report-fingerprint" => {
                     crate::inputs::shard_fingerprint(request).unwrap_or(Value::Null)
                 }

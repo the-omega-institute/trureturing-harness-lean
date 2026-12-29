@@ -63,10 +63,9 @@ fn invocation(root: &Path, argv: &[OsString]) -> io::Result<Command> {
 #[cfg(not(verus_keep_ghost))]
 pub(super) enum Control<'a> {
     Writer,
-    Prebuilt(&'a dyn Fn(u32) -> io::Result<()>),
-    Scoped {
+    Group {
         timed: bool,
-        send: fn(i32) -> io::Result<()>,
+        send: &'a dyn Fn(u32) -> io::Result<()>,
     },
 }
 
@@ -126,8 +125,8 @@ fn execute(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().zip(err);
     let pid = child.id();
-    let scoped = matches!(control, Control::Scoped { .. });
-    let mut process = process::Validator::for_command(child, scoped);
+    let grouped = matches!(control, Control::Group { .. });
+    let mut process = process::Validator::for_command(child, grouped);
     let stop = AtomicBool::new(false);
     let counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
     let (tx, rx) = mpsc::channel();
@@ -151,12 +150,12 @@ fn execute(
             let mut complete = [false; 2];
             let mut exited = None;
             let failure = loop {
-                if exited.is_none() && (pending == 0 || scoped) {
+                if exited.is_none() && (pending == 0 || grouped) {
                     exited = process.status()?;
                 }
                 if let Some(status) = exited {
                     if pending == 0 {
-                        if let Control::Scoped { timed: true, .. } = control {
+                        if let Control::Group { timed: true, .. } = control {
                             use std::os::unix::process::ExitStatusExt;
                             if let Some(signal) = status.signal() {
                                 // The previous budget owner returned subprocess's
@@ -169,8 +168,7 @@ fn execute(
                 } else {
                     let forwarded = match control {
                         Control::Writer if process::signal_exit().is_some() => break interrupted(),
-                        Control::Prebuilt(send) => send(pid),
-                        Control::Scoped { send, .. } => send(pid as i32),
+                        Control::Group { send, .. } => send(pid),
                         _ => Ok(()),
                     };
                     if let Err(error) = forwarded {

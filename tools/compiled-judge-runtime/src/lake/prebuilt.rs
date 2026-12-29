@@ -130,17 +130,14 @@ fn validate(admission: &Admission) -> Result<()> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn invocation(root: &Path, exe: &Path, view: &Path, args: &[OsString], wrap: bool) -> Command {
-    let mut cmd = if wrap {
-        let mut budget = command("python3");
-        budget
-            .arg(root.join("tools/scripts/workflow/ci_compute.py"))
-            .args(["run", "--"])
-            .arg(exe);
-        budget
-    } else {
-        command(exe)
-    };
+fn invocation(
+    root: &Path,
+    exe: &Path,
+    view: &Path,
+    args: &[OsString],
+    seconds: Option<f64>,
+) -> Command {
+    let mut cmd = scoped::invocation(|name| command(name), exe.as_os_str(), seconds);
     local(&mut cmd).current_dir(root);
     cmd.arg("prebuilt-workspace").arg(view);
     cmd.args(args);
@@ -149,7 +146,7 @@ fn invocation(root: &Path, exe: &Path, view: &Path, args: &[OsString], wrap: boo
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn in_view(root: &Path, execute: impl FnOnce(&Path) -> Result<u8>) -> Result<u8> {
-    // The budget wrapper can kill its entire group, including the callback.
+    // The timer can kill its entire group, including the callback.
     // Keep the sole directory owner with the writer, outside that group.
     let tools = root.join("tools");
     if tools.canonicalize()? != tools {
@@ -209,21 +206,25 @@ fn invoke(
     args: &[OsString],
     forward: fn(u32, Option<&File>) -> io::Result<()>,
 ) -> Result<u8> {
-    let wrap = budgeted();
-    let mut cmd = invocation(root, exe, view, args, wrap);
-    // ci_compute owns the allowance and timeout owns its process group.
-    // Interrupting Python here would orphan the callback and lose accounting.
-    // A private file survives the wrapper closing all non-stdio descriptors.
-    cmd.env_remove(CANCEL);
-    let relay = wrap.then(tempfile::NamedTempFile::new).transpose()?;
-    if let Some(file) = &relay {
-        cmd.env(CANCEL, file.path());
-    }
-    command::guarded(
-        &mut cmd,
-        dependencies::fetch_budget(),
-        command::Control::Prebuilt(&|pid| forward(pid, relay.as_ref().map(|file| file.as_file()))),
-    )
+    scoped::with_allowance(root, |seconds| {
+        let mut cmd = invocation(root, exe, view, args, seconds);
+        // Keep forwarding to the callback, not to timeout. The timer owns
+        // its group and must survive cancellation until the callback exits.
+        let relay = seconds
+            .map(|_| tempfile::NamedTempFile::new())
+            .transpose()?;
+        if let Some(file) = &relay {
+            cmd.env(CANCEL, file.path());
+        }
+        command::guarded(
+            &mut cmd,
+            dependencies::fetch_budget(),
+            command::Control::Group {
+                timed: seconds.is_some(),
+                send: &|pid| forward(pid, relay.as_ref().map(|file| file.as_file())),
+            },
+        )
+    })
 }
 
 #[cfg(all(test, not(verus_keep_ghost)))]
@@ -283,23 +284,23 @@ mod tests {
                 &exe,
                 Path::new("/private view"),
                 &["one target".into()],
-                compute(budget, active),
+                compute(budget, active).then_some(13.25),
             );
             let mut expected = vec![];
             if wrapper {
-                assert_eq!(cmd.get_program(), "python3");
-                expected.extend([
-                    "/one host/tools/scripts/workflow/ci_compute.py",
-                    "run",
-                    "--",
-                    "/one host/bin/prepare",
-                ]);
+                assert_eq!(cmd.get_program(), "timeout");
+                expected.extend(["--kill-after=5s", "13.25s", "/one host/bin/prepare"]);
             } else {
                 assert_eq!(cmd.get_program(), exe);
             }
             expected.extend(["prebuilt-workspace", "/private view", "one target"]);
             assert_eq!(cmd.get_args().collect::<Vec<_>>(), expected);
             let get = |key: &str| cmd.get_envs().find(|(k, _)| *k == key).map(|(_, v)| v);
+            assert_eq!(
+                get("STRATALINT_CI_COMPUTE_ACTIVE"),
+                wrapper.then_some(Some(OsStr::new("1")))
+            );
+            assert_eq!(get(CANCEL), Some(None));
             assert_eq!(get("LAKE_ARTIFACT_CACHE"), Some(None));
             for (key, value) in [
                 ("LAKE_NO_CACHE", "true"),

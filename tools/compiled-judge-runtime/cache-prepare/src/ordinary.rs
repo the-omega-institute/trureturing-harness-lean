@@ -439,6 +439,19 @@ mod native {
         })
     }
 
+    pub(super) fn selection(
+        root: &Path,
+        profile: crate::cache_profile::Profile,
+    ) -> std::io::Result<crate::inventory::Inventory> {
+        crate::inventory::load_inputs(
+            root,
+            Some(crate::inventory::CacheProducer {
+                launcher: crate::cache_profile::SHELL,
+                profile: profile.inputs(),
+            }),
+        )
+    }
+
     pub(crate) fn run(
         root: &Path,
         driver: &mut Command,
@@ -467,7 +480,7 @@ mod native {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
-        let selection = crate::inventory::load_inputs(root, true)?;
+        let selection = selection(root, profile)?;
         let (targets, lake) = if normal {
             let lake = crate::sparse::installed_lake(root)?;
             driver.env("LAKE_BIN", &lake);
@@ -532,7 +545,7 @@ mod tests {
 
     #[test]
     fn cache_checks_modules_before_config_and_propagates_optional_lookup_errors() {
-        use crate::inventory::{load, load_inputs};
+        use crate::inventory::load;
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
@@ -553,7 +566,7 @@ mod tests {
             }
         });
         fs::write(host.join(declaration), spec.to_string()).unwrap();
-        let cache = || load_inputs(host, true);
+        let cache = || native::selection(host, crate::cache_profile::Profile::Work);
         assert!(cache().err().unwrap().to_string().contains("Demo.lean"));
         assert!(load(host)
             .err()
@@ -583,6 +596,91 @@ mod tests {
             assert!(outcome.is_ok());
         }
         assert_eq!(cache().unwrap().modules.len(), 1);
+    }
+
+    #[test]
+    fn only_the_native_producer_uses_the_selected_installed_profile() {
+        use crate::cache_profile::{Profile, SHELL};
+        use crate::inventory::load;
+        use serde_json::json;
+        use std::{fs, os::unix::fs::symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let host = temp.path();
+        let declaration = host.join("lean-report-inputs.json");
+        let loader = "tools/scripts/report/lean-report-selection.py";
+        let required = |p: &str| json!({"pattern":p,"optional":false});
+        let mut spec = json!({
+            "schema_version":1,
+            "report_modules":{"include":[required("Demo.lean")],"exclude":[]},
+            "inspector_sources":{"include":[],"exclude":[]},
+            "config_inputs":{"include":[],"exclude":[]},
+            "producer_scopes":{
+                "lean-report":{"include":[required("lean-report-inputs.json"),required(loader),
+                    required(SHELL),required("later")],"exclude":[]},
+                "scribe-content":{"include":[],"exclude":[]}
+            }
+        });
+        let save = |spec: &serde_json::Value| fs::write(&declaration, spec.to_string()).unwrap();
+        save(&spec);
+        for path in [loader, "Demo.lean", "later", Profile::Work.inputs()] {
+            let file = host.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "input").unwrap();
+        }
+        let shell = host.join(SHELL);
+        fs::create_dir_all(shell.parent().unwrap()).unwrap();
+        let work = || native::selection(host, Profile::Work);
+        let failure = |result: std::io::Result<crate::inventory::Inventory>, path: &str| {
+            let diagnostic = result.err().unwrap().to_string();
+            assert!(diagnostic.contains(path), "{diagnostic}");
+        };
+        assert_eq!(work().unwrap().modules["Demo"], "Demo.lean");
+        failure(load(host), SHELL);
+        fs::write(&shell, "unused by cache").unwrap();
+        assert!(load(host).is_ok());
+        let prepare = || native::selection(host, Profile::Prepare);
+        let file = host.join(Profile::Prepare.inputs());
+        failure(prepare(), Profile::Prepare.inputs());
+        symlink(host.join(Profile::Work.inputs()), &file).unwrap();
+        failure(prepare(), "symlink");
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "prepare").unwrap();
+        fs::remove_file(&shell).unwrap();
+        assert!(prepare().is_ok());
+        symlink(&file, &shell).unwrap();
+        failure(work(), "symlink");
+        fs::remove_file(&shell).unwrap();
+
+        for excluded in [SHELL, Profile::Work.inputs()] {
+            spec["producer_scopes"]["lean-report"]["exclude"] = json!([excluded]);
+            save(&spec);
+            failure(work(), excluded);
+        }
+        spec["producer_scopes"]["lean-report"]["exclude"] = json!([]);
+        for path in [
+            "other/lean-cache-run.sh",
+            "tools/scripts/worktree/lean-cache-*.sh",
+        ] {
+            spec["producer_scopes"]["lean-report"]["include"][2] = required(path);
+            save(&spec);
+            failure(work(), path);
+        }
+        spec["producer_scopes"]["lean-report"]["include"][2] = required(SHELL);
+        spec["producer_scopes"]["lean-report"]["include"][2]["optional"] = json!(true);
+        save(&spec);
+        fs::remove_file(&file).unwrap();
+        assert!(prepare().is_ok());
+        spec["producer_scopes"]["lean-report"]["include"][2] = required(SHELL);
+        spec["config_inputs"]["include"] = json!([required(SHELL)]);
+        save(&spec);
+        failure(work(), SHELL);
+        spec["config_inputs"]["include"] = json!([]);
+        save(&spec);
+        fs::remove_file(host.join("later")).unwrap();
+        failure(work(), "later");
+        fs::write(host.join("later"), "").unwrap();
+        assert!(work().is_ok());
     }
 
     #[test]

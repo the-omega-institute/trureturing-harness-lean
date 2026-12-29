@@ -52,8 +52,23 @@ fn remove_tree(directory: bool, link: bool) -> bool {
     directory && !link
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(done => ensures
+    done == (ok && !interrupted),
+))]
+fn finished(ok: bool, interrupted: bool) -> bool {
+    ok && !interrupted
+}
+
+#[cfg(test)]
+#[test]
+fn a_clean_child_exit_does_not_override_interruption() {
+    assert!(!finished(true, true));
+    assert!(!finished(false, false));
+    assert!(finished(true, false));
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{launch, observed, phase, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -120,7 +135,11 @@ mod native {
         }
     }
 
-    fn phase(path: Option<&OsStr>, success: Option<bool>) {
+    pub(crate) fn phase(name: &str, path: Option<&OsStr>, success: Option<bool>) {
+        // A child may handle TERM and return zero. The enclosing invocation
+        // still reports cancellation and must not certify a successful phase.
+        let success =
+            success.map(|ok| super::finished(ok, crate::interrupt::signal_exit().is_some()));
         let Some(path) = path.filter(|p| !p.is_empty()) else {
             return;
         };
@@ -144,7 +163,7 @@ mod native {
                 Some(ok) => ("finish", format!(", \"success\": {ok}")),
             };
             let event = format!(
-                "{{\"phase\": \"native-regenerate\", \"boundary\": \"{boundary}\", \"monotonic_ms\": {ms}{result}}}\n"
+                "{{\"phase\": \"{name}\", \"boundary\": \"{boundary}\", \"monotonic_ms\": {ms}{result}}}\n"
             );
             log.write_all(event.as_bytes())
         };
@@ -159,7 +178,10 @@ mod native {
 
     // Keep the issued Python 3.12 pathlib absence rules for both stat
     // and lstat. Access and I/O errors identify the queried path.
-    fn observed(path: &Path, lookup: io::Result<fs::Metadata>) -> Result<Option<fs::FileType>> {
+    pub(crate) fn observed(
+        path: &Path,
+        lookup: io::Result<fs::Metadata>,
+    ) -> Result<Option<fs::FileType>> {
         match lookup {
             Ok(meta) => Ok(Some(meta.file_type())),
             Err(e)
@@ -270,7 +292,7 @@ mod native {
         }
     }
 
-    fn build(root: &Path, argv: &[OsString]) -> Result<()> {
+    pub(crate) fn launch(root: &Path, argv: &[OsString], regenerate: bool) -> Result<ExitStatus> {
         let program = &argv[0];
         let candidates = if program.as_bytes().contains(&b'/') {
             vec![CString::new(program.as_bytes())?]
@@ -283,13 +305,13 @@ mod native {
         let arguments = Strings::new(argv.iter().cloned())?;
         let environment = Strings::new(
             std::env::vars_os()
-                .filter(|(key, _)| key != REGENERATE)
+                .filter(|(key, _)| !regenerate || key != REGENERATE)
                 .map(|(mut key, value)| {
                     key.push("=");
                     key.push(value);
                     key
                 })
-                .chain(std::iter::once(format!("{REGENERATE}=1").into())),
+                .chain(regenerate.then(|| format!("{REGENERATE}=1").into())),
         )?;
         let mut child = Command::new(program);
         child.current_dir(root);
@@ -331,7 +353,10 @@ mod native {
                     .unwrap_or(last))
             });
         }
-        let status = child.status().map_err(|e| {
+        if crate::interrupt::signal_exit().is_some() {
+            return Err("interrupted before report build".into());
+        }
+        let child = child.spawn().map_err(|e| {
             let subject = if root.is_dir() {
                 argv[0].as_os_str()
             } else {
@@ -339,7 +364,11 @@ mod native {
             };
             io_message(&e, subject)
         })?;
-        checked(argv, status)
+        Ok(crate::dispatch::supervise(child)?)
+    }
+
+    fn build(root: &Path, argv: &[OsString]) -> Result<()> {
+        checked(argv, launch(root, argv, true)?)
     }
 
     fn regenerate(
@@ -367,9 +396,9 @@ mod native {
 
     pub(crate) fn run(args: &[OsString]) -> u8 {
         let log = std::env::var_os("STRATALINT_INSPECTOR_PHASES");
-        phase(log.as_deref(), None);
+        phase("native-regenerate", log.as_deref(), None);
         let result = regenerate(args, build);
-        phase(log.as_deref(), Some(result.is_ok()));
+        phase("native-regenerate", log.as_deref(), Some(result.is_ok()));
         if let Err(error) = &result {
             let _ = writeln!(io::stderr(), "lean-inspector-native: {error}");
         }

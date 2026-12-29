@@ -11261,7 +11261,9 @@
       "operations": [
         "verify.compiled-judge-runtime-policy",
         "verify.report-worker",
-        "test.compiled-judge-runtime-activation"
+        "test.compiled-judge-runtime-activation",
+        "verify.cache-prepare",
+        "test.cache-prepare"
       ],
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152

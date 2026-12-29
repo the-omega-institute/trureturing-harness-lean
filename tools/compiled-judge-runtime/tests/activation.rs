@@ -266,6 +266,11 @@ mod controls {
 
     fn mock_workspace(args: &[String]) {
         assert_eq!(&args[..2], ["prepare", host().to_str().unwrap()]);
+        if env::var_os("BLOCK_PREPARE").is_some() {
+            fs::write(host().join("preparing"), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            fs::write(host().join("late output"), "").unwrap();
+        }
         let staging = Path::new(&args[2]);
         if staging.parent() == Some(host().as_path()) {
             assert!(staging
@@ -591,6 +596,16 @@ mod controls {
                         }
                         _ => panic!("unexpected {group}"),
                     }
+                }
+                if env::var_os("LEAVE_CHILD").is_some() {
+                    // Keep stdout open in a descendant after the group leader exits.
+                    let _child = Command::new("lake")
+                        .args(&args)
+                        .env_remove("LEAVE_CHILD")
+                        .env("WAIT_FOR_STOP", "1")
+                        .spawn()
+                        .unwrap();
+                    process::exit(47);
                 }
                 println!("{group}");
                 if group == "Reg" && env::var_os("FAIL_REG").is_some() {
@@ -974,6 +989,26 @@ mod controls {
         guard.try_lock().unwrap();
         Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
         guard.unlock().unwrap();
+        // A public build and an actual Report worker sharing the same output.
+        let build = Fixture::new();
+        let profile = root.join("Meta/lean-build-workspace");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "pin").unwrap();
+        symlink(env::current_exe().unwrap(), build.bin.join("lake")).unwrap();
+        let mut public = build
+            .runtime()
+            .current_dir(root.parent().unwrap())
+            .env("FAKE_HOST", root)
+            .env("HOME", root)
+            .env("WAIT_FOR_STOP", "1")
+            .arg("build")
+            .args(TEST_TARGETS)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_root(&mut public);
+        Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
+        cancel(&mut public, libc::SIGINT);
         Fixture::assert_run(invoke(), 2, "COLD_BUILD_REFUSED");
         let cold = launch(WORK)
             .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
@@ -2030,6 +2065,22 @@ exit 72
         "argument with space",
     ];
 
+    fn wait_for_root(child: &mut process::Child) {
+        let mut first = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        assert_eq!(first, "root\n");
+    }
+
+    fn cancel(child: &mut process::Child, signal: i32) {
+        let start = std::time::Instant::now();
+        // SAFETY: this process owns the unreaped launcher child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        assert_eq!(child.wait().unwrap().code(), Some(128 + signal));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
     fn public_build_entry() {
         let f = Fixture::new();
         let profile = f.host.join("Meta/lean-build-workspace");
@@ -2071,6 +2122,13 @@ exit 72
         let lake = f.bin.join("lake");
         fs::write(&lake, "blocked").unwrap();
         Fixture::assert_run(named().output().unwrap(), 126, "lake");
+        fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).unwrap();
+        for text in ["", "echo unexpected\nexit 0\n"] {
+            fs::write(&lake, text).unwrap();
+            let invalid = named().output().unwrap();
+            assert!(invalid.stdout.is_empty());
+            Fixture::assert_run(invalid, 126, "lake");
+        }
         fs::remove_file(&lake).unwrap();
         symlink(env::current_exe().unwrap(), &lake).unwrap();
         let truncated = named().env("TRUNCATE_PLAN", "1").output().unwrap();
@@ -2089,17 +2147,23 @@ exit 72
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut first = String::new();
-        BufReader::new(interrupted.stdout.take().unwrap())
-            .read_line(&mut first)
-            .unwrap();
-        assert_eq!(first, "root\n");
-        // SAFETY: this process owns the unreaped launcher child.
-        assert_eq!(
-            unsafe { libc::kill(interrupted.id() as i32, libc::SIGTERM) },
-            0
-        );
-        assert_eq!(interrupted.wait().unwrap().code(), Some(143));
+        wait_for_root(&mut interrupted);
+        cancel(&mut interrupted, libc::SIGTERM);
+
+        let mut preparing = named().env("BLOCK_PREPARE", "1").spawn().unwrap();
+        let start = std::time::Instant::now();
+        while !f.host.join("preparing").exists() {
+            assert!(preparing.try_wait().unwrap().is_none());
+            assert!(start.elapsed() < std::time::Duration::from_secs(8));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let guard = File::open(writer_lock(f.host.parent().unwrap(), &f.host)).unwrap();
+        guard.try_lock().unwrap();
+        cancel(&mut preparing, libc::SIGTERM);
+        guard.unlock().unwrap();
+        // output() drains inherited pipes, so a surviving grandchild will
+        // have written its sentinel by the time this assertion is reached.
+        Fixture::assert_run(named().env("LEAVE_CHILD", "1").output().unwrap(), 47, "");
         assert!(!f.host.join("late output").exists());
         let measured = named()
             .env("CHECK_WRITER", "1")

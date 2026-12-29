@@ -67,11 +67,13 @@ mod native {
     use crate::workspace::native::*;
     use std::collections::BTreeMap;
     use std::env;
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::{CString, OsStr, OsString};
     use std::fs::{self, File};
+    use std::io;
+    use std::os::unix::process::CommandExt;
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
     use std::path::Path;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, ExitStatus, Stdio};
 
     const ROOT: u8 = 1;
     const IMPL: u8 = 2;
@@ -271,6 +273,133 @@ mod native {
         signals.finish().map_or(result, Ok)
     }
 
+    // execvp may silently hand a malformed executable to /bin/sh. Use the
+    // kernel's execve decision for Lake and the private Reg preparation.
+    // Command still owns cwd, stdio, the process group and guard inheritance.
+    fn spawn(cmd: &mut Command) -> io::Result<Child> {
+        let program = cmd.get_program();
+        let args = std::iter::once(program)
+            .chain(cmd.get_args())
+            .map(|s| CString::new(s.as_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut vars: BTreeMap<_, _> = env::vars_os().collect();
+        for (key, value) in cmd.get_envs() {
+            match value {
+                Some(v) => {
+                    vars.insert(key.to_owned(), v.to_owned());
+                }
+                None => {
+                    vars.remove(key);
+                }
+            }
+        }
+        let paths = if Path::new(program).is_absolute() {
+            vec![args[0].clone()]
+        } else {
+            let path = vars
+                .get(OsStr::new("PATH"))
+                .map(OsString::as_os_str)
+                .unwrap_or(OsStr::new("/usr/bin:/bin"));
+            env::split_paths(path)
+                .map(|d| CString::new(d.join(program).as_os_str().as_bytes()))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let envp = vars
+            .into_iter()
+            .map(|(mut key, value)| {
+                key.push("=");
+                key.push(value);
+                CString::new(key.as_bytes())
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // All allocations precede fork. The owned strings remain live until
+        // execve replaces the image or returns an error to Command::spawn.
+        let addresses = |v: &[CString]| {
+            v.iter()
+                .map(|s| s.as_ptr().expose_provenance())
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let argv = addresses(&args);
+        let environ = addresses(&envp);
+        // SAFETY: Unix pointer-sized addresses refer to immutable, owned C
+        // strings. Both lists are null-terminated. Only execve and errno
+        // inspection run after fork. Never fall through to execvp.
+        unsafe {
+            cmd.process_group(0).pre_exec(move || {
+                let _keep_alive = (&args, &envp);
+                let mut failure = libc::ENOENT;
+                for path in &paths {
+                    libc::execve(path.as_ptr(), argv.as_ptr().cast(), environ.as_ptr().cast());
+                    let error = io::Error::last_os_error();
+                    match error.raw_os_error() {
+                        Some(libc::ENOENT | libc::ENOTDIR) => (),
+                        Some(libc::EACCES) => failure = libc::EACCES,
+                        _ => return Err(error),
+                    }
+                }
+                Err(io::Error::from_raw_os_error(failure))
+            });
+        }
+        cmd.spawn()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn only_leader(pid: i32) -> bool {
+        const PROC_PGRP_ONLY: u32 = 2;
+        let mut members = [0i32; 2];
+        // SAFETY: libproc writes at most the size of this two-pid buffer.
+        let bytes = unsafe {
+            libc::proc_listpids(
+                PROC_PGRP_ONLY,
+                pid as u32,
+                members.as_mut_ptr().cast(),
+                std::mem::size_of_val(&members) as i32,
+            )
+        };
+        bytes == std::mem::size_of::<i32>() as i32 && members[0] == pid
+    }
+
+    fn wait(mut child: Child) -> io::Result<ExitStatus> {
+        use rustix::io::Errno;
+        use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
+        let pid = Pid::from_child(&child);
+        // Keep the group leader unreaped until any remaining writers have
+        // been stopped, even if the leader exits before its children.
+        let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let observed = loop {
+            match waitid(WaitId::Pid(pid), flags) {
+                Ok(Some(_)) => break Ok(()),
+                Err(Errno::CHILD) => return Err(Errno::CHILD.into()),
+                Err(e) if e != Errno::INTR => break Err(e),
+                _ if interrupt::signal_exit().is_some() => break Ok(()),
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        let stopped = kill_process_group(pid, Signal::KILL);
+        // Darwin returns EPERM for a group containing only its zombie
+        // leader. Confirm that there is no other member before accepting it.
+        #[cfg(target_os = "macos")]
+        let stopped = match stopped {
+            Err(Errno::PERM)
+                if only_leader(child.id() as i32)
+                    && matches!(waitid(WaitId::Pid(pid), flags), Ok(Some(_))) =>
+            {
+                Ok(())
+            }
+            other => other,
+        };
+        if stopped.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        observed?;
+        match stopped {
+            Ok(()) | Err(Errno::SRCH) => Ok(status),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn execute(
         root: &Path,
         package: &Path,
@@ -280,7 +409,6 @@ mod native {
         config: &Path,
         interfaces: &[(&'static str, std::path::PathBuf)],
     ) -> Result<u8> {
-        let writer = writer(root)?;
         let stage = tempfile::Builder::new()
             .prefix(".lean-build-")
             .tempdir_in(root)?;
@@ -291,7 +419,15 @@ mod native {
                 .iter()
                 .any(|g| matches!(g.workspace, IMPL | DOWNSTREAM)),
         )?;
-        prepare_reg_at(owner, root, stage.path(), config, interfaces)?;
+        if let Some(exit) = interrupt::signal_exit() {
+            return Ok(exit);
+        }
+        let mut prepare = reg_command(owner, root, stage.path(), config, interfaces);
+        let status = wait(spawn(&mut prepare)?)?;
+        if !status.success() {
+            return Err(format!("prepare Reg workspace: {status}").into());
+        }
+        let writer = writer(root)?;
         for group in groups {
             if let Some(exit) = interrupt::signal_exit() {
                 return Ok(exit);
@@ -317,19 +453,9 @@ mod native {
             }
             lake.arg("build").args(group.names);
             inherit_guard(&mut lake, &writer);
-            let mut child = match lake.spawn() {
-                Ok(child) => interrupt::Validator::new(child),
+            let code = match spawn(&mut lake) {
+                Ok(child) => exit_status(wait(child)?),
                 Err(error) => return Ok(exec_error("lake", error)),
-            };
-            let code = loop {
-                if let Some(exit) = interrupt::signal_exit() {
-                    child.settle()?;
-                    return Ok(exit);
-                }
-                if let Some(status) = child.status()? {
-                    break exit_status(status);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
             };
             if code != 0 {
                 return Ok(code);

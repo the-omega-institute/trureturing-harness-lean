@@ -403,13 +403,7 @@ mod native {
             .prefix(".compiled-judge-runtime-")
             .tempdir_in(cache)?;
         let mut paths = stage_package(package, stage.path(), &entry)?;
-        prepare_reg_at(
-            &workspace,
-            &root,
-            &stage.path().join("tools"),
-            &config,
-            &interfaces,
-        )?;
+        prepare_reg(&workspace, &root, stage.path(), &config, &interfaces)?;
         paths.extend(OVERRIDES.map(PathBuf::from));
 
         let (mut driver, name) = match entry {

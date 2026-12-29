@@ -16,7 +16,7 @@ path = "src/report_worker.rs"
 
 [dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 tempfile = "3"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }

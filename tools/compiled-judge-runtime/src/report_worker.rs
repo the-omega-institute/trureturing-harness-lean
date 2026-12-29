@@ -206,7 +206,7 @@ mod native {
                 paths.push(stage_file(package, stage, name)?);
             }
         }
-        prepare_reg_at(&workspace, root, &stage.join("tools"), &config, &interfaces)?;
+        prepare_reg(&workspace, root, stage, &config, &interfaces)?;
         let interfaces = RUNTIME_FILES.lines().filter(|name| {
             after_reg(
                 name.starts_with("tools/lean-inspector-interface/"),
